@@ -72,8 +72,37 @@ function configOf(raw: string): ClientConfig {
     user: decodeURIComponent(url.username) || "foldrun",
     database: url.pathname.replace(/^\//, "") || "foldrun",
     password: process.env.FOLDRUN_DATABASE_PASSWORD || undefined,
-    ssl: url.searchParams.get("sslmode") === "require" ? { rejectUnauthorized: false } : undefined,
+    ssl: sslOf(url.searchParams.get("sslmode")),
   };
+}
+
+/** `require` encrypts and trusts whatever answers (the old behaviour).
+ *  `verify-full` also checks the certificate against the CA in
+ *  FOLDRUN_DATABASE_CA_FILE (RDS's bundle) and that it names the host: a
+ *  missing or unreadable file stops the connection rather than falling back
+ *  to trusting anything. */
+function sslOf(mode: string | null): ClientConfig["ssl"] {
+  if (mode === "verify-full") {
+    const file = process.env.FOLDRUN_DATABASE_CA_FILE;
+    if (!file) throw new Error("sslmode=verify-full needs FOLDRUN_DATABASE_CA_FILE (the CA that signed the database's certificate)");
+    return { ca: caOf(file), rejectUnauthorized: true };
+  }
+  return mode === "require" ? { rejectUnauthorized: false } : undefined;
+}
+
+const caCache = new Map<string, string>();
+function caOf(file: string): string {
+  let pem = caCache.get(file);
+  if (pem === undefined) {
+    try {
+      pem = fs.readFileSync(file, "utf8");
+    } catch (err) {
+      throw new Error(`FOLDRUN_DATABASE_CA_FILE ${file} cannot be read: ${(err as Error).message}`);
+    }
+    if (!pem.includes("BEGIN CERTIFICATE")) throw new Error(`FOLDRUN_DATABASE_CA_FILE ${file} holds no certificate`);
+    caCache.set(file, pem);
+  }
+  return pem;
 }
 
 /**
