@@ -64,8 +64,13 @@ test("a migration that failed in SQL is thrown at the first attempt, not retried
   assert.equal(calls, 1);
 });
 
-test("booted only goes one way", () => {
+test("booted only goes one way, and every copy of the module sees it", async () => {
+  // Next.js gives instrumentation.ts and the routes their own copies of boot.ts.
+  const other = (await import(`../src/boot.ts?copy=${Date.now()}`)) as typeof import("../src/boot.ts");
+  assert.notEqual(other.markBooted, markBooted, "a second module instance");
   assert.equal(bootComplete(), false);
+  assert.equal(other.bootComplete(), false);
   markBooted();
   assert.equal(bootComplete(), true);
+  assert.equal(other.bootComplete(), true, "the copy /readyz imports sees the hook's mark");
 });

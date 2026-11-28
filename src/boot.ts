@@ -346,7 +346,12 @@ export function transientDatabaseError(err: unknown): boolean {
   return /timeout exceeded when trying to connect|connection terminated|too many (clients|connections)|the database system is (starting up|shutting down)/i.test(message);
 }
 
-let booted = false;
+// On the process, not in this module: Next.js bundles instrumentation.ts and
+// the routes separately, each with its own copy of this file, so a module
+// variable set by the startup hook was never seen by /readyz, which said 503
+// for good and failed the customer-image smoke (28 Nov 2026).
+const BOOTED = Symbol.for("foldrun.boot.complete");
+const proc = globalThis as typeof globalThis & { [BOOTED]?: boolean };
 
 /** True once this process finished its boot (prepare, and for a web replica
  *  the rest of the startup hook). Only ever goes true: a probe that asked
@@ -354,12 +359,12 @@ let booted = false;
  *  balancer at the moment the database is struggling, and the survivors would
  *  take the load of the ones taken out (28 Nov 2026). */
 export function bootComplete(): boolean {
-  return booted;
+  return proc[BOOTED] === true;
 }
 
 /** The startup hook says it is done. */
 export function markBooted(): void {
-  booted = true;
+  proc[BOOTED] = true;
 }
 
 /** `prepare()` that waits out a database that is full or not answering,
