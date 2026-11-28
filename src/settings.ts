@@ -439,6 +439,9 @@ interface Registry {
   poll: NodeJS.Timeout | null;
   unlisten?: () => void;
   warned: boolean;
+  /** Read generations, on the process like the snapshot they guard: module
+   *  copies in other bundles publish into the same snapshot (Codex, 28 Nov). */
+  gen?: { started: number; applied: number; grantsStarted: number; grantsApplied: number; pending?: { gen: number; keys: Grants } };
 }
 const RKEY = Symbol.for("foldrun.settings");
 const gs = globalThis as unknown as Record<symbol, Registry | undefined>;
@@ -619,30 +622,76 @@ async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Se
   return { allow, deny, supplyDenied, supplyDailyUsd };
 }
 
-// Loads can overlap (the poll and a write's reload): a load that STARTED
-// before the one already applied must not replace it.
-let started = 0;
-let applied = 0;
+// Loads can overlap (the poll, a notice, a write's reload). Settings rows and
+// grants are published apart, each by its own generation: a read that STARTED
+// before the one already applied must not replace it, and a grants read must
+// never discard a settings reload that overlapped it (or the other way round).
+const G = (reg.gen ??= { started: 0, applied: 0, grantsStarted: 0, grantsApplied: 0 });
+
+type Grants = Awaited<ReturnType<typeof readPlatformKeyAccounts>>;
+
+/** Read the grants, taking the generation right before the query (Codex):
+ *  one taken earlier could discard a newer result read meanwhile. */
+async function readGrants(): Promise<{ gen: number; keys: Grants }> {
+  const gen = ++G.grantsStarted;
+  return { gen, keys: await readPlatformKeyAccounts() };
+}
+
+/** Publish a grants read unless a newer one is already published. Before the
+ *  first snapshot exists it is held, so a revocation heard during recovery is
+ *  not lost to the older read the recovering load then installs. */
+function applyGrants(gen: number, keys: Grants): void {
+  if (gen < G.grantsApplied) return;
+  if (!reg.snap) {
+    if (!G.pending || gen > G.pending.gen) G.pending = { gen, keys };
+    return;
+  }
+  G.grantsApplied = gen;
+  reg.snap.platformKey = keys.allow;
+  reg.snap.platformKeyDenied = keys.deny;
+  reg.snap.supplyDenied = keys.supplyDenied;
+  reg.snap.supplyDailyUsd = keys.supplyDailyUsd;
+}
+
+/** The lease (reg.snap.at): renewed only by a check that read BOTH the
+ *  settings and the grants successfully, and dated from when that check
+ *  STARTED, so a slow read never buys more than PLATFORM_KEY_MAX_AGE_MS. It
+ *  only moves forward. A grants notice alone never renews it (Codex, 28 Nov
+ *  2026): it could keep a missed switch-off of foldrun's models alive. */
+function renewLease(checkStartedAt: number): void {
+  if (reg.snap && checkStartedAt > reg.snap.at) reg.snap.at = checkStartedAt;
+}
 
 /** Read every row (and the platform-key accounts) into this process. Keeps
  *  the last snapshot, and says so once, when the store will not answer. */
 export async function loadSettings(): Promise<boolean> {
-  const gen = ++started;
+  const at = Date.now();
+  const gen = ++G.started;
   try {
     const rows = await readSettingRows();
-    const keys = await readPlatformKeyAccounts();
-    if (gen < applied) return true;
-    applied = gen;
-    reg.snap = {
-      rows: new Map(rows.map((r) => [r.key, r])),
-      fingerprint: fingerprintOf(rows),
-      version: rows.reduce((n, r) => Math.max(n, r.version), 0),
-      platformKey: keys.allow,
-      platformKeyDenied: keys.deny,
-      supplyDenied: keys.supplyDenied,
-      supplyDailyUsd: keys.supplyDailyUsd,
-      at: Date.now(),
-    };
+    const { gen: ggen, keys } = await readGrants();
+    if (gen >= G.applied) {
+      G.applied = gen;
+      const prev = reg.snap;
+      reg.snap = {
+        rows: new Map(rows.map((r) => [r.key, r])),
+        fingerprint: fingerprintOf(rows),
+        version: rows.reduce((n, r) => Math.max(n, r.version), 0),
+        // Kept until applyGrants below decides: a newer grants read wins.
+        platformKey: prev?.platformKey ?? new Set(),
+        platformKeyDenied: prev?.platformKeyDenied ?? new Set(),
+        supplyDenied: prev?.supplyDenied ?? new Set(),
+        supplyDailyUsd: prev?.supplyDailyUsd ?? new Map(),
+        at: prev?.at ?? 0,
+      };
+    }
+    applyGrants(ggen, keys);
+    if (G.pending && reg.snap) {
+      const held = G.pending;
+      G.pending = undefined;
+      applyGrants(held.gen, held.keys);
+    }
+    renewLease(at);
     reg.warned = false;
     return true;
   } catch (err) {
@@ -663,31 +712,30 @@ export async function announceSettings(on: Db, what: "settings" | "grants"): Pro
   await on.execute(sql`SELECT pg_notify(${SETTINGS_CHANNEL}, ${what})`);
 }
 
-/** The platform-key accounts, re-read now: they are operator records, not
- *  rows here, and a revoked grant must land at once. */
+/** The platform-key accounts, re-read now (a grants notice): they are
+ *  operator records, not rows here, and a revoked grant must land at once.
+ *  It applies what it read but renews no lease: it did not look at the
+ *  settings. */
 async function refreshGrants(): Promise<void> {
-  const gen = ++started;
-  const keys = await readPlatformKeyAccounts();
-  if (gen < applied || !reg.snap) return;
-  applied = gen;
-  reg.snap.platformKey = keys.allow;
-  reg.snap.platformKeyDenied = keys.deny;
-  reg.snap.supplyDenied = keys.supplyDenied;
-  reg.snap.supplyDailyUsd = keys.supplyDailyUsd;
-  reg.snap.at = Date.now();
-  reg.warned = false;
+  const { gen, keys } = await readGrants();
+  applyGrants(gen, keys);
 }
 
-/** One poll: re-read when another pod changed something. The platform-key
- *  accounts are re-read every time. */
+/** One poll: re-read when another pod changed something, else re-read the
+ *  grants. Either way both were read, so the lease is renewed from the
+ *  poll's start, unless the settings changed under it (that load renews). */
 export async function pollSettings(): Promise<void> {
+  const at = Date.now();
   try {
     const fp = await readFingerprint();
     if (!reg.snap || fp !== reg.snap.fingerprint) {
       await loadSettings();
       return;
     }
-    await refreshGrants();
+    const { gen, keys } = await readGrants();
+    applyGrants(gen, keys);
+    if (reg.snap && reg.snap.fingerprint === fp) renewLease(at);
+    reg.warned = false;
   } catch (err) {
     if (!reg.warned) opsError("settings.poll_failed", err, { outcome: "kept_last" });
     reg.warned = true;
@@ -717,13 +765,14 @@ export async function startSettings(): Promise<void> {
   reg.poll.unref?.();
 }
 
-/** While LISTEN is in effect the poll looks once in this many ticks (1 min at
- *  10 s). It must stay well inside PLATFORM_KEY_MAX_AGE_MS: the poll is what
- *  confirms the snapshot (reg.snap.at), and a snapshot older than that grants
- *  no platform key and no foldrun models. At 5 minutes every model call was
- *  refused "settings could not be confirmed" for 3 minutes in 5 (dev, 28 Nov
- *  2026). */
-export const RECONCILE_EVERY_TICKS = 6;
+/** While LISTEN is in effect the poll looks once in this many ticks: a third
+ *  of PLATFORM_KEY_MAX_AGE_MS (40 s at 2 min and 10 s ticks). The poll is what
+ *  renews the lease (reg.snap.at), and a lease older than the limit grants no
+ *  platform key and no foldrun models, so it renews three times within it and
+ *  one slow or failed look costs nothing (a Kubernetes node renews its lease
+ *  every 10 s against 40 s). At 5 minutes every model call was refused
+ *  "settings could not be confirmed" for 3 minutes in 5 (dev, 28 Nov 2026). */
+export const RECONCILE_EVERY_TICKS = Math.max(1, Math.floor(PLATFORM_KEY_MAX_AGE_MS / 3 / SETTINGS_POLL_MS));
 
 /** Is this tick's look due? Every tick without LISTEN; one in
  *  RECONCILE_EVERY_TICKS with it (the writers announce, the poll only catches
@@ -743,8 +792,7 @@ export function stopSettings(): void {
 /** Forget the snapshot (tests; a write reloads instead). */
 export function resetSettingsSnapshot(): void {
   reg.snap = null;
-  started = 0;
-  applied = 0;
+  Object.assign(G, { started: 0, applied: 0, grantsStarted: 0, grantsApplied: 0, pending: undefined });
 }
 
 /**
@@ -755,7 +803,7 @@ export function resetSettingsSnapshot(): void {
  * a variable an operator already replaced with a console row.
  */
 export function settingsUnavailable(): boolean {
-  return started > 0 && reg.snap === null;
+  return G.started > 0 && reg.snap === null;
 }
 
 /** The snapshot's version (largest row version; 0 with none). */

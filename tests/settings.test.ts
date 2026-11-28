@@ -313,13 +313,14 @@ test("foldrun-infra's list of setting variables is the registry's (when infra is
 test("the poll is every tick without LISTEN and a safety net with it (FOL-476)", () => {
   const ticks = (listening: boolean) => Array.from({ length: 90 }, (_, i) => i + 1).filter((t) => s.pollDue(listening, t));
   assert.equal(ticks(false).length, 90, "without LISTEN, as before: every 10 s");
-  assert.deepEqual(ticks(true), [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90], "with LISTEN, one look in 6 ticks: every minute");
+  assert.equal(s.RECONCILE_EVERY_TICKS, 4, "a third of the 2-minute lease at 10 s ticks");
+  assert.deepEqual(ticks(true), Array.from({ length: 22 }, (_, i) => (i + 1) * 4), "with LISTEN, one look in 4 ticks: every 40 s");
 });
 
 test("the slowest poll confirms the snapshot well before it goes stale", () => {
   // A snapshot older than PLATFORM_KEY_MAX_AGE_MS refuses foldrun's models to
   // everyone; the poll is what keeps it fresh, with or without LISTEN.
-  assert.ok(s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS * 2 <= s.PLATFORM_KEY_MAX_AGE_MS, "two polls fit inside the age limit");
+  assert.ok(s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS * 3 <= s.PLATFORM_KEY_MAX_AGE_MS, "three renewals fit inside the lease");
 });
 
 test("a grant holds through the longest gap between polls, and ends past the age limit", () => {

@@ -60,3 +60,38 @@ test("a setting and a grant written elsewhere are heard at once", opts, async ()
     await stopListening();
   }
 });
+
+test("only a check of both settings and grants renews the lease; a grants notice applies but extends nothing", opts, async () => {
+  const { migrate, ormRequired } = await import("../src/db.ts");
+  await migrate();
+  const { sql } = await import("drizzle-orm");
+  const S = await import("../src/settings.ts");
+  const A = await import("../src/admin.ts");
+  const { listening, stopListening } = await import("../src/pg-listen.ts");
+  const tenant = `sl${Date.now()}`;
+  const env = { FOLDRUN_PLATFORM_KEY_ACCOUNTS: "" } as NodeJS.ProcessEnv;
+  try {
+    await S.startSettings();
+    assert.ok(await until(() => listening(S.SETTINGS_CHANNEL)), "LISTEN is in effect");
+    await A.updateAdminState(tenant, { platformKey: true }, "test", "platform-key");
+    assert.ok(await until(() => S.platformKeyAccounts().includes(tenant)), "the grant was heard");
+
+    // The lease nearly spent; a grants notice arrives (another account's grant).
+    S.ageSnapshotForTest(S.PLATFORM_KEY_MAX_AGE_MS - 2_000);
+    const other = `${tenant}x`;
+    await A.updateAdminState(other, { platformKey: true }, "test", "platform-key");
+    assert.ok(await until(() => S.platformKeyAccounts().includes(other)), "the notice applied the new grant");
+    await new Promise((r) => setTimeout(r, 2_100));
+    assert.equal(S.platformKeyAllowedFor(tenant, true, env), false, "the notice renewed nothing: the lease ran out");
+
+    // A poll reads settings (fingerprint) and grants: that renews it.
+    await S.pollSettings();
+    assert.equal(S.platformKeyAllowedFor(tenant, true, env), true, "a full check renewed the lease");
+    await A.deleteAdminState(other);
+  } finally {
+    await A.deleteAdminState(tenant);
+    await ormRequired().execute(sql`DELETE FROM operator_accounts WHERE tenant LIKE ${tenant + "%"}`).catch(() => {});
+    S.stopSettings();
+    await stopListening();
+  }
+});
