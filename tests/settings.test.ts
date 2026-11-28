@@ -322,11 +322,15 @@ test("the slowest poll confirms the snapshot well before it goes stale", () => {
   assert.ok(s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS * 2 <= s.PLATFORM_KEY_MAX_AGE_MS, "two polls fit inside the age limit");
 });
 
-test("with LISTEN on and nothing changing, foldrun's models stay granted between polls", async () => {
-  s.setSupplyLeversForTest([]);
-  const before = s.supplyStanding("acme");
-  // The longest gap between two confirming polls, plus a slow query.
-  const gap = s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS + 5_000;
-  const later = s.supplyStanding("acme", Date.now() + gap);
-  if (before.ok) assert.equal(later.ok, true, `refused ${gap} ms after the last poll: ${!later.ok && later.reason}`);
+test("a grant holds through the longest gap between polls, and ends past the age limit", () => {
+  // platformKeyAllowedFor applies the age gate with no database, so this is
+  // the real boundary (supplyStanding skips it when the database is off).
+  const env = { FOLDRUN_PLATFORM_KEY_ACCOUNTS: "" } as NodeJS.ProcessEnv;
+  s.setPlatformKeyAccountsForTest(["acme"]);
+  s.ageSnapshotForTest(s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS + 5_000);
+  assert.equal(s.platformKeyAllowedFor("acme", true, env), true, "one poll late plus a slow query: still granted");
+  s.ageSnapshotForTest(s.PLATFORM_KEY_MAX_AGE_MS - 1_000);
+  assert.equal(s.platformKeyAllowedFor("acme", true, env), true, "just inside the limit: granted");
+  s.ageSnapshotForTest(s.PLATFORM_KEY_MAX_AGE_MS + 1);
+  assert.equal(s.platformKeyAllowedFor("acme", true, env), false, "past the limit: nothing granted");
 });
