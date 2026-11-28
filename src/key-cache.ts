@@ -118,6 +118,9 @@ export function setKeyLookupForTests(fn: Lookup | null): void {
  *  caller's: the gateway sits behind Cloudflare and nginx and passes the one
  *  already on the record. */
 const TOUCH_EVERY_MS = 60_000;
+/** Must stay well inside the 30 s the rotate retry waits before it takes a key
+ *  with no "last used" for one nobody stored (foldrun-web
+ *  app/v1/keys/[id]/rotate/route.ts, LOST_AFTER_MS). */
 export const TOUCH_FLUSH_MS = 10_000;
 const touched = new Map<string, number>();
 const queued = new Map<string, { at: Date; ip: string | null }>();
@@ -136,6 +139,10 @@ export async function flushKeyTouches(): Promise<number> {
     await touchWrite(rows);
     return rows.length;
   } catch (err) {
+    // Not written: forget that these were, so the next call queues them again
+    // instead of waiting out TOUCH_EVERY_MS. "Unused" is read from this column
+    // (the key rotate retry: a key nobody has used, 30 s old).
+    for (const r of rows) touched.delete(r.id);
     opsError("keys.last_use_not_recorded", err);
     return 0;
   }
