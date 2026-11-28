@@ -313,5 +313,20 @@ test("foldrun-infra's list of setting variables is the registry's (when infra is
 test("the poll is every tick without LISTEN and a safety net with it (FOL-476)", () => {
   const ticks = (listening: boolean) => Array.from({ length: 90 }, (_, i) => i + 1).filter((t) => s.pollDue(listening, t));
   assert.equal(ticks(false).length, 90, "without LISTEN, as before: every 10 s");
-  assert.deepEqual(ticks(true), [30, 60, 90], "with LISTEN, one look in 30 ticks: every 5 minutes");
+  assert.deepEqual(ticks(true), [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90], "with LISTEN, one look in 6 ticks: every minute");
+});
+
+test("the slowest poll confirms the snapshot well before it goes stale", () => {
+  // A snapshot older than PLATFORM_KEY_MAX_AGE_MS refuses foldrun's models to
+  // everyone; the poll is what keeps it fresh, with or without LISTEN.
+  assert.ok(s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS * 2 <= s.PLATFORM_KEY_MAX_AGE_MS, "two polls fit inside the age limit");
+});
+
+test("with LISTEN on and nothing changing, foldrun's models stay granted between polls", async () => {
+  s.setSupplyLeversForTest([]);
+  const before = s.supplyStanding("acme");
+  // The longest gap between two confirming polls, plus a slow query.
+  const gap = s.RECONCILE_EVERY_TICKS * s.SETTINGS_POLL_MS + 5_000;
+  const later = s.supplyStanding("acme", Date.now() + gap);
+  if (before.ok) assert.equal(later.ok, true, `refused ${gap} ms after the last poll: ${!later.ok && later.reason}`);
 });

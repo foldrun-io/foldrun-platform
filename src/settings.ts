@@ -717,8 +717,13 @@ export async function startSettings(): Promise<void> {
   reg.poll.unref?.();
 }
 
-/** While LISTEN is in effect the poll looks once in this many ticks (5 min at 10 s). */
-export const RECONCILE_EVERY_TICKS = 30;
+/** While LISTEN is in effect the poll looks once in this many ticks (1 min at
+ *  10 s). It must stay well inside PLATFORM_KEY_MAX_AGE_MS: the poll is what
+ *  confirms the snapshot (reg.snap.at), and a snapshot older than that grants
+ *  no platform key and no foldrun models. At 5 minutes every model call was
+ *  refused "settings could not be confirmed" for 3 minutes in 5 (dev, 28 Nov
+ *  2026). */
+export const RECONCILE_EVERY_TICKS = 6;
 
 /** Is this tick's look due? Every tick without LISTEN; one in
  *  RECONCILE_EVERY_TICKS with it (the writers announce, the poll only catches
