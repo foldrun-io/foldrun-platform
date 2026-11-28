@@ -315,6 +315,46 @@ test("no key for the provider on this platform: 503 that says it is not set up a
   });
 });
 
+test("a plan bought since the last look, with no platform key to fall back on: the plan is read now, not refused as 'no usable key' (prod, 28 Nov 2026)", async (t) => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", { gateway: { capUsd: null, dailyUsd: null } });
+  let bought = false;
+  let asked = 0;
+  let readNow = 0;
+  door.setGatewayAccountRouteForTests((_t, want) => {
+    asked++;
+    // The real route says "refused" when no key is usable (Codex): that case.
+    return bought ? { kind: "login" } : { kind: "refused", reason: "no model provider is available on this platform right now" };
+  });
+  door.setGatewaySubscribedNowForTests(async () => {
+    readNow++;
+    bought = true;
+    return true;
+  });
+  t.after(() => {
+    door.setGatewaySubscribedNowForTests(null);
+    door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
+  });
+  await withDoor({ noKey: true }, table, async ({ url }) => {
+    const r = await call(url, { "x-api-key": "mda_good" });
+    const text = await r.text();
+    assert.equal(readNow, 1, "the plan is read once, live");
+    assert.equal(asked, 2, "and the route is asked again with it");
+    assert.doesNotMatch(text, /has no usable key on this platform/, "not the no-key refusal");
+    assert.match(text, /Claude subscription/, "it went the plan's way (here: no login pool on this test install)");
+  });
+  // Not bought: the live read says no, and the refusal stands as before.
+  bought = false;
+  asked = 0;
+  door.setGatewaySubscribedNowForTests(async () => false);
+  await withDoor({ noKey: true }, table, async ({ url }) => {
+    const r = await call(url, { "x-api-key": "mda_good" });
+    assert.equal(r.status, 503);
+    assert.match(await r.text(), /has no usable key on this platform/);
+    assert.equal(asked, 1);
+  });
+});
+
 test("the account must stand: out of credit is a 402, nothing sent", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});

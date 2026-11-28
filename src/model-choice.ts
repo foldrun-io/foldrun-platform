@@ -148,10 +148,12 @@ export function onSubscription(tenant: string): boolean {
 export async function onSubscriptionNow(tenant: string): Promise<boolean> {
   const b = billing();
   if (b.enabled() && b.livePlan && b.loginPool?.()) {
-    const live = await b.livePlan(tenant).catch(() => null);
+    // A read that failed proves nothing: the account keeps its place, and
+    // only a plan read as gone takes it out (Codex, 28 Nov 2026).
+    const live = await b.livePlan(tenant).then((p) => p, () => undefined);
     subscribed ??= new Set();
     if (live) subscribed.add(tenant);
-    else subscribed.delete(tenant);
+    else if (live === null) subscribed.delete(tenant);
   }
   return onSubscription(tenant);
 }

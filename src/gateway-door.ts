@@ -46,7 +46,7 @@ import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, codeTierModel, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
+import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
 import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError } from "./transcribe.ts";
@@ -1435,7 +1435,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (!operator) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
   } else if (!opts.fromLease && who.grant.credential !== "login" && provider === "anthropic" && !ownModelKeysOn()) {
     const askedName = namedModel(mapped);
-    const ar = accountRouteFn(who.tenant, { provider, ...(askedName ? { model: providerOfModel(askedName)?.model ?? askedName } : {}) });
+    const want = { provider, ...(askedName ? { model: providerOfModel(askedName)?.model ?? askedName } : {}) };
+    let ar = accountRouteFn(who.tenant, want);
+    // Who holds a plan is looked at every 10 s: a plan bought since, with no
+    // platform key to serve the call meanwhile, was refused as "no usable
+    // key … retrying will not help" (prod, 28 Nov 2026). Ask the plan now
+    // before that refusal — only on this path, which would fail anyway. The
+    // route says "refused" there too, as no key is usable (Codex).
+    if ((ar.kind === "supply" || ar.kind === "refused") && !supplyKeyOf(provider) && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
     if (ar.kind === "operator") operator = operatorCredentialFn();
     else if (ar.kind === "login" && !opts.secondModel && who.grant.capUsd == null && who.grant.dailyUsd == null && !who.requireCustomer && !customer) {
       // The account's Claude subscription, as its cloud steps run on it (the
@@ -2870,6 +2877,11 @@ export function setGatewayLoginPoolForTests(fn: (() => LoginPool | null) | null)
 
 /** How an account's call is served (model-choice.ts accountRoute). */
 let accountRouteFn: typeof accountRoute = accountRoute;
+/** The account's plan read now (model-choice.ts onSubscriptionNow). */
+let subscribedNowFn: (tenant: string) => Promise<boolean> = onSubscriptionNow;
+export function setGatewaySubscribedNowForTests(fn: ((tenant: string) => Promise<boolean>) | null): void {
+  subscribedNowFn = fn ?? onSubscriptionNow;
+}
 export function setGatewayAccountRouteForTests(fn: typeof accountRoute | null): void {
   accountRouteFn = fn ?? accountRoute;
 }
