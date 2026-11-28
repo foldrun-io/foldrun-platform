@@ -52,10 +52,10 @@ WITH hit AS (
   UPDATE api_keys SET revoked_at = now()
   WHERE id IN (SELECT id FROM ($PICK) p) AND revoked_at IS NULL
   RETURNING id, tenant
-), told AS (
-  SELECT pg_notify('foldrun_api_key', id) FROM hit
 )
-SELECT tenant, count(*) AS revoked FROM hit GROUP BY tenant ORDER BY tenant;
+-- the announcement is part of the selected row: an unreferenced SELECT in a
+-- WITH is never run
+SELECT tenant, id, pg_notify('foldrun_api_key', id) IS NOT NULL AS announced FROM hit ORDER BY tenant, id;
 COMMIT;
 SQL
 echo "Done."
