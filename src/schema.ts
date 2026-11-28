@@ -1842,3 +1842,30 @@ export const mediaReads = pgTable(
   },
   (t) => [index("media_reads_state_idx").on(t.state, t.createdAt), index("media_reads_tenant_idx").on(t.tenant, t.state)],
 );
+
+/** FOL-482: one start per request id in a project. A client makes the id
+ *  before it sends a start (a cloud turn, a cloud job), so a start whose
+ *  answer was lost is found, never made twice. The row is written before the
+ *  run exists, with the run id chosen for it (run-requests.ts); `made` is set
+ *  once the run's record is written. What the start was is kept so a reused
+ *  id for another start is refused. Pruned with the runs' window. */
+export const runRequests = pgTable(
+  "run_requests",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    request: text("request").notNull(),
+    runId: text("run_id").notNull(),
+    /** The run's flow name (`adhoc:<agent>` for an agent alone). */
+    flow: text("flow").notNull(),
+    contextId: text("context_id"),
+    test: boolean("test").notNull().default(false),
+    customer: text("customer"),
+    made: boolean("made").notNull().default(false),
+    /** Session messages the start left waiting (they did not fit): part of
+     *  its answer, so a replay says the same. */
+    leftIds: jsonb("left_ids"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.request] }), index("run_requests_created_idx").on(t.createdAt)],
+);

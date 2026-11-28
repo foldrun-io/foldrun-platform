@@ -94,6 +94,7 @@ import {
 } from "./queue-db.ts";
 import { settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
+import { pruneRunRequests } from "./run-requests.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
 
@@ -294,7 +295,7 @@ async function pinBeforeQueued(tenant: string, workspace: string, snapshot: stri
   } catch (err) {
     // Undo all of admit(): the record, and the room it reserved for the run (Codex).
     await releaseReservation(tenant, runId).catch(() => {});
-    deleteRun(tenant, workspace, runId, { pruned: true });
+    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
     throw err;
   }
 }
@@ -309,7 +310,7 @@ async function holdBeforeQueued(tenant: string, workspace: string, inputs: RunIn
     await holdRunInputs(tenant, workspace, runId, inputs);
   } catch (err) {
     await releaseReservation(tenant, runId).catch(() => {});
-    deleteRun(tenant, workspace, runId, { pruned: true });
+    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
     throw err;
   }
 }
@@ -415,6 +416,13 @@ export async function enqueueFlowRun(
      *  write, and bound to the run before it is queued, so nothing after
      *  can free them for a second turn (Codex, 19 Nov 2026). */
     sessionMessages?: { claim: string; messages: SessionMessage[] };
+    /** FOL-482: the id the caller gave this start before sending it, on the
+     *  record from its first write; the route checks runOfRequest first,
+     *  under the same lock (run-lookup.ts). */
+    request?: string;
+    /** FOL-482: the run's id, chosen by the caller first (newRunId) — the id
+     *  its request row names before the record exists. */
+    id?: string;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -428,7 +436,7 @@ export async function enqueueFlowRun(
   // they are the turn's that never ran, and say so (Codex, 19 Nov 2026).
   // A run that is then not made frees them (the route: claimedRunOf).
   const sm = opts.sessionMessages?.messages.length && opts.conversation?.context ? opts.sessionMessages : undefined;
-  const chosenId = sm ? newRunId() : undefined;
+  const chosenId = opts.id ?? (sm ? newRunId() : undefined);
   if (sm && chosenId) await bindSessionMessages(tenant, sm.claim, chosenId, sm.messages.length);
   const run = await admit(tenant, workspace, flowName, () =>
     createFlowRun(
@@ -448,6 +456,8 @@ export async function enqueueFlowRun(
       // The session messages this turn includes, likewise.
       sm?.messages,
       chosenId,
+      // Its request id (FOL-482), likewise.
+      opts.request,
     ),
     opts.customer,
   );
@@ -1344,6 +1354,10 @@ export async function hourlyHousekeeping(): Promise<void> {
   if (cutoff !== null) {
     const n = await pruneRunEvents(cutoff);
     if (n) opsLog("info", "run_events.pruned", { count: n });
+    // Request rows (FOL-482) go with the runs they named.
+    await pruneRunRequests(cutoff, (t, w, id) => readRun(t, w, id) !== null)
+      .then((gone) => gone && opsLog("info", "run_requests.pruned", { count: gone }))
+      .catch((err) => opsError("run_requests.prune_failed", err));
   }
   // A2A tasks that ended more than 90 days ago (a2a-tasks.ts): the runs
   // they served have their own retention; the protocol's map need not

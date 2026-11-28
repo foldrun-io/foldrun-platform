@@ -20,9 +20,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { and, count, desc, eq, gt, gte, inArray, isNull, lt, notInArray, or, type SQL } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { records } from "../../foldrun-core/src/records.ts";
-import { assertSafeName, listRunSummaries, readRun, workspaceDir, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { assertSafeName, readRun, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
+import { runMatching } from "./run-lookup.ts";
 import { a2aTasks } from "./schema.ts";
 
 /** A2A 1.0's TaskState names (ProtoJSON: the enum's own names). */
@@ -290,41 +290,8 @@ export async function dropA2aTask(tenant: string, id: string): Promise<void> {
  * task does not mean no run exists.
  */
 export function runOfA2aTask(tenant: string, workspace: string, taskId: string): RunRecord | null {
-  // No catch (Codex review, 1 Nov 2026): a run that cannot be READ (an EFS
-  // ESTALE past readRun's retries, a listing that fails) is not an absent
-  // one — the error goes to the caller, so a takeover or an admission fails
-  // closed instead of starting a second, billable run. A record that is
-  // genuinely not there is still null.
-  const rows = listRunSummaries(tenant, workspace);
-  const row = rows.find((r) => r.a2a?.task === taskId);
-  if (row) return readRun(tenant, workspace, row.id);
-  // Not in the listing is not "not there" (Codex review, 1 Nov 2026): the
-  // listing silently leaves out a record it could not parse and had no row
-  // for (index updates are best-effort), and that record may be this task's
-  // run. Every run file the listing does not account for is read here; one
-  // that cannot be read means whose run it is cannot be told — so this
-  // throws rather than answer "no run" and let a second one start.
-  // In the database the listing is complete: there is no record it could not
-  // read and had no row for.
-  if (records(tenant, workspace)) return null;
-  const dir = path.join(workspaceDir(tenant, workspace), "runs");
-  if (!fs.existsSync(dir)) return null;
-  const known = new Set(rows.map((r) => r.id));
-  for (const f of fs.readdirSync(dir)) {
-    // The listing's own filter: run records only (not the index, not runs/<id>/).
-    if (!f.endsWith(".json") || f.startsWith(".")) continue;
-    const id = f.slice(0, -".json".length);
-    if (known.has(id)) continue;
-    let run: RunRecord | null;
-    try {
-      run = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as RunRecord | null;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // removed since the listing
-      throw Object.assign(new Error(`a2a: run record ${id} in ${workspace} cannot be read, so it cannot be told whether it serves task ${taskId} — not starting another`), { cause: err });
-    }
-    if (run?.a2a?.task === taskId) return run;
-  }
-  return null;
+  // Fails closed on a record it cannot read (run-lookup.ts; Codex review, 1 Nov 2026).
+  return runMatching(tenant, workspace, (r) => r.a2a?.task === taskId, `A2A task ${taskId}`);
 }
 
 /**

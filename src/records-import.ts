@@ -224,6 +224,26 @@ async function copyRuns(tenant: string, workspace: string, names: string[], fenc
           },
           ...(force ? {} : { setWhere: sql`${runRecords.updatedAt} < excluded.updated_at` }),
         });
+      // FOL-482: in the database a request id is answered by its run_requests
+      // row, so a run started under one on files gets its row here, with its
+      // record and before the workspace's routing moves to the database.
+      const keyed = rows
+        .map((r) => r.record as RunRecord)
+        .filter((run) => typeof run.request === "string")
+        .map((run) => ({ request: run.request as string, run_id: run.id, flow: run.flow ?? "", context_id: run.context?.id ?? null, test: run.test === true, customer: run.customer ?? null }));
+      if (keyed.length) {
+        const clash = await t.execute<{ request: string }>(sql`
+          WITH v AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(keyed)}::jsonb) AS v(request text, run_id text, flow text, context_id text, test boolean, customer text)),
+          ins AS (
+            INSERT INTO run_requests (tenant, workspace, request, run_id, flow, context_id, test, customer, made)
+            SELECT ${tenant}, ${workspace}, v.request, v.run_id, v.flow, v.context_id, v.test, v.customer, true FROM v
+            ON CONFLICT DO NOTHING
+          )
+          SELECT v.request FROM v JOIN run_requests q ON q.tenant = ${tenant} AND q.workspace = ${workspace} AND q.request = v.request AND q.run_id <> v.run_id`);
+        // An id that already names another run: two starts were made under it
+        // while the workspace moved. Said, never hidden; the row stands.
+        for (const c of clash.rows) opsLog("warn", "records.request_clash", { tenant, workspace, request: c.request });
+      }
     });
   }
 }

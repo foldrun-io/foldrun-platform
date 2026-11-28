@@ -53,6 +53,12 @@ export function recordsInDatabase(): boolean {
 /** The lock this async context holds, if any: writes made under it carry its fence. */
 const held = new AsyncLocalStorage<Fenced>();
 
+/** The fence of the port lock this async context holds, if any — for writes
+ *  outside the port that the same lock guards (run-requests.ts). */
+export function heldFence(): Fenced | undefined {
+  return held.getStore();
+}
+
 const one = (text: string, values: unknown[]) => pgSyncOne(text, values, { fence: held.getStore() });
 
 function asRun(v: unknown): RunRecord {
@@ -396,10 +402,25 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
       return r.rows[0] ? asRun(r.rows[0].record) : null;
     },
-    runDelete(tenant, workspace, id) {
+    runDelete(tenant, workspace, id, opts) {
       // The run's step state first, the record last: a failed delete leaves the run to retry.
       one("DELETE FROM run_step_state WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
-      return one("DELETE FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]).rowCount > 0;
+      // FOL-482: a request id that named this run is marked made in the same
+      // transaction as the record goes, so a retry under it is told the run
+      // is gone (410) even when the start that made it died before marking
+      // it — never read as a start that stopped and made again. A run the
+      // queue takes back before queueing it (`undone`) frees its request id
+      // in that same transaction instead, so a retry starts.
+      const [, gone] = pgSync(
+        [
+          opts?.undone
+            ? { text: "DELETE FROM run_requests WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND NOT made", values: [tenant, workspace, id] }
+            : { text: "UPDATE run_requests SET made = true WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND NOT made", values: [tenant, workspace, id] },
+          { text: "DELETE FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", values: [tenant, workspace, id] },
+        ],
+        { fence: held.getStore() },
+      );
+      return gone.rowCount > 0;
     },
     runSummaries(tenant, workspace) {
       const r = pgSyncOne("SELECT summary FROM run_records WHERE tenant = $1 AND workspace = $2 ORDER BY started_at DESC, run_id DESC", [tenant, workspace]);
@@ -588,13 +609,13 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       // answer for the name that is now wrong.
       if (routed) routeForLifecycle(tenant, workspace);
       pgSync(
-        ["run_step_state", "run_records", "trigger_events", "workspace_files", "vault_scopes", "workspace_docs", "workspace_logs"].map((table) => ({ text: `DELETE FROM ${table} WHERE tenant = $1 AND workspace = $2`, values: [tenant, workspace] })),
+        ["run_step_state", "run_records", "trigger_events", "workspace_files", "vault_scopes", "workspace_docs", "workspace_logs", "run_requests"].map((table) => ({ text: `DELETE FROM ${table} WHERE tenant = $1 AND workspace = $2`, values: [tenant, workspace] })),
         { fence: held.getStore() },
       );
     },
     workspaceMove(tenant, from, to) {
       if (routed) moveRouting(tenant, from, to);
-      moveRows(["run_records", "run_step_state", "trigger_events", "vault_scopes", "workspace_docs", "workspace_logs"], tenant, from, to);
+      moveRows(["run_records", "run_step_state", "trigger_events", "vault_scopes", "workspace_docs", "workspace_logs", "run_requests"], tenant, from, to);
     },
     fileMove(tenant, from, to) {
       moveRows(["workspace_files"], tenant, from, to);
@@ -616,7 +637,7 @@ export async function deleteTenantRecords(tenant: string): Promise<number> {
   const { ormRequired } = await import("./db.ts");
   const { sql } = await import("drizzle-orm");
   let n = 0;
-  for (const table of ["run_step_state", "run_records", "trigger_events", "workspace_files", "vault_scopes", "workspace_docs", "workspace_logs"]) {
+  for (const table of ["run_step_state", "run_records", "trigger_events", "workspace_files", "vault_scopes", "workspace_docs", "workspace_logs", "run_requests"]) {
     const r = await ormRequired().execute(sql`DELETE FROM ${sql.raw(table)} WHERE tenant = ${tenant}`);
     n += r.rowCount ?? 0;
   }
