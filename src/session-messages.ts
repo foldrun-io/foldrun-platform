@@ -29,7 +29,7 @@
 
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
-import { db, withDirectClient } from "./db.ts";
+import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 
@@ -361,18 +361,19 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
     await during?.();
     return;
   }
-  // A direct connection: a session lock is held across the delete and `during`,
-  // which a transaction pooler would not keep on one connection.
-  await withDirectClient(async (c) => {
-    const key = projectLock(tenant, workspace);
-    await c.query(`SELECT pg_advisory_lock(hashtextextended($1, 0))`, [key]);
-    try {
-      await c.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+  // A session lock held across the delete and `during` (on the process's one lock connection, FOL-478), in
+  // the same 64-bit key space as the transaction lock the other writers of the project take. The DELETE runs
+  // on the lock's own connection, never a pooled one: a sender holds a pooled connection while it waits for
+  // this lock, so waiting for the pool while holding it could deadlock. Committed before `during` runs.
+  await withNamedLock(
+    projectLock(tenant, workspace),
+    async (lock) => {
+      await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       await during?.();
-    } finally {
-      await c.query(`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, [key]).catch(() => {});
-    }
-  });
+    },
+    10 * 60_000,
+    { wide: true },
+  );
 }
 
 /** An account was deleted. */
