@@ -17,6 +17,7 @@
 //     cap protects; the account cap is per pod too, so N pods allow N times
 //     it — still bounded, and nothing to lose when Redis is down.
 //   - web_browse goes straight through: its job queue has its own limits.
+//   - foldrun_extract is held like web_fetch (it downloads a file).
 
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import type { ToolRunners } from "./server-tools.ts";
@@ -233,6 +234,9 @@ export function withToolLimits(tenant: string, runners: ToolRunners, opts: { lim
     search: (q, ctx) => held("search", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.search(q, ctx)),
     fetchPage: (url, o) => held("fetch", o.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.fetchPage(url, o)),
     ...(runners.browse ? { browse: runners.browse.bind(runners) } : {}),
+    // foldrun_extract downloads a file as web_fetch does: held to the same caps,
+    // for the whole call (its reading is held again by the account's extraction places).
+    ...(runners.extract ? { extract: (input: Parameters<NonNullable<ToolRunners["extract"]>>[0], ctx: Parameters<NonNullable<ToolRunners["extract"]>>[1]) => held("extract", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.extract!(input, ctx)) } : {}),
   };
 }
 

@@ -1839,6 +1839,21 @@ export const mediaReads = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
     startedAt: timestamp("started_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
+    // foldrun_extract (FOL-519): the options the worker reads the file with
+    // (null: its defaults, as for a gateway call's attached files) …
+    lang: text("lang"),
+    ocr: text("ocr"),
+    // … and what it found: the extraction's refusal (its code and HTTP
+    // status), or the parser's facts beside the text. Null from a worker
+    // older than these columns.
+    errorCode: text("error_code"),
+    errorStatus: integer("error_status"),
+    kind: text("kind"),
+    format: text("format"),
+    pages: integer("pages"),
+    seconds: doublePrecision("seconds"),
+    truncated: boolean("truncated"),
+    warnings: jsonb("warnings"),
   },
   (t) => [index("media_reads_state_idx").on(t.state, t.createdAt), index("media_reads_tenant_idx").on(t.tenant, t.state)],
 );

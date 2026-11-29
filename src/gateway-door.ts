@@ -54,7 +54,7 @@ import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECOND
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
 
@@ -960,6 +960,9 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     fetchPage: (url, opts) => priced("web_fetch", () => inner.fetchPage(url, opts), { error: "unavailable" as const }),
     // Charged only when the page came back (a cut-off or failed browse is free).
     ...(browse ? { browse: (input, ctx) => priced("web_browse", () => browse(input, ctx), { error: "unavailable" as const }) } : {}),
+    // foldrun_extract (FOL-519) is not charged, as /v1/extract is not (the
+    // console's extract prices are charged: false); priced when /v1/extract is.
+    ...(inner.extract ? { extract: inner.extract.bind(inner) } : {}),
   };
 }
 
@@ -1035,7 +1038,7 @@ class CaptureResponse extends Writable {
 
 /** What a request's earlier turns hold that only Anthropic could read. */
 const hasServerBlocks = (json: Record<string, unknown>) =>
-  Array.isArray(json.messages) && (json.messages as { content?: unknown }[]).some((m) => Array.isArray(m?.content) && (m.content as { type?: unknown }[]).some((b) => b?.type === "server_tool_use" || b?.type === "web_search_tool_result" || b?.type === "web_fetch_tool_result"));
+  Array.isArray(json.messages) && (json.messages as { content?: unknown }[]).some((m) => Array.isArray(m?.content) && (m.content as { type?: unknown }[]).some((b) => b?.type === "server_tool_use" || RESULT_TYPES.has(String(b?.type))));
 
 /**
  * One model call, after the caller is known — with Anthropic's server tools
@@ -1291,7 +1294,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   let payer: { who: CallWho; provider: SupplyProviderName } | null = null;
   // web_browse is a no-run job with its own grant, so a step's own model
   // calls (through its lease, network-held) never get it (Codex): only the
-  // step's own tools reach the web for it, under its network: list.
+  // step's own tools reach the web for it, under its network: list. Nor
+  // foldrun_extract: a step reads files with its own extract tool (the
+  // egress proxy's /text door, its lease's place and network: list).
   const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
   const runners = pricedRunners(opts.fromLease ? { search: base.search, fetchPage: base.fetchPage } : base, () => payer);
   // foldrun_debate and foldrun_review (FOL-416, FOL-417): one call to a
@@ -1315,9 +1320,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for (const k of ["request-id", "x-request-id"]) if (h[k]) out[k] = h[k]!;
     return out;
   };
-  const log = (ran: { search: number; fetch: number; browse?: number; debate?: number; review?: number }, vias: string[], stream: boolean) => {
+  const log = (ran: Ran, vias: string[], stream: boolean) => {
     // One line per kind, in the fields the ops log keeps (core ops-log FIELDS).
-    for (const kind of ["search", "fetch", "browse", "debate", "review"] as const) {
+    for (const kind of Object.keys(ran) as (keyof Ran)[]) {
       if (ran[kind]) opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind, count: ran[kind], provider: vias.join("-") || undefined, streaming: stream });
     }
   };
