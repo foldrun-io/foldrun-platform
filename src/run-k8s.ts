@@ -1031,6 +1031,102 @@ export function stageInArgs(staging: string, ns: string, name: string): { create
 }
 
 /**
+ * The copy-back as one tar out of the pod: `tar c --hard-dereference` there,
+ * unpacked on this host (copyOutOfPod). kubectl cp ran the same tar but its
+ * unpack ignores a tar hard-link entry (typeflag '1', size 0), so a file
+ * published by link inside /workspace — a .tmp then link(), an npm or pnpm
+ * cache, git objects — came back as one whole name and EMPTY others, and the
+ * step's change was taken with the empty ones (FOL-577). --hard-dereference
+ * writes every name of an inode as a regular file with its content, which is
+ * what `docker cp` gives the Docker tier.
+ */
+export function packArgs(ns: string, name: string): string[] {
+  return ["exec", "-n", ns, name, "--", "tar", "-cf", "-", "--hard-dereference", "-C", "/workspace", "."];
+}
+
+/**
+ * Run the pack exec and unpack its stream into `dest` with this host's tar,
+ * as stageIn does the other way. Keeps kubectl cp's symlink rule: a link whose
+ * target resolves outside `dest` is dropped, the rest are kept. Settles only
+ * when both processes closed, so a pack that died mid-stream is a failure even
+ * when the unpack read a clean EOF; the pod's stderr leads the message.
+ */
+export function copyOutOfPod(
+  packArgv: string[],
+  dest: string,
+  timeoutMs = 300_000,
+): Promise<{ status: number | null; out: string }> {
+  return new Promise((resolve) => {
+    const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
+    streams.add(src);
+    streams.add(sink);
+    let srcErr = "";
+    let sinkErr = "";
+    let srcStatus: number | null | undefined;
+    let sinkStatus: number | null | undefined;
+    let settled = false;
+    const finish = () => {
+      if (settled || srcStatus === undefined || sinkStatus === undefined) return;
+      settled = true;
+      clearTimeout(timer);
+      streams.delete(src);
+      streams.delete(sink);
+      const status = srcStatus !== 0 ? srcStatus : sinkStatus;
+      if (status === 0) dropEscapingLinks(dest);
+      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : "") });
+    };
+    const timer = setTimeout(() => {
+      srcErr += `\ncopy-out gave no answer in ${Math.round(timeoutMs / 1000)}s`;
+      src.kill("SIGKILL");
+      sink.kill("SIGKILL");
+    }, timeoutMs);
+    src.stderr.on("data", (c: Buffer) => (srcErr += c.toString()));
+    sink.stderr.on("data", (c: Buffer) => (sinkErr += c.toString()));
+    sink.stdout.resume();
+    src.stdout.pipe(sink.stdin);
+    // tar gone while the pod still writes: its EPIPE only stops the pack.
+    sink.stdin.on("error", () => src.kill("SIGKILL"));
+    src.on("error", (e) => {
+      srcErr += String(e);
+      if (srcStatus === undefined) srcStatus = null;
+      sink.kill("SIGKILL");
+      finish();
+    });
+    src.on("close", (s) => {
+      if (srcStatus === undefined) srcStatus = s;
+      finish();
+    });
+    sink.on("error", (e) => {
+      sinkErr += String(e);
+      if (sinkStatus === undefined) sinkStatus = null;
+      src.kill("SIGKILL");
+      finish();
+    });
+    sink.on("close", (s) => {
+      if (sinkStatus === undefined) sinkStatus = s;
+      if (s !== 0) src.kill("SIGKILL");
+      finish();
+    });
+  });
+}
+
+/** kubectl cp's symlink rule: a link resolving outside the copy-back folder is not kept. */
+function dropEscapingLinks(root: string): void {
+  const base = path.resolve(root);
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = path.resolve(dir, fs.readlinkSync(abs));
+        if (target !== base && !target.startsWith(base + path.sep)) fs.rmSync(abs, { force: true });
+      } else if (entry.isDirectory()) walk(abs);
+    }
+  };
+  walk(base);
+}
+
+/**
  * Stage a step in with one exec instead of six copies: `tar c` on this host,
  * piped to a single `kubectl exec -i -- …` that unpacks it in the pod. The
  * bound is ours, as in kc (kubectl's --request-timeout misbehaves in-cluster
@@ -2388,7 +2484,7 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    const back = await kc(["cp", `${ns}/${name}:/workspace/.`, wsOut]);
+    const back = await copyOutOfPod(packArgs(ns, name), wsOut);
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);
