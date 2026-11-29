@@ -640,6 +640,8 @@ function hubWatch(id: string, push: (events: JobEvent[]) => void): () => void {
   // Its own connection — the blocking read must not hold up every other
   // command this process sends — that queues while it connects.
   hub ??= { conn: r.duplicate({ enableOfflineQueue: true, lazyConnect: false }), watches: new Set(), running: false };
+  // The read loop below waits out a Redis that is down; the event itself only needs a listener (cache.ts has one on the shared client).
+  hub.conn.on("error", () => {});
   const h = hub;
   const watch: Watch = { id, cursor: "0", push };
   h.watches.add(watch);

@@ -976,7 +976,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
   });
 }
 
-function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
+export function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -996,6 +996,10 @@ function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ statu
       if (timer) clearTimeout(timer);
       resolve({ status, out });
     });
+    // kubectl gone before it read its input (killed at the deadline, or it
+    // refused the call) is EPIPE here: the call fails through "close" above,
+    // and with no listener the error would end the process (FOL-575).
+    child.stdin.on("error", () => {});
     if (input) child.stdin.end(input);
     else child.stdin.end();
   });

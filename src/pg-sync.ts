@@ -114,6 +114,8 @@ const { parentPort, workerData, Worker } = require("node:worker_threads");
 const { Pool } = require(workerData.pg);
 const pool = new Pool({ ...workerData.config, max: workerData.max, idleTimeoutMillis: 30000 });
 pool.on("error", () => {});
+// A client lent out has no pool listener (pg-pool drops it at checkout): its own, or a reset connection ends this thread (FOL-575).
+pool.on("connect", (client) => client.on("error", () => {}));
 const { port, flag, live } = workerData;
 const slot = new Int32Array(flag);
 // The backend running this thread's current call: [pid, backend start in µs], 0 when none.

@@ -349,6 +349,9 @@ export function kc(args: string[], input?: string): Promise<{ status: number | n
     child.stderr.on("data", (d) => (err += d));
     child.on("close", (status) => resolve({ status, out, err }));
     child.on("error", (e) => resolve({ status: null, out: "", err: String(e) }));
+    // kubectl gone before it read its input is EPIPE here; "close" reports the
+    // call as failed, and an error with no listener would end the process (FOL-575).
+    child.stdin.on("error", () => {});
     if (input !== undefined) child.stdin.write(input);
     child.stdin.end();
   });
