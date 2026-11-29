@@ -77,7 +77,9 @@ import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
 import { resolveRunPath } from "../../foldrun-core/src/script-tools.ts";
 import { snapshotEntries } from "./snapshots.ts";
 import { restoreRuntime, runtimeStoreOn, saveRuntime, type RestoreState } from "./runtime-archives.ts";
-import { makeSnapshotPatch, placeSnapshotPatch } from "./snapshot-patch.ts";
+import { clearSnapshotOutputs, keepSnapshotOutputs, legacyHandedIn, makeSnapshotPatch, placeSnapshotPatch, sharedOutputsPath, snapshotKey, SNAPSHOT_REQUIRED } from "./snapshot-patch.ts";
+import { refusalText } from "../../foldrun-core/src/run-output-refusal.ts";
+import type { RefusedOutput } from "../../foldrun-core/src/store.ts";
 import { stageRunInputs } from "../../foldrun-core/src/storage.ts";
 import { INPUTS_DIR, stagedLine } from "../../foldrun-core/src/run-inputs.ts";
 import { textBesideInputs } from "../../foldrun-core/src/input-text.ts";
@@ -1729,6 +1731,9 @@ async function runStepInK8sOnce(
     const jobIn = path.join(staging, "opt", "runner", "job");
     if (!resuming) {
     fs.mkdirSync(jobIn, { recursive: true });
+    // A snapshot step's fresh attempt: whatever an earlier attempt kept for it goes first (FOL-496).
+    const clearKey = snapshotKey(args);
+    if (clearKey) await clearSnapshotOutputs(args.workspaceRoot, args.tenant!, args.runId!, clearKey);
     // Which revisions this step starts from, recorded BEFORE the folder is read
     // (FOL-126 fixes): a save landing meanwhile then reads as a change since.
     if (args.tenant) {
@@ -1737,12 +1742,14 @@ async function runStepInK8sOnce(
     }
     // From the revision head when `revisions.read` is on and the head can
     // give every blob; otherwise the folder (stage-from-head.ts).
-    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, isPlatformPath) : false;
+    // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
+    const skipStaged = args.snapshot ? (rel: string) => isPlatformPath(rel) || sharedOutputsPath(rel) : isPlatformPath;
+    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
       fs.cpSync(args.workspaceRoot, wsIn, {
         recursive: true,
         preserveTimestamps: true,
-        filter: (src) => !isPlatformPath(path.relative(args.workspaceRoot, src)),
+        filter: (src) => !skipStaged(path.relative(args.workspaceRoot, src)),
       });
     }
     // A test run: what its earlier steps wrote, over the real files, before
@@ -2382,12 +2389,37 @@ async function runStepInK8sOnce(
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);
       args.emit(line.ok ? "info" : "error", line.text);
-
+    }
+    // FOL-496: a snapshot step's outputs (its patch) are archived for its own
+    // run, under their own name, here — before the pod is let go, so a driver
+    // that stops after this has nothing to lose — and never copied into the
+    // project's shared agents/<agent>/outputs/: two cloud jobs of one agent
+    // wrote one folder there, and each run archived the other's patch. The
+    // step gives the project nothing else back.
+    const ownKey = snapshotKey(args);
+    let outputsLost: string | null = null;
+    let outputsRefused: RefusedOutput[] = [];
+    if (ownKey && back.status === 0) {
+      try {
+        outputsRefused = (await keepSnapshotOutputs(wsOut, args.input.agentRel, args.workspaceRoot, args.tenant!, args.runId!, ownKey, legacyHandedIn(resuming, baseline, args.input.agentRel))).refused;
+        // Each is noted on the run when it ends (noteRefused); the patch
+        // itself not kept is the step's work lost.
+        const vital = outputsRefused.find((r) => (SNAPSHOT_REQUIRED as readonly string[]).includes(r.path));
+        if (vital) outputsLost = `the step's patch could not be kept: ${refusalText(vital)}`;
+      } catch (err) {
+        outputsLost = `the step's outputs (its patch) could not be kept: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } else if (ownKey) {
+      outputsLost = args.stopRequested?.() ? null : "the step's outputs (its patch) could not be copied out of the sandbox";
     }
     let applied: string[] = [];
     const refused: RefusedPath[] = [];
     const kept: RefusedPath[] = [];
-    if (back.status === 0) {
+    if (ownKey && back.status === 0) {
+      // What the pod was handed is forgotten after the ack, below: a driver
+      // that dies before it re-attaches with it, and keeps the outputs again
+      // whole (not only the patch, as for a pod it knows nothing about).
+    } else if (back.status === 0) {
       applied = applyContainerChanges(args.workspaceRoot, wsOut, baseline, (m) => args.emit("error", m), args.divert, {
         handedBack: args.handedBack?.(),
         onRefused: (r) => refused.push(r),
@@ -2418,7 +2450,9 @@ async function runStepInK8sOnce(
     if (runtimeState && args.tenant && !args.stopRequested?.()) {
       for (const line of await saveRuntime({ tenant: args.tenant, spec: args.input.runtime, state: runtimeState, place: { ns, pod: name } })) args.emit("info", line);
     }
-    await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"]);
+    const acked = (await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"])).status === 0;
+    // Not let go: a driver may still re-attach, and needs the record.
+    if (ownKey && back.status === 0 && acked) await dropHandedIn(args.workspaceRoot, args.runId!, name, args.tenant);
 
     // After the ack: the pod is held live for the copy-out, so the copy-out
     // is rented time like everything else.
@@ -2436,7 +2470,10 @@ async function runStepInK8sOnce(
       ...(!resuming && Object.keys(phases).length ? { phases, origin: begin } : {}),
     };
     args.emit("info", timingLine(timing));
-    return { ...outcome, timing, applied, ...(refused.length ? { refused } : {}), ...(ran ? { image: ran } : {}) };
+    // A snapshot step whose patch was lost did not do its job, whatever the agent said.
+    if (outputsLost) args.emit("error", outputsLost);
+    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
+    return { ...settledOutcome, timing, applied, ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once
