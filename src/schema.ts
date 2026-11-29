@@ -1884,3 +1884,37 @@ export const runRequests = pgTable(
   },
   (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.request] }), index("run_requests_created_idx").on(t.createdAt)],
 );
+
+
+/** One model call through the gateway, as counts and words (FOL-581): what an
+ *  account's own Diagnostics page and `foldrun usage --calls` read, so a bug
+ *  like "the client opens a window per step" shows as parallel tool calls.
+ *  NEVER a prompt, a reply, a tool's input, a URL or a result (gateway-observe.ts).
+ *  Written in batches by the pod (gateway-calls.ts); pruned after
+ *  GATEWAY_CALLS_KEEP_DAYS; deleted with the account. */
+export const gatewayCalls = pgTable(
+  "gateway_calls",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().default(now()),
+    key: text("key"),
+    client: text("client").notNull(),
+    clientVersion: text("client_version"),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    status: integer("status").notNull(),
+    ms: integer("ms").notNull(),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    tools: integer("tools").notNull().default(0),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    parallelCalls: integer("parallel_calls").notNull().default(0),
+    repeatedCalls: integer("repeated_calls").notNull().default(0),
+    toolErrors: integer("tool_errors").notNull().default(0),
+    stopReason: text("stop_reason"),
+    /** Tool calls by family, e.g. {"browser":3}: closed words only. */
+    families: jsonb("families"),
+  },
+  (t) => [index("gateway_calls_tenant_at_idx").on(t.tenant, t.at), index("gateway_calls_at_idx").on(t.at)],
+);

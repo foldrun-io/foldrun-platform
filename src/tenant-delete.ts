@@ -38,6 +38,7 @@ import { deleteTenantDeliveries } from "./webhook-deliveries.ts";
 import { deleteTenantPreferences } from "./email-preferences.ts";
 import { deleteTenantFlags } from "./flags.ts";
 import { deleteApiUsageFor } from "./api-usage.ts";
+import { deleteGatewayCallsFor } from "./gateway-calls.ts";
 import { deleteTenantInvites } from "./invites.ts";
 import { deleteTenantA2aTasks } from "./a2a-tasks.ts";
 import { deleteTenantSessionMessages } from "./session-messages.ts";
@@ -167,6 +168,7 @@ export async function deleteTenant(
   await deleteTenantPreferences(tenant).catch(() => {});
   await deleteTenantFlags(tenant).catch(() => {});
   await deleteApiUsageFor(tenant).catch(() => {});
+  await deleteGatewayCallsFor(tenant).catch(() => {});
   // The text extracted from its files, and its extraction jobs (extract.ts).
   await deleteTenantExtracts(tenant).catch(() => {});
   // Its images and PDFs from gateway calls, waiting or read (media-reads.ts).

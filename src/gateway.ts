@@ -23,6 +23,7 @@ import { pathToFileURL } from "node:url";
 import { boot } from "./boot.ts";
 import { databaseEnabled } from "./db.ts";
 import { gatewayMetricsText } from "./gateway-observe.ts";
+import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./gateway-calls.ts";
 import { startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
@@ -72,6 +73,8 @@ async function main(): Promise<void> {
     await boot("gateway");
     const { port } = await startGatewayDoor();
     ready = true;
+    setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS).unref();
+    setInterval(() => void pruneGatewayCalls().catch(() => {}), 3_600_000).unref();
     opsLog("info", "gateway.ready", { port });
   } catch (err) {
     opsError("gateway.boot_failed", err);
@@ -82,6 +85,7 @@ async function main(): Promise<void> {
     draining = true;
     opsLog("info", "gateway.draining", { signal: "SIGTERM", secs: Math.round(DRAIN_MS / 1000) });
     const clean = await stopGatewayDoor(DRAIN_MS);
+    await flushGatewayCalls().catch(() => {});
     opsLog("info", "gateway.exiting", { outcome: clean ? "drained" : "deadline" });
     health.close();
     process.exit(0);
