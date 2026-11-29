@@ -38,6 +38,7 @@ import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeCall, reserveCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
  *  USD per million tokens. A cache price left null is one this model's
@@ -980,6 +981,21 @@ export async function holdToolCall(
   };
 }
 
+/**
+ * FOL-508: a Messages or token-count call on pooled supply that names state
+ * kept on the provider's side, or whose body cannot be read as a JSON object
+ * (it is not sent on for the provider to read its own way). Null when the
+ * call is none of the Anthropic-shaped message routes or is clean.
+ */
+export function bodyStateRefusal(provider: SupplyProviderName, pathname: string, body: Buffer | null): Refusal | null {
+  if (SUPPLY_PROVIDERS[provider].format !== "anthropic") return null;
+  if (!pathname.endsWith("/v1/messages") && !pathname.endsWith("/v1/messages/count_tokens")) return null;
+  const json = jsonObject(body);
+  if (!json) return { status: 400, message: "the request body is not a JSON object", code: PROVIDER_STATE_CODE };
+  const ref = providerStateRef(json, "pooled");
+  return ref ? { status: 400, message: providerStateMessage(ref), code: PROVIDER_STATE_CODE } : null;
+}
+
 export async function admitCall(
   who: CallWho,
   provider: SupplyProviderName,
@@ -996,6 +1012,13 @@ export async function admitCall(
   const p = SUPPLY_PROVIDERS[provider];
   const rule = fixed ? "metered" : routeRule(p, method, pathname);
   if (!rule) return { refuse: { status: 403, message: `foldrun's models: ${method} ${pathname} is not a ${provider} model route` } };
+  // FOL-508: a call on the platform's key is pooled supply — nothing kept on
+  // the provider's side, on the free route too (a token count reaches the
+  // provider as well; readCall below runs on the metered one only).
+  if (!fixed) {
+    const stateRefusal = bodyStateRefusal(provider, pathname, body);
+    if (stateRefusal) return { refuse: stateRefusal };
+  }
   const standing = supplyStanding(who.tenant);
   if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
   const stands = await standingOf(who.tenant, provider);

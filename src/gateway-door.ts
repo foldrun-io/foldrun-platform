@@ -43,6 +43,7 @@ import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
+import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
@@ -880,7 +881,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 export interface ModelCallOptions {
   method: string;
   pathname: string;
-  /** The query as it came ("" or "?…"), sent on unchanged. */
+  /** The query as it came ("" or "?…"): only the route's allowed parameters
+   *  are sent on (FOL-508, gateway-body-checks.ts allowedQuery). */
   search: string;
   /** FOL-168: the end customer, already checked by the caller. */
   customer: string | null;
@@ -1124,8 +1126,25 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   return serveModelCallRouted(req, res, who, opts);
 }
 
+function jsonObjectOf(body: Buffer): Record<string, unknown> | null {
+  try {
+    const j = JSON.parse(body.toString("utf8")) as unknown;
+    return j && typeof j === "object" && !Array.isArray(j) ? (j as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
-  if (opts.body || opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
+  if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
+  if (opts.body) {
+    // Already read by the caller: checked here too (FOL-508), whatever
+    // credential it goes out on. A body that is not a JSON object is the
+    // route's own 400 below.
+    const ref = providerStateRef(jsonObjectOf(opts.body) ?? {}, "pooled");
+    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
+    return serveModelCallOnce(req, res, who, opts);
+  }
   const body = await readBody(req);
   if (body === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
   let json: Record<string, unknown> | null = null;
@@ -1136,6 +1155,13 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     // not JSON: the call below answers it as it always has
   }
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
+  // FOL-508: nothing kept on the provider's side (a container, a file id, MCP
+  // servers, an earlier message's id), before a hold, a tool or a send. Every
+  // credential this door sends on is pooled — the platform's key, a login of
+  // the pool or the install, the operator's — so every call here is checked;
+  // a caller's own key never comes through the door (see gateway-body-checks.ts).
+  const stateRef = providerStateRef(json, "pooled");
+  if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
   let configs: ServerToolConfig[] | null;
   try {
     configs = serverToolsOf(json);
@@ -1703,12 +1729,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
 
   const host = supplyHostOf(provider);
   // https always; plain http only where a test allows it (supplySchemeOk).
-  // The route was checked on the path alone; its query goes on as it came
-  // (Codex review: /v1/models?after_id=… pages).
+  // The route was checked on the path alone; its query goes on kept to the
+  // route's allowed parameters (Codex review: /v1/models?after_id=… pages).
   // The model list kept to what can be called (below) is asked for whole, so
   // no page of it comes back empty to a paging SDK, which stops there (Codex).
   const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && who.grant.credential !== "login" && !(opts.operatorRun && operator && !opts.operatorMetered);
-  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced ? wholeListQuery(opts.search) : opts.search}`;
+  // FOL-508: only the route's documented parameters go on; the rest are dropped.
+  const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
+  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced ? wholeListQuery(search) : search}`;
   let target = onLogin ? onLogin.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -2011,7 +2039,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     clearTimeout(idle);
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
     const offered = offeredProviders();
-    const listed = pricedModels(got, opts.search, (id) => {
+    const listed = pricedModels(got, search, (id) => {
       const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), who.grant.models), opts.fromLease?.provider);
       if ("error" in routed || !routed.body) return false;
       const model = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;

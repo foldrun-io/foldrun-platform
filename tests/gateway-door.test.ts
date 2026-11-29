@@ -1274,6 +1274,23 @@ test("a GPT model: Claude Code's request becomes a Responses request, its stream
   });
 });
 
+test("FOL-508: a call translated for OpenAI or Gemini carries none of Anthropic's query parameters", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_q", { id: "kq" });
+  await withDoor({}, table, async ({ url, up }) => {
+    for (const [model, path] of [["openai/gpt-x", "/v1/responses"], ["gemini-x", "/v1beta/openai/chat/completions"]] as const) {
+      const res = await fetch(`${url}/v1/messages?beta=true&foo=1`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_q" },
+        body: JSON.stringify({ model, max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(res.status, 200, model);
+      await res.text();
+      assert.equal(up.seen.at(-1)!.path, path, `${model}: no query`);
+    }
+  });
+});
+
 test("a Gemini model: Chat Completions with its usage asked for, translated back, metered", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_gem", { id: "kgem" });
