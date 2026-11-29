@@ -69,8 +69,26 @@ export function directConnectionConfig(): ClientConfig {
   return configOf(process.env.FOLDRUN_DATABASE_DIRECT_URL || process.env.FOLDRUN_DATABASE_URL!);
 }
 
+/** FOLDRUN_DATABASE_REQUIRE_VERIFIED=1 (FOL-478, owner 29 Nov 2026): every database URL of this process must say
+ *  sslmode=verify-full, or the connection is refused. Off unless set. Production sets it, so a URL edited to
+ *  `require` (encrypts, trusts whatever answers) stops the process instead of quietly dropping the check. */
+function requireVerified(): boolean {
+  return /^(1|true|yes)$/i.test(process.env.FOLDRUN_DATABASE_REQUIRE_VERIFIED ?? "");
+}
+
+/** Boot-time check of the rule above for both URLs, so a bad URL fails at start, not at the first query. A
+ *  no-op without the flag or without a database. Names the host and the mode, never the URL. */
+export function assertDatabaseTlsVerified(): void {
+  if (!databaseEnabled() || !requireVerified()) return;
+  connectionConfig();
+  directConnectionConfig();
+}
+
 function configOf(raw: string): ClientConfig {
   const url = new URL(raw);
+  if (requireVerified() && url.searchParams.get("sslmode") !== "verify-full") {
+    throw new Error(`FOLDRUN_DATABASE_REQUIRE_VERIFIED is set: the database URL for ${url.hostname} must say sslmode=verify-full (it says ${url.searchParams.get("sslmode") ?? "nothing"})`);
+  }
   return {
     host: url.hostname,
     port: Number(url.port) || 5432,
