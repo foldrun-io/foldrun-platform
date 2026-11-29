@@ -103,3 +103,22 @@ test("a certificate for another host name is refused", async () => {
   const r = await tryConnect("127.0.0.1");
   assert.match(r, /altnames|hostname|IP/i, r);
 });
+
+// FOL-478: the pooled URL names its own CA (the pooler's), the direct one keeps FOLDRUN_DATABASE_CA_FILE (RDS's).
+test("sslrootcert= in the URL is the CA for that URL alone, over FOLDRUN_DATABASE_CA_FILE", async () => {
+  process.env.FOLDRUN_DATABASE_CA_FILE = path.join(dir, "other.pem"); // would refuse this server
+  process.env.FOLDRUN_DATABASE_URL = `${urlFor("localhost")}&sslrootcert=${encodeURIComponent(path.join(dir, "ca.pem"))}`;
+  const ssl = db.connectionConfig().ssl as { ca: string };
+  assert.equal(ssl.ca, fs.readFileSync(path.join(dir, "ca.pem"), "utf8"));
+  const c = new Client({ ...db.connectionConfig(), connectionTimeoutMillis: 3000 });
+  c.on("error", () => {});
+  const r = await c.connect().then(() => "connected", (e: Error) => e.message).finally(() => c.end().catch(() => {}));
+  assert.doesNotMatch(r, /certificate|self.signed|unable to verify|hostname|altnames/i, r);
+  process.env.FOLDRUN_DATABASE_URL = `${urlFor("localhost")}&sslrootcert=${encodeURIComponent(path.join(dir, "missing.pem"))}`;
+  assert.throws(() => db.connectionConfig(), /cannot be read/, "a named file that is not there refuses; no fallback to the env's");
+});
+
+test("sslrootcert= without verify-full is refused, not silently unchecked", () => {
+  process.env.FOLDRUN_DATABASE_URL = `${urlFor("localhost", "require")}&sslrootcert=${encodeURIComponent(path.join(dir, "ca.pem"))}`;
+  assert.throws(() => db.connectionConfig(), /only with sslmode=verify-full/);
+});
