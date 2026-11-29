@@ -130,6 +130,35 @@ test("a holder's query runs on the lock's own connection, and is refused once th
   });
 });
 
+test("lock.query is refused once the lock is let go, and a statement that waits on a row fails alone (5 s), keeping the connection", { skip }, async () => {
+  let kept: import("../src/db.ts").HeldLock | undefined;
+  await db.withNamedLock("fol478-after", async (lock) => { kept = lock; });
+  await assert.rejects(kept!.query("SELECT 1"), /no longer held/);
+
+  const { default: pg } = await import("pg");
+  const other = new pg.Client({ connectionString: url });
+  await other.connect();
+  try {
+    await other.query("CREATE TABLE IF NOT EXISTS fol478_rows (id int primary key)");
+    await other.query("INSERT INTO fol478_rows VALUES (1) ON CONFLICT DO NOTHING");
+    await other.query("BEGIN");
+    await other.query("SELECT * FROM fol478_rows WHERE id = 1 FOR UPDATE");
+    const gen = db.namedLocksForTest();
+    await db.withNamedLock("fol478-slow", async (lock) => {
+      const t = Date.now();
+      await assert.rejects(lock.query("DELETE FROM fol478_rows WHERE id = 1"), /statement timeout|canceling statement/i);
+      assert.ok(Date.now() - t < 9_000, "the server's limit, not the watchdog");
+      assert.equal(db.namedLocksForTest().open, true, "the connection, and every other lock on it, stays");
+      assert.equal((await lock.query("SELECT current_setting('statement_timeout') AS st")).rows[0].st, "5s", "inside its own transaction");
+    }, 20_000);
+    assert.equal(gen.open, true);
+    await other.query("ROLLBACK");
+  } finally {
+    await other.query("DROP TABLE IF EXISTS fol478_rows").catch(() => {});
+    await other.end();
+  }
+});
+
 test("a lock taken past the caller's wait is not entered, and is let go", { skip }, async () => {
   const { default: pg } = await import("pg");
   const other = new pg.Client({ connectionString: url });

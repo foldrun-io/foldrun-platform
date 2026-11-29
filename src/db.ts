@@ -128,7 +128,8 @@ export async function withNamedLock<T>(
     let gen = -1;
     for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
       const { client, gen: g } = await lockClient();
-      const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name]);
+      // Not sent at all once the caller's wait is over (it may have waited in line behind other locks' statements).
+      const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name], { notAfter: deadline, late: () => lockTimeout(name, waitMs) });
       if (r.rows[0]?.ok) {
         gen = g;
         break;
@@ -155,9 +156,12 @@ export async function withNamedLock<T>(
       if (Date.now() > deadline) throw lockTimeout(name, waitMs);
       return await fn({
         query: (text, values = []) => {
+          if (unlocked) return Promise.reject(new Error(`the lock ${name} is no longer held`));
           const c = st.client;
           if (!c || st.gen !== gen) return Promise.reject(new Error(`the lock ${name} was lost with its connection`));
-          return lockQuery(c, text, values);
+          // Bounded on the server below the connection's 10 s watchdog: a statement that waits on a row fails
+          // alone, never takes the connection — and every other lock on it — down with it.
+          return lockQuery(c, text, values, { serverTimeoutMs: 5_000 });
         },
       });
     } finally {
@@ -253,13 +257,34 @@ async function lockClient(): Promise<{ client: Client; gen: number }> {
 
 /** One statement on the lock connection, in line, bounded from when it is sent: a connection that stops
  *  answering for 10 s is thrown away (and every lock on it with it, logged). */
-function lockQuery(c: Client, text: string, values: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }> {
+function lockQuery(
+  c: Client,
+  text: string,
+  values: unknown[],
+  opts: { notAfter?: number; late?: () => Error; serverTimeoutMs?: number } = {},
+): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }> {
   const st = lockState();
+  // In a transaction with SET LOCAL: the server's own limit, gone at COMMIT; one entry in the line, so no
+  // other statement on this connection runs inside it.
+  const send = async () => {
+    if (!opts.serverTimeoutMs) return c.query(text, values);
+    await c.query("BEGIN");
+    try {
+      await c.query(`SET LOCAL statement_timeout = ${Math.round(opts.serverTimeoutMs)}`);
+      const r = await c.query(text, values);
+      await c.query("COMMIT");
+      return r;
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  };
   const run = async () => {
+    if (opts.notAfter !== undefined && Date.now() > opts.notAfter) throw opts.late?.() ?? new Error("too late to send");
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        c.query(text, values),
+        send(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             const err = new Error("the database did not answer the lock connection within 10 s");
