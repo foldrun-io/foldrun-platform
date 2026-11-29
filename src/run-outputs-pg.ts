@@ -61,12 +61,14 @@ export function pgRunOutputStore(pool: () => Pool | null = db): RunOutputStore {
       const r = await p().query<Row>(`SELECT * FROM run_outputs WHERE tenant=$1 AND workspace=$2 AND run_id=$3 ORDER BY agent`, [tenant, workspace, runId]);
       return r.rows.map(rowOf);
     },
-    async drop({ tenant, workspace, runId }) {
+    async drop({ tenant, workspace, runId, agent }) {
+      if (agent !== undefined && (workspace === undefined || runId === undefined)) throw new Error("dropping one agent's outputs needs its workspace and run");
       const c = await p().connect();
       try {
         await c.query("BEGIN");
-        const where = workspace === undefined ? `tenant=$1` : runId === undefined ? `tenant=$1 AND workspace=$2` : `tenant=$1 AND workspace=$2 AND run_id=$3`;
-        const args = workspace === undefined ? [tenant] : runId === undefined ? [tenant, workspace] : [tenant, workspace, runId];
+        // One agent's record of one run (FOL-496: a snapshot step's fresh attempt), one run, one workspace, or the account.
+        const where = workspace === undefined ? `tenant=$1` : runId === undefined ? `tenant=$1 AND workspace=$2` : agent === undefined ? `tenant=$1 AND workspace=$2 AND run_id=$3` : `tenant=$1 AND workspace=$2 AND run_id=$3 AND agent=$4`;
+        const args = workspace === undefined ? [tenant] : runId === undefined ? [tenant, workspace] : agent === undefined ? [tenant, workspace, runId] : [tenant, workspace, runId, agent];
         const gone = (await c.query<Row>(`DELETE FROM run_outputs WHERE ${where} RETURNING *`, args)).rows.map(rowOf);
         // The pins go with the rows: a run's holder is its (run, agent, manifest).
         for (let i = 0; i < gone.length; i += 500) {

@@ -859,6 +859,9 @@ export async function rerunFrom(
       carriedFrom: undefined,
       // Its jobs were that run's; this run's are its own.
       delegations: undefined,
+      // What that run's store would not keep is that run's (FOL-496).
+      outputsRefused: undefined,
+      outputsRefusedCount: undefined,
       // FOL-162: a re-run of a conversation turn reads the conversation at
       // the first step it runs — from step 1 that is the step the task
       // reaches; from a later one, the history would otherwise reach no

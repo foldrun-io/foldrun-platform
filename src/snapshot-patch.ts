@@ -20,6 +20,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { packSnapshot } from "../../foldrun-core/src/snapshot-archive.ts";
 import { snapshotEntries } from "./snapshots.ts";
+import { archiveRunOutputs, dropRunAgentOutputs, runOutputsVolumeDir } from "../../foldrun-core/src/run-outputs.ts";
+import { allowedBack } from "../../foldrun-core/src/run-container.ts";
+import type { RefusedOutput } from "../../foldrun-core/src/store.ts";
 
 type Kc = (args: string[], input?: string, timeoutMs?: number) => Promise<{ status: number | null; out: string }>;
 
@@ -115,6 +118,119 @@ export function parseNameStatus(raw: Buffer): PatchSummary {
     else out.modified.push(file);
   }
   return out;
+}
+
+/** The name a snapshot step's outputs are archived under in its run — the
+ *  agent's (a snapshot run is one step) — or null when the step has none to
+ *  keep for itself (not a snapshot step, or no run or account). */
+export function snapshotKey(args: { snapshot?: { id: string }; runId?: string; tenant?: string; input: { agentRel: string } }): string | null {
+  if (!args.snapshot || !args.runId || !args.tenant) return null;
+  return path.basename(args.input.agentRel);
+}
+
+/**
+ * What keepSnapshotOutputs should filter a step's outputs by: nothing for a
+ * fresh pod, or one staged since FOL-496 (it was handed no outputs/, so its
+ * record names none there — and everything in it is this run's); on a
+ * re-attach to an older pod, its record, or null when there is none.
+ */
+export function legacyHandedIn(resuming: unknown, baseline: string | Record<string, string> | undefined, agentRel: string): Record<string, string> | null | undefined {
+  if (!resuming) return undefined;
+  if (typeof baseline !== "object") return null;
+  const under = `${agentRel.replaceAll("\\", "/").replace(/\/$/, "")}/outputs/`;
+  return Object.keys(baseline).some((k) => k.startsWith(under)) ? baseline : undefined;
+}
+
+/** What a snapshot run cannot do without: the patch, and what it says about it. */
+export const SNAPSHOT_REQUIRED = ["snapshot.patch", "snapshot.json"] as const;
+
+/** A snapshot step's fresh attempt starts from no outputs for its name
+ *  (FOL-496): an earlier attempt's patch is never what the run returns when
+ *  this one's is lost. */
+export async function clearSnapshotOutputs(workspaceRoot: string, tenant: string, runId: string, key: string): Promise<void> {
+  await dropRunAgentOutputs(tenant, path.basename(workspaceRoot), workspaceRoot, runId, key);
+}
+
+/** A snapshot step is staged without any agent's outputs/ from the project
+ *  (FOL-496): those are other runs' work, and one left there would ride back
+ *  in this run's outputs as if this step had made it. */
+export function sharedOutputsPath(rel: string): boolean {
+  return /^agents\/[^/]+\/outputs(\/|$)/.test(rel.replaceAll("\\", "/"));
+}
+
+/**
+ * A snapshot step's outputs/ (patch included), copied out of the still-held
+ * pod, archived for its own run under its own name (FOL-496) before the pod
+ * is let go — the store when it is on, else runs/<run>/outputs/<name>/ on the
+ * volume. Never into the project's shared agents/<agent>/outputs/, which every
+ * parallel run of the agent shares (each run then archived another's patch).
+ * What comes back is what the step's copy-back lets back (allowedBack: no
+ * .git, node_modules, secret files, platform paths), regular files and
+ * folders only: a link the agent left is not followed or kept.
+ *
+ * `handedIn`, for a re-attached pod: what it was handed (path → sha256), or
+ * null when that is not known. A pod staged before FOL-496 was handed the
+ * shared outputs/ — another run's files: only what it was not handed is
+ * kept, and with no record only the patch and its summary.
+ */
+export async function keepSnapshotOutputs(
+  wsOut: string,
+  agentRel: string,
+  workspaceRoot: string,
+  tenant: string,
+  runId: string,
+  key: string,
+  handedIn?: Record<string, string> | null,
+): Promise<{ refused: RefusedOutput[] }> {
+  const tmp = fs.mkdtempSync(path.join(path.dirname(wsOut), "kept-outputs-"));
+  try {
+    const base = `${agentRel.replaceAll("\\", "/").replace(/\/$/, "")}/outputs`;
+    const copy = (from: string, dst: string, rel: string) => {
+      for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+        const r = `${rel}/${e.name}`;
+        // A folder is asked as a folder too (".git/", ".secret-files/"): what
+        // it holds would be refused, so it is not made at all.
+        if (!allowedBack(r) || (e.isDirectory() && !allowedBack(`${r}/`))) continue;
+        const s = path.join(from, e.name);
+        const d = path.join(dst, e.name);
+        if (e.isDirectory()) {
+          fs.mkdirSync(d);
+          copy(s, d, r);
+        } else if (e.isFile()) {
+          const vital = rel === base && (SNAPSHOT_REQUIRED as readonly string[]).includes(e.name);
+          // On a re-attach only what the pod was not handed is this run's:
+          // a file it was handed (changed or not) may be another run's, and
+          // the record writes / for a backslash (hashTree), so a path with
+          // one cannot be told apart there: both are left out.
+          if (handedIn !== undefined && !vital && (handedIn === null || r.includes("\\") || Object.hasOwn(handedIn, r))) continue;
+          // A copy, never a read into memory: the store's limits judge the size.
+          fs.copyFileSync(s, d, fs.constants.COPYFILE_EXCL);
+          fs.chmodSync(d, 0o644);
+        }
+      }
+    };
+    const from = path.join(wsOut, agentRel, "outputs");
+    if (fs.existsSync(from) && fs.lstatSync(from).isDirectory() && allowedBack(base)) copy(from, tmp, base);
+    const done = await archiveRunOutputs(tenant, path.basename(workspaceRoot), runId, key, tmp);
+    if (done.where === "store") return { refused: done.refused };
+    // On the volume: copied beside the archive, then put in its place, so a
+    // copy that stops half way is never what a reader sees.
+    const to = runOutputsVolumeDir(workspaceRoot, runId, key);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    // In the run's folder, not outputs/ (where it would read as an agent's).
+    const next = fs.mkdtempSync(path.join(path.dirname(path.dirname(to)), ".outputs-next-"));
+    try {
+      // tmp holds only the plain files and folders written above.
+      fs.cpSync(tmp, next, { recursive: true });
+      fs.rmSync(to, { recursive: true, force: true });
+      if (fs.readdirSync(next).length) fs.renameSync(next, to);
+    } finally {
+      fs.rmSync(next, { recursive: true, force: true });
+    }
+    return { refused: [] };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 /**
