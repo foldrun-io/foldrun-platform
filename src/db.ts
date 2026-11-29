@@ -264,27 +264,12 @@ function lockQuery(
   opts: { notAfter?: number; late?: () => Error; serverTimeoutMs?: number } = {},
 ): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }> {
   const st = lockState();
-  // In a transaction with SET LOCAL: the server's own limit, gone at COMMIT; one entry in the line, so no
-  // other statement on this connection runs inside it.
-  const send = async () => {
-    if (!opts.serverTimeoutMs) return c.query(text, values);
-    await c.query("BEGIN");
-    try {
-      await c.query(`SET LOCAL statement_timeout = ${Math.round(opts.serverTimeoutMs)}`);
-      const r = await c.query(text, values);
-      await c.query("COMMIT");
-      return r;
-    } catch (err) {
-      await c.query("ROLLBACK").catch(() => {});
-      throw err;
-    }
-  };
-  const run = async () => {
-    if (opts.notAfter !== undefined && Date.now() > opts.notAfter) throw opts.late?.() ?? new Error("too late to send");
+  // Each round trip has its own 10 s watchdog: one that does not answer throws the connection away.
+  const timed = async (sql: string, vals: unknown[] = []) => {
     let timer: NodeJS.Timeout | undefined;
     try {
       return await Promise.race([
-        send(),
+        c.query(sql, vals),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             const err = new Error("the database did not answer the lock connection within 10 s");
@@ -295,6 +280,23 @@ function lockQuery(
       ]);
     } finally {
       clearTimeout(timer);
+    }
+  };
+  // In a transaction with SET LOCAL: the server's own limit, gone at COMMIT; one entry in the line, so no
+  // other statement on this connection runs inside it. A ROLLBACK that fails leaves the session's state
+  // unknown: the connection is thrown away before the next entry gets it.
+  const run = async () => {
+    if (opts.notAfter !== undefined && Date.now() > opts.notAfter) throw opts.late?.() ?? new Error("too late to send");
+    if (!opts.serverTimeoutMs) return timed(text, values);
+    await timed("BEGIN");
+    try {
+      await timed(`SET LOCAL statement_timeout = ${Math.round(opts.serverTimeoutMs)}`);
+      const r = await timed(text, values);
+      await timed("COMMIT");
+      return r;
+    } catch (err) {
+      await timed("ROLLBACK").catch((e) => loseLockConnection(c, e));
+      throw err;
     }
   };
   const out = st.line.then(run, run);
