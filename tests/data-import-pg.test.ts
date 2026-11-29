@@ -77,7 +77,9 @@ if (!url) {
       const again = await dataImport({ source: src, deps, doImport: true, verify: true, out, tenants: ["acme", "beta"] });
       assert.equal(again.exitCode, 0);
       assert.equal((await deps.revisions.revisions({ tenant: "acme", workspace: "desk" })).length, n, "a rerun adds no revision");
-      assert.deepEqual(again.imported!.results.map((r) => r.status), ["unchanged", "unchanged", "unchanged"]);
+      assert.deepEqual(again.imported!.results.map((r) => `${r.tenant}/${r.workspace}:${r.status}`), ["acme/desk:unchanged", "acme/desk2:unchanged", "acme/@library:unchanged", "beta/old:unchanged"]);
+      // The account shelf (account AGENTS.md + library/) has its own head on Postgres (FOL-517).
+      assert.ok(await deps.revisions.head({ tenant: "acme", workspace: "@library" }), "the account shelf was imported");
       assert.deepEqual(snapshot(src), before, "the source folder is untouched");
       const { pgSyncOne } = await import("../src/pg-sync.ts");
       const held = pgSyncOne("SELECT count(*)::int AS n FROM blob_pins WHERE tenant = $1 AND holder_kind = 'publish'", ["acme"]);
