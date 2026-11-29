@@ -553,6 +553,15 @@ export async function migrate(): Promise<string[]> {
   if (!p) return [];
   const applied: string[] = [];
 
+  // Nothing pending (every boot but a release that ships a migration): one read through the pool, no direct
+  // connection. Before, every replica booting together opened one and queued on the lock below (FOL-478).
+  // A failed read, or no files at all, falls through to the full path, which reports it.
+  const all = [...migrationFiles(), ...hostedMigrationFiles()];
+  if (all.length > 0) {
+    const done = await p.query<{ name: string }>("SELECT name FROM schema_migrations").then((r) => new Set(r.rows.map((x) => x.name)), () => null);
+    if (done && all.every((m) => done.has(m.name))) return applied;
+  }
+
   // A direct connection: the lock below is a session lock held across every
   // migration, which a transaction pooler would hand to someone else.
   await withDirectClient(async (client) => {
