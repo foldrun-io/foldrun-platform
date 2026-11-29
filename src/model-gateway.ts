@@ -1054,7 +1054,8 @@ export async function admitCall(
   // A call an account key's wallet budget pays is held at a true upper
   // bound — every input byte a token — so a close can never take the key
   // past what its owner allowed (Codex review, FOL-208).
-  const walletBound = fixed ? fixed.usd : who.jobLimits?.walletUsd !== undefined ? (read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false)) : estimate;
+  const trueBound = fixed ? fixed.usd : read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false);
+  const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had
   // bought credit behind it. A login's extra usage is the wallet's alone:
@@ -1081,10 +1082,10 @@ export async function admitCall(
   // usage on, or the wallet because no plan stands behind this call.
   const reasonOf = (covered: boolean, finishingRun: boolean, again: PlanCover | null): string =>
     covered ? (finishingRun ? "plan-finishing" : "plan") : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
-  const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover)) =>
+  const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : walletBound, ...(!covered && walletBound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed ? 1 : chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed ? 1 : chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
@@ -1115,8 +1116,14 @@ export async function admitCall(
     }
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
+    // Under a monthly limit the call is checked AND held at its worst case
+    // (FOL-492, owner 29 Nov 2026): held at its estimate, the last call could
+    // close past the limit. Both, or calls at once still pass it (Codex). An
+    // account with no limit keeps the estimate.
+    let bound = walletBound;
     if (subscribed || walletOnly) {
-      const charge = chargeOf(walletBound);
+      if ((await deps.extraUsage(who.tenant))?.capUsd != null) bound = Math.max(walletBound, trueBound);
+      const charge = chargeOf(bound);
       // A wallet-only account's room is also its money, read now against
       // every hold (FOL-385) — except a run the wallet already paid for
       // finishing on the grace above, which only the monthly limit binds.
@@ -1124,7 +1131,7 @@ export async function admitCall(
       const over = await deps.extraUsageRoom(who.tenant, charge, walletOnly ? { wallet: true, finishing: finishingRun, grace: finishingRun && !stands.funded } : undefined);
       if (over) return { refuse: { ...over, message: `foldrun's models: ${over.message}` } };
     }
-    return { held: await reserve(false, reason) };
+    return { held: await reserve(false, reason, bound) };
   };
   const outcome: Outcome = planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
