@@ -156,9 +156,8 @@ async function k8sStep(opts: { cp: "ok" | "fail"; fileCap?: number; handedIn?: R
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
   get) case "$*" in *jsonpath*) printf Running ;; *) echo '{"status":{"phase":"Running"}}' ;; esac ;;
-  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; *"/opt/runner/job/ack"*) ${opts.ackFails ? "exit 1;" : ""} if [ -f "${ws}/runs/run-snap-1/sandbox/foldrun-run-held.json" ]; then echo held > "${dir}/ack-saw"; fi ;; esac ;;
+  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; *"tar -cf -"*) ${opts.cp === "ok" ? `tar -cf - -C "${pod}" .` : `echo "error: unable to upgrade connection" >&2; exit 1`} ;; *"/opt/runner/job/ack"*) ${opts.ackFails ? "exit 1;" : ""} if [ -f "${ws}/runs/run-snap-1/sandbox/foldrun-run-held.json" ]; then echo held > "${dir}/ack-saw"; fi ;; esac ;;
   logs) case "$2" in -f) exec sleep 30 ;; esac; cat "${dir}/log" ;;
-  cp) ${opts.cp === "ok" ? `case "$2" in *:/workspace/.) cp -R "${pod}/." "$3" ;; *) exit 1 ;; esac` : `echo "error: unable to upgrade connection" >&2; exit 1`} ;;
 esac
 `, { mode: 0o755 });
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_K8S_EXIT_WATCH_MS", "FOLDRUN_K8S_EXIT_GRACE_MS"] as const;
