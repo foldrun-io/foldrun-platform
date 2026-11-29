@@ -77,7 +77,7 @@ function configOf(raw: string): ClientConfig {
     user: decodeURIComponent(url.username) || "foldrun",
     database: url.pathname.replace(/^\//, "") || "foldrun",
     password: process.env.FOLDRUN_DATABASE_PASSWORD || undefined,
-    ssl: sslOf(url.searchParams.get("sslmode"), url.searchParams.get("sslrootcert")),
+    ssl: sslOf(url.searchParams.get("sslmode"), rootcertOf(url)),
   };
 }
 
@@ -87,6 +87,14 @@ function configOf(raw: string): ClientConfig {
  *  missing or unreadable file stops the connection rather than falling back
  *  to trusting anything. A URL that names its own CA file (`sslrootcert=`, libpq's name for it) uses
  *  that one instead (FOL-478): the pooled URL trusts the pooler's CA, the direct one RDS's bundle. */
+/** The URL's own CA file, or null when it names none. Present but empty is a mistake, not "the default". */
+function rootcertOf(url: URL): string | null {
+  if (!url.searchParams.has("sslrootcert")) return null;
+  const file = url.searchParams.get("sslrootcert")!;
+  if (!file) throw new Error("sslrootcert= is empty: name the CA file, or leave the parameter out");
+  return file;
+}
+
 function sslOf(mode: string | null, rootcert: string | null = null): ClientConfig["ssl"] {
   if (mode === "verify-full") {
     const file = rootcert || process.env.FOLDRUN_DATABASE_CA_FILE;
