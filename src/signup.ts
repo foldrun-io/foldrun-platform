@@ -25,10 +25,12 @@
 //              once make one owner.
 //   free       signup.open (FOLDRUN_OPEN_SIGNUP): strangers may open an
 //              account without paying.
-//   paid       signup.paid (hosted only): strangers may open an account by
-//              choosing a plan. Effective only where the hosted business says
-//              payments are ready and its paid flow exists (billing().
-//              signupOffer); until then it admits nobody.
+//   paid       strangers opening an account by choosing a plan. Effective
+//              only where a billing build offers it (billing().signupOffer);
+//              foldrun's hosted platform no longer does (FOL-396: it sold
+//              the old platform plans; a subscription is bought after
+//              signing up), so it admits nobody. Kept for the accounts
+//              already recorded as having come in by it.
 //   invite     a member chose to let this person in: no switch applies.
 //   operator   the hosted operator made the account (foldrun-admin).
 //   link       a sign-up link the platform mailed to this one address
@@ -112,7 +114,7 @@ export function signupModes(i: SignupModeInputs): SignupModes {
   const paidReason = !i.hosted
     ? "paid sign-up is foldrun's hosted platform's"
     : !i.offer
-      ? "this build has no billing"
+      ? "no paid sign-up here — a subscription is bought after signing up"
       : !i.offer.paidConfigured
         ? "paid sign-up is off"
         : i.offer.paidBlocked;

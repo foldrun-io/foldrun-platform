@@ -8,9 +8,7 @@
  *  foldrun-admin's web code reach them; no engine file imports one. */
 export const PRIVATE = new Set([
   "billing-hosted",
-  "plans",
-  "subscriptions",
-  "dunning",
+  "credit-units",
   "stripe-api",
   "stripe-events",
   "stripe-log",
@@ -68,7 +66,6 @@ export const BILLING_TESTS = new Set([
   "billing-details.test.ts",
   "billing-hosted.test.ts",
   "billing-money.test.ts",
-  "dunning.test.ts",
   "ledger-billing.test.ts",
   "model-settle-billing.test.ts",
   "plans.test.ts",

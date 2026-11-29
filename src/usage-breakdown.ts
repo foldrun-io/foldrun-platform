@@ -274,7 +274,10 @@ export async function usageBreakdowns(
     return { size: size as SizeLine["size"], steps: z.steps, hours: r3(hours(z.secs)), vcpu: r3(vcpu), memGiB: r3(memGiB), diskGiB: r3(diskGiB), creditsPerHour: z.secs > 0 ? perHour(vcpu, memGiB, diskGiB) : null };
   });
 
-  const planFee = credits?.plan && credits.plan.feeUsd > 0
+  // A plan fee that bought monthly credits: the old platform plans', gone
+  // (FOL-396). The subscription's price buys an allowance, not credits, and
+  // is on the statement; so this is null, kept for older readers.
+  const planFee = credits?.plan && credits.plan.feeUsd > 0 && credits.plan.creditsPerMonth > 0
     ? { usd: credits.plan.feeUsd, credits: Math.round(credits.plan.feeUsd / creditUsd), label: `${credits.plan.name} plan`, includedCredits: credits.plan.creditsPerMonth }
     : null;
 

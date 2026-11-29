@@ -119,8 +119,6 @@ export interface PricingCatalogue {
   /** The operator-settings version the figures were read at. */
   version: number;
   creditUsd: number;
-  /** The old platform plans that are still sold: none since 27 Nov 2026. */
-  plans: PlanTerms[];
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   contact: { label: string };
@@ -224,12 +222,11 @@ export type Entitlement =
   | {
       kind: "active";
       plan: string;
-      /** subscription: a Starter, Pro or Max plan. legacy: a platform plan
-       *  paid through Stripe before 23 Nov 2026, honoured to its paid-through
-       *  date. wallet: no plan, a prepaid wallet it paid into, paying as it
+      /** subscription: a Starter, Pro or Max plan. wallet: no plan, a
+       *  prepaid wallet it paid into, paying as it
        *  goes by its own switch and monthly limit (FOL-385; `plan` is
        *  "wallet", `paidThrough` null). */
-      source: "subscription" | "legacy" | "wallet";
+      source: "subscription" | "wallet";
       /** The end of the period already paid for. */
       paidThrough: string | null;
       /** Whether it renews at paidThrough. */
@@ -543,7 +540,8 @@ export interface Billing {
    *  anyone now when it cannot (payments not ready, nothing purchasable, the
    *  paid flow not built), and the plans the catalogue marks purchasable,
    *  for the public. Synchronous: settings and the catalogue are in memory.
-   *  Absent (an install without billing): there is no paid sign-up. */
+   *  Absent: there is no paid sign-up — foldrun's hosted build no longer
+   *  offers one (FOL-396, the old platform plans removed). */
   signupOffer?(): SignupOffer;
   /** Where mail about the account goes when no owner can be found: the
    *  wallet's warning address, else the account's `notify:` email. */
