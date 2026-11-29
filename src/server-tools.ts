@@ -683,7 +683,7 @@ export function diffFiles(diff: string): Sent {
 }
 
 /** The one message the reviewer reads, and what it was sent; or the reason
- *  there is none. Shared by the server tool and POST /v1/foldrun/review. */
+ *  there is none. Shared by the server tool and POST /v1/review. */
 export function reviewPrompt(input: Json): { prompt: string; sent: Sent; parts: { diff: string; files: { path: string; content: string }[]; instructions: string } } | { error: "invalid_tool_input" | "input_too_long" } {
   const diff = typeof input.diff === "string" ? input.diff : "";
   if (!diff.trim()) return { error: "invalid_tool_input" };

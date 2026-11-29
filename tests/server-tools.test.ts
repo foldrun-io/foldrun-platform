@@ -742,7 +742,7 @@ test("web_browse priced: charged only when the page came back", async () => {
   assert.deepEqual(held, [["web_browse", true], ["web_browse", false]]);
 });
 
-test("POST /v1/foldrun/browse: the typed input, one browse job, the page back; priced at the operator's price only when it came back; bad input refused before any job", async () => {
+test("POST /v1/browse: the typed input, one browse job, the page back; priced at the operator's price only when it came back; bad input refused before any job", async () => {
   const bj = await import("../src/browse-jobs.ts");
   const { billing } = await import("../src/billing.ts");
   const b = billing() as { toolPrice?: (t: string) => number };
@@ -766,7 +766,7 @@ test("POST /v1/foldrun/browse: the typed input, one browse job, the page back; p
   door.setGatewayTouchForTests(async () => {});
   b.toolPrice = (t) => (t === "web_browse" ? 0.02 : 0);
   try {
-    const post = (body: unknown) => fetch(`http://127.0.0.1:${d.port}/v1/foldrun/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good" }, body: JSON.stringify(body) });
+    const post = (body: unknown) => fetch(`http://127.0.0.1:${d.port}/v1/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good" }, body: JSON.stringify(body) });
     const ok = await post({ url: "https://example.com/", steps: [{ click: "a" }] });
     assert.equal(ok.status, 200);
     assert.deepEqual(await ok.json(), { url: "https://example.com/", text: "# Hi" });
@@ -780,7 +780,7 @@ test("POST /v1/foldrun/browse: the typed input, one browse job, the page back; p
     const day = new Date().toISOString().slice(0, 10);
     const rows = (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:web_browse");
     assert.deepEqual(rows.map((r) => r.costUsd).sort(), [0, 0.02], "the page that came back is charged; the failed one is free");
-    const anon = await fetch(`http://127.0.0.1:${d.port}/v1/foldrun/browse`, { method: "POST", body: "{}" });
+    const anon = await fetch(`http://127.0.0.1:${d.port}/v1/browse`, { method: "POST", body: "{}" });
     assert.equal(anon.status, 401);
   } finally {
     b.toolPrice = savedPrice;
@@ -792,7 +792,7 @@ test("POST /v1/foldrun/browse: the typed input, one browse job, the page back; p
   }
 });
 
-test("POST /v1/foldrun/browse: a key that requires a customer refuses a call naming none; an Idempotency-Key replays the first answer with no second job or charge", async () => {
+test("POST /v1/browse: a key that requires a customer refuses a call naming none; an Idempotency-Key replays the first answer with no second job or charge", async () => {
   const bj = await import("../src/browse-jobs.ts");
   bj.resetBrowseJobsForTests();
   const calls: unknown[] = [];
@@ -809,7 +809,7 @@ test("POST /v1/foldrun/browse: a key that requires a customer refuses a call nam
   door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? row : h === strict.hash ? strict : null));
   door.setGatewayTouchForTests(async () => {});
   try {
-    const post = (key: string, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${d.port}/v1/foldrun/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, ...headers }, body: JSON.stringify({ url: "https://example.com/" }) });
+    const post = (key: string, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${d.port}/v1/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, ...headers }, body: JSON.stringify({ url: "https://example.com/" }) });
     const r0 = await post("mda_strict");
     assert.equal(r0.status, 400, "a required customer named by none");
     const a = await post("mda_good", { "idempotency-key": "same-1" });
@@ -1376,7 +1376,7 @@ test("foldrun_review as a server tool: the diff to the reviewer, findings back a
   assert.equal(r2.ran.review, 0);
 });
 
-test("POST /v1/foldrun/review: the reviewer of another provider at its own price, one charge per Idempotency-Key, a changed review under it refused, and the refusals", async () => {
+test("POST /v1/review: the reviewer of another provider at its own price, one charge per Idempotency-Key, a changed review under it refused, and the refusals", async () => {
   const seen: { path: string; headers: http.IncomingHttpHeaders; body: Json }[] = [];
   let reviewerDown = false;
   const up = http.createServer((req, res) => {
@@ -1404,7 +1404,7 @@ test("POST /v1/foldrun/review: the reviewer of another provider at its own price
   const one = (500 * 1 + 100 * 4) / 1e6;
   const spent = () => usage.spentByJob("acme", "gateway:k1");
   try {
-    const post = (body: Json, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${d.port}/v1/foldrun/review`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good", "anthropic-beta": "context-1m-2025-08-07", ...headers }, body: JSON.stringify(body) });
+    const post = (body: Json, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${d.port}/v1/review`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good", "anthropic-beta": "context-1m-2025-08-07", ...headers }, body: JSON.stringify(body) });
     const r1 = await post({ diff: DIFF, model: "deepseek/deep-y", instructions: "the charge" }, { "idempotency-key": "rev-1" });
     assert.equal(r1.status, 200);
     const a1 = (await r1.json()) as Json;
@@ -1469,7 +1469,7 @@ test("POST /v1/foldrun/review: the reviewer of another provider at its own price
     assert.equal(seen.length, calls);
 
     // No key: refused before anything else.
-    const nokey = await fetch(`http://127.0.0.1:${d.port}/v1/foldrun/review`, { method: "POST", body: "{}" });
+    const nokey = await fetch(`http://127.0.0.1:${d.port}/v1/review`, { method: "POST", body: "{}" });
     assert.equal(nokey.status, 401);
   } finally {
     delete process.env.FOLDRUN_MODEL_SECOND;

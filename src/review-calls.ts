@@ -1,4 +1,4 @@
-// One review per Idempotency-Key on POST /v1/foldrun/review (FOL-417).
+// One review per Idempotency-Key on POST /v1/review (FOL-417).
 //
 // A laptop that lost the answer to a review sends it again with the same
 // key: it gets the review it paid for, never a second model call and never a

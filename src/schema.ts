@@ -1795,7 +1795,7 @@ export const browseJobs = pgTable(
 );
 
 /**
- * POST /v1/foldrun/review (FOL-417): one review per caller's Idempotency-Key,
+ * POST /v1/review (FOL-417): one review per caller's Idempotency-Key,
  * so a retry gets the answer it paid for and never a second model call.
  * `invocation` is bound to the key and the customer; `inputHash` refuses the
  * same key for another review. Swept after a day.

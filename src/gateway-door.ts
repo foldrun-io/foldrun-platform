@@ -8,16 +8,17 @@
 //
 // A listener of its own (FOLDRUN_GATEWAY_PORT, 8091), not the lease-based
 // egress port: that one stays inside the cluster, this is the only door
-// infra exposes. It serves five routes and nothing else —
+// infra exposes. It serves seven routes and nothing else —
 //   POST /v1/messages              metered
 //   POST /v1/messages/count_tokens free
 //   GET  /v1/models                free
 //   GET  /v1/usage                 free: the key's own spend and limits
 //                                  (`?format=line` for Claude Code's status line)
-//   POST /v1/foldrun/transcribe    a recording to text on foldrun's own
+//   POST /v1/transcribe            a recording to text on foldrun's own
 //                                  Whisper pods (`/talk`, transcribe.ts)
-//   POST /v1/foldrun/browse        one page in a cloud browser (browse-jobs.ts):
+//   POST /v1/browse                one page in a cloud browser (browse-jobs.ts):
 //                                  the laptop's browser=cloud, priced per call
+//   POST /v1/review                a code review by another provider's model
 // — Anthropic models only; the key's own limits sit on top of the account's
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
@@ -335,7 +336,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
  *  a few a minute is plenty, and each holds a Whisper pod for seconds. */
 const TRANSCRIBE_RPM = 30;
 
-/** POST /v1/foldrun/transcribe?lang=auto|fa|en|…: a WAV (PCM 16-bit, 16 kHz,
+/** POST /v1/transcribe?lang=auto|fa|en|…: a WAV (PCM 16-bit, 16 kHz,
  *  mono, at most TRANSCRIBE_MAX_SECONDS) in, `{text, language, model,
  *  seconds}` out. Any gateway key, login keys included; held to the key's
  *  open-call slots and a rate of its own. Not metered yet: extraction prices
@@ -425,7 +426,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
 /** What a browse job's error is as an HTTP status on the laptop route. */
 const BROWSE_STATUS: Record<string, number> = { duplicate: 409, invalid_tool_input: 400, too_many_requests: 429, timeout: 504, outcome_unknown: 502, url_not_accessible: 502, screenshot_too_large: 413, unavailable: 503 };
 
-/** POST /v1/foldrun/browse (FOL-313, FOL-304): `{url, steps?, mode?}` in —
+/** POST /v1/browse (FOL-313, FOL-304): `{url, steps?, mode?}` in —
  *  the same typed input as web_browse — `{url, text}` or `{url, screenshot}`
  *  out. One page in a cloud browser (a single-use pod run by the worker),
  *  for the laptop's browser=cloud. Priced by the browser-minute at the
@@ -532,7 +533,7 @@ const REVIEW_STATUS: Record<string, number> = { invalid_tool_input: 400, model_n
 /** A review request may weigh this much: the diff and files are capped at REVIEW_INPUT_MAX characters inside it. */
 const REVIEW_BODY_MAX = 1024 * 1024;
 
-/** POST /v1/foldrun/review (FOL-417): `{diff, files?, instructions?, model?,
+/** POST /v1/review (FOL-417): `{diff, files?, instructions?, model?,
  *  against?, max_tokens?}` in — the review a model of another provider makes
  *  of the change — `{model, summary, findings, dropped, usage}` out. The
  *  laptop's door for foldrun code's local review: koder gathers the diff
@@ -660,7 +661,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
  * tool posts to the lease's /second door (egress-proxy.ts), which checks the
  * lease's grant and builds the caller from the lease alone; here is the call
  * itself: the same prompts, checks, reviewer and meter as the server tools
- * and POST /v1/foldrun/review, on the platform's key, metered to the run's
+ * and POST /v1/review, on the platform's key, metered to the run's
  * step. `max_usd` is what the step's budget has left: a call whose worst case
  * (its prompt at three characters a token, and all of max_tokens) costs more
  * is refused before anything is sent. Answers what the tool shows the model,
@@ -761,6 +762,13 @@ export async function secondOpinionOfRun(
   }
 }
 
+/** Routes renamed on 29 Nov 2026 (FOL-518): the old path, for the 404 that says where it went. */
+const MOVED_ROUTES: Readonly<Record<string, string>> = {
+  "/v1/foldrun/transcribe": "POST /v1/transcribe",
+  "/v1/foldrun/browse": "POST /v1/browse",
+  "/v1/foldrun/review": "POST /v1/review",
+};
+
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   // Watched from the start: a caller gone while the checks below wait on the
   // database must not be sent upstream (Codex review, 10 Nov 2026).
@@ -775,15 +783,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return void res.end("ok");
   }
   if (method === "GET" && pathname === "/v1/usage") return usageRoute(req, res);
-  if (method === "POST" && pathname === "/v1/foldrun/transcribe") return transcribeRoute(req, res);
-  if (method === "POST" && pathname === "/v1/foldrun/browse") return browseRoute(req, res);
-  if (method === "POST" && pathname === "/v1/foldrun/review") return reviewRoute(req, res);
+  if (method === "POST" && pathname === "/v1/transcribe") return transcribeRoute(req, res);
+  if (method === "POST" && pathname === "/v1/browse") return browseRoute(req, res);
+  if (method === "POST" && pathname === "/v1/review") return reviewRoute(req, res);
+  // The old spellings (owner, 29 Nov 2026: no platform name in an API path,
+  // FOL-518) are gone with no alias: a caller still using one is told where
+  // the route lives now, and nothing runs.
+  if (pathname === "/v1/foldrun" || pathname.startsWith("/v1/foldrun/")) {
+    const now = MOVED_ROUTES[pathname];
+    return fail(res, 404, `${pathname} was removed${now ? `: it is ${now} now` : ""} — update foldrun (npm i -g foldrun@latest)`, {}, "route_moved");
+  }
   const known = (method === "POST" && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens")) || (method === "GET" && pathname === "/v1/models");
   // Which server tools this gateway runs itself (FOL-313), on every answer of
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
   if (known) res.setHeader("foldrun-server-tools", Object.keys(SERVER_TOOL_TYPES).join(","));
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/foldrun/transcribe, POST /v1/foldrun/browse and POST /v1/foldrun/review`);
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse and POST /v1/review`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
   const auth = await authenticate(req.headers);
