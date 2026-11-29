@@ -20,7 +20,7 @@ import type { TriggerEvent } from "../../foldrun-core/src/trigger-log.ts";
 import type { FileRecord } from "../../foldrun-core/src/storage.ts";
 import { pgSync, pgSyncOne, RecordsTimeout, StaleFence, timeoutDefault, type Stmt, type Fenced } from "./pg-sync.ts";
 import { withFencedLock } from "./fenced-lock.ts";
-import { databaseEnabled, connectionConfig } from "./db.ts";
+import { databaseEnabled, connectionConfig, guardPool } from "./db.ts";
 import { Pool } from "pg";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { routeOf, routeForLifecycle, anyInDatabase } from "./records-routing.ts";
@@ -93,7 +93,7 @@ function reads(): Pool {
       // call sets it with SET LOCAL inside its own transaction (ask, write).
       query_timeout: timeoutDefault() + 1_500,
     });
-    readPool.on("error", (err) => opsError("db.idle_client_error", err));
+    guardPool(readPool);
   }
   return readPool;
 }

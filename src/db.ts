@@ -412,9 +412,27 @@ export function db(): Pool | null {
     // A pool that emits an unhandled 'error' takes the process down. Postgres
     // restarting under us is normal (a rollout, a node reboot) and must be a
     // logged reconnect, not an outage of the whole platform.
-    pool.on("error", (err) => opsError("db.idle_client_error", err));
+    guardPool(pool);
   }
   return pool;
+}
+
+/**
+ * A pool's clients must never take the process down with a socket error.
+ *
+ * pool.on("error") hears a client only while it is IDLE: pg-pool drops its own
+ * listener when it lends a client out, so a client checked out with connect()
+ * (a transaction, a lock, a read with a deadline) whose connection is reset
+ * (the pooler or Postgres restarting, a node going away) emits an 'error' that
+ * nothing listens to, and the hosted entry points exit on that. The statement
+ * in flight fails by its own rejection; this only keeps the event from being
+ * uncaught (FOL-575).
+ */
+export function guardPool(p: Pool): void {
+  p.on("error", (err) => opsError("db.idle_client_error", err));
+  p.on("connect", (client) => {
+    client.on("error", (err) => opsError("db.client_error", err));
+  });
 }
 
 /**
