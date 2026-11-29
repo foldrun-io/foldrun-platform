@@ -165,8 +165,12 @@ test("a lock taken past the caller's wait is not entered, and is let go", { skip
   await other.connect();
   try {
     let entered = false;
-    // waitMs 0: the deadline has passed by the time the first try answers.
-    await assert.rejects(db.withNamedLock("fol478-late", async () => { entered = true; }, 0), (e: any) => e.code === "55P03");
+    // Another holder's 300 ms statement holds the lock connection's line; this caller's try waits behind it
+    // and its 100 ms are over before it could be sent: it is never sent, never entered.
+    const slow = db.withNamedLock("fol478-slow-line", (lock) => lock.query("SELECT pg_sleep(0.3)"), 5_000);
+    await sleep(30);
+    await assert.rejects(db.withNamedLock("fol478-late", async () => { entered = true; }, 100), (e: any) => e.code === "55P03");
+    await slow;
     assert.equal(entered, false);
     assert.equal((await other.query("SELECT pg_try_advisory_lock(hashtext('fol478-late')) AS ok")).rows[0].ok, true, "not left held");
   } finally {
