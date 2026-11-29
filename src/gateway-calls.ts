@@ -52,6 +52,7 @@ export interface CallFilter { days?: number; client?: string; model?: string; mi
 
 /** The newest calls of one account, as the page and the CLI list them. */
 export async function recentGatewayCalls(tenant: string, f: CallFilter = {}, now = new Date()) {
+  if (!databaseEnabled()) return []; // self-hosted without a database: nothing is kept
   await flushGatewayCalls();
   const since = new Date(now.getTime() - (f.days ?? 1) * 86_400_000);
   const where = [eq(gatewayCalls.tenant, tenant), gte(gatewayCalls.at, since)];
@@ -64,6 +65,7 @@ export async function recentGatewayCalls(tenant: string, f: CallFilter = {}, now
 
 /** Totals for one account over a window, by client and by model. */
 export async function gatewaySummary(tenant: string, days = 7, now = new Date()) {
+  if (!databaseEnabled()) return { days, byClient: [], byModel: [] };
   await flushGatewayCalls();
   const since = new Date(now.getTime() - days * 86_400_000);
   const db = ormRequired();
