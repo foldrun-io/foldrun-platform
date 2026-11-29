@@ -350,6 +350,40 @@ export interface LoginPool {
   announce?(now: Date): Promise<void>;
 }
 
+/** A subscription login the gateway may send one provider's call on in
+ *  place of the platform's API key for that provider (FOL-549, 29 Nov 2026):
+ *  where the call goes and its credential. The call is admitted, priced and
+ *  metered exactly as on the key: the account pays the list price from its
+ *  plan, then its wallet, whichever credential carried it. */
+export interface ProviderLogin {
+  id: string;
+  /** The whole address the provider's metered route goes to on this login
+   *  (https). */
+  url: string;
+  /** The login's credential headers, in the exact shape that address takes. */
+  headers: Record<string, string>;
+  /** The address answers only a stream: a call that asked for a whole reply
+   *  is sent as a stream and collected into one. */
+  streamOnly: boolean;
+}
+
+/** The operator's subscription logins for providers other than Anthropic
+ *  (FOL-549). Absent or null: those providers go on the platform's key. */
+export interface ProviderLogins {
+  /** Whether this pod holds a usable login for the provider now. Synchronous:
+   *  the model catalogue and the account's route ask it on every read. */
+  has(provider: string): boolean;
+  /** A login with room for this model (a key keeps to one while it has
+   *  room), or null: none here, and the call goes on the key if there is one. */
+  pick(provider: string, model: string, keyId: string, now: Date): Promise<ProviderLogin | null>;
+  /** What came back on a login: the provider's status and its headers
+   *  (lower-cased names), so a used-up or refused login is set aside. */
+  /** Whether any login that is not set aside could serve `model`, resting
+   *  or not: a passing "come back" only where waiting can help. */
+  serves?(provider: string, model: string): Promise<boolean>;
+  record(provider: string, login: string, status: number, headers: Record<string, string>, now: Date): Promise<void>;
+}
+
 /** A one-time import the platform runs at boot (boot.ts importOnce). */
 export interface BootImport {
   label: string;
@@ -404,6 +438,9 @@ export interface Billing {
   /** The operator's Claude logins as a pool (LoginPool). Absent or null:
    *  the gateway's single login. */
   loginPool?(): LoginPool | null;
+  /** The operator's subscription logins for other providers (ProviderLogins,
+   *  FOL-549). Absent or null: the platform's keys alone. */
+  providerLogins?(): ProviderLogins | null;
 
   // ---- admission
   /** Throws when the account cannot pay for what is about to run. */

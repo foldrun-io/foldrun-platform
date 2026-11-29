@@ -28,6 +28,7 @@
 // An OpenAI-format stream is sent with stream_options.include_usage, so a
 // stream always says what it used.
 
+import { StringDecoder } from "node:string_decoder";
 import { customerLimits } from "./customers.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -628,7 +629,14 @@ export function estimateOf(bodyBytes: number, maxTokens: number | null, price: M
 export class UsageReader {
   private sse: boolean;
   private format: "anthropic" | "openai" | "responses";
-  private carry = "";
+  /** The unfinished line, in the pieces it came in: each chunk is searched
+   *  once for its newline, never the whole line again (a 16 MiB line
+   *  re-searched per 4 KiB chunk was quadratic: FOL-549, Codex). */
+  private parts: string[] = [];
+  private partsLen = 0;
+  /** A line past the bound: skipped to its end, not an event. */
+  private skipping = false;
+  private readonly decoder = new StringDecoder("utf8");
   private json: Buffer[] = [];
   private jsonBytes = 0;
   private overflow = false;
@@ -638,6 +646,10 @@ export class UsageReader {
    *  before it (an error event, then a clean end) is not complete. */
   private final = false;
   static readonly JSON_MAX = 16 * 1024 * 1024;
+  /** A stream line: a whole JSON reply in its event's wrapper, with room to
+   *  spare, so every reply the JSON bound takes is read the same however it
+   *  is cut into chunks (Codex). */
+  static readonly LINE_MAX = UsageReader.JSON_MAX + 64 * 1024;
 
   constructor(format: "anthropic" | "openai" | "responses" | string, contentType: string | null) {
     this.format = format === "openai" || format === "responses" ? format : "anthropic";
@@ -656,22 +668,40 @@ export class UsageReader {
       this.json.push(Buffer.from(chunk));
       return;
     }
-    this.carry += Buffer.from(chunk).toString("utf8");
+    let text = this.decoder.write(Buffer.from(chunk));
     let nl: number;
-    while ((nl = this.carry.indexOf("\n")) >= 0) {
-      const line = this.carry.slice(0, nl).replace(/\r$/, "");
-      this.carry = this.carry.slice(nl + 1);
-      if (line.startsWith("data:")) this.event(line.slice(5).trim());
+    while ((nl = text.indexOf("\n")) >= 0) {
+      const tail = text.slice(0, nl);
+      text = text.slice(nl + 1);
+      // The bound is on the whole line, wherever its chunks were cut (Codex).
+      const line = this.skipping || this.partsLen + tail.length > UsageReader.LINE_MAX ? null : (this.parts.length ? this.parts.join("") + tail : tail).replace(/\r$/, "");
+      this.parts = [];
+      this.partsLen = 0;
+      this.skipping = false;
+      if (line?.startsWith("data:")) this.event(line.slice(5).trim());
     }
-    // A line that never ends is not an event; keep only a bounded tail.
-    if (this.carry.length > 1_000_000) this.carry = this.carry.slice(-1_000_000);
+    if (!text || this.skipping) return;
+    // A line may be as long as a whole JSON reply: a Responses stream's last
+    // event carries the whole response, usage and all, on one line (a 1 MB
+    // answer lost its usage under a 1 MB bound: FOL-549, Codex). Longer is
+    // not an event.
+    this.partsLen += text.length;
+    if (this.partsLen > UsageReader.LINE_MAX) {
+      this.parts = [];
+      this.partsLen = 0;
+      this.skipping = true;
+      return;
+    }
+    this.parts.push(text);
   }
 
   /** The usage the reply reported, or null when it said none. */
   result(): UsageTokens | null {
     if (this.sse) {
-      if (this.carry.startsWith("data:")) this.event(this.carry.slice(5).trim());
-      this.carry = "";
+      const last = this.skipping ? "" : this.parts.join("") + this.decoder.end();
+      if (last.startsWith("data:")) this.event(last.replace(/\r$/, "").slice(5).trim());
+      this.parts = [];
+      this.partsLen = 0;
       return this.final ? this.usage : null;
     }
     if (this.overflow) return null;

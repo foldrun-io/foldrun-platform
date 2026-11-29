@@ -30,6 +30,7 @@ const ALLOWED: Record<string, { count: number; why: string }> = {
   "egress-proxy.ts": { count: 1, why: "the /browse door (FOL-128 phase 2): to the step's own browse pod, whose host is a function of the lease (browse-door.ts browseTarget), never of the request" },
   "status.ts": { count: 2, why: "FOLDRUN_STATUS_WEB_URL and FOLDRUN_PUBLIC_URL, operator env" },
   "stripe-api.ts": { count: 1, why: "Stripe, a fixed host (api.stripe.com)" },
+  "codex-logins.ts": { count: 1, why: "the operator's Codex logins (FOL-549, hosted only): fixed hosts (auth.openai.com's token refresh, chatgpt.com's models list), redirects refused — the default of the test seam CodexDeps.fetch" },
   "run-events.ts": { count: 1, why: "the ops trace to OUR collector: FOLDRUN_OPS_OTLP_URL, operator env (the cluster's Alloy), redirects refused — never an account's telemetry: endpoint, which goes through fetchPublic (otel-export.ts)" },
   "browse-jobs.ts": { count: 1, why: "postCall: the one POST /call to a browse job's own pod, at the in-cluster address browseTarget computes from the job's lease (browse-door.ts) — nothing of the caller's names it, no redirect is followed" },
   "transcribe.ts": { count: 2, why: "the /talk Whisper pods: FOLDRUN_TRANSCRIBE_URL and FOLDRUN_TRANSCRIBE_FA_URL, operator env (in-cluster services only the gateway reaches), redirects refused; the second is the same default in the test seam setFetch()" },
