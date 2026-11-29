@@ -289,6 +289,12 @@ export async function importUsersToDatabase(fromFile: UserRow[]): Promise<number
   });
 }
 
+/** The people lock: the transaction-scoped advisory lock every change to people, memberships and
+ *  person-bound key minting takes (foldrun-web server/users.ts USERS_LOCK, the same number), and an
+ *  account's deletion too (FOL-572), so a key minted while the account is being deleted either lands
+ *  before the sweep or finds no person and is refused. */
+export const PEOPLE_LOCK = 0x666f6c75;
+
 /**
  * An account's people, gone with it (FOL-469): the stays in it, and the
  * people whose first account it was — unless they are in another, in which
