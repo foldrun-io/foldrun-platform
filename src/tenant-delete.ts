@@ -29,6 +29,7 @@ import { deleteAdminState } from "./admin.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { destroyTenantKey } from "./tenant-keys.ts";
 import { deleteTenantPeopleDb } from "./users-db.ts";
+import { revokeTenantKeysDb } from "./api-keys-db.ts";
 import { assertSafeName } from "../../foldrun-core/src/store.ts";
 import { deleteSearchPod, perAccountSearchEnabled } from "./search-k8s.ts";
 import { deleteBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
@@ -54,6 +55,8 @@ export interface DeletionReport {
   keyDestroyed: boolean;
   queueJobsRemoved: number;
   sessionsRevoked: number;
+  /** FOL-490: the account's API keys, revoked with it. */
+  keysRevoked?: number;
   filesRemoved: boolean;
   ledgerKept: number;
   /** Its team invites, pending or not — each names an address it was sent to. */
@@ -117,7 +120,8 @@ export async function deleteTenant(
 
     // The account's queue, its sessions and its people go together or not at
     // all (FOL-469): a person whose first account this was moves on to the
-    // one they joined earliest, and one with no other account goes with it.
+    // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
+    // the rows kept for the spend and audit that name them).
     await q.transaction(async (t) => {
       report.queueJobsRemoved = (await t.delete(queue).where(eq(queue.tenant, tenant)).returning({ id: queue.id })).length;
 
@@ -128,6 +132,10 @@ export async function deleteTenant(
           .where(and(eq(sessions.tenant, tenant), isNull(sessions.revokedAt)))
           .returning({ id: sessions.id })
       ).length;
+
+      // Its API keys too: the funnel finds a key by its hash and never asks
+      // whether the account is still there (FOL-490).
+      report.keysRevoked = await revokeTenantKeysDb(tenant, t);
 
       const people = await deleteTenantPeopleDb(tenant, t);
       report.peopleRemoved = people.removed;

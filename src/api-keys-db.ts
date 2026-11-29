@@ -278,6 +278,21 @@ export async function revokeApiKeyDb(tenant: string, id: string, on?: Db): Promi
   });
 }
 
+/** Revoke every key of an account that is not revoked yet (FOL-490: deleting
+ *  an account left its keys working). The rows stay, as for a deleted key. The
+ *  revocations are announced in the caller's transaction. Returns how many. */
+export async function revokeTenantKeysDb(tenant: string, on?: Db): Promise<number> {
+  return inTx(on, async (d) => {
+    const got = await d
+      .update(apiKeys)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt)))
+      .returning({ id: apiKeys.id });
+    await announceKeys(d, got.map((x) => x.id));
+    return got.length;
+  });
+}
+
 /** Record that a key authenticated: when, and from where (already coarse). */
 export async function touchApiKeyDb(id: string, at: Date, ip: string | null, on?: Db): Promise<void> {
   await (on ?? ormRequired()).update(apiKeys).set({ lastUsedAt: at, lastIp: ip }).where(eq(apiKeys.id, id));
