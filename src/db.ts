@@ -77,7 +77,7 @@ function configOf(raw: string): ClientConfig {
     user: decodeURIComponent(url.username) || "foldrun",
     database: url.pathname.replace(/^\//, "") || "foldrun",
     password: process.env.FOLDRUN_DATABASE_PASSWORD || undefined,
-    ssl: sslOf(url.searchParams.get("sslmode")),
+    ssl: sslOf(url.searchParams.get("sslmode"), url.searchParams.get("sslrootcert")),
   };
 }
 
@@ -85,13 +85,15 @@ function configOf(raw: string): ClientConfig {
  *  `verify-full` also checks the certificate against the CA in
  *  FOLDRUN_DATABASE_CA_FILE (RDS's bundle) and that it names the host: a
  *  missing or unreadable file stops the connection rather than falling back
- *  to trusting anything. */
-function sslOf(mode: string | null): ClientConfig["ssl"] {
+ *  to trusting anything. A URL that names its own CA file (`sslrootcert=`, libpq's name for it) uses
+ *  that one instead (FOL-478): the pooled URL trusts the pooler's CA, the direct one RDS's bundle. */
+function sslOf(mode: string | null, rootcert: string | null = null): ClientConfig["ssl"] {
   if (mode === "verify-full") {
-    const file = process.env.FOLDRUN_DATABASE_CA_FILE;
-    if (!file) throw new Error("sslmode=verify-full needs FOLDRUN_DATABASE_CA_FILE (the CA that signed the database's certificate)");
+    const file = rootcert || process.env.FOLDRUN_DATABASE_CA_FILE;
+    if (!file) throw new Error("sslmode=verify-full needs FOLDRUN_DATABASE_CA_FILE or sslrootcert= in the URL (the CA that signed the database's certificate)");
     return { ca: caOf(file), rejectUnauthorized: true };
   }
+  if (rootcert) throw new Error(`sslrootcert= is read only with sslmode=verify-full (here: ${mode ?? "none"}): a CA that is not checked would only look safe`);
   return mode === "require" ? { rejectUnauthorized: false } : undefined;
 }
 
@@ -102,9 +104,9 @@ function caOf(file: string): string {
     try {
       pem = fs.readFileSync(file, "utf8");
     } catch (err) {
-      throw new Error(`FOLDRUN_DATABASE_CA_FILE ${file} cannot be read: ${(err as Error).message}`);
+      throw new Error(`the database CA file ${file} cannot be read: ${(err as Error).message}`);
     }
-    if (!pem.includes("BEGIN CERTIFICATE")) throw new Error(`FOLDRUN_DATABASE_CA_FILE ${file} holds no certificate`);
+    if (!pem.includes("BEGIN CERTIFICATE")) throw new Error(`the database CA file ${file} holds no certificate`);
     caCache.set(file, pem);
   }
   return pem;
