@@ -73,7 +73,8 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { decryptValue, encryptValue, getSecret, isOAuth2Value, materializeSecrets, replaceOAuth2RefreshToken } from "../../foldrun-core/src/secrets.ts";
 import { SUPPLY_DOOR_HOST, SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { admitCall, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
+import { allowedQuery } from "./gateway-body-checks.ts";
+import { admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
 
 /** The largest model request the gateway reads (it must read the whole body
  *  to know the model and hold the call's estimate). */
@@ -3568,7 +3569,18 @@ async function forward(
       }
       if (blocked) return supplyCall.refuse(403, `customer ${customer} is blocked by this account`);
     }
-    if (gatewayBody) gatewayBody = modelRequestIdentity(gatewayBody);
+    // Before the body is written out again for its identity (on Node 22 a
+    // deeply nested one overflows the stack there): a call that names provider
+    // state gets its field-named refusal first (FOL-508).
+    const stateRefusal = method === "POST" ? bodyStateRefusal(supplyCall.provider, supplyCall.pathname, gatewayBody ?? null) : null;
+    if (stateRefusal) return supplyCall.refuse(stateRefusal.status, stateRefusal.message);
+    if (gatewayBody) {
+      try {
+        gatewayBody = modelRequestIdentity(gatewayBody);
+      } catch {
+        return supplyCall.refuse(400, "the request body is nested too deeply to be read");
+      }
+    }
     // Only the platform model supply uses this policy. Ordinary API calls
     // retain their own headers and credentials.
     // The one header the provider takes its key in (placementProblem checked
@@ -3594,6 +3606,17 @@ async function forward(
     );
     // Every 503 admission gives is a read that failed just now (model-gateway.ts).
     if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503);
+    // FOL-508: only the route's documented query parameters go on.
+    {
+      const cut = url.text.search(/[?#]/);
+      let query = "";
+      try {
+        query = new URL(url.text).search;
+      } catch {
+        // an address that does not parse keeps no query
+      }
+      url.text = (cut < 0 ? url.text : url.text.slice(0, cut)) + allowedQuery(supplyCall.pathname, query, supplyProvider.format === "anthropic" ? "anthropic" : "other");
+    }
     if ("metered" in admitted) {
       metered = admitted.call;
       body = admitted.body;

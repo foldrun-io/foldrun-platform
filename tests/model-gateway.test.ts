@@ -298,6 +298,38 @@ const anthropicCall = (url: string, model = "claude-x", headers: Record<string, 
     body: JSON.stringify({ model, max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
   });
 
+test("FOL-508, the older path (a script's own curl on a pooled lease): only the route's query goes on, a body it cannot read is a 400, and thread and fallback tokens are refused — nothing of it reaches the provider", async () => {
+  await withGateway({}, async ({ url, up }) => {
+    const send = (path: string, body: string) => fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": PH }, body });
+    const ok = JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] });
+    await (await send("/v1/messages?beta=true&organization_id=org_OTHER&foo=1#frag", ok)).text();
+    await (await send("/v1/messages/count_tokens?foo=1&beta=true", ok)).text();
+    assert.deepEqual(up.seen.map((x) => x.path), ["/v1/messages?beta=true", "/v1/messages/count_tokens?beta=true"]);
+    const before = up.seen.length;
+    for (const [route, bad, status] of [
+      ["/v1/messages/count_tokens", '{"container": "c_OTHER"', 400],
+      ["/v1/messages", "[]", 400],
+      ["/v1/messages/count_tokens", JSON.stringify({ model: "claude-x", thread: { type: "continue", previous_message_id: "msg_OTHER" }, messages: [] }), 400],
+      ["/v1/messages", JSON.stringify({ model: "claude-x", max_tokens: 5, fallback_credit_token: "tok_OTHER", messages: [] }), 400],
+    ] as const) {
+      const r = await send(route, bad);
+      assert.equal(r.status, status, `${route} ${bad.slice(0, 30)}`);
+      await r.text();
+    }
+    // A very deeply nested body (300,000 levels): still the field-named refusal.
+    const nested = `{"container":"c_OTHER","model":"claude-x","messages":[{"role":"user","content":${"[".repeat(300_000)}"x"${"]".repeat(300_000)}}]}`;
+    const d = await send("/v1/messages", nested);
+    assert.equal(d.status, 400);
+    assert.match(await d.text(), /container/);
+    assert.equal(up.seen.length, before, "the one naming a container did not reach the provider");
+    // Too deep to write out again (Node 22): refused with a 400; where the runtime can, it is simply served. Never a crash.
+    const d2 = await send("/v1/messages", `{"model":"claude-x","messages":[{"role":"user","content":${"[".repeat(300_000)}"x"${"]".repeat(300_000)}}]}`);
+    assert.ok([200, 400].includes(d2.status), `deep body: ${d2.status}`);
+    await d2.text();
+    assert.equal(up.seen.length, before + (d2.status === 200 ? 1 : 0), "served once, or refused here");
+  });
+});
+
 test("a call as a script's own curl would send it is filled, forwarded and metered at the price list", async () => {
   await withGateway({}, async ({ url, up }) => {
     const res = await anthropicCall(url);
