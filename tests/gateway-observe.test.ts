@@ -1,0 +1,43 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { ReplyTap, callShape, gatewayMetricsText, recordGatewayCall, toolFamily } from "../src/gateway-observe.ts";
+
+const SECRET = "hunter2-SECRET-https://bank.example/acct";
+const request = {
+  tools: [{ name: "mcp__claude-in-chrome__tabs_context_mcp" }, { name: "Bash" }],
+  messages: [
+    { role: "user", content: "do it" },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__claude-in-chrome__navigate", input: { url: SECRET } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: SECRET }] },
+  ],
+};
+const sse = [
+  'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}',
+  'data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__claude-in-chrome__tabs_context_mcp"}}',
+  'data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__claude-in-chrome__tabs_context_mcp"}}',
+  'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}', "",
+].join("\n");
+
+test("a streamed reply is counted, in pieces too", () => {
+  const tap = new ReplyTap("text/event-stream");
+  const b = Buffer.from(sse);
+  tap.feed(b.subarray(0, 50)); tap.feed(b.subarray(50));
+  const s = callShape(request, tap.result());
+  assert.equal(s.toolCalls, 2); assert.equal(s.parallelCalls, 2); assert.equal(s.repeatedCalls, 1);
+  assert.equal(s.toolErrors, 1); assert.equal(s.errorFamilies.browser, 1);
+  assert.equal(s.stopReason, "tool_use"); assert.equal(s.inputTokens, 10); assert.equal(s.outputTokens, 42);
+  assert.equal(s.toolsOffered, 2);
+});
+
+test("no content reaches the shape or the metrics", () => {
+  const s = callShape(request, { content: [{ type: "tool_use", name: SECRET, input: { x: SECRET } }], stop_reason: SECRET });
+  recordGatewayCall({ provider: SECRET, model: SECRET, client: SECRET, status: 200, ms: 100, shape: s });
+  assert.ok(!JSON.stringify(s).includes("hunter2"));
+  assert.ok(!gatewayMetricsText().join("\n").includes("hunter2"));
+  assert.equal(s.stopReason, "other"); assert.equal(toolFamily(SECRET), "other");
+});
+
+test("labels stay bounded", () => {
+  for (let i = 0; i < 2000; i++) recordGatewayCall({ provider: "anthropic", model: `m${i}`, client: "koder", status: 200, ms: 5 });
+  assert.ok(gatewayMetricsText().filter((l) => l.startsWith("foldrun_gateway_calls_total")).length <= 502);
+});

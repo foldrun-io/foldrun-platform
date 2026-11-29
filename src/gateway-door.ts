@@ -42,6 +42,8 @@ import { entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
+import { withBrowserRules } from "./gateway-browser.ts";
+import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
@@ -1107,6 +1109,13 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   const declared = /^\d{1,12}$/.test(String(req.headers["content-length"] ?? "")) ? Number(req.headers["content-length"]) : undefined;
   res.once("close", () => {
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: res.statusCode, note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
+    const seen = observed.get(res);
+    const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
+    if (seen?.request !== undefined) {
+      const ms = Date.now() - t0;
+      recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? res.statusCode : 0, ms, shape });
+      opsLog("info", "gateway.call", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? res.statusCode : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
+    }
     opsLog(outcome === "complete" || outcome === "refused" ? "info" : "warn", "gateway.call_end", {
       tenant: who.tenant,
       key: who.keyId,
@@ -1516,8 +1525,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (opts.secondModel && operator?.kind === "login") operator = null;
   // Strip SDK fingerprints and account/customer identifiers before translation
   // or login selection. Customer limits and accounting stay internal.
+  // A request that offers Claude in Chrome's tab tools also gets its browser
+  // rules (one window per task): the Anthropic skill that says so does not
+  // come with a foldrun key (gateway-browser.ts).
   const namedBody = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens"
-    ? modelRequestIdentity(route.body) : route.body;
+    ? withBrowserRules(modelRequestIdentity(route.body)) : route.body;
+  if (pathname === "/v1/messages") observe(res).request = namedBody;
   // A login key's call from Claude Code opens with Claude Code's identity
   // line, as it does when Claude Code is signed in itself (see
   // withClaudeCodeIdentity). On the customer's body, not only the plan's:
@@ -2058,6 +2071,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
   res.writeHead(upstream.status, out);
   metered?.start(upstream.headers.get("content-type"));
+  const tap = pathname === "/v1/messages" ? new ReplyTap(upstream.headers.get("content-type")) : null;
+  if (tap) { const o = observe(res); o.tap = tap; o.provider = String(provider); o.model = String(loggedModel ?? ""); }
   // A pooled login's reply is read for its usage (a message only), and the
   // pool is told what came back — once, whatever happens to the stream.
   const ok = upstream.status >= 200 && upstream.status < 300;
@@ -2086,6 +2101,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       quiet();
       metered?.feed(chunk);
       reader?.feed(chunk);
+      tap?.feed(chunk);
       refusal?.feed(chunk);
       if (!res.write(chunk)) await drained(res);
       beat?.wrote(chunk);
