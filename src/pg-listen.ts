@@ -23,8 +23,10 @@
 // short — ids or hashes, never records (the limit is under 8000 bytes).
 //
 // LISTEN needs a real session: it does not work through PgBouncer in
-// transaction pooling (https://www.pgbouncer.org/features.html). Behind such
-// a pooler set FOLDRUN_PG_LISTEN=off, and every caller simply polls.
+// transaction pooling (https://www.pgbouncer.org/features.html). This
+// connection is made from FOLDRUN_DATABASE_DIRECT_URL (the database itself),
+// never from the pooled FOLDRUN_DATABASE_URL (tests/pg-listen-direct.test.ts).
+// FOLDRUN_PG_LISTEN=off still turns it off, and every caller then polls.
 
 import { Client } from "pg";
 import { directConnectionConfig, databaseEnabled } from "./db.ts";
