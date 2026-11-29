@@ -29,6 +29,11 @@
 // transaction), no startup parameter such as statement_timeout, no session
 // advisory lock (pg_advisory_xact_lock is fine). Whatever needs one of those
 // takes a direct connection: directConnectionConfig() / withDirectClient().
+//
+// Direct connections per process are fixed, never one per caller (FOL-478):
+// LISTEN 1, the records bridge's pool (FOLDRUN_RECORDS_POOL, default 2), every
+// named lock on one lock connection, and at most one cancel at a time. A
+// migration's client exists only at boot, before LISTEN starts.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
@@ -78,50 +83,240 @@ function configOf(raw: string): ClientConfig {
 
 /**
  * Run `fn` while holding a named Postgres advisory lock, across every
- * process that uses the same name (28 Oct 2026). The lock lives on a
- * connection of its own, outside the pool, so `fn` uses the pool freely: a
- * lock held on a pooled connection while `fn` waits for another starves a
- * small pool (a pool of one deadlocks outright). If this process dies, its
- * connection closes and the lock goes with it. A holder that does not let
- * go within `waitMs` makes the next caller fail rather than hang.
+ * process that uses the same name (28 Oct 2026). `fn` uses the pool freely:
+ * the lock is not on a pooled connection, so a small pool cannot starve.
+ *
+ * Every named lock in a process lives on ONE connection of its own (FOL-478,
+ * 29 Nov 2026), straight to the database: before, each caller opened a
+ * connection and then waited on it, so a burst of waiters took as many
+ * connections as there were callers, past the database's budget. A session
+ * holds any number of advisory locks, so one connection serves them all; the
+ * lock is taken with pg_try_advisory_lock and retried with backoff, never a
+ * blocking wait, so the shared connection is never stuck behind one name.
+ * Callers in this process queue per name, in order, and a waiter waits only
+ * on holders of its own name: no wait across names is added, so no new cycle.
+ *
+ * If this process dies, the connection closes and its locks go with it. If
+ * the connection alone drops, every lock this process held goes at once
+ * (the holders run on; withFencedLock's fence is what refuses a stale
+ * holder's write). A holder that does not let go within `waitMs` makes the
+ * next caller fail with a lock timeout (code 55P03) rather than hang.
+ *
+ * `wide`: the lock key is hashtextextended(name, 0), the 64-bit space that
+ * pg_advisory_xact_lock callers of the same name use, instead of hashtext.
  */
-export async function withNamedLock<T>(name: string, fn: () => Promise<T>, waitMs = 60_000): Promise<T> {
-  const client = new Client({ ...directConnectionConfig(), connectionTimeoutMillis: 5_000 });
-  client.on("error", (err) => opsError("db.lock_connection_error", err, { op: name }));
-  await client.connect();
+export async function withNamedLock<T>(
+  name: string,
+  fn: (lock: HeldLock) => Promise<T>,
+  waitMs = 60_000,
+  opts: { wide?: boolean } = {},
+): Promise<T> {
+  const st = lockState();
+  const deadline = Date.now() + waitMs;
+  const key = opts.wide ? "hashtextextended($1, 0)" : "hashtext($1)";
+  const local = `${opts.wide ? "w" : "n"}:${name}`;
+  // In this process: one holder of a name at a time, in order of arrival. A session takes an advisory lock
+  // it already holds again (they are re-entrant), so this line is what keeps two callers here apart.
+  const prev = st.chains.get(local) ?? Promise.resolve();
+  let free!: () => void;
+  const mine = new Promise<void>((r) => (free = r));
+  const tail = prev.then(() => mine);
+  st.chains.set(local, tail);
+  wanted(+1);
   try {
-    // SET LOCAL, in a transaction that ends as soon as the lock is held: the
-    // session lock outlives the COMMIT, the timeout does not leak past it.
-    await client.query("BEGIN");
-    try {
-      await client.query(`SET LOCAL lock_timeout = ${Math.max(1, Math.round(waitMs))}`);
-      await client.query("SELECT pg_advisory_lock(hashtext($1))", [name]);
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw err;
+    if (!(await settlesBy(prev, deadline))) throw lockTimeout(name, waitMs);
+    let gen = -1;
+    for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
+      const { client, gen: g } = await lockClient();
+      const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name]);
+      if (r.rows[0]?.ok) {
+        gen = g;
+        break;
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) throw lockTimeout(name, waitMs);
+      await new Promise((res) => setTimeout(res, Math.min(pause, left)));
     }
+    st.held++;
+    let unlocked = false;
+    const unlock = async () => {
+      if (unlocked) return;
+      unlocked = true;
+      st.held--;
+      // On the connection it was taken on; a new connection never had it. An unlock that does not come back
+      // true leaves the lock on a session that lives on: the connection is thrown away so it goes.
+      const c = st.client;
+      if (!c || st.gen !== gen) return;
+      const ok = await lockQuery(c, `SELECT pg_advisory_unlock(${key}) AS ok`, [name]).then((r) => r.rows[0]?.ok === true, () => false);
+      if (!ok) loseLockConnection(c, new Error(`the unlock of ${name} did not succeed`));
+    };
     try {
-      return await fn();
+      // Taken, but past the caller's wait (the last try, or the connection, was slow): it is not entered.
+      if (Date.now() > deadline) throw lockTimeout(name, waitMs);
+      return await fn({
+        query: (text, values = []) => {
+          const c = st.client;
+          if (!c || st.gen !== gen) return Promise.reject(new Error(`the lock ${name} was lost with its connection`));
+          return lockQuery(c, text, values);
+        },
+      });
     } finally {
-      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [name]).catch(() => {});
+      await unlock();
     }
   } finally {
-    await client.end().catch(() => {});
+    free();
+    wanted(-1);
+    // The line is forgotten only once it is empty: a waiter that gave up must not clear it while the one
+    // before it still holds the name.
+    void tail.then(() => {
+      if (st.chains.get(local) === tail) st.chains.delete(local);
+    });
   }
+}
+
+/** What a holder of a named lock may do with it. */
+export interface HeldLock {
+  /** One statement on the connection that holds the lock: for work that must not wait for a pooled connection
+   *  while holding it (others take a pooled connection, then wait for this lock). Short statements only: every
+   *  lock in the process shares this connection. Refused once the lock was lost with its connection. */
+  query(text: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }>;
+}
+
+interface LockState {
+  client: Client | null;
+  opening: Promise<Client> | null;
+  /** Moves on every connect and every loss: a lock is let go only on the connection it was taken on. */
+  gen: number;
+  chains: Map<string, Promise<unknown>>;
+  held: number;
+  /** Callers waiting for or holding a lock: while any, the connection keeps the process alive. */
+  wanted: number;
+  /** The lock connection's statements, one at a time, so each one's time limit starts when it is sent. */
+  line: Promise<unknown>;
+}
+
+// On globalThis, not in this module: a process can load more than one copy of this file (the web build's
+// instrumentation and its routes did, boot.ts), and two copies must still share one lock connection.
+const LOCK_STATE = Symbol.for("foldrun.db.namedLocks");
+function lockState(): LockState {
+  const g = globalThis as unknown as Record<symbol, LockState | undefined>;
+  return (g[LOCK_STATE] ??= { client: null, opening: null, gen: 0, chains: new Map(), held: 0, wanted: 0, line: Promise.resolve() });
+}
+
+type Stream = { ref?: () => void; unref?: () => void };
+const streamOf = (c: Client) => (c as unknown as { connection?: { stream?: Stream } }).connection?.stream;
+
+// An idle lock connection must not keep a process alive (a script that took one lock, a test file); one that
+// a caller is waiting on or holding must, or a one-shot script could exit between a try and its answer.
+function wanted(d: 1 | -1): void {
+  const st = lockState();
+  st.wanted += d;
+  const s = st.client && streamOf(st.client);
+  if (st.wanted > 0) s?.ref?.();
+  else s?.unref?.();
+}
+
+/** The lock connection is gone, or thrown away: every lock this process held on it went with it. */
+function loseLockConnection(c: Client, err: unknown): void {
+  const st = lockState();
+  if (st.client !== c) return;
+  if (st.held > 0) opsError("db.lock_connection_lost", err, { op: `${st.held} held` });
+  st.client = null;
+  st.gen++;
+  c.end().catch(() => {});
+}
+
+async function lockClient(): Promise<{ client: Client; gen: number }> {
+  const st = lockState();
+  if (!st.client) {
+    st.opening ??= (async () => {
+      // Named so pg_stat_activity tells lock connections apart from the rest.
+      const c = new Client({ ...directConnectionConfig(), connectionTimeoutMillis: 5_000, application_name: `foldrun-locks:${process.pid}` });
+      c.on("error", (err) => {
+        opsError("db.lock_connection_error", err);
+        loseLockConnection(c, err);
+      });
+      c.on("end", () => loseLockConnection(c, new Error("the lock connection closed")));
+      await c.connect();
+      st.client = c;
+      st.gen++;
+      if (st.wanted <= 0) streamOf(c)?.unref?.();
+      return c;
+    })().finally(() => {
+      st.opening = null;
+    });
+    await st.opening;
+  }
+  if (!st.client) throw new Error("the lock connection closed as it opened");
+  return { client: st.client, gen: st.gen };
+}
+
+/** One statement on the lock connection, in line, bounded from when it is sent: a connection that stops
+ *  answering for 10 s is thrown away (and every lock on it with it, logged). */
+function lockQuery(c: Client, text: string, values: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number | null }> {
+  const st = lockState();
+  const run = async () => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        c.query(text, values),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error("the database did not answer the lock connection within 10 s");
+            loseLockConnection(c, err);
+            reject(err);
+          }, 10_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const out = st.line.then(run, run);
+  st.line = out.catch(() => undefined);
+  return out;
+}
+
+/** True when `p` settles before `deadline`; false when the deadline comes first. */
+async function settlesBy(p: Promise<unknown>, deadline: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const settled = p.then(() => true, () => true);
+  try {
+    return await Promise.race([settled, new Promise<boolean>((r) => { timer = setTimeout(() => r(false), Math.max(0, deadline - Date.now())); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function lockTimeout(name: string, waitMs: number): Error {
+  return Object.assign(new Error(`lock timeout: ${name} is still held after ${Math.round(waitMs / 100) / 10} s`), { code: "55P03" });
+}
+
+/** For tests: whether the lock connection is open, and how many locks this process holds on it. */
+export function namedLocksForTest(): { open: boolean; held: number; names: number } {
+  const st = lockState();
+  return { open: Boolean(st.client), held: st.held, names: st.chains.size };
+}
+
+/** For tests: close the lock connection, as a dropped connection would. */
+export async function dropLockConnectionForTest(): Promise<void> {
+  const st = lockState();
+  if (st.client) loseLockConnection(st.client, new Error("dropped by a test"));
 }
 
 /**
  * A connection of its own, straight to the database, for as long as `fn`
- * runs (migrations, a session advisory lock held across statements). Opened
- * and closed per call: these are rare, and a standing pool of them would
- * count against max_connections on every replica for nothing.
+ * runs. For migrations at boot only (a session lock and DDL on the same
+ * connection): opened and closed per call. Boot runs them before LISTEN
+ * starts, so a booting process never holds both (connection budget,
+ * foldrun-infra dev/ci/db-connection-budget.py). A lock across statements
+ * elsewhere is withNamedLock, which never opens a connection per caller.
  */
 export async function withDirectClient<T>(fn: (c: Client) => Promise<T>): Promise<T> {
   const client = new Client({ ...directConnectionConfig(), connectionTimeoutMillis: 5_000 });
   client.on("error", (err) => opsError("db.direct_connection_error", err));
-  await client.connect();
   try {
+    await client.connect();
     return await fn(client);
   } finally {
     await client.end().catch(() => {});
