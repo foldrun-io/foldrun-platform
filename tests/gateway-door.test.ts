@@ -3239,6 +3239,7 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
   const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
   assert.match(refused, /reason=unpriced_field/);
   assert.match(refused, /kind=safeguards/);
+});
 
 // With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
 test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async () => {
