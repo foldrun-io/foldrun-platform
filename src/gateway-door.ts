@@ -62,9 +62,9 @@ import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECOND
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
-import { checkDocsInput, DOCS_RATE_PER_MINUTE } from "./docs-read.ts";
+import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
 
 
@@ -878,7 +878,9 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   try {
     // Every request of the key, replays too, before the claim store is touched (Codex review): a key past it costs
     // the database nothing. Four times the read rate, so replays never eat the reads; the reads have their own bucket.
-    const admit = await rateLimit(`gwd:${who.keyId}`, DOCS_RATE_PER_MINUTE * 4, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
+    // foldrun's own docs (FOL-628) have buckets of their own, so free reads never use up the paid ones.
+    const own = isFoldrunLibrary(checked.input.library);
+    const admit = await rateLimit(own ? `gwdf:${who.keyId}` : `gwd:${who.keyId}`, (own ? FOLDRUN_DOCS_RATE_PER_MINUTE : DOCS_RATE_PER_MINUTE) * 4, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
     if (!admit.allowed) return fail(res, 429, "too many docs requests for this key — wait a moment", { "retry-after": String(admit.retryAfter > 0 ? admit.retryAfter : 10) }, "too_many_requests");
     if (bound) {
       const inputHash = crypto.createHash("sha256").update(JSON.stringify(["docs", checked.input.library, checked.input.topic ?? null, checked.input.tokens])).digest("hex");
@@ -904,8 +906,11 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     };
     // Held before it runs, as a docs_read server tool call is (pricedRunners): pricing.tool_docs from the plan's
     // credit, then the wallet, under every limit a model call meets; charged only when the docs came back.
-    // A meter that did not answer is a 503 to retry, never a payment refusal (Codex review).
-    const held = await holdToolCall(toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
+    // A meter that did not answer is a 503 to retry, never a payment refusal (Codex review). foldrun's own docs are
+    // free (FOL-628): no hold, no ledger row, the meter never asked.
+    const held = own
+      ? { ok: true as const, close: async (_charged: boolean) => {} }
+      : await holdToolCall(toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
     if (!held.ok) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
       if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
@@ -924,15 +929,20 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       const id = `docs_${crypto.randomBytes(12).toString("base64url")}`;
       let answer: Record<string, unknown>;
       if ("error" in got) {
-        const message = got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
+        const message = own
+          ? got.error === "no_results"
+            ? 'foldrun\'s docs have no such page or part, and nothing for that topic: ask with no topic for the list of pages'
+            : "foldrun's docs are not on this server: read them at https://docs.foldrun.io"
+          : got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
         answer = { id, tool: "docs", status: "failed", error: { type: got.error, message }, usage: { requests: 0 } };
       } else {
         answer = { id, tool: "docs", status: "succeeded", result: got.result, usage: { requests: 1 } };
       }
       // Every accepted read is logged with its id and outcome, so the id a caller quotes finds it (Codex review).
-      opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "docs", requestId: id, outcome: "error" in got ? got.error : "succeeded", count: "error" in got ? 0 : 1, provider: "error" in got ? "context7" : got.via, streaming: false });
-      // Charged when the docs came back, whatever happens to the answer next: a failed read is free.
-      charge = !("error" in got);
+      opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "docs", requestId: id, outcome: "error" in got ? got.error : "succeeded", count: "error" in got ? 0 : 1, provider: "error" in got ? (own ? "foldrun" : "context7") : got.via, streaming: false });
+      // Charged when the docs came back, whatever happens to the answer next: a failed read is free (and foldrun's own
+      // docs always are: their hold above is none).
+      charge = !own && !("error" in got);
       if (bound && claim) {
         // The answer under a key is sent only once it is kept, so every retry gets this same answer (Codex review).
         // Not known to be kept (the write failed, or its acknowledgement was lost while the row committed): the read
@@ -995,7 +1005,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
   // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
-  if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : Object.keys(SERVER_TOOL_TYPES).join(","));
+  if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().join(","));
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review and POST /v1/docs`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
@@ -1165,7 +1175,8 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
     // the docs came back (not found, nothing for the topic, Context7 busy or
     // silent: free), as POST /v1/docs is.
-    ...(inner.docs ? { docs: (input, ctx) => priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const }) } : {}),
+    // foldrun's own docs (FOL-628, library "foldrun") are free: no hold, the meter never asked.
+    ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
   };
 }
 

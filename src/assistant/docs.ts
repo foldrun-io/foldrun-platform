@@ -153,7 +153,7 @@ export function docUrl(doc: string, anchor: string): string {
 }
 
 /** The best sections for a query, BM25, each cut to `snippet` characters. */
-export function searchDocs(query: string, k = 6, snippet = 1_600): DocHit[] {
+export function searchDocs(query: string, k = 6, snippet = 1_600, more = "… (read_doc for the rest)"): DocHit[] {
   const sections = docSections();
   const q = [...new Set(terms(query))];
   if (!q.length || !sections.length) return [];
@@ -186,7 +186,7 @@ export function searchDocs(query: string, k = 6, snippet = 1_600): DocHit[] {
         section: s.trail.join(" › ") || s.docTitle,
         anchor: s.anchor,
         url: docUrl(s.doc, s.anchor),
-        text: s.text.length > snippet ? `${s.text.slice(0, snippet)}\n… (read_doc for the rest)` : s.text,
+        text: s.text.length > snippet ? `${s.text.slice(0, snippet)}\n${more}` : s.text,
         score: Math.round(score * 100) / 100,
       };
     });
