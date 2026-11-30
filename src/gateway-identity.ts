@@ -234,5 +234,9 @@ export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buf
 
 /** One line per part taken out (names from the table, never the caller's). */
 export function logDroppedParts(dropped: readonly DroppedPart[], tenant: string | undefined, surface: "gateway" | "egress"): void {
-  for (const d of dropped) opsLog("info", d.kind === "tool" ? "gateway.tool_dropped" : "gateway.field_dropped", { surface, tenant, kind: d.part });
+  // Each event name a literal (tests/log-guard.test.ts).
+  for (const d of dropped) {
+    if (d.kind === "tool") opsLog("info", "gateway.tool_dropped", { surface, tenant, kind: d.part });
+    else opsLog("info", "gateway.field_dropped", { surface, tenant, kind: d.part });
+  }
 }
