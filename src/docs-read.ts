@@ -301,7 +301,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     if (source.length + 2 + text.length <= cap) return done(`${source}\n\n${text}`);
     // Too long for what may come back: its headings first, then as much of its opening as fits, so the next read asks
     // for the part it needs.
-    const outline = sections.filter((x) => x.heading && x.level <= 3).map((x) => `${"  ".repeat(x.level - 2)}- ${x.heading}`).join("\n");
+    const outline = sections.filter((x) => x.heading && x.level <= 3).map((x) => `${"  ".repeat(x.level - 2)}- ${linked(x.heading, slug)}`).join("\n");
     const lead = `${source}\n\n${slug} is longer than this read allows — ask for one part with topic "${slug}#<heading>".\n\nIts headings:\n${outline}\n\nIt opens:\n`;
     // The cut is done()'s (cutAt: never half a surrogate pair), on the whole text (Codex).
     return done(`${lead}${text}`, true);
@@ -323,7 +323,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     const body = cutClean(linked(h.text, h.doc), 2_000);
     if (body.cut) clipped = true;
     const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
-    return `### ${h.docTitle} › ${h.section}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
+    return `### ${h.docTitle} › ${linked(h.section, h.doc)}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
   });
   return done(parts.join(SEPARATOR), clipped);
 }
