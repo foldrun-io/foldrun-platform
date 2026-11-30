@@ -2530,6 +2530,37 @@ test("docs_read library foldrun (FOL-628): the list, a page, a part of one, a lo
   }
 });
 
+test("docs_read library foldrun, Codex round 1: a site heading id with an apostrophe; a cut never inside a link or a surrogate pair; a clipped search says it was cut", async () => {
+  const dr = await import("../src/docs-read.ts");
+  const ad = await import("../src/assistant/docs.ts");
+  const link = "https://docs.foldrun.io/flows/";
+  const long = `${"word ".repeat(392)}see ${link} for more ${"tail ".repeat(400)}`;
+  ad.registerDocsSource(() => ({
+    "api-usage.md": "# Using the API\n\n## Server tool: a library's current docs\n\nRead a library.\n",
+    "emoji.md": `# Emoji\n\n${"😀".repeat(3000)}\n`,
+    "linky.md": `# Linky\n\n## Webhooks deep\n\n${long}\n`,
+  }));
+  try {
+    assert.equal(dr.siteAnchor("Server tool: a library's current docs"), "server-tool-a-librarys-current-docs");
+    const read = (topic: string, tokens = 5000) => dr.readFoldrunDocs({ library: "foldrun", topic, tokens }, 100_000);
+    const part = read("api-usage#server-tool-a-librarys-current-docs");
+    assert.ok("result" in part && /Read a library\./.test(part.result.text), "the id docs.foldrun.io gives the heading");
+    const em = read("emoji", 1000);
+    assert.ok("result" in em);
+    assert.equal(em.result.truncated, true);
+    assert.equal(dr.safeText(em.result.text), em.result.text, "never half of an emoji at the cut");
+    const found = read("webhooks deep word tail");
+    assert.ok("result" in found, JSON.stringify(found));
+    assert.equal(found.result.truncated, true, "a section cut in the search: said to be cut");
+    assert.match(found.result.text, /… \(the rest: topic "linky#webhooks-deep"\)/);
+    assert.doesNotMatch(found.result.text, /https:\/\/docs\.foldrun(?!\.io\/)/, "no shortened link");
+    const urls = st.urlsInConversation([{ role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_l", name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: "srvtoolu_l", content: { type: "docs_read_result", ...found.result } }] }] as never);
+    for (const u of urls) assert.ok(u === link || u === "https://docs.foldrun.io/linky/", `only whole links: ${u}`);
+  } finally {
+    ad.registerDocsSource(null);
+  }
+});
+
 test("docs_read: the gateway says it runs the newest type only (a client offers each type it is told of); the older one still runs the same tool", () => {
   assert.deepEqual(st.advertisedServerToolTypes().filter((t) => t.startsWith("docs_read_")), ["docs_read_20261201"]);
   for (const type of ["docs_read_20261130", "docs_read_20261201"]) assert.equal(st.serverToolsOf({ tools: [{ type, name: "docs_read" }] })![0]!.kind, "docs");

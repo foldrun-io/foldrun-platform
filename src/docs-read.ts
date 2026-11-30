@@ -194,6 +194,20 @@ export function docsText(answer: Json): string {
 
 /** A page's public address. */
 const pageUrl = (slug: string) => `${FOLDRUN_DOCS_SITE}/${slug}/`;
+/** A heading's id on docs.foldrun.io (Astro's, github-slugger's rule: lower case, punctuation dropped, spaces as
+ *  hyphens — "a library's docs" is a-librarys-docs), which the dashboard's anchorOf spells differently (Codex). */
+export function siteAnchor(heading: string): string {
+  return heading.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
+}
+/** At most `max` characters of `text`, never inside a link (a shortened address would read as a whole one and become
+ *  followable, Codex) or a surrogate pair. */
+function cutClean(text: string, max: number): { text: string; cut: boolean } {
+  if (text.length <= max) return { text, cut: false };
+  let end = cutAt(text, max).length;
+  const start = text.lastIndexOf("http", end);
+  if (start >= 0 && !/\s/.test(text.slice(start, end)) && /\S/.test(text[end] ?? "")) end = start;
+  return { text: text.slice(0, end), cut: true };
+}
 /** `<page>` or `<page>#<heading or anchor>` (`.md` allowed), nothing else: a page read rather than a search. */
 const PAGE_TOPIC = /^([a-z0-9][a-z0-9-]{0,60})(?:\.md)?(?:#(.{1,200}))?$/i;
 
@@ -232,7 +246,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     const source = `Source: ${pageUrl(slug)}`;
     if (asPage[2] !== undefined) {
       const want = asPage[2].trim().toLowerCase().replace(/^#+\s*/, "");
-      const exact = sections.findIndex((x) => x.heading && (x.heading.toLowerCase() === want || x.anchor === anchorOf(want)));
+      const exact = sections.findIndex((x) => x.heading && (x.heading.toLowerCase() === want || x.anchor === anchorOf(want) || siteAnchor(x.heading) === want));
       const i = exact >= 0 ? exact : sections.findIndex((x) => x.heading && x.heading.toLowerCase().includes(want));
       if (!want || i < 0) return { error: "no_results" };
       const head = sections[i]!;
@@ -245,11 +259,22 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     // for the part it needs.
     const outline = sections.filter((x) => x.heading && x.level <= 3).map((x) => `${"  ".repeat(x.level - 2)}- ${x.heading}`).join("\n");
     const lead = `${source}\n\n${slug} is longer than this read allows — ask for one part with topic "${slug}#<heading>".\n\nIts headings:\n${outline}\n\nIt opens:\n`;
-    return done(`${lead}${text.slice(0, Math.max(0, cap - lead.length))}`, true);
+    // The cut is done()'s (cutAt: never half a surrogate pair), on the whole text (Codex).
+    return done(`${lead}${text}`, true);
   }
-  const hits = searchDocs(topic, 6, 2_000, `… (read the rest with topic "<page>#<heading>")`);
+  // Whole sections from the search, each cut here: clean of links and surrogate pairs, and counted as cut (Codex).
+  const hits = searchDocs(topic, 6, Number.MAX_SAFE_INTEGER);
   if (!hits.length) return { error: "no_results" };
-  return done(hits.map((h) => `### ${h.docTitle} › ${h.section}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${h.anchor ? `#${h.anchor}` : ""}"\n\n${h.text}`).join(SEPARATOR));
+  let clipped = false;
+  const parts = hits.map((h) => {
+    const leaf = h.section.split(" › ").at(-1) ?? "";
+    const id = leaf && leaf !== h.docTitle ? siteAnchor(leaf.replace(/`/g, "")) : "";
+    const body = cutClean(h.text, 2_000);
+    if (body.cut) clipped = true;
+    const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
+    return `### ${h.docTitle} › ${h.section}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
+  });
+  return done(parts.join(SEPARATOR), clipped);
 }
 
 /**
