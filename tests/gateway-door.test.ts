@@ -3239,4 +3239,31 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
   const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
   assert.match(refused, /reason=unpriced_field/);
   assert.match(refused, /kind=safeguards/);
+||||||| parent of b0b970f (test(gateway): a door call writes its row and the trace keeps tool input only while on, on a real Postgres (FOL-581))
+
+// With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
+test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async () => {
+  process.env.FOLDRUN_DATABASE_URL = process.env.FOLDRUN_TEST_DATABASE_URL;
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const { flushGatewayCalls, recentGatewayCalls } = await import("../src/gateway-calls.ts");
+  const { startTrace, traceView, setTraceCopy } = await import("../src/gateway-trace.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_obsdb");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const call = async () => { const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obsdb" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: "hi" }] }) }); assert.equal(r.status, 200); await r.text(); await new Promise((ok) => setTimeout(ok, 80)); };
+    await call();
+    await flushGatewayCalls();
+    const tenant = Object.values(table)[0].tenant;
+    const rows = await recentGatewayCalls(tenant, { days: 1, limit: 10 });
+    assert.equal(rows.length, 1, "a row was written");
+    assert.equal(rows[0].client, "claude-cli");
+    assert.equal(rows[0].tools, 1);
+    assert.equal((await traceView(tenant)).steps.length, 0, "trace off: nothing kept");
+    await startTrace(tenant, 5, "t");
+    await call();
+    await flushGatewayCalls();
+    assert.equal((await recentGatewayCalls(tenant, { days: 1, limit: 10 })).length, 2);
+    setTraceCopy(tenant, null);
+  });
 });
