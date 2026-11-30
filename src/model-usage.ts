@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { modelUsage } from "./schema.ts";
@@ -310,7 +311,7 @@ export async function closeUntilLanded(id: string, outcome: Outcome, opts: { fir
     await close(id, outcome);
     return { landed: true };
   } catch (err) {
-    console.error(`[foldrun] model call ${id}: close failed (${err instanceof Error ? err.message : err}) — retried until it lands`);
+    opsError("gateway.close_retrying", err);
   }
   if (closing.has(id)) return { landed: false };
   closing.add(id);
@@ -328,7 +329,7 @@ export async function closeUntilLanded(id: string, outcome: Outcome, opts: { fir
           delay = Math.min(delay * 2, maxDelayMs);
         }
       }
-      console.error(`[foldrun] model call ${id}: close never landed — the sweep settles it at its estimate`);
+      opsError("gateway.close_gave_up", new Error("close never landed; the sweep settles the call at its estimate"));
     } finally {
       closing.delete(id);
     }
