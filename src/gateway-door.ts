@@ -216,8 +216,9 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer | "too-large"
   return Buffer.concat(chunks);
 }
 
-/** What a gateway key has spent against its own limits, as charged — the
- *  numbers its limits are checked in, and the ones Settings → API keys shows. */
+/** What a gateway key has spent, as charged: its finished calls, never an
+ *  open call's hold (FOL-588), as Settings → API keys shows. Its limits are
+ *  checked in reserveCall, which counts holds too. */
 export interface GatewayUsage {
   metered: boolean;
   capUsd: number | null;
@@ -253,7 +254,10 @@ export async function usageOf(who: GatewayWho, now = new Date()): Promise<Gatewa
   if (hit && now.getTime() - hit.at < USAGE_CACHE_MS && hit.usage.day === day) return hit.usage;
   const job = meterJobOf(who.keyId, who.grant);
   const m = chargeMargin();
-  const [spentUsd, todayUsd] = await Promise.all([spentByJob(who.tenant, job, undefined, m), spentByJob(who.tenant, job, day, m)]);
+  // Finished calls only: an open call's hold (its worst case, $1–2 for a
+  // Claude Code call) is not spent, and counted it made the line jump down
+  // as calls closed (FOL-588). Limits are held in reserveCall, not here.
+  const [spentUsd, todayUsd] = await Promise.all([spentByJob(who.tenant, job, undefined, m, { finished: true }), spentByJob(who.tenant, job, day, m, { finished: true })]);
   const usage: GatewayUsage = { metered: true, capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, spentUsd, todayUsd, day };
   if (usageCache.size >= 10_000) usageCache.clear();
   usageCache.set(who.keyId, { at: now.getTime(), usage });
@@ -1925,12 +1929,17 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         upstream = reply;
         break;
       }
-      // Never connected: nothing reached the provider, nothing is charged;
-      // anything else may have been billed, so it stands at its estimate (as
-      // the egress proxy does).
-      await metered?.finish(NEVER_CONNECTED.test(code) || /^(ERR_TLS_CERT_ALTNAME_INVALID|CERT_)/.test(code) ? 0 : 200, false).catch((e) => opsError("gateway.close_failed", e));
+      // No reply came (never connected, reset, timed out, or the caller left
+      // while it waited): a failed call is free (owner rule; FOL-589, as the
+      // egress proxy does). The caller was sent nothing, so nothing is had
+      // for free by hanging up; a provider that went on to bill the platform
+      // for a reply nobody received is the operator's cost, not the account's.
+      // Closed at nothing, it says so (UNSENT), so a caller inside the door
+      // (debate, review) gives back what it held; a close that did not land
+      // may still be settled at its estimate, so it does not.
+      const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
       clearTimeout(idle);
-      return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`);
+      return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`, free ? { [UNSENT]: "1" } : {});
     }
     opsLog("warn", "gateway.upstream_retry", { provider, status: reply ? reply.status : 0, ...(code ? { code } : {}), tenant: who.tenant, key: who.keyId });
     if (reply) {
@@ -2062,20 +2071,22 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // pool is told what came back — once, whatever happens to the stream.
   const ok = upstream.status >= 200 && upstream.status < 300;
   const reader = pooled && ok && pathname === "/v1/messages" ? new UsageReader("anthropic", upstream.headers.get("content-type")) : null;
+  // Read to its end; a cut one tells the pool what it used so far (FOL-589).
+  let complete = false;
   const tell = async () => {
     if (!pooled) return;
     await pooled.pool
-      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.result() ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
+      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
       .catch((e) => opsError("gateway.login_record_failed", e));
   };
   if (!upstream.body) {
+    complete = true;
     await metered?.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
     if (!ok) logUpstreamRefusal(upstream.status, "", { provider, model: loggedModel, tenant: who.tenant, key: who.keyId });
     await tell();
     clearTimeout(idle);
     return void res.end();
   }
-  let complete = false;
   const beat = (upstream.headers.get("content-type") ?? "").includes("text/event-stream") ? sseKeepAlive(res) : null;
   // A refusal's body is kept as it goes past (the first REFUSAL_KEEP bytes),
   // so the log can say WHY Anthropic said no — the client still gets every
@@ -2092,7 +2103,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     complete = true;
   } catch {
-    // The caller left or the provider cut off: charged at the estimate.
+    // The caller left or the provider cut off: charged what it used so far
+    // (Anthropic's stream), else at the estimate (FOL-589, in finish).
     if (!isGone() && !res.destroyed) noteEnd(res, abort.signal.aborted ? "timeout" : "upstream_cut");
   } finally {
     beat?.stop();
@@ -2101,6 +2113,17 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     res.end();
     if (refusal) logUpstreamRefusal(upstream.status, refusal.text(), { provider, model: loggedModel, tenant: who.tenant, key: who.keyId });
     await tell();
+  }
+}
+
+/** The output limit a message call was sent with (Infinity when it cannot
+ *  be read): what a cut reply's guessed output is held under (FOL-589). */
+function sentMaxTokens(body: Buffer | null): number {
+  try {
+    const m = (JSON.parse(body?.toString("utf8") ?? "") as { max_tokens?: unknown }).max_tokens;
+    return typeof m === "number" && Number.isFinite(m) && m >= 0 ? m : Infinity;
+  } catch {
+    return Infinity;
   }
 }
 
@@ -2345,7 +2368,8 @@ async function loginCouldServe(provider: string, model: string): Promise<boolean
 }
 
 /** A header the door's own refusal carries when nothing was sent (no
- *  key, no login): a caller inside the door may free what it held. */
+ *  key, no login), or nothing was charged (no reply came: FOL-589): a
+ *  caller inside the door may free what it held. */
 const UNSENT = "x-foldrun-unsent";
 
 /** The Responses request as a login's address takes it: asked as a stream

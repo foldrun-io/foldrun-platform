@@ -602,33 +602,40 @@ export async function spentToday(tenant: string, now = new Date()): Promise<numb
  *  or one UTC day — each row at the margin it was held at; a row from before
  *  margins were kept, at `margin` (pass the one in force now). The gateway's
  *  keys are jobs — `gateway:<key id>` — so this is a key's spend against its
- *  limits. `margin` 1 gives the price list's cost for such rows. */
-export async function spentByJob(tenant: string, job: string, day?: string, margin = 1): Promise<number> {
+ *  limits. `margin` 1 gives the price list's cost for such rows.
+ *  `finished`: calls that have ended only (closed, or at their estimate),
+ *  never an open call's hold — what a person is shown as spent, so the
+ *  number only goes up (FOL-588). A limit is checked in reserveCall, which
+ *  counts holds; this never decides one. */
+export async function spentByJob(tenant: string, job: string, day?: string, margin = 1, opts: { finished?: boolean } = {}): Promise<number> {
   if (databaseEnabled()) {
+    const ended = opts.finished ? sql` AND status <> 'open'` : sql``;
     const [r] = (
       await ormRequired().execute(
         day
-          ? sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND day = ${day}`
-          : sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job}`,
+          ? sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND day = ${day}${ended}`
+          : sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job}${ended}`,
       )
     ).rows as { s: string }[];
     return round6(Number(r?.s ?? 0));
   }
-  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && (!day || x.day === day)).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
+  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && (!day || x.day === day) && (!opts.finished || x.status !== "open")).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
 }
 
 /** What a job's wallet-paid calls were CHARGED (an account key's wallet
- *  budget, FOL-208): every call the plan did not cover. */
-export async function walletSpentByJob(tenant: string, job: string, margin = 1): Promise<number> {
+ *  budget, FOL-208): every call the plan did not cover. `finished` as for
+ *  spentByJob: ended calls only, for what a person is shown (FOL-588). */
+export async function walletSpentByJob(tenant: string, job: string, margin = 1, opts: { finished?: boolean } = {}): Promise<number> {
   if (databaseEnabled()) {
+    const ended = opts.finished ? sql` AND status <> 'open'` : sql``;
     const [r] = (
       await ormRequired().execute(
-        sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false`,
+        sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false${ended}`,
       )
     ).rows as { s: string }[];
     return round6(Number(r?.s ?? 0));
   }
-  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
+  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true && (!opts.finished || x.status !== "open")).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
 }
 
 /** The calls one run made (for its charge and the per-step trace). */
