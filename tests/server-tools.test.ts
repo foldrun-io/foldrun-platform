@@ -2539,7 +2539,7 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     "api-usage.md": "# Using the API\n\n## Server tool: a library's current docs\n\nRead a library.\n",
     "emoji.md": `# Emoji\n\n${"😀".repeat(3000)}\n`,
     "linky.md": `# Linky\n\n## Webhooks deep\n\n${long}\n`,
-    "checks.md": "# Checks\n\n## Rules\n\n### secret/hardcoded\n\nA key in a file, see [the API](api-usage#server-tool-a-librarys-current-docs) and [elsewhere](https://x.example/y) and [Deploying](/checks/).\n\n## Example\n\nfirst\n\n## Example\n\nsecond one\n\n## v1.0\n\nthe dotted one\n\n## v1-0\n\nthe hyphened one\n",
+    "checks.md": "# Checks\n\n## Rules\n\n### secret/hardcoded\n\nA key in a file, see [the API](api-usage#server-tool-a-librarys-current-docs) and [elsewhere](https://x.example/y) and [Deploying](/checks/) and [here](#example).\n\n## Example\n\nfirst\n\n## Example\n\nsecond one\n\n## v1.0\n\nthe dotted one\n\n## v1-0\n\nthe hyphened one\n",
     "inner.md": `# Inner\n\n## Inner links\n\n${"word ".repeat(392)}see https://x.example/a/http/b/http/c/d/e for it ${"tail ".repeat(400)}\n`,
   }));
   try {
@@ -2566,7 +2566,7 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     const second = read("checks#example-1");
     assert.ok("result" in second && /second one/.test(second.result.text) && !/first/.test(second.result.text), "the repeated heading by its -1 id");
     assert.match(rule.result.text, /\[the API\]\(https:\/\/docs\.foldrun\.io\/api-usage\/#server-tool-a-librarys-current-docs\)/, "a link to another page is made whole");
-    assert.match(rule.result.text, /\[elsewhere\]\(https:\/\/x\.example\/y\) and \[Deploying\]\(https:\/\/docs\.foldrun\.io\/checks\/\)/);
+    assert.match(rule.result.text, /\[elsewhere\]\(https:\/\/x\.example\/y\) and \[Deploying\]\(https:\/\/docs\.foldrun\.io\/checks\/\) and \[here\]\(https:\/\/docs\.foldrun\.io\/checks\/#example\)/);
     const whole = read("checks#checks");
     assert.ok("result" in whole && /second one/.test(whole.result.text) && /A key in a file/.test(whole.result.text), "the title's id is the page");
     const hyph = read("checks#v1-0");

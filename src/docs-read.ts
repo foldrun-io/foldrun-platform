@@ -258,11 +258,13 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   // A page's link to another page (`[x](runs#test-runs)`) made whole, as docs.foldrun.io makes it: read against the
   // source address it would land on a page that is not there (Codex).
   const pageSet = new Set(Object.keys(docs).map((f) => f.replace(/\.md$/, "")));
-  const linked = (text: string) =>
-    text.replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all));
+  // A link within the page (`[x](#beta)`) gets its own page's address, since a search answer mixes pages (Codex).
+  const linked = (text: string, from: string) =>
+    text
+      .replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all))
+      .replace(/\]\((#[^)\s]+)\)/g, (_all, hash: string) => `](${pageUrl(from)}${hash})`);
   // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
-  const done = (raw: string, cut = false) => {
-    const text = linked(raw);
+  const done = (text: string, cut = false) => {
     const c = cutClean(text, cap);
     return { result: { library: FOLDRUN_LIBRARY, title: "foldrun docs", text: c.text, truncated: cut || c.cut }, via: "foldrun" };
   };
@@ -276,7 +278,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   if (asPage && (pages.includes(asPage[1]!.toLowerCase()) || asPage[2] !== undefined)) {
     const slug = asPage[1]!.toLowerCase();
     if (!pages.includes(slug)) return { error: "no_results" };
-    const text = linked(docs[`${slug}.md`]!); // links whole before it is measured against the cap (Codex)
+    const text = linked(docs[`${slug}.md`]!, slug); // links whole before it is measured against the cap (Codex)
     const sections = docSections().filter((x) => x.doc === slug);
     const source = `Source: ${pageUrl(slug)}`;
     const wantOf = (raw: string) => raw.trim().toLowerCase().replace(/^#+\s*/, "");
@@ -294,7 +296,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
       const head = sections[i]!;
       let body = head.text;
       for (let j = i + 1; j < sections.length && sections[j]!.level > head.level; j++) body += `\n\n${sections[j]!.text}`;
-      return done(`${source}\n\n${body}`);
+      return done(`${source}\n\n${linked(body, slug)}`);
     }
     if (source.length + 2 + text.length <= cap) return done(`${source}\n\n${text}`);
     // Too long for what may come back: its headings first, then as much of its opening as fits, so the next read asks
@@ -318,7 +320,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   }
   const parts = hits.map((h) => {
     const id = idOf.get(h.index) ?? "";
-    const body = cutClean(h.text, 2_000);
+    const body = cutClean(linked(h.text, h.doc), 2_000);
     if (body.cut) clipped = true;
     const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
     return `### ${h.docTitle} › ${h.section}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
