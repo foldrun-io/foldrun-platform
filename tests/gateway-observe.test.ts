@@ -29,6 +29,19 @@ test("a streamed reply is counted, in pieces too", () => {
   assert.equal(s.toolsOffered, 2);
 });
 
+test("cached input is counted apart: input_tokens leaves it out, the shape keeps both", () => {
+  const usage = { input_tokens: 10, cache_creation_input_tokens: 200, cache_read_input_tokens: 3000, output_tokens: 5 };
+  const json = new ReplyTap("application/json");
+  json.feed(Buffer.from(JSON.stringify({ content: [], stop_reason: "end_turn", usage })));
+  const sj = callShape(request, json.result());
+  assert.equal(sj.inputTokens, 10); assert.equal(sj.cachedInputTokens, 3200);
+  const stream = new ReplyTap("text/event-stream");
+  stream.feed(Buffer.from(`data: ${JSON.stringify({ type: "message_start", message: { usage } })}\n\n`));
+  const ss = callShape(request, stream.result());
+  assert.equal(ss.inputTokens, 10); assert.equal(ss.cachedInputTokens, 3200);
+  assert.equal(callShape(request, null).cachedInputTokens, 0);
+});
+
 test("no content reaches the shape or the metrics", () => {
   const s = callShape(request, { content: [{ type: "tool_use", name: SECRET, input: { x: SECRET } }], stop_reason: SECRET });
   recordGatewayCall({ provider: SECRET, model: SECRET, client: SECRET, status: 200, ms: 100, shape: s });

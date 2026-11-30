@@ -3119,6 +3119,10 @@ test("a finished call logs its country, timings and bytes, and nothing that name
   assert.match(end[0]!, /\bms[=:"' ]/);
   assert.match(end[0]!, /\breqBytes[=:"' ]/);
   assert.match(end[0]!, /\bbytes[=:"' ]/);
+  // FOL-612: what the hold's bytes-per-token ratio is read from (the fake provider counts 1000 input tokens).
+  assert.match(end[0]!, /\binputTokens[=:"' ]+1000\b/);
+  assert.match(end[0]!, /\bprovider[=:"' ]+anthropic/);
+  assert.match(end[0]!, /\bmodel[=:"' ]+other\b/, "a model off the door's list is the word other, as on gateway.call");
   assert.doesNotMatch(end[0]!, /5\.6\.7\.8|mda_end/);
 });
 
