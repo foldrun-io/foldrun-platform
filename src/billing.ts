@@ -128,7 +128,7 @@ export interface PricingCatalogue {
   contact: { label: string };
   meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
-   *  unit; `charged: false` is listed but not charged yet (extract, docs);
+   *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */
   tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; unit: string; usd: number; minimum?: string; charged?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
@@ -424,7 +424,7 @@ export interface Billing {
    *  browser, one at least), set by the operator in the console
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
-  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse"): number;
+  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
   /** foldrun's models: charge the calls the model gateway recorded
    *  (model_usage) into the ledger — claimed under a key, one line per run
    *  or host job, idempotent, and claims whose line never landed written

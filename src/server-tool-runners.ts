@@ -15,6 +15,8 @@
 //           foldrun's extraction (extract.ts) here when this process may
 //           reach the parser, else by the worker (media-reads.ts), as a
 //           gateway call's attached images and PDFs are.
+//   docs:   Context7 (docs-read.ts), on the platform's key when one is set,
+//           else its keyless rate; one fixed host, no redirect followed.
 //
 // foldrun's own vendor accounts: the built-in tools never take a caller's
 // vendor key (owner, 25 Nov 2026; a customer wires their own vendor through
@@ -23,6 +25,7 @@
 import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
+import { readDocs } from "./docs-read.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, ratePerMinute, withExtractSlot, type ExtractResult } from "./extract.ts";
 import { MediaReadFailed, MediaReadRefused, MediaReadTooLarge, MEDIA_READ_RAW_MAX, MEDIA_READ_TEXT_MAX, readsViaWorker, readViaWorker, type ReadOutcome } from "./media-reads.ts";
 import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
@@ -530,6 +533,11 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     // are charged: false); priced the day /v1/extract is.
     async extract(input, ctx) {
       return extractUrl(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
+    },
+    // docs_read (FOL-303): the same per-key bucket as POST /v1/docs; charged
+    // by the gateway's pricedRunners at pricing.tool_docs, not here.
+    async docs(input, ctx) {
+      return readDocs(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },
   };
 }

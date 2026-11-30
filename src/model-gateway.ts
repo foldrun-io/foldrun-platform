@@ -1093,8 +1093,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
  * unmetered (still only for an account that stands). `metered`: send
  * `body` (perhaps rewritten) and run the reply through `call`.
  */
-/** The server tools foldrun runs and prices per call (FOL-313). */
-export type PricedTool = "web_search" | "web_fetch" | "web_browse";
+/** The server tools foldrun runs and prices per call (FOL-313; docs_read, FOL-303, its look-ups on /v1/docs too). */
+export type PricedTool = "web_search" | "web_fetch" | "web_browse" | "docs_read";
 
 /**
  * One server-tool call, held before it runs (FOL-313): admitted through
