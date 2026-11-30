@@ -26,8 +26,17 @@
 // every account reads through it. Charged per look-up that answered, at the
 // console's pricing.tool_docs, by the gateway (pricedRunners, POST /v1/docs),
 // never here.
+//
+// foldrun's own docs (FOL-628, owner 1 Dec 2026: "docs_read covers both"):
+// `library: "foldrun"` is answered here from the customer docs this build
+// carries (assistant/docs.ts: the same set the CLI ships, no design records
+// or operator routes), never from Context7, and it is free — no hold, no
+// ledger row, at both doors. Its own rate bucket per credential, so free
+// reads never use up the paid ones. The one implementation behind every door:
+// koder's old local `foldrun_docs` tool is gone with no alias.
 
 import { rateLimit } from "./cache.ts";
+import { assistantDocs, docSections, searchDocs, anchorOf } from "./assistant/docs.ts";
 
 type Json = Record<string, unknown>;
 
@@ -40,6 +49,15 @@ export const DOCS_RATE_PER_MINUTE = 30;
 export const DOCS_BODY_MAX_BYTES = 2 * 1024 * 1024;
 /** `tokens`: the text handed back, at about four characters a token. */
 export const DOCS_TOKENS = { min: 500, default: 5000, max: 25_000 } as const;
+
+/** The library name that means foldrun's own docs (FOL-628), any case; a Context7 id never looks like it. */
+export const FOLDRUN_LIBRARY = "foldrun";
+/** True when a checked input's library is foldrun's own docs: free, answered by foldrun, never sent to Context7. */
+export const isFoldrunLibrary = (library: string): boolean => library === FOLDRUN_LIBRARY;
+/** Reads of foldrun's own docs one key may make a minute (no vendor behind them; a bucket of their own). */
+export const FOLDRUN_DOCS_RATE_PER_MINUTE = 120;
+/** Where a page of foldrun's docs is read by a person: docs.foldrun.io/<slug>/ (the form the site serves, no redirect). */
+export const FOLDRUN_DOCS_SITE = "https://docs.foldrun.io";
 
 /** A library: a Context7 id (/owner/repo, or /owner/repo/version), or a name to look up. */
 const LIBRARY_ID = /^\/[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}(?:\/[A-Za-z0-9._-]{1,60})?$/;
@@ -57,14 +75,16 @@ export function checkDocsInput(input: unknown): { input: DocsToolInput } | { err
   const no = (message: string) => ({ error: "invalid_tool_input" as const, message });
   if (!input || typeof input !== "object" || Array.isArray(input)) return no("the input is an object: {library, topic?, tokens?}");
   const i = input as Json;
-  const library = typeof i.library === "string" ? i.library.trim() : "";
+  const raw = typeof i.library === "string" ? i.library.trim() : "";
+  // foldrun's own docs in one spelling, whatever the case it was asked in (FOL-628).
+  const library = raw.toLowerCase() === FOLDRUN_LIBRARY ? FOLDRUN_LIBRARY : raw;
   if (!library) return no("library is a name (next.js) or a Context7 id (/vercel/next.js, /vercel/next.js/v16.2.9)");
   if (library.startsWith("/") ? !LIBRARY_ID.test(library) : library.length > 100 || /[\u0000-\u001f]/.test(library)) {
     return no("library is a name of at most 100 characters, or an id written /owner/repo or /owner/repo/version");
   }
   if (i.topic !== undefined && typeof i.topic !== "string") return no("topic is text: what you need to know about the library");
   // Well-formed text only (Codex review): half a surrogate pair is refused here, before it is hashed, sent or echoed.
-  if (safeText(library) !== library || (typeof i.topic === "string" && safeText(i.topic) !== i.topic)) return no("library and topic are text with no NUL and no half of a surrogate pair");
+  if (safeText(raw) !== raw || (typeof i.topic === "string" && safeText(i.topic) !== i.topic)) return no("library and topic are text with no NUL and no half of a surrogate pair");
   const topic = typeof i.topic === "string" ? i.topic.trim() : "";
   if (topic.length > 500) return no("topic is at most 500 characters");
   const tokens = i.tokens === undefined ? DOCS_TOKENS.default : i.tokens;
@@ -172,6 +192,142 @@ export function docsText(answer: Json): string {
   return safeText(parts.sort((a, b) => a.rank - b.rank).map((p) => p.text).join(SEPARATOR));
 }
 
+/** A page's public address. */
+const pageUrl = (slug: string) => `${FOLDRUN_DOCS_SITE}/${slug}/`;
+/** A heading's id on docs.foldrun.io (foldrun-docs src/lib/heading-ids.ts, the dashboard's components/heading-slug.ts):
+ *  GitHub's slug of its visible text with a "/" read as "-" — lower case, punctuation dropped, spaces as hyphens, so
+ *  "a library's docs" is a-librarys-docs and secret/hardcoded is secret-hardcoded. Without the repeat suffix; see siteIds. */
+export function siteAnchor(heading: string): string {
+  const visible = heading
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(^|\W)[*_](.+?)[*_](?=\W|$)/g, "$1$2")
+    .replace(/~~(.+?)~~/g, "$1")
+    .trim()
+    .replace(/\//g, "-");
+  return visible.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
+}
+/** Every heading's id on one page, in order, as the site's slugger gives them: the page's own title first, and a
+ *  repeated id -1, -2 (github-slugger's rule). */
+function siteIds(title: string, headings: string[]): string[] {
+  const seen = new Map<string, number>();
+  const slug = (h: string) => {
+    const base = siteAnchor(h);
+    let id = base;
+    while (seen.has(id)) {
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      id = `${base}-${n}`;
+    }
+    seen.set(id, 0);
+    return id;
+  };
+  slug(title);
+  return headings.map(slug);
+}
+/** At most `max` characters of `text`, never inside a word — so never inside a link, whose shortened address would read
+ *  as a whole one and become followable (Codex) — nor inside a surrogate pair. */
+function cutClean(text: string, max: number): { text: string; cut: boolean } {
+  if (text.length <= max) return { text, cut: false };
+  let end = cutAt(text, max).length;
+  if (/\S/.test(text[end] ?? "")) {
+    while (end > 0 && /\S/.test(text[end - 1]!)) end--;
+  }
+  return { text: text.slice(0, end), cut: true };
+}
+/** `<page>` or `<page>#<heading or anchor>` (`.md` allowed), nothing else: a page read rather than a search. */
+const PAGE_TOPIC = /^([a-z0-9][a-z0-9-]{0,60})(?:\.md)?(?:#(.{1,200}))?$/i;
+
+/**
+ * foldrun's own docs (FOL-628), from the customer docs this build carries.
+ * The topic picks what comes back:
+ *   none               the list of pages
+ *   `<page>`           that page (a long one: its headings and its opening)
+ *   `<page>#<heading>` that section and everything under it
+ *   anything else      the sections that answer it best, across every page
+ * Capped at `maxChars` and `tokens` after it is written out; `truncated` when
+ * anything was left out. No outside call: never Context7.
+ */
+export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { result: DocsToolResult; via: string } | DocsRefusal {
+  const docs = assistantDocs();
+  if (!docs) return { error: "unavailable" };
+  const cap = Math.max(0, Math.min(maxChars, input.tokens * 4));
+  const pages = Object.keys(docs).map((f) => f.replace(/\.md$/, "")).sort();
+  const titleOf = (slug: string) => /^# (.+)$/m.exec(docs[`${slug}.md`] ?? "")?.[1]?.trim() ?? slug;
+  // A page's link to another page (`[x](runs#test-runs)`) made whole, as docs.foldrun.io makes it: read against the
+  // source address it would land on a page that is not there (Codex). Every page of the site, not only those bundled
+  // here (environment is on the site, not in this set).
+  // A link within the page (`[x](#beta)`) gets its own page's address, since a search answer mixes pages (Codex).
+  const linked = (text: string, from: string) =>
+    text
+      .replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (_all, page: string, hash?: string) => `](${pageUrl(page.toLowerCase())}${hash ?? ""})`)
+      .replace(/\]\((#[^)\s]+)\)/g, (_all, hash: string) => `](${pageUrl(from)}${hash})`);
+  // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
+  const done = (text: string, cut = false) => {
+    const c = cutClean(text, cap);
+    return { result: { library: FOLDRUN_LIBRARY, title: "foldrun docs", text: c.text, truncated: cut || c.cut }, via: "foldrun" };
+  };
+  const topic = input.topic?.trim() ?? "";
+  if (!topic) {
+    return done(
+      `foldrun's docs: ${pages.length} pages. Read one with topic "<page>", one part of it with topic "<page>#<heading>", or ask a question in words to search them all.\n\n${pages.map((p) => `- ${p} — ${titleOf(p)}`).join("\n")}`,
+    );
+  }
+  const asPage = PAGE_TOPIC.exec(topic);
+  if (asPage && (pages.includes(asPage[1]!.toLowerCase()) || asPage[2] !== undefined)) {
+    const slug = asPage[1]!.toLowerCase();
+    if (!pages.includes(slug)) return { error: "no_results" };
+    const text = linked(docs[`${slug}.md`]!, slug); // links whole before it is measured against the cap (Codex)
+    const sections = docSections().filter((x) => x.doc === slug);
+    const source = `Source: ${pageUrl(slug)}`;
+    const wantOf = (raw: string) => raw.trim().toLowerCase().replace(/^#+\s*/, "");
+    // The page's own title's id (the H1 on docs.foldrun.io) is the page itself (Codex).
+    const part = asPage[2] !== undefined && wantOf(asPage[2]) && wantOf(asPage[2]) === siteAnchor(titleOf(slug)) ? undefined : asPage[2];
+    if (part !== undefined) {
+      const want = wantOf(part);
+      const ids = siteIds(titleOf(slug), sections.map((x) => x.heading));
+      // The site's own id first, across the whole page, so an earlier heading's looser match never shadows it (Codex);
+      // then the heading's words, the dashboard's anchor, and last a part of a heading.
+      const first = (hit: (x: (typeof sections)[number], k: number) => boolean) => sections.findIndex((x, k) => !!x.heading && hit(x, k));
+      const tries = [first((_x, k) => ids[k] === want), first((x) => x.heading.toLowerCase() === want), first((x) => x.anchor === anchorOf(want)), first((x) => x.heading.toLowerCase().includes(want))];
+      const i = tries.find((k) => k >= 0) ?? -1;
+      if (!want || i < 0) return { error: "no_results" };
+      const head = sections[i]!;
+      let body = head.text;
+      for (let j = i + 1; j < sections.length && sections[j]!.level > head.level; j++) body += `\n\n${sections[j]!.text}`;
+      return done(`${source}\n\n${linked(body, slug)}`);
+    }
+    if (source.length + 2 + text.length <= cap) return done(`${source}\n\n${text}`);
+    // Too long for what may come back: its headings first, then as much of its opening as fits, so the next read asks
+    // for the part it needs.
+    const outline = sections.filter((x) => x.heading && x.level <= 3).map((x) => `${"  ".repeat(x.level - 2)}- ${linked(x.heading, slug)}`).join("\n");
+    const lead = `${source}\n\n${slug} is longer than this read allows — ask for one part with topic "${slug}#<heading>".\n\nIts headings:\n${outline}\n\nIt opens:\n`;
+    // The cut is done()'s (cutAt: never half a surrogate pair), on the whole text (Codex).
+    return done(`${lead}${text}`, true);
+  }
+  // Whole sections from the search, each cut here: clean of links and surrogate pairs, and counted as cut (Codex).
+  const hits = searchDocs(topic, 6, Number.MAX_SAFE_INTEGER);
+  if (!hits.length) return { error: "no_results" };
+  let clipped = false;
+  // Each hit's id by its place in docSections(), so of two same-named headings each names its own (Codex).
+  const all = docSections();
+  const idOf = new Map<number, string>();
+  for (const slug of new Set(hits.map((h) => h.doc))) {
+    const own = all.map((x, k) => ({ x, k })).filter(({ x }) => x.doc === slug);
+    const ids = siteIds(titleOf(slug), own.map(({ x }) => x.heading));
+    own.forEach(({ x, k }, j) => x.heading && idOf.set(k, ids[j]!));
+  }
+  const parts = hits.map((h) => {
+    const id = idOf.get(h.index) ?? "";
+    const body = cutClean(linked(h.text, h.doc), 2_000);
+    if (body.cut) clipped = true;
+    const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
+    return `### ${h.docTitle} › ${linked(h.section, h.doc)}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
+  });
+  return done(parts.join(SEPARATOR), clipped);
+}
+
 /**
  * One docs read for `actor` of `tenant` (`key:<id>`, or `gateway`): the rate
  * per credential (`docs:<tenant>:<actor>`, DOCS_RATE_PER_MINUTE, the same
@@ -186,6 +342,16 @@ export async function readDocs(
   opts: { maxChars: number; signal?: AbortSignal },
   deps: DocsDeps = {},
 ): Promise<{ result: DocsToolResult; via: string } | DocsRefusal> {
+  // foldrun's own docs: read here, in a bucket of their own, never sent anywhere (FOL-628).
+  if (isFoldrunLibrary(input.library)) {
+    const own: { allowed: boolean; retryAfter?: number } = await (deps.rate ?? rateLimit)(`docsf:${tenant}:${actor}`, FOLDRUN_DOCS_RATE_PER_MINUTE, 60).catch(() => ({ allowed: true }));
+    if (!own.allowed) return { error: "too_many_requests", ...(typeof own.retryAfter === "number" ? { retryAfter: own.retryAfter } : {}) };
+    try {
+      return readFoldrunDocs(input, opts.maxChars);
+    } catch {
+      return { error: "unavailable" };
+    }
+  }
   // Counted before anything is asked, so a refused call costs Context7 nothing.
   const rate: { allowed: boolean; retryAfter?: number } = await (deps.rate ?? rateLimit)(`docs:${tenant}:${actor}`, DOCS_RATE_PER_MINUTE, 60).catch(() => ({ allowed: true }));
   if (!rate.allowed) return { error: "too_many_requests", ...(typeof rate.retryAfter === "number" ? { retryAfter: rate.retryAfter } : {}) };
