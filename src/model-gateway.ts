@@ -237,7 +237,33 @@ export function supplyHostOf(provider: SupplyProviderName): string {
 /** A refusal: the HTTP status, the sentence, and (since 23 Nov 2026) a
  *  code a program and the ops log can branch on — subscription_required,
  *  model_not_in_plan, extra_usage_cap, billing_unreadable. */
-export type Refusal = { status: number; message: string; code?: string };
+export type Refusal = { status: number; message: string; code?: string; detail?: string };
+
+/** A body refusal's cause, for gateway.refused (FOL-603): which check, and the
+ *  field or tool type it was about — a name only when it is a plain
+ *  lowercase identifier, else "other", so no caller text reaches the log. */
+export interface BodyRefusal {
+  what: string;
+  code: "unpriced_field" | "server_tool" | "long_cache" | "unpriced_part" | "unpriced_media";
+  detail: string;
+}
+/** The request fields and tool types a refusal may name in the log: a fixed
+ *  list of what providers define, so a caller's own key or type name never
+ *  reaches it (Codex review). Anything else is "other". */
+const KNOWN_NAMES = new Set([
+  "safeguards", "speed", "container", "mcp_servers", "inference_geo", "service_tier", "store", "previous_response_id", "background",
+  "conversation", "prompt", "include", "reasoning", "audio", "modalities", "prediction", "web_search_options", "logprobs", "top_logprobs",
+  "fallback", "fallbacks", "betas", "metadata", "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention", "truncation",
+  "max_tool_calls", "text", "instructions", "input", "verbosity", "documents", "citations", "context_management", "output_format",
+  "advisor", "web_search", "web_fetch", "code_execution", "computer", "bash", "text_editor", "memory", "mcp_toolset", "tool_search_tool_regex",
+  "tool_search_tool_bm25", "file_search", "code_interpreter", "image_generation", "local_shell", "mcp", "custom", "function", "image", "document",
+  "input_audio", "file", "input_file", "input_image", "refusal", "thinking", "redacted_thinking", "server_tool_use", "container_upload",
+]);
+const nameOf = (v: unknown): string => {
+  if (typeof v !== "string") return "other";
+  const base = v.replace(/_\d{8}$/, "");
+  return KNOWN_NAMES.has(base) ? base : "other";
+};
 
 /** Whether a request on this route may use the key, and how. */
 export function routeRule(p: SupplyProvider, method: string, pathname: string): "metered" | "free" | null {
@@ -283,7 +309,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
   if (!model) return { status: 400, message: "foldrun's models: the request names no model" };
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : null);
   const paid = paidExtra(p, json);
-  if (paid) return { status: 400, message: `foldrun's models: ${paid} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it` };
+  if (paid) return { status: 400, message: `foldrun's models: ${paid.what} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it`, code: paid.code, detail: paid.detail };
   // One completion per call: n > 1 would multiply what the call can spend
   // past what it was held at (Codex review, 3 Nov 2026).
   if (json.n !== undefined && json.n !== null && json.n !== 1) return { status: 400, message: "foldrun's models: one completion per call (n must be 1)" };
@@ -304,7 +330,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
     changed = true;
   }
   const media = mediaOf(p, json);
-  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key` };
+  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
   let maxTokens =
     p.format === "openai" ? num(json.max_completion_tokens) ?? num(json.max_tokens) : p.format === "responses" ? num(json.max_output_tokens) : num(json.max_tokens);
   // The output limit SENT is the one the call is held at: a request asking
@@ -515,27 +541,27 @@ function jsonObject(body: Buffer | null): Record<string, unknown> | null {
   }
 }
 
-export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): string | null {
+export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): BodyRefusal | null {
   const allowed = p.format === "anthropic" ? ANTHROPIC_FIELDS : p.format === "responses" ? RESPONSES_FIELDS : OPENAI_FIELDS;
-  for (const k of Object.keys(json)) if (!allowed.has(k)) return `the request field ${k}`;
+  for (const k of Object.keys(json)) if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
   // Only the standard tier is the price list's.
   const tier = json.service_tier;
   if (tier !== undefined && !(p.format === "anthropic" ? tier === "standard_only" : tier === "auto" || tier === "default")) {
-    return `the service tier ${typeof tier === "string" ? tier.slice(0, 40) : "given"}`;
+    return { what: `the service tier ${typeof tier === "string" ? tier.slice(0, 40) : "given"}`, code: "unpriced_field", detail: "service_tier" };
   }
   if (p.format === "responses") {
     // A stored response is data kept on OpenAI's side under our key. Only
     // false passes; an omitted one is set to false by readCall.
-    if (json.store !== undefined && json.store !== false) return "store (a response kept on the provider's side; send store: false)";
+    if (json.store !== undefined && json.store !== false) return { what: "store (a response kept on the provider's side; send store: false)", code: "unpriced_field", detail: "store" };
     for (const item of Array.isArray(json.input) ? (json.input as unknown[]) : []) {
       if (!item || typeof item !== "object") continue;
       const it = item as Record<string, unknown>;
       const type = it.type ?? (it.role ? "message" : undefined);
-      if (typeof type !== "string" || !RESPONSES_ITEMS.has(type)) return `a ${String(type)} input item`;
+      if (typeof type !== "string" || !RESPONSES_ITEMS.has(type)) return { what: `a ${String(type)} input item`, code: "unpriced_part", detail: nameOf(type) };
       // A tool result's output may be a list of parts too (Codex review).
       for (const part of responsesParts(it)) {
         const t = part && typeof part === "object" ? (part as Record<string, unknown>).type : undefined;
-        if (typeof t !== "string" || !RESPONSES_PARTS.has(t)) return `a ${String(t)} message part`;
+        if (typeof t !== "string" || !RESPONSES_PARTS.has(t)) return { what: `a ${String(t)} message part`, code: "unpriced_part", detail: nameOf(t) };
       }
     }
   }
@@ -545,7 +571,7 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): str
       if (!Array.isArray(content)) continue;
       for (const part of content) {
         const type = part && typeof part === "object" ? (part as Record<string, unknown>).type : undefined;
-        if (typeof type !== "string" || !OPENAI_PARTS.has(type)) return `a ${String(type)} message part`;
+        if (typeof type !== "string" || !OPENAI_PARTS.has(type)) return { what: `a ${String(type)} message part`, code: "unpriced_part", detail: nameOf(type) };
       }
     }
   }
@@ -556,25 +582,25 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): str
     if (tc.type === "allowed_tools") {
       for (const t of Array.isArray(tc.tools) ? (tc.tools as unknown[]) : []) {
         const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-        if (type !== "function") return `the tool choice ${String(type)}`;
+        if (type !== "function") return { what: `the tool choice ${String(type)}`, code: "server_tool", detail: nameOf(type) };
       }
-    } else if (tc.type !== "function") return `the tool choice ${String(tc.type)}`;
+    } else if (tc.type !== "function") return { what: `the tool choice ${String(tc.type)}`, code: "server_tool", detail: nameOf(tc.type) };
   }
   const tools = Array.isArray(json.tools) ? (json.tools as unknown[]) : [];
   if (p.format === "anthropic") {
     for (const t of tools) {
       const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-      if (type !== undefined && (typeof type !== "string" || !CLIENT_TOOL.test(type))) return `the server tool ${String(type)}`;
+      if (type !== undefined && (typeof type !== "string" || !CLIENT_TOOL.test(type))) return { what: `the server tool ${String(type)}`, code: "server_tool", detail: nameOf(type) };
     }
 
     // A one-hour cache write is priced apart from the five-minute one the
     // price list's cache-write figure is for (Codex review).
-    if (longCache(json)) return "a one-hour prompt cache (cache_control ttl other than 5m)";
+    if (longCache(json)) return { what: "a one-hour prompt cache (cache_control ttl other than 5m)", code: "long_cache", detail: "ttl" };
 
   } else {
     for (const t of tools) {
       const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-      if (type !== "function") return `the tool type ${String(type)}`;
+      if (type !== "function") return { what: `the tool type ${String(type)}`, code: "server_tool", detail: nameOf(type) };
     }
 
   }

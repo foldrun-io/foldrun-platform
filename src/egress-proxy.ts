@@ -126,7 +126,7 @@ import {
   settleDelegation,
 } from "./operator-store.ts";
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
-import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
+import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import type { CallWho } from "./model-gateway.ts";
@@ -3475,6 +3475,12 @@ async function forward(
         chunks.push(c as Buffer);
       }
       gatewayBody = Buffer.concat(chunks);
+      // FOL-603: a run's Claude Code asks for the same betas; their parts go with them.
+      if (SUPPLY_PROVIDERS[providerName].format === "anthropic") {
+        const kept = withoutDroppedBetaParts(req.headers, gatewayBody);
+        logDroppedParts(kept.dropped, lease.tenant, "egress");
+        gatewayBody = kept.body ?? gatewayBody;
+      }
     }
     supplyCall = { provider: providerName, pathname, refuse };
     // The body is sent as bytes now: its length is fetch's to set.

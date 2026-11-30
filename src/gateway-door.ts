@@ -46,7 +46,7 @@ import { withBrowserRules } from "./gateway-browser.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
-import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
+import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
@@ -134,10 +134,12 @@ const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
-function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string): void {
+function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string): void {
   const who = callers.get(res);
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
-    opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", tenant: who?.tenant, key: who?.key, model: who?.model });
+    // `kind`: the field or tool type a body check refused (FOL-603), a
+    // plain identifier the check chose, never the caller's text.
+    opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model });
   }
   if (res.headersSent) return void res.end();
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
@@ -147,6 +149,11 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   // error.foldrun says it again for a program (error-catalog.ts).
   res.end(JSON.stringify({ type: "error", error: catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status) }));
 }
+
+/** A refusal about what was asked, not about money: said alone, never
+ *  behind "the wallet cannot pay" (FOL-591, FOL-603). */
+const NOT_THE_WALLET = new Set(["model_unavailable", "unpriced_field", "server_tool", "long_cache", "unpriced_part", "unpriced_media"]);
+const notTheWallet = (code: string | undefined): boolean => code !== undefined && NOT_THE_WALLET.has(code);
 
 export interface GatewayWho {
   keyId: string;
@@ -1160,12 +1167,21 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     // Already read by the caller: checked here too (FOL-508), whatever
     // credential it goes out on. A body that is not a JSON object is the
     // route's own 400 below.
-    const ref = providerStateRef(jsonObjectOf(opts.body) ?? {}, "pooled");
+    const kept = withoutDroppedBetaParts(req.headers, opts.body);
+    logDroppedParts(kept.dropped, who.tenant, "gateway");
+    const ref = providerStateRef(jsonObjectOf(kept.body ?? opts.body) ?? {}, "pooled");
     if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
-    return serveModelCallOnce(req, res, who, opts);
+    return serveModelCallOnce(req, res, who, { ...opts, body: kept.body ?? opts.body });
   }
-  const body = await readBody(req);
-  if (body === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
+  const raw = await readBody(req);
+  if (raw === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
+  // FOL-603: an optional part a dropped beta brings (the advisor tool, fast
+  // mode's speed) leaves with the beta, before any check reads the body: a
+  // 400 for a feature the gateway never turns on helps nobody. Auto mode's
+  // safeguards is not one of them (gateway-identity.ts).
+  const kept = withoutDroppedBetaParts(req.headers, raw);
+  logDroppedParts(kept.dropped, who.tenant, "gateway");
+  const body = kept.body ?? raw;
   let json: Record<string, unknown> | null = null;
   try {
     const j = JSON.parse(body.toString("utf8")) as unknown;
@@ -1685,13 +1701,19 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // count_tokens on a provider with no such route: an estimate, said so —
       // after the same account checks every call gets (Codex review).
       const refused = await accountStands(who.tenant, provider, meterHere);
-      if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
+      if (refused) return fail(res, refused.status, refused.message, {}, refused.code, refused.detail);
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-foldrun-estimate": "1" });
       return void res.end(JSON.stringify({ input_tokens: route.estimate }));
     }
     // OpenAI and Gemini speak another format: the request is translated
     // here, and admitted (checked, priced, held) as the provider will see it.
     if (sp.format !== "anthropic" && routedBody) {
+      // Auto mode's classifier request has no counterpart in another
+      // provider's format: the translator would leave it behind and the
+      // answer would come back as if checked (Codex review, FOL-603).
+      if (jsonObjectOf(routedBody)?.safeguards !== undefined) {
+        return fail(res, 400, `foldrun's models: the request field safeguards is not offered on ${provider} (it asks the provider to run a safety classifier) — pick a Claude model, or turn auto mode off`, {}, "unpriced_field", "safeguards");
+      }
       xlate = await translateRequest(who.tenant, provider, routedBody);
       outBody = xlate.body;
     }
@@ -1706,8 +1728,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Extra usage on, and the wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
-      const message = limit && admitted.refuse.code !== "model_unavailable" ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
-      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, {}, admitted.refuse.code);
+      const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
+      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, {}, admitted.refuse.code, admitted.refuse.detail);
     }
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
@@ -1811,7 +1833,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Which payer the hold above was taken for: extra usage (the wallet), or
   // the run's own call on the plan (a covered move to the platform's key).
   let admittedCovered = false;
-  type Refused = { status: number; message: string; code?: string; headers?: Record<string, string> };
+  type Refused = { status: number; message: string; code?: string; detail?: string; headers?: Record<string, string> };
   // `covered`: a run's call the logins could not serve, on the plan's
   // allowance as the run's own (not extra usage the wallet pays).
   const meterExtra = async (limit: string, covered = false): Promise<Refused | null> => {
@@ -1841,7 +1863,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       route.path,
       customerBody,
     );
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || admitted.refuse.code === "model_unavailable" ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
     metered = "metered" in admitted ? admitted.call : null;
@@ -1986,14 +2008,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           if (no) {
             await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
             clearTimeout(idle);
-            return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share");
+            return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share", no.detail);
           }
         } else {
           // Past the share now (extra usage on): metered from this try on.
           const no = next.extra ? await meterExtra(next.extra) : null;
           if (no) {
             clearTimeout(idle);
-            return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share");
+            return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share", no.detail);
           }
           if (!next.extra && metered) {
             // Inside the share again (its window turned over while this

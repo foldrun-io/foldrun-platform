@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ALLOWED_BETAS, ANTHROPIC_VERSION, GATEWAY_USER_AGENT, betasFor, modelRequestHeaders, modelRequestIdentity } from "../src/gateway-identity.ts";
+import { ALLOWED_BETAS, ANTHROPIC_VERSION, GATEWAY_USER_AGENT, betasFor, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "../src/gateway-identity.ts";
 
 test("different devices and sessions leave no identifiers in metadata and retain the conversation", () => {
   const normalize = (device: string) => JSON.parse(modelRequestIdentity(Buffer.from(JSON.stringify({
@@ -96,4 +96,38 @@ test("the allow list holds nothing that runs on, stores on or bills the provider
 test("a credential map cannot carry a version, beta or user agent in any case (Codex round 2)", () => {
   const out = modelRequestHeaders({}, { "X-Api-Key": "p", "Anthropic-Beta": "files-api-2025-04-14", "Anthropic-Version": "1999", "User-Agent": "sdk" });
   assert.deepEqual(out, { "x-api-key": "p", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION });
+});
+
+test("what a dropped beta brings leaves with it when it is optional: the advisor tool, fast mode's speed; auto mode's safeguards stays; a body without those betas is the same bytes (FOL-603)", () => {
+  const asked = { "anthropic-beta": "claude-code-20250219,afk-mode-2026-01-31,advisor-tool-2026-03-01,fast-mode-2026-02-01,dangerous-tool-use-2026-09-03" };
+  const body = (extra: object) => Buffer.from(JSON.stringify({
+    model: "claude-opus-5-5", max_tokens: 100, speed: "fast", safeguards: [{ type: "dangerous_tool_use" }],
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }],
+    ...extra,
+  }));
+  const out = withoutDroppedBetaParts(asked, body({}));
+  const j = JSON.parse(out.body!.toString());
+  assert.equal(j.speed, undefined);
+  assert.deepEqual(j.safeguards, [{ type: "dangerous_tool_use" }], "a safety classifier request is never dropped silently (Codex review)");
+  assert.deepEqual(j.tools.map((t: { name: string }) => t.name), ["Bash"], "the advisor tool goes; the coding tools stay");
+  assert.deepEqual(out.dropped.map((d) => `${d.kind}:${d.part}`).sort(), ["field:speed", "tool:advisor"]);
+  // An advisor the caller made the model call, or one the conversation used: left, and refused as before.
+  for (const extra of [
+    { tool_choice: { type: "tool", name: "advisor" } },
+    { tool_choice: { type: "any" } },
+    { tools: [{ type: "bash_20250124", name: "bash" }, { type: "advisor_20260301", name: { not: "a string" } }], tool_choice: { type: "any" } },
+    { messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "advisor", input: {} }, { type: "advisor_tool_result", tool_use_id: "s1", content: {} }] }, { role: "user", content: "go on" }] },
+  ]) {
+    const kept = JSON.parse(withoutDroppedBetaParts(asked, body(extra)).body!.toString());
+    assert.ok(kept.tools.some((t: { type?: string }) => t.type === "advisor_20260301"), JSON.stringify(extra));
+  }
+  // Not asked for: nothing taken, the very same buffer (a cached prefix stays byte-stable).
+  const plain = Buffer.from(JSON.stringify({ model: "m", speed: "fast", tools: [{ type: "advisor_20260301", name: "advisor" }] }));
+  const same = withoutDroppedBetaParts({ "anthropic-beta": "claude-code-20250219" }, plain);
+  assert.equal(same.body, plain);
+  assert.equal(same.dropped.length, 0);
+  // The next dated version of the beta is dropped the same way.
+  const next = withoutDroppedBetaParts({ "anthropic-beta": "fast-mode-2027-01-01" }, Buffer.from(JSON.stringify({ model: "m", speed: "fast" })));
+  assert.equal(JSON.parse(next.body!.toString()).speed, undefined);
 });
