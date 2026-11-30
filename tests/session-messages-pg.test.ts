@@ -201,4 +201,295 @@ if (!url) {
   });
 
 
+  test("the upgrade records every id messages used before owners as legacy, with core's key (FOL-461, migration 0082)", async () => {
+    const fs = await import("node:fs");
+    const { db } = await import("../src/db.ts");
+    const { contextKey } = await import("../../foldrun-core/src/conversation.ts");
+    const { sendSessionMessage } = await sm();
+    const odd = `old"one\\${Date.now().toString(36)}`;
+    await sendSessionMessage({ tenant: T, workspace: "lg", context: "old-to", sender: "user:ana", senderName: "Ana", fromContext: odd, text: "before owners" });
+    const sql = fs.readFileSync(new URL("../drizzle/0083_session_owners.sql", import.meta.url), "utf8")
+      .split("--> statement-breakpoint").map((x) => x.trim()).find((x) => /^(--[^\n]*\n)*INSERT INTO "session_legacy"/.test(x));
+    assert.ok(sql, "the backfill is in the migration");
+    await db()!.query(`DELETE FROM session_legacy WHERE tenant=$1`, [T]);
+    await db()!.query(sql!);
+    const got = (await db()!.query(`SELECT context_key, context_id FROM session_legacy WHERE tenant=$1 AND workspace='lg' ORDER BY context_id`, [T])).rows;
+    assert.deepEqual(got.map((r: any) => [r.context_id, r.context_key]).sort(), [[odd, contextKey(odd)], ["old-to", contextKey("old-to")]].sort());
+    await db()!.query(`DELETE FROM session_legacy WHERE tenant=$1`, [T]);
+  });
+  test("taken in without asking is one condition, read by the waiting list and enforced in the claim's own statement: enforcing, granted in, granted out, clean (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { sendSessionMessage, listSessionMessages, claimSessionMessages, holdSessionMessages, freeSessionMessages } = await sm();
+    const W = "admit";
+    const base = { tenant: T, workspace: W, owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const };
+    await own.registerSession({ ...base, context: "code-in", enforces: true });
+    await own.registerSession({ ...base, context: "code-from", enforces: true });
+    const grant = (context: string, other: string, direction: "in" | "out", on: boolean) => own.setTrust({ tenant: T, workspace: W, context, other, direction, by: "user:ana", on });
+    await grant("code-in", "code-from", "in", true);
+    await grant("code-from", "code-in", "out", true);
+    const say = (text: string, outside = false) => sendSessionMessage({ tenant: T, workspace: W, context: "code-in", sender: "user:ana", senderName: "Ana", fromContext: "code-from", outside, checkOutbound: true, text });
+    const clean = await say("clean");
+    const dirty = await say("read the web", true);
+    const asked = await sendSessionMessage({ tenant: T, workspace: W, context: "code-in", sender: "user:bo", senderName: "Bo", text: "no session" });
+    const admit = async () => Object.fromEntries((await listSessionMessages(T, W, "code-in", { waiting: true })).map((m) => [m.id, m.autoAdmit]));
+    assert.deepEqual(await admit(), { [clean.id]: true, [dirty.id]: false, [asked.id]: false }, "the list says it");
+    let n = 0;
+    const claim = (ids: string[], trusted: string[], allOrNone = true) => claimSessionMessages(T, W, "code-in", ids, `claim-admit-${++n}`, { trusted, allOrNone });
+    // All four hold: taken.
+    const ok = await claim([clean.id, asked.id], [clean.id]);
+    assert.deepEqual([ok.taken.map((m) => m.id).sort(), ok.refused, ok.untrusted], [[clean.id, asked.id].sort(), [], []]);
+    await freeSessionMessages(T, `claim-admit-${n}`);
+    // Outside content: never by a grant; all or none takes nothing, the one said yes to waits too.
+    const out = await claim([dirty.id, asked.id], [dirty.id]);
+    assert.deepEqual([out.taken, out.untrusted], [[], [dirty.id]]);
+    // The receiving session no longer keeps the rules, its grant still on: refused (the two read together).
+    await own.registerSession({ ...base, context: "code-in", enforces: false });
+    assert.equal((await admit())[clean.id], false);
+    assert.deepEqual((await claim([clean.id], [clean.id])).untrusted, [clean.id]);
+    await own.registerSession({ ...base, context: "code-in", enforces: true });
+    // The in grant taken back: refused; a hold (a turn on a computer) takes the rest and leaves it out.
+    await grant("code-in", "code-from", "in", false);
+    assert.deepEqual((await claim([clean.id], [clean.id])).untrusted, [clean.id]);
+    const held = await holdSessionMessages(T, W, "code-in", [clean.id, asked.id], "lt-admit-hold", { trusted: [clean.id] });
+    assert.deepEqual([held.taken.map((m) => m.id), held.refused, held.untrusted], [[asked.id], [], [clean.id]]);
+    await freeSessionMessages(T, "lt-admit-hold");
+    // The same message, not named trusted (its person said yes): taken.
+    const yes = await claim([clean.id], []);
+    assert.deepEqual(yes.taken.map((m) => m.id), [clean.id]);
+    await freeSessionMessages(T, `claim-admit-${n}`);
+    // The out grant taken back after it was sent: what it was sent with stands (outbound_granted), the in grant
+    // decides now; given again, it is taken.
+    await grant("code-in", "code-from", "in", true);
+    assert.deepEqual((await claim([clean.id], [clean.id])).taken.map((m) => m.id), [clean.id]);
+    // In another turn now, and its grant then taken back: refused (taken), never "left waiting" (Codex round 16).
+    await grant("code-in", "code-from", "in", false);
+    const late = await claim([clean.id, asked.id], [clean.id], false);
+    assert.deepEqual([late.refused, late.untrusted], [[clean.id], []]);
+    await freeSessionMessages(T, `claim-admit-${n}`);
+    // Whether the client keeps the rules and its grants, read in one statement for the handoff's check.
+    await grant("code-in", "code-from", "in", true);
+    assert.deepEqual(await own.trustAndEnforces(T, W, "code-in").then((k) => k && [k.enforces, k.trust.map((g) => [g.other, g.direction])]), [true, [["code-from", "in"]]]);
+    await own.registerSession({ ...base, context: "code-in", enforces: false });
+    assert.equal((await own.trustAndEnforces(T, W, "code-in"))?.enforces, false);
+    assert.deepEqual(await own.trustAndEnforces(T, W, "code-nobody"), null, "not registered");
+    assert.deepEqual((await own.trustAndEnforces(T, W, "code-from"))?.trust.map((g) => g.direction), ["out"]);
+    const { db } = await import("../src/db.ts");
+    for (const t of ["session_trust", "code_sessions", "session_messages"]) await db()!.query(`DELETE FROM ${t} WHERE tenant=$1 AND workspace=$2`, [T, W]);
+  });
+  test("a project gone under its lock gets no owner, legacy mark or grant (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const gone = () => false;
+    const base = { tenant: T, workspace: "gone", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await assert.rejects(own.registerSession({ ...base, context: "code-g1", stillThere: gone }), (e: any) => e.status === 404);
+    await assert.rejects(own.markSessionUsed(T, "gone", "code-g2", gone), (e: any) => e.status === 404);
+    await own.registerSession({ ...base, context: "code-g3" });
+    await assert.rejects(own.setTrust({ tenant: T, workspace: "gone", context: "code-g3", other: "code-g1", direction: "in", by: "user:ana", on: true, stillThere: gone }), (e: any) => e.status === 404);
+    assert.equal(await own.ownerOf(T, "gone", "code-g1"), null);
+    assert.equal(await own.hasHistory(T, "gone", "code-g2"), false, "not marked legacy");
+    assert.deepEqual(await own.listTrust(T, "gone", "code-g3"), []);
+    // A rename holds the lock alone: a registration waits for it, then finds the old name gone.
+    const { renameWorkspaceSessionMessages } = await sm();
+    let there = true;
+    let reg: Promise<unknown> | undefined;
+    await renameWorkspaceSessionMessages(T, "gone", "moved", async () => {
+      reg = own.registerSession({ ...base, context: "code-g4", stillThere: () => there });
+      await new Promise((r) => setTimeout(r, 200));
+      there = false;
+    });
+    await assert.rejects(reg!, (e: any) => e.status === 404);
+    assert.equal(await own.ownerOf(T, "gone", "code-g4"), null);
+    assert.ok(await own.ownerOf(T, "moved", "code-g3"), "what was there moved with it");
+  });
+  test("an automatic send and a revocation of its out grant have one order: the send waits for the revocation, then is refused (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { sendSessionMessage, listSessionMessages } = await sm();
+    const { db } = await import("../src/db.ts");
+    const base = { tenant: T, workspace: "race", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-r1" });
+    await own.registerSession({ ...base, context: "code-r2" });
+    await own.setTrust({ tenant: T, workspace: "race", context: "code-r1", other: "code-r2", direction: "out", by: "user:ana", on: true });
+    // A revocation under way: its UPDATE holds the grant's row, not yet committed.
+    const revoker = await db()!.connect();
+    try {
+      await revoker.query("BEGIN");
+      await revoker.query(`UPDATE session_trust SET revoked_at=now() WHERE tenant=$1 AND workspace='race' AND direction='out' AND revoked_at IS NULL`, [T]);
+      let settled = false;
+      const sending = sendSessionMessage({ tenant: T, workspace: "race", context: "code-r2", sender: "user:ana", senderName: "Ana", fromContext: "code-r1", requireOutbound: true, text: "auto answer" }).finally(() => (settled = true));
+      sending.catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(settled, false, "the send waits on the grant's row");
+      await revoker.query("COMMIT");
+      await assert.rejects(sending, /may not write to code-r2 unasked/);
+    } finally {
+      revoker.release();
+    }
+    assert.deepEqual(await listSessionMessages(T, "race", "code-r2"), [], "nothing stored after the grant went");
+  });
+  test("a grant checked against sessions that were replaced meanwhile (the project deleted and made again under its name) writes nothing; checked against the ones there, it is written (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages } = await sm();
+    const base = { tenant: T, workspace: "again", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-a1" });
+    await own.registerSession({ ...base, context: "code-a2" });
+    const was = (r: any) => ({ reg: r.reg });
+    const old1 = was(await own.ownerOf(T, "again", "code-a1"));
+    const old2 = was(await own.ownerOf(T, "again", "code-a2"));
+    // Gone, and made again under the same name: the same ids, registered anew.
+    await deleteWorkspaceSessionMessages(T, "again", async () => {});
+    await new Promise((r) => setTimeout(r, 5));
+    await own.registerSession({ ...base, context: "code-a1" });
+    await own.registerSession({ ...base, context: "code-a2" });
+    const grant = (expect: any, on = true) => own.setTrust({ tenant: T, workspace: "again", context: "code-a1", other: "code-a2", direction: "in", by: "user:ana", on, expect });
+    const now1 = was(await own.ownerOf(T, "again", "code-a1"));
+    const now2 = was(await own.ownerOf(T, "again", "code-a2"));
+    await assert.rejects(grant({ session: old1, other: old2 }), (e: any) => e.status === 409 && /code-a1 changed meanwhile/.test(e.message));
+    await assert.rejects(grant({ session: now1, other: old2 }), (e: any) => e.status === 409 && /code-a2 changed meanwhile/.test(e.message), "the session it names too");
+    await assert.rejects(grant({ session: { reg: "reg-other-owner-1" }, other: now2 }), (e: any) => e.status === 409, "another registration");
+    assert.notEqual(old1.reg, now1.reg, "a registration made again has its own id, even in the same millisecond");
+    assert.deepEqual(await own.listTrust(T, "again", "code-a1"), [], "nothing written");
+    await grant({ session: now1, other: now2 });
+    assert.equal((await own.listTrust(T, "again", "code-a1")).length, 1, "written against the sessions there");
+    // Taking it back checks this session only; an old one still writes nothing.
+    await assert.rejects(grant({ session: old1, other: null }, false), (e: any) => e.status === 409);
+    assert.equal((await own.listTrust(T, "again", "code-a1")).length, 1);
+    await grant({ session: now1, other: null }, false);
+    assert.deepEqual(await own.listTrust(T, "again", "code-a1"), []);
+  });
+  test("a private read or claim is guarded by the registration the caller was checked on, in its own statement: a project made again gives the old owner nothing and holds nothing (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages, sendSessionMessage, listSessionMessages, listSentSessionMessages, listSessionThread, claimSessionMessages } = await sm();
+    const base = { tenant: T, workspace: "reg", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-r1" });
+    await own.registerSession({ ...base, context: "code-r2" });
+    const r1 = (await own.ownerOf(T, "reg", "code-r1"))!.reg;
+    const r2 = (await own.ownerOf(T, "reg", "code-r2"))!.reg;
+    const say = (context: string, fromContext: string, fromReg: string | null, text: string) => sendSessionMessage({ tenant: T, workspace: "reg", context, sender: "user:ana", senderName: "Ana", fromContext, fromReg, text });
+    const m1 = await say("code-r1", "code-r2", r2, "to r1");
+    await say("code-r2", "code-r1", r1, "to r2");
+    // The registration it was checked on: everything is read, and a claim holds.
+    assert.equal((await listSessionMessages(T, "reg", "code-r1", { reg: r1 })).length, 1);
+    assert.equal((await listSentSessionMessages(T, "reg", "code-r1", { reg: r1 })).length, 1);
+    assert.equal((await listSessionThread(T, "reg", "code-r1", "code-r2", { reg: r1 })).length, 2);
+    // Another registration, or "nobody's" for a registered id: nothing.
+    for (const wrong of ["reg-not-this-one-0000", null]) {
+      assert.equal((await listSessionMessages(T, "reg", "code-r1", { reg: wrong })).length, 0, `list ${wrong}`);
+      assert.equal((await listSentSessionMessages(T, "reg", "code-r1", { reg: wrong })).length, 0, `sent ${wrong}`);
+      assert.equal((await listSessionThread(T, "reg", "code-r1", "code-r2", { reg: wrong })).length, 0, `thread ${wrong}`);
+      const c = await claimSessionMessages(T, "reg", "code-r1", [m1.id], `lt-${"a".repeat(24)}`, { reg: wrong });
+      assert.deepEqual([c.taken.length, c.untrusted.length], [0, 0], `claim ${wrong} takes nothing`);
+    }
+    assert.equal((await listSessionMessages(T, "reg", "code-r1", { waiting: true })).length, 1, "no guard asked: as before; and the wrong claims left no hold");
+    const held = await claimSessionMessages(T, "reg", "code-r1", [m1.id], `lt-${"b".repeat(24)}`, { reg: r1 });
+    assert.equal(held.taken.length, 1, "the right registration holds");
+    // A session nobody registered: guarded as "nobody's" until someone registers it.
+    await say("code-r1", "code-r2", r2, "again");
+    assert.equal((await listSessionMessages(T, "reg", "code-legacy", { reg: null })).length, 0);
+    await sendSessionMessage({ tenant: T, workspace: "reg", context: "code-legacy", sender: "user:ana", senderName: "Ana", text: "to a legacy id" });
+    assert.equal((await listSessionMessages(T, "reg", "code-legacy", { reg: null })).length, 1, "nobody's: read as before");
+    await own.registerSession({ ...base, context: "code-legacy2" });
+    // Gone and made again: the old registration reads and holds nothing; the new one is the new owner's.
+    await deleteWorkspaceSessionMessages(T, "reg", async () => {});
+    await own.registerSession({ ...base, ownerName: "Bo", owner: "user:bo", context: "code-r1" });
+    await sendSessionMessage({ tenant: T, workspace: "reg", context: "code-r1", sender: "user:cy", senderName: "Cy", text: "for the new owner" });
+    const fresh = (await own.ownerOf(T, "reg", "code-r1"))!.reg;
+    assert.notEqual(fresh, r1);
+    assert.equal((await listSessionMessages(T, "reg", "code-r1", { reg: r1 })).length, 0, "the old owner reads none of the new owner's messages");
+    const stolen = await claimSessionMessages(T, "reg", "code-r1", [(await listSessionMessages(T, "reg", "code-r1", { reg: fresh }))[0]!.id], `lt-${"c".repeat(24)}`, { reg: r1 });
+    assert.equal(stolen.taken.length, 0, "and holds none");
+    assert.equal((await listSessionMessages(T, "reg", "code-r1", { reg: fresh, waiting: true })).length, 1, "no hold was left on it");
+    // Grants are read under the registration too.
+    assert.deepEqual(await own.listTrust(T, "reg", "code-r1", r1), []);
+    assert.equal(await own.trustAndEnforces(T, "reg", "code-r1", r1), null);
+    assert.ok(await own.trustAndEnforces(T, "reg", "code-r1", fresh));
+  });
+  test("a send as a session is checked against its registration inside the send, and what it stamps comes from that row (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages, sendSessionMessage, listSessionMessages } = await sm();
+    const base = { tenant: T, workspace: "from", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const };
+    await own.registerSession({ ...base, context: "code-f1", enforces: true });
+    await own.registerSession({ ...base, context: "code-f2", enforces: false });
+    await own.registerSession({ ...base, context: "code-f3", enforces: true });
+    const reg = async (c: string) => (await own.ownerOf(T, "from", c))!.reg;
+    const to = (context: string, fromContext: string, fromReg: string | null, extra: object = {}) => sendSessionMessage({ tenant: T, workspace: "from", context, sender: "user:ana", senderName: "Ana", fromContext, fromReg, text: "hi", ...extra });
+    // From the row: local, and outside unless an enforcing session says it read nothing from outside.
+    const clean = await to("code-f3", "code-f1", await reg("code-f1"), { claimsClean: true });
+    assert.deepEqual([clean.fromPlace, clean.outside], ["local", false]);
+    const notClean = await to("code-f3", "code-f1", await reg("code-f1"));
+    assert.equal(notClean.outside, true);
+    const lax = await to("code-f3", "code-f2", await reg("code-f2"), { claimsClean: true });
+    assert.equal(lax.outside, true, "believed only of a session whose client keeps the rules");
+    // A registration that is not the one there now, or a legacy claim for a registered id: nothing stored.
+    const before = (await listSessionMessages(T, "from", "code-f3")).length;
+    await assert.rejects(to("code-f3", "code-f1", "reg-an-earlier-one-1"), (e: any) => e.status === 409 && /changed meanwhile/.test(e.message));
+    await assert.rejects(to("code-f3", "code-f1", null), (e: any) => e.status === 409);
+    await assert.rejects(to("code-f3", "code-nobody", await reg("code-f1")), (e: any) => e.status === 409);
+    assert.equal((await listSessionMessages(T, "from", "code-f3")).length, before, "nothing stored");
+    // The project made again: the old registration of the sender sends nothing.
+    const oldF1 = await reg("code-f1");
+    await deleteWorkspaceSessionMessages(T, "from", async () => {});
+    await own.registerSession({ ...base, owner: "user:bo", ownerName: "Bo", context: "code-f1", enforces: true });
+    await assert.rejects(to("code-f3", "code-f1", oldF1, { claimsClean: true }), (e: any) => e.status === 409);
+    assert.equal((await listSessionMessages(T, "from", "code-f3")).length, 0);
+    // A sender nobody registered (legacy): unverified, outside, no place.
+    const legacy = await to("code-f3", "code-never", null, { claimsClean: true });
+    assert.deepEqual([legacy.fromPlace, legacy.outside], [undefined, true]);
+  });
+  test("a project delete that fails keeps who owns its sessions, their grants and legacy marks; one that works removes them (FOL-461, Codex)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages } = await sm();
+    const base = { tenant: T, workspace: "kept", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-k1" });
+    await own.registerSession({ ...base, context: "code-k2" });
+    await own.setTrust({ tenant: T, workspace: "kept", context: "code-k1", other: "code-k2", direction: "in", by: "user:ana", on: true });
+    await own.markSessionUsed(T, "kept", "code-k-old");
+    await assert.rejects(deleteWorkspaceSessionMessages(T, "kept", async () => { throw new Error("store down"); }), /store down/);
+    assert.equal((await own.ownerOf(T, "kept", "code-k1"))?.owner, "user:ana", "still hers: its turns stay hidden from others");
+    assert.equal((await own.listTrust(T, "kept", "code-k1")).length, 1);
+    assert.equal(await own.hasHistory(T, "kept", "code-k-old"), true);
+    await deleteWorkspaceSessionMessages(T, "kept", async () => {});
+    assert.equal(await own.ownerOf(T, "kept", "code-k1"), null);
+    assert.deepEqual(await own.listTrust(T, "kept", "code-k1"), []);
+    assert.equal(await own.hasHistory(T, "kept", "code-k-old"), false);
+  });
+  test("a project delete that fails AFTER its folder is gone leaves no owner for a new project of the name (FOL-461, Codex round 29 #2)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages } = await sm();
+    const base = { tenant: T, workspace: "late", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-l1" });
+    await own.registerSession({ ...base, context: "code-l2" });
+    await own.setTrust({ tenant: T, workspace: "late", context: "code-l1", other: "code-l2", direction: "in", by: "user:ana", on: true });
+    await own.markSessionUsed(T, "late", "code-l-old");
+    // The folder's removal is the point of no return (core deleteWorkspaceAsync's beforeRemove); a cleanup after it fails.
+    await assert.rejects(
+      deleteWorkspaceSessionMessages(T, "late", async (dropOwners) => {
+        await dropOwners();
+        throw new Error("a cleanup after the folder went failed");
+      }),
+      /after the folder went/,
+    );
+    assert.equal(await own.ownerOf(T, "late", "code-l1"), null, "a new project of the name inherits no owner");
+    assert.deepEqual(await own.listTrust(T, "late", "code-l1"), [], "nor a grant");
+    assert.equal(await own.hasHistory(T, "late", "code-l-old"), false, "nor a legacy mark");
+  });
+  test("a project delete holds no pooled connection while its folder goes, so a saturated pool cannot stall it (FOL-461, Codex round 29 #1)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages } = await sm();
+    await own.registerSession({ tenant: T, workspace: "full", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local", enforces: true, context: "code-f1" });
+    const { db } = await import("../src/db.ts");
+    const pool = db()! as any;
+    const max = Number(pool.options?.max ?? 8);
+    // Every pooled connection but one held elsewhere: the folder's removal (the revision store's drop) needs that one.
+    const held = await Promise.all(Array.from({ length: max - 1 }, () => pool.connect()));
+    try {
+      const done = deleteWorkspaceSessionMessages(T, "full", async (dropOwners) => {
+        await pool.query("SELECT 1");
+        await dropOwners();
+      });
+      const stalled = new Promise((_, no) => setTimeout(() => no(new Error("stalled: the delete waited for a pooled connection it was itself holding")), 8_000).unref());
+      await Promise.race([done, stalled]);
+      assert.equal(await own.ownerOf(T, "full", "code-f1"), null);
+    } finally {
+      for (const c of held) c.release();
+    }
+  });
 }

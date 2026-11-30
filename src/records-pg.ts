@@ -466,14 +466,28 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       );
       return r.rows.map((x) => asRun(x.record));
     },
-    sessionsOf(tenant, workspace, limit) {
+    sessionsOf(tenant, workspace, limit, keys) {
       // FOL-236: a project's conversations — the runs that carry a context key,
       // the last turn of each and how many there were. Test runs and an outside
       // agent's (A2A) conversations are not listed. Bounded however long the
       // project's history (Codex): the conversations are picked from its newest
       // SESSIONS_SCAN runs that carry one (run_records_list_idx), then only
       // those are counted (run_records_context_idx).
-      const picked = pgSyncOne(
+      // FOL-461: named conversations, each one's newest listed turn on the context index.
+      const picked = keys
+        ? pgSyncOne(
+            `SELECT last.summary FROM unnest($3::text[]) AS k(key)
+             CROSS JOIN LATERAL (
+               SELECT summary, started_at, run_id FROM run_records r
+                WHERE r.tenant = $1 AND r.workspace = $2 AND (r.summary -> 'context' ->> 'key') = k.key
+                  AND COALESCE((r.summary -> 'context' ->> 'a2a')::boolean, false) = false
+                  AND COALESCE((r.summary ->> 'test')::boolean, false) = false
+                ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1
+             ) last
+             ORDER BY last.started_at DESC, last.run_id DESC LIMIT $4`,
+            [tenant, workspace, [...keys], limit],
+          )
+        : pgSyncOne(
         `SELECT summary FROM (
            SELECT summary, started_at, run_id,
                   row_number() OVER (PARTITION BY summary -> 'context' ->> 'key' ORDER BY started_at DESC, run_id DESC) AS rn
@@ -490,7 +504,7 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       // key is found by skipping along run_records_context_idx (one probe per conversation, however many
       // runs each has), and its last listed turn read by the same index: the cost follows the number of
       // conversations, not of runs. At most SESSIONS_KEYS conversations are looked at.
-      if (lasts.length < limit) {
+      if (!keys && lasts.length < limit) {
         const more = pgSyncOne(
           `WITH RECURSIVE k(key, n) AS (
              (SELECT (summary -> 'context' ->> 'key'), 1 FROM run_records

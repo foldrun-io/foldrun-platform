@@ -1757,6 +1757,17 @@ export const sessionMessages = pgTable(
     claimToken: text("claim_token"),
     claimedRun: text("claimed_run"),
     claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    /** Where the sender ran, stamped by the platform (FOL-461): "local" for
+     *  a person's key (their computer or an app), "cloud" only for an
+     *  admitted cloud turn. Null on rows from before, and when `from_context`
+     *  is not a session the caller owns: nothing is shown. */
+    fromPlace: text("from_place"),
+    /** The sending session had taken in content from outside its owner's
+     *  own files and sessions (FOL-461). Null = unknown, read as true. */
+    outside: boolean("outside"),
+    /** The sender's owner had granted it to write to this session unasked
+     *  (outbound), at the moment it was sent. */
+    outboundGranted: boolean("outbound_granted"),
   },
   (t) => [
     index("session_messages_context_idx").on(t.tenant, t.workspace, t.contextKey, t.createdAt),
@@ -1764,6 +1775,79 @@ export const sessionMessages = pgTable(
     /** What a conversation sent, and the thread between two (FOL-307). */
     index("session_messages_from_idx").on(t.tenant, t.workspace, t.fromContext, t.createdAt),
   ],
+);
+
+/**
+ * A session's owner (FOL-461, foldrun-infra docs/session-messaging-plan.md
+ * design 1): written once when a client registers a NEW conversation id, and
+ * never changed. A conversation id with no row is a legacy one: nobody owns
+ * it, so nothing it says is verified. `owner` is `user:<id>` (a person,
+ * signed in or through their own `foldrun login` key) or `key:<id>` (a key
+ * made by hand). `client`/`seen_at` are the last heartbeat; `place` is what
+ * that client said it is (shown only, never stamped on a message).
+ */
+export const codeSessions = pgTable(
+  "code_sessions",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    contextKey: text("context_key").notNull(),
+    contextId: text("context_id").notNull(),
+    owner: text("owner").notNull(),
+    ownerName: text("owner_name").notNull(),
+    /** This registration's own id, never reused: a project deleted and made again under its name has new ones (FOL-461). */
+    reg: text("reg").notNull(),
+    client: text("client"),
+    place: text("place"),
+    /** The registering client keeps the delivery rules of the plan's design 4. */
+    enforces: boolean("enforces").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    seenAt: timestamp("seen_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.contextKey] }), index("code_sessions_seen_idx").on(t.tenant, t.workspace, t.seenAt)],
+);
+
+/**
+ * What a session's owner allowed (FOL-461, design 3–4): `in` — `context`
+ * takes `other`'s messages without asking; `out` — `context` may write to
+ * `other` without asking. Given and taken back only by `context`'s owner;
+ * read at delivery. A row taken back keeps `revoked_at`.
+ */
+export const sessionTrust = pgTable(
+  "session_trust",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    contextKey: text("context_key").notNull(),
+    otherKey: text("other_key").notNull(),
+    otherId: text("other_id").notNull(),
+    direction: text("direction").notNull(),
+    grantedBy: text("granted_by").notNull(),
+    grantedAt: timestamp("granted_at", { withTimezone: true }).notNull().default(now()),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.contextKey, t.otherKey, t.direction] })],
+);
+
+/**
+ * A conversation id used before anyone registered it (FOL-461 design 1): a
+ * run started under it, or a message sent to or from it, while it had no
+ * owner. Such an id is legacy for good — never registered, so never
+ * anyone's — and this mark outlives the 30-day message sweep and does not
+ * depend on where the project keeps its runs. Written under the same lock as
+ * registration (src/session-owners.ts markSessionUsed), so a first use and a
+ * registration never both win.
+ */
+export const sessionLegacy = pgTable(
+  "session_legacy",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    contextKey: text("context_key").notNull(),
+    contextId: text("context_id").notNull(),
+    markedAt: timestamp("marked_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.contextKey] })],
 );
 
 /**

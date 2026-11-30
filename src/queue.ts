@@ -97,6 +97,7 @@ import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests } from "./run-requests.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
+import { admitTurnIn, SessionChanged } from "./session-owners.ts";
 
 export interface QueueJob {
   tenant: string;
@@ -213,7 +214,7 @@ function pendingFileFor(runId: string): string | null {
   return hit ? path.join(dir, hit) : null;
 }
 
-async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
+async function enqueue(job: QueueJob, opts: { first?: boolean; session?: { context: string; reg: string | null } } = {}) {
   // One pending job per run, ever. Approving two steps in quick succession, or
   // reconcile racing the approval API, must not line the same run up twice —
   // driveRun on an already-finished record would find no pending steps and
@@ -231,6 +232,8 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
       // A new run's first job: its wide event's queue facts in the same
       // transaction (run-events.ts), so no claim can come before the row.
       await tx(async (t) => {
+        // A turn of a session: still the registration it was allowed under, checked with the row it goes in by (FOL-461).
+        if (opts.session) await admitTurnIn(t, job.tenant, job.workspace, opts.session.context, opts.session.reg);
         await lineUpDb(lined, t);
         await recordEnqueued(t, job);
       });
@@ -427,6 +430,9 @@ export async function enqueueFlowRun(
     /** FOL-595: the member who pays (a user id): the person who started
      *  it. Unset for automation — unattributed. Recorded only. */
     payer?: string | null;
+    /** FOL-461: a turn of a session, and the registration its start was allowed under (null: none). Checked as the
+     *  run becomes visible to workers; changed meanwhile, the run is undone and SessionChanged (409) thrown. */
+    session?: { context: string; reg: string | null };
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -470,7 +476,16 @@ export async function enqueueFlowRun(
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
-  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
+  try {
+    await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true, ...(opts.session ? { session: opts.session } : {}) });
+  } catch (err) {
+    // Not the session it was allowed under: undo all of admit(), as a lost snapshot does; no worker saw it.
+    if (err instanceof SessionChanged) {
+      await releaseReservation(tenant, run.id).catch(() => {});
+      deleteRun(tenant, workspace, run.id, { pruned: true, undone: true });
+    }
+    throw err;
+  }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
   // work happens, not about who asked for it.

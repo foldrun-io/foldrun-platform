@@ -54,6 +54,8 @@ export interface FlowStart {
   a2a?: { task: string; key: string };
   /** FOL-162: the conversation this run is a turn of, and what it was
    *  asked. Refused with `from` (it reaches the first step, which `from` skips). */
+  /** FOL-461: the registration a turn of a session was allowed under (null: none), checked as it is queued. */
+  session?: { context: string; reg: string | null };
   conversation?: { context: RunContext; input?: RunInput };
   /** FOL-163: the files it is handed, resolved; held before it is queued.
    *  Refused with `from`, as the conversation is. */
@@ -138,6 +140,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       test: start.test,
       ...(start.a2a ? { a2a: start.a2a } : {}),
       ...(start.conversation ? { conversation: start.conversation } : {}),
+      ...(start.session ? { session: start.session } : {}),
       ...(start.inputs?.length ? { inputs: start.inputs } : {}),
       ...(start.customer ? { customer: start.customer } : {}),
       ...(start.payer ? { payer: start.payer } : {}),

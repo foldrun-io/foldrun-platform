@@ -32,6 +32,7 @@ import type { PoolClient } from "pg";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
+import { deleteTenantSessions, deleteWorkspaceSessions, projectLock, renameWorkspaceSessions } from "./session-owners.ts";
 
 /** How many may wait for one conversation at once. */
 export const WAITING_MAX = 100;
@@ -52,6 +53,14 @@ export interface SessionMessageRow {
   usedAt?: string;
   /** Used by a turn on a person's own computer, which makes no run (FOL-236). */
   usedLocally?: true;
+  /** Where the sender ran, stamped by the platform (FOL-461); absent when not known. */
+  fromPlace?: "local" | "cloud";
+  /** The sender had read outside content, or nobody can say it had not (FOL-461). */
+  outside: boolean;
+  /** The sender's owner allowed it to write here without asking, when it was sent. */
+  outboundGranted: boolean;
+  /** Whether it may be taken in without asking now (AUTO_ADMIT_SQL); only on the waiting list's rows. */
+  autoAdmit?: boolean;
 }
 
 /** What claimed_run holds for a message a turn on a person's computer took: no run id is ever this. */
@@ -77,7 +86,40 @@ type Row = {
   created_at: Date;
   claimed_run: string | null;
   claimed_at: Date | null;
+  from_place: string | null;
+  outside: boolean | null;
+  outbound_granted: boolean | null;
+  /** Only where a query asks for it: AUTO_ADMIT_SQL, read in the same statement. */
+  auto_admit?: boolean | null;
 };
+
+/**
+ * Taken in without asking (FOL-461, design 4), as one SQL condition on a
+ * session_messages row `m`: the receiving session registered and keeping the
+ * rules, its owner trusting the sender's session (`in`, not revoked), the
+ * sender's owner having let it write here when it was sent, and the sender
+ * having read nothing from outside. The waiting list says it (`auto`) and the
+ * claim enforces it with this same text, each inside one statement, so the
+ * conditions are read together from one snapshot (Codex).
+ */
+export const AUTO_ADMIT_SQL = (m: string) =>
+  `(${m}.from_context IS NOT NULL AND ${m}.outbound_granted IS TRUE AND ${m}.outside IS FALSE` +
+  ` AND EXISTS (SELECT 1 FROM code_sessions cs WHERE cs.tenant=${m}.tenant AND cs.workspace=${m}.workspace AND cs.context_key=${m}.context_key AND cs.enforces)` +
+  ` AND EXISTS (SELECT 1 FROM session_trust st WHERE st.tenant=${m}.tenant AND st.workspace=${m}.workspace AND st.context_key=${m}.context_key AND st.other_id=${m}.from_context AND st.direction='in' AND st.revoked_at IS NULL))`;
+
+/**
+ * Which registration of a session a private read or claim was authorised for (FOL-461, Codex): `undefined` asks
+ * nothing, `null` says "nobody's" (a legacy id), a string is the `reg` the caller was checked as owning. The
+ * condition goes into the statement that reads or takes, so the answer and the registration are one snapshot: a
+ * project deleted and made again meanwhile gives the old owner nothing, and holds nothing.
+ */
+export type RegGuard = string | null | undefined;
+const guardSql = (reg: RegGuard, keyParam: string, regParam: string): string =>
+  reg === undefined
+    ? `(${keyParam}::text IS NULL OR ${regParam}::text IS NULL OR TRUE)`
+    : `(CASE WHEN ${regParam}::text IS NULL THEN NOT EXISTS (SELECT 1 FROM code_sessions g WHERE g.tenant=$1 AND g.workspace=$2 AND g.context_key=${keyParam})` +
+      ` ELSE EXISTS (SELECT 1 FROM code_sessions g WHERE g.tenant=$1 AND g.workspace=$2 AND g.context_key=${keyParam} AND g.reg=${regParam}::text) END)`;
+const guardArg = (reg: RegGuard): string | null => (reg === undefined ? null : reg);
 
 const rowOf = (r: Row): SessionMessageRow => ({
   id: r.id,
@@ -91,11 +133,16 @@ const rowOf = (r: Row): SessionMessageRow => ({
   ...(r.claimed_run && r.claimed_run !== LOCAL_TURN ? { run: r.claimed_run } : {}),
   ...(r.claimed_run === LOCAL_TURN ? { usedLocally: true as const } : {}),
   ...(r.claimed_run && r.claimed_at ? { usedAt: new Date(r.claimed_at).toISOString() } : {}),
+  ...(r.from_place === "local" || r.from_place === "cloud" ? { fromPlace: r.from_place } : {}),
+  // Unknown is outside: a row from before, an old client, an app that does not say (FOL-461).
+  outside: r.outside !== false,
+  outboundGranted: r.outbound_granted === true,
+  ...(typeof r.auto_admit === "boolean" ? { autoAdmit: r.auto_admit } : {}),
 });
 
 /** What the run record carries — core's shape. */
 export function asRunMessage(r: SessionMessageRow): SessionMessage {
-  return { id: r.id, from: r.from, ...(r.fromContext ? { fromContext: r.fromContext } : {}), at: r.at, text: r.text };
+  return { id: r.id, from: r.from, ...(r.fromContext ? { fromContext: r.fromContext } : {}), ...(r.fromPlace ? { fromPlace: r.fromPlace } : {}), at: r.at, text: r.text };
 }
 
 async function withClient<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
@@ -117,7 +164,11 @@ export function messageTextProblem(text: unknown): string | null {
 }
 
 /** The lock a project's sends share and its delete or rename holds alone. */
-const projectLock = (tenant: string, workspace: string) => `session_messages_project:${tenant}:${workspace}`;
+
+/** An automatic send with no grant behind it at the moment of sending: 409, nothing stored. */
+export class OutboundNotGranted extends Error {
+  status = 409;
+}
 
 export async function sendSessionMessage(m: {
   tenant: string;
@@ -126,6 +177,26 @@ export async function sendSessionMessage(m: {
   sender: string;
   senderName: string;
   fromContext?: string;
+  /** Stamped by the route from who called, never from the body (FOL-461). */
+  fromPlace?: "local" | "cloud";
+  /** False only when an owned, enforcing sender reported a clean turn. */
+  outside?: boolean;
+  /** The sender is an owned session: record whether its owner lets it write to `context` unasked —
+   *  read in the same transaction as the insert, so a grant taken back first is seen (Codex review). */
+  checkOutbound?: boolean;
+  /** An automatic send (an answer going back by itself): refused unless that grant holds now. */
+  requireOutbound?: boolean;
+  /**
+   * The registration of `fromContext` the caller was checked as owning (FOL-461, Codex): a string, or null for an
+   * id nobody registered. Checked here, under the project's lock, against the row as it is now — a mismatch (the
+   * project deleted and made again meanwhile) stores nothing — and where the message came from (`fromPlace`),
+   * whether it counts as outside and whether its owner lets it write here unasked are all taken from that row in
+   * this same transaction, so they are never an earlier registration's. Replaces `fromPlace`, `outside` and
+   * `checkOutbound` when given.
+   */
+  fromReg?: string | null;
+  /** The sender's own report that its turn read nothing from outside (believed only of an enforcing, owned session). */
+  claimsClean?: boolean;
   text: string;
   /** Is the project still there? Asked under the project's lock, so a send
    *  never lands after a delete swept its messages (Codex, 19 Nov 2026). */
@@ -140,16 +211,38 @@ export async function sendSessionMessage(m: {
       // One sender at a time per conversation, so the count below holds.
       await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`session_messages:${m.tenant}:${m.workspace}:${key}`]);
       await c.query(`DELETE FROM session_messages WHERE tenant=$1 AND created_at < now() - make_interval(days => $2)`, [m.tenant, KEEP_DAYS]);
+      if (m.fromContext && m.fromReg !== undefined) {
+        const fk = contextKey(m.fromContext);
+        const row = (await c.query<{ reg: string; enforces: boolean }>(`SELECT reg, enforces FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [m.tenant, m.workspace, fk])).rows[0];
+        if (m.fromReg === null ? row : row?.reg !== m.fromReg) throw Object.assign(new Error(`session ${m.fromContext} changed meanwhile — nothing was sent; ask again`), { status: 409 });
+        m = { ...m, fromPlace: row ? "local" : undefined, outside: !(row?.enforces && m.claimsClean === true), checkOutbound: !!row };
+      }
       const waiting = Number(
         (await c.query<{ n: string }>(`SELECT count(*) AS n FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')`, [m.tenant, m.workspace, key])).rows[0]?.n ?? 0,
       );
       if (waiting >= WAITING_MAX) throw new TooManyWaiting(`${m.context} already has ${WAITING_MAX} messages waiting — they are used when its person includes them in a turn`);
+      // The grant's row is locked FOR SHARE until the insert commits: a revocation (an UPDATE of that row) waits
+      // for this send, or commits first and the row is read again without it — one definite order (Codex).
+      const outboundGranted =
+        (m.checkOutbound || m.requireOutbound) && m.fromContext
+          ? Boolean(
+              (
+                await c.query(`SELECT 1 FROM session_trust WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND other_key=$4 AND direction='out' AND revoked_at IS NULL FOR SHARE`, [
+                  m.tenant,
+                  m.workspace,
+                  contextKey(m.fromContext),
+                  key,
+                ])
+              ).rowCount,
+            )
+          : false;
+      if (m.requireOutbound && !outboundGranted) throw new OutboundNotGranted(`${m.fromContext} may not write to ${m.context} unasked — its owner has not granted it (or took it back); nothing was sent`);
       const id = `sm-${crypto.randomBytes(9).toString("base64url")}`;
       const r = (
         await c.query<Row>(
-          `INSERT INTO session_messages (id, tenant, workspace, context_key, context_id, sender, sender_name, from_context, text)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-          [id, m.tenant, m.workspace, key, m.context, m.sender, m.senderName, m.fromContext ?? null, m.text],
+          `INSERT INTO session_messages (id, tenant, workspace, context_key, context_id, sender, sender_name, from_context, text, from_place, outside, outbound_granted)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+          [id, m.tenant, m.workspace, key, m.context, m.sender, m.senderName, m.fromContext ?? null, m.text, m.fromPlace ?? null, m.outside !== false, outboundGranted],
         )
       ).rows[0]!;
       await c.query("COMMIT");
@@ -163,14 +256,14 @@ export async function sendSessionMessage(m: {
 
 /** What a conversation was sent, oldest first: `waiting` only those not
  *  yet in a turn (nor being claimed by one). */
-export async function listSessionMessages(tenant: string, workspace: string, context: string, opts: { waiting?: boolean; limit?: number } = {}): Promise<SessionMessageRow[]> {
+export async function listSessionMessages(tenant: string, workspace: string, context: string, opts: { waiting?: boolean; limit?: number; reg?: RegGuard } = {}): Promise<SessionMessageRow[]> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
   return withClient(async (c) => {
     const where = opts.waiting ? "AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')" : "";
     const rows = (
       await c.query<Row>(
-        `SELECT * FROM (SELECT * FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 ${where} ORDER BY created_at DESC, id DESC LIMIT $4) newest ORDER BY created_at, id`,
-        [tenant, workspace, contextKey(context), limit],
+        `SELECT * FROM (SELECT m.*, ${AUTO_ADMIT_SQL("m")} AS auto_admit FROM session_messages m WHERE tenant=$1 AND workspace=$2 AND context_key=$3 ${where} AND ${guardSql(opts.reg, "$3", "$5")} ORDER BY created_at DESC, id DESC LIMIT $4) newest ORDER BY created_at, id`,
+        [tenant, workspace, contextKey(context), limit, guardArg(opts.reg)],
       )
     ).rows;
     return rows.map(rowOf);
@@ -185,13 +278,13 @@ export type ThreadMessage = SessionMessageRow & { direction: "in" | "out" };
  * `limit`, oldest first (FOL-307). Each row is the message as its receiver
  * sees it: `context` is the conversation it went to.
  */
-export async function listSentSessionMessages(tenant: string, workspace: string, context: string, opts: { limit?: number } = {}): Promise<SessionMessageRow[]> {
+export async function listSentSessionMessages(tenant: string, workspace: string, context: string, opts: { limit?: number; reg?: RegGuard } = {}): Promise<SessionMessageRow[]> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
   return withClient(async (c) => {
     const rows = (
       await c.query<Row>(
-        `SELECT * FROM (SELECT * FROM session_messages WHERE tenant=$1 AND workspace=$2 AND from_context=$3 ORDER BY created_at DESC, id DESC LIMIT $4) newest ORDER BY created_at, id`,
-        [tenant, workspace, context, limit],
+        `SELECT * FROM (SELECT * FROM session_messages WHERE tenant=$1 AND workspace=$2 AND from_context=$3 AND ${guardSql(opts.reg, "$5", "$6")} ORDER BY created_at DESC, id DESC LIMIT $4) newest ORDER BY created_at, id`,
+        [tenant, workspace, context, limit, contextKey(context), guardArg(opts.reg)],
       )
     ).rows;
     return rows.map(rowOf);
@@ -203,18 +296,18 @@ export async function listSentSessionMessages(tenant: string, workspace: string,
  * `limit`, oldest first (FOL-307): what `other` sent `context` ("in") and what
  * `context` sent `other` ("out"), each with whether it was taken into a turn.
  */
-export async function listSessionThread(tenant: string, workspace: string, context: string, other: string, opts: { limit?: number } = {}): Promise<ThreadMessage[]> {
+export async function listSessionThread(tenant: string, workspace: string, context: string, other: string, opts: { limit?: number; reg?: RegGuard } = {}): Promise<ThreadMessage[]> {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 200));
   return withClient(async (c) => {
     const rows = (
       await c.query<Row & { direction: "in" | "out" }>(
         `SELECT * FROM (
-           (SELECT *, 'in' AS direction FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND from_context=$6)
+           (SELECT *, 'in' AS direction FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND from_context=$6 AND ${guardSql(opts.reg, "$3", "$8")})
            UNION ALL
-           (SELECT *, 'out' AS direction FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$4 AND from_context=$5)
+           (SELECT *, 'out' AS direction FROM session_messages WHERE tenant=$1 AND workspace=$2 AND context_key=$4 AND from_context=$5 AND ${guardSql(opts.reg, "$3", "$8")})
            ORDER BY created_at DESC, id DESC LIMIT $7
          ) newest ORDER BY created_at, id`,
-        [tenant, workspace, contextKey(context), contextKey(other), context, other, limit],
+        [tenant, workspace, contextKey(context), contextKey(other), context, other, limit, guardArg(opts.reg)],
       )
     ).rows;
     return rows.map((r) => ({ ...rowOf(r), direction: r.direction }));
@@ -226,22 +319,48 @@ export async function listSessionThread(tenant: string, workspace: string, conte
  * `taken` are the messages now the turn's, in the order sent; `refused` the
  * ids it could not take — not this conversation's, gone, or already in
  * another turn.
+ *
+ * `trusted` names those of `ids` in only by a grant, no person having said
+ * yes to them (FOL-461): one that does not meet AUTO_ADMIT_SQL is never taken
+ * and is named in `untrusted` instead. The condition and the claim are one
+ * statement, so they are read from the same snapshot, and a failure takes
+ * nothing (Codex). `allOrNone`: any untrusted, nothing at all is taken.
  */
-export async function claimSessionMessages(tenant: string, workspace: string, context: string, ids: readonly string[], token: string): Promise<{ taken: SessionMessageRow[]; refused: string[] }> {
+export async function claimSessionMessages(
+  tenant: string,
+  workspace: string,
+  context: string,
+  ids: readonly string[],
+  token: string,
+  opts: { trusted?: readonly string[]; allOrNone?: boolean; reg?: RegGuard } = {},
+): Promise<{ taken: SessionMessageRow[]; refused: string[]; untrusted: string[] }> {
   const want = [...new Set(ids)];
-  if (!want.length) return { taken: [], refused: [] };
+  if (!want.length) return { taken: [], refused: [], untrusted: [] };
+  const trusted = [...new Set(opts.trusted ?? [])].filter((id) => want.includes(id));
   return withClient(async (c) => {
     const rows = (
-      await c.query<Row>(
-        `UPDATE session_messages SET claim_token=$5, claimed_at=now()
-         WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[]) AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')
-         RETURNING *`,
-        [tenant, workspace, contextKey(context), want, token],
+      await c.query<Row & { untrusted: boolean }>(
+        `WITH inel AS (
+           SELECT m.id FROM session_messages m WHERE m.tenant=$1 AND m.workspace=$2 AND m.context_key=$3 AND m.id = ANY($6::text[])
+             AND m.claimed_run IS NULL AND (m.claim_token IS NULL OR m.claimed_at < now() - interval '10 minutes')
+             AND NOT ${AUTO_ADMIT_SQL("m")} AND ${guardSql(opts.reg, "$3", "$8")}
+         ), upd AS (
+           UPDATE session_messages SET claim_token=$5, claimed_at=now()
+           WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND id = ANY($4::text[]) AND claimed_run IS NULL AND (claim_token IS NULL OR claimed_at < now() - interval '10 minutes')
+             AND id NOT IN (SELECT id FROM inel) AND ($7::boolean IS NOT TRUE OR NOT EXISTS (SELECT 1 FROM inel))
+             AND ${guardSql(opts.reg, "$3", "$8")}
+           RETURNING *
+         )
+         SELECT upd.*, false AS untrusted FROM upd
+         UNION ALL
+         SELECT m.*, true AS untrusted FROM session_messages m WHERE m.tenant=$1 AND m.workspace=$2 AND m.context_key=$3 AND m.id IN (SELECT id FROM inel)`,
+        [tenant, workspace, contextKey(context), want, token, trusted, opts.allOrNone === true, guardArg(opts.reg)],
       )
     ).rows;
-    const taken = rows.map(rowOf).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : 1));
+    const taken = rows.filter((r) => !r.untrusted).map(rowOf).sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : 1));
+    const untrusted = rows.filter((r) => r.untrusted).map((r) => r.id);
     const got = new Set(taken.map((t) => t.id));
-    return { taken, refused: want.filter((id) => !got.has(id)) };
+    return { taken, refused: want.filter((id) => !got.has(id) && !untrusted.includes(id)), untrusted };
   });
 }
 
@@ -346,30 +465,47 @@ async function underProjectLock(tenant: string, workspace: string, sql: (c: Pool
  * same step as the folder (`during`) — one fails, neither moved.
  */
 export async function renameWorkspaceSessionMessages(tenant: string, from: string, to: string, during?: () => Promise<void>): Promise<void> {
-  await underProjectLock(tenant, from, (c) => c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]), during);
+  await underProjectLock(
+    tenant,
+    from,
+    async (c) => {
+      await c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      await renameWorkspaceSessions(c, tenant, from, to);
+    },
+    during,
+  );
 }
 
 /**
- * A project is deleted: its messages go first, then the folder (`during`),
- * the project's lock held throughout so no send lands between. A crash in
- * between loses messages of a project being deleted; it never leaves them
- * for a new project of the name (Codex, 19 Nov 2026). A session lock, not a
- * transaction's: the delete is committed before the folder goes.
+ * A project is deleted: its messages go first, then the folder (`during`), the project's lock held throughout so no
+ * send lands between. A crash in between loses messages of a project being deleted; it never leaves them for a new
+ * project of the name (Codex, 19 Nov 2026). A session lock, not a transaction's: the messages' delete is committed
+ * before the folder goes. Who owns its sessions, their grants and legacy marks go in one statement at the point the
+ * delete cannot be undone (`during` calls `dropOwners` right before the folder is removed): a delete refused
+ * before it leaves the project and its owners together, and a failure after it (the folder gone, a later cleanup
+ * failing) leaves no owner for a new project of the name to inherit (Codex round 29 #2, FOL-461).
+ *
+ * Every statement here runs on the lock's own connection, and none is held from the pool while `during` runs:
+ * `during` itself takes pooled connections (the revision store's drop), and with every pooled connection held by
+ * senders waiting for this lock, holding one across it could wait for ever (Codex round 29 #1).
  */
-export async function deleteWorkspaceSessionMessages(tenant: string, workspace: string, during?: () => Promise<void>): Promise<void> {
+export async function deleteWorkspaceSessionMessages(tenant: string, workspace: string, during?: (dropOwners: () => Promise<void>) => Promise<void>): Promise<void> {
   if (!db()) {
-    await during?.();
+    await during?.(async () => {});
     return;
   }
-  // A session lock held across the delete and `during` (on the process's one lock connection, FOL-478), in
-  // the same 64-bit key space as the transaction lock the other writers of the project take. The DELETE runs
-  // on the lock's own connection, never a pooled one: a sender holds a pooled connection while it waits for
-  // this lock, so waiting for the pool while holding it could deadlock. Committed before `during` runs.
   await withNamedLock(
     projectLock(tenant, workspace),
     async (lock) => {
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
-      await during?.();
+      let dropped = false;
+      const dropOwners = async () => {
+        await deleteWorkspaceSessions(lock, tenant, workspace);
+        dropped = true;
+      };
+      await during?.(dropOwners);
+      // A `during` that names no such point and succeeded: the project is gone, and its owners with it.
+      if (!dropped) await dropOwners();
     },
     10 * 60_000,
     { wide: true },
@@ -379,5 +515,8 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
 /** An account was deleted. */
 export async function deleteTenantSessionMessages(tenant: string): Promise<void> {
   if (!db()) return;
-  await withClient((c) => c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]));
+  await withClient(async (c) => {
+    await c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]);
+    await deleteTenantSessions(c, tenant);
+  });
 }
