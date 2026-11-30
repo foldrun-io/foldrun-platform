@@ -5,7 +5,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
-if (url) process.env.FOLDRUN_DATABASE_URL = url;
+// The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
+// with the password in it (CI's) otherwise left the driver none.
+if (url) {
+  const u = new URL(url);
+  if (u.password) process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
+  u.password = ""; // the rest (sslmode, …) stays as given
+  process.env.FOLDRUN_DATABASE_URL = u.href;
+}
 
 test("trace: off by default, on for minutes, masked and cut, forgotten on off and with the account", { skip: !url }, async () => {
   const { migrate } = await import("../src/db.ts");
