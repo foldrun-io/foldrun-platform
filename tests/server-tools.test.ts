@@ -2591,6 +2591,10 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     const lowered = st.lowerMessages([{ role: "user", content: "x" }, { role: "assistant", content: [{ type: "server_tool_use", id: st.publicId("toolu_big"), name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: st.publicId("toolu_big"), content: big }] }] as never) as Json[];
     const tr = lowered.flatMap((m) => (Array.isArray(m.content) ? (m.content as Json[]) : [])).find((b) => b.type === "tool_result")!;
     assert.equal(dr.safeText(String(tr.content)), String(tr.content), "no lone surrogate reaches the provider");
+    const words = { type: "docs_read_result", library: "foldrun", text: "credits ".repeat(20_000), truncated: true };
+    const low2 = st.lowerMessages([{ role: "user", content: "x" }, { role: "assistant", content: [{ type: "server_tool_use", id: st.publicId("toolu_w"), name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: st.publicId("toolu_w"), content: words }] }] as never) as Json[];
+    const tw = String(low2.flatMap((m) => (Array.isArray(m.content) ? (m.content as Json[]) : [])).find((b) => b.type === "tool_result")!.content);
+    assert.match(tw, /credits$/, "the provider's cut ends on a whole word");
   } finally {
     ad.registerDocsSource(null);
   }

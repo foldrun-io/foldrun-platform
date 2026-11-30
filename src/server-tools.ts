@@ -442,10 +442,16 @@ function resultText(b: Block): { text: string; isError: boolean; image?: { media
  *  an image block beside it. */
 const toolResultContent = (r: { text: string; image?: { media_type: string; data: string } }): string | Block[] =>
   r.image ? [{ type: "image", source: { type: "base64", media_type: r.image.media_type, data: r.image.data } }, { type: "text", text: resultCut(r.text) }] : resultCut(r.text);
-/** The text at RESULT_TEXT_MAX, never ending on half of a surrogate pair (Codex, FOL-628). */
+/** The text at RESULT_TEXT_MAX, at the last space before it when one is near (so no word or link is left half), and
+ *  never on half of a surrogate pair (Codex, FOL-628). */
 function resultCut(text: string): string {
   if (text.length <= RESULT_TEXT_MAX) return text;
-  return text.slice(0, /[\ud800-\udbff]/.test(text[RESULT_TEXT_MAX - 1] ?? "") ? RESULT_TEXT_MAX - 1 : RESULT_TEXT_MAX);
+  let end = /[\ud800-\udbff]/.test(text[RESULT_TEXT_MAX - 1] ?? "") ? RESULT_TEXT_MAX - 1 : RESULT_TEXT_MAX;
+  if (/\S/.test(text[end] ?? "")) {
+    const space = text.slice(0, end).search(/\s\S*$/);
+    if (space > end - 1_000) end = space;
+  }
+  return text.slice(0, end);
 }
 
 const withCache = (from: Block, to: Block): Block => (from.cache_control !== undefined ? { ...to, cache_control: from.cache_control } : to);
