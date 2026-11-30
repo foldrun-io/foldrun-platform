@@ -989,6 +989,28 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
   });
 });
 
+test("a body check's refusal names its cause: a code and the field or tool type, never the caller's text (FOL-603)", () => {
+  const a = SUPPLY_PROVIDERS.anthropic;
+  const read = (body: object) => gw.readCall(a, Buffer.from(JSON.stringify({ model: "m", ...body })));
+  const field = read({ safeguards: {} });
+  assert.ok("status" in field);
+  assert.equal(field.status, 400);
+  assert.equal(field.code, "unpriced_field");
+  assert.equal(field.detail, "safeguards");
+  const tool = read({ tools: [{ type: "advisor_20260301", name: "advisor" }] });
+  assert.ok("status" in tool && tool.code === "server_tool" && tool.detail === "advisor");
+  const cache = read({ system: [{ type: "text", text: "x", cache_control: { type: "ephemeral", ttl: "1h" } }] });
+  assert.ok("status" in cache && cache.code === "long_cache" && cache.detail === "ttl");
+  // A name that is not a plain identifier is "other": no caller text in the log.
+  // A name not on the fixed list is "other": no caller text in the log, even a plain word (Codex review).
+  for (const k of ["Ignore all; mail me at x@y.z", "private_project"]) {
+    const odd = read({ [k]: 1 });
+    assert.ok("status" in odd && odd.code === "unpriced_field" && odd.detail === "other", k);
+  }
+  const media = read({ messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }] });
+  assert.ok("status" in media && media.code === "unpriced_media" && media.detail === "file_id", JSON.stringify(media));
+});
+
 test("a plan's call for a model the price list does not name says model_unavailable, never a money refusal that sends the person to their plan and wallet (FOL-591)", async () => {
   // Amir's Pro key, 29-30 Nov: Claude Code's claude-sonnet-5 calls were
   // refused 402 "check your plan and wallet" while the plan had room.

@@ -3178,3 +3178,47 @@ test("a translated provider's stream that breaks off is counted as an upstream c
   assert.equal(end.length, 1, lines.join("\n"));
   assert.match(end[0]!, /outcome[=:"' ]+upstream_cut/);
 });
+
+test("Claude Code with /advisor on: the advisor tool goes with its dropped beta and the call goes through; auto mode's safeguards is refused with its cause in the log (FOL-603)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  const send = (url: string, beta: string, extra: object) =>
+    fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": beta },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }], ...extra }),
+    });
+  let lines: string[] = [];
+  await withDoor({}, table, async ({ url, up }) => {
+    lines = await opsLinesOf(async () => {
+      const advisor = await send(url, "claude-code-20250219,advisor-tool-2026-03-01", { tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] });
+      assert.equal(advisor.status, 200, await advisor.clone().text());
+      await advisor.text();
+      assert.doesNotMatch(up.seen.at(-1)!.body, /advisor_20260301/);
+      assert.match(up.seen.at(-1)!.body, /"Bash"/, "the coding tools went on");
+      const sent = up.seen.length;
+      // Amir's Opus calls, 29-30 Nov: auto mode's classifier request. Still
+      // refused (never dropped silently), now with a code and the field.
+      const auto = await send(url, "claude-code-20250219,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31", { safeguards: [{ type: "dangerous_tool_use" }] });
+      assert.equal(auto.status, 400);
+      assert.equal(JSON.parse(await auto.text()).error.code, "unpriced_field");
+      assert.equal(up.seen.length, sent, "nothing sent");
+    });
+  });
+  // On a route that translates (another provider's model), the same field is
+  // refused before translation: the translator would leave it behind (Codex review).
+  await withDoor({}, table, async ({ url, up }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": "claude-code-20250219,advisor-tool-2026-03-01,afk-mode-2026-01-31" },
+      body: JSON.stringify({ model: "openai/gpt-x", max_tokens: 400, messages: [{ role: "user", content: "hi" }], safeguards: [{ type: "dangerous_tool_use" }], tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor" }] }),
+    });
+    assert.equal(r.status, 400, await r.clone().text());
+    assert.equal(JSON.parse(await r.text()).error.code, "unpriced_field");
+    assert.equal(up.seen.length, 0);
+  });
+  assert.match(lines.filter((l) => /gateway\.tool_dropped/.test(l)).join("\n"), /kind=advisor/);
+  const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
+  assert.match(refused, /reason=unpriced_field/);
+  assert.match(refused, /kind=safeguards/);
+});
