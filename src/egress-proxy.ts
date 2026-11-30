@@ -3647,14 +3647,10 @@ async function forward(
       }
     }
   } catch (err) {
-    if (metered) {
-      // Never connected: nothing reached the provider, nothing is charged.
-      // Anything else (a timeout, a reset after sending) may have been
-      // billed to the platform, so it stands at its estimate.
-      const code = (err as { cause?: { code?: string } })?.cause?.code ?? "";
-      const neverSent = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ERR_TLS_CERT_ALTNAME_INVALID|CERT_)/.test(code);
-      await metered.finish(neverSent ? 0 : 200, false).catch((e) => opsError("gateway.close_failed", e));
-    }
+    // No reply came (never connected, a timeout, a reset after sending, the
+    // sandbox hung up while it waited): a failed call is free (owner rule;
+    // FOL-589, as the API door does). The step was sent nothing of it.
+    if (metered) await metered.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
     const inward = err instanceof PrivateAddressError || (err as { cause?: unknown })?.cause instanceof PrivateAddressError;
     if (inward) {
       const message = (err instanceof PrivateAddressError ? err : ((err as { cause: PrivateAddressError }).cause)).message;
@@ -3773,7 +3769,7 @@ async function forward(
   } finally {
     clearTimeout(idle);
     // A metered call is closed whatever happened: read to its end, its usage;
-    // cut short, its estimate. Before the reader is cancelled or the reply
+    // cut short, what it used so far (Anthropic's stream), else its estimate. Before the reader is cancelled or the reply
     // ended, so a failure there cannot skip it.
     if (metered) {
       const outcome = await metered.finish(upstream.status, complete).catch((e) => {

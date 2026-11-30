@@ -221,6 +221,7 @@ function fakeProvider() {
     req.on("data", (c: Buffer) => (body += c.toString()));
     req.on("end", () => {
       seen.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
+      if (req.url === "/v1/messages" && JSON.parse(body).model === "nohead") return; // never answers: the client leaves first (FOL-589)
       if (req.url === "/v1/messages") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
@@ -483,7 +484,7 @@ test("a Chat Completions stream (Gemini) that did not ask for usage is made to, 
   });
 });
 
-test("a reply cut short is charged at its estimate, never free", async () => {
+test("a reply cut short is charged what it used so far — never free, never its hold (FOL-589)", async () => {
   await withGateway({}, async ({ url }) => {
     const ac = new AbortController();
     const res = await fetch(`${url}/v1/messages`, {
@@ -502,9 +503,106 @@ test("a reply cut short is charged at its estimate, never free", async () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     const [row] = await usage.callsOfRun("acme", "run-1");
-    assert.equal(row.status, "estimated");
-    assert.ok(row.costUsd >= (1000 * 15) / 1e6, "at least every output token it could have had");
+    assert.equal(row.status, "closed", "closed on what it read, not frozen at its estimate");
+    assert.deepEqual(row.tokens, { input: 1000, output: 1, cacheRead: 0, cacheWrite: 0 }, "message_start's input; the one output token it said");
+    assert.equal(row.costUsd, Number(((1000 * 3 + 1 * 15) / 1e6).toFixed(6)), "what it used, not the 1000 output tokens it could have had");
   });
+});
+
+test("a call whose provider sent no reply before the step hung up costs nothing (FOL-589)", async () => {
+  await withGateway({}, async ({ url, up }) => {
+    const ac = new AbortController();
+    const sent = fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": PH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "nohead", max_tokens: 1000, stream: true, messages: [] }),
+      signal: ac.signal,
+    }).catch(() => null);
+    for (let i = 0; i < 50 && !up.seen.length; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(up.seen.length, 1, "the provider had the call");
+    ac.abort();
+    await sent;
+    for (let i = 0; i < 100; i++) {
+      const [row] = await usage.callsOfRun("acme", "run-1");
+      if (row && row.status !== "open") break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const [row] = await usage.callsOfRun("acme", "run-1");
+    assert.equal(row.status, "closed");
+    assert.equal(row.costUsd, 0, "no reply came: a failed call is free, never its estimate");
+  });
+});
+
+test("what a cut Anthropic stream used so far: message_start's input and cache, output from the latest count or the streamed bytes (FOL-589)", () => {
+  const ev = (o: object) => Buffer.from(`event: x\ndata: ${JSON.stringify(o)}\n\n`);
+  const start = { type: "message_start", message: { usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 20, output_tokens: 1 } } };
+  const a = new gw.UsageReader("anthropic", "text/event-stream");
+  a.feed(ev(start));
+  a.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "t".repeat(30) } }));
+  a.feed(ev({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  a.feed(ev({ type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: "{\"a\":" } }));
+  a.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "s".repeat(3000) } }));
+  assert.equal(a.result(), null, "no message_delta: not the last word");
+  assert.deepEqual(a.usedSoFar(), { input: 1000, cacheRead: 500, cacheWrite: 20, output: Math.ceil((30 + 300 + 5) / 3) }, "a signature is not output");
+  assert.equal(a.usedSoFar(50)!.output, 50, "never past the output limit the call was sent with");
+  // Persian is two bytes a letter: counted by bytes, not letters.
+  const fa = new gw.UsageReader("anthropic", "text/event-stream");
+  fa.feed(ev(start));
+  fa.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "سلام".repeat(30) } }));
+  assert.equal(fa.usedSoFar()!.output, Math.ceil(Buffer.byteLength("سلام".repeat(30)) / 3));
+  // The provider's own count wins over the guess from bytes, above it or
+  // below it, an error event after it too (Codex).
+  const counted = new gw.UsageReader("anthropic", "text/event-stream");
+  counted.feed(ev(start));
+  counted.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  counted.feed(ev({ type: "message_delta", usage: { output_tokens: 40 } }));
+  counted.feed(ev({ type: "error", error: { type: "overloaded_error" } }));
+  assert.equal(counted.brokeOff, true);
+  assert.equal(counted.usedSoFar()!.output, 40, "not the 100 the bytes would say");
+  assert.equal(counted.billable(true)!.output, 40);
+  // The last line is read before the path is chosen: a message_stop right at
+  // the end, after a message_delta with no output count, keeps the estimate.
+  const tail = new gw.UsageReader("anthropic", "text/event-stream");
+  tail.feed(ev(start));
+  tail.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  tail.feed(ev({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: null }));
+  tail.feed(Buffer.from(`data: ${JSON.stringify({ type: "message_stop" })}`));
+  assert.equal(tail.billable(true), null, "ended as its format ends, no output said: the estimate");
+  const cutTail = new gw.UsageReader("anthropic", "text/event-stream");
+  cutTail.feed(ev(start));
+  cutTail.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  assert.equal(cutTail.billable(true, () => 60)!.output, 60, "ended with no message_stop: what it used, under the limit");
+  assert.equal(new gw.UsageReader("anthropic", "text/event-stream").billable(false)!.output, 0, "nothing came: nothing");
+  // Ended as the format ends: not broken off, whatever it said of usage.
+  const whole = new gw.UsageReader("anthropic", "text/event-stream");
+  whole.feed(ev(start));
+  assert.equal(whole.brokeOff, true, "no message_stop yet");
+  whole.feed(ev({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: null }));
+  whole.feed(ev({ type: "message_stop" }));
+  assert.equal(whole.brokeOff, false);
+  assert.equal(new gw.UsageReader("openai", "text/event-stream").brokeOff, false, "only Anthropic's stream can say");
+  // Nothing of the answer came: nothing used.
+  const none = new gw.UsageReader("anthropic", "text/event-stream");
+  none.feed(Buffer.from(": ping\n\n"));
+  assert.deepEqual(none.usedSoFar(), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  // An Anthropic-format endpoint whose message_start counts no input cannot say.
+  const blank = new gw.UsageReader("anthropic", "text/event-stream");
+  blank.feed(ev({ type: "message_start", message: { usage: { input_tokens: 0, output_tokens: 0 } } }));
+  blank.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(30) } }));
+  assert.equal(blank.usedSoFar(), null, "its estimate stands");
+  // …also when a message_delta then counts output alone, and the stream is cut (Codex).
+  blank.feed(ev({ type: "message_delta", usage: { output_tokens: 40 } }));
+  assert.equal(blank.billable(true), null, "no input said: output alone would undercharge");
+  // Formats that say usage only at the end, and a JSON reply: the estimate stands.
+  const o = new gw.UsageReader("openai", "text/event-stream");
+  o.feed(Buffer.from(`data: {"choices":[{"delta":{"content":"x"}}]}\n\n`));
+  assert.equal(o.usedSoFar(), null);
+  const r = new gw.UsageReader("responses", "text/event-stream");
+  r.feed(ev({ type: "response.output_text.delta", delta: "x" }));
+  assert.equal(r.usedSoFar(), null);
+  const j = new gw.UsageReader("anthropic", "application/json");
+  j.feed(Buffer.from(`{"usage":{"input_tok`));
+  assert.equal(j.usedSoFar(), null);
 });
 
 test("DeepSeek and Moonshot: the final message_delta usage is the call's — message_start's is not added to it", () => {

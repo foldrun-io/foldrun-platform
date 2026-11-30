@@ -646,7 +646,27 @@ export class UsageReader {
    *  OpenAI's usage chunk, a JSON reply's usage. A stream that stopped
    *  before it (an error event, then a clean end) is not complete. */
   private final = false;
+  /** Anthropic's stream: message_start was read (`seen`), and it said a
+   *  real input count (`counted`: some input or cache tokens), so a cut
+   *  can be charged from it (FOL-589). */
+  private started: "no" | "seen" | "counted" = "no";
+  /** UTF-8 bytes of model output streamed so far in Anthropic's format:
+   *  text, thinking and tool input deltas (FOL-589). */
+  private streamedBytes = 0;
+  /** Anthropic's stream sent an error event: the reply failed part-way. */
+  private errored = false;
+  /** Anthropic's stream sent message_stop: it ended as the format ends. */
+  private stopped = false;
+  /** A message_delta's output count: the provider's own, exact, kept even
+   *  when an error event follows it (Codex). */
+  private exactOutput: number | null = null;
   static readonly JSON_MAX = 16 * 1024 * 1024;
+  /** Output bytes counted as one token when a cut stream never said its
+   *  output count: the ratio estimateOf reads input with. Claude's tokenizer
+   *  runs about 4 bytes a token on English and code, so 3 is over the real
+   *  count there and near it for Persian (2 bytes a letter) and CJK (3): a
+   *  cut call is not charged less than what it streamed (FOL-589). */
+  static readonly BYTES_PER_TOKEN = 3;
   /** A stream line: a whole JSON reply in its event's wrapper, with room to
    *  spare, so every reply the JSON bound takes is read the same however it
    *  is cut into chunks (Codex). */
@@ -716,6 +736,52 @@ export class UsageReader {
     return this.final ? this.usage : null;
   }
 
+  /** An Anthropic stream that broke off: an error event, or an end with no
+   *  message_stop (the provider or the line cut it) — FOL-589. */
+  get brokeOff(): boolean {
+    return this.sse && this.format === "anthropic" && (this.errored || !this.stopped);
+  }
+
+  /**
+   * What a reply that ended without its last word on usage used so far, or
+   * null when that cannot be read from it (FOL-589). Only Anthropic's stream
+   * can say: message_start gives the input and cache counts at once, and
+   * output streams as deltas. Its output is the larger of the latest
+   * output_tokens seen and the streamed bytes at BYTES_PER_TOKEN (Anthropic
+   * says output_tokens only in message_start, about 1, and the last
+   * message_delta). A stream that ended before message_start sent nothing of
+   * the answer: nothing used; one whose message_start counted no input
+   * cannot say: null. OpenAI's and Responses' formats say usage only
+   * at the end, and a JSON reply is whole or nothing, so those return null and
+   * the caller keeps the estimate. Known undercount: thinking that streams as
+   * a summary is billed by the provider at its full length; the client got
+   * the summary alone. `maxOutput`: the output limit the call was sent with.
+   */
+  usedSoFar(maxOutput = Infinity): UsageTokens | null {
+    if (!this.sse || this.format !== "anthropic") return null;
+    this.result(); // the last line, read first
+    // No message_start: nothing of the answer came. Usage that counts no
+    // input (an Anthropic-format endpoint that says it only at the end)
+    // cannot be charged from: its estimate stands.
+    if (this.started === "no") return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const u = this.usage;
+    if (!u || u.input + u.cacheRead + u.cacheWrite <= 0) return null;
+    // A message_delta's output count is the provider's own: exact, and it
+    // wins over any guess from bytes. The guess never passes the output
+    // limit the call was sent with: its hold is the most it may cost (Codex).
+    return { ...u, output: this.exactOutput ?? Math.max(u.output, Math.min(maxOutput, Math.ceil(this.streamedBytes / UsageReader.BYTES_PER_TOKEN))) };
+  }
+
+  /** What the call is charged from, once its reply is over (FOL-589): read
+   *  to its end as its format ends, the usage it reported (null: the
+   *  estimate); broken off or cut, usedSoFar. The last line is read before
+   *  either is chosen, so a message_stop right at the end counts (Codex).
+   *  `maxOutput` is asked only for a cut reply. */
+  billable(complete: boolean, maxOutput: () => number = () => Infinity): UsageTokens | null {
+    const whole = this.result();
+    return complete && !this.brokeOff ? whole : this.usedSoFar(maxOutput());
+  }
+
   private event(data: string): void {
     if (!data || data === "[DONE]") return;
     let ev: Record<string, unknown>;
@@ -741,15 +807,26 @@ export class UsageReader {
       } else if (ev.type === "response.failed" || ev.type === "error") this.final = false;
       return;
     }
-    if (ev.type === "message_start") this.take((ev.message as Record<string, unknown> | undefined)?.usage);
-    else if (ev.type === "message_delta") {
+    if (ev.type === "message_start") {
+      this.take((ev.message as Record<string, unknown> | undefined)?.usage);
+      const u = this.usage;
+      this.started = u && u.input + u.cacheRead + u.cacheWrite > 0 ? "counted" : "seen";
+    } else if (ev.type === "content_block_delta") {
+      const d = ev.delta as Record<string, unknown> | undefined;
+      for (const f of ["text", "thinking", "partial_json"]) if (typeof d?.[f] === "string") this.streamedBytes += Buffer.byteLength(d[f] as string, "utf8");
+    } else if (ev.type === "message_delta") {
       this.take(ev.usage);
       // The last word on usage only when it says what the reply cost: an
       // endpoint whose message_delta carries no output count (MiMo documents
       // usage as nullable) leaves the call at its hold, never at its input.
       const u = ev.usage as Record<string, unknown> | null | undefined;
       this.final = this.usage !== null && typeof u?.output_tokens === "number";
-    } else if (ev.type === "error") this.final = false;
+      if (this.final) this.exactOutput = this.usage!.output;
+    } else if (ev.type === "message_stop") this.stopped = true;
+    else if (ev.type === "error") {
+      this.final = false;
+      this.errored = true;
+    }
   }
 
   private take(u: unknown): void {
@@ -799,8 +876,9 @@ export interface MeteredCall {
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
   /** `complete`: the reply was read to its end. A reply that was not, or
-   *  that reported no usage, stands at its estimate. A refusal from the
-   *  provider (not 2xx) cost nothing. */
+   *  that reported no usage, is charged what it used so far where its format
+   *  says (Anthropic's stream), else at its estimate. A refusal from the
+   *  provider (not 2xx), and status 0 (no reply came), cost nothing. */
   finish(status: number, complete: boolean): Promise<{ costUsd: number; estimated: boolean }>;
 }
 
@@ -1236,7 +1314,14 @@ export async function admitCall(
           decided = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 };
           result = { costUsd: 0, estimated: false };
         } else {
-          const usage = complete ? reader?.result() ?? null : null;
+          // A reply cut off (by the caller, the line or the provider), or
+          // ended on an error event, is charged what it used so far where its
+          // format says (Anthropic's stream: FOL-589), else at its estimate;
+          // one that ended as its format ends but never said its output
+          // (MiMo) stays at its estimate. Charging only what streamed gives a
+          // client that hangs up nothing for free: it is billed every token
+          // it was sent, and what it was not sent it never had.
+          const usage = reader?.billable(complete, () => Math.min(read.maxTokens ?? price.maxOutputTokens, price.maxOutputTokens)) ?? null;
           if (!usage) {
             // Billed at the estimate, never at a wallet bound held above it (Codex).
             decided = { estimated: true, costUsd: estimate };
