@@ -155,24 +155,40 @@ export function docUrl(doc: string, anchor: string): string {
 }
 
 /** The best sections for a query, BM25, each cut to `snippet` characters. */
-export function searchDocs(query: string, k = 6, snippet = 1_600): DocHit[] {
-  const sections = docSections();
-  const q = [...new Set(terms(query))];
-  if (!q.length || !sections.length) return [];
+/** The search index, built once per set of sections (the gateway searches the docs on every docs_read of foldrun's
+ *  own; rebuilding it each time held the event loop ~30 ms, Codex FOL-628). */
+const indexCache = new WeakMap<DocSection[], { tfs: Map<string, number>[]; lens: number[]; avg: number; df: Map<string, number> }>();
+function indexOf(sections: DocSection[]) {
+  const hit = indexCache.get(sections);
+  if (hit) return hit;
   const bags = sections.map((s) => terms(`${s.trail.join(" ")} ${s.trail.join(" ")} ${s.text}`));
   const avg = bags.reduce((n, b) => n + b.length, 0) / bags.length;
   const df = new Map<string, number>();
   for (const b of bags) for (const t of new Set(b)) df.set(t, (df.get(t) ?? 0) + 1);
-  const N = bags.length;
-  const scored = bags.map((bag, i) => {
+  const tfs = bags.map((bag) => {
     const tf = new Map<string, number>();
     for (const t of bag) tf.set(t, (tf.get(t) ?? 0) + 1);
+    return tf;
+  });
+  const built = { tfs, lens: bags.map((b) => b.length), avg, df };
+  indexCache.set(sections, built);
+  return built;
+}
+
+export function searchDocs(query: string, k = 6, snippet = 1_600): DocHit[] {
+  const sections = docSections();
+  const q = [...new Set(terms(query))];
+  if (!q.length || !sections.length) return [];
+  const { tfs, lens, avg, df } = indexOf(sections);
+  const N = sections.length;
+  const scored = tfs.map((tf, i) => {
+    const bagLength = lens[i]!;
     let score = 0;
     for (const t of q) {
       const f = tf.get(t);
       if (!f) continue;
       const idf = Math.log(1 + (N - (df.get(t) ?? 0) + 0.5) / ((df.get(t) ?? 0) + 0.5));
-      score += (idf * f * 2.2) / (f + 1.2 * (0.25 + 0.75 * (bag.length / avg)));
+      score += (idf * f * 2.2) / (f + 1.2 * (0.25 + 0.75 * (bagLength / avg)));
     }
     return { i, score };
   });
