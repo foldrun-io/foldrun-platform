@@ -126,6 +126,25 @@ test("recovery re-creates the job for a queued run whose file was lost", async (
   });
 });
 
+test("a session's turn left queued without its job was never admitted: recovery ends it, never lines it up unchecked (FOL-461, Codex round 30 #2)", async () => {
+  await withWorkspace(async () => {
+    const plain = await enqueueFlowRun("acme", "desk", [STEP], "publish");
+    const turn = await enqueueFlowRun("acme", "desk", [STEP], "publish", null, [], null, { session: { context: "code-q1", reg: null } });
+    assert.equal(readRun("acme", "desk", turn.id)?.sessionTurn, true, "marked from its first write");
+    assert.equal(readRun("acme", "desk", plain.id)?.sessionTurn, undefined);
+    // The process died between the record and the transaction that admits it: no job.
+    fs.rmSync(pendingDir(), { recursive: true, force: true });
+    const { requeued } = await recoverQueue();
+    assert.ok(requeued.includes(plain.id), "any other run is lined up again");
+    assert.equal(requeued.includes(turn.id), false, "the unadmitted turn is not");
+    const ended = readRun("acme", "desk", turn.id)!;
+    assert.equal(ended.status, "failed");
+    assert.match(String(ended.steps[0]?.result), /nothing ran; start it again/);
+    assert.equal((await claimNext())!.job.runId, plain.id);
+    assert.equal(await claimNext(), null);
+  });
+});
+
 test("a snapshot run: pinned before its job; recovery pins it again, or fails it when the folder is gone (Codex)", async () => {
   await withWorkspace(async () => {
     const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");

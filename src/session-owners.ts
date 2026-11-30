@@ -19,6 +19,8 @@
 
 import type { PoolClient } from "pg";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { db } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { sql } from "drizzle-orm";
@@ -244,6 +246,11 @@ export async function markSessionUsed(tenant: string, workspace: string, context
   });
 }
 
+/** The project was deleted while a turn's start waited: nothing was started, nothing marked (FOL-461, Codex). */
+export class ProjectGone extends Error {
+  readonly status = 404;
+}
+
 /** The session a start was allowed under is not the one there now: nothing was started (FOL-461). */
 export class SessionChanged extends Error {
   readonly status = 409;
@@ -260,6 +267,9 @@ export async function admitTurnIn(t: Db, tenant: string, workspace: string, cont
   if (!db()) return;
   const key = contextKey(context);
   await t.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLock(tenant, workspace)}, 0))`);
+  // Under the project's lock a delete holds exclusively while its folder goes: a delete that won is seen here, and
+  // nothing — no legacy mark a project made again under the name would inherit, no queue row — is written (Codex #4).
+  if (!fs.existsSync(workspaceDir(tenant, workspace))) throw new ProjectGone(`project ${workspace} was deleted while this start waited — nothing was started`);
   await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`code_sessions:${tenant}:${workspace}:${key}`}, 0))`);
   const had = (await t.execute(sql`SELECT reg FROM code_sessions WHERE tenant=${tenant} AND workspace=${workspace} AND context_key=${key}`)).rows[0] as { reg?: string } | undefined;
   if (reg === null) {
@@ -287,7 +297,7 @@ export async function hasHistory(tenant: string, workspace: string, context: str
 export async function listRegisteredSessions(tenant: string, workspace: string, limit = 200): Promise<SessionOwnerRow[]> {
   if (!db()) return [];
   return withClient(async (c) => {
-    const r = await c.query<Row>(`SELECT * FROM code_sessions WHERE tenant=$1 AND workspace=$2 ORDER BY seen_at DESC LIMIT $3`, [tenant, workspace, Math.max(1, Math.min(limit, 500))]);
+    const r = await c.query<Row>(`SELECT * FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND owner NOT LIKE 'gone:%' ORDER BY seen_at DESC LIMIT $3`, [tenant, workspace, Math.max(1, Math.min(limit, 500))]);
     return r.rows.map(rowOf);
   });
 }
@@ -420,6 +430,18 @@ export async function renameWorkspaceSessions(c: PoolClient, tenant: string, fro
 export const DROP_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2),
     l AS (DELETE FROM session_legacy WHERE tenant=$1 AND workspace=$2)
   DELETE FROM code_sessions WHERE tenant=$1 AND workspace=$2`;
+/**
+ * A project's delete has passed every check that can refuse it (FOL-461, Codex round 30 #1): from here its sessions
+ * are nobody's — the owner becomes one no caller ever is (`gone:…`, so every owner check refuses everyone, the old
+ * owner too, and a run's text stays hidden from all) and the registration id changes (every guard that compares it
+ * refuses); their grants go. Committed before the records and the folder go, so a removal that fails half-way, or a
+ * process that dies there, leaves what survives closed to everyone — never open as a session nobody registered —
+ * and a project made again under the name inherits no one's session. The rows go once the removal worked.
+ */
+export const CLOSE_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2)
+  UPDATE code_sessions SET owner = 'gone:' || owner, reg = 'gone-' || reg WHERE tenant=$1 AND workspace=$2 AND owner NOT LIKE 'gone:%'`;
+/** Is this row a session of a project whose delete began (CLOSE_WORKSPACE_SESSIONS_SQL)? Nobody owns it. */
+export const sessionClosed = (row: { owner: string }) => row.owner.startsWith("gone:");
 export async function deleteWorkspaceSessions(c: { query(text: string, values?: unknown[]): Promise<unknown> }, tenant: string, workspace: string): Promise<void> {
   await c.query(DROP_WORKSPACE_SESSIONS_SQL, [tenant, workspace]);
 }

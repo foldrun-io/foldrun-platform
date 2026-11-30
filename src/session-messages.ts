@@ -32,7 +32,7 @@ import type { PoolClient } from "pg";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
-import { deleteTenantSessions, deleteWorkspaceSessions, projectLock, renameWorkspaceSessions } from "./session-owners.ts";
+import { CLOSE_WORKSPACE_SESSIONS_SQL, deleteTenantSessions, deleteWorkspaceSessions, projectLock, renameWorkspaceSessions } from "./session-owners.ts";
 
 /** How many may wait for one conversation at once. */
 export const WAITING_MAX = 100;
@@ -213,7 +213,9 @@ export async function sendSessionMessage(m: {
       await c.query(`DELETE FROM session_messages WHERE tenant=$1 AND created_at < now() - make_interval(days => $2)`, [m.tenant, KEEP_DAYS]);
       if (m.fromContext && m.fromReg !== undefined) {
         const fk = contextKey(m.fromContext);
-        const row = (await c.query<{ reg: string; enforces: boolean }>(`SELECT reg, enforces FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [m.tenant, m.workspace, fk])).rows[0];
+        const row = (await c.query<{ reg: string; enforces: boolean }>(`SELECT reg, enforces FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3 FOR SHARE`, [m.tenant, m.workspace, fk])).rows[0];
+        // FOR SHARE: a heartbeat changing `enforces` waits for this send, so the grant read below is read with the
+        // enforcement read here, never one from after a heartbeat turned it off (Codex round 30 #6).
         if (m.fromReg === null ? row : row?.reg !== m.fromReg) throw Object.assign(new Error(`session ${m.fromContext} changed meanwhile — nothing was sent; ask again`), { status: 409 });
         m = { ...m, fromPlace: row ? "local" : undefined, outside: !(row?.enforces && m.claimsClean === true), checkOutbound: !!row };
       }
@@ -477,35 +479,29 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
 }
 
 /**
- * A project is deleted: its messages go first, then the folder (`during`), the project's lock held throughout so no
- * send lands between. A crash in between loses messages of a project being deleted; it never leaves them for a new
- * project of the name (Codex, 19 Nov 2026). A session lock, not a transaction's: the messages' delete is committed
- * before the folder goes. Who owns its sessions, their grants and legacy marks go in one statement at the point the
- * delete cannot be undone (`during` calls `dropOwners` right before the folder is removed): a delete refused
- * before it leaves the project and its owners together, and a failure after it (the folder gone, a later cleanup
- * failing) leaves no owner for a new project of the name to inherit (Codex round 29 #2, FOL-461).
+ * A project is deleted (FOL-461, Codex round 30 #1 and #3). Under the project's lock, held throughout so no send,
+ * registration or admitted turn lands between: its messages go; its sessions are closed to everyone
+ * (CLOSE_WORKSPACE_SESSIONS_SQL) and that is committed; then `removal` — the project's records and folder (core
+ * deleteWorkspaceAsync's `around`), which the revision store's drops, needing pooled connections, are outside of;
+ * then the sessions' rows go. A removal that fails, or a crash in it, leaves the sessions closed: what survives is
+ * open to no one, and nothing is inherited by a project made again under the name. A delete refused before (the
+ * revision store unreachable) never gets here, and leaves the project as it was.
  *
- * Every statement here runs on the lock's own connection, and none is held from the pool while `during` runs:
- * `during` itself takes pooled connections (the revision store's drop), and with every pooled connection held by
- * senders waiting for this lock, holding one across it could wait for ever (Codex round 29 #1).
+ * Every statement runs on the lock's own connection, and `removal` takes none from the pool: with every pooled
+ * connection held by writers waiting for this lock, nothing here waits for one (Codex round 29 #1, round 30 #3).
  */
-export async function deleteWorkspaceSessionMessages(tenant: string, workspace: string, during?: (dropOwners: () => Promise<void>) => Promise<void>): Promise<void> {
+export async function deleteWorkspaceSessionMessages(tenant: string, workspace: string, removal?: () => void | Promise<void>): Promise<void> {
   if (!db()) {
-    await during?.(async () => {});
+    await removal?.();
     return;
   }
   await withNamedLock(
     projectLock(tenant, workspace),
     async (lock) => {
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
-      let dropped = false;
-      const dropOwners = async () => {
-        await deleteWorkspaceSessions(lock, tenant, workspace);
-        dropped = true;
-      };
-      await during?.(dropOwners);
-      // A `during` that names no such point and succeeded: the project is gone, and its owners with it.
-      if (!dropped) await dropOwners();
+      await lock.query(CLOSE_WORKSPACE_SESSIONS_SQL, [tenant, workspace]);
+      await removal?.();
+      await deleteWorkspaceSessions(lock, tenant, workspace);
     },
     10 * 60_000,
     { wide: true },

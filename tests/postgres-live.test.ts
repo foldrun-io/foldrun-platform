@@ -221,6 +221,13 @@ test("recovery lines up a queued run that has no row, once its record has sat st
     assert.equal(await q.hasJobDb("run-stranded"), true);
     assert.equal(await q.hasJobDb("run-young"), false, "a record written a moment ago is an enqueue in flight");
     assert.equal((await recoverQueue()).requeued.includes("run-stranded"), false, "and only once");
+    // A session's turn in the same state was never admitted (its registration unchecked): ended, no row (FOL-461).
+    writeRun("acme", "desk", { ...run("run-turn"), sessionTurn: true } as never);
+    fs.utimesSync(runFilePath("acme", "desk", "run-turn"), old, old);
+    assert.equal((await recoverQueue()).requeued.includes("run-turn"), false);
+    assert.equal(await q.hasJobDb("run-turn"), false, "never lined up unchecked");
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    assert.equal(readRun("acme", "desk", "run-turn")?.status, "failed");
   } finally {
     if (prev === undefined) delete process.env.FOLDRUN_DATA;
     else process.env.FOLDRUN_DATA = prev;

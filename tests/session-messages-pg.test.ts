@@ -325,6 +325,62 @@ if (!url) {
     }
     assert.deepEqual(await listSessionMessages(T, "race", "code-r2"), [], "nothing stored after the grant went");
   });
+  test("a turn admitted after its project was deleted writes nothing: no legacy mark, refused 404 (FOL-461, Codex round 30 #4)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const own = await import("../src/session-owners.ts");
+    const { tx, db } = await import("../src/db.ts");
+    const prev = process.env.FOLDRUN_DATA;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-admit-"));
+    process.env.FOLDRUN_DATA = root;
+    try {
+      const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+      fs.mkdirSync(workspaceDir(T, "admit-there"), { recursive: true });
+      await tx((t) => own.admitTurnIn(t, T, "admit-there", "code-k1", null));
+      const legacy = async (ws: string, id: string) => (await db()!.query(`SELECT 1 FROM session_legacy WHERE tenant=$1 AND workspace=$2 AND context_id=$3`, [T, ws, id])).rowCount;
+      assert.equal(await legacy("admit-there", "code-k1"), 1, "there: an unregistered id is marked legacy");
+      // The delete won: the folder is gone before admission takes the project's lock.
+      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "admit-gone", "code-d1", null)), (e: any) => e instanceof own.ProjectGone && e.status === 404);
+      assert.equal(await legacy("admit-gone", "code-d1"), 0, "nothing a project made again under the name would inherit");
+    } finally {
+      if (prev === undefined) delete process.env.FOLDRUN_DATA;
+      else process.env.FOLDRUN_DATA = prev;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  test("a send holds its sender's enforcement until it commits: a heartbeat turning it off waits for the send (FOL-461, Codex round 30 #6)", async () => {
+    const own = await import("../src/session-owners.ts");
+    const { sendSessionMessage, listSessionMessages } = await sm();
+    const { db } = await import("../src/db.ts");
+    const base = { tenant: T, workspace: "hold", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+    await own.registerSession({ ...base, context: "code-h1" });
+    await own.registerSession({ ...base, context: "code-h2" });
+    const reg = (await own.ownerOf(T, "hold", "code-h1"))!.reg;
+    await own.setTrust({ tenant: T, workspace: "hold", context: "code-h1", other: "code-h2", direction: "out", by: "user:ana", on: true });
+    // The grant's row held elsewhere: the send stops after reading its sender, before reading the grant.
+    const holder = await db()!.connect();
+    const beat = await db()!.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT 1 FROM session_trust WHERE tenant=$1 AND workspace='hold' AND direction='out' FOR UPDATE`, [T]);
+      const sending = sendSessionMessage({ tenant: T, workspace: "hold", context: "code-h2", sender: "user:ana", senderName: "Ana", fromContext: "code-h1", fromReg: reg, claimsClean: true, text: "clean" });
+      sending.catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+      // A heartbeat saying it no longer enforces, while the send is between its two reads: it must wait.
+      await beat.query("BEGIN");
+      await beat.query("SET LOCAL lock_timeout = '300ms'");
+      await assert.rejects(beat.query(`UPDATE code_sessions SET enforces=false WHERE tenant=$1 AND workspace='hold'`, [T]), /lock timeout/);
+      await beat.query("ROLLBACK");
+      await holder.query("COMMIT");
+      const sent = await sending;
+      assert.equal(sent.outside, false, "enforcing when sent, and still so at commit");
+    } finally {
+      holder.release();
+      beat.release();
+    }
+    assert.equal((await listSessionMessages(T, "hold", "code-h2")).length, 1);
+  });
   test("a grant checked against sessions that were replaced meanwhile (the project deleted and made again under its name) writes nothing; checked against the ones there, it is written (FOL-461, Codex)", async () => {
     const own = await import("../src/session-owners.ts");
     const { deleteWorkspaceSessionMessages } = await sm();
@@ -434,62 +490,85 @@ if (!url) {
     const legacy = await to("code-f3", "code-never", null, { claimsClean: true });
     assert.deepEqual([legacy.fromPlace, legacy.outside], [undefined, true]);
   });
-  test("a project delete that fails keeps who owns its sessions, their grants and legacy marks; one that works removes them (FOL-461, Codex)", async () => {
+  test("a project delete closes its sessions to everyone before its records and folder go; a removal that fails leaves them closed, never open; one that works removes them (FOL-461, Codex round 30 #1)", async () => {
     const own = await import("../src/session-owners.ts");
     const { deleteWorkspaceSessionMessages } = await sm();
     const base = { tenant: T, workspace: "kept", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
     await own.registerSession({ ...base, context: "code-k1" });
     await own.registerSession({ ...base, context: "code-k2" });
+    const reg0 = (await own.ownerOf(T, "kept", "code-k1"))!.reg;
     await own.setTrust({ tenant: T, workspace: "kept", context: "code-k1", other: "code-k2", direction: "in", by: "user:ana", on: true });
     await own.markSessionUsed(T, "kept", "code-k-old");
-    await assert.rejects(deleteWorkspaceSessionMessages(T, "kept", async () => { throw new Error("store down"); }), /store down/);
-    assert.equal((await own.ownerOf(T, "kept", "code-k1"))?.owner, "user:ana", "still hers: its turns stay hidden from others");
-    assert.equal((await own.listTrust(T, "kept", "code-k1")).length, 1);
-    assert.equal(await own.hasHistory(T, "kept", "code-k-old"), true);
+    // The removal (its records first) fails: what survives is no one's, the old owner's neither.
+    let during: any = null;
+    await assert.rejects(
+      deleteWorkspaceSessionMessages(T, "kept", async () => {
+        during = await own.ownerOf(T, "kept", "code-k1");
+        throw new Error("the records could not be dropped");
+      }),
+      /could not be dropped/,
+    );
+    assert.ok(during && own.sessionClosed(during), "closed, and committed, before the removal began");
+    const after = (await own.ownerOf(T, "kept", "code-k1"))!;
+    assert.ok(after, "still a row: the session never reads as one nobody registered");
+    assert.ok(own.sessionClosed(after) && after.owner !== "user:ana", "no one owns it, so every owner check refuses and its text stays hidden");
+    assert.notEqual(after.reg, reg0, "every guard holding the old registration refuses");
+    assert.deepEqual(await own.listTrust(T, "kept", "code-k1"), [], "its grants went");
+    assert.equal(await own.hasHistory(T, "kept", "code-k-old"), true, "an id used before stays legacy");
+    // Nor does an admission or a registration under it go through.
+    const { tx } = await import("../src/db.ts");
+    await assert.rejects(tx((t) => own.admitTurnIn(t, T, "kept", "code-k1", reg0)), (e: any) => e.status === 409 || e.status === 404);
+    // The delete tried again, and working: the rows go.
     await deleteWorkspaceSessionMessages(T, "kept", async () => {});
     assert.equal(await own.ownerOf(T, "kept", "code-k1"), null);
-    assert.deepEqual(await own.listTrust(T, "kept", "code-k1"), []);
     assert.equal(await own.hasHistory(T, "kept", "code-k-old"), false);
   });
-  test("a project delete that fails AFTER its folder is gone leaves no owner for a new project of the name (FOL-461, Codex round 29 #2)", async () => {
+  test("a project delete whose removal fails AFTER its folder is gone leaves no owner for a new project of the name (FOL-461, Codex round 29 #2)", async () => {
     const own = await import("../src/session-owners.ts");
     const { deleteWorkspaceSessionMessages } = await sm();
     const base = { tenant: T, workspace: "late", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
     await own.registerSession({ ...base, context: "code-l1" });
     await own.registerSession({ ...base, context: "code-l2" });
     await own.setTrust({ tenant: T, workspace: "late", context: "code-l1", other: "code-l2", direction: "in", by: "user:ana", on: true });
-    await own.markSessionUsed(T, "late", "code-l-old");
-    // The folder's removal is the point of no return (core deleteWorkspaceAsync's beforeRemove); a cleanup after it fails.
     await assert.rejects(
-      deleteWorkspaceSessionMessages(T, "late", async (dropOwners) => {
-        await dropOwners();
+      deleteWorkspaceSessionMessages(T, "late", async () => {
         throw new Error("a cleanup after the folder went failed");
       }),
       /after the folder went/,
     );
-    assert.equal(await own.ownerOf(T, "late", "code-l1"), null, "a new project of the name inherits no owner");
+    const left = (await own.ownerOf(T, "late", "code-l1"))!;
+    assert.ok(own.sessionClosed(left) && left.owner !== "user:ana", "a new project of the name inherits no owner");
     assert.deepEqual(await own.listTrust(T, "late", "code-l1"), [], "nor a grant");
-    assert.equal(await own.hasHistory(T, "late", "code-l-old"), false, "nor a legacy mark");
+    assert.equal((await own.listRegisteredSessions(T, "late")).length, 0, "nor a session in its list");
   });
-  test("a project delete holds no pooled connection while its folder goes, so a saturated pool cannot stall it (FOL-461, Codex round 29 #1)", async () => {
+  test("a project delete needs no pooled connection while it holds the project's lock, even with every pooled connection held by writers waiting for it (FOL-461, Codex round 29 #1, round 30 #3)", async () => {
     const own = await import("../src/session-owners.ts");
     const { deleteWorkspaceSessionMessages } = await sm();
     await own.registerSession({ tenant: T, workspace: "full", owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local", enforces: true, context: "code-f1" });
     const { db } = await import("../src/db.ts");
     const pool = db()! as any;
     const max = Number(pool.options?.max ?? 8);
-    // Every pooled connection but one held elsewhere: the folder's removal (the revision store's drop) needs that one.
-    const held = await Promise.all(Array.from({ length: max - 1 }, () => pool.connect()));
-    try {
-      const done = deleteWorkspaceSessionMessages(T, "full", async (dropOwners) => {
-        await pool.query("SELECT 1");
-        await dropOwners();
-      });
-      const stalled = new Promise((_, no) => setTimeout(() => no(new Error("stalled: the delete waited for a pooled connection it was itself holding")), 8_000).unref());
-      await Promise.race([done, stalled]);
-      assert.equal(await own.ownerOf(T, "full", "code-f1"), null);
-    } finally {
-      for (const c of held) c.release();
-    }
+    let waiters: Promise<unknown>[] = [];
+    const done = deleteWorkspaceSessionMessages(T, "full", async () => {
+      // Every pooled connection taken by a writer that now waits for this delete's lock.
+      waiters = Array.from({ length: max }, () =>
+        pool.connect().then(async (c: any) => {
+          try {
+            await c.query("BEGIN");
+            await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [own.projectLock(T, "full")]);
+            await c.query("COMMIT");
+          } finally {
+            c.release();
+          }
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(pool.idleCount, 0, "no pooled connection is free");
+    });
+    const stalled = new Promise((_, no) => setTimeout(() => no(new Error("stalled: the delete waited for a pooled connection")), 8_000).unref());
+    await Promise.race([done, stalled]);
+    await Promise.all(waiters);
+    assert.equal(await own.ownerOf(T, "full", "code-f1"), null);
   });
+
 }

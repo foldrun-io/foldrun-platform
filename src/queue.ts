@@ -97,7 +97,7 @@ import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests } from "./run-requests.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
-import { admitTurnIn, SessionChanged } from "./session-owners.ts";
+import { admitTurnIn, ProjectGone, SessionChanged } from "./session-owners.ts";
 
 export interface QueueJob {
   tenant: string;
@@ -327,6 +327,20 @@ async function holdBeforeQueued(tenant: string, workspace: string, inputs: RunIn
  */
 async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: string): Promise<boolean> {
   const run = readRun(tenant, workspace, runId);
+  // A session's turn is admitted only in the transaction that writes its queue row (admitTurnIn): queued with no
+  // row, that transaction never committed — the registration was never checked, nor an unregistered id marked
+  // legacy. Never lined up here unchecked; ended, so a start that lost its answer finds it (FOL-461, Codex #2).
+  if (run?.sessionTurn) {
+    writeRun(tenant, workspace, {
+      ...run,
+      status: "failed",
+      finishedAt: new Date().toISOString(),
+      steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: "not started: the platform stopped while starting this turn — nothing ran; start it again" } : st)),
+    });
+    await releaseReservation(tenant, runId).catch(() => {});
+    opsLog("warn", "queue.session_turn_unadmitted", { tenant, workspace, runId });
+    return false;
+  }
   // Its held inputs too (FOL-163): made again — a hold that is there is
   // rewritten as it was — and a run whose files' bytes are gone fails.
   if (run?.inputs?.length) {
@@ -451,7 +465,9 @@ export async function enqueueFlowRun(
   const run = await admit(tenant, workspace, flowName, () =>
     createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
-      { test: isTestRun(tenant, workspace, flowName, opts) },
+      // A session's turn (FOL-461): on the record from its first write, so recovery knows a record without its
+      // queue row was never admitted (Codex round 30 #2).
+      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.session ? { sessionTurn: true } : {}) },
       // An A2A task's correlation (flow-admission.ts): on the record from
       // its first write, so no worker can see the run without it.
       opts.a2a,
@@ -480,9 +496,13 @@ export async function enqueueFlowRun(
     await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true, ...(opts.session ? { session: opts.session } : {}) });
   } catch (err) {
     // Not the session it was allowed under: undo all of admit(), as a lost snapshot does; no worker saw it.
-    if (err instanceof SessionChanged) {
+    if (err instanceof SessionChanged || err instanceof ProjectGone) {
       await releaseReservation(tenant, run.id).catch(() => {});
-      deleteRun(tenant, workspace, run.id, { pruned: true, undone: true });
+      try {
+        deleteRun(tenant, workspace, run.id, { pruned: true, undone: true });
+      } catch {
+        /* the project went, and the record with it */
+      }
     }
     throw err;
   }
