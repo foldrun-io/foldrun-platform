@@ -1290,7 +1290,9 @@ export function callEnd(o: { finished: boolean; status: number; note?: CallEnd; 
  *  country, the size its request declared, how long the call lasted, the
  *  bytes sent back (the socket's count, headers included), the status, and
  *  how and where it ended. Counts only (core ops-log FIELDS); no address, no
- *  content. A call a run makes through its lease is not the door's caller and
+ *  content. On this line `inputTokens` is every input token the provider
+ *  counted, cache reads and writes included (gateway.call's leaves the cached
+ *  ones out), so reqBytes / inputTokens is the call's bytes per token (FOL-612). A call a run makes through its lease is not the door's caller and
  *  is not logged here.
  *
  *  Behind nginx the door never sees a slow upload: nginx reads the whole body
@@ -1307,6 +1309,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: res.statusCode, note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
     const seen = observed.get(res);
     const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
+    const totalInput = shape ? shape.inputTokens + shape.cachedInputTokens : 0;
     if (seen?.request !== undefined) {
       const ms = Date.now() - t0;
       recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? res.statusCode : 0, ms, shape });
@@ -1326,6 +1329,11 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
       ms: Date.now() - t0,
       reqBytes: declared,
       bytes: sock ? sock.bytesWritten - out0 : undefined,
+      // For the hold's bytes-per-token ratio (FOL-612): with reqBytes, every
+      // input token the provider counted (cached ones too), and whose.
+      inputTokens: totalInput || undefined,
+      provider: seen?.provider,
+      model: seen?.model || undefined,
     });
   });
 }

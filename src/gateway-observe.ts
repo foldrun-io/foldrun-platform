@@ -31,6 +31,8 @@ export interface CallShape {
   errorFamilies: Partial<Record<ToolFamily, number>>;
   stopReason: string;
   inputTokens: number;
+  /** Input read from or written to the prompt cache: Anthropic's `input_tokens` leaves these out. */
+  cachedInputTokens: number;
   outputTokens: number;
 }
 
@@ -76,6 +78,7 @@ export function callShape(request: unknown, reply: unknown): CallShape {
   return {
     toolsOffered: arr(rq.tools).length, toolCalls: calls, parallelCalls: calls, repeatedCalls: repeated, toolErrors,
     families, errorFamilies, stopReason: stop, inputTokens: num(rp.usage?.input_tokens), outputTokens: num(rp.usage?.output_tokens),
+    cachedInputTokens: num(rp.usage?.cache_creation_input_tokens) + num(rp.usage?.cache_read_input_tokens),
   };
 }
 
@@ -139,7 +142,7 @@ export class ReplyTap {
   private json = "";
   private blocks: Array<{ type: "tool_use"; name: string }> = [];
   private stop: string | undefined;
-  private usage = { input_tokens: 0, output_tokens: 0 };
+  private usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   static readonly MAX = 4 * 1024 * 1024;
   private seen = 0;
   /** Tool inputs are kept only while the account's trace is on (gateway-trace.ts). */
@@ -172,7 +175,7 @@ export class ReplyTap {
   private event(data: string): void {
     if (data.length > 200_000 && !data.includes('"tool_use"') && !data.includes("stop_reason")) return;
     let e: any; try { e = JSON.parse(data); } catch { return; }
-    if (e?.type === "message_start") { this.usage.input_tokens = num(e.message?.usage?.input_tokens); this.usage.output_tokens = num(e.message?.usage?.output_tokens); }
+    if (e?.type === "message_start") { this.usage.input_tokens = num(e.message?.usage?.input_tokens); this.usage.output_tokens = num(e.message?.usage?.output_tokens); this.usage.cache_creation_input_tokens = num(e.message?.usage?.cache_creation_input_tokens); this.usage.cache_read_input_tokens = num(e.message?.usage?.cache_read_input_tokens); }
     else if (e?.type === "content_block_start" && e.content_block?.type === "tool_use") { this.blocks.push({ type: "tool_use", name: String(e.content_block.name ?? "") }); if (this.capture) this.inputs.set(num(e.index), { tool: String(e.content_block.name ?? ""), json: "" }); }
     else if (this.capture && e?.type === "content_block_delta" && e.delta?.type === "input_json_delta") { const t = this.inputs.get(num(e.index)); if (t && t.json.length < 8000) t.json += String(e.delta.partial_json ?? ""); }
     else if (e?.type === "message_delta") { if (e.delta?.stop_reason) this.stop = e.delta.stop_reason; if (e.usage?.output_tokens !== undefined) this.usage.output_tokens = num(e.usage.output_tokens); }
