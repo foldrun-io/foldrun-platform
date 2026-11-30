@@ -1102,9 +1102,12 @@ export interface LoopResult {
  * stops calling them, calls a client tool, or MAX_ROUNDS is reached. The
  * request must already be validated (serverToolsOf) and non-streaming.
  */
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal } = {}): Promise<LoopResult> {
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
-  const byName = new Map(configs.map((c) => [c.name, c]));
+  // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
+  // is left as the reply stands (a tool_use, stop_reason as the provider gave it): no result, no round after it,
+  // nothing charged for a tool.
+  const byName = new Map(opts.noServerTools ? [] : configs.map((c) => [c.name, c]));
   const st = startState(body, opts.signal);
   const runOne = toolRunner(runners, st);
   const usage = zeroUsage();
@@ -1233,10 +1236,11 @@ export async function runServerToolLoopStream(
   call: StreamingModelCall,
   runners: ToolRunners,
   out: { start: (status: number, headers: Record<string, string>, refusal?: Buffer) => void; write: (text: string) => void | Promise<void>; isGone?: () => boolean },
-  opts: { maxRounds?: number; signal?: AbortSignal } = {},
+  opts: { maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean } = {},
 ): Promise<{ ran: Ran; vias: string[] }> {
   const lowered = lowerRequest({ ...body, stream: true }, configs);
-  const byName = new Map(configs.map((c) => [c.name, c]));
+  // As in runServerToolLoop: with noServerTools none is run; a call the model makes ends the response as it stands.
+  const byName = new Map(opts.noServerTools ? [] : configs.map((c) => [c.name, c]));
   const st = startState(body, opts.signal);
   const runOne = toolRunner(runners, st);
   const total = zeroUsage();
