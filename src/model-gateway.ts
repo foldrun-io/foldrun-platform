@@ -37,7 +37,7 @@ import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, SUBSCRIPTION_REQUIRED, 
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeCall, reserveCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -1399,15 +1399,29 @@ export async function admitCall(
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
   let result: { costUsd: number; estimated: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
+  // A sign of life at most once a minute while the reply comes in: the
+  // sweep leaves a call that shows one alone, however long it streams
+  // (FOL-592). A failed touch costs nothing: the next chunk tries again.
+  let lastBeat = 0;
+  const beat = () => {
+    const t = Date.now();
+    if (t - lastBeat < 60_000) return;
+    lastBeat = t;
+    void touchCall(held.id).catch(() => {
+      lastBeat = 0;
+    });
+  };
   const call: MeteredCall = {
     id: held.id,
     provider,
     model: read.model,
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
+      beat();
     },
     feed(chunk) {
       reader?.feed(chunk);
+      beat();
     },
     async finish(status, complete) {
       if (saved) return result;
@@ -1441,7 +1455,9 @@ export async function admitCall(
           }
         }
       }
-      await closeCall(held.id, decided);
+      // A failed write is retried until it lands (closeUntilLanded): the row
+      // left open would be charged at its estimate, a refused call included.
+      await closeUntilLanded(held.id, decided);
       saved = true;
       return result;
     },
