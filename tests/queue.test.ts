@@ -129,7 +129,7 @@ test("recovery re-creates the job for a queued run whose file was lost", async (
 test("a session's turn left queued without its job was never admitted: recovery ends it, never lines it up unchecked (FOL-461, Codex round 30 #2)", async () => {
   await withWorkspace(async () => {
     const plain = await enqueueFlowRun("acme", "desk", [STEP], "publish");
-    const turn = await enqueueFlowRun("acme", "desk", [STEP], "publish", null, [], null, { session: { context: "code-q1", reg: null } });
+    const turn = await enqueueFlowRun("acme", "desk", [STEP], "publish", null, [], null, { session: { context: "code-q1", reg: null, epoch: 0 } });
     assert.equal(readRun("acme", "desk", turn.id)?.sessionTurn, true, "marked from its first write");
     assert.equal(readRun("acme", "desk", plain.id)?.sessionTurn, undefined);
     // The process died between the record and the transaction that admits it: no job.

@@ -20,7 +20,7 @@
 import type { PoolClient } from "pg";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { workspaceDir } from "../../foldrun-core/src/store.ts";
+import { readRun, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { db } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { sql } from "drizzle-orm";
@@ -214,7 +214,7 @@ async function holdProject(c: PoolClient, tenant: string, workspace: string, sti
 }
 
 async function lockId(c: PoolClient, tenant: string, workspace: string, key: string): Promise<void> {
-  await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`code_sessions:${tenant}:${workspace}:${key}`]);
+  await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [turnLock(tenant, workspace, key)]);
 }
 
 /**
@@ -251,6 +251,25 @@ export class ProjectGone extends Error {
   readonly status = 404;
 }
 
+/** Recovery ended a turn whose start had not yet been admitted (FOL-461, Codex round 31 #2): its record says so. */
+export class TurnEnded extends Error {
+  readonly status = 409;
+}
+
+/** The lock a turn's admission and recovery's ending of an unadmitted turn both take: one of them wins. */
+export const turnLock = (tenant: string, workspace: string, key: string) => `code_sessions:${tenant}:${workspace}:${key}`;
+
+async function epochIn(t: Db, tenant: string, workspace: string): Promise<number> {
+  const row = (await t.execute(sql`SELECT epoch FROM project_epochs WHERE tenant=${tenant} AND workspace=${workspace}`)).rows[0] as { epoch?: string | number } | undefined;
+  return Number(row?.epoch ?? 0);
+}
+
+/** A project name's epoch now (schema projectEpochs): read by a start before its checks. No database: 0. */
+export async function projectEpoch(tenant: string, workspace: string): Promise<number> {
+  if (!db()) return 0;
+  return withClient(async (c) => Number((await c.query<{ epoch: string }>(`SELECT epoch FROM project_epochs WHERE tenant=$1 AND workspace=$2`, [tenant, workspace])).rows[0]?.epoch ?? 0));
+}
+
 /** The session a start was allowed under is not the one there now: nothing was started (FOL-461). */
 export class SessionChanged extends Error {
   readonly status = 409;
@@ -263,14 +282,22 @@ export class SessionChanged extends Error {
  * refused before this point (no such agent, a test with messages, a replay) marks nothing (Codex, FOL-461). This
  * statement's connection needs no other one while it holds the locks. No database: nothing is registered.
  */
-export async function admitTurnIn(t: Db, tenant: string, workspace: string, context: string, reg: string | null): Promise<void> {
+export async function admitTurnIn(t: Db, tenant: string, workspace: string, context: string, reg: string | null, epoch: number, runId?: string): Promise<void> {
   if (!db()) return;
   const key = contextKey(context);
   await t.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLock(tenant, workspace)}, 0))`);
-  // Under the project's lock a delete holds exclusively while its folder goes: a delete that won is seen here, and
-  // nothing — no legacy mark a project made again under the name would inherit, no queue row — is written (Codex #4).
-  if (!fs.existsSync(workspaceDir(tenant, workspace))) throw new ProjectGone(`project ${workspace} was deleted while this start waited — nothing was started`);
-  await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`code_sessions:${tenant}:${workspace}:${key}`}, 0))`);
+  // Under the project's lock a delete holds exclusively while it closes the project: a delete that won is seen here
+  // — its folder gone, or its name's epoch moved on even when a project was made again under the name (Codex round
+  // 31 #3) — and nothing, no legacy mark, no queue row, is written (Codex #4).
+  if (!fs.existsSync(workspaceDir(tenant, workspace)) || (await epochIn(t, tenant, workspace)) !== epoch) {
+    throw new ProjectGone(`project ${workspace} was deleted while this start waited — nothing was started`);
+  }
+  await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${turnLock(tenant, workspace, key)}, 0))`);
+  // Recovery may have ended this turn while its start waited (it found the record with no queue row, under this same
+  // lock): then it is not admitted, and the record recovery wrote stays the answer (Codex round 31 #2).
+  if (runId && readRun(tenant, workspace, runId)?.status !== "queued") {
+    throw new TurnEnded(`this turn was ended while its start waited — nothing was started; start it again`);
+  }
   const had = (await t.execute(sql`SELECT reg FROM code_sessions WHERE tenant=${tenant} AND workspace=${workspace} AND context_key=${key}`)).rows[0] as { reg?: string } | undefined;
   if (reg === null) {
     if (had) throw new SessionChanged(`session ${context} was registered while this start waited — nothing was started; start it again`);
@@ -428,7 +455,8 @@ export async function renameWorkspaceSessions(c: PoolClient, tenant: string, fro
 }
 /** A project's owners, grants and legacy marks, in ONE statement: all go or none, on any connection (FOL-461). */
 export const DROP_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2),
-    l AS (DELETE FROM session_legacy WHERE tenant=$1 AND workspace=$2)
+    l AS (DELETE FROM session_legacy WHERE tenant=$1 AND workspace=$2),
+    p AS (UPDATE project_epochs SET closing = false WHERE tenant=$1 AND workspace=$2)
   DELETE FROM code_sessions WHERE tenant=$1 AND workspace=$2`;
 /**
  * A project's delete has passed every check that can refuse it (FOL-461, Codex round 30 #1): from here its sessions
@@ -438,7 +466,9 @@ export const DROP_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust
  * process that dies there, leaves what survives closed to everyone — never open as a session nobody registered —
  * and a project made again under the name inherits no one's session. The rows go once the removal worked.
  */
-export const CLOSE_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2)
+export const CLOSE_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2),
+    e AS (INSERT INTO project_epochs (tenant, workspace, epoch, closing) VALUES ($1, $2, 1, true)
+          ON CONFLICT (tenant, workspace) DO UPDATE SET epoch = project_epochs.epoch + 1, closing = true)
   UPDATE code_sessions SET owner = 'gone:' || owner, reg = 'gone-' || reg WHERE tenant=$1 AND workspace=$2 AND owner NOT LIKE 'gone:%'`;
 /** Is this row a session of a project whose delete began (CLOSE_WORKSPACE_SESSIONS_SQL)? Nobody owns it. */
 export const sessionClosed = (row: { owner: string }) => row.owner.startsWith("gone:");

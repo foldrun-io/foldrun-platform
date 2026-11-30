@@ -228,6 +228,33 @@ test("recovery lines up a queued run that has no row, once its record has sat st
     assert.equal(await q.hasJobDb("run-turn"), false, "never lined up unchecked");
     const { readRun } = await import("../../foldrun-core/src/store.ts");
     assert.equal(readRun("acme", "desk", "run-turn")?.status, "failed");
+    // A turn whose admission commits after recovery read the queue (Codex round 31 #2): recovery waits on the turn's
+    // lock, the one its admission holds with its queue row, then finds the row and leaves the turn alone.
+    const { contextKey } = await import("../../foldrun-core/src/conversation.ts");
+    const { turnLock } = await import("../src/session-owners.ts");
+    const { tx } = await import("../src/db.ts");
+    const { sql } = await import("drizzle-orm");
+    const key = contextKey("code-race");
+    writeRun("acme", "desk", { ...run("run-race"), sessionTurn: true, context: { id: "code-race", key } } as never);
+    fs.utimesSync(runFilePath("acme", "desk", "run-race"), old, old);
+    let admit!: () => void;
+    const gate = new Promise<void>((r) => (admit = r));
+    let locked!: () => void;
+    const holding = new Promise<void>((r) => (locked = r));
+    const admitting = tx(async (t) => {
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${turnLock("acme", "desk", key)}, 0))`);
+      locked();
+      await gate;
+      await q.lineUpDb({ tenant: "acme", workspace: "desk", runId: "run-race", tags: [] } as never, t);
+    });
+    await holding;
+    const recovering = recoverQueue();
+    await new Promise((r) => setTimeout(r, 400));
+    admit();
+    await admitting;
+    await recovering;
+    assert.equal(readRun("acme", "desk", "run-race")?.status, "queued", "admitted meanwhile: not ended");
+    assert.equal(await q.hasJobDb("run-race"), true, "its row stands, for a worker to claim");
   } finally {
     if (prev === undefined) delete process.env.FOLDRUN_DATA;
     else process.env.FOLDRUN_DATA = prev;

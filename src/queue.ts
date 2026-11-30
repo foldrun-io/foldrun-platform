@@ -97,7 +97,8 @@ import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests } from "./run-requests.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
-import { admitTurnIn, ProjectGone, SessionChanged } from "./session-owners.ts";
+import { admitTurnIn, ProjectGone, SessionChanged, turnLock } from "./session-owners.ts";
+import { sql } from "drizzle-orm";
 
 export interface QueueJob {
   tenant: string;
@@ -214,7 +215,7 @@ function pendingFileFor(runId: string): string | null {
   return hit ? path.join(dir, hit) : null;
 }
 
-async function enqueue(job: QueueJob, opts: { first?: boolean; session?: { context: string; reg: string | null } } = {}) {
+async function enqueue(job: QueueJob, opts: { first?: boolean; session?: { context: string; reg: string | null; epoch: number } } = {}) {
   // One pending job per run, ever. Approving two steps in quick succession, or
   // reconcile racing the approval API, must not line the same run up twice —
   // driveRun on an already-finished record would find no pending steps and
@@ -233,7 +234,7 @@ async function enqueue(job: QueueJob, opts: { first?: boolean; session?: { conte
       // transaction (run-events.ts), so no claim can come before the row.
       await tx(async (t) => {
         // A turn of a session: still the registration it was allowed under, checked with the row it goes in by (FOL-461).
-        if (opts.session) await admitTurnIn(t, job.tenant, job.workspace, opts.session.context, opts.session.reg);
+        if (opts.session) await admitTurnIn(t, job.tenant, job.workspace, opts.session.context, opts.session.reg, opts.session.epoch, job.runId);
         await lineUpDb(lined, t);
         await recordEnqueued(t, job);
       });
@@ -331,14 +332,35 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
   // row, that transaction never committed — the registration was never checked, nor an unregistered id marked
   // legacy. Never lined up here unchecked; ended, so a start that lost its answer finds it (FOL-461, Codex #2).
   if (run?.sessionTurn) {
-    writeRun(tenant, workspace, {
-      ...run,
-      status: "failed",
-      finishedAt: new Date().toISOString(),
-      steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: "not started: the platform stopped while starting this turn — nothing ran; start it again" } : st)),
-    });
-    await releaseReservation(tenant, runId).catch(() => {});
-    opsLog("warn", "queue.session_turn_unadmitted", { tenant, workspace, runId });
+    // Decided under the turn's own lock, the one its admission takes with its queue row (Codex round 31 #2): a start
+    // whose admission committed after this pass's snapshot of the queue has its row now, and is left alone; one still
+    // waiting is refused once this commits (TurnEnded), as it reads the record written here.
+    const end = (r: RunRecord) =>
+      writeRun(tenant, workspace, {
+        ...r,
+        status: "failed",
+        finishedAt: new Date().toISOString(),
+        steps: r.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: "not started: the platform stopped while starting this turn — nothing ran; start it again" } : st)),
+      });
+    let ended = false;
+    if (databaseEnabled() && run.context?.key) {
+      const key = run.context.key;
+      ended = await tx(async (t) => {
+        await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${turnLock(tenant, workspace, key)}, 0))`);
+        if ((await t.execute(sql`SELECT 1 FROM queue WHERE run_id=${runId}`)).rows.length) return false;
+        const now = readRun(tenant, workspace, runId);
+        if (now?.status !== "queued") return false;
+        end(now);
+        return true;
+      });
+    } else {
+      end(run);
+      ended = true;
+    }
+    if (ended) {
+      await releaseReservation(tenant, runId).catch(() => {});
+      opsLog("warn", "queue.session_turn_unadmitted", { tenant, workspace, runId });
+    }
     return false;
   }
   // Its held inputs too (FOL-163): made again — a hold that is there is
@@ -445,8 +467,10 @@ export async function enqueueFlowRun(
      *  it. Unset for automation — unattributed. Recorded only. */
     payer?: string | null;
     /** FOL-461: a turn of a session, and the registration its start was allowed under (null: none). Checked as the
-     *  run becomes visible to workers; changed meanwhile, the run is undone and SessionChanged (409) thrown. */
-    session?: { context: string; reg: string | null };
+     *  run becomes visible to workers; changed meanwhile, the run is undone and SessionChanged (409) thrown. `epoch`:
+     *  the project name's epoch (session-owners projectEpoch) read before the start's checks — a delete moved it on,
+     *  and the run is undone and ProjectGone (404) thrown, even into a project made again under the name. */
+    session?: { context: string; reg: string | null; epoch: number };
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -504,6 +528,7 @@ export async function enqueueFlowRun(
         /* the project went, and the record with it */
       }
     }
+    // Recovery ended it while it waited (Codex round 31 #2): the record it wrote is the answer; its hold was given back.
     throw err;
   }
   // `throttle:` measures from the last run of this flow however it started.

@@ -1838,6 +1838,25 @@ export const sessionTrust = pgTable(
  * registration (src/session-owners.ts markSessionUsed), so a first use and a
  * registration never both win.
  */
+/**
+ * Each project name's epoch (FOL-461, Codex round 31 #3): moved on by a project's delete, under the project's
+ * lock, before its folder goes. A start reads it before its checks and its turn is admitted only at the same
+ * epoch: a start delayed past a delete is never admitted into a project made again under the name. Never deleted —
+ * a name's epoch only moves on, so it never comes back to one an old start read (no row: 0).
+ */
+export const projectEpochs = pgTable(
+  "project_epochs",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    epoch: bigint("epoch", { mode: "number" }).notNull(),
+    /** A delete closed the project and has not yet removed its sessions' rows (Codex round 31 #6): finished by
+     *  finishClosedProjects once the folder is gone. */
+    closing: boolean("closing").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace] })],
+);
+
 export const sessionLegacy = pgTable(
   "session_legacy",
   {

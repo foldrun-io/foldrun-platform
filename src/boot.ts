@@ -657,6 +657,15 @@ async function startLoopsOnce(): Promise<void> {
   if (requeued.length || dropped.length) {
     opsLog("info", "queue.recovered", { count: requeued.length, tries: dropped.length });
   }
+  // What a project's delete left when it stopped between its folder going and its sessions' rows (FOL-461, Codex
+  // round 31 #6): finished now, and every few minutes after, for a delete another pod was running.
+  const finishClosed = () =>
+    import("./session-messages.ts")
+      .then((m) => m.finishClosedProjects())
+      .then((n) => void (n && opsLog("info", "sessions.closed_projects_finished", { count: n })))
+      .catch((err) => opsError("sessions.closed_projects_failed", err, {}, "warn"));
+  await finishClosed();
+  setInterval(() => void finishClosed(), 5 * 60_000).unref();
   startWorker();
   startScheduler();
   startBlobSweepLoop();

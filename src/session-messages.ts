@@ -29,6 +29,8 @@
 
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
+import fs from "node:fs";
+import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
@@ -506,6 +508,38 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
     10 * 60_000,
     { wide: true },
   );
+}
+
+/**
+ * Finish what a project's delete left (Codex round 31 #6): a delete closes the project (`closing`, committed) before
+ * its folder goes and removes the sessions' rows after; a crash or a failed statement between leaves `closing` set.
+ * For each such project whose folder is gone, under the project's lock as the delete took it, the rows go now — so
+ * a project made again under the name inherits none of them and may register those ids. A folder still there is a
+ * project whose removal failed: its sessions stay closed. Run at boot, every few minutes, and when a delete is
+ * asked again of a project that is gone. Answers how many projects were finished.
+ */
+export async function finishClosedProjects(only?: { tenant: string; workspace: string }): Promise<number> {
+  if (!db()) return 0;
+  const rows = only
+    ? [only]
+    : await withClient(async (c) => (await c.query<{ tenant: string; workspace: string }>(`SELECT tenant, workspace FROM project_epochs WHERE closing`)).rows);
+  let n = 0;
+  for (const { tenant, workspace } of rows) {
+    if (fs.existsSync(workspaceDir(tenant, workspace))) continue;
+    await withNamedLock(
+      projectLock(tenant, workspace),
+      async (lock) => {
+        const still = (await lock.query(`SELECT 1 FROM project_epochs WHERE tenant=$1 AND workspace=$2 AND closing`, [tenant, workspace])).rowCount;
+        // Again under the lock: finished meanwhile, or a folder there again (left closed: see the reply's residual).
+        if (!still || fs.existsSync(workspaceDir(tenant, workspace))) return;
+        await deleteWorkspaceSessions(lock, tenant, workspace);
+        n++;
+      },
+      60_000,
+      { wide: true },
+    );
+  }
+  return n;
 }
 
 /** An account was deleted. */

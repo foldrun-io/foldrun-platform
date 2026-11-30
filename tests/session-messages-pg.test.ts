@@ -337,12 +337,28 @@ if (!url) {
     try {
       const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
       fs.mkdirSync(workspaceDir(T, "admit-there"), { recursive: true });
-      await tx((t) => own.admitTurnIn(t, T, "admit-there", "code-k1", null));
+      await tx((t) => own.admitTurnIn(t, T, "admit-there", "code-k1", null, 0));
       const legacy = async (ws: string, id: string) => (await db()!.query(`SELECT 1 FROM session_legacy WHERE tenant=$1 AND workspace=$2 AND context_id=$3`, [T, ws, id])).rowCount;
       assert.equal(await legacy("admit-there", "code-k1"), 1, "there: an unregistered id is marked legacy");
       // The delete won: the folder is gone before admission takes the project's lock.
-      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "admit-gone", "code-d1", null)), (e: any) => e instanceof own.ProjectGone && e.status === 404);
+      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "admit-gone", "code-d1", null, 0)), (e: any) => e instanceof own.ProjectGone && e.status === 404);
       assert.equal(await legacy("admit-gone", "code-d1"), 0, "nothing a project made again under the name would inherit");
+      // Deleted and made again under the name before the start was admitted (Codex round 31 #3): the folder is there,
+      // but the name's epoch moved on with the delete — refused, and nothing marked in the new project.
+      fs.mkdirSync(workspaceDir(T, "admit-again"), { recursive: true });
+      const { projectEpoch, CLOSE_WORKSPACE_SESSIONS_SQL } = own;
+      const before = await projectEpoch(T, "admit-again");
+      await db()!.query(CLOSE_WORKSPACE_SESSIONS_SQL, [T, "admit-again"]);
+      assert.equal(await projectEpoch(T, "admit-again"), before + 1);
+      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "admit-again", "code-a1", null, before)), (e: any) => e instanceof own.ProjectGone);
+      assert.equal(await legacy("admit-again", "code-a1"), 0, "no legacy mark in the project made again");
+      await tx((t) => own.admitTurnIn(t, T, "admit-again", "code-a1", null, before + 1));
+      assert.equal(await legacy("admit-again", "code-a1"), 1, "a start read after it is admitted");
+      // Recovery ended the turn while its start waited (Codex round 31 #2): not admitted, nothing marked.
+      const { writeRun } = await import("../../foldrun-core/src/store.ts");
+      writeRun(T, "admit-there", { id: "run-ended", flow: "f", tags: [], status: "failed", startedAt: new Date().toISOString(), finishedAt: null, steps: [] } as never);
+      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "admit-there", "code-k9", null, 0, "run-ended")), (e: any) => e instanceof own.TurnEnded);
+      assert.equal(await legacy("admit-there", "code-k9"), 0);
     } finally {
       if (prev === undefined) delete process.env.FOLDRUN_DATA;
       else process.env.FOLDRUN_DATA = prev;
@@ -517,7 +533,7 @@ if (!url) {
     assert.equal(await own.hasHistory(T, "kept", "code-k-old"), true, "an id used before stays legacy");
     // Nor does an admission or a registration under it go through.
     const { tx } = await import("../src/db.ts");
-    await assert.rejects(tx((t) => own.admitTurnIn(t, T, "kept", "code-k1", reg0)), (e: any) => e.status === 409 || e.status === 404);
+    await assert.rejects(tx((t) => own.admitTurnIn(t, T, "kept", "code-k1", reg0, 0)), (e: any) => e.status === 409 || e.status === 404);
     // The delete tried again, and working: the rows go.
     await deleteWorkspaceSessionMessages(T, "kept", async () => {});
     assert.equal(await own.ownerOf(T, "kept", "code-k1"), null);
@@ -569,6 +585,50 @@ if (!url) {
     await Promise.race([done, stalled]);
     await Promise.all(waiters);
     assert.equal(await own.ownerOf(T, "full", "code-f1"), null);
+  });
+
+  test("a delete that stopped after its folder went is finished: the rows go, and a project made again may register those ids; one whose folder stayed stays closed (FOL-461, Codex round 31 #6)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages, finishClosedProjects } = await sm();
+    const prev = process.env.FOLDRUN_DATA;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-finish-"));
+    process.env.FOLDRUN_DATA = root;
+    try {
+      const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+      const base = { tenant: T, owner: "user:ana", ownerName: "Ana", client: "client-0001", place: "local" as const, enforces: true };
+      for (const ws of ["crashed", "stayed"]) {
+        fs.mkdirSync(workspaceDir(T, ws), { recursive: true });
+        await own.registerSession({ ...base, workspace: ws, context: `code-${ws}` });
+        await own.markSessionUsed(T, ws, `code-${ws}-old`);
+      }
+      // The folder went, then the process stopped before the sessions' rows did.
+      await assert.rejects(
+        deleteWorkspaceSessionMessages(T, "crashed", async () => {
+          fs.rmSync(workspaceDir(T, "crashed"), { recursive: true, force: true });
+          throw new Error("stopped after the folder went");
+        }),
+        /after the folder went/,
+      );
+      // The removal failed with the folder still there.
+      await assert.rejects(deleteWorkspaceSessionMessages(T, "stayed", async () => { throw new Error("records down"); }), /records down/);
+      assert.ok(own.sessionClosed((await own.ownerOf(T, "crashed", "code-crashed"))!), "left closed");
+      assert.ok((await finishClosedProjects()) >= 1, "the one whose folder is gone (and what other tests here left)");
+      assert.equal(await own.ownerOf(T, "crashed", "code-crashed"), null);
+      assert.equal(await own.hasHistory(T, "crashed", "code-crashed-old"), false, "its legacy marks went too");
+      assert.ok(own.sessionClosed((await own.ownerOf(T, "stayed", "code-stayed"))!), "a project whose folder stayed stays closed");
+      assert.equal(await finishClosedProjects(), 0, "finished once");
+      // A project made again under the name registers the id its old session had.
+      fs.mkdirSync(workspaceDir(T, "crashed"), { recursive: true });
+      await own.registerSession({ ...base, workspace: "crashed", context: "code-crashed" });
+      assert.equal((await own.ownerOf(T, "crashed", "code-crashed"))?.owner, "user:ana");
+    } finally {
+      if (prev === undefined) delete process.env.FOLDRUN_DATA;
+      else process.env.FOLDRUN_DATA = prev;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
 }

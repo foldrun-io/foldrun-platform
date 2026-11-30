@@ -14,6 +14,14 @@ CREATE TABLE "code_sessions" (
 	CONSTRAINT "code_sessions_tenant_workspace_context_key_pk" PRIMARY KEY("tenant","workspace","context_key")
 );
 --> statement-breakpoint
+CREATE TABLE "project_epochs" (
+	"tenant" text NOT NULL,
+	"workspace" text NOT NULL,
+	"epoch" bigint NOT NULL,
+	"closing" boolean DEFAULT false NOT NULL,
+	CONSTRAINT "project_epochs_tenant_workspace_pk" PRIMARY KEY("tenant","workspace")
+);
+--> statement-breakpoint
 CREATE TABLE "session_legacy" (
 	"tenant" text NOT NULL,
 	"workspace" text NOT NULL,
