@@ -259,7 +259,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   // source address it would land on a page that is not there (Codex).
   const pageSet = new Set(Object.keys(docs).map((f) => f.replace(/\.md$/, "")));
   const linked = (text: string) =>
-    text.replace(/\]\(([a-z0-9][a-z0-9-]*)(?:\.md)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all));
+    text.replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all));
   // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
   const done = (raw: string, cut = false) => {
     const text = linked(raw);
@@ -276,7 +276,7 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   if (asPage && (pages.includes(asPage[1]!.toLowerCase()) || asPage[2] !== undefined)) {
     const slug = asPage[1]!.toLowerCase();
     if (!pages.includes(slug)) return { error: "no_results" };
-    const text = docs[`${slug}.md`]!;
+    const text = linked(docs[`${slug}.md`]!); // links whole before it is measured against the cap (Codex)
     const sections = docSections().filter((x) => x.doc === slug);
     const source = `Source: ${pageUrl(slug)}`;
     const wantOf = (raw: string) => raw.trim().toLowerCase().replace(/^#+\s*/, "");
