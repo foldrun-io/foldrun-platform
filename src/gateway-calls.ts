@@ -12,7 +12,7 @@ import { databaseEnabled, ormRequired } from "./db.ts";
 import { gatewayCalls } from "./schema.ts";
 
 export const GATEWAY_CALLS_KEEP_DAYS = 14;
-export const GATEWAY_CALLS_FLUSH_MS = 60_000;
+export const GATEWAY_CALLS_FLUSH_MS = 5_000;
 const BUFFER_MAX = 5_000;
 const CHUNK = 500;
 
@@ -24,11 +24,15 @@ export interface GatewayCallRow {
 }
 
 let buffer: GatewayCallRow[] = [];
+let timer: ReturnType<typeof setInterval> | null = null;
 
 export function recordGatewayCallRow(r: Omit<GatewayCallRow, "id" | "at"> & { id?: string; at?: Date }): void {
   if (!databaseEnabled()) return;
   if (buffer.length >= BUFFER_MAX) return; // shed, never grow without bound
   buffer.push({ ...r, id: r.id ?? crypto.randomUUID(), at: r.at ?? new Date() });
+  // Whatever process serves the door (the gateway pod, the egress proxy, the
+  // platform) flushes its own rows: the first row starts the timer.
+  if (!timer) { timer = setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS); timer.unref(); }
 }
 
 export async function flushGatewayCalls(): Promise<number> {

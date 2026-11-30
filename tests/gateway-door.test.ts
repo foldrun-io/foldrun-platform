@@ -2994,3 +2994,21 @@ test("a translated provider's stream that breaks off is counted as an upstream c
   assert.equal(end.length, 1, lines.join("\n"));
   assert.match(end[0]!, /outcome[=:"' ]+upstream_cut/);
 });
+
+test("one real call through the door shows up in /metrics counts, with no content (FOL-581)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_obs");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obs" },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }, { name: "tabs_context_mcp", input_schema: { type: "object" } }], messages: [{ role: "user", content: [{ type: "text", text: "SECRET-PROMPT-TEXT" }] }] }),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((ok) => setTimeout(ok, 50));
+    const text = (await import("../src/gateway-observe.ts")).gatewayMetricsText().join("\n");
+    assert.match(text, /foldrun_gateway_calls_total\{[^}]*client="claude-cli"[^}]*status="2xx"\} [1-9]/);
+    assert.doesNotMatch(text, /SECRET-PROMPT-TEXT|tabs_context_mcp|acme|mda_obs/);
+  });
+});

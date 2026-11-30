@@ -37,9 +37,17 @@ export interface CallShape {
 const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
 const arr = (v: unknown): any[] => (Array.isArray(v) ? v : []);
 
+/** The door keeps a request as the bytes it read; a test or a caller may hand an object. */
+function asObject(v: unknown): any {
+  if (Buffer.isBuffer(v) || typeof v === "string") {
+    try { const o = JSON.parse(Buffer.isBuffer(v) ? v.toString("utf8") : v); return o && typeof o === "object" ? o : {}; } catch { return {}; }
+  }
+  return v && typeof v === "object" ? v : {};
+}
+
 /** `reply` is the model's JSON reply (a stream is folded into one by the caller). */
 export function callShape(request: unknown, reply: unknown): CallShape {
-  const rq = (request ?? {}) as any, rp = (reply ?? {}) as any;
+  const rq = asObject(request), rp = asObject(reply);
   const names = new Map<string, ToolFamily>(); // tool_use id -> family
   for (const m of arr(rq.messages)) for (const b of arr(m?.content)) if (b?.type === "tool_use" && typeof b.id === "string") names.set(b.id, toolFamily(b.name));
   const families: CallShape["families"] = {}, errorFamilies: CallShape["errorFamilies"] = {};
@@ -73,7 +81,7 @@ export function callShape(request: unknown, reply: unknown): CallShape {
 
 // ---- metrics: bounded in memory, closed label sets, no tenant label -------
 
-const CLIENTS = new Set(["claude-code", "claude-desktop", "koder", "sdk", "api"]);
+// The client is the door's own closed list (clientOf), so only its shape is checked here.
 const PROVIDERS = new Set(["anthropic", "openai", "bedrock", "vertex", "google"]);
 const BUCKETS = [250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000];
 const calls = new Map<string, number>();
@@ -93,7 +101,7 @@ const bump = (m: Map<string, number>, k: string, by = 1) => {
 
 export function recordGatewayCall(o: { provider: string; model: string; client: string; status: number; ms: number; shape?: CallShape | null }): void {
   const status = o.status >= 500 ? "5xx" : o.status >= 400 ? String(o.status === 429 || o.status === 401 || o.status === 402 || o.status === 403 ? o.status : "4xx") : "2xx";
-  bump(calls, `${word(o.provider, PROVIDERS)}|${word(o.model)}|${word(o.client, CLIENTS)}|${status}`);
+  bump(calls, `${word(o.provider, PROVIDERS)}|${word(o.model)}|${word(o.client)}|${status}`);
   histCount++; histSum += Math.max(0, o.ms);
   hist[BUCKETS.findIndex((b) => o.ms <= b) === -1 ? BUCKETS.length : BUCKETS.findIndex((b) => o.ms <= b)]++;
   const s = o.shape; if (!s) return;

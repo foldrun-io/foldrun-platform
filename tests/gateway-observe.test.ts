@@ -41,3 +41,13 @@ test("labels stay bounded", () => {
   for (let i = 0; i < 2000; i++) recordGatewayCall({ provider: "anthropic", model: `m${i}`, client: "koder", status: 200, ms: 5 });
   assert.ok(gatewayMetricsText().filter((l) => l.startsWith("foldrun_gateway_calls_total")).length <= 502);
 });
+
+test("the door's request is bytes: tools and results are read from a Buffer too", () => {
+  const body = Buffer.from(JSON.stringify({ tools: [{ name: "Bash" }, { name: "tabs_context_mcp" }], messages: [{ role: "user", content: [{ type: "text", text: "SECRET" }] }] }));
+  const shape = callShape(body, { content: [{ type: "tool_use", name: "tabs_context_mcp" }, { type: "tool_use", name: "tabs_context_mcp" }], stop_reason: "tool_use" });
+  assert.equal(shape.toolsOffered, 2);
+  assert.equal(shape.parallelCalls, 2);
+  assert.equal(shape.repeatedCalls, 1);
+  assert.equal(shape.families.browser, 2);
+  assert.doesNotMatch(JSON.stringify(shape), /SECRET|tabs_context/);
+});
