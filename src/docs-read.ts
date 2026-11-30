@@ -276,8 +276,11 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     if (asPage[2] !== undefined) {
       const want = asPage[2].trim().toLowerCase().replace(/^#+\s*/, "");
       const ids = siteIds(titleOf(slug), sections.map((x) => x.heading));
-      const exact = sections.findIndex((x, k) => x.heading && (x.heading.toLowerCase() === want || ids[k] === want || x.anchor === anchorOf(want)));
-      const i = exact >= 0 ? exact : sections.findIndex((x) => x.heading && x.heading.toLowerCase().includes(want));
+      // The site's own id first, across the whole page, so an earlier heading's looser match never shadows it (Codex);
+      // then the heading's words, the dashboard's anchor, and last a part of a heading.
+      const first = (hit: (x: (typeof sections)[number], k: number) => boolean) => sections.findIndex((x, k) => !!x.heading && hit(x, k));
+      const tries = [first((_x, k) => ids[k] === want), first((x) => x.heading.toLowerCase() === want), first((x) => x.anchor === anchorOf(want)), first((x) => x.heading.toLowerCase().includes(want))];
+      const i = tries.find((k) => k >= 0) ?? -1;
       if (!want || i < 0) return { error: "no_results" };
       const head = sections[i]!;
       let body = head.text;

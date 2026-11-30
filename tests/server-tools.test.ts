@@ -2539,7 +2539,7 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     "api-usage.md": "# Using the API\n\n## Server tool: a library's current docs\n\nRead a library.\n",
     "emoji.md": `# Emoji\n\n${"😀".repeat(3000)}\n`,
     "linky.md": `# Linky\n\n## Webhooks deep\n\n${long}\n`,
-    "checks.md": "# Checks\n\n## Rules\n\n### secret/hardcoded\n\nA key in a file.\n\n## Example\n\nfirst\n\n## Example\n\nsecond one\n",
+    "checks.md": "# Checks\n\n## Rules\n\n### secret/hardcoded\n\nA key in a file.\n\n## Example\n\nfirst\n\n## Example\n\nsecond one\n\n## v1.0\n\nthe dotted one\n\n## v1-0\n\nthe hyphened one\n",
     "inner.md": `# Inner\n\n## Inner links\n\n${"word ".repeat(392)}see https://x.example/a/http/b/http/c/d/e for it ${"tail ".repeat(400)}\n`,
   }));
   try {
@@ -2565,6 +2565,8 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     assert.ok("result" in rule && /A key in a file\./.test(rule.result.text));
     const second = read("checks#example-1");
     assert.ok("result" in second && /second one/.test(second.result.text) && !/first/.test(second.result.text), "the repeated heading by its -1 id");
+    const hyph = read("checks#v1-0");
+    assert.ok("result" in hyph && /the hyphened one/.test(hyph.result.text), "the site's id wins over an earlier heading's looser match");
     const firstHit = read("first");
     assert.ok("result" in firstHit && /topic "checks#example"\n\n## Example\n\nfirst/.test(firstHit.result.text), `a hit on the first of two names the first: ${"result" in firstHit ? firstHit.result.text : ""}`);
     // The whole answer's cap never ends inside a link either.
