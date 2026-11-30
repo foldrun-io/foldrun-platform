@@ -2539,6 +2539,8 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     "api-usage.md": "# Using the API\n\n## Server tool: a library's current docs\n\nRead a library.\n",
     "emoji.md": `# Emoji\n\n${"😀".repeat(3000)}\n`,
     "linky.md": `# Linky\n\n## Webhooks deep\n\n${long}\n`,
+    "checks.md": "# Checks\n\n## Rules\n\n### secret/hardcoded\n\nA key in a file.\n\n## Example\n\nfirst\n\n## Example\n\nsecond one\n",
+    "inner.md": `# Inner\n\n## Inner links\n\n${"word ".repeat(392)}see https://x.example/a/http/b/http/c/d/e for it ${"tail ".repeat(400)}\n`,
   }));
   try {
     assert.equal(dr.siteAnchor("Server tool: a library's current docs"), "server-tool-a-librarys-current-docs");
@@ -2555,7 +2557,25 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     assert.match(found.result.text, /… \(the rest: topic "linky#webhooks-deep"\)/);
     assert.doesNotMatch(found.result.text, /https:\/\/docs\.foldrun(?!\.io\/)/, "no shortened link");
     const urls = st.urlsInConversation([{ role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_l", name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: "srvtoolu_l", content: { type: "docs_read_result", ...found.result } }] }] as never);
-    for (const u of urls) assert.ok(u === link || u === "https://docs.foldrun.io/linky/", `only whole links: ${u}`);
+    for (const u of urls) assert.ok(u === link || /^https:\/\/docs\.foldrun\.io\/[a-z-]+\/$/.test(u), `only whole links: ${u}`);
+    // Round 2: GitHub's slug with "/" read as "-", repeats numbered per page, as docs.foldrun.io makes them.
+    assert.equal(dr.siteAnchor("secret/hardcoded"), "secret-hardcoded");
+    assert.equal(dr.siteAnchor("`resources:` — your own numbers"), "resources--your-own-numbers");
+    const rule = read("checks#secret-hardcoded");
+    assert.ok("result" in rule && /A key in a file\./.test(rule.result.text));
+    const second = read("checks#example-1");
+    assert.ok("result" in second && /second one/.test(second.result.text) && !/first/.test(second.result.text), "the repeated heading by its -1 id");
+    const sr = read("secret hardcoded key");
+    assert.ok("result" in sr && /topic "checks#secret-hardcoded"/.test(sr.result.text), "a search names the site's id");
+    // A link holding "http" inside is never cut at that inner "http": the cut goes back to the start of the word.
+    const inner = read("inner links word tail");
+    assert.ok("result" in inner);
+    assert.doesNotMatch(inner.result.text, /https?:\/\/x\.example/, "the link is left out whole, not shortened");
+    // The provider-facing tool_result is cut at RESULT_TEXT_MAX without half an emoji.
+    const big = { type: "docs_read_result", library: "foldrun", text: "😀".repeat(60_000), truncated: true };
+    const lowered = st.lowerMessages([{ role: "user", content: "x" }, { role: "assistant", content: [{ type: "server_tool_use", id: st.publicId("toolu_big"), name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: st.publicId("toolu_big"), content: big }] }] as never) as Json[];
+    const tr = lowered.flatMap((m) => (Array.isArray(m.content) ? (m.content as Json[]) : [])).find((b) => b.type === "tool_result")!;
+    assert.equal(dr.safeText(String(tr.content)), String(tr.content), "no lone surrogate reaches the provider");
   } finally {
     ad.registerDocsSource(null);
   }

@@ -194,18 +194,46 @@ export function docsText(answer: Json): string {
 
 /** A page's public address. */
 const pageUrl = (slug: string) => `${FOLDRUN_DOCS_SITE}/${slug}/`;
-/** A heading's id on docs.foldrun.io (Astro's, github-slugger's rule: lower case, punctuation dropped, spaces as
- *  hyphens — "a library's docs" is a-librarys-docs), which the dashboard's anchorOf spells differently (Codex). */
+/** A heading's id on docs.foldrun.io (foldrun-docs src/lib/heading-ids.ts, the dashboard's components/heading-slug.ts):
+ *  GitHub's slug of its visible text with a "/" read as "-" — lower case, punctuation dropped, spaces as hyphens, so
+ *  "a library's docs" is a-librarys-docs and secret/hardcoded is secret-hardcoded. Without the repeat suffix; see siteIds. */
 export function siteAnchor(heading: string): string {
-  return heading.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
+  const visible = heading
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/(\*\*|__)(.+?)\1/g, "$2")
+    .replace(/(^|\W)[*_](.+?)[*_](?=\W|$)/g, "$1$2")
+    .replace(/~~(.+?)~~/g, "$1")
+    .trim()
+    .replace(/\//g, "-");
+  return visible.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, "").replace(/ /g, "-");
 }
-/** At most `max` characters of `text`, never inside a link (a shortened address would read as a whole one and become
- *  followable, Codex) or a surrogate pair. */
+/** Every heading's id on one page, in order, as the site's slugger gives them: the page's own title first, and a
+ *  repeated id -1, -2 (github-slugger's rule). */
+function siteIds(title: string, headings: string[]): string[] {
+  const seen = new Map<string, number>();
+  const slug = (h: string) => {
+    const base = siteAnchor(h);
+    let id = base;
+    while (seen.has(id)) {
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      id = `${base}-${n}`;
+    }
+    seen.set(id, 0);
+    return id;
+  };
+  slug(title);
+  return headings.map(slug);
+}
+/** At most `max` characters of `text`, never inside a word — so never inside a link, whose shortened address would read
+ *  as a whole one and become followable (Codex) — nor inside a surrogate pair. */
 function cutClean(text: string, max: number): { text: string; cut: boolean } {
   if (text.length <= max) return { text, cut: false };
   let end = cutAt(text, max).length;
-  const start = text.lastIndexOf("http", end);
-  if (start >= 0 && !/\s/.test(text.slice(start, end)) && /\S/.test(text[end] ?? "")) end = start;
+  if (/\S/.test(text[end] ?? "")) {
+    while (end > 0 && /\S/.test(text[end - 1]!)) end--;
+  }
   return { text: text.slice(0, end), cut: true };
 }
 /** `<page>` or `<page>#<heading or anchor>` (`.md` allowed), nothing else: a page read rather than a search. */
@@ -246,7 +274,8 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     const source = `Source: ${pageUrl(slug)}`;
     if (asPage[2] !== undefined) {
       const want = asPage[2].trim().toLowerCase().replace(/^#+\s*/, "");
-      const exact = sections.findIndex((x) => x.heading && (x.heading.toLowerCase() === want || x.anchor === anchorOf(want) || siteAnchor(x.heading) === want));
+      const ids = siteIds(titleOf(slug), sections.map((x) => x.heading));
+      const exact = sections.findIndex((x, k) => x.heading && (x.heading.toLowerCase() === want || ids[k] === want || x.anchor === anchorOf(want)));
       const i = exact >= 0 ? exact : sections.findIndex((x) => x.heading && x.heading.toLowerCase().includes(want));
       if (!want || i < 0) return { error: "no_results" };
       const head = sections[i]!;
@@ -266,9 +295,14 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   const hits = searchDocs(topic, 6, Number.MAX_SAFE_INTEGER);
   if (!hits.length) return { error: "no_results" };
   let clipped = false;
+  const idOf = new Map<string, string>();
+  for (const slug of new Set(hits.map((h) => h.doc))) {
+    const own = docSections().filter((x) => x.doc === slug);
+    const ids = siteIds(titleOf(slug), own.map((x) => x.heading));
+    own.forEach((x, k) => x.heading && idOf.set(`${slug}\n${x.anchor}\n${x.trail.join(" › ")}`, ids[k]!));
+  }
   const parts = hits.map((h) => {
-    const leaf = h.section.split(" › ").at(-1) ?? "";
-    const id = leaf && leaf !== h.docTitle ? siteAnchor(leaf.replace(/`/g, "")) : "";
+    const id = h.anchor ? (idOf.get(`${h.doc}\n${h.anchor}\n${h.section}`) ?? "") : "";
     const body = cutClean(h.text, 2_000);
     if (body.cut) clipped = true;
     const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
