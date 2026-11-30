@@ -42,6 +42,10 @@ export interface CustomerModelPrice {
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
   cacheWritePerMTok: number | null;
+  /** The prices for a prompt over `overPromptTokens` tokens (input, cache
+   *  read and cache write together), where the model has a second rate card
+   *  (FOL-604: Claude Haiku 5.5); absent: one price at any length. */
+  over?: { overPromptTokens: number; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok: number | null; cacheWritePerMTok: number | null };
 }
 
 /** What the meters cost, in dollars, as the account is charged now (7 Nov
@@ -326,7 +330,10 @@ export interface LoginPool {
    *  (none, or none with room) while the caller is inside its own share — a
    *  run on the subscription then goes on foldrun's own key, on the same
    *  allowance, instead of failing. */
-  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean } }>;
+  /** `code` on a refusal: the error code to answer with (`model_unavailable`
+   *  for a model the console's price list does not name, FOL-604); absent,
+   *  `login_share`. */
+  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),

@@ -37,7 +37,7 @@ import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/sr
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceProblem, chargeMargin, holdToolCall, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdToolCall, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
@@ -733,11 +733,17 @@ export async function secondOpinionOfRun(
   const margin = chargeMargin();
   // Input at the dearest input rate there is (a cache write can cost more than plain input; Codex): it can
   // only be over what the meter charged, never under.
-  const inRate = price ? Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0, price.cacheReadPerMTok ?? 0) : 0;
-  const costOf = (inTok: number, outTok: number) => (price ? ((inTok * inRate + outTok * price.outputPerMTok) / 1e6) * margin : null);
+  // A model with a longer prompt's rate card (FOL-604) is held on the card its bound falls on, the dearer when
+  // over the line, and settled on the card its own prompt fell on.
+  const costOf = (inTok: number, outTok: number, card: ModelPrice | null) => {
+    if (!price || !card) return null;
+    const inRate = Math.max(card.inputPerMTok, card.cacheWritePerMTok ?? 0, card.cacheReadPerMTok ?? 0);
+    return ((inTok * inRate + outTok * card.outputPerMTok) / 1e6) * margin;
+  };
   // The worst case, bounded from above: never more tokens in than the request's UTF-8 bytes (with room for the
   // message framing), and all of max_tokens out (Codex: characters / 3 undercounts CJK text).
-  const worst = costOf(Buffer.byteLength(system, "utf8") + Buffer.byteLength(made.prompt, "utf8") + 64, maxTokens);
+  const bound = Buffer.byteLength(system, "utf8") + Buffer.byteLength(made.prompt, "utf8") + 64;
+  const worst = costOf(bound, maxTokens, price ? priceForHold(price, bound) : null);
   if (worst === null) return no(503, "unavailable", `${c.model} has no price on this platform; nothing was sent`);
   if (maxUsd !== null && worst > maxUsd) return no(402, "over_budget", `this ${tool} could cost up to $${worst.toFixed(4)} and the step has $${maxUsd.toFixed(4)} left of its budget; nothing was sent`);
   // Held at the door, whatever the sandbox said: the lease's own limits and ceiling, atomically (Codex).
@@ -766,7 +772,7 @@ export async function secondOpinionOfRun(
     }
     const usage = got.result.usage;
     // No usage back is not free: it is counted at the worst case, as the meter settles it at its estimate (Codex).
-    const costUsd = usage.input_tokens + usage.output_tokens > 0 ? (costOf(usage.input_tokens, usage.output_tokens) ?? worst) : worst;
+    const costUsd = usage.input_tokens + usage.output_tokens > 0 ? (costOf(usage.input_tokens, usage.output_tokens, price ? priceForPrompt(price, usage.input_tokens) : null) ?? worst) : worst;
     await settle(costUsd);
     opsLog("info", "gateway.server_tools", { tenant: c.who.tenant, key: c.who.keyId, kind: tool, count: 1, provider: got.via, streaming: false });
     if (tool === "debate") {
@@ -1666,7 +1672,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         opsLog("warn", "gateway.run_on_platform_key", { tenant: who.tenant, status: picked.refuse.status });
         onPlatform = true;
         token = null;
-      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, {}, "login_share");
+      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, {}, picked.refuse.code ?? "login_share");
       else if ("refuse" in picked) {
         onWallet = { message: picked.refuse.message };
         token = null;

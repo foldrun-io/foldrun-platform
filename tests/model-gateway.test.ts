@@ -1462,3 +1462,53 @@ test("premium asks are named by field, never by the caller's value; an omitted t
   assert.equal(JSON.parse(gw.standardTier(b({ model: "m", service_tier: "standard_only" }))!.toString()).service_tier, "standard_only");
   assert.equal(gw.standardTier(null), null);
 });
+
+// ---- a model with two rate cards by prompt length (FOL-604) ------------------
+// Claude Haiku 5.5: $0.10 / $0.50 per MTok up to a 100,000-token prompt,
+// $0.50 / $2.50 above it; the list's flat $0.50 / $2.50 charged short calls 5×.
+const HAIKU55: ModelPrice = {
+  version: 9, inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01, cacheWritePerMTok: 0.125, maxOutputTokens: 32000,
+  over: { overPromptTokens: 100_000, inputPerMTok: 0.5, outputPerMTok: 2.5, cacheReadPerMTok: 0.05, cacheWritePerMTok: 0.625 },
+};
+
+test("a two-card model is charged on the card its own whole prompt falls on, output too: 100,000 tokens is the first, one more the second (FOL-604)", () => {
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 1e-12, `${got} is not ${want}`);
+  near(gw.costOf({ input: 100_000, output: 1000, cacheRead: 0, cacheWrite: 0 }, HAIKU55), (100_000 * 0.1 + 1000 * 0.5) / 1e6);
+  near(gw.costOf({ input: 100_001, output: 1000, cacheRead: 0, cacheWrite: 0 }, HAIKU55), (100_001 * 0.5 + 1000 * 2.5) / 1e6);
+  // The prompt is input, cache reads and cache writes together.
+  near(gw.costOf({ input: 1, output: 0, cacheRead: 60_000, cacheWrite: 40_000 }, HAIKU55), (0.5 + 60_000 * 0.05 + 40_000 * 0.625) / 1e6);
+  near(gw.costOf({ input: 0, output: 0, cacheRead: 60_000, cacheWrite: 40_000 }, HAIKU55), (60_000 * 0.01 + 40_000 * 0.125) / 1e6);
+  // A flat row is as it was.
+  assert.equal(gw.costOf({ input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 }, PRICE), 18);
+  // The cards as flat prices.
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_000).inputPerMTok, 0.1);
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_001).outputPerMTok, 2.5);
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_001).over, undefined, "a card is flat");
+  assert.equal(gw.priceProblem(SUPPLY_PROVIDERS.anthropic, HAIKU55), null);
+  assert.match(String(gw.priceProblem(SUPPLY_PROVIDERS.anthropic, { ...HAIKU55, over: { ...HAIKU55.over!, cacheWritePerMTok: null } })), /longer-prompt prices have no cache prices/);
+});
+
+test("a two-card model is held on the first card only when the body cannot hold more than its line; otherwise on the dearer (FOL-604)", async () => {
+  // The hold's card from a true bound: every byte a token, plus room for tools.
+  const short = gw.estimateOf(30_000, 100, HAIKU55);
+  assert.ok(Math.abs(short - (10_000 * 0.125 + 100 * 0.5) / 1e6) < 1e-12, `a 30 KB body is held on the first card: ${short}`);
+  // A 60 KB body of Persian is ~20,000 tokens by the estimate's guess, yet it could be 60,000; still under the line.
+  const line = 100_000 - gw.WALLET_BOUND_EXTRA_TOKENS;
+  assert.ok(gw.estimateOf(line, 100, HAIKU55) < gw.estimateOf(line + 1, 100, HAIKU55) / 4, "one byte past the bound's line: the second card");
+  // Below the estimate's own 3-bytes guess the bound still decides: a 150 KB body guessed at 50,000 tokens is on the dearer card.
+  const long = gw.estimateOf(150_000, 100, HAIKU55);
+  assert.ok(Math.abs(long - (50_000 * 0.625 + 100 * 2.5) / 1e6) < 1e-12, `${long}`);
+  // Through admitCall: the open row's hold, a small call and one with a document.
+  await atBalance({ balance: 50, price: () => HAIKU55 }, async () => {
+    const run = { tenant: "acme", kind: "run" as const, runId: "r-tier" };
+    const held = async (body: object) => {
+      const out = await gw.admitCall(run, "anthropic", "POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 1000, ...body })));
+      assert.ok("metered" in out, JSON.stringify(out));
+      return (await usage.callsOfRun("acme", "r-tier")).at(-1)!.costUsd;
+    };
+    const small = await held({ messages: [{ role: "user", content: "hi" }] });
+    assert.ok(small < (1000 * 0.5 + 1000 * 0.125) / 1e6, `a short call is held on the first card: ${small}`);
+    const doc = await held({ messages: [{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }] });
+    assert.ok(doc >= (1000 * 2.5) / 1e6, `a document can be any length: the dearer card (${doc})`);
+  });
+});

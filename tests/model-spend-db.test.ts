@@ -221,3 +221,17 @@ test("during a rollout, the last release's admission and the counters cannot bot
     assert.ok(Number(d!.s) <= 1 + 1e-9, `round ${round}: $${d!.s} admitted under a $1 cap`);
   }
 });
+
+test("pending covered calls are grouped by which side of each card's line their own prompt is on (FOL-604)", opts, async () => {
+  const { usage, tenant } = await setup();
+  const call = { tenant, kind: "coding" as const, provider: "anthropic", model: "claude-haiku-5-5", estimateUsd: 0.1, priceVersion: 1, covered: true };
+  for (const input of [60_000, 100_000, 100_001, 150_000]) {
+    const r = await usage.reserveCall(call, 0);
+    assert.ok(r.ok);
+    await usage.closeCall(r.id, { tokens: { input, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.01 });
+  }
+  const byBand = (await usage.pendingCovered(tenant, [100_000])).filter((g) => !g.estimated).sort((a, b) => (a.maxPrompt ?? 0) - (b.maxPrompt ?? 0));
+  assert.deepEqual(byBand.map((g) => [g.tokens.input, g.maxPrompt]), [[160_000, 100_000], [250_001, 150_000]], "at or under the line apart from over it");
+  const one = (await usage.pendingCovered(tenant)).filter((g) => !g.estimated);
+  assert.deepEqual(one.map((g) => [g.tokens.input, g.maxPrompt]), [[410_001, 150_000]], "no lines: one group, as before");
+});

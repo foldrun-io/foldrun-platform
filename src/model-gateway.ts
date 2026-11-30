@@ -51,6 +51,46 @@ export interface ModelPrice {
   cacheWritePerMTok: number | null;
   /** The most output one call may ask for: the estimate's ceiling. */
   maxOutputTokens: number;
+  /** A second rate card for a prompt over `overPromptTokens` tokens (input,
+   *  cache read and cache write together), FOL-604: Claude Haiku 5.5. The
+   *  whole call, output too, is priced on the card its prompt falls on. */
+  over?: PromptTier;
+}
+
+/** A longer prompt's prices, USD per million tokens. */
+export interface PromptTier {
+  overPromptTokens: number;
+  inputPerMTok: number;
+  outputPerMTok: number;
+  cacheReadPerMTok: number | null;
+  cacheWritePerMTok: number | null;
+}
+
+/** The one rate card a call with this many prompt tokens is priced on,
+ *  as a flat price (no `over`). Anthropic's rule: up to and including the
+ *  line, the first card; above it, the second. */
+export function priceForPrompt(price: ModelPrice, promptTokens: number): ModelPrice {
+  const { over, ...flat } = price;
+  if (!over || !(promptTokens > over.overPromptTokens)) return flat;
+  return { ...flat, inputPerMTok: over.inputPerMTok, outputPerMTok: over.outputPerMTok, cacheReadPerMTok: over.cacheReadPerMTok, cacheWritePerMTok: over.cacheWritePerMTok };
+}
+
+/** The rate card to HOLD a call at before it is sent, from an upper bound
+ *  on its prompt: the first card only when the bound is at or under the
+ *  line, else each price at the dearer of the two — a hold is never below
+ *  what the call can cost (FOL-604). A cache price null reads as the
+ *  input's, as costOf charges it. */
+export function priceForHold(price: ModelPrice, promptBound: number): ModelPrice {
+  const { over, ...flat } = price;
+  if (!over || !(promptBound > over.overPromptTokens)) return flat;
+  const dearer = (a: number | null, b: number | null, ai: number, bi: number) => (a === null && b === null ? null : Math.max(a ?? ai, b ?? bi));
+  return {
+    ...flat,
+    inputPerMTok: Math.max(flat.inputPerMTok, over.inputPerMTok),
+    outputPerMTok: Math.max(flat.outputPerMTok, over.outputPerMTok),
+    cacheReadPerMTok: dearer(flat.cacheReadPerMTok, over.cacheReadPerMTok, flat.inputPerMTok, over.inputPerMTok),
+    cacheWritePerMTok: dearer(flat.cacheWritePerMTok, over.cacheWritePerMTok, flat.inputPerMTok, over.inputPerMTok),
+  };
 }
 
 /** What the gateway needs from outside, swappable in tests. */
@@ -614,12 +654,20 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): Bod
 export function priceProblem(p: SupplyProvider, price: ModelPrice): string | null {
   if (!(price.inputPerMTok >= 0) || !(price.outputPerMTok >= 0) || !(price.maxOutputTokens > 0)) return "its price list entry is incomplete";
   if (p.format === "anthropic" && (price.cacheReadPerMTok === null || price.cacheWritePerMTok === null)) return "its price list entry has no cache prices";
+  const o = price.over;
+  if (o && (!(o.overPromptTokens > 0) || !(o.inputPerMTok >= 0) || !(o.outputPerMTok >= 0))) return "its longer-prompt prices are incomplete";
+  if (o && p.format === "anthropic" && (o.cacheReadPerMTok === null || o.cacheWritePerMTok === null)) return "its longer-prompt prices have no cache prices";
   return null;
 }
 
 /** USD for what a call used. A cache price the list leaves null is charged
- *  at the input price: never less than the provider could bill. */
-export function costOf(t: UsageTokens, price: ModelPrice): number {
+ *  at the input price: never less than the provider could bill. A model
+ *  with a longer prompt's card is priced on the card this call's own prompt
+ *  (input + cache read + cache write) falls on (FOL-604). The tokens of
+ *  several calls added together must not be priced here with the card
+ *  still on: pass `priceForPrompt(price, 0)` for those. */
+export function costOf(t: UsageTokens, rate: ModelPrice): number {
+  const price = rate.over ? priceForPrompt(rate, t.input + t.cacheRead + t.cacheWrite) : rate;
   const per = (n: number, perM: number) => (n * perM) / 1_000_000;
   return (
     per(t.input, price.inputPerMTok) +
@@ -637,7 +685,21 @@ export function costOf(t: UsageTokens, price: ModelPrice): number {
  *  many times over (Codex review, FOL-208). */
 export const WALLET_BOUND_EXTRA_TOKENS = 8192;
 
-export function estimateOf(bodyBytes: number, maxTokens: number | null, price: ModelPrice, mediaTokens = 0, capInput = true): number {
+/** The most prompt tokens a body can be, for choosing the rate card a hold
+ *  is at: every byte a token, the media read into text, and the tokens a
+ *  provider adds for tools. Images and documents are bounded by admitCall
+ *  (WALLET_BOUND_IMAGE_TOKENS, WALLET_BOUND_DOCUMENT_TOKENS) and passed in
+ *  `mediaTokens`. */
+export function promptBoundOf(bodyBytes: number, mediaTokens = 0): number {
+  return bodyBytes + mediaTokens + WALLET_BOUND_EXTRA_TOKENS;
+}
+
+/** `promptBound`: an upper bound on the prompt's tokens, which picks the
+ *  rate card of a model that has two (FOL-604); by default the body's own
+ *  (promptBoundOf), never this estimate's token-per-3-bytes guess, which a
+ *  long Persian or CJK prompt can pass. */
+export function estimateOf(bodyBytes: number, maxTokens: number | null, rate: ModelPrice, mediaTokens = 0, capInput = true, promptBound = promptBoundOf(bodyBytes, mediaTokens)): number {
+  const price = rate.over ? priceForHold(rate, promptBound) : rate;
   const input = (capInput ? Math.min(Math.ceil(bodyBytes / 3), 1_000_000) : Math.ceil(bodyBytes / 3)) + mediaTokens;
   const dearestIn = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0, price.cacheReadPerMTok ?? 0);
   const output = Math.min(maxTokens ?? price.maxOutputTokens, price.maxOutputTokens);
@@ -1218,11 +1280,15 @@ export async function admitCall(
   const price = modelPrice as ModelPrice;
   // What a list amount is charged at: a tool's price is what it costs.
   const chargeOf = (usd: number) => (fixed ? usd : billing().modelChargeOf?.(usd) ?? usd);
-  const estimate = fixed ? fixed.usd : estimateOf(read.body.byteLength, read.maxTokens, price, read.mediaTokens);
+  // The rate card a two-card model is held at comes from the call's true
+  // prompt bound: every byte a token, each image and a document at their
+  // own bounds (FOL-604) — the card is never chosen on a guess.
+  const promptBound = fixed ? 0 : read.inline?.documents ? WALLET_BOUND_DOCUMENT_TOKENS : promptBoundOf(read.body.byteLength, read.mediaTokens + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS);
+  const estimate = fixed ? fixed.usd : estimateOf(read.body.byteLength, read.maxTokens, price, read.mediaTokens, true, promptBound);
   // A call an account key's wallet budget pays is held at a true upper
   // bound — every input byte a token — so a close can never take the key
   // past what its owner allowed (Codex review, FOL-208).
-  const trueBound = fixed ? fixed.usd : read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false);
+  const trueBound = fixed ? fixed.usd : read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false, promptBound) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false, promptBound);
   const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had

@@ -595,6 +595,8 @@ export interface CatalogModel {
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
   cacheWritePerMTok: number | null;
+  /** A longer prompt's prices, where the model has them (FOL-604). */
+  over?: CustomerModelPrice["over"];
   /** On the account's cloud steps (a subscriber's Claude goes on its logins). */
   available: boolean;
   covered: boolean;
@@ -642,6 +644,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       outputPerMTok: p.outputPerMTok,
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
+      ...(p.over ? { over: p.over } : {}),
       available: ready.has(p.provider),
       covered: covers[i] ?? false,
       api: { available: apiReady.has(p.provider), covered: apiCovers[i] ?? false },

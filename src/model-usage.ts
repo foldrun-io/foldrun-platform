@@ -705,24 +705,43 @@ export interface PendingCovered {
   estimated: boolean;
   tokens: UsageTokens;
   costUsd: number;
+  /** The longest one call's prompt (input + cache read + cache write) in
+   *  the group: what picks a per-call prompt card for the sum (FOL-604). */
+  maxPrompt?: number;
 }
-export async function pendingCovered(tenant: string): Promise<PendingCovered[]> {
+/** `lines`: the prompt lengths where a price list's card changes (Claude
+ *  Haiku 5.5's 100,000). Calls are grouped by which side of each line their
+ *  own prompt falls on, so a group's calls all share one card and its
+ *  longest prompt names it (FOL-604, Codex): never a long call and a short
+ *  one priced together. Every line counts: one left out could put a long
+ *  call and a short one in one group (Codex). */
+export async function pendingCovered(tenant: string, lines: readonly number[] = []): Promise<PendingCovered[]> {
+  const cut = [...new Set(lines.filter((l) => Number.isInteger(l) && l > 0))].sort((a, b) => a - b);
+  const promptOf = (u: { input: number; cacheRead: number; cacheWrite: number }) => u.input + u.cacheRead + u.cacheWrite;
   if (databaseEnabled()) {
+    const prompt = sql`(coalesce(input_tokens, 0) + coalesce(cache_read_tokens, 0) + coalesce(cache_write_tokens, 0))`;
+    const band = cut.length ? sql.join(cut.map((l) => sql`(${prompt} > ${l})::int`), sql` + `) : sql`0`;
     const res = await ormRequired().execute(sql`
-      SELECT provider, model, (status IN ('open', 'estimated')) AS estimated,
+      SELECT provider, model, estimated,
         coalesce(sum(input_tokens), 0)::float8 AS input, coalesce(sum(output_tokens), 0)::float8 AS output,
         coalesce(sum(cache_read_tokens), 0)::float8 AS cache_read, coalesce(sum(cache_write_tokens), 0)::float8 AS cache_write,
-        coalesce(sum(cost_usd), 0)::float8 AS cost
-      FROM model_usage
-      WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
-        AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
-      GROUP BY provider, model, (status IN ('open', 'estimated'))`);
-    return (res.rows as { provider: string; model: string; estimated: boolean; input: number; output: number; cache_read: number; cache_write: number; cost: number }[]).map((r) => ({
+        coalesce(sum(cost_usd), 0)::float8 AS cost,
+        coalesce(max(prompt), 0)::float8 AS max_prompt
+      FROM (
+        SELECT provider, model, (status IN ('open', 'estimated')) AS estimated, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
+          ${prompt} AS prompt, ${band} AS band
+        FROM model_usage
+        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
+          AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
+      ) u
+      GROUP BY provider, model, estimated, band`);
+    return (res.rows as { provider: string; model: string; estimated: boolean; input: number; output: number; cache_read: number; cache_write: number; cost: number; max_prompt: number }[]).map((r) => ({
       provider: r.provider,
       model: r.model,
       estimated: r.estimated === true,
       tokens: { input: Number(r.input), output: Number(r.output), cacheRead: Number(r.cache_read), cacheWrite: Number(r.cache_write) },
       costUsd: Number(r.cost),
+      maxPrompt: Number(r.max_prompt),
     }));
   }
   const dayAgo = Date.now() - 86_400_000;
@@ -731,8 +750,10 @@ export async function pendingCovered(tenant: string): Promise<PendingCovered[]> 
     if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt) continue;
     if (x.settledKey !== null && Date.parse(x.settledAt ?? x.createdAt) <= dayAgo) continue;
     const estimated = x.status === "open" || x.status === "estimated";
-    const k = `${x.provider}\u0000${x.model}\u0000${estimated}`;
-    const g = out.get(k) ?? { provider: x.provider, model: x.model, estimated, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 };
+    const band = cut.filter((l) => promptOf(x.tokens) > l).length;
+    const k = `${x.provider}\u0000${x.model}\u0000${estimated}\u0000${band}`;
+    const g = out.get(k) ?? { provider: x.provider, model: x.model, estimated, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0, maxPrompt: 0 };
+    g.maxPrompt = Math.max(g.maxPrompt ?? 0, promptOf(x.tokens));
     g.tokens = { input: g.tokens.input + x.tokens.input, output: g.tokens.output + x.tokens.output, cacheRead: g.tokens.cacheRead + x.tokens.cacheRead, cacheWrite: g.tokens.cacheWrite + x.tokens.cacheWrite };
     g.costUsd += x.costUsd;
     out.set(k, g);
