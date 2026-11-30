@@ -425,6 +425,10 @@ test("only the three routes are served; an unpriced model and a bad key are refu
     assert.equal(bad.status, 401);
     const unpriced = await call(url, { "x-api-key": "mda_good" }, "claude-unknown");
     assert.equal(unpriced.status, 402);
+    // Not a money problem: the answer leads with picking a model (FOL-591).
+    const said = JSON.parse(await unpriced.text()).error;
+    assert.equal(said.foldrun?.code, "model_unavailable");
+    assert.match(said.message, /^Pick a model foldrun offers .*claude-unknown is not offered/);
     assert.equal(up.seen.length, 0, "none of it reached the provider");
     const ok = await fetch(`${url}/healthz`);
     assert.equal(ok.status, 200);
@@ -624,6 +628,15 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
       assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.equal(up.seen.length, 0);
+    });
+    await withDoor({}, table, async ({ url, up }) => {
+      // A model not on the price list is said alone, not blamed on a wallet that has money (FOL-591).
+      const r = await call(url, { "x-api-key": "mda_login" }, "claude-unknown");
+      assert.equal(r.status, 402);
+      const text = await r.text();
+      assert.match(text, /claude-unknown is not offered/);
+      assert.doesNotMatch(text, /wallet cannot pay/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({ noKey: true }, table, async ({ url, up }) => {

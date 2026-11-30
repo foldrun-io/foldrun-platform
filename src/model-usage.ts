@@ -85,6 +85,10 @@ export interface OpenCall {
   /** The margin in force now (what a dollar of the price list is charged
    *  as), kept on the row so a later margin change re-prices nothing. */
   margin?: number;
+  /** The margin in force now, for rows from before margins were kept (null
+   *  margin) when a missing counter is filled: never this call's own, which
+   *  is 1 for a covered call or a tool (FOL-590, Codex review). */
+  legacyMargin?: number;
   /** A plan the account bought stands behind this call (billing().planCover). */
   covered?: boolean;
   /** The job's own limits (a gateway key's), in dollars CHARGED: held on
@@ -235,7 +239,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       if (got === "ok") return { ok: true as const, id };
       if (typeof got !== "string") return got;
       if (round >= 3) return { ok: false, spentUsd: 0, capUsd, reason: "foldrun's models: this account's spend is being recounted — try the call again in a moment" };
-      await fillCounters(call.tenant, scopes.map((sc) => sc.scope), day, job, margin);
+      await fillCounters(call.tenant, scopes.map((sc) => sc.scope), day, job, call.legacyMargin ?? margin);
     }
   }
   return fileLocked(() => {
@@ -244,7 +248,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     if (capUsd > 0 && spent + row.costUsd > capUsd) return refuse(spent);
     if (call.jobLimits && row.job) {
       const mine = rows.filter((x) => x.tenant === call.tenant && x.job === row.job);
-      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.margin ?? 1);
+      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.legacyMargin ?? call.margin ?? 1);
       const refused = jobRefusal(
         mine.reduce((n, x) => n + charged(x), 0),
         mine.filter((x) => x.day === day).reduce((n, x) => n + charged(x), 0),
@@ -253,7 +257,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       if (refused) return refused;
     }
     if (custCap !== null) {
-      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.margin ?? 1);
+      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.legacyMargin ?? call.margin ?? 1);
       const today = rows.filter((x) => x.tenant === call.tenant && x.customer === call.customer && x.day === day).reduce((n, x) => n + charged(x), 0);
       if (today + heldCharge > custCap) return customerFull(today, custCap);
       row.margin = call.margin ?? 1;

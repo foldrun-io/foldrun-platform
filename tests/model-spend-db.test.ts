@@ -99,6 +99,20 @@ test("a counter made part-way through a day starts from the rows already there",
   assert.equal(await counter(`job:gateway:kseed`), 0.75 + 1.5 + 3);
 });
 
+test("a covered call (margin 1) that fills a missing key counter values rows with no margin at the live margin, not at its own (FOL-590, Codex)", opts, async () => {
+  const { usage, tenant, counter, ormRequired, sql } = await setup();
+  const day = usage.dayOf(new Date());
+  // One row from before margins were kept, on the key's wallet.
+  await ormRequired().execute(sql`
+    INSERT INTO model_usage (id, tenant, day, kind, job, provider, model, cost_usd, status, price_version, margin)
+    VALUES (${"mu_legacy_" + tenant}, ${tenant}, ${day}, 'coding', 'gateway:klegacy', 'anthropic', 'claude-x', 1, 'closed', 1, NULL)`);
+  const r = await usage.reserveCall({ tenant, kind: "coding", job: "gateway:klegacy", provider: "anthropic", model: "claude-x", estimateUsd: 0.5, priceVersion: 1, margin: 1, legacyMargin: 1.2, covered: true, jobLimits: { capUsd: null, dailyUsd: null } }, 0);
+  assert.ok(r.ok);
+  // 1 x 1.2 (the old row, at the live margin, as spentByJob reads it) + 0.5 x 1 (the covered hold, at list).
+  assert.equal(await counter("job:gateway:klegacy"), 1.7);
+  assert.equal(await usage.spentByJob(tenant, "gateway:klegacy", undefined, 1.2), 1.7, "the usage line and the counter agree");
+});
+
 test("a call that closes after its row was settled leaves the counter at the hold", opts, async () => {
   const { usage, tenant, counter } = await setup();
   const day = usage.dayOf(new Date());
