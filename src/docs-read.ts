@@ -273,8 +273,11 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
     const text = docs[`${slug}.md`]!;
     const sections = docSections().filter((x) => x.doc === slug);
     const source = `Source: ${pageUrl(slug)}`;
-    if (asPage[2] !== undefined) {
-      const want = asPage[2].trim().toLowerCase().replace(/^#+\s*/, "");
+    const wantOf = (raw: string) => raw.trim().toLowerCase().replace(/^#+\s*/, "");
+    // The page's own title's id (the H1 on docs.foldrun.io) is the page itself (Codex).
+    const part = asPage[2] !== undefined && wantOf(asPage[2]) && wantOf(asPage[2]) === siteAnchor(titleOf(slug)) ? undefined : asPage[2];
+    if (part !== undefined) {
+      const want = wantOf(part);
       const ids = siteIds(titleOf(slug), sections.map((x) => x.heading));
       // The site's own id first, across the whole page, so an earlier heading's looser match never shadows it (Codex);
       // then the heading's words, the dashboard's anchor, and last a part of a heading.

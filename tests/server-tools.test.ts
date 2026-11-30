@@ -2565,6 +2565,8 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     assert.ok("result" in rule && /A key in a file\./.test(rule.result.text));
     const second = read("checks#example-1");
     assert.ok("result" in second && /second one/.test(second.result.text) && !/first/.test(second.result.text), "the repeated heading by its -1 id");
+    const whole = read("checks#checks");
+    assert.ok("result" in whole && /second one/.test(whole.result.text) && /A key in a file/.test(whole.result.text), "the title's id is the page");
     const hyph = read("checks#v1-0");
     assert.ok("result" in hyph && /the hyphened one/.test(hyph.result.text), "the site's id wins over an earlier heading's looser match");
     const firstHit = read("first");
