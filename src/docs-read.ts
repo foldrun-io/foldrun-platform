@@ -256,12 +256,12 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   const pages = Object.keys(docs).map((f) => f.replace(/\.md$/, "")).sort();
   const titleOf = (slug: string) => /^# (.+)$/m.exec(docs[`${slug}.md`] ?? "")?.[1]?.trim() ?? slug;
   // A page's link to another page (`[x](runs#test-runs)`) made whole, as docs.foldrun.io makes it: read against the
-  // source address it would land on a page that is not there (Codex).
-  const pageSet = new Set(Object.keys(docs).map((f) => f.replace(/\.md$/, "")));
+  // source address it would land on a page that is not there (Codex). Every page of the site, not only those bundled
+  // here (environment is on the site, not in this set).
   // A link within the page (`[x](#beta)`) gets its own page's address, since a search answer mixes pages (Codex).
   const linked = (text: string, from: string) =>
     text
-      .replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all))
+      .replace(/\]\(\/?([a-z0-9][a-z0-9-]*)(?:\.md|\/)?(#[^)\s]*)?\)/gi, (_all, page: string, hash?: string) => `](${pageUrl(page.toLowerCase())}${hash ?? ""})`)
       .replace(/\]\((#[^)\s]+)\)/g, (_all, hash: string) => `](${pageUrl(from)}${hash})`);
   // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
   const done = (text: string, cut = false) => {
