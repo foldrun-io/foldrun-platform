@@ -865,6 +865,8 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     }
     try {
       const body = b.count > 1 ? `${b.body}\n\n(${b.count} events collapsed by debounce: ${flow.debounce}s)` : b.body;
+      // FOL-595: unattributed — a burst merges events from any number of
+      // causes, so it is nobody's to pay for (trigger-gate.ts).
       await enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, b.tag, body), flow.name, flow.model, ["debounced"]);
       stamp("started", b.count > 1 ? `${b.count} events collapsed by debounce:` : "");
       opsLog("info", "scheduler.queued", { tenant: b.tenant, workspace: b.workspace, flow: b.flow, kind: "debounced", count: b.count });

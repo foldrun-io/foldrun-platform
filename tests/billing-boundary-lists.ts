@@ -81,6 +81,7 @@ export const BILLING_TESTS = new Set([
   "flags-admin.test.ts",
   "status-admin.test.ts",
   "operator-audit.test.ts",
+  "payer-billing.test.ts",
   "settings-admin.test.ts",
   "schema-hosted.test.ts",
 ]);

@@ -125,6 +125,10 @@ export const ledger = pgTable(
      *  ledger.ts `entryBucket` derives those from kind and reason (7 Nov
      *  2026, FOL-125). */
     bucket: text("bucket"),
+    /** FOL-595: the member who pays for this line — their user id (never an
+     *  email). NULL: unattributed (automation, a key not minted for a
+     *  person, a line with no member such as a top-up, rows from before). */
+    payer: text("payer"),
   },
   (t) => [
     check("ledger_kind_check", sql`${t.kind} IN ('topup','run','adjustment','grant','expire')`),
@@ -208,6 +212,9 @@ export const reservations = pgTable(
     runId: text("run_id"),
     usd: numeric("usd", { precision: 14, scale: 6 }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    /** FOL-595: the member the run is admitted for (a user id); NULL for
+     *  unattributed work. Recorded only, nothing reads it yet. */
+    payer: text("payer"),
   },
   (t) => [
     uniqueIndex("reservations_run_idx").on(t.runId).where(sql`${t.runId} IS NOT NULL`),
@@ -1072,6 +1079,11 @@ export const modelUsage = pgTable(
     // the hold is above it (an account key's wallet bound, FOL-208), so a
     // call left open is settled at its estimate, never at the bound.
     estimateUsd: numeric("estimate_usd", { precision: 14, scale: 6 }),
+    /** FOL-595: the member who pays for the call — their user id (a run's
+     *  payer, or the person behind a `foldrun login` key). NULL:
+     *  unattributed (automation, a key not minted for a person, rows from
+     *  before). Not `payer_reason`, which says plan or wallet. */
+    payer: text("payer"),
   },
   (t) => [
     index("model_usage_tenant_day_idx").on(t.tenant, t.day),

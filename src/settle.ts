@@ -51,7 +51,8 @@ const chargeRun: Charge = (tenant, workspace, runId, run) =>
     // it cost it on is the half that decides anything. Stamped on the line,
     // so it survives the run record being pruned. At the prices the run
     // was admitted under, when it was stamped with them.
-    { flow: run.flow, steps: run.steps, pricing: run.pricing ?? null },
+    // And who pays (FOL-595): the member the run was admitted for.
+    { flow: run.flow, steps: run.steps, pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
   );
 
 /** Short, so a worker slot is not held for long over a database that is

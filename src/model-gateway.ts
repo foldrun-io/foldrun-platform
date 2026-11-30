@@ -919,6 +919,11 @@ export interface CallWho {
   /** FOL-168: the end customer the call is for — its row says so, and its
    *  daily limit on foldrun's models (customers.ts) is held with the rest. */
   customer?: string | null;
+  /** FOL-595: the member who pays for the call (a user id): the run's
+   *  payer, or the person behind a `foldrun login` key. Null or absent:
+   *  unattributed. Written on the model_usage row (tool calls too, through
+   *  holdToolCall); it changes nothing about what is admitted. */
+  payer?: string | null;
   /** False: never on the plan's allowance — a login key past its share
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
@@ -1257,6 +1262,7 @@ export async function admitCall(
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
+        ...(who.payer ? { payer: who.payer } : {}),
       },
       standing.dailyUsd,
     );

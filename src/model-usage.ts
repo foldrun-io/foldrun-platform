@@ -70,6 +70,9 @@ export interface ModelUsageRow {
   payerReason?: string | null;
   /** Billed at this, not the hold, if it closes with no usage (schema.ts estimateUsd). */
   estimateUsd?: number | null;
+  /** FOL-595: the member who pays for the call (a user id); absent or
+   *  null: unattributed. Not payerReason (plan or wallet). */
+  payer?: string | null;
 }
 
 export interface OpenCall {
@@ -106,6 +109,10 @@ export interface OpenCall {
    *  counter in the same transaction, null for none. */
   customer?: string | null;
   customerDailyUsd?: number | null;
+  /** FOL-595: the member who pays (a user id) — a run's payer, or the
+   *  person behind a `foldrun login` key; null: unattributed. Recorded on
+   *  the row; it changes nothing about what is held or refused. */
+  payer?: string | null;
 }
 
 export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
@@ -142,6 +149,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ...(call.covered ? { covered: true } : {}),
     ...(call.payerReason ? { payerReason: call.payerReason } : {}),
     ...(billingEstimate !== null ? { estimateUsd: billingEstimate } : {}),
+    ...(call.payer ? { payer: call.payer } : {}),
   };
   // What this call is held at, charged.
   const heldCharge = row.costUsd * (call.margin ?? 1);
@@ -234,6 +242,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(call.covered ? { covered: true, coveredCountedAt: null } : {}),
           ...(call.payerReason ? { payerReason: call.payerReason } : {}),
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
+          ...(call.payer ? { payer: call.payer } : {}),
         }),
       );
       if (got === "ok") return { ok: true as const, id };
@@ -912,6 +921,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     margin: r.margin === null || r.margin === undefined ? null : Number(r.margin),
     ...(r.covered ? { covered: true } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
+    ...(r.payer ? { payer: r.payer } : {}),
   };
 }
 
