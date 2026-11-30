@@ -1472,6 +1472,16 @@ export const runRecords = pgTable(
     index("run_records_context_idx")
       .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
       .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
+    // A conversation's checkpoint lookup (records-pg conversationWindow.checkpoint):
+    // only runs whose summary says `checkpoint`, newest first.
+    index("run_records_checkpoint_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
+      .where(sql`(${t.summary} ->> 'checkpoint') = 'true'`),
+    // The turns a checkpoint does not cover (conversationWindow.turns): a range of
+    // finished_at within one conversation, so the count reads the uncovered turns only.
+    index("run_records_context_finished_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.finishedAt)
+      .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
     // FOL-168: an end customer's open runs (records-pg openRunsOfCustomer).
     index("run_records_customer_live_idx")
       .on(t.tenant, sql`(${t.summary} ->> 'customer')`)

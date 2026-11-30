@@ -972,6 +972,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   });
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = (req.url ?? "/").split("?")[0]!;
+  // A request that sends `foldrun-server-tools: none` is told so on every answer, whatever the route or error.
+  if (noServerTools(req)) res.setHeader("foldrun-server-tools", "none");
   if (pathname === "/healthz") {
     res.writeHead(200, { "content-type": "text/plain" });
     return void res.end("ok");
@@ -992,7 +994,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // Which server tools this gateway runs itself (FOL-313), on every answer of
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
-  if (known) res.setHeader("foldrun-server-tools", Object.keys(SERVER_TOOL_TYPES).join(","));
+  // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
+  if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : Object.keys(SERVER_TOOL_TYPES).join(","));
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review and POST /v1/docs`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
@@ -1500,8 +1503,17 @@ export async function callSecondModel(
   }
 }
 
+/** The request asked that no server tool run (`foldrun-server-tools: none`): an idle
+ *  compaction of a client's own conversation must never spend on a search. */
+function noServerTools(req: http.IncomingMessage): boolean {
+  const h = req.headers["foldrun-server-tools"];
+  return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
+}
+
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[]): Promise<void> {
   let gone = false;
+  const none = noServerTools(req);
+  if (none) res.setHeader("foldrun-server-tools", "none");
   const rounds = new Set<CaptureResponse>();
   // Ends a search or fetch in flight, and the ones not started, when the
   // caller leaves (Codex review, 25 Nov 2026).
@@ -1613,7 +1625,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
         });
       },
       isGone,
-    }, { signal: abort.signal });
+    }, { signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
     (keep as ReturnType<typeof sseKeepAlive> | null)?.stop();
     if (!res.writableEnded) res.end();
     return log(done.ran, done.vias, true);
@@ -1625,7 +1637,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
   };
-  const done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal });
+  const done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
   if (Buffer.isBuffer(done.body)) {

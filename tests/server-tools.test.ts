@@ -850,6 +850,63 @@ test("every /v1/messages and /v1/models answer names the server tools this gatew
   }
 });
 
+test("no server tools asked, streaming: the call passes through as the model's own tool_use; nothing runs, no result block", async () => {
+  const round = sse([
+    ["message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 10, output_tokens: 1 } } }],
+    ["content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "web_search", input: {} } }],
+    ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: '{"query":"a"}' } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }],
+    ["message_stop", {}],
+  ]);
+  const body = { model: "m", max_tokens: 100, stream: true, tools: [SEARCH], messages: [{ role: "user", content: "a?" }] };
+  const log: string[] = [];
+  let calls = 0;
+  let out = "";
+  const done = await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => (calls++, { status: 200, headers: {}, chunks: chunked(round) }), fakeRunners(log), { start() {}, write: (t) => void (out += t) }, { noServerTools: true });
+  assert.deepEqual(log, []);
+  assert.equal(calls, 1);
+  assert.equal(done.ran.search, 0);
+  assert.doesNotMatch(out, /"type":"server_tool_use"|web_search_tool_result/);
+  assert.match(out, /"stop_reason":"tool_use"/);
+});
+
+test("foldrun-server-tools: none — the header is echoed on every answer, a refusal too; without it the full list", async () => {
+  const d = await door.startGatewayDoor(0);
+  try {
+    for (const [method, p] of [["GET", "/v1/models"], ["POST", "/v1/messages"], ["POST", "/v1/messages/count_tokens"], ["GET", "/v1/usage"], ["POST", "/v1/transcribe"], ["POST", "/v1/browse"], ["POST", "/v1/review"], ["POST", "/v1/docs"], ["GET", "/v1/nothing-here"], ["POST", "/v1/foldrun/browse"], ["GET", "/healthz"]] as const) {
+      const r = await fetch(`http://127.0.0.1:${d.port}${p}`, { method, headers: { "foldrun-server-tools": "none" }, ...(method === "POST" ? { body: "{}" } : {}) });
+      await r.text();
+      assert.equal(r.headers.get("foldrun-server-tools"), "none", `${method} ${p} (${r.status})`);
+    }
+    // every route, errors and 404s included, says it
+    const plain = await fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", body: "{}" });
+    await plain.text();
+    assert.match(plain.headers.get("foldrun-server-tools")!, /^web_search_20250305,/, "unchanged without the header");
+  } finally {
+    await d.close();
+  }
+});
+
+test("no server tools asked: a call the model makes is not run, not charged, and the response ends as it stands (plain and streaming)", async () => {
+  const body = { model: "m", max_tokens: 100, tools: [SEARCH], messages: [{ role: "user", content: "a?" }] };
+  const asked = [reply([{ type: "text", text: "Looking." }, { type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "a" } }], "tool_use")];
+  const log: string[] = [];
+  const sent: Json[] = [];
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), asked.shift()!), fakeRunners(log), { noServerTools: true });
+  const m = r.body as Json;
+  assert.deepEqual(log, [], "the tool did not run");
+  assert.equal(sent.length, 1, "no round after it");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
+  assert.equal(m.stop_reason, "tool_use");
+  // the same request without the flag runs it
+  const again = [reply([{ type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "a" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
+  const log2: string[] = [];
+  await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => again.shift()!, fakeRunners(log2));
+  assert.deepEqual(log2, ["search:a"]);
+});
+
 const REVIEW_T = { type: "foldrun_review_20261127", name: "foldrun_review" };
 
 // ------------------------------------------------------------ foldrun_debate: a second model of another provider (FOL-416)
