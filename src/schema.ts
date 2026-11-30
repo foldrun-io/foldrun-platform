@@ -1053,6 +1053,11 @@ export const modelUsage = pgTable(
      *  claim whose line never landed counts its window from — not the
      *  call's own age, since a backlog is claimed late (0035). */
     settledAt: timestamp("settled_at", { withTimezone: true }),
+    /** The call's last sign of life: set while its reply is still coming
+     *  in (touchCall). The sweep ages an open call from here, not from
+     *  its start, so a long stream is not charged as a lost one (FOL-592).
+     *  Null: no sign yet, aged from created_at. */
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
     /** The margin in force when the call was held (10 Nov 2026): it is
      *  charged at cost_usd × margin, so a margin changed later does not
      *  re-price it — not in the ledger, not against a gateway key's limits.
