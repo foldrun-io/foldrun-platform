@@ -1702,7 +1702,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if ("refuse" in admitted) {
       // Extra usage on, and the wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
-      const message = limit ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
+      // A model not for sale is not the wallet's fault: said alone (FOL-591).
+      const message = limit && admitted.refuse.code !== "model_unavailable" ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
       return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, {}, admitted.refuse.code);
     }
     metered = "metered" in admitted ? admitted.call : null;
@@ -1837,7 +1838,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       route.path,
       customerBody,
     );
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || admitted.refuse.code === "model_unavailable" ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
     metered = "metered" in admitted ? admitted.call : null;

@@ -376,7 +376,7 @@ test("the key put anywhere but the auth header, a route off the list, or an unpr
     assert.equal(inUrl.status, 403);
     const unpriced = await anthropicCall(url, "claude-free-lunch");
     assert.equal(unpriced.status, 402);
-    assert.match(await unpriced.text(), /no price/);
+    assert.match(await unpriced.text(), /not offered/);
     assert.equal(up.seen.length, 0, "nothing reached the provider");
     assert.equal((await usage.callsOfRun("acme", "run-1")).length, 0, "and nothing was held");
   });
@@ -888,13 +888,13 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({
-    price: () => PRICE,
+    price: opts.price ?? (() => PRICE),
     balance: async () => opts.balance,
     runSpend: async () => opts.spent ?? 0,
     finishGraceUsd: () => opts.grace ?? 1,
@@ -987,6 +987,70 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
   await atBalance({ balance: 0, cover: { kind: "wallet" } }, async () => {
     assert.ok("refuse" in (await call(run)));
   });
+});
+
+test("a plan's call for a model the price list does not name says model_unavailable, never a money refusal that sends the person to their plan and wallet (FOL-591)", async () => {
+  // Amir's Pro key, 29-30 Nov: Claude Code's claude-sonnet-5 calls were
+  // refused 402 "check your plan and wallet" while the plan had room.
+  await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" }, price: (_p, m) => (m === "claude-x" ? PRICE : null) }, async () => {
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const body = Buffer.from(JSON.stringify({ model: "claude-sonnet-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }));
+    const out = await gw.admitCall(coding, "anthropic", "POST", "/v1/messages", body);
+    assert.ok("refuse" in out, "refused: no price, nothing sold");
+    assert.equal(out.refuse.status, 402, "the status callers branch on is kept");
+    assert.equal(out.refuse.code, "model_unavailable");
+    assert.match(out.refuse.message, /claude-sonnet-5 is not offered on anthropic/);
+    assert.equal((await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.model === "claude-sonnet-5").length, 0, "nothing held");
+    // A priced model on the same plan passes.
+    assert.ok("metered" in (await call(coding)));
+  });
+});
+
+test("a call the plan stands behind is held at the price list, margin 1; one the wallet pays keeps the console's margin (FOL-590)", async (t) => {
+  const { billing } = await import("../src/billing.ts");
+  if (!billing().modelChargeOf) return t.skip("the public edition has no margin");
+  const prev = process.env.FOLDRUN_MARGIN;
+  process.env.FOLDRUN_MARGIN = "1.2";
+  try {
+    if (gw.chargeMargin() !== 1.2) return t.skip("the margin is not read from FOLDRUN_MARGIN here");
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const rows = async () => (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.job === "gateway:k1");
+    // Covered (Amir's Pro key, 29 Nov): the row said margin 1.2, so the
+    // status line showed list x 1.2 while the plan weighed list.
+    await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" } }, async () => {
+      assert.ok("metered" in (await call(coding)));
+      const r = (await rows()).at(-1)!;
+      assert.equal(r.covered, true);
+      assert.equal(r.margin, 1, "held at the price list");
+      // The usage line reads finished calls (FOL-588): nothing while open, the list cost once closed.
+      assert.equal(await usage.spentByJob("acme", "gateway:k1", undefined, gw.chargeMargin(), { finished: true }), 0);
+      await usage.closeCall(r.id, { tokens: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.004 });
+      assert.equal(await usage.spentByJob("acme", "gateway:k1", undefined, gw.chargeMargin(), { finished: true }), 0.004, "the key's usage reads list price");
+    });
+    // A run finishing on the plan past its allowance is the plan's too.
+    await atBalance({ balance: 0, spent: 7, grace: 1, cover: { kind: "refused", message: "x" } }, async () => {
+      assert.ok("metered" in (await call({ tenant: "acme", kind: "run", runId: "r9" })));
+      const r = (await usage.callsOfRun("acme", "r9")).at(-1)!;
+      assert.equal(r.covered, true);
+      assert.equal(r.margin, 1);
+    });
+    // Wallet-paid (extra usage on): the console's margin, as before.
+    await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
+      assert.ok("metered" in (await call(coding)));
+      const r = (await rows()).at(-1)!;
+      assert.notEqual(r.covered, true);
+      assert.equal(r.margin, 1.2, "the wallet pays the margin");
+    });
+    // No plan at all: the wallet, at the margin.
+    await atBalance({ balance: 5, cover: null }, async () => {
+      assert.ok("metered" in (await call({ tenant: "acme", kind: "assistant", job: "a1" })));
+      const r = (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((x) => x.job === "a1").at(-1)!;
+      assert.equal(r.margin, 1.2);
+    });
+  } finally {
+    if (prev === undefined) delete process.env.FOLDRUN_MARGIN;
+    else process.env.FOLDRUN_MARGIN = prev;
+  }
 });
 
 test("a coding agent's calls through a gateway key stand on the plan like a run's; a plan that cannot be read is a 503, never the wallet", async () => {

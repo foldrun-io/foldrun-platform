@@ -1174,7 +1174,13 @@ export async function admitCall(
   const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), (model) => deps.price(provider, model)?.maxOutputTokens ?? null);
   if ("status" in read) return { refuse: read };
   const modelPrice = fixed ? null : deps.price(provider, read.model);
-  if (!fixed && !modelPrice) return { refuse: { status: 402, message: `foldrun's models: ${read.model} has no price on ${provider} — pick another model, or use your own key` } };
+  // A model the console's price list does not name is not for sale. Its
+  // code says so, so the answer leads with "pick a model foldrun offers",
+  // not "check your plan and wallet" (FOL-591: Claude Code's Sonnet 5 calls
+  // on a Pro key with room read as a money problem). The status stays 402:
+  // the runner's second supply, the review route's unsent claim and older
+  // callers branch on it (Codex review).
+  if (!fixed && !modelPrice) return { refuse: { status: 402, message: `foldrun's models: ${read.model} is not offered on ${provider} — pick a model on the price list`, code: "model_unavailable" } };
   const bad = modelPrice ? priceProblem(p, modelPrice) : null;
   if (bad) return { refuse: { status: 402, message: `foldrun's models: ${read.model} on ${provider} cannot be used yet (${bad})` } };
   // Narrowed for the model path below; a tool call never reads it.
@@ -1213,10 +1219,14 @@ export async function admitCall(
   // usage on, or the wallet because no plan stands behind this call.
   const reasonOf = (covered: boolean, finishingRun: boolean, again: PlanCover | null): string =>
     covered ? (finishingRun ? "plan-finishing" : "plan") : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
+  // A call a plan stands behind is held at the price list (margin 1): the
+  // allowance weighs list prices (FOL-578) and the wallet pays nothing for
+  // it, so the key's usage line and its limits read what the plan counts.
+  // Only what the wallet pays carries the console's margin (FOL-590).
   const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed ? 1 : chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
