@@ -1352,6 +1352,10 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const chunks = (async function* () {
       yield* cap.out as AsyncIterable<Buffer>;
       await served;
+      // What the door saw of this round is on the capture, not on the caller's response that watchCall reads
+      // (FOL-581): the caller's request is the first round's; the last round's reply is what the caller got.
+      const seen = observed.get(cap);
+      if (seen) { const o = observe(res); if (o.request === undefined) o.request = seen.request; o.tap = seen.tap; o.provider = seen.provider; o.model = seen.model; }
     })();
     return { status: head.status, headers: head.headers, chunks, cancel };
   };

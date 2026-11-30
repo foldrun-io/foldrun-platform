@@ -3267,3 +3267,20 @@ test("a door call writes its row, and the trace keeps the tool input only while 
     setTraceCopy(tenant, null);
   });
 });
+
+test("a call that offers a server tool is counted on the caller's response too, not only on its rounds (FOL-581)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_srv");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_srv" },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((ok) => setTimeout(ok, 80));
+    const text = (await import("../src/gateway-observe.ts")).gatewayMetricsText().join("\n");
+    assert.match(text, /foldrun_gateway_tools_offered_total|foldrun_gateway_calls_total\{[^}]*client="claude-cli"/);
+  });
+});
