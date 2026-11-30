@@ -44,6 +44,7 @@ import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
+import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1120,7 +1121,9 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
       const ms = Date.now() - t0;
       recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? res.statusCode : 0, ms, shape });
       const who2 = clientOf(req.headers["user-agent"]);
-      recordGatewayCallRow({ tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? res.statusCode : 0, ms, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
+      const callId = crypto.randomUUID();
+      recordGatewayCallRow({ id: callId, tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? res.statusCode : 0, ms, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
+      if (seen.tap) { const st = seen.tap.toolInputs(); if (st.length) void recordTraceSteps(who.tenant, callId, who2.client, st); }
       opsLog("info", "gateway.call", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? res.statusCode : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
     }
     opsLog(outcome === "complete" || outcome === "refused" ? "info" : "warn", "gateway.call_end", {
@@ -2084,7 +2087,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
   res.writeHead(upstream.status, out);
   metered?.start(upstream.headers.get("content-type"));
-  const tap = pathname === "/v1/messages" ? new ReplyTap(upstream.headers.get("content-type")) : null;
+  const tap = pathname === "/v1/messages" ? new ReplyTap(upstream.headers.get("content-type"), traceActive(who.tenant)) : null;
   if (tap) { const o = observe(res); o.tap = tap; o.provider = String(provider); o.model = String(loggedModel ?? ""); }
   // A pooled login's reply is read for its usage (a message only), and the
   // pool is told what came back — once, whatever happens to the stream.

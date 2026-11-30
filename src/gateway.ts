@@ -24,6 +24,7 @@ import { boot } from "./boot.ts";
 import { databaseEnabled } from "./db.ts";
 import { gatewayMetricsText } from "./gateway-observe.ts";
 import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./gateway-calls.ts";
+import { pruneGatewayTrace } from "./gateway-trace.ts";
 import { startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
@@ -75,6 +76,7 @@ async function main(): Promise<void> {
     ready = true;
     setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS).unref();
     setInterval(() => void pruneGatewayCalls().catch(() => {}), 3_600_000).unref();
+    setInterval(() => void pruneGatewayTrace().catch(() => {}), 600_000).unref();
     opsLog("info", "gateway.ready", { port });
   } catch (err) {
     opsError("gateway.boot_failed", err);

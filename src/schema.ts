@@ -1918,3 +1918,29 @@ export const gatewayCalls = pgTable(
   },
   (t) => [index("gateway_calls_tenant_at_idx").on(t.tenant, t.at), index("gateway_calls_at_idx").on(t.at)],
 );
+
+/** An account's switched-on trace (FOL-581): while `until` is in the future the
+ *  gateway keeps, for this account's own calls, what the model asked its tools
+ *  to do (the tool name and its input, secrets masked, cut) — never a prompt,
+ *  a reply's text or a tool's result. The account's admin switches it on for a
+ *  few minutes; it expires by itself. */
+export const gatewayTrace = pgTable("gateway_trace", {
+  tenant: text("tenant").primaryKey(),
+  until: timestamp("until", { withTimezone: true }).notNull(),
+  startedBy: text("started_by"),
+});
+
+/** What a trace kept: one row per tool call the model made. Pruned after a day. */
+export const gatewayTraceSteps = pgTable(
+  "gateway_trace_steps",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().default(now()),
+    callId: text("call_id").notNull(),
+    client: text("client").notNull(),
+    tool: text("tool").notNull(),
+    input: text("input").notNull(),
+  },
+  (t) => [index("gateway_trace_steps_tenant_at_idx").on(t.tenant, t.at)],
+);

@@ -51,3 +51,23 @@ test("the door's request is bytes: tools and results are read from a Buffer too"
   assert.equal(shape.families.browser, 2);
   assert.doesNotMatch(JSON.stringify(shape), /SECRET|tabs_context/);
 });
+
+test("the trace keeps a tool's input only when it is asked to, and never the text", () => {
+  const sse = [
+    { type: "message_start", message: { usage: { input_tokens: 5, output_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "SECRET-REPLY-TEXT" } },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t1", name: "tabs_context_mcp" } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{\"createIf" } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "Empty\":true}" } },
+    { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 9 } },
+  ].map((e) => `event: x\ndata: ${JSON.stringify(e)}\n\n`).join("");
+  const off = new ReplyTap("text/event-stream"), on = new ReplyTap("text/event-stream", true);
+  for (const t of [off, on]) t.feed(Buffer.from(sse));
+  assert.deepEqual(off.toolInputs(), [], "off: nothing is kept");
+  assert.deepEqual(on.toolInputs(), [{ tool: "tabs_context_mcp", input: "{\"createIfEmpty\":true}" }]);
+  assert.doesNotMatch(JSON.stringify(on.toolInputs()), /SECRET-REPLY-TEXT/);
+  const json = new ReplyTap("application/json", true);
+  json.feed(Buffer.from(JSON.stringify({ content: [{ type: "text", text: "hi" }, { type: "tool_use", name: "Bash", input: { command: "ls" } }] })));
+  assert.deepEqual(json.toolInputs(), [{ tool: "Bash", input: "{\"command\":\"ls\"}" }]);
+});

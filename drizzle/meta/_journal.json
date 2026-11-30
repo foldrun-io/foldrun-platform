@@ -568,6 +568,13 @@
       "when": 1795985050091,
       "tag": "0080_gateway_calls",
       "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "7",
+      "when": 1796002672423,
+      "tag": "0081_gateway_trace",
+      "breakpoints": true
     }
   ]
 }

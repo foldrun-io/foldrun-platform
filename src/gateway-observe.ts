@@ -142,7 +142,19 @@ export class ReplyTap {
   private usage = { input_tokens: 0, output_tokens: 0 };
   static readonly MAX = 4 * 1024 * 1024;
   private seen = 0;
-  constructor(contentType: string | null) { this.sse = /text\/event-stream/i.test(contentType ?? ""); }
+  /** Tool inputs are kept only while the account's trace is on (gateway-trace.ts). */
+  private capture: boolean;
+  private inputs = new Map<number, { tool: string; json: string }>();
+  constructor(contentType: string | null, capture = false) { this.sse = /text\/event-stream/i.test(contentType ?? ""); this.capture = capture; }
+  /** What the model asked its tools to do, when the trace is on. */
+  toolInputs(): Array<{ tool: string; input: string }> {
+    if (!this.capture) return [];
+    if (!this.sse) {
+      let r: any; try { r = JSON.parse(this.json); } catch { return []; }
+      return arr(r?.content).filter((b) => b?.type === "tool_use").map((b) => ({ tool: String(b.name ?? ""), input: JSON.stringify(b.input ?? {}) }));
+    }
+    return [...this.inputs.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => ({ tool: v.tool, input: v.json || "{}" }));
+  }
   feed(chunk: Uint8Array): void {
     this.seen += chunk.byteLength;
     if (this.seen > ReplyTap.MAX && !this.sse) return;
@@ -161,7 +173,8 @@ export class ReplyTap {
     if (data.length > 200_000 && !data.includes('"tool_use"') && !data.includes("stop_reason")) return;
     let e: any; try { e = JSON.parse(data); } catch { return; }
     if (e?.type === "message_start") { this.usage.input_tokens = num(e.message?.usage?.input_tokens); this.usage.output_tokens = num(e.message?.usage?.output_tokens); }
-    else if (e?.type === "content_block_start" && e.content_block?.type === "tool_use") this.blocks.push({ type: "tool_use", name: String(e.content_block.name ?? "") });
+    else if (e?.type === "content_block_start" && e.content_block?.type === "tool_use") { this.blocks.push({ type: "tool_use", name: String(e.content_block.name ?? "") }); if (this.capture) this.inputs.set(num(e.index), { tool: String(e.content_block.name ?? ""), json: "" }); }
+    else if (this.capture && e?.type === "content_block_delta" && e.delta?.type === "input_json_delta") { const t = this.inputs.get(num(e.index)); if (t && t.json.length < 8000) t.json += String(e.delta.partial_json ?? ""); }
     else if (e?.type === "message_delta") { if (e.delta?.stop_reason) this.stop = e.delta.stop_reason; if (e.usage?.output_tokens !== undefined) this.usage.output_tokens = num(e.usage.output_tokens); }
   }
   result(): unknown {
