@@ -3243,7 +3243,12 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
 
 // With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
 test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async () => {
-  process.env.FOLDRUN_DATABASE_URL = process.env.FOLDRUN_TEST_DATABASE_URL;
+  // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
+  // with the password in it (CI's) otherwise left the driver none.
+  const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  if (u.password) process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
+  u.password = "";
+  process.env.FOLDRUN_DATABASE_URL = u.href;
   const { migrate } = await import("../src/db.ts");
   await migrate();
   const { flushGatewayCalls, recentGatewayCalls } = await import("../src/gateway-calls.ts");
