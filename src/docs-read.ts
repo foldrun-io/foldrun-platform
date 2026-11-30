@@ -255,10 +255,11 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   const cap = Math.max(0, Math.min(maxChars, input.tokens * 4));
   const pages = Object.keys(docs).map((f) => f.replace(/\.md$/, "")).sort();
   const titleOf = (slug: string) => /^# (.+)$/m.exec(docs[`${slug}.md`] ?? "")?.[1]?.trim() ?? slug;
-  const done = (text: string, cut = false) => ({
-    result: { library: FOLDRUN_LIBRARY, title: "foldrun docs", text: cutAt(text, cap), truncated: cut || text.length > cap },
-    via: "foldrun",
-  });
+  // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
+  const done = (text: string, cut = false) => {
+    const c = cutClean(text, cap);
+    return { result: { library: FOLDRUN_LIBRARY, title: "foldrun docs", text: c.text, truncated: cut || c.cut }, via: "foldrun" };
+  };
   const topic = input.topic?.trim() ?? "";
   if (!topic) {
     return done(
@@ -295,14 +296,16 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   const hits = searchDocs(topic, 6, Number.MAX_SAFE_INTEGER);
   if (!hits.length) return { error: "no_results" };
   let clipped = false;
-  const idOf = new Map<string, string>();
+  // Each hit's id by its place in docSections(), so of two same-named headings each names its own (Codex).
+  const all = docSections();
+  const idOf = new Map<number, string>();
   for (const slug of new Set(hits.map((h) => h.doc))) {
-    const own = docSections().filter((x) => x.doc === slug);
-    const ids = siteIds(titleOf(slug), own.map((x) => x.heading));
-    own.forEach((x, k) => x.heading && idOf.set(`${slug}\n${x.anchor}\n${x.trail.join(" › ")}`, ids[k]!));
+    const own = all.map((x, k) => ({ x, k })).filter(({ x }) => x.doc === slug);
+    const ids = siteIds(titleOf(slug), own.map(({ x }) => x.heading));
+    own.forEach(({ x, k }, j) => x.heading && idOf.set(k, ids[j]!));
   }
   const parts = hits.map((h) => {
-    const id = h.anchor ? (idOf.get(`${h.doc}\n${h.anchor}\n${h.section}`) ?? "") : "";
+    const id = idOf.get(h.index) ?? "";
     const body = cutClean(h.text, 2_000);
     if (body.cut) clipped = true;
     const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";

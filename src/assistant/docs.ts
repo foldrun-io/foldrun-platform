@@ -146,6 +146,8 @@ export interface DocHit {
   url: string;
   text: string;
   score: number;
+  /** Its place in docSections(): which of two same-named sections it is. */
+  index: number;
 }
 
 export function docUrl(doc: string, anchor: string): string {
@@ -188,6 +190,7 @@ export function searchDocs(query: string, k = 6, snippet = 1_600): DocHit[] {
         url: docUrl(s.doc, s.anchor),
         text: s.text.length > snippet ? `${s.text.slice(0, snippet)}\n… (read_doc for the rest)` : s.text,
         score: Math.round(score * 100) / 100,
+        index: i,
       };
     });
 }

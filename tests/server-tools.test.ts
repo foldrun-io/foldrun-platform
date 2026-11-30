@@ -2565,6 +2565,18 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     assert.ok("result" in rule && /A key in a file\./.test(rule.result.text));
     const second = read("checks#example-1");
     assert.ok("result" in second && /second one/.test(second.result.text) && !/first/.test(second.result.text), "the repeated heading by its -1 id");
+    const firstHit = read("first");
+    assert.ok("result" in firstHit && /topic "checks#example"\n\n## Example\n\nfirst/.test(firstHit.result.text), `a hit on the first of two names the first: ${"result" in firstHit ? firstHit.result.text : ""}`);
+    // The whole answer's cap never ends inside a link either.
+    // The cap put inside a link on purpose: where the link sits in the read, then a read cut ten characters into it.
+    const full = read("linky", 1000);
+    assert.ok("result" in full);
+    const at = full.result.text.indexOf(link);
+    assert.ok(at > 0);
+    const linkCap = dr.readFoldrunDocs({ library: "foldrun", topic: "linky", tokens: 1000 }, at + 10);
+    assert.ok("result" in linkCap);
+    assert.equal(linkCap.result.truncated, true);
+    assert.doesNotMatch(linkCap.result.text, /https?:\/\/\S*$/, "the page's cap never ends on part of a link (docsUrls also leaves such a one out)");
     const sr = read("secret hardcoded key");
     assert.ok("result" in sr && /topic "checks#secret-hardcoded"/.test(sr.result.text), "a search names the site's id");
     // A link holding "http" inside is never cut at that inner "http": the cut goes back to the start of the word.
@@ -2572,7 +2584,8 @@ test("docs_read library foldrun, Codex round 1: a site heading id with an apostr
     assert.ok("result" in inner);
     assert.doesNotMatch(inner.result.text, /https?:\/\/x\.example/, "the link is left out whole, not shortened");
     // The provider-facing tool_result is cut at RESULT_TEXT_MAX without half an emoji.
-    const big = { type: "docs_read_result", library: "foldrun", text: "😀".repeat(60_000), truncated: true };
+    // One ASCII character first, so the cut at RESULT_TEXT_MAX lands inside a pair after the 80-unit header (Codex).
+    const big = { type: "docs_read_result", library: "foldrun", text: `a${"😀".repeat(60_000)}`, truncated: true };
     const lowered = st.lowerMessages([{ role: "user", content: "x" }, { role: "assistant", content: [{ type: "server_tool_use", id: st.publicId("toolu_big"), name: "docs_read", input: { library: "foldrun" } }, { type: "docs_read_tool_result", tool_use_id: st.publicId("toolu_big"), content: big }] }] as never) as Json[];
     const tr = lowered.flatMap((m) => (Array.isArray(m.content) ? (m.content as Json[]) : [])).find((b) => b.type === "tool_result")!;
     assert.equal(dr.safeText(String(tr.content)), String(tr.content), "no lone surrogate reaches the provider");
