@@ -255,8 +255,14 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   const cap = Math.max(0, Math.min(maxChars, input.tokens * 4));
   const pages = Object.keys(docs).map((f) => f.replace(/\.md$/, "")).sort();
   const titleOf = (slug: string) => /^# (.+)$/m.exec(docs[`${slug}.md`] ?? "")?.[1]?.trim() ?? slug;
+  // A page's link to another page (`[x](runs#test-runs)`) made whole, as docs.foldrun.io makes it: read against the
+  // source address it would land on a page that is not there (Codex).
+  const pageSet = new Set(Object.keys(docs).map((f) => f.replace(/\.md$/, "")));
+  const linked = (text: string) =>
+    text.replace(/\]\(([a-z0-9][a-z0-9-]*)(?:\.md)?(#[^)\s]*)?\)/gi, (all, page: string, hash?: string) => (pageSet.has(page.toLowerCase()) ? `](${pageUrl(page.toLowerCase())}${hash ?? ""})` : all));
   // The cap at a word, so a link is never shortened into another followable one (Codex), and never in a surrogate pair.
-  const done = (text: string, cut = false) => {
+  const done = (raw: string, cut = false) => {
+    const text = linked(raw);
     const c = cutClean(text, cap);
     return { result: { library: FOLDRUN_LIBRARY, title: "foldrun docs", text: c.text, truncated: cut || c.cut }, via: "foldrun" };
   };
