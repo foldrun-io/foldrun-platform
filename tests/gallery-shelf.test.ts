@@ -28,10 +28,15 @@ test("src/gallery.ts carries exactly what gallery/ holds — run scripts/gallery
   assert.equal(fs.readFileSync(copy, "utf8"), fs.readFileSync(path.join(repo, "src", "gallery.ts"), "utf8"), "src/gallery.ts is behind gallery/ — run node scripts/gallery-inject.mjs");
 });
 
-test("the shelf: docs and video beside web, and three skills", () => {
+/** Every skill the shelf ships, by name (FOL-621 added the first batch of
+ *  popular ones). A new skill is a folder under gallery/skills/ AND a line in
+ *  scripts/gallery-inject.mjs; this list is the third place, on purpose. */
+const SKILLS = ["cloudhost-deploy", "data-analysis", "docx", "mcp-builder", "modern-website", "motion-video", "pdf", "pptx", "skill-creator", "webapp-testing", "xlsx"];
+
+test("the shelf: docs and video beside web, and its skills", () => {
   const names = (kind: string) => GALLERY.filter((t) => t.kind === kind).map((t) => t.name).sort();
   assert.deepEqual(names("tools"), ["docs", "video", "web"]);
-  assert.deepEqual(names("skills"), ["cloudhost-deploy", "modern-website", "motion-video"]);
+  assert.deepEqual(names("skills"), SKILLS);
 });
 
 test("the shelf materialises skills as Agent Skills folders, references beside SKILL.md", () => {
@@ -42,9 +47,30 @@ test("the shelf materialises skills as Agent Skills folders, references beside S
   }
   // The runner's own reader finds every skill, each with a description.
   const skills = discoverSkills(root, "skills");
-  assert.deepEqual(skills.map((s) => s.name).sort(), ["cloudhost-deploy", "modern-website", "motion-video"]);
+  assert.deepEqual(skills.map((s) => s.name).sort(), SKILLS);
   for (const s of skills) assert.ok(s.description.length > 40, `${s.name} has a description the model can choose by`);
   assert.equal(skills.find((s) => s.name === "modern-website")!.hasReferences, true);
+});
+
+test("every gallery skill folder is on the shelf, and every shelf skill has its folder", () => {
+  const folders = fs.readdirSync(path.join(repo, "gallery", "skills")).filter((f) => fs.statSync(path.join(repo, "gallery", "skills", f)).isDirectory()).sort();
+  assert.deepEqual(folders, SKILLS, "a folder under gallery/skills/ with no skill(...) line in scripts/gallery-inject.mjs, or the reverse");
+});
+
+test("a gallery skill names itself, says when to use it, and recommends no AGPL library", () => {
+  for (const skill of GALLERY.filter((t) => t.kind === "skills")) {
+    assert.match(skill.content, new RegExp(`^name: ${skill.name}$`, "m"), `${skill.name}: name matches the folder`);
+    const description = /^description: (.+)$/m.exec(skill.content)?.[1] ?? "";
+    assert.ok(description.length >= 80 && description.length <= 600, `${skill.name}: a description of 80–600 characters (${description.length})`);
+    assert.match(description, /\bUse (when|for|whenever)\b/, `${skill.name}: the description says when to use it`);
+    // PyMuPDF (fitz) is AGPL: foldrun neither ships nor recommends it (FOL-621).
+    const text = [skill.content, ...(skill.extra ?? []).map((e) => e.content)].join("\n");
+    assert.doesNotMatch(text, /^\s*(import|from)\s+(fitz|pymupdf)\b|pip install\s+pymupdf/im, `${skill.name}: no PyMuPDF import or install`);
+    for (const m of text.matchAll(/(?:packages|npm): (\[[^\]]*\])/g)) {
+      const names = (JSON.parse(m[1]!) as string[]).map((p) => p.split(/[=<>~!@ ]/)[0]!.toLowerCase());
+      assert.ok(!names.some((n) => n === "pymupdf" || n === "fitz" || n === "pymupdfb"), `${skill.name}: declares PyMuPDF (${m[1]})`);
+    }
+  }
 });
 
 test("a skill's references stay on the skills shelf; a tool's program on the tools shelf", () => {
