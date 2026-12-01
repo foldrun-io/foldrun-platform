@@ -78,6 +78,7 @@ import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
 import { resolveRunPath } from "../../foldrun-core/src/script-tools.ts";
 import { snapshotEntries } from "./snapshots.ts";
 import { restoreRuntime, runtimeStoreOn, saveRuntime, type RestoreState } from "./runtime-archives.ts";
+import { keepSharedTree } from "./shared-agent.ts";
 import { clearSnapshotOutputs, keepSnapshotOutputs, legacyHandedIn, makeSnapshotPatch, placeSnapshotPatch, sharedOutputsPath, snapshotKey, SNAPSHOT_REQUIRED } from "./snapshot-patch.ts";
 import { refusalText } from "../../foldrun-core/src/run-output-refusal.ts";
 import type { RefusedOutput } from "../../foldrun-core/src/store.ts";
@@ -2497,9 +2498,15 @@ async function runStepInK8sOnce(
     // A snapshot step's patch, made in the still-held pod by our own script
     // after the agent is done, against a fresh copy of what it was handed
     // (snapshot-patch.ts). Before the copy-out, so it rides back in outputs/.
+    // A turn of the project's shared coding agent (FOL-550) also keeps the whole tree it left: the next
+    // revision of the shared code, once the turn is finished (shared-agent.ts).
+    const sharedTurn = Boolean(args.snapshot && args.tenant && args.runId && readRun(args.tenant, path.basename(args.workspaceRoot), args.runId)?.context?.shared === true);
     const patch = args.snapshot && args.tenant && !args.stopRequested?.()
-      ? await makeSnapshotPatch(kc, ns, name, staging, args.tenant, path.basename(args.workspaceRoot), args.snapshot.id, args.input.agentRel)
+      ? await makeSnapshotPatch(kc, ns, name, staging, args.tenant, path.basename(args.workspaceRoot), args.snapshot.id, args.input.agentRel, sharedTurn)
       : null;
+    if (sharedTurn) {
+      await keepSharedTree(args.tenant!, path.basename(args.workspaceRoot), args.runId!, patch?.ok ? patch.tree : undefined, patch && !patch.ok ? patch.reason : patch ? undefined : "the step was stopped before it ended");
+    }
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);

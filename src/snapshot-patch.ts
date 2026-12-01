@@ -30,7 +30,8 @@ type Kc = (args: string[], input?: string, timeoutMs?: number) => Promise<{ stat
 export const SNAPSHOT_PATCH_MAX = 20 * 1024 * 1024;
 const OUT = "/opt/runner/snapout";
 
-/** The script. $1: the agent's folder, $2: the workspace root (/workspace), $3: where the patch goes. Base archive (base64) on stdin. */
+/** The script. $1: the agent's folder, $2: the workspace root (/workspace), $3: where the patch goes, $4: "tree" to
+ *  also keep the whole tree after the step (a shared-agent turn, FOL-550). Base archive (base64) on stdin. */
 export const SNAPSHOT_PATCH_SH = `set -eu
 W="$2/$1/snapshot"
 D=$(mktemp -d)
@@ -70,6 +71,13 @@ g add -A
 timeout 120 git -c core.quotepath=off diff --cached --binary --no-renames --no-ext-diff --no-textconv > "$O/snapshot.patch"
 # What it touches, machine-readable (status NUL path NUL): no quoting to undo.
 timeout 60 git diff --cached --name-status -z --no-renames > "$O/names"
+# A shared-agent turn keeps the tree it left (FOL-550): what was added to the
+# index above, as a plain tar of a TREE (no commit, so no pax header), modes
+# 0644/0755 only. Read back on the worker by the strict snapshot reader.
+if [ "\${4:-}" = tree ]; then
+  T=$(g write-tree)
+  timeout 120 git -c tar.umask=022 archive --format=tar "$T" > "$O/after.tar"
+fi
 echo "FOLDRUN_SNAPSHOT_OK $(wc -c < "$O/snapshot.patch")"
 rm -rf "$D"
 `;
@@ -79,13 +87,13 @@ export interface PatchSummary {
   modified: string[];
   deleted: string[];
 }
-export type PatchResult = { ok: true; file: string; bytes: number; summary: PatchSummary } | { ok: false; reason: string };
+export type PatchResult = { ok: true; file: string; bytes: number; summary: PatchSummary; tree?: string } | { ok: false; reason: string };
 
-export async function makeSnapshotPatch(kc: Kc, ns: string, pod: string, staging: string, tenant: string, workspace: string, id: string, agentRel: string): Promise<PatchResult> {
+export async function makeSnapshotPatch(kc: Kc, ns: string, pod: string, staging: string, tenant: string, workspace: string, id: string, agentRel: string, keepTree = false): Promise<PatchResult> {
   try {
     const entries = await snapshotEntries(tenant, workspace, id);
     const base = packSnapshot(entries).archive.toString("base64");
-    const ran = await kc(["exec", "-i", "-n", ns, pod, "--", "sh", "-c", SNAPSHOT_PATCH_SH, "sh", agentRel, "/workspace", OUT], base, 180_000);
+    const ran = await kc(["exec", "-i", "-n", ns, pod, "--", "sh", "-c", SNAPSHOT_PATCH_SH, "sh", agentRel, "/workspace", OUT, ...(keepTree ? ["tree"] : [])], base, 180_000);
     const refused = /FOLDRUN_SNAPSHOT_REFUSED (.*)/.exec(ran.out);
     if (refused) return { ok: false, reason: refused[1]!.trim() };
     const made = /FOLDRUN_SNAPSHOT_OK (\d+)/.exec(ran.out);
@@ -100,7 +108,14 @@ export async function makeSnapshotPatch(kc: Kc, ns: string, pod: string, staging
     const names = path.join(staging, "snapshot.names");
     const gotNames = await kc(["cp", `${ns}/${pod}:${OUT}/names`, names], undefined, 60_000);
     if (gotNames.status !== 0 || !fs.existsSync(names)) return { ok: false, reason: "the patch's file list could not be fetched" };
-    return { ok: true, file: local, bytes, summary: parseNameStatus(fs.readFileSync(names)) };
+    // The tree a shared-agent turn left: fetched beside the patch; not having it costs only the next revision.
+    let tree: string | undefined;
+    if (keepTree) {
+      const t = path.join(staging, "snapshot.after.tar");
+      const gotTree = await kc(["cp", `${ns}/${pod}:${OUT}/after.tar`, t], undefined, 180_000);
+      if (gotTree.status === 0 && fs.existsSync(t)) tree = t;
+    }
+    return { ok: true, file: local, bytes, summary: parseNameStatus(fs.readFileSync(names)), ...(tree ? { tree } : {}) };
   } catch (err) {
     return { ok: false, reason: `the patch could not be made: ${(err as Error).message.slice(0, 300)}` };
   }

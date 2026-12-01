@@ -527,3 +527,37 @@ export async function deleteTenantSnapshots(tenant: string): Promise<number> {
 }
 
 export { SNAPSHOT_LIMITS };
+
+/** How long the shared agent's current code is held (FOL-550): as long as it is current, in effect. */
+export const SHARED_SNAPSHOT_HOLD_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * Hold a snapshot until `at` (never shortening a later hold), or, with
+ * `release`, let it expire on the usual term from now. The shared agent's
+ * current code is held this way, so it is never swept while current, and
+ * the one it replaced lives SNAPSHOT_TTL_MS more (FOL-550). Database only.
+ */
+export async function holdSnapshot(tenant: string, workspace: string, id: string, release = false, now = new Date()): Promise<void> {
+  if (!databaseEnabled()) return;
+  await withTenantLock(tenant, async (t) => {
+    if (!t) return;
+    const at = new Date(now.getTime() + (release ? SNAPSHOT_TTL_MS : SHARED_SNAPSHOT_HOLD_MS));
+    await t
+      .update(snapshots)
+      .set({ expiresAt: release ? at : sql`GREATEST(${snapshots.expiresAt}, ${at})` })
+      .where(and(eq(snapshots.tenant, tenant), eq(snapshots.workspace, workspace), eq(snapshots.sha256, id)));
+  });
+}
+
+/** A snapshot's archive bytes, checked against its id (the store is not trusted to have kept them). */
+export async function snapshotArchive(tenant: string, workspace: string, id: string): Promise<Buffer> {
+  const rec = await getSnapshot(tenant, workspace, id);
+  if (!rec) throw new SnapshotRefused(`no snapshot ${id.slice(0, 12)}… in ${workspace} — it is no longer kept`);
+  const stream = await blobStore().get(blobKey(tenant, id));
+  const chunks: Uint8Array[] = [];
+  for await (const c of stream as unknown as AsyncIterable<Uint8Array>) chunks.push(c);
+  const archive = Buffer.concat(chunks);
+  const { createHash } = await import("node:crypto");
+  if (createHash("sha256").update(archive).digest("hex") !== id) throw new SnapshotRefused(`snapshot ${id.slice(0, 12)}… does not match its hash any more`);
+  return archive;
+}
