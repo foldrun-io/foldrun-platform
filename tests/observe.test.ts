@@ -354,3 +354,30 @@ test("FOL-54: an unsettled run's estimate is split across its agents, never pric
       else process.env.FOLDRUN_RUN_FEE = prev;
     }
   }));
+
+test("FOL-608: a customer's script and a built-in with the same name are two rows, each with its own qualified tool", () =>
+  withRuns(
+    [
+      run("r1", 1, [
+        step("writer", {
+          events: [
+            { t: at(1, 1000), type: "tool", text: "mcp__foldrun_ask__ask_person" },
+            { t: at(1, 2000), type: "tool", text: "mcp__foldrun_scripts__ask_person" },
+            { t: at(1, 3000), type: "info", text: "script: ask_person(q=hi) → exit 1 (40ms, sandbox)" },
+          ],
+        }),
+      ]),
+    ],
+    (tenant, ws) => {
+      const o = observeWorkspace(tenant, ws, 30, NOW);
+      const script = o.tools.find((t) => t.tool === "mcp__foldrun_scripts__ask_person")!;
+      const builtin = o.tools.find((t) => t.tool === "mcp__foldrun_ask__ask_person")!;
+      assert.ok(script && builtin, "two rows");
+      assert.equal(script.name, "ask_person", "name is as before, without foldrun's scripts prefix");
+      assert.equal(script.calls, 1);
+      assert.equal(script.errors, 1, "the script's outcome line joins its own row");
+      assert.equal(script.measured, 1);
+      assert.equal(builtin.errors, 0, "never the built-in's");
+      assert.equal(builtin.calls, 1);
+    },
+  ));

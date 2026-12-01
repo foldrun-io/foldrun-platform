@@ -38,7 +38,7 @@ import {
   readBaseRevision,
   mtimeManifest,
   APPLY_MTIMES_JS,
-  parseDriverLine,
+  parseDriverLine, displayDeclaredOf,
   parseDriverMark,
   timingLine,
   resolveResources,
@@ -2274,6 +2274,8 @@ async function runStepInK8sOnce(
        *  BEFORE the line is applied — the emit that follows saves both — so
        *  a driver that dies between them replays this one line, never
        *  loses one. */
+      // What the step declared: a tool line's display names one of these or is dropped (FOL-608).
+      const displayDeclared = displayDeclaredOf(args.input);
       const handle = (raw: string, index: number): boolean => {
         if (detaching) return true;
         // A start-up mark from the shim or the driver: on the record's
@@ -2283,7 +2285,7 @@ async function runStepInK8sOnce(
           if (!resuming) phases[marked.name] ??= Math.max(0, marked.at - begin);
           return false;
         }
-        const parsed = parseDriverLine(raw);
+        const parsed = parseDriverLine(raw, displayDeclared);
         // kubectl logs carries stderr too: lines that are not the protocol's
         // JSON. A crash's reason is read from the whole log (checkExited).
         if (!parsed) return false;
