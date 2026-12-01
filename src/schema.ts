@@ -1772,12 +1772,66 @@ export const sessionMessages = pgTable(
     claimToken: text("claim_token"),
     claimedRun: text("claimed_run"),
     claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    /** Where the sender runs, stamped by the platform and never claimed: `cloud` (the platform sent for a cloud turn) or
+     *  `local` (a person's key sent it). Null on a row from before the stamp: none shown (messaging plan, design 2). */
+    fromPlace: text("from_place"),
+    /** The sender had taken in outside content (web, files, other people's messages). Null = not reported = counts as
+     *  outside (design 4). */
+    outside: boolean("outside"),
   },
   (t) => [
     index("session_messages_context_idx").on(t.tenant, t.workspace, t.contextKey, t.createdAt),
     index("session_messages_created_idx").on(t.createdAt),
     /** What a conversation sent, and the thread between two (FOL-307). */
     index("session_messages_from_idx").on(t.tenant, t.workspace, t.fromContext, t.createdAt),
+  ],
+);
+
+/**
+ * The registry of koder sessions (messaging plan, design 1): a session is registered when it is made, as the person
+ * signed in, and its owner never changes. Nothing else creates an owner. An id with no row is a legacy id: it has no owner
+ * and gets none.
+ */
+export const codeSessions = pgTable(
+  "code_sessions",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    contextKey: text("context_key").notNull(),
+    contextId: text("context_id").notNull(),
+    /** The person (their id) who registered it. */
+    owner: text("owner").notNull(),
+    /** The client that registered it (a laptop client id, or `cloud`). */
+    client: text("client"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.contextKey] })],
+);
+
+/**
+ * What a session's owner allowed (design 3, 4): a row is "the receiver takes this sender's messages without asking"
+ * (inbound) when `direction` is `in`, and "the sender may write to the receiver unasked" (outbound) when it is `out`.
+ * Granted by the owner of the session that holds the grant. Revoked, never deleted. Checked at delivery.
+ */
+export const sessionTrust = pgTable(
+  "session_trust",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    direction: text("direction").notNull(),
+    receiverKey: text("receiver_key").notNull(),
+    receiverId: text("receiver_id").notNull(),
+    senderKey: text("sender_key").notNull(),
+    senderId: text("sender_id").notNull(),
+    grantedBy: text("granted_by").notNull(),
+    grantedAt: timestamp("granted_at", { withTimezone: true }).notNull().default(now()),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("session_trust_pair_idx").on(t.tenant, t.workspace, t.direction, t.receiverKey, t.senderKey),
+    check("session_trust_direction", sql`${t.direction} in ('in','out')`),
   ],
 );
 

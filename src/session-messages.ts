@@ -52,6 +52,10 @@ export interface SessionMessageRow {
   usedAt?: string;
   /** Used by a turn on a person's own computer, which makes no run (FOL-236). */
   usedLocally?: true;
+  /** Where the sender runs, stamped by the platform; absent on a row from before the stamp. */
+  fromPlace?: "cloud" | "local";
+  /** The sender had read outside content, or did not say (counts as outside). */
+  outside: boolean;
 }
 
 /** What claimed_run holds for a message a turn on a person's computer took: no run id is ever this. */
@@ -77,6 +81,8 @@ type Row = {
   created_at: Date;
   claimed_run: string | null;
   claimed_at: Date | null;
+  from_place?: string | null;
+  outside?: boolean | null;
 };
 
 const rowOf = (r: Row): SessionMessageRow => ({
@@ -91,6 +97,8 @@ const rowOf = (r: Row): SessionMessageRow => ({
   ...(r.claimed_run && r.claimed_run !== LOCAL_TURN ? { run: r.claimed_run } : {}),
   ...(r.claimed_run === LOCAL_TURN ? { usedLocally: true as const } : {}),
   ...(r.claimed_run && r.claimed_at ? { usedAt: new Date(r.claimed_at).toISOString() } : {}),
+  ...(r.from_place === "cloud" || r.from_place === "local" ? { fromPlace: r.from_place } : {}),
+  outside: r.outside !== false,
 });
 
 /** What the run record carries — core's shape. */
@@ -127,6 +135,10 @@ export async function sendSessionMessage(m: {
   senderName: string;
   fromContext?: string;
   text: string;
+  /** Stamped by the caller that knows (the platform's own door, or a person's key): never read from a request body. */
+  fromPlace?: "cloud" | "local";
+  /** False only when the sender is known to have read nothing from outside; omitted counts as outside. */
+  outside?: boolean;
   /** Is the project still there? Asked under the project's lock, so a send
    *  never lands after a delete swept its messages (Codex, 19 Nov 2026). */
   stillThere?: () => boolean | Promise<boolean>;
@@ -147,9 +159,9 @@ export async function sendSessionMessage(m: {
       const id = `sm-${crypto.randomBytes(9).toString("base64url")}`;
       const r = (
         await c.query<Row>(
-          `INSERT INTO session_messages (id, tenant, workspace, context_key, context_id, sender, sender_name, from_context, text)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
-          [id, m.tenant, m.workspace, key, m.context, m.sender, m.senderName, m.fromContext ?? null, m.text],
+          `INSERT INTO session_messages (id, tenant, workspace, context_key, context_id, sender, sender_name, from_context, text, from_place, outside)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+          [id, m.tenant, m.workspace, key, m.context, m.sender, m.senderName, m.fromContext ?? null, m.text, m.fromPlace ?? null, m.outside === false ? false : null],
         )
       ).rows[0]!;
       await c.query("COMMIT");

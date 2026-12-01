@@ -2436,7 +2436,7 @@ async function handleOperator(
     const parent = typeof own === "string" ? cloudJobParent(own) : null;
     if (!run || run.test === true || !own || !parent) return deny(403, "operator: only a cloud job started by a koder session can message it");
     try {
-      await sendSessionMessage({ tenant: lease.tenant, workspace, context: parent, sender: `run:${lease.runId}`, senderName: `cloud job ${lease.agent}`, fromContext: own, text });
+      await sendSessionMessage({ tenant: lease.tenant, workspace, context: parent, sender: `run:${lease.runId}`, senderName: `cloud job ${lease.agent}`, fromContext: own, text, fromPlace: "cloud" });
     } catch (err) {
       if (err instanceof TooManyWaiting) return deny(409, "operator: that session already has too many messages waiting");
       if (err instanceof SessionMessagesUnavailable) return deny(503, "operator: session messages are unavailable");
