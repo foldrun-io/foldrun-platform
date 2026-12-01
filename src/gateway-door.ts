@@ -29,6 +29,7 @@
 
 import { checkBrowseInput, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
+import { flagOn } from "./flags.ts";
 import { startCodeCall } from "./code-run.ts";
 import { mediaToText } from "./gateway-media.ts";
 import crypto from "node:crypto";
@@ -1156,7 +1157,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
   // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
-  if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().join(","));
+  // code_run is said only to an account it is on for (flag code-run), below once the key is known: koder offers every
+  // tool a gateway says it runs, so an account without it is never offered a tool that would only refuse (FOL-303).
+  const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !t.startsWith("code_run_")).join(","));
+  if (known) sayTools(false);
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code and GET /v1/code/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
@@ -1167,6 +1171,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
   const { who } = auth;
   noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "gateway" });
+  if (!noServerTools(req) && (await flagOn(who.tenant, "code-run").catch(() => false))) sayTools(true);
 
   // A plan key (a Claude login) answers Claude Code alone: Anthropic refuses a
   // subscription call that is not Claude Code's with a bare 429, so another

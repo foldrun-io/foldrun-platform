@@ -513,6 +513,26 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
   return t;
 }
 
+/** The seconds code_run charged an account over UTC days [from, to], and how many calls: the Usage page's code
+ *  meter (kept on the row after its answer is dropped). Zero without a database. */
+export async function codeSecondsInDays(tenant: string, from: string, to: string): Promise<{ secs: number; calls: number }> {
+  if (!databaseEnabled()) {
+    let secs = 0, calls = 0;
+    for (const j of mem.values()) {
+      const day = j.finishedAt ? new Date(j.finishedAt).toISOString().slice(0, 10) : null;
+      if (j.tenant !== tenant || !day || day < from || day > to || !(j.chargeUsd && j.chargeUsd > 0)) continue;
+      secs += j.result?.seconds ?? 0;
+      calls += 1;
+    }
+    return { secs, calls };
+  }
+  const r = await ormRequired().execute(sql`
+    SELECT coalesce(sum(charged_secs), 0)::int AS secs, count(*)::int AS calls FROM code_jobs
+    WHERE tenant = ${tenant} AND charged_secs > 0 AND (finished_at AT TIME ZONE 'UTC')::date BETWEEN ${from}::date AND ${to}::date`);
+  const row = (r.rows as { secs: number; calls: number }[])[0];
+  return { secs: Number(row?.secs ?? 0), calls: Number(row?.calls ?? 0) };
+}
+
 /** How long a step's reservation is counted when its pod never shows (a create that failed and whose delete was
  *  lost): far longer than a create takes, short enough not to hold room. */
 const FLOW_RESERVATION_S = 120;
@@ -683,6 +703,7 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
     WITH up AS (
       -- A cancelled job's output is not kept: its turn ended, or its account was deleted; only its charge is.
       UPDATE code_jobs SET state = ${state}, result = CASE WHEN cancel_requested THEN NULL ELSE ${out.result ? JSON.stringify(out.result) : null}::jsonb END, error = ${out.error ?? null},
+        charged_secs = ${out.result ? out.result.seconds : 0},
         charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now()
       WHERE id = ${job.id} AND state IN ('queued', 'running', 'sent') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);

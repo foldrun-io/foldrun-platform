@@ -1,5 +1,5 @@
 {
-  "id": "791c32cb-1f7c-4ac4-a120-3526ec85915b",
+  "id": "0c8e8643-f3ec-4ff4-a73b-0c7666545ce6",
   "prevId": "93415ccc-8868-4072-9482-037fb9169e3e",
   "version": "7",
   "dialect": "postgresql",
@@ -1605,6 +1605,12 @@
         "charge_usd": {
           "name": "charge_usd",
           "type": "numeric(14, 6)",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "charged_secs": {
+          "name": "charged_secs",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false
         },

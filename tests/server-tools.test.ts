@@ -843,7 +843,7 @@ test("every /v1/messages and /v1/models answer names the server tools this gatew
     for (const [method, p] of [["GET", "/v1/models"], ["POST", "/v1/messages"]] as const) {
       const r = await fetch(`http://127.0.0.1:${d.port}${p}`, { method, ...(method === "POST" ? { body: "{}" } : {}) });
       await r.text();
-      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201,code_run_20261201", `${method} ${p} (${r.status})`);
+      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201", `${method} ${p} (${r.status}): code_run only to an account it is on for`);
     }
   } finally {
     await d.close();

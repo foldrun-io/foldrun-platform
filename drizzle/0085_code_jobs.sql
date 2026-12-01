@@ -19,6 +19,7 @@ CREATE TABLE "code_jobs" (
 	"result" jsonb,
 	"error" text,
 	"charge_usd" numeric(14, 6),
+	"charged_secs" integer,
 	"not_before" timestamp with time zone DEFAULT now() NOT NULL,
 	"start_deadline" timestamp with time zone NOT NULL,
 	"deadline" timestamp with time zone NOT NULL,

@@ -21,6 +21,7 @@ import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../..
 import { readLedger, entryReason, micro } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { callsInDays } from "./model-usage.ts";
+import { codeSecondsInDays } from "./code-jobs.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import type { StorageBasis } from "./storage-measure.ts";
 
@@ -54,7 +55,7 @@ export interface MeterLine {
    *  runtime-build pods (FOL-125, 8 Nov 2026): each is charged like a step —
    *  the vCPU and GiB it held for its seconds, plus the bytes it moved — and
    *  its credits are what the ledger charged over the period. */
-  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "search" | "browser" | "warm";
+  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "search" | "browser" | "warm" | "code";
   quantity: number | null;
   unit: string;
   /** Credits per unit; null where nothing is priced here. */
@@ -159,9 +160,15 @@ export async function usageBreakdowns(
     return r;
   };
 
+  // code_run's calls (FOL-303) are compute: their own meter below, never a "model" row.
+  let codeCredits = 0;
   for (const c of await callsInDays(tenant, period.from, period.to)) {
     // A scoped caller sees the calls of their own runs, never host jobs.
     if (!accountWide && !(c.runId && runIds.has(c.runId))) continue;
+    if (c.provider === "foldrun" && c.model === "tool:code_run") {
+      codeCredits += (typeof c.margin === "number" ? c.costUsd * c.margin : c.costUsd) / creditUsd;
+      continue;
+    }
     const r = row("foldrun", c.provider, c.model);
     r.calls += 1;
     r.inputTokens += c.tokens.input;
@@ -261,6 +268,13 @@ export async function usageBreakdowns(
     podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live, and the bytes they move."),
     podMeter("warm", ["warm"], "Runtime builds when a workspace is deployed: the work a first step would otherwise do, so the account pays for it at the same rates."),
   ];
+  // code_run (FOL-303): the seconds its sandboxes were charged, at the size each held (so no one rate), account-wide.
+  if (accountWide) {
+    const code = await codeSecondsInDays(tenant, period.from, period.to).catch(() => ({ secs: 0, calls: 0 }));
+    if (code.calls > 0 || codeCredits > 0) {
+      meters.push({ meter: "code", quantity: code.secs, unit: "second", rateCreditsPerUnit: null, credits: r3(codeCredits), note: `code_run: ${code.calls} call${code.calls === 1 ? "" : "s"}, each charged for the size its sandbox held and the seconds its command ran, at the compute prices.` });
+    }
+  }
   for (const m of meters) {
     if (m.meter === "storage" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
     m.credits = r3(m.quantity * m.rateCreditsPerUnit);

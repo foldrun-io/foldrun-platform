@@ -1879,6 +1879,8 @@ export const codeJobs = pgTable(
     result: jsonb("result"),
     error: text("error"),
     chargeUsd: numeric("charge_usd", { precision: 14, scale: 6 }),
+    /** The seconds charged (kept after the answer is dropped at a day): the Usage page's code meter. */
+    chargedSecs: integer("charged_secs"),
     notBefore: timestamp("not_before", { withTimezone: true }).notNull().default(now()),
     startDeadline: timestamp("start_deadline", { withTimezone: true }).notNull(),
     deadline: timestamp("deadline", { withTimezone: true }).notNull(),
