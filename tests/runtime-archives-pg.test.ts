@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
+import "./gvisor-env.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
 takeTurnsOnLiveDb(url);
