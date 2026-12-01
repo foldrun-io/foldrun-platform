@@ -28,6 +28,7 @@ import {
   idleAccountPods,
   namespace,
   podName,
+  runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
   serviceHost,
@@ -120,7 +121,7 @@ export function searchPodManifest(seg: string, now = new Date(), name = searchNa
       // world and belongs in the run's sandbox — and the RuntimeClass
       // carries the nodeSelector, so without it this pod landed on the
       // platform's own nodes on plain runc.
-      ...(process.env.FOLDRUN_RUNNER_RUNTIME ? { runtimeClassName: process.env.FOLDRUN_RUNNER_RUNTIME } : {}),
+      runtimeClassName: runnerRuntime(),
       securityContext: {
         seccompProfile: { type: "RuntimeDefault" },
         runAsNonRoot: true,

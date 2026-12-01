@@ -19,6 +19,7 @@ import { runPodManifest, TEST_LABEL } from "../src/run-k8s.ts";
 import { browserPodManifest, BROWSER_APP } from "../src/browser-k8s.ts";
 import { NETWORK_LABEL, namespace as accountNamespace } from "../src/account-pod.ts";
 import { DNS_LABEL } from "../src/run-dns.ts";
+import "./gvisor-env.ts";
 
 type Pod = { metadata: { labels: Record<string, string>; namespace: string } };
 

@@ -21,7 +21,7 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, platformNamespace, podNetBytes, pricingOf, stampPricing } from "./account-pod.ts";
+import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, platformNamespace, podNetBytes, runnerRuntime, pricingOf, stampPricing } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
@@ -133,7 +133,7 @@ export function browsePodManifest(o: BrowsePodSpec, now = new Date()): object {
       terminationGracePeriodSeconds: 2,
       automountServiceAccountToken: false,
       enableServiceLinks: false,
-      ...(process.env.FOLDRUN_RUNNER_RUNTIME ? { runtimeClassName: process.env.FOLDRUN_RUNNER_RUNTIME } : {}),
+      runtimeClassName: runnerRuntime(),
       securityContext: {
         seccompProfile: { type: "RuntimeDefault" },
         runAsNonRoot: true,

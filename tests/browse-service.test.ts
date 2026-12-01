@@ -27,6 +27,7 @@ import { egressHooks, startEgressProxy, stopEgressProxy } from "../src/egress-pr
 import { GALLERY } from "../src/gallery.ts";
 
 process.env.FOLDRUN_SECRET_KEY ??= "browse-service-test-key";
+process.env.FOLDRUN_RUNNER_RUNTIME ??= "gvisor";
 
 const SERVICE = fileURLToPathSafe(new URL("../src/browse-service.mjs", import.meta.url));
 function fileURLToPathSafe(u: URL) { return decodeURIComponent(u.pathname); }

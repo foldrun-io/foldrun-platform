@@ -23,6 +23,7 @@ import {
 import { NETWORK_LABEL } from "../src/account-pod.ts";
 import { confinesBrowsing } from "../src/browse-confine.ts";
 import { GALLERY } from "../src/gallery.ts";
+import "./gvisor-env.ts";
 
 async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T | Promise<T>): Promise<T> {
   const prev = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));

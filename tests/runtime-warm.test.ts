@@ -14,6 +14,7 @@ import { readLedger } from "../src/ledger.ts";
 import { needsBilling } from "./needs-billing.ts";
 import { fingerprint } from "../../foldrun-core/src/runtime.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
+import "./gvisor-env.ts";
 
 const status = (state: WarmStatus["state"], ageMs: number): WarmStatus => ({
   ok: state === "ready",
