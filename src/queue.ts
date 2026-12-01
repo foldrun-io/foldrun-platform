@@ -338,6 +338,8 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
     const end = (r: RunRecord) =>
       writeRun(tenant, workspace, {
         ...r,
+        // Kept for the start that lost its answer to find, but no history of the id (Codex round 32 #7).
+        ...(r.context ? { context: { ...r.context, unadmitted: true as const } } : {}),
         status: "failed",
         finishedAt: new Date().toISOString(),
         steps: r.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: "not started: the platform stopped while starting this turn — nothing ran; start it again" } : st)),

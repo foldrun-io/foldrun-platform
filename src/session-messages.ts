@@ -34,7 +34,7 @@ import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { db, withNamedLock } from "./db.ts";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { SESSION_MESSAGE_LIMITS, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
-import { CLOSE_WORKSPACE_SESSIONS_SQL, deleteTenantSessions, deleteWorkspaceSessions, projectLock, renameWorkspaceSessions } from "./session-owners.ts";
+import { CLOSE_WORKSPACE_SESSIONS_SQL, deleteTenantSessions, deleteWorkspaceSessions, lockId, projectLock, renameWorkspaceSessions } from "./session-owners.ts";
 
 /** How many may wait for one conversation at once. */
 export const WAITING_MAX = 100;
@@ -199,6 +199,12 @@ export async function sendSessionMessage(m: {
   fromReg?: string | null;
   /** The sender's own report that its turn read nothing from outside (believed only of an enforcing, owned session). */
   claimsClean?: boolean;
+  /**
+   * The first-use marks (FOL-461, Codex round 32 #6): an id nobody registered — the recipient, and a sender sent as
+   * with `fromReg: null` — becomes legacy for good, in this transaction, only once every check passed and the
+   * message goes in. A refused send marks nothing, so a fresh id it named can still be registered.
+   */
+  markUsed?: boolean;
   text: string;
   /** Is the project still there? Asked under the project's lock, so a send
    *  never lands after a delete swept its messages (Codex, 19 Nov 2026). */
@@ -210,6 +216,9 @@ export async function sendSessionMessage(m: {
     try {
       await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLock(m.tenant, m.workspace)]);
       if (m.stillThere && !(await m.stillThere())) throw Object.assign(new Error(`project ${m.workspace} not found`), { status: 404 });
+      // The ids' own locks, the ones a registration takes, in one order (Codex round 32 #6): "no row" read below holds
+      // until the marks commit, so a registration either came first or finds the mark.
+      if (m.markUsed) for (const k of [...new Set([key, ...(m.fromContext && m.fromReg === null ? [contextKey(m.fromContext)] : [])])].sort()) await lockId(c, m.tenant, m.workspace, k);
       // One sender at a time per conversation, so the count below holds.
       await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`session_messages:${m.tenant}:${m.workspace}:${key}`]);
       await c.query(`DELETE FROM session_messages WHERE tenant=$1 AND created_at < now() - make_interval(days => $2)`, [m.tenant, KEEP_DAYS]);
@@ -241,6 +250,15 @@ export async function sendSessionMessage(m: {
             )
           : false;
       if (m.requireOutbound && !outboundGranted) throw new OutboundNotGranted(`${m.fromContext} may not write to ${m.context} unasked — its owner has not granted it (or took it back); nothing was sent`);
+      if (m.markUsed) {
+        const mark = async (k: string, ctx: string) => {
+          const had = (await c.query(`SELECT 1 FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [m.tenant, m.workspace, k])).rowCount;
+          if (!had) await c.query(`INSERT INTO session_legacy (tenant, workspace, context_key, context_id) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [m.tenant, m.workspace, k, ctx]);
+        };
+        await mark(key, m.context);
+        // The sender was checked as nobody's above (fromReg null, its row read under its lock): marked with it.
+        if (m.fromContext && m.fromReg === null) await mark(contextKey(m.fromContext), m.fromContext);
+      }
       const id = `sm-${crypto.randomBytes(9).toString("base64url")}`;
       const r = (
         await c.query<Row>(

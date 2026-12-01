@@ -631,4 +631,55 @@ if (!url) {
     }
   });
 
+  test("a project's epoch is read under its lock (never a new epoch with the old folder), a rename starts both names again, and a turn ended unadmitted is no history (FOL-461, Codex round 32 #3, #7)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const own = await import("../src/session-owners.ts");
+    const { deleteWorkspaceSessionMessages, renameWorkspaceSessionMessages } = await sm();
+    const { tx } = await import("../src/db.ts");
+    const prev = process.env.FOLDRUN_DATA;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-epoch-"));
+    process.env.FOLDRUN_DATA = root;
+    try {
+      const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+      // A delete in progress (its folder still there, the epoch already moved): the read waits for it, and then the
+      // project is gone — refused, not the new epoch with the old project's files.
+      fs.mkdirSync(workspaceDir(T, "ep-del"), { recursive: true });
+      let removing!: () => void;
+      const inRemoval = new Promise<void>((r) => (removing = r));
+      const deleting = deleteWorkspaceSessionMessages(T, "ep-del", async () => {
+        removing();
+        await new Promise((r) => setTimeout(r, 300));
+        fs.rmSync(workspaceDir(T, "ep-del"), { recursive: true, force: true });
+      });
+      await inRemoval;
+      await assert.rejects(own.projectEpoch(T, "ep-del"), (e: any) => e instanceof own.ProjectGone);
+      await deleting;
+      // A rename: the old name and the new one each start a new lifetime.
+      fs.mkdirSync(workspaceDir(T, "ren-a"), { recursive: true });
+      const a0 = await own.projectEpoch(T, "ren-a");
+      await renameWorkspaceSessionMessages(T, "ren-a", "ren-b", async () => fs.renameSync(workspaceDir(T, "ren-a"), workspaceDir(T, "ren-b")));
+      fs.mkdirSync(workspaceDir(T, "ren-a"), { recursive: true });
+      assert.equal(await own.projectEpoch(T, "ren-a"), a0 + 1, "a project made under the old name is a new lifetime");
+      await assert.rejects(tx((t) => own.admitTurnIn(t, T, "ren-a", "code-r1", null, a0)), (e: any) => e instanceof own.ProjectGone);
+      // A turn's record that was ended unadmitted is no history; one that ran is.
+      const { db } = await import("../src/db.ts");
+      const { contextKey } = await import("../../foldrun-core/src/conversation.ts");
+      const put = (id: string, ctx: string, extra: object) =>
+        db()!.query(
+          `INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, summary, record, updated_at) VALUES ($1,'ren-b',$2,'f','failed',false,now(),$3,'{}',now())`,
+          [T, id, JSON.stringify({ id, context: { id: ctx, key: contextKey(ctx), ...extra } })],
+        );
+      await put("run-un", "code-un", { unadmitted: true });
+      await put("run-ran", "code-ran", {});
+      assert.equal(await own.hasHistory(T, "ren-b", "code-un"), false, "ended unadmitted: no history");
+      assert.equal(await own.hasHistory(T, "ren-b", "code-ran"), true);
+    } finally {
+      if (prev === undefined) delete process.env.FOLDRUN_DATA;
+      else process.env.FOLDRUN_DATA = prev;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 }

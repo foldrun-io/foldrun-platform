@@ -255,6 +255,12 @@ test("recovery lines up a queued run that has no row, once its record has sat st
     await recovering;
     assert.equal(readRun("acme", "desk", "run-race")?.status, "queued", "admitted meanwhile: not ended");
     assert.equal(await q.hasJobDb("run-race"), true, "its row stands, for a worker to claim");
+    // One that was never admitted is ended, and its record says so: no history of the id (Codex round 32 #7).
+    writeRun("acme", "desk", { ...run("run-unadm"), sessionTurn: true, context: { id: "code-unadm", key: contextKey("code-unadm") } } as never);
+    fs.utimesSync(runFilePath("acme", "desk", "run-unadm"), old, old);
+    await recoverQueue();
+    assert.equal(readRun("acme", "desk", "run-unadm")?.status, "failed");
+    assert.equal(readRun("acme", "desk", "run-unadm")?.context?.unadmitted, true, "ended before it was admitted");
   } finally {
     if (prev === undefined) delete process.env.FOLDRUN_DATA;
     else process.env.FOLDRUN_DATA = prev;

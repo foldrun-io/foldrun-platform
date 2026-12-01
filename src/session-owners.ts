@@ -194,6 +194,7 @@ export async function registerSession(m: {
 
 const HISTORY_SQL = `SELECT 1 FROM session_legacy WHERE tenant=$1 AND workspace=$2 AND context_key=$3
    UNION ALL SELECT 1 FROM run_records WHERE tenant=$1 AND workspace=$2 AND (summary -> 'context' ->> 'key') = $3
+     AND (summary -> 'context' ->> 'unadmitted') IS NULL
    UNION ALL SELECT 1 FROM session_messages WHERE tenant=$1 AND workspace=$2 AND (context_key=$3 OR from_context=$4)
    LIMIT 1`;
 
@@ -213,7 +214,7 @@ async function holdProject(c: PoolClient, tenant: string, workspace: string, sti
   if (stillThere && !(await stillThere())) throw Object.assign(new Error(`project ${workspace} not found`), { status: 404 });
 }
 
-async function lockId(c: PoolClient, tenant: string, workspace: string, key: string): Promise<void> {
+export async function lockId(c: PoolClient, tenant: string, workspace: string, key: string): Promise<void> {
   await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [turnLock(tenant, workspace, key)]);
 }
 
@@ -267,7 +268,22 @@ async function epochIn(t: Db, tenant: string, workspace: string): Promise<number
 /** A project name's epoch now (schema projectEpochs): read by a start before its checks. No database: 0. */
 export async function projectEpoch(tenant: string, workspace: string): Promise<number> {
   if (!db()) return 0;
-  return withClient(async (c) => Number((await c.query<{ epoch: string }>(`SELECT epoch FROM project_epochs WHERE tenant=$1 AND workspace=$2`, [tenant, workspace])).rows[0]?.epoch ?? 0));
+  // Read under the project's lock, shared, with the folder (Codex round 32 #3): a delete or rename holds it alone from
+  // the epoch's bump to the folder's removal or move, so this sees either the project before it (old epoch, folder
+  // there) or after it (new epoch, folder gone: refused) — never the new epoch with the old project's files.
+  return withClient(async (c) => {
+    await c.query("BEGIN");
+    try {
+      await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLock(tenant, workspace)]);
+      if (!fs.existsSync(workspaceDir(tenant, workspace))) throw new ProjectGone(`project ${workspace} not found`);
+      const epoch = Number((await c.query<{ epoch: string }>(`SELECT epoch FROM project_epochs WHERE tenant=$1 AND workspace=$2`, [tenant, workspace])).rows[0]?.epoch ?? 0);
+      await c.query("COMMIT");
+      return epoch;
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  });
 }
 
 /** The session a start was allowed under is not the one there now: nothing was started (FOL-461). */
@@ -452,6 +468,13 @@ export async function renameWorkspaceSessions(c: PoolClient, tenant: string, fro
   await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
   await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
   await c.query(`UPDATE session_legacy SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+  // Both names start a new lifetime (Codex round 32 #3): a start read for the old name is refused if a project is
+  // later made under it, and one read for the target before the move is not taken as this project's.
+  await c.query(
+    `INSERT INTO project_epochs (tenant, workspace, epoch) VALUES ($1, $2, 1), ($1, $3, 1)
+       ON CONFLICT (tenant, workspace) DO UPDATE SET epoch = project_epochs.epoch + 1`,
+    [tenant, from, to],
+  );
 }
 /** A project's owners, grants and legacy marks, in ONE statement: all go or none, on any connection (FOL-461). */
 export const DROP_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2),
@@ -472,6 +495,21 @@ export const CLOSE_WORKSPACE_SESSIONS_SQL = `WITH t AS (DELETE FROM session_trus
   UPDATE code_sessions SET owner = 'gone:' || owner, reg = 'gone-' || reg WHERE tenant=$1 AND workspace=$2 AND owner NOT LIKE 'gone:%'`;
 /** Is this row a session of a project whose delete began (CLOSE_WORKSPACE_SESSIONS_SQL)? Nobody owns it. */
 export const sessionClosed = (row: { owner: string }) => row.owner.startsWith("gone:");
+
+/** What a run's context carries of the registration its turn was started under (Codex round 32 #2): a tag, so a run
+ *  that is read by others never shows the id the registration's guards compare. */
+export const regTag = (reg: string) => crypto.createHash("sha256").update(`foldrun-session-reg:${reg}`).digest("hex").slice(0, 24);
+
+/**
+ * Is a turn's session still the registration the turn was started under? A run that names one (`context.reg`) is
+ * private to that registration's owner: when the row is gone (a delete or rename finished between reading the run
+ * and its owner), closed, or a later registration of the id, it is open to no one (Codex round 32 #2). A run that
+ * names none (before this, or an unregistered id's) answers true, and the owner row alone decides as before.
+ */
+export function sameRegistration(ctx: { reg?: string } | undefined, row: Pick<SessionOwnerRow, "owner" | "reg"> | null | undefined): boolean {
+  if (!ctx?.reg) return true;
+  return !!row && !sessionClosed(row) && regTag(row.reg) === ctx.reg;
+}
 export async function deleteWorkspaceSessions(c: { query(text: string, values?: unknown[]): Promise<unknown> }, tenant: string, workspace: string): Promise<void> {
   await c.query(DROP_WORKSPACE_SESSIONS_SQL, [tenant, workspace]);
 }
