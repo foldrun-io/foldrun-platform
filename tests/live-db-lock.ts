@@ -17,36 +17,45 @@ import path from "node:path";
 
 const STALE_MS = 15 * 60_000;
 
-export function takeTurnsOnLiveDb(url: string | undefined): void {
-  if (!url) return;
+/** Take the lock now and give back what releases it: for a test that reaches the database in one case of a file that is otherwise
+ *  not about it (gateway-door, server-tools), so the others wait only for that case. */
+export async function holdLiveDb(url: string | undefined): Promise<() => void> {
+  if (!url) return () => {};
   const file = path.join(os.tmpdir(), `foldrun-live-db-${crypto.createHash("sha256").update(url).digest("hex").slice(0, 16)}.lock`);
   const token = `${process.pid}:${crypto.randomBytes(8).toString("hex")}`;
-  before(async () => {
-    for (;;) {
-      try {
-        fs.writeFileSync(file, token, { flag: "wx" });
-        return;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      }
-      let age = 0;
-      try {
-        age = Date.now() - fs.statSync(file).mtimeMs;
-      } catch {
-        continue; // released between the two calls: take it now
-      }
-      if (age > STALE_MS) {
-        throw new Error(`${file} is ${Math.round(age / 60_000)} min old — another live-DB test run, or a crashed one. If none is running, delete it and run again.`);
-      }
-      await new Promise((r) => setTimeout(r, 250));
+  for (;;) {
+    try {
+      fs.writeFileSync(file, token, { flag: "wx" });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
-  });
-  after(() => {
+    let age = 0;
+    try {
+      age = Date.now() - fs.statSync(file).mtimeMs;
+    } catch {
+      continue; // released between the two calls: take it now
+    }
+    if (age > STALE_MS) {
+      throw new Error(`${file} is ${Math.round(age / 60_000)} min old — another live-DB test run, or a crashed one. If none is running, delete it and run again.`);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return () => {
     // Only our own lock: never one a later run took.
     try {
       if (fs.readFileSync(file, "utf8") === token) fs.rmSync(file, { force: true });
     } catch {
       // already gone
     }
+  };
+}
+
+export function takeTurnsOnLiveDb(url: string | undefined): void {
+  if (!url) return;
+  let release = () => {};
+  before(async () => {
+    release = await holdLiveDb(url);
   });
+  after(() => release());
 }

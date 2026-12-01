@@ -11,6 +11,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { GATEWAY_USER_AGENT } from "../src/gateway-identity.ts";
+import { holdLiveDb } from "./live-db-lock.ts";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-gatewaydoor-"));
 process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
@@ -3246,7 +3247,9 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
 });
 
 // With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
-test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async () => {
+test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async (t) => {
+  // postgres-live.test.ts drops every table of this database: take turns.
+  t.after(await holdLiveDb(process.env.FOLDRUN_TEST_DATABASE_URL));
   // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
   // with the password in it (CI's) otherwise left the driver none.
   const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
