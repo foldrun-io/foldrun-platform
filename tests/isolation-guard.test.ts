@@ -65,9 +65,30 @@ test("declaring multi-tenant refuses even with a single account today", () => {
 
 test("either real isolation mode is accepted", () => {
   withTenants(["alice", "bob"], () => {
-    for (const mode of ["k8s", "container"]) {
-      process.env.FOLDRUN_RUN_ISOLATION = mode;
-      assert.doesNotThrow(() => assertIsolationSafe(), mode);
+    const prev = process.env.FOLDRUN_RUNNER_RUNTIME;
+    process.env.FOLDRUN_RUNNER_RUNTIME = "gvisor";
+    try {
+      for (const mode of ["k8s", "container"]) {
+        process.env.FOLDRUN_RUN_ISOLATION = mode;
+        assert.doesNotThrow(() => assertIsolationSafe(), mode);
+      }
+    } finally {
+      prev === undefined ? delete process.env.FOLDRUN_RUNNER_RUNTIME : (process.env.FOLDRUN_RUNNER_RUNTIME = prev);
+    }
+  });
+});
+
+test("k8s without a RuntimeClass refuses to start, even for one account (FOL-237)", () => {
+  withTenants(["solo"], () => {
+    const prev = process.env.FOLDRUN_RUNNER_RUNTIME;
+    process.env.FOLDRUN_RUN_ISOLATION = "k8s";
+    try {
+      for (const v of [undefined, "", "  "]) {
+        v === undefined ? delete process.env.FOLDRUN_RUNNER_RUNTIME : (process.env.FOLDRUN_RUNNER_RUNTIME = v);
+        assert.throws(() => assertIsolationSafe(), /FOLDRUN_RUNNER_RUNTIME/, JSON.stringify(v));
+      }
+    } finally {
+      prev === undefined ? delete process.env.FOLDRUN_RUNNER_RUNTIME : (process.env.FOLDRUN_RUNNER_RUNTIME = prev);
     }
   });
 });

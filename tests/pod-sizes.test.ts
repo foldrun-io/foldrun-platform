@@ -10,6 +10,7 @@ import { setting } from "../src/settings.ts";
 import { searchPodManifest, SEARCH } from "../src/search-k8s.ts";
 import { browserPodManifest, BROWSER } from "../src/browser-k8s.ts";
 import { browsePodManifest } from "../src/browse-service.ts";
+import "./gvisor-env.ts";
 
 type Pod = { spec: { containers: { resources: { requests: Record<string, string>; limits: Record<string, string> } }[] } };
 const requests = (pod: object) => (pod as Pod).spec.containers[0]!.resources.requests;

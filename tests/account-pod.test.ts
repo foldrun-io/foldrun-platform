@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { podsWanted, poolNames, podName, accountSegment, isLabelValue, segmentIndex, stepsDemanding } from "../src/account-pod.ts";
 import { BROWSER, browserPodManifest } from "../src/browser-k8s.ts";
 import { SEARCH, searchPodManifest } from "../src/search-k8s.ts";
+import "./gvisor-env.ts";
 
 function withEnv<T>(vars: Record<string, string | undefined>, body: () => T): T {
   const prev: Record<string, string | undefined> = {};

@@ -29,6 +29,7 @@ import { ACCOUNT_LABEL, idleAccountPods } from "../src/account-pod.ts";
 import { SEARCH, searchPolicyManifests } from "../src/search-k8s.ts";
 import { readLedger, recordAccountPodSession } from "../src/ledger.ts";
 import { GALLERY } from "../src/gallery.ts";
+import "./gvisor-env.ts";
 
 type Any = Record<string, any>;
 
@@ -86,9 +87,9 @@ test("the pod is the runner image started as a Playwright server, as the agent u
     assert.deepEqual(shm.emptyDir, { medium: "Memory", sizeLimit: "1Gi" });
     assert.ok(c.volumeMounts.some((m: Any) => m.mountPath === "/dev/shm"));
   });
-  // Without a RuntimeClass configured the field is simply absent.
+  // Without a RuntimeClass configured there is no pod: never one on plain runc (FOL-237).
   withEnv({ FOLDRUN_RUNNER_RUNTIME: undefined }, () => {
-    assert.equal((browserPodManifest("acme") as Any).spec.runtimeClassName, undefined);
+    assert.throws(() => browserPodManifest("acme"), /FOLDRUN_RUNNER_RUNTIME is not set/);
   });
 });
 

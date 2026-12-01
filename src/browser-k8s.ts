@@ -63,6 +63,7 @@ import {
   ensureAccountPod,
   namespace,
   podName,
+  runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
   serviceHost,
@@ -132,7 +133,7 @@ export function browserPodManifest(seg: string, now = new Date(), name = browser
       // Model-directed pages render in here. The token would be a bearer
       // credential the API server accepts; the pod has no business with it.
       automountServiceAccountToken: false,
-      ...(process.env.FOLDRUN_RUNNER_RUNTIME ? { runtimeClassName: process.env.FOLDRUN_RUNNER_RUNTIME } : {}),
+      runtimeClassName: runnerRuntime(),
       securityContext: {
         seccompProfile: { type: "RuntimeDefault" },
         runAsNonRoot: true,
