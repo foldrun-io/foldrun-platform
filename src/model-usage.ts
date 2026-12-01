@@ -752,6 +752,28 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
     .slice(0, limit);
 }
 
+/** Which of these runs still have a model call no ledger line has charged
+ *  (FOL-635): a run's charge is final only once every call it made is in.
+ *  An open call counts too — it is still running, or will be charged at its
+ *  estimate. Read by model_usage_run_idx. */
+export async function runsWithUnsettledCalls(tenant: string, runIds: readonly string[]): Promise<Set<string>> {
+  const ids = [...new Set(runIds)];
+  if (!ids.length) return new Set();
+  if (databaseEnabled()) {
+    const out = new Set<string>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const rows = await ormRequired()
+        .selectDistinct({ runId: modelUsage.runId })
+        .from(modelUsage)
+        .where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, ids.slice(i, i + 500)), isNull(modelUsage.settledKey)));
+      for (const r of rows) if (r.runId) out.add(r.runId);
+    }
+    return out;
+  }
+  const want = new Set(ids);
+  return new Set(readFile().filter((x) => x.tenant === tenant && x.settledKey === null && x.runId && want.has(x.runId)).map((x) => x.runId as string));
+}
+
 /** An account's calls a plan stood behind that are not in the plan's
  *  counted sums yet, summed by model and by whether they hold tokens —
  *  all of them, however many (Codex review, 20 Nov 2026). Admission weighs
