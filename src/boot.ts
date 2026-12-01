@@ -343,7 +343,7 @@ export function transientDatabaseError(err: unknown): boolean {
   const code = typeof e?.code === "string" ? e.code : "";
   if (["53300", "57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return true;
   const message = typeof e?.message === "string" ? e.message : "";
-  return /timeout exceeded when trying to connect|connection terminated|too many (clients|connections)|the database system is (starting up|shutting down)/i.test(message);
+  return /timeout exceeded when trying to connect|timeout expired|connection terminated|too many (clients|connections)|the database system is (starting up|shutting down)/i.test(message);
 }
 
 // On the process, not in this module: Next.js bundles instrumentation.ts and

@@ -15,6 +15,7 @@ test("which errors mean the database is full or out of reach", () => {
   }
   assert.equal(transientDatabaseError(new Error("timeout exceeded when trying to connect")), true);
   assert.equal(transientDatabaseError(new Error("Connection terminated unexpectedly")), true);
+  assert.equal(transientDatabaseError(new Error("timeout expired")), true, "a direct connection (new Client) that did not answer in time");
   assert.equal(transientDatabaseError(new Error("sorry, too many clients already")), true);
 });
 
@@ -73,4 +74,29 @@ test("booted only goes one way, and every copy of the module sees it", async () 
   markBooted();
   assert.equal(bootComplete(), true);
   assert.equal(other.bootComplete(), true, "the copy /readyz imports sees the hook's mark");
+});
+
+test("the error a direct connection throws when it does not answer is the one boot waits out", async () => {
+  // withDirectClient (the migration) uses `new Client` with a connection
+  // timeout; its error is not the Pool's "timeout exceeded when trying to
+  // connect", and was fatal: a database slow for a few seconds crash-looped
+  // every pod of a rollout (1 Dec 2026, dev).
+  const net = await import("node:net");
+  const { Client } = await import("pg");
+  const open: import("node:net").Socket[] = [];
+  const silent = net.createServer((sock) => { open.push(sock); });
+  await new Promise<void>((r) => silent.listen(0, "127.0.0.1", r));
+  const { port } = silent.address() as import("node:net").AddressInfo;
+  const client = new Client({ host: "127.0.0.1", port, user: "x", database: "x", connectionTimeoutMillis: 200 });
+  client.on("error", () => {});
+  try {
+    await client.connect();
+    assert.fail("connected to a server that never answers");
+  } catch (err) {
+    assert.equal(transientDatabaseError(err), true, String((err as Error).message));
+  } finally {
+    await client.end().catch(() => {});
+    for (const sock of open) sock.destroy();
+    silent.close();
+  }
 });
