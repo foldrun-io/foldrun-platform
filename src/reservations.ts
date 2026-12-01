@@ -48,6 +48,10 @@ export interface Reservation {
   runId: string | null;
   usd: number;
   createdAt: string;
+  /** FOL-595: the member the run is admitted for (a user id), read from
+   *  the database's column only; absent or null: unattributed. Never
+   *  written to the file store's reservations.json (served as a file). */
+  payer?: string | null;
 }
 
 /** How many of a flow's last charges the estimate averages. */
@@ -144,7 +148,14 @@ function checkBudget(scope: string, budget: Budget | null, spent: number, held: 
  * its record exists; nothing when the install enforces no money at all
  * and neither file sets a budget, so the self-hoster's path costs nothing.
  */
-export async function reserveAdmission(tenant: string, workspace: string, flow: string | null | undefined): Promise<string | null> {
+export async function reserveAdmission(
+  tenant: string,
+  workspace: string,
+  flow: string | null | undefined,
+  /** FOL-595: the member the run is for (a user id), written on the hold;
+   *  null: unattributed. Changes nothing about what is admitted. */
+  payer: string | null = null,
+): Promise<string | null> {
   const wsBudget = workspaceBudget(tenant, workspace);
   const acBudget = accountBudget(tenant);
   const money = billing().enabled();
@@ -181,7 +192,7 @@ export async function reserveAdmission(tenant: string, workspace: string, flow: 
         const wsHeld = await heldDb(tenant, workspace, t);
         checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
-      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected.toString() });
+      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected.toString(), payer });
     });
     return id;
   }
@@ -258,7 +269,7 @@ export async function listReservations(tenant: string): Promise<Reservation[]> {
   const q = orm();
   if (!q) return readFile(tenant);
   const rows = await q.select().from(reservations).where(sql`${reservations.tenant} = ${tenant}`);
-  return rows.map((r) => ({ id: r.id, tenant: r.tenant, workspace: r.workspace, flow: r.flow, runId: r.runId, usd: Number(r.usd), createdAt: r.createdAt.toISOString() }));
+  return rows.map((r) => ({ id: r.id, tenant: r.tenant, workspace: r.workspace, flow: r.flow, runId: r.runId, usd: Number(r.usd), createdAt: r.createdAt.toISOString(), ...(r.payer ? { payer: r.payer } : {}) }));
 }
 
 /**

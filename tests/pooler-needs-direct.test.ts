@@ -17,6 +17,7 @@ test("a direct URL, a plain database or no database is fine", () => {
   assert.equal(poolerWithoutDirectUrl({ FOLDRUN_DATABASE_URL: url("foldrun-pgbouncer", "6432"), FOLDRUN_DATABASE_DIRECT_URL: url("foldrun-postgres") }), null);
   assert.equal(poolerWithoutDirectUrl({ FOLDRUN_DATABASE_URL: url("foldrun-postgres") }), null);
   assert.equal(poolerWithoutDirectUrl({ FOLDRUN_DATABASE_URL: url("x.abc.us-east-2.rds.amazonaws.com") }), null);
+  assert.equal(poolerWithoutDirectUrl({ FOLDRUN_DATABASE_URL: url("spooler-db.internal") }), null, "a name that only contains the word is not a pooler");
   assert.equal(poolerWithoutDirectUrl({}), null);
   assert.equal(poolerWithoutDirectUrl({ FOLDRUN_DATABASE_URL: "not a url" }), null);
 });

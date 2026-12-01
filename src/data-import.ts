@@ -3,7 +3,8 @@
 // supplies the destination: the pg revision store, the blob store in force
 // and the blob pins, and one named lock so two importers never run at once.
 //
-// It moves workspace content only (authored files and state/, as heads).
+// It moves workspace content (authored files and state/, as heads) and each
+// account's shelf (account AGENTS.md + library/, the scope "@library", FOL-517).
 // Runs, the trigger log and the storage index were moved by the records
 // import (records-import.ts, FOL-152) and are not read here.
 

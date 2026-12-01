@@ -1,0 +1,112 @@
+// FOL-595 slice 1: work a run causes is paid by the run's payer. A flow
+// chained on a run, and a flow started by files a run wrote, inherit the
+// payer stored on that run. A debounced burst merges events from any number
+// of causes, so it is always unattributed; so are other writers and runs
+// with no payer.
+//
+//   node --test tests/payer-triggers.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// The file store only, whatever the caller's shell holds: nothing here may
+// reach a database or a Redis someone pointed this process at. Cleared
+// BEFORE any platform module is imported.
+for (const k of ["FOLDRUN_DATABASE_URL", "FOLDRUN_DATABASE_PASSWORD", "FOLDRUN_TEST_DATABASE_URL", "FOLDRUN_REDIS_URL", "FOLDRUN_BILLING"]) delete process.env[k];
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-payer-trig-base-"));
+
+const { listRuns, parseFlow, writeRun } = await import("../../foldrun-core/src/store.ts");
+type RunRecord = import("../../foldrun-core/src/store.ts").RunRecord;
+const { fireChainedFlows, fireStorageTriggers } = await import("../../foldrun-core/src/triggers.ts");
+await import("../src/index.ts"); // the platform installed: triggered flows go to the queue
+const { admitTrigger, dueDebounced } = await import("../src/trigger-gate.ts");
+const { tick } = await import("../src/scheduler.ts");
+
+function workspace(flows: Record<string, string>) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-payer-trig-"));
+  const prev = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = root;
+  const ws = path.join(root, "acme/workspaces/desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "agents", "a"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "agents", "a", "agent.md"), "---\nname: a\n---\n\nA.\n");
+  fs.writeFileSync(path.join(ws, "AGENTS.md"), "---\nname: desk\n---\n");
+  for (const [name, body] of Object.entries(flows)) fs.writeFileSync(path.join(ws, "flows", `${name}.md`), body);
+  return {
+    done() {
+      if (prev === undefined) delete process.env.FOLDRUN_DATA;
+      else process.env.FOLDRUN_DATA = prev;
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+const ran = (id: string, flow: string, payer?: string): RunRecord => ({
+  id,
+  flow,
+  tags: [],
+  status: "completed",
+  startedAt: new Date().toISOString(),
+  finishedAt: new Date().toISOString(),
+  ...(payer ? { payer } : {}),
+  steps: [{ agent: "a", instruction: "x", group: 1, optional: false, status: "completed", events: [], result: "done", costUsd: 0 }],
+} as RunRecord);
+
+const runsOf = (flow: string) => listRuns("acme", "desk").filter((r) => r.flow === flow);
+
+test("a flow chained on a run is paid by that run's payer; a run with none chains unattributed work", async () => {
+  const w = workspace({
+    publish: "---\nname: publish\n---\n1. [[a]] — publish\n",
+    notify: "---\nname: notify\ntrigger: flow\nafter: [[flow:publish]]\noverlap: queue\n---\n1. [[a]] — tell\n",
+  });
+  try {
+    const [mine] = await fireChainedFlows("acme", "desk", ran("run-p1", "publish", "u_ana"));
+    const [cron] = await fireChainedFlows("acme", "desk", ran("run-p2", "publish"));
+    const runs = runsOf("notify");
+    assert.equal(runs.find((r) => r.id === mine)?.payer, "u_ana");
+    assert.equal(runs.find((r) => r.id === cron)?.payer, undefined);
+  } finally {
+    w.done();
+  }
+});
+
+test("files a run wrote start a storage flow its payer pays for; another writer's start none", async () => {
+  const w = workspace({ intake: "---\nname: intake\ntrigger: storage\npath: leads/\noverlap: queue\n---\n1. [[a]] — read them\n" });
+  try {
+    writeRun("acme", "desk", ran("run-w", "export", "u_ana"));
+    const [byRun] = await fireStorageTriggers("acme", "desk", ["leads/a.csv"], "run:run-w");
+    const [byUpload] = await fireStorageTriggers("acme", "desk", ["leads/b.csv"], "upload:ana@acme.test");
+    const runs = runsOf("intake");
+    assert.equal(runs.find((r) => r.id === byRun)?.payer, "u_ana");
+    assert.equal(runs.find((r) => r.id === byUpload)?.payer, undefined);
+  } finally {
+    w.done();
+  }
+});
+
+test("a debounced burst is nobody's to pay for: files a member's run wrote, held by debounce, fire an unattributed run", async () => {
+  const w = workspace({ orders: "---\nname: orders\ntrigger: storage\npath: in/\ndebounce: 1\n---\n1. [[a]] — go\n" });
+  try {
+    writeRun("acme", "desk", ran("run-w1", "export", "u_ana"));
+    writeRun("acme", "desk", ran("run-w2", "export", "u_ana"));
+    assert.deepEqual(await fireStorageTriggers("acme", "desk", ["in/a.csv"], "run:run-w1"), [], "held, not started");
+    await fireStorageTriggers("acme", "desk", ["in/b.csv"], "run:run-w2");
+    const f = parseFlow("orders.md", "---\nname: orders\ntrigger: storage\npath: in/\ndebounce: 1\n---\n1. [[a]] — go\n");
+    // A direct admission with no payer to give is held the same way.
+    await admitTrigger("acme", "desk", f, { body: "c", tag: "storage_event" });
+    const due = await dueDebounced(Date.now() + 60_000);
+    assert.equal(due.length, 1);
+    assert.equal("payer" in due[0]!, false, "the held burst names no member");
+    // Held again, then fired by the scheduler: the run it makes is unattributed.
+    await fireStorageTriggers("acme", "desk", ["in/c.csv"], "run:run-w1");
+    await tick(new Date(Date.now() + 60_000));
+    const fired = runsOf("orders");
+    assert.equal(fired.length, 1);
+    assert.equal(fired[0]!.payer, undefined);
+  } finally {
+    w.done();
+  }
+});

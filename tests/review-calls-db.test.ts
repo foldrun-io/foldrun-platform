@@ -1,4 +1,4 @@
-// One review per Idempotency-Key on POST /v1/foldrun/review (FOL-417), on
+// One review per Idempotency-Key on POST /v1/review (FOL-417), on
 // Postgres: a key taken once, a finished review replayed, another review
 // under the key refused, a running one answered "running", a stuck one
 // answered "lost" (never run twice), a refused one freed; only the claim's

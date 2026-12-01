@@ -11,17 +11,28 @@
 //   fetch:  plain HTTP from our own address, through fetchPublic (internal
 //           names and addresses refused, every redirect hop checked, the
 //           body capped) → the residential proxy rung (next slice).
+//   extract: the file downloaded the same way (followHops), then read by
+//           foldrun's extraction (extract.ts) here when this process may
+//           reach the parser, else by the worker (media-reads.ts), as a
+//           gateway call's attached images and PDFs are.
+//   docs:   Context7 (docs-read.ts), on the platform's key when one is set,
+//           else its keyless rate; one fixed host, no redirect followed.
 //
 // foldrun's own vendor accounts: the built-in tools never take a caller's
 // vendor key (owner, 25 Nov 2026; a customer wires their own vendor through
 // apis:, mcpServers:, scripts: or tools/). A key never leaves this process.
 
+import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
+import { rateLimit } from "./cache.ts";
+import { readDocs } from "./docs-read.ts";
+import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, ratePerMinute, withExtractSlot, type ExtractResult } from "./extract.ts";
+import { MediaReadFailed, MediaReadRefused, MediaReadTooLarge, MEDIA_READ_RAW_MAX, MEDIA_READ_TEXT_MAX, readsViaWorker, readViaWorker, type ReadOutcome } from "./media-reads.ts";
 import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
 import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
-import type { FetchError, FetchResult, SearchError, SearchResult, ToolRunners } from "./server-tools.ts";
+import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners } from "./server-tools.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
 
@@ -208,30 +219,28 @@ const blocked = (res: Response) => res.status === 403 || res.status === 429 || r
 
 const MAX_HOPS = 5;
 
-/** Plain HTTP from our own address. Redirects are followed here, one hop at
- *  a time, so the tool's domain rule (`allow`) is checked on every hop, as
- *  fetchPublic checks internal addresses on every hop. */
-export async function directFetch(
+/** One GET through fetchPublic with redirects followed here, one hop at a
+ *  time, so the tool's domain rule (`allow`) is checked on every hop, as
+ *  fetchPublic checks internal addresses on every hop. The answer of the
+ *  last hop, its body capped at `maxBytes` (read it to find out), and its URL. */
+export async function followHops(
   url: string,
-  opts: { maxChars: number; allow?: (url: string) => boolean; signal?: AbortSignal },
-  deps: { fetchPublic?: typeof fetchPublic; now?: () => Date } = {},
-): Promise<{ page: FetchResult; via: string } | { error: FetchError }> {
-  const get = deps.fetchPublic ?? fetchPublic;
-  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-  let res: Response | null = null;
+  opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number },
+  get: typeof fetchPublic = fetchPublic,
+): Promise<{ res: Response; url: string } | { error: "url_not_allowed" | "url_not_accessible" }> {
   let current = url;
   for (let hop = 0; ; hop++) {
     if (opts.allow && !opts.allow(current)) return { error: "url_not_allowed" };
+    let res: Response;
     try {
-      res = await get(current, { headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5" }, redirect: "manual", signal }, { maxBytes: FETCH_MAX_BYTES });
+      res = await get(current, { headers: { "user-agent": UA, accept: opts.accept }, redirect: "manual", signal: opts.signal }, { maxBytes: opts.maxBytes });
     } catch (err) {
       // An internal address, a refused connection, a timeout: not reachable.
       void (err instanceof PrivateAddressError);
       return { error: "url_not_accessible" };
     }
     const loc = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
-    if (!loc) break;
+    if (!loc) return { res, url: current };
     await res.body?.cancel().catch(() => {});
     if (hop + 1 >= MAX_HOPS) return { error: "url_not_accessible" };
     try {
@@ -241,6 +250,19 @@ export async function directFetch(
     }
     if (!/^https?:/i.test(current)) return { error: "url_not_accessible" };
   }
+}
+
+/** Plain HTTP from our own address (followHops), a page read as text. */
+export async function directFetch(
+  url: string,
+  opts: { maxChars: number; allow?: (url: string) => boolean; signal?: AbortSignal },
+  deps: { fetchPublic?: typeof fetchPublic; now?: () => Date } = {},
+): Promise<{ page: FetchResult; via: string } | { error: FetchError }> {
+  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  const got = await followHops(url, { ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
+  if ("error" in got) return got;
+  const { res, url: current } = got;
   if (res.status === 429 || blocked(res) || !res.ok) {
     await res.body?.cancel().catch(() => {});
     return { error: res.status === 429 ? "too_many_requests" : "url_not_accessible" };
@@ -263,6 +285,214 @@ export async function directFetch(
     return { error: "unsupported_content_type" };
   }
   return { page: { url: current, title, text: text.slice(0, opts.maxChars), mediaType: type || "text/plain", retrievedAt: (deps.now ?? (() => new Date()))().toISOString() }, via: "direct" };
+}
+
+// ------------------------------------------------------------ foldrun_extract (FOL-519)
+
+/** How long one foldrun_extract may take, download and reading together. */
+export const EXTRACT_TOOL_MS = 180_000;
+/** The most a file the worker reads may weigh: its bytes travel base64 in a
+ *  media_reads row, held to MEDIA_READ_DATA_MAX encoded (32 MiB), so 24 MiB raw. */
+export const EXTRACT_VIA_WORKER_MAX_BYTES = MEDIA_READ_RAW_MAX;
+
+/** Bytes this process may hold for foldrun_extract downloads at once
+ *  (FOLDRUN_EXTRACT_TOOL_INFLIGHT_MB, default 96): each call reserves its
+ *  most before it downloads, so the caps on calls at once (16 an account,
+ *  128 a process) never add up past the gateway's memory. */
+export const extractInflightMaxBytes = (env: NodeJS.ProcessEnv = process.env) => {
+  const n = Number(env.FOLDRUN_EXTRACT_TOOL_INFLIGHT_MB);
+  return Math.floor((Number.isFinite(n) && n > 0 ? n : 96) * 1024 * 1024);
+};
+let inflightBytes = 0;
+/** Bytes reserved right now (tests, the ops view). */
+export const extractInflightNow = () => inflightBytes;
+
+/** A file's type from its media type, for the parser's name hint and for
+ *  the kind the worker's answer (text only) does not carry. */
+const TYPES: [RegExp, string, string][] = [
+  [/^application\/pdf$/, "pdf", "pdf"],
+  [/^application\/vnd\.openxmlformats-officedocument\.wordprocessingml/, "office", "docx"],
+  [/^application\/vnd\.openxmlformats-officedocument\.spreadsheetml/, "office", "xlsx"],
+  [/^application\/vnd\.openxmlformats-officedocument\.presentationml/, "office", "pptx"],
+  [/^application\/msword$/, "office", "doc"],
+  [/^application\/vnd\.ms-excel$/, "office", "xls"],
+  [/^application\/vnd\.ms-powerpoint$/, "office", "ppt"],
+  [/^application\/vnd\.oasis\.opendocument\.text$/, "office", "odt"],
+  [/^application\/vnd\.oasis\.opendocument\.spreadsheet$/, "office", "ods"],
+  [/^application\/vnd\.oasis\.opendocument\.presentation$/, "office", "odp"],
+  [/^text\/html$|^application\/xhtml\+xml$/, "html", "html"],
+  [/^text\/csv$/, "text", "csv"],
+  [/^text\//, "text", "txt"],
+  [/^image\/(png|jpeg|gif|webp|tiff|bmp)$/, "image", ""],
+  [/^audio\//, "audio", ""],
+  [/^video\//, "video", ""],
+];
+const EXT_KIND: Record<string, string> = { pdf: "pdf", docx: "office", doc: "office", xlsx: "office", xls: "office", pptx: "office", ppt: "office", odt: "office", ods: "office", odp: "office", rtf: "office", html: "html", htm: "html", txt: "text", csv: "text", md: "text", png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", tif: "image", tiff: "image", bmp: "image", mp3: "audio", wav: "audio", m4a: "audio", ogg: "audio", flac: "audio", mp4: "video", mov: "video", webm: "video", mkv: "video" };
+
+/** The file's name for the parser: the URL path's last segment, with the
+ *  media type's extension when it has none. */
+export function extractFileName(url: string, mediaType: string): string {
+  let last = "";
+  try {
+    last = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
+    last = decodeURIComponent(last);
+  } catch {
+    // a segment that is not valid percent-encoding stays as written
+  }
+  last = last.replace(/[\u0000-\u001f\u007f\\/]/g, "").slice(-200);
+  if (/\.[A-Za-z0-9]{1,5}$/.test(last)) return last;
+  const t = TYPES.find(([re]) => re.test(mediaType));
+  const ext = t?.[2] || (t && mediaType.split("/")[1]?.replace(/^x-/, "").replace("jpeg", "jpg").replace("mpeg", "mp3")) || "";
+  return `${last || "file"}${ext ? `.${ext}` : ""}`;
+}
+
+/** The kind and format told for a file read by the worker (which answers its text alone). */
+function guessKind(name: string, mediaType: string): { kind: string; format: string } {
+  const ext = /\.([A-Za-z0-9]{1,5})$/.exec(name)?.[1]?.toLowerCase() ?? "";
+  const kind = EXT_KIND[ext] ?? TYPES.find(([re]) => re.test(mediaType))?.[1] ?? "unknown";
+  return { kind, format: ext || mediaType || "unknown" };
+}
+
+/** An extraction's refusal (its HTTP status), as the tool's error code. */
+function codeOfStatus(status: number | null | undefined): ExtractToolError {
+  if (status === 429) return "too_many_requests";
+  if (status === 413) return "too_large";
+  if (status === 400 || status === 415 || status === 422) return "unsupported_content_type";
+  return "unavailable";
+}
+function extractErrorCode(err: unknown): ExtractToolError {
+  return err instanceof ExtractError ? codeOfStatus(err.status) : "unavailable";
+}
+
+export interface ExtractDeps {
+  fetchPublic?: typeof fetchPublic;
+  /** This process may reach the account's parser (extract.ts extractConfiguredFor). */
+  configured?: (tenant: string) => boolean;
+  /** Else: the worker reads files for this process (media-reads.ts). */
+  viaWorker?: () => boolean;
+  rate?: (key: string, limit: number, windowSec: number) => Promise<{ allowed: boolean }>;
+  slot?: <T>(tenant: string, actor: string, fn: () => Promise<T>) => Promise<T>;
+  extract?: (tenant: string, bytes: Buffer, opts: { name: string; lang: string; ocr: "auto" | "always" | "never"; signal: AbortSignal }) => Promise<ExtractResult>;
+  workerRead?: (tenant: string, bytes: Buffer, opts: { name: string; signal: AbortSignal; actor: string; deadlineMs: number; lang: string; ocr: string; onQueued: (settled: Promise<void>) => void }) => Promise<ReadOutcome>;
+  timeoutMs?: number;
+  /** In place of extractInflightMaxBytes(). */
+  inflightMaxBytes?: number;
+}
+
+/**
+ * One foldrun_extract: the same limits as POST /v1/extract — its rate per
+ * credential (`extract:<tenant>:<actor>`, ratePerMinute(); the actor is
+ * `key:<id>`, the bucket /v1/extract counts that key in) and one of the
+ * account's extraction places (withExtractSlot, accountCap()) — then the
+ * file downloaded through followHops (fetchPublic, `allow` on every hop),
+ * at most extractMaxBytes(), and read. Where this process cannot reach the
+ * parser (the cluster's gateway) the worker reads it, in the account's place
+ * there, at most EXTRACT_VIA_WORKER_MAX_BYTES, with lang and ocr, and writes
+ * back the parser's facts or its refusal (media-reads.ts); a worker older
+ * than those columns answers the text alone, and the kind is told from the
+ * file's type. Before any byte is fetched the call reserves its most in the
+ * process's byte budget (extractInflightMaxBytes; none free:
+ * too_many_requests), so a file is never larger than that budget either.
+ * extractFile caches by the file's hash, so nothing is cached by URL here.
+ */
+export async function extractUrl(
+  tenant: string,
+  actor: string,
+  input: ExtractToolInput,
+  opts: { allow: (url: string) => boolean; signal?: AbortSignal },
+  deps: ExtractDeps = {},
+): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }> {
+  const here = (deps.configured ?? extractConfiguredFor)(tenant);
+  const viaWorker = !here && (deps.viaWorker ?? readsViaWorker)();
+  if (!here && !viaWorker) return { error: "unavailable" };
+  const budget = deps.inflightMaxBytes ?? extractInflightMaxBytes();
+  const maxBytes = Math.min(here ? extractMaxBytes() : Math.min(extractMaxBytes(), EXTRACT_VIA_WORKER_MAX_BYTES), budget);
+  if (inflightBytes + maxBytes > budget) return { error: "too_many_requests" };
+  inflightBytes += maxBytes;
+  // A worker's row may still be going in (its bytes, base64, held by the
+  // insert) after the call stopped waiting: the reservation is kept until it settles.
+  const holds: Promise<void>[] = [];
+  try {
+    return await reserved(tenant, actor, input, opts, deps, here, maxBytes, (p) => holds.push(p));
+  } finally {
+    if (holds.length) void Promise.allSettled(holds).then(() => (inflightBytes -= maxBytes));
+    else inflightBytes -= maxBytes;
+  }
+}
+
+async function reserved(
+  tenant: string,
+  actor: string,
+  input: ExtractToolInput,
+  opts: { allow: (url: string) => boolean; signal?: AbortSignal },
+  deps: ExtractDeps,
+  here: boolean,
+  maxBytes: number,
+  onQueued: (settled: Promise<void>) => void,
+): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }> {
+  // Counted before any byte is fetched, as /v1/extract counts the upload.
+  const rate = await (deps.rate ?? rateLimit)(`extract:${tenant}:${actor}`, ratePerMinute(), 60).catch(() => ({ allowed: true }));
+  if (!rate.allowed) return { error: "too_many_requests" };
+  const timeoutMs = deps.timeoutMs ?? EXTRACT_TOOL_MS;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  const got = await followHops(input.url, { allow: opts.allow, signal, accept: "*/*", maxBytes }, deps.fetchPublic);
+  if ("error" in got) return got;
+  const { res, url } = got;
+  if (res.status === 429 || blocked(res) || !res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return { error: res.status === 429 ? "too_many_requests" : "url_not_accessible" };
+  }
+  const declared = Number(res.headers.get("content-length") ?? NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return { error: "too_large" };
+  }
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(await res.arrayBuffer());
+  } catch (err) {
+    return { error: err instanceof ResponseTooLarge || (err as Error)?.name === "ResponseTooLarge" ? "too_large" : "url_not_accessible" };
+  }
+  if (!bytes.length) return { error: "url_not_accessible" };
+  const mediaType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  const name = extractFileName(url, mediaType);
+
+  if (here) {
+    const slot = deps.slot ?? ((t, a, fn) => withExtractSlot(t, a, fn));
+    const read = deps.extract ?? ((t, b, o) => extractFile(t, b, o));
+    try {
+      const r = await slot(tenant, actor, () => read(tenant, bytes, { name, lang: input.lang, ocr: input.ocr, signal }));
+      return {
+        result: { url, kind: r.kind, format: r.format, text: r.text, ...(r.pages !== undefined ? { pages: r.pages } : {}), ...(r.seconds !== undefined ? { seconds: r.seconds } : {}), truncated: r.truncated, ...(r.warnings.length ? { warnings: r.warnings } : {}) },
+        via: "foldrun-extract",
+      };
+    } catch (err) {
+      return { error: extractErrorCode(err) };
+    }
+  }
+  const workerRead = deps.workerRead ?? ((t, b, o) => readViaWorker(t, b, o));
+  try {
+    const r = await workerRead(tenant, bytes, { name, signal, actor, deadlineMs: timeoutMs, lang: input.lang, ocr: input.ocr, onQueued });
+    // The worker keeps a little over 200 KB of a file's text: at that, it was cut.
+    const cut = Buffer.byteLength(r.text, "utf8") >= MEDIA_READ_TEXT_MAX - 64;
+    const cutNote = cut ? ["the text was cut at 200 KB"] : [];
+    if (r.kind !== undefined && r.format !== undefined) {
+      // A worker that writes the parser's facts (and so took lang and ocr).
+      const warnings = [...(r.warnings ?? []), ...cutNote];
+      return { result: { url, kind: r.kind, format: r.format, text: r.text, ...(r.pages !== undefined ? { pages: r.pages } : {}), ...(r.seconds !== undefined ? { seconds: r.seconds } : {}), truncated: r.truncated === true || cut, ...(warnings.length ? { warnings } : {}) }, via: "foldrun-extract-worker" };
+    }
+    // An older worker: the text alone, read with its defaults. A call that
+    // asked for other options was not read as asked: no answer, rather than
+    // a wrong one (mixed worker versions during a rollout).
+    if (input.lang !== "auto" || input.ocr !== "auto") return { error: "unavailable" };
+    return { result: { url, ...guessKind(name, mediaType), text: r.text, truncated: cut, ...(cutNote.length ? { warnings: cutNote } : {}) }, via: "foldrun-extract-worker" };
+  } catch (err) {
+    if (err instanceof MediaReadTooLarge) return { error: "too_large" };
+    if (err instanceof MediaReadRefused) return { error: "too_many_requests" };
+    if (err instanceof MediaReadFailed) return { error: codeOfStatus(err.status) };
+    return { error: "unavailable" };
+  }
 }
 
 /** The ladder for one account's request, held to the caps on searches and
@@ -298,6 +528,16 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     },
     async fetchPage(url, opts) {
       return directFetch(url, opts);
+    },
+    // Not charged: /v1/extract is not either (the console's extract prices
+    // are charged: false); priced the day /v1/extract is.
+    async extract(input, ctx) {
+      return extractUrl(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
+    },
+    // docs_read (FOL-303): the same per-key bucket as POST /v1/docs; charged
+    // by the gateway's pricedRunners at pricing.tool_docs, not here.
+    async docs(input, ctx) {
+      return readDocs(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },
   };
 }

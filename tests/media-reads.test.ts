@@ -72,3 +72,27 @@ test("the worker keeps only a block's first 200 KiB of text, and stops reading a
   await new Promise((r) => setTimeout(r, 2500));
   assert.ok(aborted, "the worker's read was stopped");
 });
+
+test("foldrun_extract's rows (FOL-519): lang and ocr reach the worker; the parser's facts, or its refusal's code and status, come back; a gateway block sends none", async () => {
+  const { MediaReadFailed, MediaReadTooLarge, MEDIA_READ_RAW_MAX } = await import("../src/media-reads.ts");
+  const seen: unknown[] = [];
+  startMediaReads(async (_t, _b, o) => (seen.push([o.lang, o.ocr]), { text: "doc", kind: "pdf", format: "pdf", pages: 3, seconds: undefined, truncated: true, warnings: ["w1", 7 as unknown as string] }));
+  const r = await readViaWorker("acme", Buffer.from("pdf"), { name: "a.pdf", deadlineMs: 5000, lang: "fa", ocr: "always" });
+  assert.deepEqual(r, { text: "doc", kind: "pdf", format: "pdf", pages: 3, truncated: true, warnings: ["w1"] }, "facts back, bounded (a non-text warning dropped)");
+  await readViaWorker("acme", Buffer.from("png"), { name: "image.png", deadlineMs: 5000 });
+  assert.deepEqual(seen, [["fa", "always"], [undefined, undefined]], "a gateway call's block sends no options");
+  resetMediaReadsForTests();
+  // A refusal: an error with code and status (an ExtractError) is written back as such.
+  startMediaReads(async () => {
+    throw Object.assign(new Error("this account already has 3 extractions running"), { status: 429, code: "too_many_running" });
+  });
+  const e = await readViaWorker("acme", Buffer.from("x"), { name: "a.pdf", deadlineMs: 5000 }).catch((x: unknown) => x);
+  assert.ok(e instanceof MediaReadFailed);
+  assert.deepEqual([e.message, e.code, e.status], ["this account already has 3 extractions running", "too_many_running", 429]);
+  resetMediaReadsForTests();
+  // A worker that writes only the text (an older one): no facts.
+  startMediaReads(async () => ({ text: "plain" }));
+  assert.deepEqual(await readViaWorker("acme", Buffer.from("x"), { name: "a.pdf", deadlineMs: 5000 }), { text: "plain" });
+  // Bytes whose base64 would pass the row limit are never queued.
+  await assert.rejects(readViaWorker("acme", Buffer.alloc(MEDIA_READ_RAW_MAX + 1), { name: "big.pdf", deadlineMs: 300 }), MediaReadTooLarge);
+});

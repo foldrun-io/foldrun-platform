@@ -1,6 +1,6 @@
 // Speech to text on foldrun's own pods (11 Nov 2026, design:
 // foldrun-infra/docs/media-to-text-2026-11.md). The gateway's
-// POST /v1/foldrun/transcribe hands a recording here; this sends it to a
+// POST /v1/transcribe hands a recording here; this sends it to a
 // whisper.cpp server (`whisper-server`, its /inference route) in the
 // foldrun-transcribe pods, which hold no credentials and reach nothing.
 //
@@ -210,7 +210,7 @@ function stopped(timeoutMs: number): TranscribeError {
  * Persian model exists, that one transcribes it again; any other code goes
  * to the general model in that language.
  *
- * `/talk`'s entry (the gateway's POST /v1/foldrun/transcribe): at most
+ * `/talk`'s entry (the gateway's POST /v1/transcribe): at most
  * MAX_SECONDS of audio, TIMEOUT_MS to answer.
  */
 export async function transcribe(wav: Buffer, lang: string, env: NodeJS.ProcessEnv = process.env, cancel?: AbortSignal, tenant?: string): Promise<Transcript> {

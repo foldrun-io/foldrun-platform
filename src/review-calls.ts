@@ -1,4 +1,6 @@
-// One review per Idempotency-Key on POST /v1/foldrun/review (FOL-417).
+// One review per Idempotency-Key on POST /v1/review (FOL-417); POST /v1/docs
+// (FOL-303) keeps its reads here too, its keys written `docs|…` as review's
+// are `review|…`, until FOL-520's tool_calls holds every tool route's.
 //
 // A laptop that lost the answer to a review sends it again with the same
 // key: it gets the review it paid for, never a second model call and never a
@@ -61,14 +63,19 @@ export async function claimReview(tenant: string, invocation: string, inputHash:
   return row.stale ? { kind: "lost" } : { kind: "running" };
 }
 
-/** The review is done: its answer is what a retry gets. Only the claim's own owner writes it. */
-export async function finishReview(tenant: string, invocation: string, owner: string, result: unknown): Promise<void> {
+/** The review is done: its answer is what a retry gets. Only the claim's own owner writes it. True when it was
+ *  kept (one row written), so a caller that must not answer before it is kept can tell (docs, Codex review). */
+export async function finishReview(tenant: string, invocation: string, owner: string, result: unknown): Promise<boolean> {
   if (!databaseEnabled()) {
     const had = mem.get(memKey(tenant, invocation));
-    if (had && had.owner === owner && had.state === "running") Object.assign(had, { state: "done", result });
-    return;
+    if (had && had.owner === owner && had.state === "running") {
+      Object.assign(had, { state: "done", result });
+      return true;
+    }
+    return false;
   }
-  await ormRequired().execute(sql`UPDATE review_calls SET state = 'done', result = ${JSON.stringify(result)}::jsonb WHERE tenant = ${tenant} AND invocation = ${invocation} AND owner = ${owner} AND state = 'running'`);
+  const r = await ormRequired().execute(sql`UPDATE review_calls SET state = 'done', result = ${JSON.stringify(result)}::jsonb WHERE tenant = ${tenant} AND invocation = ${invocation} AND owner = ${owner} AND state = 'running' RETURNING tenant`);
+  return r.rows.length === 1;
 }
 
 /** The review was refused before anything was paid: no row, so a retry runs it again. */

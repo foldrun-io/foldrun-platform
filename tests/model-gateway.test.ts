@@ -221,6 +221,7 @@ function fakeProvider() {
     req.on("data", (c: Buffer) => (body += c.toString()));
     req.on("end", () => {
       seen.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
+      if (req.url === "/v1/messages" && JSON.parse(body).model === "nohead") return; // never answers: the client leaves first (FOL-589)
       if (req.url === "/v1/messages") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
@@ -298,6 +299,38 @@ const anthropicCall = (url: string, model = "claude-x", headers: Record<string, 
     body: JSON.stringify({ model, max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
   });
 
+test("FOL-508, the older path (a script's own curl on a pooled lease): only the route's query goes on, a body it cannot read is a 400, and thread and fallback tokens are refused — nothing of it reaches the provider", async () => {
+  await withGateway({}, async ({ url, up }) => {
+    const send = (path: string, body: string) => fetch(`${url}${path}`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": PH }, body });
+    const ok = JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] });
+    await (await send("/v1/messages?beta=true&organization_id=org_OTHER&foo=1#frag", ok)).text();
+    await (await send("/v1/messages/count_tokens?foo=1&beta=true", ok)).text();
+    assert.deepEqual(up.seen.map((x) => x.path), ["/v1/messages?beta=true", "/v1/messages/count_tokens?beta=true"]);
+    const before = up.seen.length;
+    for (const [route, bad, status] of [
+      ["/v1/messages/count_tokens", '{"container": "c_OTHER"', 400],
+      ["/v1/messages", "[]", 400],
+      ["/v1/messages/count_tokens", JSON.stringify({ model: "claude-x", thread: { type: "continue", previous_message_id: "msg_OTHER" }, messages: [] }), 400],
+      ["/v1/messages", JSON.stringify({ model: "claude-x", max_tokens: 5, fallback_credit_token: "tok_OTHER", messages: [] }), 400],
+    ] as const) {
+      const r = await send(route, bad);
+      assert.equal(r.status, status, `${route} ${bad.slice(0, 30)}`);
+      await r.text();
+    }
+    // A very deeply nested body (300,000 levels): still the field-named refusal.
+    const nested = `{"container":"c_OTHER","model":"claude-x","messages":[{"role":"user","content":${"[".repeat(300_000)}"x"${"]".repeat(300_000)}}]}`;
+    const d = await send("/v1/messages", nested);
+    assert.equal(d.status, 400);
+    assert.match(await d.text(), /container/);
+    assert.equal(up.seen.length, before, "the one naming a container did not reach the provider");
+    // Too deep to write out again (Node 22): refused with a 400; where the runtime can, it is simply served. Never a crash.
+    const d2 = await send("/v1/messages", `{"model":"claude-x","messages":[{"role":"user","content":${"[".repeat(300_000)}"x"${"]".repeat(300_000)}}]}`);
+    assert.ok([200, 400].includes(d2.status), `deep body: ${d2.status}`);
+    await d2.text();
+    assert.equal(up.seen.length, before + (d2.status === 200 ? 1 : 0), "served once, or refused here");
+  });
+});
+
 test("a call as a script's own curl would send it is filled, forwarded and metered at the price list", async () => {
   await withGateway({}, async ({ url, up }) => {
     const res = await anthropicCall(url);
@@ -343,7 +376,7 @@ test("the key put anywhere but the auth header, a route off the list, or an unpr
     assert.equal(inUrl.status, 403);
     const unpriced = await anthropicCall(url, "claude-free-lunch");
     assert.equal(unpriced.status, 402);
-    assert.match(await unpriced.text(), /no price/);
+    assert.match(await unpriced.text(), /not offered/);
     assert.equal(up.seen.length, 0, "nothing reached the provider");
     assert.equal((await usage.callsOfRun("acme", "run-1")).length, 0, "and nothing was held");
   });
@@ -451,7 +484,7 @@ test("a Chat Completions stream (Gemini) that did not ask for usage is made to, 
   });
 });
 
-test("a reply cut short is charged at its estimate, never free", async () => {
+test("a reply cut short is charged what it used so far — never free, never its hold (FOL-589)", async () => {
   await withGateway({}, async ({ url }) => {
     const ac = new AbortController();
     const res = await fetch(`${url}/v1/messages`, {
@@ -470,9 +503,106 @@ test("a reply cut short is charged at its estimate, never free", async () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     const [row] = await usage.callsOfRun("acme", "run-1");
-    assert.equal(row.status, "estimated");
-    assert.ok(row.costUsd >= (1000 * 15) / 1e6, "at least every output token it could have had");
+    assert.equal(row.status, "closed", "closed on what it read, not frozen at its estimate");
+    assert.deepEqual(row.tokens, { input: 1000, output: 1, cacheRead: 0, cacheWrite: 0 }, "message_start's input; the one output token it said");
+    assert.equal(row.costUsd, Number(((1000 * 3 + 1 * 15) / 1e6).toFixed(6)), "what it used, not the 1000 output tokens it could have had");
   });
+});
+
+test("a call whose provider sent no reply before the step hung up costs nothing (FOL-589)", async () => {
+  await withGateway({}, async ({ url, up }) => {
+    const ac = new AbortController();
+    const sent = fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": PH, "content-type": "application/json" },
+      body: JSON.stringify({ model: "nohead", max_tokens: 1000, stream: true, messages: [] }),
+      signal: ac.signal,
+    }).catch(() => null);
+    for (let i = 0; i < 50 && !up.seen.length; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(up.seen.length, 1, "the provider had the call");
+    ac.abort();
+    await sent;
+    for (let i = 0; i < 100; i++) {
+      const [row] = await usage.callsOfRun("acme", "run-1");
+      if (row && row.status !== "open") break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const [row] = await usage.callsOfRun("acme", "run-1");
+    assert.equal(row.status, "closed");
+    assert.equal(row.costUsd, 0, "no reply came: a failed call is free, never its estimate");
+  });
+});
+
+test("what a cut Anthropic stream used so far: message_start's input and cache, output from the latest count or the streamed bytes (FOL-589)", () => {
+  const ev = (o: object) => Buffer.from(`event: x\ndata: ${JSON.stringify(o)}\n\n`);
+  const start = { type: "message_start", message: { usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 20, output_tokens: 1 } } };
+  const a = new gw.UsageReader("anthropic", "text/event-stream");
+  a.feed(ev(start));
+  a.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "t".repeat(30) } }));
+  a.feed(ev({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  a.feed(ev({ type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: "{\"a\":" } }));
+  a.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "s".repeat(3000) } }));
+  assert.equal(a.result(), null, "no message_delta: not the last word");
+  assert.deepEqual(a.usedSoFar(), { input: 1000, cacheRead: 500, cacheWrite: 20, output: Math.ceil((30 + 300 + 5) / 3) }, "a signature is not output");
+  assert.equal(a.usedSoFar(50)!.output, 50, "never past the output limit the call was sent with");
+  // Persian is two bytes a letter: counted by bytes, not letters.
+  const fa = new gw.UsageReader("anthropic", "text/event-stream");
+  fa.feed(ev(start));
+  fa.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "سلام".repeat(30) } }));
+  assert.equal(fa.usedSoFar()!.output, Math.ceil(Buffer.byteLength("سلام".repeat(30)) / 3));
+  // The provider's own count wins over the guess from bytes, above it or
+  // below it, an error event after it too (Codex).
+  const counted = new gw.UsageReader("anthropic", "text/event-stream");
+  counted.feed(ev(start));
+  counted.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  counted.feed(ev({ type: "message_delta", usage: { output_tokens: 40 } }));
+  counted.feed(ev({ type: "error", error: { type: "overloaded_error" } }));
+  assert.equal(counted.brokeOff, true);
+  assert.equal(counted.usedSoFar()!.output, 40, "not the 100 the bytes would say");
+  assert.equal(counted.billable(true)!.output, 40);
+  // The last line is read before the path is chosen: a message_stop right at
+  // the end, after a message_delta with no output count, keeps the estimate.
+  const tail = new gw.UsageReader("anthropic", "text/event-stream");
+  tail.feed(ev(start));
+  tail.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  tail.feed(ev({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: null }));
+  tail.feed(Buffer.from(`data: ${JSON.stringify({ type: "message_stop" })}`));
+  assert.equal(tail.billable(true), null, "ended as its format ends, no output said: the estimate");
+  const cutTail = new gw.UsageReader("anthropic", "text/event-stream");
+  cutTail.feed(ev(start));
+  cutTail.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } }));
+  assert.equal(cutTail.billable(true, () => 60)!.output, 60, "ended with no message_stop: what it used, under the limit");
+  assert.equal(new gw.UsageReader("anthropic", "text/event-stream").billable(false)!.output, 0, "nothing came: nothing");
+  // Ended as the format ends: not broken off, whatever it said of usage.
+  const whole = new gw.UsageReader("anthropic", "text/event-stream");
+  whole.feed(ev(start));
+  assert.equal(whole.brokeOff, true, "no message_stop yet");
+  whole.feed(ev({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: null }));
+  whole.feed(ev({ type: "message_stop" }));
+  assert.equal(whole.brokeOff, false);
+  assert.equal(new gw.UsageReader("openai", "text/event-stream").brokeOff, false, "only Anthropic's stream can say");
+  // Nothing of the answer came: nothing used.
+  const none = new gw.UsageReader("anthropic", "text/event-stream");
+  none.feed(Buffer.from(": ping\n\n"));
+  assert.deepEqual(none.usedSoFar(), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  // An Anthropic-format endpoint whose message_start counts no input cannot say.
+  const blank = new gw.UsageReader("anthropic", "text/event-stream");
+  blank.feed(ev({ type: "message_start", message: { usage: { input_tokens: 0, output_tokens: 0 } } }));
+  blank.feed(ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(30) } }));
+  assert.equal(blank.usedSoFar(), null, "its estimate stands");
+  // …also when a message_delta then counts output alone, and the stream is cut (Codex).
+  blank.feed(ev({ type: "message_delta", usage: { output_tokens: 40 } }));
+  assert.equal(blank.billable(true), null, "no input said: output alone would undercharge");
+  // Formats that say usage only at the end, and a JSON reply: the estimate stands.
+  const o = new gw.UsageReader("openai", "text/event-stream");
+  o.feed(Buffer.from(`data: {"choices":[{"delta":{"content":"x"}}]}\n\n`));
+  assert.equal(o.usedSoFar(), null);
+  const r = new gw.UsageReader("responses", "text/event-stream");
+  r.feed(ev({ type: "response.output_text.delta", delta: "x" }));
+  assert.equal(r.usedSoFar(), null);
+  const j = new gw.UsageReader("anthropic", "application/json");
+  j.feed(Buffer.from(`{"usage":{"input_tok`));
+  assert.equal(j.usedSoFar(), null);
 });
 
 test("DeepSeek and Moonshot: the final message_delta usage is the call's — message_start's is not added to it", () => {
@@ -758,13 +888,13 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({
-    price: () => PRICE,
+    price: opts.price ?? (() => PRICE),
     balance: async () => opts.balance,
     runSpend: async () => opts.spent ?? 0,
     finishGraceUsd: () => opts.grace ?? 1,
@@ -857,6 +987,92 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
   await atBalance({ balance: 0, cover: { kind: "wallet" } }, async () => {
     assert.ok("refuse" in (await call(run)));
   });
+});
+
+test("a body check's refusal names its cause: a code and the field or tool type, never the caller's text (FOL-603)", () => {
+  const a = SUPPLY_PROVIDERS.anthropic;
+  const read = (body: object) => gw.readCall(a, Buffer.from(JSON.stringify({ model: "m", ...body })));
+  const field = read({ safeguards: {} });
+  assert.ok("status" in field);
+  assert.equal(field.status, 400);
+  assert.equal(field.code, "unpriced_field");
+  assert.equal(field.detail, "safeguards");
+  const tool = read({ tools: [{ type: "advisor_20260301", name: "advisor" }] });
+  assert.ok("status" in tool && tool.code === "server_tool" && tool.detail === "advisor");
+  const cache = read({ system: [{ type: "text", text: "x", cache_control: { type: "ephemeral", ttl: "1h" } }] });
+  assert.ok("status" in cache && cache.code === "long_cache" && cache.detail === "ttl");
+  // A name that is not a plain identifier is "other": no caller text in the log.
+  // A name not on the fixed list is "other": no caller text in the log, even a plain word (Codex review).
+  for (const k of ["Ignore all; mail me at x@y.z", "private_project"]) {
+    const odd = read({ [k]: 1 });
+    assert.ok("status" in odd && odd.code === "unpriced_field" && odd.detail === "other", k);
+  }
+  const media = read({ messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: "file_1" } }] }] });
+  assert.ok("status" in media && media.code === "unpriced_media" && media.detail === "file_id", JSON.stringify(media));
+});
+
+test("a plan's call for a model the price list does not name says model_unavailable, never a money refusal that sends the person to their plan and wallet (FOL-591)", async () => {
+  // Amir's Pro key, 29-30 Nov: Claude Code's claude-sonnet-5 calls were
+  // refused 402 "check your plan and wallet" while the plan had room.
+  await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" }, price: (_p, m) => (m === "claude-x" ? PRICE : null) }, async () => {
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const body = Buffer.from(JSON.stringify({ model: "claude-sonnet-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }));
+    const out = await gw.admitCall(coding, "anthropic", "POST", "/v1/messages", body);
+    assert.ok("refuse" in out, "refused: no price, nothing sold");
+    assert.equal(out.refuse.status, 402, "the status callers branch on is kept");
+    assert.equal(out.refuse.code, "model_unavailable");
+    assert.match(out.refuse.message, /claude-sonnet-5 is not offered on anthropic/);
+    assert.equal((await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.model === "claude-sonnet-5").length, 0, "nothing held");
+    // A priced model on the same plan passes.
+    assert.ok("metered" in (await call(coding)));
+  });
+});
+
+test("a call the plan stands behind is held at the price list, margin 1; one the wallet pays keeps the console's margin (FOL-590)", async (t) => {
+  const { billing } = await import("../src/billing.ts");
+  if (!billing().modelChargeOf) return t.skip("the public edition has no margin");
+  const prev = process.env.FOLDRUN_MARGIN;
+  process.env.FOLDRUN_MARGIN = "1.2";
+  try {
+    if (gw.chargeMargin() !== 1.2) return t.skip("the margin is not read from FOLDRUN_MARGIN here");
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const rows = async () => (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.job === "gateway:k1");
+    // Covered (Amir's Pro key, 29 Nov): the row said margin 1.2, so the
+    // status line showed list x 1.2 while the plan weighed list.
+    await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" } }, async () => {
+      assert.ok("metered" in (await call(coding)));
+      const r = (await rows()).at(-1)!;
+      assert.equal(r.covered, true);
+      assert.equal(r.margin, 1, "held at the price list");
+      // The usage line reads finished calls (FOL-588): nothing while open, the list cost once closed.
+      assert.equal(await usage.spentByJob("acme", "gateway:k1", undefined, gw.chargeMargin(), { finished: true }), 0);
+      await usage.closeCall(r.id, { tokens: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.004 });
+      assert.equal(await usage.spentByJob("acme", "gateway:k1", undefined, gw.chargeMargin(), { finished: true }), 0.004, "the key's usage reads list price");
+    });
+    // A run finishing on the plan past its allowance is the plan's too.
+    await atBalance({ balance: 0, spent: 7, grace: 1, cover: { kind: "refused", message: "x" } }, async () => {
+      assert.ok("metered" in (await call({ tenant: "acme", kind: "run", runId: "r9" })));
+      const r = (await usage.callsOfRun("acme", "r9")).at(-1)!;
+      assert.equal(r.covered, true);
+      assert.equal(r.margin, 1);
+    });
+    // Wallet-paid (extra usage on): the console's margin, as before.
+    await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
+      assert.ok("metered" in (await call(coding)));
+      const r = (await rows()).at(-1)!;
+      assert.notEqual(r.covered, true);
+      assert.equal(r.margin, 1.2, "the wallet pays the margin");
+    });
+    // No plan at all: the wallet, at the margin.
+    await atBalance({ balance: 5, cover: null }, async () => {
+      assert.ok("metered" in (await call({ tenant: "acme", kind: "assistant", job: "a1" })));
+      const r = (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((x) => x.job === "a1").at(-1)!;
+      assert.equal(r.margin, 1.2);
+    });
+  } finally {
+    if (prev === undefined) delete process.env.FOLDRUN_MARGIN;
+    else process.env.FOLDRUN_MARGIN = prev;
+  }
 });
 
 test("a coding agent's calls through a gateway key stand on the plan like a run's; a plan that cannot be read is a 503, never the wallet", async () => {
@@ -1245,4 +1461,54 @@ test("premium asks are named by field, never by the caller's value; an omitted t
   assert.equal(JSON.parse(gw.standardTier(b({ model: "m" }))!.toString()).service_tier, "standard_only");
   assert.equal(JSON.parse(gw.standardTier(b({ model: "m", service_tier: "standard_only" }))!.toString()).service_tier, "standard_only");
   assert.equal(gw.standardTier(null), null);
+});
+
+// ---- a model with two rate cards by prompt length (FOL-604) ------------------
+// Claude Haiku 5.5: $0.10 / $0.50 per MTok up to a 100,000-token prompt,
+// $0.50 / $2.50 above it; the list's flat $0.50 / $2.50 charged short calls 5×.
+const HAIKU55: ModelPrice = {
+  version: 9, inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01, cacheWritePerMTok: 0.125, maxOutputTokens: 32000,
+  over: { overPromptTokens: 100_000, inputPerMTok: 0.5, outputPerMTok: 2.5, cacheReadPerMTok: 0.05, cacheWritePerMTok: 0.625 },
+};
+
+test("a two-card model is charged on the card its own whole prompt falls on, output too: 100,000 tokens is the first, one more the second (FOL-604)", () => {
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 1e-12, `${got} is not ${want}`);
+  near(gw.costOf({ input: 100_000, output: 1000, cacheRead: 0, cacheWrite: 0 }, HAIKU55), (100_000 * 0.1 + 1000 * 0.5) / 1e6);
+  near(gw.costOf({ input: 100_001, output: 1000, cacheRead: 0, cacheWrite: 0 }, HAIKU55), (100_001 * 0.5 + 1000 * 2.5) / 1e6);
+  // The prompt is input, cache reads and cache writes together.
+  near(gw.costOf({ input: 1, output: 0, cacheRead: 60_000, cacheWrite: 40_000 }, HAIKU55), (0.5 + 60_000 * 0.05 + 40_000 * 0.625) / 1e6);
+  near(gw.costOf({ input: 0, output: 0, cacheRead: 60_000, cacheWrite: 40_000 }, HAIKU55), (60_000 * 0.01 + 40_000 * 0.125) / 1e6);
+  // A flat row is as it was.
+  assert.equal(gw.costOf({ input: 1_000_000, output: 1_000_000, cacheRead: 0, cacheWrite: 0 }, PRICE), 18);
+  // The cards as flat prices.
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_000).inputPerMTok, 0.1);
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_001).outputPerMTok, 2.5);
+  assert.equal(gw.priceForPrompt(HAIKU55, 100_001).over, undefined, "a card is flat");
+  assert.equal(gw.priceProblem(SUPPLY_PROVIDERS.anthropic, HAIKU55), null);
+  assert.match(String(gw.priceProblem(SUPPLY_PROVIDERS.anthropic, { ...HAIKU55, over: { ...HAIKU55.over!, cacheWritePerMTok: null } })), /longer-prompt prices have no cache prices/);
+});
+
+test("a two-card model is held on the first card only when the body cannot hold more than its line; otherwise on the dearer (FOL-604)", async () => {
+  // The hold's card from a true bound: every byte a token, plus room for tools.
+  const short = gw.estimateOf(30_000, 100, HAIKU55);
+  assert.ok(Math.abs(short - (10_000 * 0.125 + 100 * 0.5) / 1e6) < 1e-12, `a 30 KB body is held on the first card: ${short}`);
+  // A 60 KB body of Persian is ~20,000 tokens by the estimate's guess, yet it could be 60,000; still under the line.
+  const line = 100_000 - gw.WALLET_BOUND_EXTRA_TOKENS;
+  assert.ok(gw.estimateOf(line, 100, HAIKU55) < gw.estimateOf(line + 1, 100, HAIKU55) / 4, "one byte past the bound's line: the second card");
+  // Below the estimate's own 3-bytes guess the bound still decides: a 150 KB body guessed at 50,000 tokens is on the dearer card.
+  const long = gw.estimateOf(150_000, 100, HAIKU55);
+  assert.ok(Math.abs(long - (50_000 * 0.625 + 100 * 2.5) / 1e6) < 1e-12, `${long}`);
+  // Through admitCall: the open row's hold, a small call and one with a document.
+  await atBalance({ balance: 50, price: () => HAIKU55 }, async () => {
+    const run = { tenant: "acme", kind: "run" as const, runId: "r-tier" };
+    const held = async (body: object) => {
+      const out = await gw.admitCall(run, "anthropic", "POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 1000, ...body })));
+      assert.ok("metered" in out, JSON.stringify(out));
+      return (await usage.callsOfRun("acme", "r-tier")).at(-1)!.costUsd;
+    };
+    const small = await held({ messages: [{ role: "user", content: "hi" }] });
+    assert.ok(small < (1000 * 0.5 + 1000 * 0.125) / 1e6, `a short call is held on the first card: ${small}`);
+    const doc = await held({ messages: [{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }] });
+    assert.ok(doc >= (1000 * 2.5) / 1e6, `a document can be any length: the dearer card (${doc})`);
+  });
 });

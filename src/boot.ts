@@ -19,7 +19,7 @@ import path from "node:path";
 import { installPlatform } from "./index.ts";
 import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
-import { migrate, databaseEnabled, assertDirectUrlForPooler } from "./db.ts";
+import { migrate, databaseEnabled, assertDirectUrlForPooler, assertDatabaseTlsVerified } from "./db.ts";
 import { loadTenantKeys, ensureTenantKey, rewrapTenantKeys, rootKeyProvider, startTenantKeyRefresh } from "./tenant-keys.ts";
 import { rewrapTenantSecrets, sealVaultBindings, vaultWritesBound } from "../../foldrun-core/src/secrets.ts";
 import { listTenants, accountDir } from "../../foldrun-core/src/store.ts";
@@ -418,6 +418,12 @@ async function prepareOnce(): Promise<void> {
     // Before the first query: a pooled URL with no direct one makes LISTEN deaf.
     assertDirectUrlForPooler();
     try {
+      assertDatabaseTlsVerified();
+    } catch (err) {
+      opsError("db.tls_not_verified", err);
+      throw err;
+    }
+    try {
       const applied = await migrate();
       if (applied.length) opsLog("info", "db.migrations_applied", { count: applied.length });
     } catch (err) {
@@ -681,7 +687,9 @@ async function startLoopsOnce(): Promise<void> {
       if (!x.extractConfigured() && !toolsOnDemand()) return;
       const m = await import("./media-reads.ts");
       // In the account's extraction slot, held while the parser reads (its pod kept up while it does).
-      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal })));
+      // The options and the parser's facts travel in the row for foldrun_extract (FOL-519); a gateway call's
+      // attached files send none and read only the text.
+      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal, ...(o.lang ? { lang: o.lang } : {}), ...(o.ocr ? { ocr: o.ocr as "auto" | "always" | "never" } : {}) })));
     })
     .catch((err) => opsError("media_read.start_failed", err));
   // Rotated OAuth refresh tokens of released v2 leases reach the vault even

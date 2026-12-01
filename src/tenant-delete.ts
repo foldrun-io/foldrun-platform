@@ -28,7 +28,8 @@ import { deleteShares } from "./shares.ts";
 import { deleteAdminState } from "./admin.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { destroyTenantKey } from "./tenant-keys.ts";
-import { deleteTenantPeopleDb } from "./users-db.ts";
+import { deleteTenantPeopleDb, PEOPLE_LOCK } from "./users-db.ts";
+import { revokeTenantKeysDb } from "./api-keys-db.ts";
 import { assertSafeName } from "../../foldrun-core/src/store.ts";
 import { deleteSearchPod, perAccountSearchEnabled } from "./search-k8s.ts";
 import { deleteBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
@@ -37,6 +38,8 @@ import { deleteTenantDeliveries } from "./webhook-deliveries.ts";
 import { deleteTenantPreferences } from "./email-preferences.ts";
 import { deleteTenantFlags } from "./flags.ts";
 import { deleteApiUsageFor } from "./api-usage.ts";
+import { deleteGatewayCallsFor } from "./gateway-calls.ts";
+import { deleteGatewayTraceFor } from "./gateway-trace.ts";
 import { deleteTenantInvites } from "./invites.ts";
 import { deleteTenantA2aTasks } from "./a2a-tasks.ts";
 import { deleteTenantSessionMessages } from "./session-messages.ts";
@@ -54,6 +57,8 @@ export interface DeletionReport {
   keyDestroyed: boolean;
   queueJobsRemoved: number;
   sessionsRevoked: number;
+  /** FOL-490: the account's API keys, revoked with it. */
+  keysRevoked?: number;
   filesRemoved: boolean;
   ledgerKept: number;
   /** Its team invites, pending or not — each names an address it was sent to. */
@@ -117,8 +122,12 @@ export async function deleteTenant(
 
     // The account's queue, its sessions and its people go together or not at
     // all (FOL-469): a person whose first account this was moves on to the
-    // one they joined earliest, and one with no other account goes with it.
+    // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
+    // the rows kept for the spend and audit that name them).
     await q.transaction(async (t) => {
+      // Under the people lock (FOL-572), as key minting is: a mint already under way commits before the
+      // key sweep below and is swept; one after it finds no person on the team and is refused.
+      await t.execute(sql`select pg_advisory_xact_lock(${PEOPLE_LOCK})`);
       report.queueJobsRemoved = (await t.delete(queue).where(eq(queue.tenant, tenant)).returning({ id: queue.id })).length;
 
       report.sessionsRevoked = (
@@ -128,6 +137,10 @@ export async function deleteTenant(
           .where(and(eq(sessions.tenant, tenant), isNull(sessions.revokedAt)))
           .returning({ id: sessions.id })
       ).length;
+
+      // Its API keys too: the funnel finds a key by its hash and never asks
+      // whether the account is still there (FOL-490).
+      report.keysRevoked = await revokeTenantKeysDb(tenant, t);
 
       const people = await deleteTenantPeopleDb(tenant, t);
       report.peopleRemoved = people.removed;
@@ -156,6 +169,8 @@ export async function deleteTenant(
   await deleteTenantPreferences(tenant).catch(() => {});
   await deleteTenantFlags(tenant).catch(() => {});
   await deleteApiUsageFor(tenant).catch(() => {});
+  await deleteGatewayCallsFor(tenant).catch(() => {});
+  await deleteGatewayTraceFor(tenant).catch(() => {});
   // The text extracted from its files, and its extraction jobs (extract.ts).
   await deleteTenantExtracts(tenant).catch(() => {});
   // Its images and PDFs from gateway calls, waiting or read (media-reads.ts).

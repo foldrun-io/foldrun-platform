@@ -125,6 +125,10 @@ export const ledger = pgTable(
      *  ledger.ts `entryBucket` derives those from kind and reason (7 Nov
      *  2026, FOL-125). */
     bucket: text("bucket"),
+    /** FOL-595: the member who pays for this line — their user id (never an
+     *  email). NULL: unattributed (automation, a key not minted for a
+     *  person, a line with no member such as a top-up, rows from before). */
+    payer: text("payer"),
   },
   (t) => [
     check("ledger_kind_check", sql`${t.kind} IN ('topup','run','adjustment','grant','expire')`),
@@ -208,6 +212,9 @@ export const reservations = pgTable(
     runId: text("run_id"),
     usd: numeric("usd", { precision: 14, scale: 6 }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    /** FOL-595: the member the run is admitted for (a user id); NULL for
+     *  unattributed work. Recorded only, nothing reads it yet. */
+    payer: text("payer"),
   },
   (t) => [
     uniqueIndex("reservations_run_idx").on(t.runId).where(sql`${t.runId} IS NOT NULL`),
@@ -1046,6 +1053,11 @@ export const modelUsage = pgTable(
      *  claim whose line never landed counts its window from — not the
      *  call's own age, since a backlog is claimed late (0035). */
     settledAt: timestamp("settled_at", { withTimezone: true }),
+    /** The call's last sign of life: set while its reply is still coming
+     *  in (touchCall). The sweep ages an open call from here, not from
+     *  its start, so a long stream is not charged as a lost one (FOL-592).
+     *  Null: no sign yet, aged from created_at. */
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
     /** The margin in force when the call was held (10 Nov 2026): it is
      *  charged at cost_usd × margin, so a margin changed later does not
      *  re-price it — not in the ledger, not against a gateway key's limits.
@@ -1072,6 +1084,11 @@ export const modelUsage = pgTable(
     // the hold is above it (an account key's wallet bound, FOL-208), so a
     // call left open is settled at its estimate, never at the bound.
     estimateUsd: numeric("estimate_usd", { precision: 14, scale: 6 }),
+    /** FOL-595: the member who pays for the call — their user id (a run's
+     *  payer, or the person behind a `foldrun login` key). NULL:
+     *  unattributed (automation, a key not minted for a person, rows from
+     *  before). Not `payer_reason`, which says plan or wallet. */
+    payer: text("payer"),
   },
   (t) => [
     index("model_usage_tenant_day_idx").on(t.tenant, t.day),
@@ -1455,6 +1472,16 @@ export const runRecords = pgTable(
     index("run_records_context_idx")
       .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
       .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
+    // A conversation's checkpoint lookup (records-pg conversationWindow.checkpoint):
+    // only runs whose summary says `checkpoint`, newest first.
+    index("run_records_checkpoint_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
+      .where(sql`(${t.summary} ->> 'checkpoint') = 'true'`),
+    // The turns a checkpoint does not cover (conversationWindow.turns): a range of
+    // finished_at within one conversation, so the count reads the uncovered turns only.
+    index("run_records_context_finished_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.finishedAt)
+      .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
     // FOL-168: an end customer's open runs (records-pg openRunsOfCustomer).
     index("run_records_customer_live_idx")
       .on(t.tenant, sql`(${t.summary} ->> 'customer')`)
@@ -1795,7 +1822,7 @@ export const browseJobs = pgTable(
 );
 
 /**
- * POST /v1/foldrun/review (FOL-417): one review per caller's Idempotency-Key,
+ * POST /v1/review (FOL-417): one review per caller's Idempotency-Key,
  * so a retry gets the answer it paid for and never a second model call.
  * `invocation` is bound to the key and the customer; `inputHash` refuses the
  * same key for another review. Swept after a day.
@@ -1839,6 +1866,21 @@ export const mediaReads = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
     startedAt: timestamp("started_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
+    // foldrun_extract (FOL-519): the options the worker reads the file with
+    // (null: its defaults, as for a gateway call's attached files) …
+    lang: text("lang"),
+    ocr: text("ocr"),
+    // … and what it found: the extraction's refusal (its code and HTTP
+    // status), or the parser's facts beside the text. Null from a worker
+    // older than these columns.
+    errorCode: text("error_code"),
+    errorStatus: integer("error_status"),
+    kind: text("kind"),
+    format: text("format"),
+    pages: integer("pages"),
+    seconds: doublePrecision("seconds"),
+    truncated: boolean("truncated"),
+    warnings: jsonb("warnings"),
   },
   (t) => [index("media_reads_state_idx").on(t.state, t.createdAt), index("media_reads_tenant_idx").on(t.tenant, t.state)],
 );
@@ -1868,4 +1910,64 @@ export const runRequests = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
   },
   (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.request] }), index("run_requests_created_idx").on(t.createdAt)],
+);
+
+
+/** One model call through the gateway, as counts and words (FOL-581): what an
+ *  account's own Diagnostics page and `foldrun usage --calls` read, so a bug
+ *  like "the client opens a window per step" shows as parallel tool calls.
+ *  NEVER a prompt, a reply, a tool's input, a URL or a result (gateway-observe.ts).
+ *  Written in batches by the pod (gateway-calls.ts); pruned after
+ *  GATEWAY_CALLS_KEEP_DAYS; deleted with the account. */
+export const gatewayCalls = pgTable(
+  "gateway_calls",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().default(now()),
+    key: text("key"),
+    client: text("client").notNull(),
+    clientVersion: text("client_version"),
+    provider: text("provider").notNull(),
+    model: text("model").notNull(),
+    status: integer("status").notNull(),
+    ms: integer("ms").notNull(),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    tools: integer("tools").notNull().default(0),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    parallelCalls: integer("parallel_calls").notNull().default(0),
+    repeatedCalls: integer("repeated_calls").notNull().default(0),
+    toolErrors: integer("tool_errors").notNull().default(0),
+    stopReason: text("stop_reason"),
+    /** Tool calls by family, e.g. {"browser":3}: closed words only. */
+    families: jsonb("families"),
+  },
+  (t) => [index("gateway_calls_tenant_at_idx").on(t.tenant, t.at), index("gateway_calls_at_idx").on(t.at)],
+);
+
+/** An account's switched-on trace (FOL-581): while `until` is in the future the
+ *  gateway keeps, for this account's own calls, what the model asked its tools
+ *  to do (the tool name and its input, secrets masked, cut) — never a prompt,
+ *  a reply's text or a tool's result. The account's admin switches it on for a
+ *  few minutes; it expires by itself. */
+export const gatewayTrace = pgTable("gateway_trace", {
+  tenant: text("tenant").primaryKey(),
+  until: timestamp("until", { withTimezone: true }).notNull(),
+  startedBy: text("started_by"),
+});
+
+/** What a trace kept: one row per tool call the model made. Pruned after a day. */
+export const gatewayTraceSteps = pgTable(
+  "gateway_trace_steps",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().default(now()),
+    callId: text("call_id").notNull(),
+    client: text("client").notNull(),
+    tool: text("tool").notNull(),
+    input: text("input").notNull(),
+  },
+  (t) => [index("gateway_trace_steps_tenant_at_idx").on(t.tenant, t.at)],
 );

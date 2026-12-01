@@ -122,6 +122,13 @@ export interface LedgerEntry {
    *  moves between pots. Readers that know the stamp ship first; the
    *  operator turns it on after. */
   bucket?: LedgerBucket | "any";
+  /** FOL-595: the member who pays for this line — their user id in the
+   *  account, never an email. On a run's line, the run's payer; on a
+   *  settlement of foldrun's models, its calls' payer. Absent or null:
+   *  unattributed (automation, a key not minted for a person, a line that
+   *  is nobody's spend such as a top-up, lines from before). Recorded
+   *  only: no balance, cap or report reads it yet. */
+  payer?: string | null;
 }
 
 export type LedgerBucket = "plan" | "bought";
@@ -639,6 +646,9 @@ export async function recordRunCost(
     /** The prices the work started under (the run's admission snapshot, an
      *  assistant job's start); absent: the live prices. */
     pricing?: PriceSnapshot | null;
+    /** FOL-595: the member who pays (the run record's payer), written on
+     *  the line. Absent: unattributed. */
+    payer?: string | null;
   },
 ): Promise<LedgerEntry | null> {
   const m = asMeter(meter);
@@ -684,6 +694,7 @@ export async function recordRunCost(
     key: `run:${runId}`,
     ...(pricing ? { pricingVersion: pricing.version } : {}),
     ...(attribution?.flow ? { flow: attribution.flow } : {}),
+    ...(attribution?.payer ? { payer: attribution.payer } : {}),
     ...(attribution?.steps?.length
       ? (() => {
           const agents = attributeToAgents(attribution.steps, charge, pricing);

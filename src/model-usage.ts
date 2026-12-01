@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { modelUsage } from "./schema.ts";
@@ -59,6 +60,8 @@ export interface ModelUsageRow {
   settledKey: string | null;
   /** When it was claimed for its ledger line. */
   settledAt?: string | null;
+  /** Last sign of life of a call still streaming (touchCall); ages an open row. */
+  lastSeenAt?: string | null;
   /** The margin in force when it was held: charged at costUsd × margin.
    *  Null on rows from before 10 Nov 2026 (charged at the margin when settled). */
   margin?: number | null;
@@ -70,6 +73,9 @@ export interface ModelUsageRow {
   payerReason?: string | null;
   /** Billed at this, not the hold, if it closes with no usage (schema.ts estimateUsd). */
   estimateUsd?: number | null;
+  /** FOL-595: the member who pays for the call (a user id); absent or
+   *  null: unattributed. Not payerReason (plan or wallet). */
+  payer?: string | null;
 }
 
 export interface OpenCall {
@@ -85,6 +91,10 @@ export interface OpenCall {
   /** The margin in force now (what a dollar of the price list is charged
    *  as), kept on the row so a later margin change re-prices nothing. */
   margin?: number;
+  /** The margin in force now, for rows from before margins were kept (null
+   *  margin) when a missing counter is filled: never this call's own, which
+   *  is 1 for a covered call or a tool (FOL-590, Codex review). */
+  legacyMargin?: number;
   /** A plan the account bought stands behind this call (billing().planCover). */
   covered?: boolean;
   /** The job's own limits (a gateway key's), in dollars CHARGED: held on
@@ -102,6 +112,10 @@ export interface OpenCall {
    *  counter in the same transaction, null for none. */
   customer?: string | null;
   customerDailyUsd?: number | null;
+  /** FOL-595: the member who pays (a user id) — a run's payer, or the
+   *  person behind a `foldrun login` key; null: unattributed. Recorded on
+   *  the row; it changes nothing about what is held or refused. */
+  payer?: string | null;
 }
 
 export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
@@ -138,6 +152,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ...(call.covered ? { covered: true } : {}),
     ...(call.payerReason ? { payerReason: call.payerReason } : {}),
     ...(billingEstimate !== null ? { estimateUsd: billingEstimate } : {}),
+    ...(call.payer ? { payer: call.payer } : {}),
   };
   // What this call is held at, charged.
   const heldCharge = row.costUsd * (call.margin ?? 1);
@@ -230,12 +245,13 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(call.covered ? { covered: true, coveredCountedAt: null } : {}),
           ...(call.payerReason ? { payerReason: call.payerReason } : {}),
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
+          ...(call.payer ? { payer: call.payer } : {}),
         }),
       );
       if (got === "ok") return { ok: true as const, id };
       if (typeof got !== "string") return got;
       if (round >= 3) return { ok: false, spentUsd: 0, capUsd, reason: "foldrun's models: this account's spend is being recounted — try the call again in a moment" };
-      await fillCounters(call.tenant, scopes.map((sc) => sc.scope), day, job, margin);
+      await fillCounters(call.tenant, scopes.map((sc) => sc.scope), day, job, call.legacyMargin ?? margin);
     }
   }
   return fileLocked(() => {
@@ -244,7 +260,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     if (capUsd > 0 && spent + row.costUsd > capUsd) return refuse(spent);
     if (call.jobLimits && row.job) {
       const mine = rows.filter((x) => x.tenant === call.tenant && x.job === row.job);
-      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.margin ?? 1);
+      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.legacyMargin ?? call.margin ?? 1);
       const refused = jobRefusal(
         mine.reduce((n, x) => n + charged(x), 0),
         mine.filter((x) => x.day === day).reduce((n, x) => n + charged(x), 0),
@@ -253,7 +269,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       if (refused) return refused;
     }
     if (custCap !== null) {
-      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.margin ?? 1);
+      const charged = (x: ModelUsageRow) => x.costUsd * (x.margin ?? call.legacyMargin ?? call.margin ?? 1);
       const today = rows.filter((x) => x.tenant === call.tenant && x.customer === call.customer && x.day === day).reduce((n, x) => n + charged(x), 0);
       if (today + heldCharge > custCap) return customerFull(today, custCap);
       row.margin = call.margin ?? 1;
@@ -262,6 +278,63 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     writeFile(rows);
     return { ok: true as const, id };
   });
+}
+
+/** A sign of life from a call still streaming: the sweep ages an open call
+ *  from here. Touches an open, unsettled row only. */
+export async function touchCall(id: string, now = new Date()): Promise<void> {
+  if (databaseEnabled()) {
+    await ormRequired().update(modelUsage).set({ lastSeenAt: now }).where(and(eq(modelUsage.id, id), eq(modelUsage.status, "open"), isNull(modelUsage.settledKey)));
+    return;
+  }
+  await fileLocked(() => {
+    const r = readFile();
+    const x = r.find((y) => y.id === id && y.status === "open" && y.settledKey === null);
+    if (!x) return;
+    x.lastSeenAt = now.toISOString();
+    writeFile(r);
+  });
+}
+
+type Outcome = { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number };
+const closing = new Set<string>();
+/** Close a call, and if the write fails keep trying until it lands. A
+ *  failed close left the row open, and an open row is charged at its
+ *  worst-case estimate once the sweep reaches it: a call the provider
+ *  refused (free) paid for. The first attempt is awaited; a failure is
+ *  retried in the background, backing off to `maxDelayMs`, until it lands or
+ *  `giveUpMs` has passed (kept under the sweep's age, so a row is never
+ *  both retried and swept). Resolves once the first attempt is made. */
+export async function closeUntilLanded(id: string, outcome: Outcome, opts: { firstDelayMs?: number; maxDelayMs?: number; giveUpMs?: number; close?: typeof closeCall } = {}): Promise<{ landed: boolean }> {
+  const close = opts.close ?? closeCall;
+  try {
+    await close(id, outcome);
+    return { landed: true };
+  } catch (err) {
+    opsError("gateway.close_retrying", err);
+  }
+  if (closing.has(id)) return { landed: false };
+  closing.add(id);
+  const { firstDelayMs = 2_000, maxDelayMs = 60_000, giveUpMs = 10 * 60_000 } = opts;
+  const until = Date.now() + giveUpMs;
+  void (async () => {
+    let delay = firstDelayMs;
+    try {
+      while (Date.now() < until) {
+        await new Promise<void>((r) => setTimeout(r, delay).unref());
+        try {
+          await close(id, outcome);
+          return;
+        } catch {
+          delay = Math.min(delay * 2, maxDelayMs);
+        }
+      }
+      opsError("gateway.close_gave_up", new Error("close never landed; the sweep settles the call at its estimate"));
+    } finally {
+      closing.delete(id);
+    }
+  })();
+  return { landed: false };
 }
 
 /** Close a call with what it cost. `estimated` when no usage came back:
@@ -602,33 +675,40 @@ export async function spentToday(tenant: string, now = new Date()): Promise<numb
  *  or one UTC day — each row at the margin it was held at; a row from before
  *  margins were kept, at `margin` (pass the one in force now). The gateway's
  *  keys are jobs — `gateway:<key id>` — so this is a key's spend against its
- *  limits. `margin` 1 gives the price list's cost for such rows. */
-export async function spentByJob(tenant: string, job: string, day?: string, margin = 1): Promise<number> {
+ *  limits. `margin` 1 gives the price list's cost for such rows.
+ *  `finished`: calls that have ended only (closed, or at their estimate),
+ *  never an open call's hold — what a person is shown as spent, so the
+ *  number only goes up (FOL-588). A limit is checked in reserveCall, which
+ *  counts holds; this never decides one. */
+export async function spentByJob(tenant: string, job: string, day?: string, margin = 1, opts: { finished?: boolean } = {}): Promise<number> {
   if (databaseEnabled()) {
+    const ended = opts.finished ? sql` AND status <> 'open'` : sql``;
     const [r] = (
       await ormRequired().execute(
         day
-          ? sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND day = ${day}`
-          : sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job}`,
+          ? sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND day = ${day}${ended}`
+          : sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job}${ended}`,
       )
     ).rows as { s: string }[];
     return round6(Number(r?.s ?? 0));
   }
-  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && (!day || x.day === day)).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
+  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && (!day || x.day === day) && (!opts.finished || x.status !== "open")).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
 }
 
 /** What a job's wallet-paid calls were CHARGED (an account key's wallet
- *  budget, FOL-208): every call the plan did not cover. */
-export async function walletSpentByJob(tenant: string, job: string, margin = 1): Promise<number> {
+ *  budget, FOL-208): every call the plan did not cover. `finished` as for
+ *  spentByJob: ended calls only, for what a person is shown (FOL-588). */
+export async function walletSpentByJob(tenant: string, job: string, margin = 1, opts: { finished?: boolean } = {}): Promise<number> {
   if (databaseEnabled()) {
+    const ended = opts.finished ? sql` AND status <> 'open'` : sql``;
     const [r] = (
       await ormRequired().execute(
-        sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false`,
+        sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false${ended}`,
       )
     ).rows as { s: string }[];
     return round6(Number(r?.s ?? 0));
   }
-  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
+  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true && (!opts.finished || x.status !== "open")).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
 }
 
 /** The calls one run made (for its charge and the per-step trace). */
@@ -651,21 +731,23 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
 }
 
 /** Rows no ledger line has charged yet, oldest first. Open rows count once
- *  they are older than `openAfterMs` — a call that never closed (the proxy
- *  died mid-stream) is charged at its estimate, not forgotten. */
+ *  their last sign of life (touchCall, else their start) is older than
+ *  `openAfterMs` — a call that never closed (the proxy died mid-stream) is
+ *  charged at its estimate, not forgotten; one still streaming is left
+ *  alone however long it runs (FOL-592). */
 export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now()): Promise<ModelUsageRow[]> {
   const cutoff = new Date(now - openAfterMs);
   if (databaseEnabled()) {
     const rows = await ormRequired()
       .select()
       .from(modelUsage)
-      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR ${modelUsage.createdAt} < ${cutoff})`))
+      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);
   }
   return readFile()
-    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.createdAt) < cutoff.getTime()))
+    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, limit);
 }
@@ -685,24 +767,43 @@ export interface PendingCovered {
   estimated: boolean;
   tokens: UsageTokens;
   costUsd: number;
+  /** The longest one call's prompt (input + cache read + cache write) in
+   *  the group: what picks a per-call prompt card for the sum (FOL-604). */
+  maxPrompt?: number;
 }
-export async function pendingCovered(tenant: string): Promise<PendingCovered[]> {
+/** `lines`: the prompt lengths where a price list's card changes (Claude
+ *  Haiku 5.5's 100,000). Calls are grouped by which side of each line their
+ *  own prompt falls on, so a group's calls all share one card and its
+ *  longest prompt names it (FOL-604, Codex): never a long call and a short
+ *  one priced together. Every line counts: one left out could put a long
+ *  call and a short one in one group (Codex). */
+export async function pendingCovered(tenant: string, lines: readonly number[] = []): Promise<PendingCovered[]> {
+  const cut = [...new Set(lines.filter((l) => Number.isInteger(l) && l > 0))].sort((a, b) => a - b);
+  const promptOf = (u: { input: number; cacheRead: number; cacheWrite: number }) => u.input + u.cacheRead + u.cacheWrite;
   if (databaseEnabled()) {
+    const prompt = sql`(coalesce(input_tokens, 0) + coalesce(cache_read_tokens, 0) + coalesce(cache_write_tokens, 0))`;
+    const band = cut.length ? sql.join(cut.map((l) => sql`(${prompt} > ${l})::int`), sql` + `) : sql`0`;
     const res = await ormRequired().execute(sql`
-      SELECT provider, model, (status IN ('open', 'estimated')) AS estimated,
+      SELECT provider, model, estimated,
         coalesce(sum(input_tokens), 0)::float8 AS input, coalesce(sum(output_tokens), 0)::float8 AS output,
         coalesce(sum(cache_read_tokens), 0)::float8 AS cache_read, coalesce(sum(cache_write_tokens), 0)::float8 AS cache_write,
-        coalesce(sum(cost_usd), 0)::float8 AS cost
-      FROM model_usage
-      WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
-        AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
-      GROUP BY provider, model, (status IN ('open', 'estimated'))`);
-    return (res.rows as { provider: string; model: string; estimated: boolean; input: number; output: number; cache_read: number; cache_write: number; cost: number }[]).map((r) => ({
+        coalesce(sum(cost_usd), 0)::float8 AS cost,
+        coalesce(max(prompt), 0)::float8 AS max_prompt
+      FROM (
+        SELECT provider, model, (status IN ('open', 'estimated')) AS estimated, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
+          ${prompt} AS prompt, ${band} AS band
+        FROM model_usage
+        WHERE tenant = ${tenant} AND covered = true AND covered_counted_at IS NULL
+          AND (settled_key IS NULL OR settled_at > now() - interval '1 day')
+      ) u
+      GROUP BY provider, model, estimated, band`);
+    return (res.rows as { provider: string; model: string; estimated: boolean; input: number; output: number; cache_read: number; cache_write: number; cost: number; max_prompt: number }[]).map((r) => ({
       provider: r.provider,
       model: r.model,
       estimated: r.estimated === true,
       tokens: { input: Number(r.input), output: Number(r.output), cacheRead: Number(r.cache_read), cacheWrite: Number(r.cache_write) },
       costUsd: Number(r.cost),
+      maxPrompt: Number(r.max_prompt),
     }));
   }
   const dayAgo = Date.now() - 86_400_000;
@@ -711,8 +812,10 @@ export async function pendingCovered(tenant: string): Promise<PendingCovered[]> 
     if (x.tenant !== tenant || x.covered !== true || x.coveredCountedAt) continue;
     if (x.settledKey !== null && Date.parse(x.settledAt ?? x.createdAt) <= dayAgo) continue;
     const estimated = x.status === "open" || x.status === "estimated";
-    const k = `${x.provider}\u0000${x.model}\u0000${estimated}`;
-    const g = out.get(k) ?? { provider: x.provider, model: x.model, estimated, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 };
+    const band = cut.filter((l) => promptOf(x.tokens) > l).length;
+    const k = `${x.provider}\u0000${x.model}\u0000${estimated}\u0000${band}`;
+    const g = out.get(k) ?? { provider: x.provider, model: x.model, estimated, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0, maxPrompt: 0 };
+    g.maxPrompt = Math.max(g.maxPrompt ?? 0, promptOf(x.tokens));
     g.tokens = { input: g.tokens.input + x.tokens.input, output: g.tokens.output + x.tokens.output, cacheRead: g.tokens.cacheRead + x.tokens.cacheRead, cacheWrite: g.tokens.cacheWrite + x.tokens.cacheWrite };
     g.costUsd += x.costUsd;
     out.set(k, g);
@@ -898,9 +1001,11 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     closedAt: r.closedAt ? r.closedAt.toISOString() : null,
     settledKey: r.settledKey,
     settledAt: r.settledAt ? r.settledAt.toISOString() : null,
+    ...(r.lastSeenAt ? { lastSeenAt: r.lastSeenAt.toISOString() } : {}),
     margin: r.margin === null || r.margin === undefined ? null : Number(r.margin),
     ...(r.covered ? { covered: true } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
+    ...(r.payer ? { payer: r.payer } : {}),
   };
 }
 

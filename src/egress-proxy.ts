@@ -73,7 +73,8 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { decryptValue, encryptValue, getSecret, isOAuth2Value, materializeSecrets, replaceOAuth2RefreshToken } from "../../foldrun-core/src/secrets.ts";
 import { SUPPLY_DOOR_HOST, SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { admitCall, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
+import { allowedQuery } from "./gateway-body-checks.ts";
+import { admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
 
 /** The largest model request the gateway reads (it must read the whole body
  *  to know the model and hold the call's estimate). */
@@ -125,7 +126,7 @@ import {
   settleDelegation,
 } from "./operator-store.ts";
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
-import { logDroppedBetas, modelRequestHeaders, modelRequestIdentity } from "./gateway-identity.ts";
+import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import type { CallWho } from "./model-gateway.ts";
@@ -2720,7 +2721,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   const meterAs: CallWho = lease.job
     ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}) };
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
   // A plan's allowance pays a tool call first, as at the API door (loginTools).
   const payer = via === "login" ? loginTools(meterAs) : meterAs;
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
@@ -3474,6 +3475,12 @@ async function forward(
         chunks.push(c as Buffer);
       }
       gatewayBody = Buffer.concat(chunks);
+      // FOL-603: a run's Claude Code asks for the same betas; their parts go with them.
+      if (SUPPLY_PROVIDERS[providerName].format === "anthropic") {
+        const kept = withoutDroppedBetaParts(req.headers, gatewayBody);
+        logDroppedParts(kept.dropped, lease.tenant, "egress");
+        gatewayBody = kept.body ?? gatewayBody;
+      }
     }
     supplyCall = { provider: providerName, pathname, refuse };
     // The body is sent as bytes now: its length is fetch's to set.
@@ -3568,7 +3575,18 @@ async function forward(
       }
       if (blocked) return supplyCall.refuse(403, `customer ${customer} is blocked by this account`);
     }
-    if (gatewayBody) gatewayBody = modelRequestIdentity(gatewayBody);
+    // Before the body is written out again for its identity (on Node 22 a
+    // deeply nested one overflows the stack there): a call that names provider
+    // state gets its field-named refusal first (FOL-508).
+    const stateRefusal = method === "POST" ? bodyStateRefusal(supplyCall.provider, supplyCall.pathname, gatewayBody ?? null) : null;
+    if (stateRefusal) return supplyCall.refuse(stateRefusal.status, stateRefusal.message);
+    if (gatewayBody) {
+      try {
+        gatewayBody = modelRequestIdentity(gatewayBody);
+      } catch {
+        return supplyCall.refuse(400, "the request body is nested too deeply to be read");
+      }
+    }
     // Only the platform model supply uses this policy. Ordinary API calls
     // retain their own headers and credentials.
     // The one header the provider takes its key in (placementProblem checked
@@ -3586,7 +3604,7 @@ async function forward(
     const admitted = await admitCall(
       lease.job
         ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null }
-        : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.grant.customer ? { customer: lease.grant.customer } : {}) },
+        : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.grant.customer ? { customer: lease.grant.customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) },
       supplyCall.provider,
       method,
       supplyCall.pathname,
@@ -3594,6 +3612,17 @@ async function forward(
     );
     // Every 503 admission gives is a read that failed just now (model-gateway.ts).
     if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503);
+    // FOL-508: only the route's documented query parameters go on.
+    {
+      const cut = url.text.search(/[?#]/);
+      let query = "";
+      try {
+        query = new URL(url.text).search;
+      } catch {
+        // an address that does not parse keeps no query
+      }
+      url.text = (cut < 0 ? url.text : url.text.slice(0, cut)) + allowedQuery(supplyCall.pathname, query, supplyProvider.format === "anthropic" ? "anthropic" : "other");
+    }
     if ("metered" in admitted) {
       metered = admitted.call;
       body = admitted.body;
@@ -3624,14 +3653,10 @@ async function forward(
       }
     }
   } catch (err) {
-    if (metered) {
-      // Never connected: nothing reached the provider, nothing is charged.
-      // Anything else (a timeout, a reset after sending) may have been
-      // billed to the platform, so it stands at its estimate.
-      const code = (err as { cause?: { code?: string } })?.cause?.code ?? "";
-      const neverSent = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ERR_TLS_CERT_ALTNAME_INVALID|CERT_)/.test(code);
-      await metered.finish(neverSent ? 0 : 200, false).catch((e) => opsError("gateway.close_failed", e));
-    }
+    // No reply came (never connected, a timeout, a reset after sending, the
+    // sandbox hung up while it waited): a failed call is free (owner rule;
+    // FOL-589, as the API door does). The step was sent nothing of it.
+    if (metered) await metered.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
     const inward = err instanceof PrivateAddressError || (err as { cause?: unknown })?.cause instanceof PrivateAddressError;
     if (inward) {
       const message = (err instanceof PrivateAddressError ? err : ((err as { cause: PrivateAddressError }).cause)).message;
@@ -3750,7 +3775,7 @@ async function forward(
   } finally {
     clearTimeout(idle);
     // A metered call is closed whatever happened: read to its end, its usage;
-    // cut short, its estimate. Before the reader is cancelled or the reply
+    // cut short, what it used so far (Anthropic's stream), else its estimate. Before the reader is cancelled or the reply
     // ended, so a failure there cannot skip it.
     if (metered) {
       const outcome = await metered.finish(upstream.status, complete).catch((e) => {
@@ -3832,7 +3857,7 @@ async function forwardToDoor(
   // Metered as the run's own call (its row carries the run), or the job's.
   const meterAs: CallWho = lease.job
     ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}) };
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
   // The same load limits as a gateway key, for the account's runs together
   // (Codex review): the pool reads usage before a call and records it after,
   // so many calls at once could all pass one allowance check. A 429 here is

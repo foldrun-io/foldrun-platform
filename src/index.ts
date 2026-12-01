@@ -187,6 +187,11 @@ export function installPlatform(): void {
         // at the door (model-gateway.ts costOf); counted the same here.
         cacheRead: (p.cacheReadPerMTok ?? p.inputPerMTok) / 1e6,
         cacheWrite: (p.cacheWritePerMTok ?? p.inputPerMTok) / 1e6,
+        // A longer prompt's card (FOL-604), so a step's ceiling counts a
+        // long Haiku 5.5 call at what the door charges for it.
+        ...(p.over
+          ? { over: { overPromptTokens: p.over.overPromptTokens, input: p.over.inputPerMTok / 1e6, output: p.over.outputPerMTok / 1e6, cacheRead: (p.over.cacheReadPerMTok ?? p.over.inputPerMTok) / 1e6, cacheWrite: (p.over.cacheWritePerMTok ?? p.over.inputPerMTok) / 1e6 } }
+          : {}),
       };
     },
     // idempotency:, throttle:, debounce:, disable_after: — all four need

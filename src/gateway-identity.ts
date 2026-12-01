@@ -136,3 +136,107 @@ export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | 
   const other = dropped.length - Math.min(named.length, 20);
   if (other > 0) opsLog("info", "gateway.beta_dropped", { surface, tenant, count: other, reason: "unnamed" });
 }
+
+/** What a dropped beta brings into the body (FOL-603). A caller that asks for
+ * a beta the gateway leaves out also sends the request parts that beta
+ * defines; sent on, they are a 400 from us (an unpriced field, a server tool
+ * we do not run). Where the part is optional, it is dropped with the beta so
+ * the caller carries on as it would without the feature: Claude Code's
+ * /advisor adds an `advisor_*` server tool, fast mode `speed: "fast"` (Claude
+ * Code 2.1.332, 30 Nov 2026). Matched by the beta's name without its date, so
+ * the next dated version is dropped the same way.
+ *
+ * Not here on purpose: auto mode's `safeguards`. It asks the provider to run
+ * Claude Code's dangerous-tool-use classifier; dropped silently, the client
+ * would take the answer as checked (Codex review). It stays refused, with
+ * its cause logged, and Claude Code falls back to its own check (measured:
+ * it retries without it). */
+const BETA_PARTS: readonly { family: RegExp; fields?: readonly string[]; tool?: RegExp; label: string }[] = [
+  { family: /^advisor-tool-/, tool: /^advisor_\d+$/, label: "advisor" },
+  { family: /^fast-mode-/, fields: ["speed"], label: "speed" },
+];
+
+export interface DroppedPart {
+  kind: "tool" | "field";
+  /** Our word for it (the table's label), never the caller's text. */
+  part: string;
+}
+
+/** An advisor the conversation has already used, or one the caller made the
+ *  model call, is not optional: left as it is, and refused as before. */
+function advisorRequired(json: Record<string, unknown>, names: Set<string>): boolean {
+  // A choice that makes the model call a tool is kept with every tool it
+  // had: whether what is left can still answer it depends on the route's
+  // translation, so the advisor is not dropped under one (Codex review).
+  const tc = json.tool_choice;
+  if (tc && typeof tc === "object" && ["tool", "any"].includes((tc as Record<string, unknown>).type as string)) return true;
+  for (const m of Array.isArray(json.messages) ? (json.messages as unknown[]) : []) {
+    const content = m && typeof m === "object" ? (m as Record<string, unknown>).content : undefined;
+    for (const b of Array.isArray(content) ? content : []) {
+      if (!b || typeof b !== "object") continue;
+      const blk = b as Record<string, unknown>;
+      const type = typeof blk.type === "string" ? blk.type : "";
+      if (/^advisor/.test(type) || (type === "server_tool_use" && typeof blk.name === "string" && names.has(blk.name))) return true;
+    }
+  }
+  return false;
+}
+
+/** The body with the optional parts of every dropped beta taken out, and what
+ * was taken (for gateway.tool_dropped / gateway.field_dropped). The body
+ * comes back as it came when nothing is dropped, so a cached prefix stays
+ * byte-stable for a caller that never asks for these betas. */
+export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buffer | null): { body: Buffer | null; dropped: DroppedPart[] } {
+  if (!body?.length) return { body, dropped: [] };
+  const asked = betasFor(incoming).dropped;
+  const rules = BETA_PARTS.filter((r) => asked.some((b) => r.family.test(b)));
+  if (!rules.length) return { body, dropped: [] };
+  let json: Record<string, unknown>;
+  try {
+    const v: unknown = JSON.parse(body.toString("utf8"));
+    if (!v || typeof v !== "object" || Array.isArray(v)) return { body, dropped: [] };
+    json = v as Record<string, unknown>;
+  } catch {
+    return { body, dropped: [] };
+  }
+  const dropped: DroppedPart[] = [];
+  for (const r of rules) {
+    for (const f of r.fields ?? []) {
+      if (f in json) {
+        delete json[f];
+        dropped.push({ kind: "field", part: r.label });
+      }
+    }
+    if (r.tool && Array.isArray(json.tools)) {
+      const names = new Set<string>();
+      const kept = (json.tools as unknown[]).filter((t) => {
+        const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
+        if (typeof type !== "string" || !r.tool!.test(type)) return true;
+        const name = (t as Record<string, unknown>).name;
+        if (typeof name === "string") names.add(name);
+        return false;
+      });
+      if (kept.length === json.tools.length || advisorRequired(json, names)) continue;
+      if (kept.length) json.tools = kept;
+      else delete json.tools;
+      dropped.push({ kind: "tool", part: r.label });
+    }
+  }
+  if (!dropped.length) return { body, dropped: [] };
+  // A body nested past what stringify can write is left as it came: the
+  // checks after this answer it as they always have (Codex review).
+  try {
+    return { body: Buffer.from(JSON.stringify(json)), dropped };
+  } catch {
+    return { body, dropped: [] };
+  }
+}
+
+/** One line per part taken out (names from the table, never the caller's). */
+export function logDroppedParts(dropped: readonly DroppedPart[], tenant: string | undefined, surface: "gateway" | "egress"): void {
+  // Each event name a literal (tests/log-guard.test.ts).
+  for (const d of dropped) {
+    if (d.kind === "tool") opsLog("info", "gateway.tool_dropped", { surface, tenant, kind: d.part });
+    else opsLog("info", "gateway.field_dropped", { surface, tenant, kind: d.part });
+  }
+}

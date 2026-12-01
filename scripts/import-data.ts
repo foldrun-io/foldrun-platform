@@ -1,6 +1,7 @@
 // Import an old-style /data folder's workspace content (authored files and
-// state/, binaries and executable bits included) into revisions and blobs
-// (FOL-126 phase 8). A DRY RUN unless you say --import. The source folder is
+// state/, binaries and executable bits included) and each account's shelf
+// (its own AGENTS.md and library/, as the scope "@library", FOL-517) into
+// revisions and blobs (FOL-126 phase 8). A DRY RUN unless you say --import. The source folder is
 // only ever read; secrets are never opened. Runs, the trigger log and the
 // storage index are not part of this: FOL-152 moved them.
 //
@@ -9,7 +10,7 @@
 //
 // Options
 //   --source DIR        the old data folder (required)
-//   --tenant a,b        only these accounts           --workspace acct/ws,…  only these workspaces
+//   --tenant a,b        only these accounts           --workspace acct/ws,…  only these workspaces (acct/@library: the account shelf)
 //   --import            write (default: dry run, writes nothing)
 //   --verify            compare heads with the folder by path + sha256 + mode (read-only; with --import: after it)
 //   --compare           dry run: also read the destination's heads (needs the database)

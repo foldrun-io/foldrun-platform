@@ -1,4 +1,4 @@
-// Speech to text through the gateway (11 Nov 2026): POST /v1/foldrun/transcribe
+// Speech to text through the gateway (11 Nov 2026): POST /v1/transcribe
 // takes a gateway key and a 16 kHz mono WAV, and asks foldrun's own Whisper
 // pods — the Persian model for Persian — for the words.
 //
@@ -220,7 +220,7 @@ test("the door: a gateway key and a WAV in, the words out; anything else refused
   const d = await door.startGatewayDoor(0);
   const post = (q: string, headers: Record<string, string>, body: Buffer) =>
     new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const r = http.request({ host: "127.0.0.1", port: d.port, path: `/v1/foldrun/transcribe${q}`, method: "POST", headers: { "content-type": "audio/wav", ...headers } }, (res) => {
+      const r = http.request({ host: "127.0.0.1", port: d.port, path: `/v1/transcribe${q}`, method: "POST", headers: { "content-type": "audio/wav", ...headers } }, (res) => {
         let b = "";
         res.on("data", (c: Buffer) => (b += c.toString()));
         res.on("end", () => resolve({ status: res.statusCode!, body: b }));
@@ -264,7 +264,7 @@ test("the door: an end customer is checked first — a blocked one is refused be
   const seen = fakeWhisper(() => ({ text: "hi", language: "english" }));
   Object.assign(process.env, ENV);
   const d = await door.startGatewayDoor(0);
-  const post = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${d.port}/v1/foldrun/transcribe?lang=en`, { method: "POST", headers: { "content-type": "audio/wav", "x-api-key": "mda_good", ...headers }, body: new Uint8Array(wav(1)) });
+  const post = (headers: Record<string, string>) => fetch(`http://127.0.0.1:${d.port}/v1/transcribe?lang=en`, { method: "POST", headers: { "content-type": "audio/wav", "x-api-key": "mda_good", ...headers }, body: new Uint8Array(wav(1)) });
   try {
     await customers.blockCustomer("acme", "c-bad", "ana@acme.test", "abuse");
     const blocked = await post({ "x-foldrun-customer": "c-bad" });
@@ -300,5 +300,32 @@ test("a caller gone stops the work: the Whisper call is aborted and no Persian s
     assert.equal(bases.length, 1, "no second pass after the caller left");
   } finally {
     t.setTranscribeFetchForTests(null);
+  }
+});
+
+test("the old /v1/foldrun/* spellings are gone (FOL-518): a 404 that names the new route, before any key is read", async () => {
+  let looked = 0;
+  door.setGatewayKeyLookupForTests(async () => { looked++; return null; });
+  const seen = fakeWhisper(() => ({ text: "hi", language: "english" }));
+  Object.assign(process.env, ENV);
+  const d = await door.startGatewayDoor(0);
+  try {
+    for (const [old, now] of [["/v1/foldrun/transcribe", "POST /v1/transcribe"], ["/v1/foldrun/browse", "POST /v1/browse"], ["/v1/foldrun/review", "POST /v1/review"]]) {
+      const r = await fetch(`http://127.0.0.1:${d.port}${old}`, { method: "POST", headers: { "content-type": "audio/wav", "x-api-key": "mda_good" }, body: new Uint8Array(wav(1)) });
+      assert.equal(r.status, 404);
+      const body = await r.text();
+      assert.ok(body.includes(`it is ${now} now`), body);
+      assert.match(body, /update foldrun/);
+    }
+    const other = await fetch(`http://127.0.0.1:${d.port}/v1/foldrun/anything`, { method: "POST" });
+    assert.equal(other.status, 404);
+    assert.equal(looked, 0, "no key was looked up");
+    assert.equal(seen.length, 0, "nothing reached Whisper");
+  } finally {
+    await d.close();
+    t.setTranscribeFetchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    delete process.env.FOLDRUN_TRANSCRIBE_URL;
+    delete process.env.FOLDRUN_TRANSCRIBE_FA_URL;
   }
 });

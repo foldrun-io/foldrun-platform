@@ -724,13 +724,12 @@ test("the driver exited and the one-shot log re-read failed: the next tick reads
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
   get) echo '{"status":{"phase":"Running"}}' ;;
-  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; esac ;;
+  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; *"tar -cf -"*) echo "error: unable to upgrade connection" >&2; exit 1 ;; esac ;;
   logs)
     case "$2" in -f) exec sleep 30 ;; esac
     n=$(cat "${reads}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${reads}"
     if [ $n -eq 1 ]; then echo "error: the server is currently unable to handle the request" >&2; exit 1; fi
     echo '${done}' ;;
-  cp) exit 1 ;;
 esac
 `, { mode: 0o755 });
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_K8S_EXIT_WATCH_MS", "FOLDRUN_K8S_EXIT_GRACE_MS"] as const;
@@ -772,6 +771,7 @@ case "$1" in
   get) case "$*" in *jsonpath*) printf Running ;; *) echo '{"status":{"phase":"Running"}}' ;; esac ;;
   exec) case "$*" in
     *"cat /opt/runner/job/exit"*) echo 0 ;;
+    *"tar -cf -"*) echo "error: unable to upgrade connection" >&2; exit 1 ;;
     *"runuser -u agent -- node -e"*"/opt/runner/job/done.json"*)
       f=$(cat "${dir}/fails"); if [ "$f" -gt 0 ]; then echo $((f-1)) > "${dir}/fails"; echo "error: unable to upgrade connection" >&2; exit 1; fi
       ${opts.notRegular ? "exit 4" : `[ -f "${dir}/done.json" ] || exit 3; cat "${dir}/done.json"`} ;;
@@ -779,7 +779,6 @@ case "$1" in
   logs)
     case "$2" in -f) ${opts.streamDrops ? "exit 0" : "exec sleep 30"} ;; esac
     cat "${dir}/log" ;;
-  cp) exit 1 ;;
 esac
 `, { mode: 0o755 });
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_K8S_EXIT_WATCH_MS", "FOLDRUN_K8S_EXIT_GRACE_MS"] as const;
@@ -926,9 +925,8 @@ test("FOL-96: config a step changed is refused at copy-out, named in the trail a
 echo "$*" >> "${asked}"
 case "$1" in
   get) echo '{"status":{"phase":"Running"}}' ;;
-  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; esac ;;
+  exec) case "$*" in *"cat /opt/runner/job/exit"*) echo 0 ;; *"tar -cf -"*) tar -cf - -C "${pod}" . ;; esac ;;
   logs) case "$2" in -f) exec sleep 30 ;; esac; echo '${done}' ;;
-  cp) case "$2" in *:/workspace/.) cp -R "${pod}/." "$3" ;; *) exit 1 ;; esac ;;
 esac
 `, { mode: 0o755 });
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_K8S_EXIT_WATCH_MS", "FOLDRUN_K8S_EXIT_GRACE_MS"] as const;

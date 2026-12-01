@@ -28,6 +28,7 @@
 // An OpenAI-format stream is sent with stream_options.include_usage, so a
 // stream always says what it used.
 
+import { StringDecoder } from "node:string_decoder";
 import { customerLimits } from "./customers.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -36,7 +37,8 @@ import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, SUBSCRIPTION_REQUIRED, 
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeCall, reserveCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
  *  USD per million tokens. A cache price left null is one this model's
@@ -49,6 +51,46 @@ export interface ModelPrice {
   cacheWritePerMTok: number | null;
   /** The most output one call may ask for: the estimate's ceiling. */
   maxOutputTokens: number;
+  /** A second rate card for a prompt over `overPromptTokens` tokens (input,
+   *  cache read and cache write together), FOL-604: Claude Haiku 5.5. The
+   *  whole call, output too, is priced on the card its prompt falls on. */
+  over?: PromptTier;
+}
+
+/** A longer prompt's prices, USD per million tokens. */
+export interface PromptTier {
+  overPromptTokens: number;
+  inputPerMTok: number;
+  outputPerMTok: number;
+  cacheReadPerMTok: number | null;
+  cacheWritePerMTok: number | null;
+}
+
+/** The one rate card a call with this many prompt tokens is priced on,
+ *  as a flat price (no `over`). Anthropic's rule: up to and including the
+ *  line, the first card; above it, the second. */
+export function priceForPrompt(price: ModelPrice, promptTokens: number): ModelPrice {
+  const { over, ...flat } = price;
+  if (!over || !(promptTokens > over.overPromptTokens)) return flat;
+  return { ...flat, inputPerMTok: over.inputPerMTok, outputPerMTok: over.outputPerMTok, cacheReadPerMTok: over.cacheReadPerMTok, cacheWritePerMTok: over.cacheWritePerMTok };
+}
+
+/** The rate card to HOLD a call at before it is sent, from an upper bound
+ *  on its prompt: the first card only when the bound is at or under the
+ *  line, else each price at the dearer of the two — a hold is never below
+ *  what the call can cost (FOL-604). A cache price null reads as the
+ *  input's, as costOf charges it. */
+export function priceForHold(price: ModelPrice, promptBound: number): ModelPrice {
+  const { over, ...flat } = price;
+  if (!over || !(promptBound > over.overPromptTokens)) return flat;
+  const dearer = (a: number | null, b: number | null, ai: number, bi: number) => (a === null && b === null ? null : Math.max(a ?? ai, b ?? bi));
+  return {
+    ...flat,
+    inputPerMTok: Math.max(flat.inputPerMTok, over.inputPerMTok),
+    outputPerMTok: Math.max(flat.outputPerMTok, over.outputPerMTok),
+    cacheReadPerMTok: dearer(flat.cacheReadPerMTok, over.cacheReadPerMTok, flat.inputPerMTok, over.inputPerMTok),
+    cacheWritePerMTok: dearer(flat.cacheWritePerMTok, over.cacheWritePerMTok, flat.inputPerMTok, over.inputPerMTok),
+  };
 }
 
 /** What the gateway needs from outside, swappable in tests. */
@@ -235,7 +277,33 @@ export function supplyHostOf(provider: SupplyProviderName): string {
 /** A refusal: the HTTP status, the sentence, and (since 23 Nov 2026) a
  *  code a program and the ops log can branch on — subscription_required,
  *  model_not_in_plan, extra_usage_cap, billing_unreadable. */
-export type Refusal = { status: number; message: string; code?: string };
+export type Refusal = { status: number; message: string; code?: string; detail?: string };
+
+/** A body refusal's cause, for gateway.refused (FOL-603): which check, and the
+ *  field or tool type it was about — a name only when it is a plain
+ *  lowercase identifier, else "other", so no caller text reaches the log. */
+export interface BodyRefusal {
+  what: string;
+  code: "unpriced_field" | "server_tool" | "long_cache" | "unpriced_part" | "unpriced_media";
+  detail: string;
+}
+/** The request fields and tool types a refusal may name in the log: a fixed
+ *  list of what providers define, so a caller's own key or type name never
+ *  reaches it (Codex review). Anything else is "other". */
+const KNOWN_NAMES = new Set([
+  "safeguards", "speed", "container", "mcp_servers", "inference_geo", "service_tier", "store", "previous_response_id", "background",
+  "conversation", "prompt", "include", "reasoning", "audio", "modalities", "prediction", "web_search_options", "logprobs", "top_logprobs",
+  "fallback", "fallbacks", "betas", "metadata", "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention", "truncation",
+  "max_tool_calls", "text", "instructions", "input", "verbosity", "documents", "citations", "context_management", "output_format",
+  "advisor", "web_search", "web_fetch", "code_execution", "computer", "bash", "text_editor", "memory", "mcp_toolset", "tool_search_tool_regex",
+  "tool_search_tool_bm25", "file_search", "code_interpreter", "image_generation", "local_shell", "mcp", "custom", "function", "image", "document",
+  "input_audio", "file", "input_file", "input_image", "refusal", "thinking", "redacted_thinking", "server_tool_use", "container_upload",
+]);
+const nameOf = (v: unknown): string => {
+  if (typeof v !== "string") return "other";
+  const base = v.replace(/_\d{8}$/, "");
+  return KNOWN_NAMES.has(base) ? base : "other";
+};
 
 /** Whether a request on this route may use the key, and how. */
 export function routeRule(p: SupplyProvider, method: string, pathname: string): "metered" | "free" | null {
@@ -281,7 +349,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
   if (!model) return { status: 400, message: "foldrun's models: the request names no model" };
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : null);
   const paid = paidExtra(p, json);
-  if (paid) return { status: 400, message: `foldrun's models: ${paid} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it` };
+  if (paid) return { status: 400, message: `foldrun's models: ${paid.what} is not offered on the platform's keys (it is billed outside tokens, or keeps or runs something on the provider's side) — use your own key for it`, code: paid.code, detail: paid.detail };
   // One completion per call: n > 1 would multiply what the call can spend
   // past what it was held at (Codex review, 3 Nov 2026).
   if (json.n !== undefined && json.n !== null && json.n !== 1) return { status: 400, message: "foldrun's models: one completion per call (n must be 1)" };
@@ -302,7 +370,7 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
     changed = true;
   }
   const media = mediaOf(p, json);
-  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key` };
+  if (typeof media === "string") return { status: 400, message: `foldrun's models: ${media} cannot be priced before the call — attach it inline, or use your own key`, code: "unpriced_media", detail: /container/.test(media) ? "container_file" : /URL or file id/.test(media) ? "file_or_url" : /file id/.test(media) ? "file_id" : /URL/.test(media) ? "url" : "other" };
   let maxTokens =
     p.format === "openai" ? num(json.max_completion_tokens) ?? num(json.max_tokens) : p.format === "responses" ? num(json.max_output_tokens) : num(json.max_tokens);
   // The output limit SENT is the one the call is held at: a request asking
@@ -513,27 +581,27 @@ function jsonObject(body: Buffer | null): Record<string, unknown> | null {
   }
 }
 
-export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): string | null {
+export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): BodyRefusal | null {
   const allowed = p.format === "anthropic" ? ANTHROPIC_FIELDS : p.format === "responses" ? RESPONSES_FIELDS : OPENAI_FIELDS;
-  for (const k of Object.keys(json)) if (!allowed.has(k)) return `the request field ${k}`;
+  for (const k of Object.keys(json)) if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
   // Only the standard tier is the price list's.
   const tier = json.service_tier;
   if (tier !== undefined && !(p.format === "anthropic" ? tier === "standard_only" : tier === "auto" || tier === "default")) {
-    return `the service tier ${typeof tier === "string" ? tier.slice(0, 40) : "given"}`;
+    return { what: `the service tier ${typeof tier === "string" ? tier.slice(0, 40) : "given"}`, code: "unpriced_field", detail: "service_tier" };
   }
   if (p.format === "responses") {
     // A stored response is data kept on OpenAI's side under our key. Only
     // false passes; an omitted one is set to false by readCall.
-    if (json.store !== undefined && json.store !== false) return "store (a response kept on the provider's side; send store: false)";
+    if (json.store !== undefined && json.store !== false) return { what: "store (a response kept on the provider's side; send store: false)", code: "unpriced_field", detail: "store" };
     for (const item of Array.isArray(json.input) ? (json.input as unknown[]) : []) {
       if (!item || typeof item !== "object") continue;
       const it = item as Record<string, unknown>;
       const type = it.type ?? (it.role ? "message" : undefined);
-      if (typeof type !== "string" || !RESPONSES_ITEMS.has(type)) return `a ${String(type)} input item`;
+      if (typeof type !== "string" || !RESPONSES_ITEMS.has(type)) return { what: `a ${String(type)} input item`, code: "unpriced_part", detail: nameOf(type) };
       // A tool result's output may be a list of parts too (Codex review).
       for (const part of responsesParts(it)) {
         const t = part && typeof part === "object" ? (part as Record<string, unknown>).type : undefined;
-        if (typeof t !== "string" || !RESPONSES_PARTS.has(t)) return `a ${String(t)} message part`;
+        if (typeof t !== "string" || !RESPONSES_PARTS.has(t)) return { what: `a ${String(t)} message part`, code: "unpriced_part", detail: nameOf(t) };
       }
     }
   }
@@ -543,7 +611,7 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): str
       if (!Array.isArray(content)) continue;
       for (const part of content) {
         const type = part && typeof part === "object" ? (part as Record<string, unknown>).type : undefined;
-        if (typeof type !== "string" || !OPENAI_PARTS.has(type)) return `a ${String(type)} message part`;
+        if (typeof type !== "string" || !OPENAI_PARTS.has(type)) return { what: `a ${String(type)} message part`, code: "unpriced_part", detail: nameOf(type) };
       }
     }
   }
@@ -554,25 +622,25 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): str
     if (tc.type === "allowed_tools") {
       for (const t of Array.isArray(tc.tools) ? (tc.tools as unknown[]) : []) {
         const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-        if (type !== "function") return `the tool choice ${String(type)}`;
+        if (type !== "function") return { what: `the tool choice ${String(type)}`, code: "server_tool", detail: nameOf(type) };
       }
-    } else if (tc.type !== "function") return `the tool choice ${String(tc.type)}`;
+    } else if (tc.type !== "function") return { what: `the tool choice ${String(tc.type)}`, code: "server_tool", detail: nameOf(tc.type) };
   }
   const tools = Array.isArray(json.tools) ? (json.tools as unknown[]) : [];
   if (p.format === "anthropic") {
     for (const t of tools) {
       const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-      if (type !== undefined && (typeof type !== "string" || !CLIENT_TOOL.test(type))) return `the server tool ${String(type)}`;
+      if (type !== undefined && (typeof type !== "string" || !CLIENT_TOOL.test(type))) return { what: `the server tool ${String(type)}`, code: "server_tool", detail: nameOf(type) };
     }
 
     // A one-hour cache write is priced apart from the five-minute one the
     // price list's cache-write figure is for (Codex review).
-    if (longCache(json)) return "a one-hour prompt cache (cache_control ttl other than 5m)";
+    if (longCache(json)) return { what: "a one-hour prompt cache (cache_control ttl other than 5m)", code: "long_cache", detail: "ttl" };
 
   } else {
     for (const t of tools) {
       const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-      if (type !== "function") return `the tool type ${String(type)}`;
+      if (type !== "function") return { what: `the tool type ${String(type)}`, code: "server_tool", detail: nameOf(type) };
     }
 
   }
@@ -586,12 +654,20 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): str
 export function priceProblem(p: SupplyProvider, price: ModelPrice): string | null {
   if (!(price.inputPerMTok >= 0) || !(price.outputPerMTok >= 0) || !(price.maxOutputTokens > 0)) return "its price list entry is incomplete";
   if (p.format === "anthropic" && (price.cacheReadPerMTok === null || price.cacheWritePerMTok === null)) return "its price list entry has no cache prices";
+  const o = price.over;
+  if (o && (!(o.overPromptTokens > 0) || !(o.inputPerMTok >= 0) || !(o.outputPerMTok >= 0))) return "its longer-prompt prices are incomplete";
+  if (o && p.format === "anthropic" && (o.cacheReadPerMTok === null || o.cacheWritePerMTok === null)) return "its longer-prompt prices have no cache prices";
   return null;
 }
 
 /** USD for what a call used. A cache price the list leaves null is charged
- *  at the input price: never less than the provider could bill. */
-export function costOf(t: UsageTokens, price: ModelPrice): number {
+ *  at the input price: never less than the provider could bill. A model
+ *  with a longer prompt's card is priced on the card this call's own prompt
+ *  (input + cache read + cache write) falls on (FOL-604). The tokens of
+ *  several calls added together must not be priced here with the card
+ *  still on: pass `priceForPrompt(price, 0)` for those. */
+export function costOf(t: UsageTokens, rate: ModelPrice): number {
+  const price = rate.over ? priceForPrompt(rate, t.input + t.cacheRead + t.cacheWrite) : rate;
   const per = (n: number, perM: number) => (n * perM) / 1_000_000;
   return (
     per(t.input, price.inputPerMTok) +
@@ -609,7 +685,21 @@ export function costOf(t: UsageTokens, price: ModelPrice): number {
  *  many times over (Codex review, FOL-208). */
 export const WALLET_BOUND_EXTRA_TOKENS = 8192;
 
-export function estimateOf(bodyBytes: number, maxTokens: number | null, price: ModelPrice, mediaTokens = 0, capInput = true): number {
+/** The most prompt tokens a body can be, for choosing the rate card a hold
+ *  is at: every byte a token, the media read into text, and the tokens a
+ *  provider adds for tools. Images and documents are bounded by admitCall
+ *  (WALLET_BOUND_IMAGE_TOKENS, WALLET_BOUND_DOCUMENT_TOKENS) and passed in
+ *  `mediaTokens`. */
+export function promptBoundOf(bodyBytes: number, mediaTokens = 0): number {
+  return bodyBytes + mediaTokens + WALLET_BOUND_EXTRA_TOKENS;
+}
+
+/** `promptBound`: an upper bound on the prompt's tokens, which picks the
+ *  rate card of a model that has two (FOL-604); by default the body's own
+ *  (promptBoundOf), never this estimate's token-per-3-bytes guess, which a
+ *  long Persian or CJK prompt can pass. */
+export function estimateOf(bodyBytes: number, maxTokens: number | null, rate: ModelPrice, mediaTokens = 0, capInput = true, promptBound = promptBoundOf(bodyBytes, mediaTokens)): number {
+  const price = rate.over ? priceForHold(rate, promptBound) : rate;
   const input = (capInput ? Math.min(Math.ceil(bodyBytes / 3), 1_000_000) : Math.ceil(bodyBytes / 3)) + mediaTokens;
   const dearestIn = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0, price.cacheReadPerMTok ?? 0);
   const output = Math.min(maxTokens ?? price.maxOutputTokens, price.maxOutputTokens);
@@ -628,7 +718,14 @@ export function estimateOf(bodyBytes: number, maxTokens: number | null, price: M
 export class UsageReader {
   private sse: boolean;
   private format: "anthropic" | "openai" | "responses";
-  private carry = "";
+  /** The unfinished line, in the pieces it came in: each chunk is searched
+   *  once for its newline, never the whole line again (a 16 MiB line
+   *  re-searched per 4 KiB chunk was quadratic: FOL-549, Codex). */
+  private parts: string[] = [];
+  private partsLen = 0;
+  /** A line past the bound: skipped to its end, not an event. */
+  private skipping = false;
+  private readonly decoder = new StringDecoder("utf8");
   private json: Buffer[] = [];
   private jsonBytes = 0;
   private overflow = false;
@@ -637,7 +734,31 @@ export class UsageReader {
    *  OpenAI's usage chunk, a JSON reply's usage. A stream that stopped
    *  before it (an error event, then a clean end) is not complete. */
   private final = false;
+  /** Anthropic's stream: message_start was read (`seen`), and it said a
+   *  real input count (`counted`: some input or cache tokens), so a cut
+   *  can be charged from it (FOL-589). */
+  private started: "no" | "seen" | "counted" = "no";
+  /** UTF-8 bytes of model output streamed so far in Anthropic's format:
+   *  text, thinking and tool input deltas (FOL-589). */
+  private streamedBytes = 0;
+  /** Anthropic's stream sent an error event: the reply failed part-way. */
+  private errored = false;
+  /** Anthropic's stream sent message_stop: it ended as the format ends. */
+  private stopped = false;
+  /** A message_delta's output count: the provider's own, exact, kept even
+   *  when an error event follows it (Codex). */
+  private exactOutput: number | null = null;
   static readonly JSON_MAX = 16 * 1024 * 1024;
+  /** Output bytes counted as one token when a cut stream never said its
+   *  output count: the ratio estimateOf reads input with. Claude's tokenizer
+   *  runs about 4 bytes a token on English and code, so 3 is over the real
+   *  count there and near it for Persian (2 bytes a letter) and CJK (3): a
+   *  cut call is not charged less than what it streamed (FOL-589). */
+  static readonly BYTES_PER_TOKEN = 3;
+  /** A stream line: a whole JSON reply in its event's wrapper, with room to
+   *  spare, so every reply the JSON bound takes is read the same however it
+   *  is cut into chunks (Codex). */
+  static readonly LINE_MAX = UsageReader.JSON_MAX + 64 * 1024;
 
   constructor(format: "anthropic" | "openai" | "responses" | string, contentType: string | null) {
     this.format = format === "openai" || format === "responses" ? format : "anthropic";
@@ -656,22 +777,40 @@ export class UsageReader {
       this.json.push(Buffer.from(chunk));
       return;
     }
-    this.carry += Buffer.from(chunk).toString("utf8");
+    let text = this.decoder.write(Buffer.from(chunk));
     let nl: number;
-    while ((nl = this.carry.indexOf("\n")) >= 0) {
-      const line = this.carry.slice(0, nl).replace(/\r$/, "");
-      this.carry = this.carry.slice(nl + 1);
-      if (line.startsWith("data:")) this.event(line.slice(5).trim());
+    while ((nl = text.indexOf("\n")) >= 0) {
+      const tail = text.slice(0, nl);
+      text = text.slice(nl + 1);
+      // The bound is on the whole line, wherever its chunks were cut (Codex).
+      const line = this.skipping || this.partsLen + tail.length > UsageReader.LINE_MAX ? null : (this.parts.length ? this.parts.join("") + tail : tail).replace(/\r$/, "");
+      this.parts = [];
+      this.partsLen = 0;
+      this.skipping = false;
+      if (line?.startsWith("data:")) this.event(line.slice(5).trim());
     }
-    // A line that never ends is not an event; keep only a bounded tail.
-    if (this.carry.length > 1_000_000) this.carry = this.carry.slice(-1_000_000);
+    if (!text || this.skipping) return;
+    // A line may be as long as a whole JSON reply: a Responses stream's last
+    // event carries the whole response, usage and all, on one line (a 1 MB
+    // answer lost its usage under a 1 MB bound: FOL-549, Codex). Longer is
+    // not an event.
+    this.partsLen += text.length;
+    if (this.partsLen > UsageReader.LINE_MAX) {
+      this.parts = [];
+      this.partsLen = 0;
+      this.skipping = true;
+      return;
+    }
+    this.parts.push(text);
   }
 
   /** The usage the reply reported, or null when it said none. */
   result(): UsageTokens | null {
     if (this.sse) {
-      if (this.carry.startsWith("data:")) this.event(this.carry.slice(5).trim());
-      this.carry = "";
+      const last = this.skipping ? "" : this.parts.join("") + this.decoder.end();
+      if (last.startsWith("data:")) this.event(last.replace(/\r$/, "").slice(5).trim());
+      this.parts = [];
+      this.partsLen = 0;
       return this.final ? this.usage : null;
     }
     if (this.overflow) return null;
@@ -683,6 +822,52 @@ export class UsageReader {
       return null;
     }
     return this.final ? this.usage : null;
+  }
+
+  /** An Anthropic stream that broke off: an error event, or an end with no
+   *  message_stop (the provider or the line cut it) — FOL-589. */
+  get brokeOff(): boolean {
+    return this.sse && this.format === "anthropic" && (this.errored || !this.stopped);
+  }
+
+  /**
+   * What a reply that ended without its last word on usage used so far, or
+   * null when that cannot be read from it (FOL-589). Only Anthropic's stream
+   * can say: message_start gives the input and cache counts at once, and
+   * output streams as deltas. Its output is the larger of the latest
+   * output_tokens seen and the streamed bytes at BYTES_PER_TOKEN (Anthropic
+   * says output_tokens only in message_start, about 1, and the last
+   * message_delta). A stream that ended before message_start sent nothing of
+   * the answer: nothing used; one whose message_start counted no input
+   * cannot say: null. OpenAI's and Responses' formats say usage only
+   * at the end, and a JSON reply is whole or nothing, so those return null and
+   * the caller keeps the estimate. Known undercount: thinking that streams as
+   * a summary is billed by the provider at its full length; the client got
+   * the summary alone. `maxOutput`: the output limit the call was sent with.
+   */
+  usedSoFar(maxOutput = Infinity): UsageTokens | null {
+    if (!this.sse || this.format !== "anthropic") return null;
+    this.result(); // the last line, read first
+    // No message_start: nothing of the answer came. Usage that counts no
+    // input (an Anthropic-format endpoint that says it only at the end)
+    // cannot be charged from: its estimate stands.
+    if (this.started === "no") return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    const u = this.usage;
+    if (!u || u.input + u.cacheRead + u.cacheWrite <= 0) return null;
+    // A message_delta's output count is the provider's own: exact, and it
+    // wins over any guess from bytes. The guess never passes the output
+    // limit the call was sent with: its hold is the most it may cost (Codex).
+    return { ...u, output: this.exactOutput ?? Math.max(u.output, Math.min(maxOutput, Math.ceil(this.streamedBytes / UsageReader.BYTES_PER_TOKEN))) };
+  }
+
+  /** What the call is charged from, once its reply is over (FOL-589): read
+   *  to its end as its format ends, the usage it reported (null: the
+   *  estimate); broken off or cut, usedSoFar. The last line is read before
+   *  either is chosen, so a message_stop right at the end counts (Codex).
+   *  `maxOutput` is asked only for a cut reply. */
+  billable(complete: boolean, maxOutput: () => number = () => Infinity): UsageTokens | null {
+    const whole = this.result();
+    return complete && !this.brokeOff ? whole : this.usedSoFar(maxOutput());
   }
 
   private event(data: string): void {
@@ -710,15 +895,26 @@ export class UsageReader {
       } else if (ev.type === "response.failed" || ev.type === "error") this.final = false;
       return;
     }
-    if (ev.type === "message_start") this.take((ev.message as Record<string, unknown> | undefined)?.usage);
-    else if (ev.type === "message_delta") {
+    if (ev.type === "message_start") {
+      this.take((ev.message as Record<string, unknown> | undefined)?.usage);
+      const u = this.usage;
+      this.started = u && u.input + u.cacheRead + u.cacheWrite > 0 ? "counted" : "seen";
+    } else if (ev.type === "content_block_delta") {
+      const d = ev.delta as Record<string, unknown> | undefined;
+      for (const f of ["text", "thinking", "partial_json"]) if (typeof d?.[f] === "string") this.streamedBytes += Buffer.byteLength(d[f] as string, "utf8");
+    } else if (ev.type === "message_delta") {
       this.take(ev.usage);
       // The last word on usage only when it says what the reply cost: an
       // endpoint whose message_delta carries no output count (MiMo documents
       // usage as nullable) leaves the call at its hold, never at its input.
       const u = ev.usage as Record<string, unknown> | null | undefined;
       this.final = this.usage !== null && typeof u?.output_tokens === "number";
-    } else if (ev.type === "error") this.final = false;
+      if (this.final) this.exactOutput = this.usage!.output;
+    } else if (ev.type === "message_stop") this.stopped = true;
+    else if (ev.type === "error") {
+      this.final = false;
+      this.errored = true;
+    }
   }
 
   private take(u: unknown): void {
@@ -768,8 +964,9 @@ export interface MeteredCall {
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
   /** `complete`: the reply was read to its end. A reply that was not, or
-   *  that reported no usage, stands at its estimate. A refusal from the
-   *  provider (not 2xx) cost nothing. */
+   *  that reported no usage, is charged what it used so far where its format
+   *  says (Anthropic's stream), else at its estimate. A refusal from the
+   *  provider (not 2xx), and status 0 (no reply came), cost nothing. */
   finish(status: number, complete: boolean): Promise<{ costUsd: number; estimated: boolean }>;
 }
 
@@ -784,6 +981,11 @@ export interface CallWho {
   /** FOL-168: the end customer the call is for — its row says so, and its
    *  daily limit on foldrun's models (customers.ts) is held with the rest. */
   customer?: string | null;
+  /** FOL-595: the member who pays for the call (a user id): the run's
+   *  payer, or the person behind a `foldrun login` key. Null or absent:
+   *  unattributed. Written on the model_usage row (tool calls too, through
+   *  holdToolCall); it changes nothing about what is admitted. */
+  payer?: string | null;
   /** False: never on the plan's allowance — a login key past its share
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
@@ -891,8 +1093,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
  * unmetered (still only for an account that stands). `metered`: send
  * `body` (perhaps rewritten) and run the reply through `call`.
  */
-/** The server tools foldrun runs and prices per call (FOL-313). */
-export type PricedTool = "web_search" | "web_fetch" | "web_browse";
+/** The server tools foldrun runs and prices per call (FOL-313; docs_read, FOL-303, its look-ups on /v1/docs too). */
+export type PricedTool = "web_search" | "web_fetch" | "web_browse" | "docs_read";
 
 /**
  * One server-tool call, held before it runs (FOL-313): admitted through
@@ -950,6 +1152,21 @@ export async function holdToolCall(
   };
 }
 
+/**
+ * FOL-508: a Messages or token-count call on pooled supply that names state
+ * kept on the provider's side, or whose body cannot be read as a JSON object
+ * (it is not sent on for the provider to read its own way). Null when the
+ * call is none of the Anthropic-shaped message routes or is clean.
+ */
+export function bodyStateRefusal(provider: SupplyProviderName, pathname: string, body: Buffer | null): Refusal | null {
+  if (SUPPLY_PROVIDERS[provider].format !== "anthropic") return null;
+  if (!pathname.endsWith("/v1/messages") && !pathname.endsWith("/v1/messages/count_tokens")) return null;
+  const json = jsonObject(body);
+  if (!json) return { status: 400, message: "the request body is not a JSON object", code: PROVIDER_STATE_CODE };
+  const ref = providerStateRef(json, "pooled");
+  return ref ? { status: 400, message: providerStateMessage(ref), code: PROVIDER_STATE_CODE } : null;
+}
+
 export async function admitCall(
   who: CallWho,
   provider: SupplyProviderName,
@@ -966,6 +1183,13 @@ export async function admitCall(
   const p = SUPPLY_PROVIDERS[provider];
   const rule = fixed ? "metered" : routeRule(p, method, pathname);
   if (!rule) return { refuse: { status: 403, message: `foldrun's models: ${method} ${pathname} is not a ${provider} model route` } };
+  // FOL-508: a call on the platform's key is pooled supply — nothing kept on
+  // the provider's side, on the free route too (a token count reaches the
+  // provider as well; readCall below runs on the metered one only).
+  if (!fixed) {
+    const stateRefusal = bodyStateRefusal(provider, pathname, body);
+    if (stateRefusal) return { refuse: stateRefusal };
+  }
   const standing = supplyStanding(who.tenant);
   if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
   const stands = await standingOf(who.tenant, provider);
@@ -1043,18 +1267,29 @@ export async function admitCall(
   const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), (model) => deps.price(provider, model)?.maxOutputTokens ?? null);
   if ("status" in read) return { refuse: read };
   const modelPrice = fixed ? null : deps.price(provider, read.model);
-  if (!fixed && !modelPrice) return { refuse: { status: 402, message: `foldrun's models: ${read.model} has no price on ${provider} — pick another model, or use your own key` } };
+  // A model the console's price list does not name is not for sale. Its
+  // code says so, so the answer leads with "pick a model foldrun offers",
+  // not "check your plan and wallet" (FOL-591: Claude Code's Sonnet 5 calls
+  // on a Pro key with room read as a money problem). The status stays 402:
+  // the runner's second supply, the review route's unsent claim and older
+  // callers branch on it (Codex review).
+  if (!fixed && !modelPrice) return { refuse: { status: 402, message: `foldrun's models: ${read.model} is not offered on ${provider} — pick a model on the price list`, code: "model_unavailable" } };
   const bad = modelPrice ? priceProblem(p, modelPrice) : null;
   if (bad) return { refuse: { status: 402, message: `foldrun's models: ${read.model} on ${provider} cannot be used yet (${bad})` } };
   // Narrowed for the model path below; a tool call never reads it.
   const price = modelPrice as ModelPrice;
   // What a list amount is charged at: a tool's price is what it costs.
   const chargeOf = (usd: number) => (fixed ? usd : billing().modelChargeOf?.(usd) ?? usd);
-  const estimate = fixed ? fixed.usd : estimateOf(read.body.byteLength, read.maxTokens, price, read.mediaTokens);
+  // The rate card a two-card model is held at comes from the call's true
+  // prompt bound: every byte a token, each image and a document at their
+  // own bounds (FOL-604) — the card is never chosen on a guess.
+  const promptBound = fixed ? 0 : read.inline?.documents ? WALLET_BOUND_DOCUMENT_TOKENS : promptBoundOf(read.body.byteLength, read.mediaTokens + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS);
+  const estimate = fixed ? fixed.usd : estimateOf(read.body.byteLength, read.maxTokens, price, read.mediaTokens, true, promptBound);
   // A call an account key's wallet budget pays is held at a true upper
   // bound — every input byte a token — so a close can never take the key
   // past what its owner allowed (Codex review, FOL-208).
-  const walletBound = fixed ? fixed.usd : who.jobLimits?.walletUsd !== undefined ? (read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false)) : estimate;
+  const trueBound = fixed ? fixed.usd : read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false, promptBound) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false, promptBound);
+  const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had
   // bought credit behind it. A login's extra usage is the wallet's alone:
@@ -1081,14 +1316,19 @@ export async function admitCall(
   // usage on, or the wallet because no plan stands behind this call.
   const reasonOf = (covered: boolean, finishingRun: boolean, again: PlanCover | null): string =>
     covered ? (finishingRun ? "plan-finishing" : "plan") : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
-  const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover)) =>
+  // A call a plan stands behind is held at the price list (margin 1): the
+  // allowance weighs list prices (FOL-578) and the wallet pays nothing for
+  // it, so the key's usage line and its limits read what the plan counts.
+  // Only what the wallet pays carries the console's margin (FOL-590).
+  const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : walletBound, ...(!covered && walletBound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed ? 1 : chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
+        ...(who.payer ? { payer: who.payer } : {}),
       },
       standing.dailyUsd,
     );
@@ -1115,8 +1355,14 @@ export async function admitCall(
     }
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
+    // Under a monthly limit the call is checked AND held at its worst case
+    // (FOL-492, owner 29 Nov 2026): held at its estimate, the last call could
+    // close past the limit. Both, or calls at once still pass it (Codex). An
+    // account with no limit keeps the estimate.
+    let bound = walletBound;
     if (subscribed || walletOnly) {
-      const charge = chargeOf(walletBound);
+      if ((await deps.extraUsage(who.tenant))?.capUsd != null) bound = Math.max(walletBound, trueBound);
+      const charge = chargeOf(bound);
       // A wallet-only account's room is also its money, read now against
       // every hold (FOL-385) — except a run the wallet already paid for
       // finishing on the grace above, which only the monthly limit binds.
@@ -1124,7 +1370,7 @@ export async function admitCall(
       const over = await deps.extraUsageRoom(who.tenant, charge, walletOnly ? { wallet: true, finishing: finishingRun, grace: finishingRun && !stands.funded } : undefined);
       if (over) return { refuse: { ...over, message: `foldrun's models: ${over.message}` } };
     }
-    return { held: await reserve(false, reason) };
+    return { held: await reserve(false, reason, bound) };
   };
   const outcome: Outcome = planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
@@ -1153,15 +1399,29 @@ export async function admitCall(
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
   let result: { costUsd: number; estimated: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
+  // A sign of life at most once a minute while the reply comes in: the
+  // sweep leaves a call that shows one alone, however long it streams
+  // (FOL-592). A failed touch costs nothing: the next chunk tries again.
+  let lastBeat = 0;
+  const beat = () => {
+    const t = Date.now();
+    if (t - lastBeat < 60_000) return;
+    lastBeat = t;
+    void touchCall(held.id).catch(() => {
+      lastBeat = 0;
+    });
+  };
   const call: MeteredCall = {
     id: held.id,
     provider,
     model: read.model,
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
+      beat();
     },
     feed(chunk) {
       reader?.feed(chunk);
+      beat();
     },
     async finish(status, complete) {
       if (saved) return result;
@@ -1176,7 +1436,14 @@ export async function admitCall(
           decided = { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 };
           result = { costUsd: 0, estimated: false };
         } else {
-          const usage = complete ? reader?.result() ?? null : null;
+          // A reply cut off (by the caller, the line or the provider), or
+          // ended on an error event, is charged what it used so far where its
+          // format says (Anthropic's stream: FOL-589), else at its estimate;
+          // one that ended as its format ends but never said its output
+          // (MiMo) stays at its estimate. Charging only what streamed gives a
+          // client that hangs up nothing for free: it is billed every token
+          // it was sent, and what it was not sent it never had.
+          const usage = reader?.billable(complete, () => Math.min(read.maxTokens ?? price.maxOutputTokens, price.maxOutputTokens)) ?? null;
           if (!usage) {
             // Billed at the estimate, never at a wallet bound held above it (Codex).
             decided = { estimated: true, costUsd: estimate };
@@ -1188,7 +1455,9 @@ export async function admitCall(
           }
         }
       }
-      await closeCall(held.id, decided);
+      // A failed write is retried until it lands (closeUntilLanded): the row
+      // left open would be charged at its estimate, a refused call included.
+      await closeUntilLanded(held.id, decided);
       saved = true;
       return result;
     },

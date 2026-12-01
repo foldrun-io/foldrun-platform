@@ -42,6 +42,10 @@ export interface CustomerModelPrice {
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
   cacheWritePerMTok: number | null;
+  /** The prices for a prompt over `overPromptTokens` tokens (input, cache
+   *  read and cache write together), where the model has a second rate card
+   *  (FOL-604: Claude Haiku 5.5); absent: one price at any length. */
+  over?: { overPromptTokens: number; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok: number | null; cacheWritePerMTok: number | null };
 }
 
 /** What the meters cost, in dollars, as the account is charged now (7 Nov
@@ -85,12 +89,28 @@ export interface PlanTerms {
   paysForTokens: boolean;
 }
 
+/** The plan's allowance as an account sees it: one bar per window, a
+ *  percentage and when it resets, never the figures behind it. */
+export interface PlanAllowanceBars {
+  windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string }[];
+  /** The GB of stored files the plan includes. */
+  storageGb: number;
+  extraUsage: boolean;
+  room: boolean;
+  freeAt: string | null;
+}
+
 /** The account's credits as the Usage page shows them. */
 export interface AccountCredits {
   pots: CreditPots;
   plan: (PlanTerms & { status: "active" | "past_due" | "cancelled" | null; resetsAt: string | null }) | null;
   /** When the oldest bought credit still unspent expires, if any. */
   boughtOldestExpiresAt: string | null;
+  /** The live plan's allowance as the account sees it: a percentage per
+   *  window and when it resets. Null: no live plan, or it could not be read.
+   *  Absent: an install whose billing does not give it. The plan credits
+   *  above are only what is left of an old grant, which no subscription has. */
+  allowance?: PlanAllowanceBars | null;
 }
 
 /** One size of the one subscription (owner, 26–27 Nov 2026: Starter, Pro,
@@ -119,14 +139,12 @@ export interface PricingCatalogue {
   /** The operator-settings version the figures were read at. */
   version: number;
   creditUsd: number;
-  /** The old platform plans that are still sold: none since 27 Nov 2026. */
-  plans: PlanTerms[];
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   contact: { label: string };
   meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
-   *  unit; `charged: false` is listed but not charged yet (extract, docs);
+   *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */
   tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; unit: string; usd: number; minimum?: string; charged?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
@@ -224,12 +242,11 @@ export type Entitlement =
   | {
       kind: "active";
       plan: string;
-      /** subscription: a Starter, Pro or Max plan. legacy: a platform plan
-       *  paid through Stripe before 23 Nov 2026, honoured to its paid-through
-       *  date. wallet: no plan, a prepaid wallet it paid into, paying as it
+      /** subscription: a Starter, Pro or Max plan. wallet: no plan, a
+       *  prepaid wallet it paid into, paying as it
        *  goes by its own switch and monthly limit (FOL-385; `plan` is
        *  "wallet", `paidThrough` null). */
-      source: "subscription" | "legacy" | "wallet";
+      source: "subscription" | "wallet";
       /** The end of the period already paid for. */
       paidThrough: string | null;
       /** Whether it renews at paidThrough. */
@@ -329,7 +346,10 @@ export interface LoginPool {
    *  (none, or none with room) while the caller is inside its own share — a
    *  run on the subscription then goes on foldrun's own key, on the same
    *  allowance, instead of failing. */
-  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean } }>;
+  /** `code` on a refusal: the error code to answer with (`model_unavailable`
+   *  for a model the console's price list does not name, FOL-604); absent,
+   *  `login_share`. */
+  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),
@@ -348,6 +368,40 @@ export interface LoginPool {
    *  against. The gateway says it when it starts and every hour, so the
    *  logins count without a call having gone through them lately. */
   announce?(now: Date): Promise<void>;
+}
+
+/** A subscription login the gateway may send one provider's call on in
+ *  place of the platform's API key for that provider (FOL-549, 29 Nov 2026):
+ *  where the call goes and its credential. The call is admitted, priced and
+ *  metered exactly as on the key: the account pays the list price from its
+ *  plan, then its wallet, whichever credential carried it. */
+export interface ProviderLogin {
+  id: string;
+  /** The whole address the provider's metered route goes to on this login
+   *  (https). */
+  url: string;
+  /** The login's credential headers, in the exact shape that address takes. */
+  headers: Record<string, string>;
+  /** The address answers only a stream: a call that asked for a whole reply
+   *  is sent as a stream and collected into one. */
+  streamOnly: boolean;
+}
+
+/** The operator's subscription logins for providers other than Anthropic
+ *  (FOL-549). Absent or null: those providers go on the platform's key. */
+export interface ProviderLogins {
+  /** Whether this pod holds a usable login for the provider now. Synchronous:
+   *  the model catalogue and the account's route ask it on every read. */
+  has(provider: string): boolean;
+  /** A login with room for this model (a key keeps to one while it has
+   *  room), or null: none here, and the call goes on the key if there is one. */
+  pick(provider: string, model: string, keyId: string, now: Date): Promise<ProviderLogin | null>;
+  /** What came back on a login: the provider's status and its headers
+   *  (lower-cased names), so a used-up or refused login is set aside. */
+  /** Whether any login that is not set aside could serve `model`, resting
+   *  or not: a passing "come back" only where waiting can help. */
+  serves?(provider: string, model: string): Promise<boolean>;
+  record(provider: string, login: string, status: number, headers: Record<string, string>, now: Date): Promise<void>;
 }
 
 /** A one-time import the platform runs at boot (boot.ts importOnce). */
@@ -386,7 +440,7 @@ export interface Billing {
    *  browser, one at least), set by the operator in the console
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
-  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse"): number;
+  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
   /** foldrun's models: charge the calls the model gateway recorded
    *  (model_usage) into the ledger — claimed under a key, one line per run
    *  or host job, idempotent, and claims whose line never landed written
@@ -404,6 +458,9 @@ export interface Billing {
   /** The operator's Claude logins as a pool (LoginPool). Absent or null:
    *  the gateway's single login. */
   loginPool?(): LoginPool | null;
+  /** The operator's subscription logins for other providers (ProviderLogins,
+   *  FOL-549). Absent or null: the platform's keys alone. */
+  providerLogins?(): ProviderLogins | null;
 
   // ---- admission
   /** Throws when the account cannot pay for what is about to run. */
@@ -506,7 +563,8 @@ export interface Billing {
    *  anyone now when it cannot (payments not ready, nothing purchasable, the
    *  paid flow not built), and the plans the catalogue marks purchasable,
    *  for the public. Synchronous: settings and the catalogue are in memory.
-   *  Absent (an install without billing): there is no paid sign-up. */
+   *  Absent: there is no paid sign-up — foldrun's hosted build no longer
+   *  offers one (FOL-396, the old platform plans removed). */
   signupOffer?(): SignupOffer;
   /** Where mail about the account goes when no owner can be found: the
    *  wallet's warning address, else the account's `notify:` email. */

@@ -99,6 +99,20 @@ test("a counter made part-way through a day starts from the rows already there",
   assert.equal(await counter(`job:gateway:kseed`), 0.75 + 1.5 + 3);
 });
 
+test("a covered call (margin 1) that fills a missing key counter values rows with no margin at the live margin, not at its own (FOL-590, Codex)", opts, async () => {
+  const { usage, tenant, counter, ormRequired, sql } = await setup();
+  const day = usage.dayOf(new Date());
+  // One row from before margins were kept, on the key's wallet.
+  await ormRequired().execute(sql`
+    INSERT INTO model_usage (id, tenant, day, kind, job, provider, model, cost_usd, status, price_version, margin)
+    VALUES (${"mu_legacy_" + tenant}, ${tenant}, ${day}, 'coding', 'gateway:klegacy', 'anthropic', 'claude-x', 1, 'closed', 1, NULL)`);
+  const r = await usage.reserveCall({ tenant, kind: "coding", job: "gateway:klegacy", provider: "anthropic", model: "claude-x", estimateUsd: 0.5, priceVersion: 1, margin: 1, legacyMargin: 1.2, covered: true, jobLimits: { capUsd: null, dailyUsd: null } }, 0);
+  assert.ok(r.ok);
+  // 1 x 1.2 (the old row, at the live margin, as spentByJob reads it) + 0.5 x 1 (the covered hold, at list).
+  assert.equal(await counter("job:gateway:klegacy"), 1.7);
+  assert.equal(await usage.spentByJob(tenant, "gateway:klegacy", undefined, 1.2), 1.7, "the usage line and the counter agree");
+});
+
 test("a call that closes after its row was settled leaves the counter at the hold", opts, async () => {
   const { usage, tenant, counter } = await setup();
   const day = usage.dayOf(new Date());
@@ -206,4 +220,18 @@ test("during a rollout, the last release's admission and the counters cannot bot
     const [d] = (await ormRequired().execute(sql`SELECT coalesce(sum(cost_usd), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND day = ${day}`)).rows as { s: string }[];
     assert.ok(Number(d!.s) <= 1 + 1e-9, `round ${round}: $${d!.s} admitted under a $1 cap`);
   }
+});
+
+test("pending covered calls are grouped by which side of each card's line their own prompt is on (FOL-604)", opts, async () => {
+  const { usage, tenant } = await setup();
+  const call = { tenant, kind: "coding" as const, provider: "anthropic", model: "claude-haiku-5-5", estimateUsd: 0.1, priceVersion: 1, covered: true };
+  for (const input of [60_000, 100_000, 100_001, 150_000]) {
+    const r = await usage.reserveCall(call, 0);
+    assert.ok(r.ok);
+    await usage.closeCall(r.id, { tokens: { input, output: 1, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.01 });
+  }
+  const byBand = (await usage.pendingCovered(tenant, [100_000])).filter((g) => !g.estimated).sort((a, b) => (a.maxPrompt ?? 0) - (b.maxPrompt ?? 0));
+  assert.deepEqual(byBand.map((g) => [g.tokens.input, g.maxPrompt]), [[160_000, 100_000], [250_001, 150_000]], "at or under the line apart from over it");
+  const one = (await usage.pendingCovered(tenant)).filter((g) => !g.estimated);
+  assert.deepEqual(one.map((g) => [g.tokens.input, g.maxPrompt]), [[410_001, 150_000]], "no lines: one group, as before");
 });

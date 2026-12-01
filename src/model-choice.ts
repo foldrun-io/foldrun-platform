@@ -308,12 +308,25 @@ export function supplyTiers(provider: SupplyProviderName): Partial<Record<"fast"
   return out;
 }
 
+/** Whether the platform can carry a provider's calls now: its key (set in
+ *  the console, model-keys.ts), or one of the operator's subscription logins
+ *  for it (billing().providerLogins, FOL-549). Either is admitted, priced and
+ *  metered the same way at the door. */
+export function supplyCredentialSet(provider: SupplyProviderName): boolean {
+  if (supplyKeySet(provider)) return true;
+  try {
+    return billing().providerLogins?.()?.has(provider) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Why a provider cannot be offered now, or null when it can: listed, the
- *  platform holds its key (set in the console, model-keys.ts), and (except Anthropic, whose tier words the
+ *  platform can carry its calls (its key or a login, supplyCredentialSet), and (except Anthropic, whose tier words the
  *  runtime knows) its tiers are set. */
 export function providerUnavailable(provider: SupplyProviderName): string | null {
   if (!offeredProviders().includes(provider)) return `${provider} is not offered on this platform`;
-  if (!supplyKeySet(provider)) return `${provider} is not available on this platform right now`;
+  if (!supplyCredentialSet(provider)) return `${provider} is not available on this platform right now`;
   if (provider !== "anthropic" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
   return null;
 }
@@ -582,6 +595,8 @@ export interface CatalogModel {
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
   cacheWritePerMTok: number | null;
+  /** A longer prompt's prices, where the model has them (FOL-604). */
+  over?: CustomerModelPrice["over"];
   /** On the account's cloud steps (a subscriber's Claude goes on its logins). */
   available: boolean;
   covered: boolean;
@@ -608,7 +623,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const prices = hosted ? (billing().modelPriceList?.() ?? []) : [];
   // Through the API a model is named outright: offered and its key here is
   // enough, no tier map (Codex review, round 5).
-  const apiReady = new Set(hosted ? offeredProviders().filter((p) => supplyKeySet(p)) : []);
+  const apiReady = new Set(hosted ? offeredProviders().filter((p) => supplyCredentialSet(p)) : []);
   const ready = new Set(providers.filter((p) => p.available).map((p) => p.name));
   // Claude on the account's subscription is served by the login pool on its
   // cloud steps, with or without an Anthropic API key here (Codex review,
@@ -629,6 +644,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       outputPerMTok: p.outputPerMTok,
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
+      ...(p.over ? { over: p.over } : {}),
       available: ready.has(p.provider),
       covered: covers[i] ?? false,
       api: { available: apiReady.has(p.provider), covered: apiCovers[i] ?? false },

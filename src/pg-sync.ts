@@ -101,7 +101,7 @@ export class StaleFence extends Error {
 const CANCEL_SRC = `
 const { workerData } = require("node:worker_threads");
 const { Client } = require(workerData.pg);
-const c = new Client({ ...workerData.config, connectionTimeoutMillis: 5000 });
+const c = new Client({ ...workerData.config, connectionTimeoutMillis: 5000, query_timeout: 5000 });
 c.on("error", () => {});
 c.connect()
   .then(() => c.query("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND (extract(epoch from backend_start) * 1000000)::bigint = $2::bigint", [workerData.pid, String(workerData.start)]))
@@ -114,6 +114,8 @@ const { parentPort, workerData, Worker } = require("node:worker_threads");
 const { Pool } = require(workerData.pg);
 const pool = new Pool({ ...workerData.config, max: workerData.max, idleTimeoutMillis: 30000 });
 pool.on("error", () => {});
+// A client lent out has no pool listener (pg-pool drops it at checkout): its own, or a reset connection ends this thread (FOL-575).
+pool.on("connect", (client) => client.on("error", () => {}));
 const { port, flag, live } = workerData;
 const slot = new Int32Array(flag);
 // The backend running this thread's current call: [pid, backend start in µs], 0 when none.
@@ -121,12 +123,21 @@ const slot = new Int32Array(flag);
 const inflight = new Float64Array(live);
 const clock = () => performance.timeOrigin + performance.now();
 let slowConnectMs = 0; // tests only: the next connect takes this long
+// One cancel connection per process at a time, shared with the main thread (FOL-478): see takeCancel there.
+const permit = new Int32Array(workerData.cancelPermit);
+const secs = () => Math.floor(Date.now() / 1000) - 1767225600;
 const cancel = (pid, start) => {
+  const now = secs();
+  const cur = Atomics.load(permit, 0);
+  if ((cur !== 0 && now - cur < 30) || Atomics.compareExchange(permit, 0, cur, now) !== cur) return;
   try {
     const w = new Worker(workerData.cancelSrc, { eval: true, workerData: { pg: workerData.pg, config: workerData.config, pid, start } });
     w.on("error", () => {});
+    w.on("exit", () => Atomics.compareExchange(permit, 0, now, 0));
     w.unref();
-  } catch {}
+  } catch {
+    Atomics.compareExchange(permit, 0, now, 0);
+  }
 };
 const late = () => Object.assign(new Error("deadline"), { deadline: true });
 // Once per connection: the server notices a client that went away (PG 14+;
@@ -292,6 +303,7 @@ function start(): Bridge {
       flag,
       live,
       cancelSrc: CANCEL_SRC,
+      cancelPermit: cancelPermit().buffer,
     },
     transferList: [channel.port2],
   });
@@ -359,15 +371,61 @@ export function pgSync(stmts: Stmt[], opts: { fence?: Fenced; timeoutMs?: number
   }
 }
 
+/**
+ * The process's one cancel permit (FOL-478): a cancel opens a connection of its own, and a storm of timed-out
+ * calls must not open one each — exactly when the database is busiest. The main thread and the records thread
+ * take it from this shared word with compareExchange; it holds the second it was taken (since 1 Jan 2026), 0
+ * when free. A permit older than 30 s counts as free: a cancel is done within ~10 s (5 s to connect, 5 s to
+ * answer), and a cancel thread that died with its parent never gives it back — so it is a lease: two cancel
+ * connections at once only if one outlives 30 s, which its own timeouts rule out bar a stalled process. A cancel that finds the permit
+ * taken is skipped — the statement_timeout backstop still ends that statement. On globalThis, so a second copy
+ * of this module shares it.
+ */
+const CANCEL_PERMIT = Symbol.for("foldrun.pgSync.cancelPermit");
+function cancelPermit(): Int32Array {
+  const g = globalThis as unknown as Record<symbol, Int32Array | undefined>;
+  return (g[CANCEL_PERMIT] ??= new Int32Array(new SharedArrayBuffer(4)));
+}
+const secs = () => Math.floor(Date.now() / 1000) - 1767225600;
+function takeCancel(): number {
+  const p = cancelPermit();
+  const now = secs();
+  const cur = Atomics.load(p, 0);
+  if (cur !== 0 && now - cur < 30) return 0;
+  return Atomics.compareExchange(p, 0, cur, now) === cur ? now : 0;
+}
+
 /** Ask the server to cancel one backend's statement, from a thread of its own. */
 function cancelBackend(pid: number, began: number): void {
+  const taken = takeCancel();
+  if (!taken) {
+    opsError("db.records_cancel_skipped", new Error("a cancel is already running in this process"), { op: "cancel" });
+    return;
+  }
+  const give = () => Atomics.compareExchange(cancelPermit(), 0, taken, 0);
   try {
     const w = new Worker(CANCEL_SRC, { eval: true, workerData: { pg: resolvePg(), config: directConnectionConfig(), pid, start: began } });
     w.on("error", () => {});
+    w.on("exit", give);
     w.unref();
   } catch {
+    give();
     // best effort: the statement_timeout backstop still ends it
   }
+}
+
+/** At most this many cancel connections per process. */
+export const CANCEL_MAX = 1;
+
+/** For tests: ask for a cancel the way a timed-out call does. */
+export function cancelBackendForTest(pid: number, began: number): void {
+  cancelBackend(pid, began);
+}
+
+/** For tests: whether the cancel permit is taken now. */
+export function cancellingForTest(): number {
+  const v = Atomics.load(cancelPermit(), 0);
+  return v !== 0 && secs() - v < 30 ? 1 : 0;
 }
 
 function timedOut(ms: number, stmts: Stmt[], outcome: "not-applied" | "unknown"): RecordsTimeout {

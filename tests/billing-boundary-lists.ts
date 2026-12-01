@@ -8,9 +8,7 @@
  *  foldrun-admin's web code reach them; no engine file imports one. */
 export const PRIVATE = new Set([
   "billing-hosted",
-  "plans",
-  "subscriptions",
-  "dunning",
+  "credit-units",
   "stripe-api",
   "stripe-events",
   "stripe-log",
@@ -38,6 +36,7 @@ export const PRIVATE = new Set([
   "plan-allowance",
   "settings-login-pool",
   "extra-usage",
+  "codex-logins",
 ]);
 
 /** foldrun-admin's shared modules (30 Oct 2026, stage 4): what the hosted
@@ -61,12 +60,12 @@ export const BILLING_TESTS = new Set([
   "admin-billing.test.ts",
   "partner-topups.test.ts",
   "login-pool.test.ts",
+  "codex-logins.test.ts",
   "coding-plans.test.ts",
   "plan-allowance.test.ts",
   "billing-details.test.ts",
   "billing-hosted.test.ts",
   "billing-money.test.ts",
-  "dunning.test.ts",
   "ledger-billing.test.ts",
   "model-settle-billing.test.ts",
   "plans.test.ts",
@@ -82,6 +81,7 @@ export const BILLING_TESTS = new Set([
   "flags-admin.test.ts",
   "status-admin.test.ts",
   "operator-audit.test.ts",
+  "payer-billing.test.ts",
   "settings-admin.test.ts",
   "schema-hosted.test.ts",
 ]);

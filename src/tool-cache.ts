@@ -310,8 +310,8 @@ function validSearch(x: unknown): x is SearchAnswer {
 
 /**
  * `runners` with the search cache in front. `tenant` is the account the
- * call is for; nothing is shared between two tenants. fetchPage and
- * browse go straight to the rung.
+ * call is for; nothing is shared between two tenants. fetchPage, browse,
+ * extract and docs go straight to the rung.
  */
 export function withToolCache(
   tenant: string,
@@ -398,6 +398,12 @@ export function withToolCache(
 
     // web_browse is never cached: each browse is a new call on a live page.
     ...(runners.browse ? { browse: runners.browse.bind(runners) } : {}),
+    // foldrun_extract is not cached by URL: extractFile keeps each account's
+    // text by the file's hash, and the same URL may serve a new file.
+    ...(runners.extract ? { extract: runners.extract.bind(runners) } : {}),
+    // docs_read is not cached here: Context7 keeps its own index fresh, and
+    // each read is its own look-up, priced per call.
+    ...(runners.docs ? { docs: runners.docs.bind(runners) } : {}),
   };
 }
 

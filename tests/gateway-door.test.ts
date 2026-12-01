@@ -128,6 +128,23 @@ function fakeAnthropic() {
         res.write(HUGE_REFUSAL.slice(0, 9000));
         return void hugeGate.then(() => res.end(HUGE_REFUSAL.slice(9000)));
       }
+      if (req.url === "/v1/messages" && JSON.parse(body).model === "drop-x") return void req.socket.destroy(); // gone before any reply (FOL-589)
+      if (req.url === "/v1/messages" && (named === "eof-x" || named === "err-x")) {
+        // Ends before its last word: a clean end with no message_stop, or an
+        // error event (FOL-589).
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } })}\n\n`);
+        if (named === "err-x") res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`);
+        return void res.end();
+      }
+      if (req.url === "/v1/messages" && JSON.parse(body).model === "half-x") {
+        // Starts its answer, then goes quiet: the caller cuts it (FOL-589).
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(300) } })}\n\n`);
+        return;
+      }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "slow-x") {
         // Slow: every call is in flight at once.
         setTimeout(() => {
@@ -136,6 +153,36 @@ function fakeAnthropic() {
           res.end(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 2000 } })}\n\n`);
         }, 300);
         return;
+      }
+      if (req.url === "/codex/responses") {
+        // A subscription login's address (FOL-549): streams only, names no
+        // content type, wants its account header; gpt-used is used up on "a".
+        const j = JSON.parse(body);
+        if (!req.headers["chatgpt-account-id"]) {
+          res.writeHead(401, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ detail: "no account" }));
+        }
+        if (j.stream !== true) {
+          res.writeHead(400, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ detail: "Stream must be set to true" }));
+        }
+        if (j.model === "gpt-denied") {
+          res.writeHead(401, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ detail: "token revoked" }));
+        }
+        if (j.model === "gpt-used" && req.headers["chatgpt-account-id"] === "acct-a") {
+          res.writeHead(429, { "content-type": "application/json", "x-codex-primary-used-percent": "100", "x-codex-primary-reset-at": "1798529999" });
+          return void res.end(JSON.stringify({ detail: "usage limit reached" }));
+        }
+        res.writeHead(200, { "x-codex-primary-used-percent": "3" });
+        const ev = (o: object) => res.write(`data: ${JSON.stringify(o)}\n\n`);
+        ev({ type: "response.created", response: { id: "resp_c", model: j.model } });
+        ev({ type: "response.output_item.added", output_index: 0, item: { type: "message", role: "assistant" } });
+        ev({ type: "response.output_text.delta", output_index: 0, delta: "pong" });
+        const item = { type: "message", role: "assistant", content: [{ type: "output_text", text: "pong" }] };
+        ev({ type: "response.output_item.done", output_index: 0, item });
+        ev({ type: "response.completed", response: { id: "resp_c", status: "completed", model: j.model, output: [], usage: { input_tokens: 1000, output_tokens: 2000, input_tokens_details: { cached_tokens: 0 } } } });
+        return void res.end();
       }
       if (req.url === "/v1/responses") {
         const model = JSON.parse(body).model;
@@ -201,7 +248,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -378,6 +425,10 @@ test("only the three routes are served; an unpriced model and a bad key are refu
     assert.equal(bad.status, 401);
     const unpriced = await call(url, { "x-api-key": "mda_good" }, "claude-unknown");
     assert.equal(unpriced.status, 402);
+    // Not a money problem: the answer leads with picking a model (FOL-591).
+    const said = JSON.parse(await unpriced.text()).error;
+    assert.equal(said.foldrun?.code, "model_unavailable");
+    assert.match(said.message, /^Pick a model foldrun offers .*claude-unknown is not offered/);
     assert.equal(up.seen.length, 0, "none of it reached the provider");
     const ok = await fetch(`${url}/healthz`);
     assert.equal(ok.status, 200);
@@ -577,6 +628,15 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
       assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.equal(up.seen.length, 0);
+    });
+    await withDoor({}, table, async ({ url, up }) => {
+      // A model not on the price list is said alone, not blamed on a wallet that has money (FOL-591).
+      const r = await call(url, { "x-api-key": "mda_login" }, "claude-unknown");
+      assert.equal(r.status, 402);
+      const text = await r.text();
+      assert.match(text, /claude-unknown is not offered/);
+      assert.doesNotMatch(text, /wallet cannot pay/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({ noKey: true }, table, async ({ url, up }) => {
@@ -1244,6 +1304,23 @@ test("a GPT model: Claude Code's request becomes a Responses request, its stream
   });
 });
 
+test("FOL-508: a call translated for OpenAI or Gemini carries none of Anthropic's query parameters", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_q", { id: "kq" });
+  await withDoor({}, table, async ({ url, up }) => {
+    for (const [model, path] of [["openai/gpt-x", "/v1/responses"], ["gemini-x", "/v1beta/openai/chat/completions"]] as const) {
+      const res = await fetch(`${url}/v1/messages?beta=true&foo=1`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_q" },
+        body: JSON.stringify({ model, max_tokens: 100, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(res.status, 200, model);
+      await res.text();
+      assert.equal(up.seen.at(-1)!.path, path, `${model}: no query`);
+    }
+  });
+});
+
 test("a Gemini model: Chat Completions with its usage asked for, translated back, metered", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_gem", { id: "kgem" });
@@ -1276,6 +1353,340 @@ test("a provider's 429 comes back as Anthropic's rate-limit error with its Retry
     assert.match(text, /upstream exploded/);
     assert.doesNotMatch(text, /message_stop/);
   });
+});
+
+// ------------------------------- FOL-549: subscription logins for a provider
+
+type LoginTold = { login: string; status: number; used?: string };
+function fakeLogins(host: string, opts: { ids?: string[]; throws?: boolean } = {}) {
+  const told: LoginTold[] = [];
+  const out = new Set<string>();
+  const ids = opts.ids ?? ["a"];
+  return {
+    told,
+    logins: {
+      has: (p: string) => p === "openai" && ids.some((i) => !out.has(i)),
+      async pick(p: string, _model: string, _key: string) {
+        if (opts.throws) throw new Error("pool unreadable");
+        const id = ids.find((i) => !out.has(i));
+        if (p !== "openai" || !id) return null;
+        return { id, url: `http://${host}/codex/responses`, headers: { Authorization: `Bearer login-${id}`, "chatgpt-account-id": `acct-${id}` }, streamOnly: true };
+      },
+      async record(_p: string, login: string, status: number, headers: Record<string, string>) {
+        told.push({ login, status, used: headers["x-codex-primary-used-percent"] });
+        if (status === 429) out.add(login);
+      },
+    },
+  };
+}
+const callWhole = (url: string, key: string, model: string) =>
+  fetch(`${url}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": key },
+    body: JSON.stringify({ model, max_tokens: 4000, messages: [{ role: "user", content: "hi" }] }),
+  });
+
+test("an OpenAI model on a subscription login: sent to the login's address with its credential, not the key; translated back; metered at the list price", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_lg", { id: "klg" });
+  await withDoor({}, table, async ({ url, up }) => {
+    const f = fakeLogins(up.host);
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_lg" }, "openai/gpt-x");
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.match(text, /"text_delta","text":"pong"/);
+      assert.match(text, /event: message_stop/);
+      assert.equal(up.seen.length, 1);
+      assert.equal(up.seen[0].path, "/codex/responses");
+      assert.equal(up.seen[0].headers.authorization, "Bearer login-a");
+      assert.equal(up.seen[0].headers["chatgpt-account-id"], "acct-a");
+      assert.equal(JSON.parse(up.seen[0].body).store, false, "nothing kept on the provider's side");
+      // A reply with no content type is still read as the stream it is: the
+      // usage, not the estimate.
+      assert.equal(await usage.spentByJob("acme", "gateway:klg"), Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(f.told, [{ login: "a", status: 200, used: "3" }], "the login hears what came back");
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("a whole-reply call on a login that answers only streams is sent as a stream and answered whole", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_lw", { id: "klw" });
+  await withDoor({}, table, async ({ url, up }) => {
+    const f = fakeLogins(up.host);
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const res = await callWhole(url, "mda_lw", "openai/gpt-x");
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+      const msg = (await res.json()) as { type: string; content: { type: string; text: string }[]; stop_reason: string; usage: { input_tokens: number } };
+      assert.equal(msg.type, "message");
+      assert.equal(msg.content[0].text, "pong", "the output the completed event left out is filled from the finished items");
+      assert.equal(msg.stop_reason, "end_turn");
+      assert.equal(msg.usage.input_tokens, 1000);
+      assert.equal(JSON.parse(up.seen[0].body).stream, true);
+      assert.equal(await usage.spentByJob("acme", "gateway:klw"), Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)));
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("a login that is used up moves the call to the next login at once, then to the key; nothing was billed for the refusals", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_lu", { id: "klu" });
+  add(table, "mda_lk", { id: "klk" });
+  await withDoor({}, table, async ({ url, up }) => {
+    // "a" is used up for gpt-used; "b" is not.
+    const two = fakeLogins(up.host, { ids: ["a", "b"] });
+    door.setGatewayProviderLoginsForTests(() => two.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_lu" }, "openai/gpt-used");
+      assert.equal(res.status, 200);
+      assert.match(await res.text(), /pong/);
+      assert.deepEqual(up.seen.map((x) => `${x.path} ${x.headers["chatgpt-account-id"] ?? x.headers.authorization}`), ["/codex/responses acct-a", "/codex/responses acct-b"]);
+      assert.equal(up.seen[1].headers.authorization, "Bearer login-b", "the first login's credential does not ride along");
+      assert.equal(two.told[0].login, "a");
+      assert.equal(two.told[0].status, 429);
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+    up.seen.length = 0;
+    // Only "a", used up: the key carries it, to the provider's own address.
+    const one = fakeLogins(up.host, { ids: ["a"] });
+    door.setGatewayProviderLoginsForTests(() => one.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_lk" }, "openai/gpt-x2");
+      assert.equal(res.status, 200);
+      await res.text();
+      // gpt-x2 is not used up on "a": served there. Now one that is:
+      up.seen.length = 0;
+      const used = await call(url, { "x-api-key": "mda_lk" }, "openai/gpt-used");
+      assert.equal(used.status, 200);
+      assert.match(await used.text(), /pong/);
+      assert.deepEqual(up.seen.map((x) => x.path), ["/codex/responses", "/v1/responses"]);
+      assert.equal(up.seen[1].headers.authorization, "Bearer real-anthropic-key-0000");
+      assert.equal(up.seen[1].headers["chatgpt-account-id"], undefined, "the login's account header does not go with the key");
+      assert.equal(await usage.spentByJob("acme", "gateway:klk"), Number((2 * (1000 * 3 + 2000 * 15) / 1e6).toFixed(6)), "two answered calls, the refusal free");
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("no key for the provider but a login: served on the login; a pool that cannot be read falls back to the key", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_ln", { id: "kln" });
+  await withDoor({ noKey: true }, table, async ({ url, up }) => {
+    const f = fakeLogins(up.host);
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_ln" }, "openai/gpt-x");
+      assert.equal(res.status, 200);
+      assert.equal(up.seen[0].path, "/codex/responses");
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+  await withDoor({}, table, async ({ url, up }) => {
+    const f = fakeLogins(up.host, { throws: true });
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_ln" }, "openai/gpt-x");
+      assert.equal(res.status, 200);
+      assert.equal(up.seen[0].path, "/v1/responses");
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("the last login refusing with no key behind it: its refusal is the answer at once, not retried on the login just set aside", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_lx", { id: "klx" });
+  await withDoor({ noKey: true }, table, async ({ url, up }) => {
+    const f = fakeLogins(up.host, { ids: ["a"] });
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const res = await call(url, { "x-api-key": "mda_lx" }, "openai/gpt-used");
+      assert.equal(res.status, 429);
+      await res.text();
+      assert.equal(up.seen.length, 1, "one try");
+      assert.equal(await usage.spentByJob("acme", "gateway:klx"), 0, "a refusal is not billed");
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("a second model with nowhere to go (no key, every login resting) is refused as unsent, so its claim and its budget are freed", async () => {
+  await withDoor({ noKey: true }, {}, async ({ up }) => {
+    const resting = { has: () => true, pick: async () => null, record: async () => {} };
+    door.setGatewayProviderLoginsForTests(() => resting);
+    try {
+      const r = await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "openai/gpt-x", maxTokens: 256, system: "s", prompt: "p" });
+      assert.deepEqual(r, { error: "unavailable" }, "not maybeCharged");
+      assert.equal(up.seen.length, 0);
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("a login's last refusal (401) reaches a second model as unbilled, so its claim and budget are freed", async () => {
+  await withDoor({ noKey: true }, {}, async ({ up }) => {
+    const f = fakeLogins(up.host, { ids: ["a"] });
+    door.setGatewayProviderLoginsForTests(() => f.logins);
+    try {
+      const r = await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "openai/gpt-denied", maxTokens: 256, system: "s", prompt: "p" });
+      assert.deepEqual(r, { error: "unavailable" }, "not maybeCharged");
+      assert.equal(up.seen.length, 1);
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("every login resting and no key: a passing 503 with a time to come back, not the operator's missing key", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_lr", { id: "klr" });
+  await withDoor({ noKey: true }, table, async ({ url, up }) => {
+    door.setGatewayProviderLoginsForTests(() => ({ has: () => true, pick: async () => null, record: async () => {} }));
+    try {
+      const res = await call(url, { "x-api-key": "mda_lr" }, "openai/gpt-x");
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "60");
+      assert.notEqual(res.headers.get("x-should-retry"), "false");
+      assert.match(await res.text(), /try again in a minute/);
+      assert.equal(up.seen.length, 0);
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("no login serves the model, or a test run that may not use one: the operator's 503, not a 'come back in a minute' that never comes true", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_ln", { id: "kln" });
+  await withDoor({ noKey: true }, table, async ({ url }) => {
+    door.setGatewayProviderLoginsForTests(() => ({ has: () => true, pick: async () => null, serves: async () => false, record: async () => {} }));
+    try {
+      const res = await call(url, { "x-api-key": "mda_ln" }, "openai/gpt-x");
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), null);
+      assert.equal(res.headers.get("x-should-retry"), "false");
+      await res.text();
+    } finally {
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("the meter reads a 16 MiB stream line in time linear in its size", () => {
+  const big = (n: number) => {
+    const r = new gw.UsageReader("responses", "text/event-stream");
+    const buf = Buffer.from(`data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "x".repeat(n) }] }], usage: { input_tokens: 7, output_tokens: 9 } } })}\n\n`);
+    const t = performance.now();
+    for (let i = 0; i < buf.length; i += 4096) r.feed(buf.subarray(i, i + 4096));
+    const out = r.result()?.output;
+    return { out, ms: performance.now() - t };
+  };
+  const small = big(1_000_000);
+  const large = big(8_000_000);
+  assert.equal(large.out, 9);
+  assert.ok(large.ms < Math.max(200, small.ms * 30), `8 MB took ${large.ms.toFixed(0)} ms, 1 MB ${small.ms.toFixed(0)} ms`);
+  // A reply just under the JSON bound reads the same however it is cut.
+  const obj = { type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "" }] }], usage: { input_tokens: 3, output_tokens: 4 } } };
+  const pad = 16 * 1024 * 1024 - 8 - JSON.stringify(obj.response).length;
+  obj.response.output[0].content[0].text = "z".repeat(pad);
+  const whole = Buffer.from(`data: ${JSON.stringify(obj)}\n\n`);
+  for (const first of [16384, 16384 + 16, 7]) {
+    const rr = new gw.UsageReader("responses", "text/event-stream");
+    rr.feed(whole.subarray(0, first));
+    for (let i = first; i < whole.length; i += 16384) rr.feed(whole.subarray(i, i + 16384));
+    assert.equal(rr.result()?.output, 4, `first chunk ${first}`);
+  }
+  // Just past the line bound: no event, however it is cut.
+  obj.response.output[0].content[0].text = "z".repeat(pad + 64 * 1024 + 32);
+  const over = Buffer.from(`data: ${JSON.stringify(obj)}\n\n`);
+  for (const first of [16384, 16400]) {
+    const rr = new gw.UsageReader("responses", "text/event-stream");
+    rr.feed(over.subarray(0, first));
+    for (let i = first; i < over.length; i += 16384) rr.feed(over.subarray(i, i + 16384));
+    assert.equal(rr.result(), null, `over the bound, first chunk ${first}`);
+  }
+  // A line past the bound is no event, and the next line still is.
+  const r = new gw.UsageReader("responses", "text/event-stream");
+  r.feed(Buffer.from("data: " + "y".repeat(17 * 1024 * 1024)));
+  r.feed(Buffer.from(`\ndata: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 2 } } })}\n\n`));
+  assert.equal(r.result()?.output, 2);
+});
+
+test("a test run's second model never goes on a login: the host it was cleared for is the host it reaches", async () => {
+  const { hop_ } = await import("../src/ssrf.ts");
+  await withDoor({}, {}, async () => {
+    gw.setGatewayDepsForTests({ price: () => ({ ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null }), balance: async () => 10, key: () => "real-openai-key-0000", host: () => "api.openai.com", plainHttp: () => false });
+    let picks = 0;
+    const sent: string[] = [];
+    door.setGatewayProviderLoginsForTests(() => ({ has: () => true, pick: async () => (picks++, { id: "a", url: "https://chatgpt.com/backend-api/codex/responses", headers: { authorization: "Bearer login-a" }, streamOnly: true }), record: async () => {} }));
+    const real = hop_.fetch;
+    hop_.fetch = async (u: string) => {
+      sent.push(u);
+      const ev = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+      const item = { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] };
+      void ev;
+      // The key's own address answers a whole reply as JSON.
+      return Response.json({ id: "resp_k", status: "completed", model: "gpt-x", output: [item], usage: { input_tokens: 5, output_tokens: 1 } });
+    };
+    try {
+      const r = await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false, testRun: true }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "openai/gpt-x", maxTokens: 256, system: "s", prompt: "p" });
+      assert.ok("result" in r, JSON.stringify(r));
+      assert.equal(picks, 0, "no login was asked");
+      assert.deepEqual(sent, ["https://api.openai.com/v1/responses"]);
+    } finally {
+      hop_.fetch = real;
+      door.setGatewayProviderLoginsForTests(null);
+    }
+  });
+});
+
+test("a Responses stream whose last event is over 1 MB still gives its usage to the meter", () => {
+  const r = new gw.UsageReader("responses", "text/event-stream");
+  const line = `data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "x".repeat(1_100_000) }] }], usage: { input_tokens: 7, output_tokens: 9 } } })}\n\n`;
+  const buf = Buffer.from(line);
+  for (let i = 0; i < buf.length; i += 4096) r.feed(buf.subarray(i, i + 4096));
+  assert.equal(r.result()?.output, 9);
+});
+
+test("a login's request always carries instructions; a whole-reply request is asked as a stream", () => {
+  const sent = JSON.parse(door.forLogin(Buffer.from(JSON.stringify({ model: "m", input: [], stream: false })), true).toString());
+  assert.equal(sent.instructions, "");
+  assert.equal(sent.stream, true);
+  const kept = JSON.parse(door.forLogin(Buffer.from(JSON.stringify({ model: "m", instructions: "be brief", stream: true })), false).toString());
+  assert.equal(kept.instructions, "be brief");
+});
+
+test("a collected stream: the completed event's response, its output filled when left out; a failure and a cut are said", () => {
+  const ev = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+  const item = { type: "message", content: [{ type: "output_text", text: "hi" }] };
+  const ok = door.collectResponse(ev({ type: "response.output_item.done", item }) + ev({ type: "response.completed", response: { status: "completed", output: [] } }));
+  assert.ok("response" in ok);
+  assert.deepEqual((ok as { response: { output: unknown[] } }).response.output, [item]);
+  const kept = door.collectResponse(ev({ type: "response.output_item.done", item }) + ev({ type: "response.completed", response: { output: [{ type: "message", content: [] }] } }));
+  assert.equal(((kept as { response: { output: unknown[] } }).response.output as unknown[]).length, 1);
+  const failed = door.collectResponse(ev({ type: "response.failed", response: { error: { message: "boom" } } }));
+  assert.deepEqual(failed, { error: "the provider could not answer: boom", cut: false });
+  const t0 = { type: "function_call", call_id: "c0" };
+  const t1 = { type: "function_call", call_id: "c1" };
+  const ordered = door.collectResponse(ev({ type: "response.output_item.done", output_index: 1, item: t1 }) + ev({ type: "response.output_item.done", output_index: 0, item: t0 }) + ev({ type: "response.completed", response: { output: [] } }));
+  assert.deepEqual((ordered as { response: { output: unknown[] } }).response.output, [t0, t1], "by their place in the answer, not the order they finished");
+  const cut = door.collectResponse(ev({ type: "response.output_item.done", item }));
+  assert.equal((cut as { cut: boolean }).cut, true);
 });
 
 // ------------------------------------------- Part A5: the key's model map
@@ -1407,6 +1818,160 @@ test("GET /v1/usage: the key's spend and limits, as JSON or one status line; it 
     assert.equal(up.seen.length, 1, "only the one model call went upstream");
     assert.equal(await usage.spentByJob("acme", "gateway:k1"), spent, "asking cost nothing");
   });
+});
+
+test("GET /v1/usage counts finished calls only: a call in flight is not shown at its hold, so the line only goes up (FOL-588)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", { gateway: { capUsd: 20, dailyUsd: 5 } });
+  await withDoor({}, table, async ({ url }) => {
+    const inflight = call(url, { "x-api-key": "mda_good" }, "slow-x"); // the provider answers after 300 ms
+    for (let i = 0; i < 50 && !((await usage.spentByJob("acme", "gateway:k1")) > 0); i++) await new Promise((r) => setTimeout(r, 10));
+    const held = await usage.spentByJob("acme", "gateway:k1");
+    assert.ok(held > 0.06, "the call is held at its worst case meanwhile (4000 output tokens at $15)");
+    door.resetGatewayUsageCacheForTests();
+    const during = (await (await fetch(`${url}/v1/usage`, { headers: { "x-api-key": "mda_good" } })).json()) as { spentUsd: number; todayUsd: number };
+    assert.deepEqual([during.spentUsd, during.todayUsd], [0, 0], "the hold is not spent");
+    door.resetGatewayUsageCacheForTests();
+    assert.equal(await (await fetch(`${url}/v1/usage?format=line`, { headers: { "x-api-key": "mda_good" } })).text(), "foldrun · $0.00 of $20.00 · today $0.00 of $5.00\n");
+    await (await inflight).text();
+    door.resetGatewayUsageCacheForTests();
+    const after = (await (await fetch(`${url}/v1/usage`, { headers: { "x-api-key": "mda_good" } })).json()) as { spentUsd: number; todayUsd: number };
+    const spent = Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6));
+    assert.deepEqual([after.spentUsd, after.todayUsd], [spent, spent], "what it cost, once it ended");
+  });
+});
+
+test("a caller that leaves before the provider's reply headers pays nothing (FOL-589)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const ac = new AbortController();
+    const sent = fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_good" },
+      body: JSON.stringify({ model: "slow-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      signal: ac.signal,
+    }).catch(() => null);
+    for (let i = 0; i < 50 && !up.seen.length; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(up.seen.length, 1, "the provider had the call");
+    ac.abort(); // inside the 300 ms the provider waits before its headers
+    await sent;
+    const day = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 100 && (await usage.callsInDays("acme", day, day)).some((r) => r.status === "open"); i++) await new Promise((r) => setTimeout(r, 20));
+    const rows = await usage.callsInDays("acme", day, day);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "closed", "closed, not frozen at its estimate");
+    assert.equal(rows[0].costUsd, 0, "no reply came: a failed call is free");
+    assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0);
+  });
+});
+
+test("a stream the caller cuts mid-way is charged what it used, not its hold (FOL-589)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url }) => {
+    const ac = new AbortController();
+    const res = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_good" },
+      body: JSON.stringify({ model: "half-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    let seen = "";
+    while (!seen.includes("content_block_delta")) {
+      const got = await reader.read();
+      assert.equal(got.done, false, "the stream ended before its first delta");
+      seen += Buffer.from(got.value).toString();
+    }
+    ac.abort();
+    const day = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 100 && (await usage.callsInDays("acme", day, day)).some((r) => r.status === "open"); i++) await new Promise((r) => setTimeout(r, 20));
+    const [row] = await usage.callsInDays("acme", day, day);
+    assert.equal(row.status, "closed");
+    assert.deepEqual(row.tokens, { input: 1000, output: 100, cacheRead: 500, cacheWrite: 0 }, "message_start's input and cache; 300 streamed bytes at 3 a token");
+    assert.equal(row.costUsd, Number(((1000 * 3 + 500 * 0.3 + 100 * 15) / 1e6).toFixed(6)), "not the 4000 output tokens it was held at");
+  });
+});
+
+test("a stream the provider ends with no message_stop, or on an error event, is charged what it used, not its hold (FOL-589)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url }) => {
+    for (const model of ["eof-x", "err-x"]) {
+      const res = await call(url, { "x-api-key": "mda_good" }, model);
+      assert.equal(res.status, 200);
+      await res.text();
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 100 && (await usage.callsInDays("acme", day, day)).some((r) => r.status === "open"); i++) await new Promise((r) => setTimeout(r, 20));
+    const rows = await usage.callsInDays("acme", day, day);
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.equal(row.status, "closed", "closed on what it read, not frozen at its estimate");
+      assert.deepEqual(row.tokens, { input: 1000, output: 100, cacheRead: 500, cacheWrite: 0 });
+      assert.equal(row.costUsd, Number(((1000 * 3 + 500 * 0.3 + 100 * 15) / 1e6).toFixed(6)));
+    }
+  });
+});
+
+test("a provider that drops the line before any reply: a 502 the door marks as charged nothing, and nothing is (FOL-589)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const res = await call(url, { "x-api-key": "mda_good" }, "drop-x");
+    await res.text();
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get("x-foldrun-unsent"), "1", "a caller inside the door (debate, review) gives back what it held");
+    assert.ok(up.seen.length >= 1, "it reached the provider");
+    const day = new Date().toISOString().slice(0, 10);
+    const rows = await usage.callsInDays("acme", day, day);
+    assert.ok(rows.length >= 1);
+    for (const row of rows) assert.deepEqual([row.status, row.costUsd], ["closed", 0]);
+  });
+});
+
+test("a login's stream the caller cuts tells the pool what it used so far, not nothing (FOL-589)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
+  door.setGatewayLoginAllowedForTests(() => true);
+  const records: { usage: unknown }[] = [];
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick() {
+      return { login: "b", token: "sk-ant-oat01-pool-b" };
+    },
+    async record(_who, c) {
+      records.push(c);
+    },
+    async shareOf() {
+      return { windows: [] };
+    },
+  }));
+  try {
+    await withDoor({ balance: 0 }, table, async ({ url }) => {
+      const ac = new AbortController();
+      const res = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_login" },
+        body: JSON.stringify({ model: "half-x", max_tokens: 60, stream: true, messages: [{ role: "user", content: "hi" }] }),
+        signal: ac.signal,
+      });
+      const reader = res.body!.getReader();
+      let seen = "";
+      while (!seen.includes("content_block_delta")) {
+        const got = await reader.read();
+        assert.equal(got.done, false);
+        seen += Buffer.from(got.value).toString();
+      }
+      ac.abort();
+      for (let i = 0; i < 100 && !records.length; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(records.length, 1);
+      assert.deepEqual(records[0].usage, { input: 1000, output: 60, cacheRead: 500, cacheWrite: 0 }, "the share counts what was sent, under the call's output limit (300 bytes would say 100)");
+    });
+  } finally {
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+  }
 });
 
 test("GET /v1/usage refuses a bad key in Anthropic's shape, or as a short line with ?format=line", async () => {
@@ -2554,6 +3119,10 @@ test("a finished call logs its country, timings and bytes, and nothing that name
   assert.match(end[0]!, /\bms[=:"' ]/);
   assert.match(end[0]!, /\breqBytes[=:"' ]/);
   assert.match(end[0]!, /\bbytes[=:"' ]/);
+  // FOL-612: what the hold's bytes-per-token ratio is read from (the fake provider counts 1000 input tokens).
+  assert.match(end[0]!, /\binputTokens[=:"' ]+1000\b/);
+  assert.match(end[0]!, /\bprovider[=:"' ]+anthropic/);
+  assert.match(end[0]!, /\bmodel[=:"' ]+other\b/, "a model off the door's list is the word other, as on gateway.call");
   assert.doesNotMatch(end[0]!, /5\.6\.7\.8|mda_end/);
 });
 
@@ -2612,4 +3181,115 @@ test("a translated provider's stream that breaks off is counted as an upstream c
   const end = endLines(lines);
   assert.equal(end.length, 1, lines.join("\n"));
   assert.match(end[0]!, /outcome[=:"' ]+upstream_cut/);
+});
+
+test("one real call through the door shows up in /metrics counts, with no content (FOL-581)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_obs");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obs" },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }, { name: "tabs_context_mcp", input_schema: { type: "object" } }], messages: [{ role: "user", content: [{ type: "text", text: "SECRET-PROMPT-TEXT" }] }] }),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((ok) => setTimeout(ok, 50));
+    const text = (await import("../src/gateway-observe.ts")).gatewayMetricsText().join("\n");
+    assert.match(text, /foldrun_gateway_calls_total\{[^}]*client="claude-cli"[^}]*status="2xx"\} [1-9]/);
+    assert.doesNotMatch(text, /SECRET-PROMPT-TEXT|tabs_context_mcp|acme|mda_obs/);
+  });
+});
+
+test("Claude Code with /advisor on: the advisor tool goes with its dropped beta and the call goes through; auto mode's safeguards is refused with its cause in the log (FOL-603)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  const send = (url: string, beta: string, extra: object) =>
+    fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": beta },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }], ...extra }),
+    });
+  let lines: string[] = [];
+  await withDoor({}, table, async ({ url, up }) => {
+    lines = await opsLinesOf(async () => {
+      const advisor = await send(url, "claude-code-20250219,advisor-tool-2026-03-01", { tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] });
+      assert.equal(advisor.status, 200, await advisor.clone().text());
+      await advisor.text();
+      assert.doesNotMatch(up.seen.at(-1)!.body, /advisor_20260301/);
+      assert.match(up.seen.at(-1)!.body, /"Bash"/, "the coding tools went on");
+      const sent = up.seen.length;
+      // Amir's Opus calls, 29-30 Nov: auto mode's classifier request. Still
+      // refused (never dropped silently), now with a code and the field.
+      const auto = await send(url, "claude-code-20250219,dangerous-tool-use-2026-09-03,afk-mode-2026-01-31", { safeguards: [{ type: "dangerous_tool_use" }] });
+      assert.equal(auto.status, 400);
+      assert.equal(JSON.parse(await auto.text()).error.code, "unpriced_field");
+      assert.equal(up.seen.length, sent, "nothing sent");
+    });
+  });
+  // On a route that translates (another provider's model), the same field is
+  // refused before translation: the translator would leave it behind (Codex review).
+  await withDoor({}, table, async ({ url, up }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": "claude-code-20250219,advisor-tool-2026-03-01,afk-mode-2026-01-31" },
+      body: JSON.stringify({ model: "openai/gpt-x", max_tokens: 400, messages: [{ role: "user", content: "hi" }], safeguards: [{ type: "dangerous_tool_use" }], tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor" }] }),
+    });
+    assert.equal(r.status, 400, await r.clone().text());
+    assert.equal(JSON.parse(await r.text()).error.code, "unpriced_field");
+    assert.equal(up.seen.length, 0);
+  });
+  assert.match(lines.filter((l) => /gateway\.tool_dropped/.test(l)).join("\n"), /kind=advisor/);
+  const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
+  assert.match(refused, /reason=unpriced_field/);
+  assert.match(refused, /kind=safeguards/);
+});
+
+// With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
+test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async () => {
+  // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
+  // with the password in it (CI's) otherwise left the driver none.
+  const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  if (u.password) process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
+  u.password = "";
+  process.env.FOLDRUN_DATABASE_URL = u.href;
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const { flushGatewayCalls, recentGatewayCalls } = await import("../src/gateway-calls.ts");
+  const { startTrace, traceView, setTraceCopy } = await import("../src/gateway-trace.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_obsdb");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const call = async () => { const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obsdb" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: "hi" }] }) }); assert.equal(r.status, 200); await r.text(); await new Promise((ok) => setTimeout(ok, 80)); };
+    await call();
+    await flushGatewayCalls();
+    const tenant = Object.values(table)[0].tenant;
+    const rows = await recentGatewayCalls(tenant, { days: 1, limit: 10 });
+    assert.equal(rows.length, 1, "a row was written");
+    assert.equal(rows[0].client, "claude-cli");
+    assert.equal(rows[0].tools, 1);
+    assert.equal((await traceView(tenant)).steps.length, 0, "trace off: nothing kept");
+    await startTrace(tenant, 5, "t");
+    await call();
+    await flushGatewayCalls();
+    assert.equal((await recentGatewayCalls(tenant, { days: 1, limit: 10 })).length, 2);
+    setTraceCopy(tenant, null);
+  });
+});
+
+test("a call that offers a server tool is counted on the caller's response too, not only on its rounds (FOL-581)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_srv");
+  await withDoor({ balance: 100 }, table, async ({ url }) => {
+    const r = await fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_srv" },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(r.status, 200);
+    await r.text();
+    await new Promise((ok) => setTimeout(ok, 80));
+    const text = (await import("../src/gateway-observe.ts")).gatewayMetricsText().join("\n");
+    assert.match(text, /foldrun_gateway_tools_offered_total|foldrun_gateway_calls_total\{[^}]*client="claude-cli"/);
+  });
 });

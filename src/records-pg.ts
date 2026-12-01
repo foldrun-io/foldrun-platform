@@ -20,7 +20,7 @@ import type { TriggerEvent } from "../../foldrun-core/src/trigger-log.ts";
 import type { FileRecord } from "../../foldrun-core/src/storage.ts";
 import { pgSync, pgSyncOne, RecordsTimeout, StaleFence, timeoutDefault, type Stmt, type Fenced } from "./pg-sync.ts";
 import { withFencedLock } from "./fenced-lock.ts";
-import { databaseEnabled, connectionConfig } from "./db.ts";
+import { databaseEnabled, connectionConfig, guardPool } from "./db.ts";
 import { Pool } from "pg";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { routeOf, routeForLifecycle, anyInDatabase } from "./records-routing.ts";
@@ -93,7 +93,7 @@ function reads(): Pool {
       // call sets it with SET LOCAL inside its own transaction (ask, write).
       query_timeout: timeoutDefault() + 1_500,
     });
-    readPool.on("error", (err) => opsError("db.idle_client_error", err));
+    guardPool(readPool);
   }
   return readPool;
 }
@@ -456,6 +456,7 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       // FOL-162: one conversation's earlier turns, on run_records_context_idx.
       // The cutoff is the asking run's startedAt: started before it AND
       // finished no later — so every step of that run reads the same turns.
+      // Only for a block without conversationWindow; a block reads that.
       const r = pgSyncOne(
         `SELECT record FROM run_records
           WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') = $3
@@ -466,62 +467,136 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       );
       return r.rows.map((x) => asRun(x.record));
     },
+    conversationWindow: {
+      checkpoint(tenant, workspace, key, cutoff, test, skip = []) {
+        // The newest checkpoint within the cutoff: one lookup on
+        // run_records_checkpoint_idx (partial: only runs whose summary says
+        // `checkpoint`), newest first, the newest three.
+        const r = pgSyncOne(
+          `SELECT record FROM run_records
+            WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') = $3
+              AND (summary ->> 'checkpoint') = 'true'
+              AND started_at < $4 AND finished_at IS NOT NULL AND finished_at <= $4
+              AND COALESCE((summary ->> 'test')::boolean, false) = $5
+              AND run_id <> ALL($6::text[])
+            ORDER BY started_at DESC, run_id DESC LIMIT 3`,
+          [tenant, workspace, key, cutoff, test, [...skip]],
+        );
+        // A row whose record is gone (null) is passed over for the next newest.
+        const hit = r.rows.find((x) => x.record && typeof x.record === "object");
+        return hit ? asRun(hit.record) : null;
+      },
+      turns(tenant, workspace, key, cutoff, test, after, exclude, limit) {
+        // The turns the checkpoint does not cover — finished after its start less the margin
+        // and not in its `seen`, within the cutoff — in ONE statement: the matching ids are found
+        // once (never the records), counted, and the newest `limit` of them
+        // read whole. `after` null: no checkpoint, every turn.
+        const r = pgSyncOne(
+          `WITH m AS (
+             SELECT run_id, started_at FROM run_records
+              WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') = $3
+                AND NOT COALESCE((summary -> 'context' ->> 'compaction')::boolean, false)
+                AND status IN ('completed', 'failed') AND started_at < $4 AND finished_at IS NOT NULL AND finished_at <= $4
+                AND ($6::text IS NULL OR finished_at > $6::text)
+                AND run_id <> ALL($7::text[])
+                AND COALESCE((summary ->> 'test')::boolean, false) = $5
+           ), c AS (SELECT count(*)::int AS n FROM m)
+           SELECT r.record, c.n FROM (SELECT run_id, started_at FROM m ORDER BY started_at DESC, run_id DESC LIMIT $8) p
+             JOIN run_records r ON r.tenant = $1 AND r.workspace = $2 AND r.run_id = p.run_id
+             CROSS JOIN c
+            ORDER BY p.started_at DESC, p.run_id DESC`,
+          [tenant, workspace, key, cutoff, test, after, [...exclude], limit],
+        );
+        return { runs: r.rows.map((x) => asRun(x.record)), total: r.rows[0] ? Number(r.rows[0].n) : 0 };
+      },
+    },
     sessionsOf(tenant, workspace, limit) {
       // FOL-236: a project's conversations — the runs that carry a context key,
       // the last turn of each and how many there were. Test runs and an outside
       // agent's (A2A) conversations are not listed. Bounded however long the
-      // project's history (Codex): the conversations are picked from its newest
-      // SESSIONS_SCAN runs that carry one (run_records_list_idx), then only
-      // those are counted (run_records_context_idx).
-      const picked = pgSyncOne(
-        `SELECT summary FROM (
-           SELECT summary, started_at, run_id,
-                  row_number() OVER (PARTITION BY summary -> 'context' ->> 'key' ORDER BY started_at DESC, run_id DESC) AS rn
-             FROM (SELECT summary, started_at, run_id FROM run_records
-                    WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') IS NOT NULL
-                      AND COALESCE((summary -> 'context' ->> 'a2a')::boolean, false) = false
-                      AND COALESCE((summary ->> 'test')::boolean, false) = false
-                    ORDER BY started_at DESC, run_id DESC LIMIT $4) recent
-         ) x WHERE rn = 1 ORDER BY started_at DESC, run_id DESC LIMIT $3`,
-        [tenant, workspace, limit, SESSIONS_SCAN()],
-      );
-      let lasts = picked.rows.map((x) => x.summary as RunSummary);
+      // project's history (Codex), in three small steps:
+      //  1. the conversations (keys) are picked by their newest run of any kind
+      //     — a checkpoint is activity — from the newest SESSIONS_SCAN runs that
+      //     carry one (run_records_list_idx);
+      //  2. each picked key's headline is its last ORDINARY turn (a checkpoint
+      //     is background work), a lookup of its own on run_records_context_idx;
+      //  3. only those are counted (the same index).
+      // The file backend orders the same (conversation.ts sessionsFromSummaries).
+      type Picked = { key: string; at: string; id: string };
+      const after = (a: Picked, b: Picked) => (`${a.at}\u0000${a.id}` > `${b.at}\u0000${b.id}` ? -1 : 1);
+      const pick = (rows: Array<Record<string, unknown>>): Picked[] => rows.map((x) => ({ key: x.key as string, at: x.started_at as string, id: x.run_id as string }));
+      const byKey = new Map<string, Picked>();
+      for (const p of pick(
+        pgSyncOne(
+          `SELECT key, started_at, run_id FROM (
+             SELECT DISTINCT ON (key) key, started_at, run_id FROM (
+               SELECT (summary -> 'context' ->> 'key') AS key, started_at, run_id FROM run_records
+                WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') IS NOT NULL
+                  AND COALESCE((summary -> 'context' ->> 'a2a')::boolean, false) = false
+                  AND COALESCE((summary ->> 'test')::boolean, false) = false
+                ORDER BY started_at DESC, run_id DESC LIMIT $4) recent
+              ORDER BY key, started_at DESC, run_id DESC) k
+            ORDER BY started_at DESC, run_id DESC LIMIT $3`,
+          [tenant, workspace, limit, SESSIONS_SCAN()],
+        ).rows,
+      )) byKey.set(p.key, p);
       // Fewer than asked: an older conversation may lie beyond the window (Codex). Then each conversation's
       // key is found by skipping along run_records_context_idx (one probe per conversation, however many
-      // runs each has), and its last listed turn read by the same index: the cost follows the number of
+      // runs each has), and its newest run read by the same index: the cost follows the number of
       // conversations, not of runs. At most SESSIONS_KEYS conversations are looked at.
-      if (lasts.length < limit) {
-        const more = pgSyncOne(
-          `WITH RECURSIVE k(key, n) AS (
-             (SELECT (summary -> 'context' ->> 'key'), 1 FROM run_records
-               WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') IS NOT NULL
-               ORDER BY (summary -> 'context' ->> 'key') LIMIT 1)
-             UNION ALL
-             SELECT (SELECT (r.summary -> 'context' ->> 'key') FROM run_records r
-                      WHERE r.tenant = $1 AND r.workspace = $2 AND (r.summary -> 'context' ->> 'key') > k.key
-                      ORDER BY (r.summary -> 'context' ->> 'key') LIMIT 1), k.n + 1
-               FROM k WHERE k.key IS NOT NULL AND k.n < $4
-           )
-           SELECT last.summary FROM k
+      if (byKey.size < limit) {
+        const more = pick(
+          pgSyncOne(
+            `WITH RECURSIVE k(key, n) AS (
+               (SELECT (summary -> 'context' ->> 'key'), 1 FROM run_records
+                 WHERE tenant = $1 AND workspace = $2 AND (summary -> 'context' ->> 'key') IS NOT NULL
+                 ORDER BY (summary -> 'context' ->> 'key') LIMIT 1)
+               UNION ALL
+               SELECT (SELECT (r.summary -> 'context' ->> 'key') FROM run_records r
+                        WHERE r.tenant = $1 AND r.workspace = $2 AND (r.summary -> 'context' ->> 'key') > k.key
+                        ORDER BY (r.summary -> 'context' ->> 'key') LIMIT 1), k.n + 1
+                 FROM k WHERE k.key IS NOT NULL AND k.n < $4
+             )
+             SELECT k.key, newest.started_at, newest.run_id FROM k
+             CROSS JOIN LATERAL (
+               SELECT started_at, run_id FROM run_records r
+                WHERE r.tenant = $1 AND r.workspace = $2 AND (r.summary -> 'context' ->> 'key') = k.key
+                  AND COALESCE((r.summary -> 'context' ->> 'a2a')::boolean, false) = false
+                  AND COALESCE((r.summary ->> 'test')::boolean, false) = false
+                ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1
+             ) newest
+             WHERE k.key IS NOT NULL
+             ORDER BY newest.started_at DESC, newest.run_id DESC LIMIT $3`,
+            [tenant, workspace, limit, SESSIONS_KEYS()],
+          ).rows,
+        );
+        // Added to what the window found, never in place of it (Codex): the newest run of each conversation.
+        for (const p of more) {
+          const had = byKey.get(p.key);
+          if (!had || after(p, had) < 0) byKey.set(p.key, p);
+        }
+      }
+      const keys = [...byKey.values()].sort(after).slice(0, limit).map((p) => p.key);
+      if (!keys.length) return [];
+      // The headlines: each key's newest ordinary turn; a key with none (its ordinary turns are gone) shows its newest run.
+      const headline = (ordinary: boolean, of: string[]) =>
+        pgSyncOne(
+          `SELECT h.summary FROM unnest($3::text[]) AS k(key)
            CROSS JOIN LATERAL (
-             SELECT summary, started_at, run_id FROM run_records r
+             SELECT summary FROM run_records r
               WHERE r.tenant = $1 AND r.workspace = $2 AND (r.summary -> 'context' ->> 'key') = k.key
                 AND COALESCE((r.summary -> 'context' ->> 'a2a')::boolean, false) = false
                 AND COALESCE((r.summary ->> 'test')::boolean, false) = false
+                AND ($4 OR NOT COALESCE((r.summary -> 'context' ->> 'compaction')::boolean, false))
               ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1
-           ) last
-           WHERE k.key IS NOT NULL
-           ORDER BY last.started_at DESC, last.run_id DESC LIMIT $3`,
-          [tenant, workspace, limit, SESSIONS_KEYS()],
+           ) h`,
+          [tenant, workspace, of, !ordinary],
         ).rows.map((x) => x.summary as RunSummary);
-        // Added to what the window found, never in place of it (Codex): the newest turn of each conversation.
-        const by = new Map(lasts.map((r) => [r.context!.key, r]));
-        for (const r of more) {
-          const had = by.get(r.context!.key);
-          if (!had || `${r.startedAt}\u0000${r.id}` > `${had.startedAt}\u0000${had.id}`) by.set(r.context!.key, r);
-        }
-        lasts = [...by.values()].sort((a, b) => (`${b.startedAt}\u0000${b.id}` > `${a.startedAt}\u0000${a.id}` ? 1 : -1)).slice(0, limit);
-      }
+      const heads = new Map<string, RunSummary>();
+      for (const h of headline(true, keys)) heads.set(h.context!.key, h);
+      const bare = keys.filter((k) => !heads.has(k));
+      if (bare.length) for (const h of headline(false, bare)) heads.set(h.context!.key, h);
+      const lasts = keys.map((k) => heads.get(k)).filter((x): x is RunSummary => !!x);
       if (!lasts.length) return [];
       // Counted up to SESSIONS_TURNS_MAX each, on the context index: a conversation's size never makes the list slow.
       const counted = pgSyncOne(

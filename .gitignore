@@ -22,16 +22,14 @@ data/
 # scripts/billing-guard.mjs refuses them in pre-commit, pre-push and CI.
 /src/billing-details.ts
 /src/credits.ts
-/src/dunning.ts
 /src/operator-levers.ts
-/src/plans.ts
+/src/credit-units.ts
 /src/pricing.ts
 /src/model-settle.ts
 /src/stripe-api.ts
 /src/stripe-events.ts
 /src/stripe-log.ts
 /src/stripe-sync.ts
-/src/subscriptions.ts
 /src/support-views.ts
 /src/top-up.ts
 /src/wallet-db.ts
@@ -53,13 +51,13 @@ data/
 /src/plan-allowance.ts
 /src/settings-login-pool.ts
 /src/extra-usage.ts
+/src/codex-logins.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
 /tests/admin-billing.test.ts
 /tests/billing-details.test.ts
 /tests/billing-hosted.test.ts
 /tests/billing-money.test.ts
-/tests/dunning.test.ts
 /tests/ledger-billing.test.ts
 /tests/model-settle-billing.test.ts
 /tests/plans.test.ts
@@ -74,9 +72,11 @@ data/
 /tests/status-admin.test.ts
 /tests/schema-hosted.test.ts
 /tests/operator-audit.test.ts
+/tests/payer-billing.test.ts
 /tests/settings-admin.test.ts
 /tests/partner-topups.test.ts
 /tests/login-pool.test.ts
+/tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
 /tests/plan-allowance.test.ts
 /.foldrun-admin-laid

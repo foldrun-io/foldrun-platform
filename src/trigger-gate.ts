@@ -307,6 +307,8 @@ export async function admitTrigger(
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
     const prev = cursor.pending;
+    // FOL-595: a burst merges events from any number of causes, so the run
+    // it becomes is unattributed — never one member's by a race.
     cursor.pending = {
       firesAt: now + flow.debounce * 1000,
       body: (opts.body ?? "").slice(0, 20_000),

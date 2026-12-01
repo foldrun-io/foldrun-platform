@@ -172,7 +172,7 @@ test("every call is charged exactly the price list's cost of what the provider r
   }
 });
 
-test("a reply cut short is charged at its hold; a provider's error at nothing; the free routes write no row", opts, async () => {
+test("a reply cut short is charged what it used so far, never its hold (FOL-589); a provider's error at nothing; the free routes write no row", opts, async () => {
   const t = await setup({ capUsd: 100, dailyUsd: null });
   try {
     const cut = await t.send("in=500 out=100 cut");
@@ -186,12 +186,34 @@ test("a reply cut short is charged at its hold; a provider's error at nothing; t
     await models.text();
     const rows = await t.rows();
     assert.equal(rows.length, 2, "only the two metered calls");
-    assert.equal(rows[0]!.status, "estimated", "no last word on usage: the hold stands");
-    assert.ok(rows[0]!.cost > costOf({ in: 500, out: 100 }), "the hold is above what it reported so far");
+    assert.equal(rows[0]!.status, "closed", "no last word on usage, no message_stop: cut, closed on what it read");
+    assert.deepEqual([rows[0]!.i, rows[0]!.o], [500, 1], "message_start's input; its one output token ('ok' is fewer bytes than 3 a token)");
+    assert.equal(rows[0]!.cost, costOf({ in: 500, out: 1 }), "what it used so far, not its hold");
     assert.equal(rows[1]!.status, "closed");
     assert.equal(rows[1]!.cost, 0, "the provider's error costs nothing");
-    assert.equal(await t.counter(`day:${t.day}`), r6(rows[0]!.cost), "the counter holds the cut call's hold alone");
+    assert.equal(await t.counter(`day:${t.day}`), r6(rows[0]!.cost), "the counter holds the cut call's cost alone");
     assert.equal(await t.counter(`job:${t.job}`), r6(rows[0]!.cost * 1.2));
+  } finally {
+    await t.close();
+  }
+});
+
+test("a key's spend as shown counts finished calls only; its limits still count the hold of a call in flight (FOL-588)", opts, async () => {
+  const t = await setup({ capUsd: 100, dailyUsd: null });
+  try {
+    const inflight = t.send("slow in=1000 out=200 cr=0 cw=0");
+    for (let i = 0; i < 100 && !(await t.rows()).length; i++) await new Promise((r) => setTimeout(r, 10));
+    const [open] = await t.rows();
+    assert.equal(open?.status, "open");
+    assert.ok((await t.usage.spentByJob(t.tenant, t.job, undefined, 1.2)) > 0, "the hold counts against the key's limits");
+    assert.equal(await t.usage.spentByJob(t.tenant, t.job, undefined, 1.2, { finished: true }), 0, "and is not shown as spent");
+    assert.equal(await t.usage.spentByJob(t.tenant, t.job, t.day, 1.2, { finished: true }), 0);
+    assert.equal(await t.usage.walletSpentByJob(t.tenant, t.job, 1.2, { finished: true }), 0);
+    await inflight;
+    const charged = r6(costOf({ in: 1000, out: 200 }) * 1.2);
+    assert.equal(await t.usage.spentByJob(t.tenant, t.job, undefined, 1.2, { finished: true }), charged, "once it ends, what it cost");
+    assert.equal(await t.usage.spentByJob(t.tenant, t.job, t.day, 1.2, { finished: true }), charged);
+    assert.equal(await t.usage.walletSpentByJob(t.tenant, t.job, 1.2, { finished: true }), charged);
   } finally {
     await t.close();
   }
@@ -284,7 +306,7 @@ test("a key has at most 32 calls open at once: the 33rd is a 429 that says so, a
   }
 });
 
-test("the console's gateway usage (13 Nov 2026): one row per account, key and day — calls, tokens, cost and charge as the rows say, a cut reply counted as estimated", opts, async () => {
+test("the console's gateway usage (13 Nov 2026): one row per account, key and day — calls, tokens, cost and charge as the rows say, estimated and open counted as the rows say", opts, async () => {
   const t = await setup({ capUsd: 100, dailyUsd: null });
   try {
     for (const c of ["in=1000 out=200 cr=0 cw=0", "in=500 out=50 cr=300 cw=0", "cut in=10"]) await t.send(c);
@@ -300,7 +322,7 @@ test("the console's gateway usage (13 Nov 2026): one row per account, key and da
     assert.equal(row.cacheReadTokens, 300);
     assert.equal(row.costUsd, r6(db.reduce((n, r) => n + r.cost, 0)));
     assert.equal(row.chargedUsd, r6(db.reduce((n, r) => n + r6(r.cost * r.margin), 0)));
-    assert.equal(row.estimated + row.open, db.filter((r) => r.status !== "closed").length, "the cut reply is not counted as closed");
+    assert.equal(row.estimated + row.open, db.filter((r) => r.status !== "closed").length, "the closed rows are counted apart from the rest");
     assert.ok(Date.parse(row.lastAt) > Date.now() - 60_000);
     assert.deepEqual(await t.usage.gatewayUsage({ days: 1, tenant: `${t.tenant}-nobody` }), [], "another account sees nothing of it");
   } finally {

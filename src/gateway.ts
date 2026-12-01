@@ -22,6 +22,9 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { boot } from "./boot.ts";
 import { databaseEnabled } from "./db.ts";
+import { gatewayMetricsText } from "./gateway-observe.ts";
+import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./gateway-calls.ts";
+import { pruneGatewayTrace } from "./gateway-trace.ts";
 import { startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
@@ -44,6 +47,11 @@ export function gatewayHealth(state: { ready: boolean; draining: boolean }): { s
 
 function serveHealth(): http.Server {
   const server = http.createServer((req, res) => {
+    if (req.method === "GET" && /^\/metrics\/?$/.test(req.url ?? "")) {
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      res.end(gatewayMetricsText().join("\n") + "\n");
+      return;
+    }
     if (req.method !== "GET" || !/^\/healthz\/?$/.test(req.url ?? "")) {
       res.writeHead(404).end();
       return;
@@ -66,6 +74,9 @@ async function main(): Promise<void> {
     await boot("gateway");
     const { port } = await startGatewayDoor();
     ready = true;
+    setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS).unref();
+    setInterval(() => void pruneGatewayCalls().catch(() => {}), 3_600_000).unref();
+    setInterval(() => void pruneGatewayTrace().catch(() => {}), 600_000).unref();
     opsLog("info", "gateway.ready", { port });
   } catch (err) {
     opsError("gateway.boot_failed", err);
@@ -76,6 +87,7 @@ async function main(): Promise<void> {
     draining = true;
     opsLog("info", "gateway.draining", { signal: "SIGTERM", secs: Math.round(DRAIN_MS / 1000) });
     const clean = await stopGatewayDoor(DRAIN_MS);
+    await flushGatewayCalls().catch(() => {});
     opsLog("info", "gateway.exiting", { outcome: clean ? "drained" : "deadline" });
     health.close();
     process.exit(0);

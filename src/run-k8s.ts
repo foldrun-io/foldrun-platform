@@ -77,7 +77,9 @@ import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
 import { resolveRunPath } from "../../foldrun-core/src/script-tools.ts";
 import { snapshotEntries } from "./snapshots.ts";
 import { restoreRuntime, runtimeStoreOn, saveRuntime, type RestoreState } from "./runtime-archives.ts";
-import { makeSnapshotPatch, placeSnapshotPatch } from "./snapshot-patch.ts";
+import { clearSnapshotOutputs, keepSnapshotOutputs, legacyHandedIn, makeSnapshotPatch, placeSnapshotPatch, sharedOutputsPath, snapshotKey, SNAPSHOT_REQUIRED } from "./snapshot-patch.ts";
+import { refusalText } from "../../foldrun-core/src/run-output-refusal.ts";
+import type { RefusedOutput } from "../../foldrun-core/src/store.ts";
 import { stageRunInputs } from "../../foldrun-core/src/storage.ts";
 import { INPUTS_DIR, stagedLine } from "../../foldrun-core/src/run-inputs.ts";
 import { textBesideInputs } from "../../foldrun-core/src/input-text.ts";
@@ -974,7 +976,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
   });
 }
 
-function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
+export function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -994,6 +996,10 @@ function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ statu
       if (timer) clearTimeout(timer);
       resolve({ status, out });
     });
+    // kubectl gone before it read its input (killed at the deadline, or it
+    // refused the call) is EPIPE here: the call fails through "close" above,
+    // and with no listener the error would end the process (FOL-575).
+    child.stdin.on("error", () => {});
     if (input) child.stdin.end(input);
     else child.stdin.end();
   });
@@ -1022,6 +1028,102 @@ export function stageInArgs(staging: string, ns: string, name: string): { create
     create: ["c", "-C", staging, "workspace", "library", "opt"],
     exec: ["exec", "-i", "-n", ns, name, "--", "sh", "-c", `tar x --no-same-owner --no-overwrite-dir -C / && { ${applyMtimes} || echo "mtimes-not-restored" >&2; }`],
   };
+}
+
+/**
+ * The copy-back as one tar out of the pod: `tar c --hard-dereference` there,
+ * unpacked on this host (copyOutOfPod). kubectl cp ran the same tar but its
+ * unpack ignores a tar hard-link entry (typeflag '1', size 0), so a file
+ * published by link inside /workspace — a .tmp then link(), an npm or pnpm
+ * cache, git objects — came back as one whole name and EMPTY others, and the
+ * step's change was taken with the empty ones (FOL-577). --hard-dereference
+ * writes every name of an inode as a regular file with its content, which is
+ * what `docker cp` gives the Docker tier.
+ */
+export function packArgs(ns: string, name: string): string[] {
+  return ["exec", "-n", ns, name, "--", "tar", "-cf", "-", "--hard-dereference", "-C", "/workspace", "."];
+}
+
+/**
+ * Run the pack exec and unpack its stream into `dest` with this host's tar,
+ * as stageIn does the other way. Keeps kubectl cp's symlink rule: a link whose
+ * target resolves outside `dest` is dropped, the rest are kept. Settles only
+ * when both processes closed, so a pack that died mid-stream is a failure even
+ * when the unpack read a clean EOF; the pod's stderr leads the message.
+ */
+export function copyOutOfPod(
+  packArgv: string[],
+  dest: string,
+  timeoutMs = 300_000,
+): Promise<{ status: number | null; out: string }> {
+  return new Promise((resolve) => {
+    const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
+    const sink = spawn(tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
+    streams.add(src);
+    streams.add(sink);
+    let srcErr = "";
+    let sinkErr = "";
+    let srcStatus: number | null | undefined;
+    let sinkStatus: number | null | undefined;
+    let settled = false;
+    const finish = () => {
+      if (settled || srcStatus === undefined || sinkStatus === undefined) return;
+      settled = true;
+      clearTimeout(timer);
+      streams.delete(src);
+      streams.delete(sink);
+      const status = srcStatus !== 0 ? srcStatus : sinkStatus;
+      if (status === 0) dropEscapingLinks(dest);
+      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : "") });
+    };
+    const timer = setTimeout(() => {
+      srcErr += `\ncopy-out gave no answer in ${Math.round(timeoutMs / 1000)}s`;
+      src.kill("SIGKILL");
+      sink.kill("SIGKILL");
+    }, timeoutMs);
+    src.stderr.on("data", (c: Buffer) => (srcErr += c.toString()));
+    sink.stderr.on("data", (c: Buffer) => (sinkErr += c.toString()));
+    sink.stdout.resume();
+    src.stdout.pipe(sink.stdin);
+    // tar gone while the pod still writes: its EPIPE only stops the pack.
+    sink.stdin.on("error", () => src.kill("SIGKILL"));
+    src.on("error", (e) => {
+      srcErr += String(e);
+      if (srcStatus === undefined) srcStatus = null;
+      sink.kill("SIGKILL");
+      finish();
+    });
+    src.on("close", (s) => {
+      if (srcStatus === undefined) srcStatus = s;
+      finish();
+    });
+    sink.on("error", (e) => {
+      sinkErr += String(e);
+      if (sinkStatus === undefined) sinkStatus = null;
+      src.kill("SIGKILL");
+      finish();
+    });
+    sink.on("close", (s) => {
+      if (sinkStatus === undefined) sinkStatus = s;
+      if (s !== 0) src.kill("SIGKILL");
+      finish();
+    });
+  });
+}
+
+/** kubectl cp's symlink rule: a link resolving outside the copy-back folder is not kept. */
+function dropEscapingLinks(root: string): void {
+  const base = path.resolve(root);
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = path.resolve(dir, fs.readlinkSync(abs));
+        if (target !== base && !target.startsWith(base + path.sep)) fs.rmSync(abs, { force: true });
+      } else if (entry.isDirectory()) walk(abs);
+    }
+  };
+  walk(base);
 }
 
 /**
@@ -1729,6 +1831,9 @@ async function runStepInK8sOnce(
     const jobIn = path.join(staging, "opt", "runner", "job");
     if (!resuming) {
     fs.mkdirSync(jobIn, { recursive: true });
+    // A snapshot step's fresh attempt: whatever an earlier attempt kept for it goes first (FOL-496).
+    const clearKey = snapshotKey(args);
+    if (clearKey) await clearSnapshotOutputs(args.workspaceRoot, args.tenant!, args.runId!, clearKey);
     // Which revisions this step starts from, recorded BEFORE the folder is read
     // (FOL-126 fixes): a save landing meanwhile then reads as a change since.
     if (args.tenant) {
@@ -1737,12 +1842,14 @@ async function runStepInK8sOnce(
     }
     // From the revision head when `revisions.read` is on and the head can
     // give every blob; otherwise the folder (stage-from-head.ts).
-    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, isPlatformPath) : false;
+    // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
+    const skipStaged = args.snapshot ? (rel: string) => isPlatformPath(rel) || sharedOutputsPath(rel) : isPlatformPath;
+    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
       fs.cpSync(args.workspaceRoot, wsIn, {
         recursive: true,
         preserveTimestamps: true,
-        filter: (src) => !isPlatformPath(path.relative(args.workspaceRoot, src)),
+        filter: (src) => !skipStaged(path.relative(args.workspaceRoot, src)),
       });
     }
     // A test run: what its earlier steps wrote, over the real files, before
@@ -2377,17 +2484,42 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    const back = await kc(["cp", `${ns}/${name}:/workspace/.`, wsOut]);
+    const back = await copyOutOfPod(packArgs(ns, name), wsOut);
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);
       args.emit(line.ok ? "info" : "error", line.text);
-
+    }
+    // FOL-496: a snapshot step's outputs (its patch) are archived for its own
+    // run, under their own name, here — before the pod is let go, so a driver
+    // that stops after this has nothing to lose — and never copied into the
+    // project's shared agents/<agent>/outputs/: two cloud jobs of one agent
+    // wrote one folder there, and each run archived the other's patch. The
+    // step gives the project nothing else back.
+    const ownKey = snapshotKey(args);
+    let outputsLost: string | null = null;
+    let outputsRefused: RefusedOutput[] = [];
+    if (ownKey && back.status === 0) {
+      try {
+        outputsRefused = (await keepSnapshotOutputs(wsOut, args.input.agentRel, args.workspaceRoot, args.tenant!, args.runId!, ownKey, legacyHandedIn(resuming, baseline, args.input.agentRel))).refused;
+        // Each is noted on the run when it ends (noteRefused); the patch
+        // itself not kept is the step's work lost.
+        const vital = outputsRefused.find((r) => (SNAPSHOT_REQUIRED as readonly string[]).includes(r.path));
+        if (vital) outputsLost = `the step's patch could not be kept: ${refusalText(vital)}`;
+      } catch (err) {
+        outputsLost = `the step's outputs (its patch) could not be kept: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } else if (ownKey) {
+      outputsLost = args.stopRequested?.() ? null : "the step's outputs (its patch) could not be copied out of the sandbox";
     }
     let applied: string[] = [];
     const refused: RefusedPath[] = [];
     const kept: RefusedPath[] = [];
-    if (back.status === 0) {
+    if (ownKey && back.status === 0) {
+      // What the pod was handed is forgotten after the ack, below: a driver
+      // that dies before it re-attaches with it, and keeps the outputs again
+      // whole (not only the patch, as for a pod it knows nothing about).
+    } else if (back.status === 0) {
       applied = applyContainerChanges(args.workspaceRoot, wsOut, baseline, (m) => args.emit("error", m), args.divert, {
         handedBack: args.handedBack?.(),
         onRefused: (r) => refused.push(r),
@@ -2418,7 +2550,9 @@ async function runStepInK8sOnce(
     if (runtimeState && args.tenant && !args.stopRequested?.()) {
       for (const line of await saveRuntime({ tenant: args.tenant, spec: args.input.runtime, state: runtimeState, place: { ns, pod: name } })) args.emit("info", line);
     }
-    await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"]);
+    const acked = (await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"])).status === 0;
+    // Not let go: a driver may still re-attach, and needs the record.
+    if (ownKey && back.status === 0 && acked) await dropHandedIn(args.workspaceRoot, args.runId!, name, args.tenant);
 
     // After the ack: the pod is held live for the copy-out, so the copy-out
     // is rented time like everything else.
@@ -2436,7 +2570,10 @@ async function runStepInK8sOnce(
       ...(!resuming && Object.keys(phases).length ? { phases, origin: begin } : {}),
     };
     args.emit("info", timingLine(timing));
-    return { ...outcome, timing, applied, ...(refused.length ? { refused } : {}), ...(ran ? { image: ran } : {}) };
+    // A snapshot step whose patch was lost did not do its job, whatever the agent said.
+    if (outputsLost) args.emit("error", outputsLost);
+    const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
+    return { ...settledOutcome, timing, applied, ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once

@@ -43,9 +43,12 @@ if (!url) {
   test("the pooler's rules on Postgres (set FOLDRUN_TEST_DATABASE_URL to run)", { skip: "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, () => {});
 } else {
   const u = new URL(url);
+  // The password goes to FOLDRUN_DATABASE_PASSWORD; the rest of the URL, its sslmode and sslrootcert
+  // included, is kept, so a TLS pooler in front is tested as it is configured (Codex, FOL-478).
   const strip = (s: string) => {
     const x = new URL(s);
-    return `${x.protocol}//${x.username}@${x.host}${x.pathname}`;
+    x.password = "";
+    return x.toString();
   };
   type Db = typeof import("../src/db.ts");
   type Rec = typeof import("../src/records-pg.ts");

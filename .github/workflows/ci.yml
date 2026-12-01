@@ -215,7 +215,7 @@ jobs:
   gallery-live:
     if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -240,11 +240,29 @@ jobs:
         if: steps.changed.outputs.run == 'true'
         with:
           node-version: "22"
-      - name: docs and video, live
+      # LibreOffice for the document skills' recalculation and render checks
+      # (FOL-621): the skills tell an agent to use it when it is there, so
+      # the test runs those paths for real instead of their fallbacks.
+      # And Playwright with its Chromium, global and found through NODE_PATH,
+      # as the runner image has it (foldrun-core run-container.ts pins the
+      # version: keep this one equal), for the skills' Chromium recipes.
+      - name: LibreOffice and Playwright for the skill recipes
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            libreoffice-calc-nogui libreoffice-writer-nogui libreoffice-impress-nogui python3-venv
+          npm install -g --silent playwright@1.63.0
+          sudo env "PATH=$PATH" node "$(npm root -g)/playwright/cli.js" install-deps chromium
+          node "$(npm root -g)/playwright/cli.js" install chromium
+          echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+      - name: docs and video tools, and the skills' recipes, live
         if: steps.changed.outputs.run == 'true'
         run: node --test --test-timeout=900000 tests/gallery-live.test.ts
         env:
           FOLDRUN_TEST_GALLERY_LIVE: "1"
+          FOLDRUN_TEST_LIBREOFFICE: "1"
+          FOLDRUN_TEST_CHROMIUM: "1"
           FOLDRUN_DATA: ${{ runner.temp }}/data
 
   # A push to main whose checks passed deploys staging (15 Nov 2026): the dev

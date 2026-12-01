@@ -33,12 +33,13 @@ import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import type { RunContext, RunInput, SessionMessage } from "../../foldrun-core/src/conversation.ts";
+import { compactionNow, conversationSummariesSupported, type RunContext, type RunInput, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 import { holdRunInputs, sweepHeldInputs, MissingInput, type RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { admitCustomerStart, withinOpenRuns } from "./customers.ts";
 import { pinSnapshotToRun, SnapshotRefused } from "./snapshots.ts";
 import {
   accountDir,
+  workspaceDir,
   listTenants,
   listWorkspaces,
   listRunSummaries,
@@ -73,6 +74,7 @@ import { databaseEnabled, orm, tx } from "./db.ts";
 import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
+import crypto from "node:crypto";
 import {
   claimNextDb,
   accountQueueTopDb,
@@ -94,7 +96,8 @@ import {
 } from "./queue-db.ts";
 import { settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
-import { pruneRunRequests } from "./run-requests.ts";
+import { pruneRunRequests, withRequestLock } from "./run-requests.ts";
+import { runOfRequest } from "./run-lookup.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
 
@@ -168,21 +171,22 @@ export async function heldForRunsUsd(tenant: string): Promise<number> {
  * that does not exist. `assertAccountActive` stays outside: a suspended
  * account is refused before any money is read.
  */
-async function admit<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, customer?: string): Promise<T> {
+async function admit<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, customer?: string, payer?: string | null): Promise<T> {
   // FOL-168: a run for an end customer is admitted only while that customer
   // has room (its open runs, counted from the records under one lock).
-  if (customer) return withinOpenRuns(tenant, customer, () => admitNow(tenant, workspace, flow, create));
-  return admitNow(tenant, workspace, flow, create);
+  if (customer) return withinOpenRuns(tenant, customer, () => admitNow(tenant, workspace, flow, create, payer ?? null));
+  return admitNow(tenant, workspace, flow, create, payer ?? null);
 }
 
-async function admitNow<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T): Promise<T> {
+async function admitNow<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, payer: string | null = null): Promise<T> {
   // The account's most runs waiting (FOL-100): refused before any money is
   // held or any record written. Every new run comes through here — a
   // person's, a key's, a schedule's, a hook's, a chain's, an eval's, a
   // re-run; a run already admitted coming back to the queue (a resume, a
   // hand-back) never does.
   await assertWaitingRoom(tenant, databaseEnabled() ? () => jobCountDb(tenant) : undefined);
-  const hold = await reserveAdmission(tenant, workspace, flow);
+  // FOL-595: the member it is admitted for, on the hold (recorded only).
+  const hold = await reserveAdmission(tenant, workspace, flow, payer);
   let run: T;
   try {
     run = create();
@@ -423,6 +427,9 @@ export async function enqueueFlowRun(
     /** FOL-482: the run's id, chosen by the caller first (newRunId) — the id
      *  its request row names before the record exists. */
     id?: string;
+    /** FOL-595: the member who pays (a user id): the person who started
+     *  it. Unset for automation — unattributed. Recorded only. */
+    payer?: string | null;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -458,8 +465,11 @@ export async function enqueueFlowRun(
       chosenId,
       // Its request id (FOL-482), likewise.
       opts.request,
+      // Who pays (FOL-595), likewise.
+      opts.payer ?? undefined,
     ),
     opts.customer,
+    opts.payer ?? null,
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
@@ -469,6 +479,74 @@ export async function enqueueFlowRun(
   // work happens, not about who asked for it.
   await noteRunStarted(tenant, workspace, flowName);
   return run;
+}
+
+/**
+ * Automatic compaction. A finished agent run of a conversation whose block
+ * left earlier turns out (`history.omitted`) lines up ONE compaction run for
+ * that conversation: an ordinary agent run of the same agent, the same
+ * context, payer, starter and customer, through the normal queue — billed,
+ * metered and budgeted like any run (nothing is paid on the side).
+ *
+ * What decides is read at the moment of queueing, under the conversation's
+ * lock, not from what the triggering run saw: the triggering run is read
+ * again (still there, still in this conversation) and its agent must still
+ * exist; the conversation's block is worked out again as an ordinary turn
+ * made now would read it (the newest checkpoint, then the turns after it),
+ * and when nothing is left out nothing is queued; nothing is queued while a
+ * compaction of the conversation is queued, running or parked. The
+ * idempotency key is the conversation, the newest checkpoint (or none) and
+ * the newest turn after it — not the triggering run — so two turns finishing
+ * at once, or one trigger twice, make one. Only top-level steps count: a run
+ * that delegated to helpers (their steps are `subagentOf`) is still an agent
+ * run. A compaction run, a test run, an outside agent's (A2A) conversation
+ * and a run that was stopped never queue one.
+ * Returns the run it queued, else null. Never throws: a failure is logged.
+ */
+export async function queueCompactionAfter(tenant: string, workspace: string, run: RunRecord): Promise<RunRecord | null> {
+  try {
+    const ctx = run.context;
+    if (!ctx || ctx.compaction === true || ctx.a2a === true || run.a2a || run.test === true || run.stopRequested) return null;
+    if (run.status !== "completed" && run.status !== "failed") return null;
+    // An agent run: the one top-level step of the agents route (flow `adhoc:<agent>`).
+    const agent = run.flow.startsWith("adhoc:") ? run.flow.slice("adhoc:".length) : null;
+    const top = run.steps.filter((s) => !s.subagentOf);
+    if (!agent || top.length !== 1 || top[0]!.agent !== agent) return null;
+    if (!((top[0]!.history?.omitted ?? 0) > 0)) return null;
+    // Only where checkpoints are supported: a records adapter with conversationWindow (the database).
+    if (!conversationSummariesSupported(tenant, workspace)) return null;
+    const lock = `compact-ctx-${ctx.key}`;
+    return await withRequestLock(tenant, workspace, lock, async () => {
+      // The triggering run, read again: it may have been deleted, or be no longer of this conversation.
+      const fresh = readRun(tenant, workspace, run.id);
+      if (!fresh || fresh.context?.key !== ctx.key || fresh.context.compaction === true || fresh.stopRequested) return null;
+      if (!fs.existsSync(path.join(workspaceDir(tenant, workspace), "agents", agent, "agent.md"))) return null;
+      // One at a time for the conversation: any compaction of it still queued, running or parked.
+      const waiting = listRunSummaries(tenant, workspace).some(
+        (s) => s.context?.key === ctx.key && s.context.compaction === true && s.test !== true && s.status !== "completed" && s.status !== "failed",
+      );
+      if (waiting) return null;
+      // What an ordinary turn made now would leave out: the two queries again.
+      const now = compactionNow(tenant, workspace, ctx);
+      if (now.omitted <= 0 || !now.newest) return null;
+      const request = `compact-${crypto.createHash("sha256").update(JSON.stringify([ctx.key, now.checkpoint, now.newest])).digest("hex").slice(0, 32)}`;
+      if (runOfRequest(tenant, workspace, request)) return null;
+      return enqueueFlowRun(
+        tenant, workspace,
+        [{ agent, instruction: "", group: 1, optional: false }],
+        run.flow, undefined, ["compaction"], run.startedBy ?? null,
+        {
+          request,
+          conversation: { context: { ...ctx, compaction: true }, input: { text: "" } },
+          ...(run.customer ? { customer: run.customer } : {}),
+          ...(run.payer ? { payer: run.payer } : {}),
+        },
+      );
+    });
+  } catch (err) {
+    opsError("queue.compaction_not_queued", err, { tenant, workspace, runId: run.id });
+    return null;
+  }
 }
 
 /**
@@ -643,6 +721,7 @@ export async function afterReconciled(tenant: string, workspace: string, runId: 
   void exportRunTrace(tenant, workspace, run);
   await sendRunNotification(tenant, workspace, run);
   await fireChainedFlows(tenant, workspace, run);
+  await queueCompactionAfter(tenant, workspace, run);
 }
 
 /**
@@ -664,7 +743,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; customer?: string } = {},
+  opts: { test?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null } = {},
 ): Promise<RunRecord> {
   if (opts.customer) await admitCustomerStart(tenant, opts.customer);
   const flow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
@@ -679,7 +758,7 @@ export async function startFlowFromStep(
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts) }, undefined, undefined, undefined, undefined, opts.customer);
+    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined);
     for (const step of r.steps) {
       if (step.group < fromStep) {
         step.status = "skipped";
@@ -688,9 +767,14 @@ export async function startFlowFromStep(
     }
     writeRun(tenant, workspace, r);
     return r;
-  }, opts.customer);
+  }, opts.customer, opts.payer ?? null);
   await enqueue({ tenant, workspace, runId: run.id }, { first: true });
   return run;
+}
+
+function withoutCompaction(c: RunContext): RunContext {
+  const { compaction: _dropped, ...rest } = c;
+  return rest;
 }
 
 /**
@@ -719,7 +803,12 @@ export async function rerunFrom(
   startedBy: string | null = null,
   /** `instruction`: what the step it starts from is told this once, in
    *  place of the flow's (FOL-72 step 6) — try a fix before writing it in. */
-  opts: { instruction?: string } = {},
+  opts: {
+    instruction?: string;
+    /** FOL-595: who pays for the re-run (a user id): whoever asked for it,
+     *  never the source run's payer. Unset: unattributed. */
+    payer?: string | null;
+  } = {},
 ): Promise<RunRecord> {
   const edited = typeof opts.instruction === "string" && opts.instruction.trim() ? opts.instruction.trim().slice(0, 20_000) : null;
   const source = readRun(tenant, workspace, runId);
@@ -859,6 +948,9 @@ export async function rerunFrom(
       carriedFrom: undefined,
       // Its jobs were that run's; this run's are its own.
       delegations: undefined,
+      // What that run's store would not keep is that run's (FOL-496).
+      outputsRefused: undefined,
+      outputsRefusedCount: undefined,
       // FOL-162: a re-run of a conversation turn reads the conversation at
       // the first step it runs — from step 1 that is the step the task
       // reaches; from a later one, the history would otherwise reach no
@@ -875,7 +967,8 @@ export async function rerunFrom(
     const r: RunRecord = {
       id: `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       flow: source.flow,
-      tags: source.tags,
+      // An edited compaction turn is an ordinary turn: it drops the compaction tag with the flag.
+      tags: edited && source.context?.compaction ? source.tags?.filter((t) => t !== "compaction") : source.tags,
       status: "queued",
       startedAt: now,
       finishedAt: null,
@@ -891,7 +984,9 @@ export async function rerunFrom(
       ...(source.snapshot ? { snapshot: { id: source.snapshot.id } } : {}),
       // A turn of a conversation is re-run as a turn of the same one (FOL-162):
       // the earlier turns it reads are those before the re-run was made.
-      ...(source.context ? { context: source.context } : {}),
+      // Except a compaction turn re-run with another instruction: that is
+      // no longer a checkpoint request, so it is an ordinary turn.
+      ...(source.context ? { context: edited && source.context.compaction ? withoutCompaction(source.context) : source.context } : {}),
       ...(source.input ? { input: source.input } : {}),
       // Session messages the source turn included are part of what it was
       // asked: the re-run reads the same ones (they stay the source's).
@@ -899,12 +994,14 @@ export async function rerunFrom(
       ...(source.inputs?.length ? { inputs: source.inputs } : {}),
       // FOL-168: for the same end customer.
       ...(source.customer ? { customer: source.customer } : {}),
+      // FOL-595: who asked for the re-run pays for it, as they started it.
+      ...(opts.payer ? { payer: opts.payer } : {}),
       rerunOf: { run: runId, step: idx + 1, ...(edited ? { instruction: edited } : {}) },
       steps,
     };
     writeRun(tenant, workspace, r);
     return r;
-  }, source.customer);
+  }, source.customer, opts.payer ?? null);
   if (run.inputs?.length) await holdBeforeQueued(tenant, workspace, run.inputs, run.id);
   if (run.snapshot) await pinBeforeQueued(tenant, workspace, run.snapshot.id, run.id);
   await enqueue({ tenant, workspace, runId: run.id }, { first: true });
@@ -1811,6 +1908,9 @@ export function startWorker() {
             // trigger: flow — whatever chains on this run starts now, from
             // the same settle that told a person about it.
             if (settled) await fireChainedFlows(tenant, workspace, settled);
+            // Conversation compaction: a finished turn whose history left
+            // turns out lines up one compaction run (never throws).
+            if (settled) await queueCompactionAfter(tenant, workspace, settled);
           }
         } catch (err) {
           opsError("worker.run_threw", err, { runId: claim.job.runId });
