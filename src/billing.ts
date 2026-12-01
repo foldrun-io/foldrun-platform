@@ -146,7 +146,7 @@ export interface PricingCatalogue {
   /** The platform tools at the console's prices (27 Nov 2026): USD per
    *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */
-  tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; unit: string; usd: number; minimum?: string; charged?: false }[];
+  tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; /** What a person calls it, from core's tool-titles table (FOL-608); `tool` stays the key. Absent from an older build. */ title?: string; unit: string; usd: number; minimum?: string; charged?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
   models: { margin: number; providers: string[]; soon: string[]; prices: CustomerModelPrice[] };
 }
