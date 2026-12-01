@@ -19,6 +19,7 @@
 //   FOLDRUN_KUBECTL           default kubectl (kubeconfig from the env)
 //   FOLDRUN_RUNNER_RUNTIME    a RuntimeClass name, e.g. gvisor
 
+import { startTicker } from "./start-ticker.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -2085,6 +2086,8 @@ async function runStepInK8sOnce(
     // and the first output line still knows which pod to come back to.
     args.checkpoint?.(name, 0);
 
+    // Said while it waits: a cold start can take a minute (FOL-641).
+    const stopTicker = startTicker(args.emit);
     let ready = await kc(["wait", "--for=condition=Ready", podRef, "-n", ns, `--timeout=${START_WINDOW_SEC}s`]);
     // No node with room for it (27 Oct 2026): the scheduler says so on the
     // pod. That is a wait, not a failure — most often disk or memory the
@@ -2097,7 +2100,10 @@ async function runStepInK8sOnce(
       const why = await unschedulable(ns, name, seen);
       if (why) {
         const stopped = stoppedHere("while it waited for a node with room");
-        if (stopped) return stopped;
+        if (stopped) {
+          stopTicker();
+          return stopped;
+        }
         if (why !== unplaced) args.emit("info", `room: no node has room for this sandbox yet — ${why}; waiting, not charged`);
         unplaced = why;
         ready = await kc(["wait", "--for=condition=Ready", podRef, "-n", ns, "--timeout=60s"]);
@@ -2114,6 +2120,7 @@ async function runStepInK8sOnce(
       if (left < 5_000) break;
       ready = await kc(["wait", "--for=condition=Ready", podRef, "-n", ns, `--timeout=${Math.ceil(left / 1000)}s`]);
     }
+    stopTicker();
     if (ready.status !== 0) throw new Error(`pod never became ready:\n${ready.out.slice(0, 800)}`);
     if (unplaced) {
       // Credited like a wait for our services: from apply to the moment
