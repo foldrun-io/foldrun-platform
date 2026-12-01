@@ -579,7 +579,19 @@ if (!url) {
       await hold.query("LOCK TABLE records_routing_pods IN SHARE MODE");
       await hold.query("UPDATE records_routing SET gen = gen + 1 WHERE tenant = '*' AND workspace = '*'");
       const beat = r.routingBeat(); // reads the old generation, then waits to acknowledge it
-      await new Promise((res) => setTimeout(res, 150));
+      // Until the acknowledgement is really waiting on the hold: a fixed pause let a slow runner
+      // commit before the beat had read, and the beat then read the NEW generation and renewed.
+      const waiting = new Client(connectionConfig());
+      await waiting.connect();
+      try {
+        const until = Date.now() + 10_000;
+        while (!(await waiting.query("SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'records_routing_pods'::regclass")).rowCount) {
+          assert.ok(Date.now() < until, "the acknowledgement never queued behind the hold");
+          await new Promise((res) => setTimeout(res, 10));
+        }
+      } finally {
+        await waiting.end();
+      }
       await hold.query("COMMIT");
       await beat;
       assert.equal(r.routingLeaseFreshForTest(), false, "its read predates the hold: no lease came of it");
