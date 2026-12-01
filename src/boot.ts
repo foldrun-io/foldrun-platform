@@ -19,7 +19,7 @@ import path from "node:path";
 import { installPlatform } from "./index.ts";
 import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
-import { migrate, databaseEnabled, assertDatabaseTlsVerified } from "./db.ts";
+import { migrate, databaseEnabled, assertDirectUrlForPooler, assertDatabaseTlsVerified } from "./db.ts";
 import { loadTenantKeys, ensureTenantKey, rewrapTenantKeys, rootKeyProvider, startTenantKeyRefresh } from "./tenant-keys.ts";
 import { rewrapTenantSecrets, sealVaultBindings, vaultWritesBound } from "../../foldrun-core/src/secrets.ts";
 import { listTenants, accountDir } from "../../foldrun-core/src/store.ts";
@@ -415,6 +415,8 @@ async function prepareOnce(): Promise<void> {
   // worker writes, and an unmigrated database is not a slow start — it is a
   // 500 on the first query.
   if (databaseEnabled()) {
+    // Before the first query: a pooled URL with no direct one makes LISTEN deaf.
+    assertDirectUrlForPooler();
     try {
       assertDatabaseTlsVerified();
     } catch (err) {

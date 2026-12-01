@@ -69,6 +69,40 @@ export function directConnectionConfig(): ClientConfig {
   return configOf(process.env.FOLDRUN_DATABASE_DIRECT_URL || process.env.FOLDRUN_DATABASE_URL!);
 }
 
+/** Why FOLDRUN_DATABASE_URL looks like a connection pooler while no
+ *  FOLDRUN_DATABASE_DIRECT_URL is set, or null. A pooler in transaction mode
+ *  never delivers LISTEN and lends the connection away between statements, so
+ *  without a direct URL the listener, the migration lock and the records
+ *  bridge would run through it: notifications silently never arrive. Judged
+ *  by the pooler's usual port (6432) and names (pgbouncer, pooler, pgpool,
+ *  RDS Proxy); a database that is none of them but is pooled must still set
+ *  the direct URL (the same URL is fine). */
+export function poolerWithoutDirectUrl(env: Record<string, string | undefined> = process.env): string | null {
+  const raw = env.FOLDRUN_DATABASE_URL;
+  if (!raw || env.FOLDRUN_DATABASE_DIRECT_URL) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.port === "6432") return "port 6432";
+  const named = url.hostname.match(/(^|[.-])(pgbouncer|pooler|pgpool)([.-]|$)|\.proxy-/i);
+  return named ? `host ${url.hostname}` : null;
+}
+
+/** Refuse to start on that (boot.ts, before the first query). */
+export function assertDirectUrlForPooler(env: Record<string, string | undefined> = process.env): void {
+  const why = poolerWithoutDirectUrl(env);
+  if (why) {
+    throw new Error(
+      `FOLDRUN_DATABASE_URL looks like a connection pooler (${why}) but FOLDRUN_DATABASE_DIRECT_URL is not set: ` +
+        "LISTEN, session locks, migrations and the records bridge need the database itself. " +
+        "Set FOLDRUN_DATABASE_DIRECT_URL (to the same URL if this is not a pooler).",
+    );
+  }
+}
+
 /** FOLDRUN_DATABASE_REQUIRE_VERIFIED=1 (FOL-478, owner 29 Nov 2026): every database URL of this process must say
  *  sslmode=verify-full, or the connection is refused. Off unless set. Production sets it, so a URL edited to
  *  `require` (encrypts, trusts whatever answers) stops the process instead of quietly dropping the check. */
