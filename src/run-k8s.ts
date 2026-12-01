@@ -799,6 +799,10 @@ export function runPodManifest(
       // from anywhere that can reach it — and a run pod has no business
       // holding one at all.
       automountServiceAccountToken: false,
+      // Kubernetes injects <SVC>_SERVICE_HOST/PORT for every Service in the
+      // namespace. Each account's search/browser pod has one named from its
+      // tenant, so a sandbox's `env` would list other tenants' labels and IPs.
+      enableServiceLinks: false,
       // A k8s-native backstop that does not depend on the platform staying
       // alive. The in-process watch below also deletes an overrunning pod, but
       // if the platform restarts mid-run it loses that handle and the shim can
