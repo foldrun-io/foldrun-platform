@@ -28,6 +28,7 @@ import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { listTenants, listWorkspaces, workspaceDir, runsStartedSince, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { records } from "../../foldrun-core/src/records.ts";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, databaseReady, ormRequired } from "./db.ts";
 import { statusIncidents, statusSamples } from "./schema.ts";
 import { peekWorkerLease, queueStats } from "./queue.ts";
@@ -67,6 +68,13 @@ const worse = (a: Level, b: Level): Level => (RANK[b] > RANK[a] ? b : a);
 
 const TIMEOUT_MS = 5000;
 
+/** A probe that failed, for the log only. The public status page and its
+ *  history carry fixed words: an error's text names hosts, ports and
+ *  library internals (FOL-237). */
+function probeFailed(what: string, err: unknown): void {
+  opsError("status.probe_failed", err, { where: what }, "warn");
+}
+
 /** Any HTTP answer below 500 means the host is there and serving; a 5xx is
  *  the host saying it is not well; no answer at all is down. Unauthenticated
  *  on purpose: this asks "can we reach it", and spends no credential. */
@@ -76,7 +84,8 @@ async function reach(url: string, label: string): Promise<Probe> {
     if (res.status >= 500) return { status: "degraded", detail: `${label} answered HTTP ${res.status}` };
     return { status: "operational", detail: `${label} reachable` };
   } catch (err) {
-    return { status: "outage", detail: `${label} did not answer (${err instanceof Error ? err.message : String(err)})` };
+    probeFailed(label, err);
+    return { status: "outage", detail: `${label} did not answer` };
   }
 }
 
@@ -184,7 +193,8 @@ async function probeWeb(): Promise<Probe> {
     if (databaseEnabled() && !(await databaseReady().catch(() => false))) return { status: "degraded", detail: "serving, but the database is not answering" };
     return { status: "operational", detail: "healthz ok" };
   } catch (err) {
-    return { status: "outage", detail: `healthz did not answer (${err instanceof Error ? err.message : String(err)})` };
+    probeFailed("healthz", err);
+    return { status: "outage", detail: "healthz did not answer" };
   }
 }
 
@@ -194,7 +204,8 @@ async function probeWorkers(): Promise<Probe> {
   if (q.oldestPendingSecs !== null && q.oldestPendingSecs > 600) {
     return { status: "degraded", detail: `runs are waiting: the oldest queued job has waited ${Math.round(q.oldestPendingSecs / 60)} min` };
   }
-  return { status: "operational", detail: `${q.pending} waiting, ${q.claimed} running` };
+  // Not the counts: the queue's depth is account-wide and is not for a public page (/v1/metrics keeps it behind a token).
+  return { status: "operational", detail: "workers answering" };
 }
 
 async function probeProviders(now: number): Promise<Probe> {
@@ -246,7 +257,10 @@ async function probeStorage(): Promise<Probe> {
 /** Every component, probed now. The scheduler is operational by
  *  construction: this runs from inside its tick. */
 export async function probeAll(now = Date.now()): Promise<Record<ComponentId, Probe>> {
-  const safe = (p: Promise<Probe>) => p.catch((err): Probe => ({ status: "unknown", detail: `probe failed: ${err instanceof Error ? err.message : String(err)}` }));
+  const safe = (p: Promise<Probe>) => p.catch((err): Probe => {
+    probeFailed("probe", err);
+    return { status: "unknown", detail: "probe failed" };
+  });
   const [web, workers, providers, email, storage] = await Promise.all([
     safe(probeWeb()),
     safe(probeWorkers()),
@@ -567,8 +581,14 @@ async function computeStatus(now: number): Promise<StatusReport> {
   // is whole.
   const db = databaseEnabled() ? await databaseReady().catch(() => false) : null;
   live.web = db === false ? { status: "degraded", detail: "serving, but the database is not answering" } : { status: "operational", detail: "answering" };
-  live.workers = await probeWorkers().catch((err): Probe => ({ status: "unknown", detail: String(err) }));
-  live.storage = await probeStorage().catch((err): Probe => ({ status: "unknown", detail: String(err) }));
+  live.workers = await probeWorkers().catch((err): Probe => {
+    probeFailed("workers", err);
+    return { status: "unknown", detail: "probe failed" };
+  });
+  live.storage = await probeStorage().catch((err): Probe => {
+    probeFailed("storage", err);
+    return { status: "unknown", detail: "probe failed" };
+  });
   // The sampler runs inside the scheduler's tick: a stale sample is a
   // scheduler that stopped ticking.
   if (!newest) live.scheduler = { status: "unknown", detail: "no status sample has been taken yet" };
