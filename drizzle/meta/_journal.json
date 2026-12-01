@@ -582,6 +582,20 @@
       "when": 1796008689332,
       "tag": "0082_payer",
       "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "7",
+      "when": 1796039186254,
+      "tag": "0083_last_seen",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1796074299925,
+      "tag": "0084_conv_checkpoint_idx",
+      "breakpoints": true
     }
   ]
 }

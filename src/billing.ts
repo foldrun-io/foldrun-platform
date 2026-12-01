@@ -89,12 +89,28 @@ export interface PlanTerms {
   paysForTokens: boolean;
 }
 
+/** The plan's allowance as an account sees it: one bar per window, a
+ *  percentage and when it resets, never the figures behind it. */
+export interface PlanAllowanceBars {
+  windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string }[];
+  /** The GB of stored files the plan includes. */
+  storageGb: number;
+  extraUsage: boolean;
+  room: boolean;
+  freeAt: string | null;
+}
+
 /** The account's credits as the Usage page shows them. */
 export interface AccountCredits {
   pots: CreditPots;
   plan: (PlanTerms & { status: "active" | "past_due" | "cancelled" | null; resetsAt: string | null }) | null;
   /** When the oldest bought credit still unspent expires, if any. */
   boughtOldestExpiresAt: string | null;
+  /** The live plan's allowance as the account sees it: a percentage per
+   *  window and when it resets. Null: no live plan, or it could not be read.
+   *  Absent: an install whose billing does not give it. The plan credits
+   *  above are only what is left of an old grant, which no subscription has. */
+  allowance?: PlanAllowanceBars | null;
 }
 
 /** One size of the one subscription (owner, 26–27 Nov 2026: Starter, Pro,
@@ -128,7 +144,7 @@ export interface PricingCatalogue {
   contact: { label: string };
   meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
-   *  unit; `charged: false` is listed but not charged yet (extract, docs);
+   *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */
   tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; unit: string; usd: number; minimum?: string; charged?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
@@ -424,7 +440,7 @@ export interface Billing {
    *  browser, one at least), set by the operator in the console
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
-  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse"): number;
+  toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
   /** foldrun's models: charge the calls the model gateway recorded
    *  (model_usage) into the ledger — claimed under a key, one line per run
    *  or host job, idempotent, and claims whose line never landed written

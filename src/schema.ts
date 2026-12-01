@@ -1053,6 +1053,11 @@ export const modelUsage = pgTable(
      *  claim whose line never landed counts its window from — not the
      *  call's own age, since a backlog is claimed late (0035). */
     settledAt: timestamp("settled_at", { withTimezone: true }),
+    /** The call's last sign of life: set while its reply is still coming
+     *  in (touchCall). The sweep ages an open call from here, not from
+     *  its start, so a long stream is not charged as a lost one (FOL-592).
+     *  Null: no sign yet, aged from created_at. */
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
     /** The margin in force when the call was held (10 Nov 2026): it is
      *  charged at cost_usd × margin, so a margin changed later does not
      *  re-price it — not in the ledger, not against a gateway key's limits.
@@ -1466,6 +1471,16 @@ export const runRecords = pgTable(
     // only the runs that belong to one carry a context key.
     index("run_records_context_idx")
       .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
+      .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
+    // A conversation's checkpoint lookup (records-pg conversationWindow.checkpoint):
+    // only runs whose summary says `checkpoint`, newest first.
+    index("run_records_checkpoint_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.startedAt)
+      .where(sql`(${t.summary} ->> 'checkpoint') = 'true'`),
+    // The turns a checkpoint does not cover (conversationWindow.turns): a range of
+    // finished_at within one conversation, so the count reads the uncovered turns only.
+    index("run_records_context_finished_idx")
+      .on(t.tenant, t.workspace, sql`(${t.summary} -> 'context' ->> 'key')`, t.finishedAt)
       .where(sql`(${t.summary} -> 'context' ->> 'key') IS NOT NULL`),
     // FOL-168: an end customer's open runs (records-pg openRunsOfCustomer).
     index("run_records_customer_live_idx")

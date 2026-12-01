@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { modelUsage } from "./schema.ts";
@@ -59,6 +60,8 @@ export interface ModelUsageRow {
   settledKey: string | null;
   /** When it was claimed for its ledger line. */
   settledAt?: string | null;
+  /** Last sign of life of a call still streaming (touchCall); ages an open row. */
+  lastSeenAt?: string | null;
   /** The margin in force when it was held: charged at costUsd × margin.
    *  Null on rows from before 10 Nov 2026 (charged at the margin when settled). */
   margin?: number | null;
@@ -275,6 +278,63 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     writeFile(rows);
     return { ok: true as const, id };
   });
+}
+
+/** A sign of life from a call still streaming: the sweep ages an open call
+ *  from here. Touches an open, unsettled row only. */
+export async function touchCall(id: string, now = new Date()): Promise<void> {
+  if (databaseEnabled()) {
+    await ormRequired().update(modelUsage).set({ lastSeenAt: now }).where(and(eq(modelUsage.id, id), eq(modelUsage.status, "open"), isNull(modelUsage.settledKey)));
+    return;
+  }
+  await fileLocked(() => {
+    const r = readFile();
+    const x = r.find((y) => y.id === id && y.status === "open" && y.settledKey === null);
+    if (!x) return;
+    x.lastSeenAt = now.toISOString();
+    writeFile(r);
+  });
+}
+
+type Outcome = { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number };
+const closing = new Set<string>();
+/** Close a call, and if the write fails keep trying until it lands. A
+ *  failed close left the row open, and an open row is charged at its
+ *  worst-case estimate once the sweep reaches it: a call the provider
+ *  refused (free) paid for. The first attempt is awaited; a failure is
+ *  retried in the background, backing off to `maxDelayMs`, until it lands or
+ *  `giveUpMs` has passed (kept under the sweep's age, so a row is never
+ *  both retried and swept). Resolves once the first attempt is made. */
+export async function closeUntilLanded(id: string, outcome: Outcome, opts: { firstDelayMs?: number; maxDelayMs?: number; giveUpMs?: number; close?: typeof closeCall } = {}): Promise<{ landed: boolean }> {
+  const close = opts.close ?? closeCall;
+  try {
+    await close(id, outcome);
+    return { landed: true };
+  } catch (err) {
+    opsError("gateway.close_retrying", err);
+  }
+  if (closing.has(id)) return { landed: false };
+  closing.add(id);
+  const { firstDelayMs = 2_000, maxDelayMs = 60_000, giveUpMs = 10 * 60_000 } = opts;
+  const until = Date.now() + giveUpMs;
+  void (async () => {
+    let delay = firstDelayMs;
+    try {
+      while (Date.now() < until) {
+        await new Promise<void>((r) => setTimeout(r, delay).unref());
+        try {
+          await close(id, outcome);
+          return;
+        } catch {
+          delay = Math.min(delay * 2, maxDelayMs);
+        }
+      }
+      opsError("gateway.close_gave_up", new Error("close never landed; the sweep settles the call at its estimate"));
+    } finally {
+      closing.delete(id);
+    }
+  })();
+  return { landed: false };
 }
 
 /** Close a call with what it cost. `estimated` when no usage came back:
@@ -671,21 +731,23 @@ export async function callsInDays(tenant: string, fromDay: string, toDay: string
 }
 
 /** Rows no ledger line has charged yet, oldest first. Open rows count once
- *  they are older than `openAfterMs` — a call that never closed (the proxy
- *  died mid-stream) is charged at its estimate, not forgotten. */
+ *  their last sign of life (touchCall, else their start) is older than
+ *  `openAfterMs` — a call that never closed (the proxy died mid-stream) is
+ *  charged at its estimate, not forgotten; one still streaming is left
+ *  alone however long it runs (FOL-592). */
 export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now = Date.now()): Promise<ModelUsageRow[]> {
   const cutoff = new Date(now - openAfterMs);
   if (databaseEnabled()) {
     const rows = await ormRequired()
       .select()
       .from(modelUsage)
-      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR ${modelUsage.createdAt} < ${cutoff})`))
+      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);
   }
   return readFile()
-    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.createdAt) < cutoff.getTime()))
+    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, limit);
 }
@@ -939,6 +1001,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     closedAt: r.closedAt ? r.closedAt.toISOString() : null,
     settledKey: r.settledKey,
     settledAt: r.settledAt ? r.settledAt.toISOString() : null,
+    ...(r.lastSeenAt ? { lastSeenAt: r.lastSeenAt.toISOString() } : {}),
     margin: r.margin === null || r.margin === undefined ? null : Number(r.margin),
     ...(r.covered ? { covered: true } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),

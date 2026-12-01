@@ -8,7 +8,7 @@
 //
 // A listener of its own (FOLDRUN_GATEWAY_PORT, 8091), not the lease-based
 // egress port: that one stays inside the cluster, this is the only door
-// infra exposes. It serves seven routes and nothing else —
+// infra exposes. It serves eight routes and nothing else —
 //   POST /v1/messages              metered
 //   POST /v1/messages/count_tokens free
 //   GET  /v1/models                free
@@ -19,6 +19,8 @@
 //   POST /v1/browse                one page in a cloud browser (browse-jobs.ts):
 //                                  the laptop's browser=cloud, priced per call
 //   POST /v1/review                a code review by another provider's model
+//   POST /v1/docs                  a library's current docs, from Context7
+//                                  (docs-read.ts), as the docs_read server tool
 // — Anthropic models only; the key's own limits sit on top of the account's
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
@@ -60,8 +62,9 @@ import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECOND
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
+import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
 
 
@@ -110,7 +113,7 @@ export function sseKeepAlive(res: http.ServerResponse, everyMs: number = Number(
 // x-foldrun-notice*: the operator's notice is the gateway's own (FOL-402); an upstream never sets or replaces it.
 const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|content-length|set-cookie|anthropic-organization-id|anthropic-workspace-id|anthropic-ratelimit-.*|retry-after-ms|x-foldrun-notice(-id)?)$/i;
 
-const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
+const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
 
 /** Who a response is for, once the gateway key is resolved (or found and
  *  refused): what a refusal is recorded against in the operations log, so
@@ -118,7 +121,7 @@ const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "
 interface Caller {
   tenant?: string;
   key?: string;
-  surface: "gateway" | "transcribe" | "usage" | "browse" | "review";
+  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs";
   /** The model the call names, once serveModelCall has read it (19 Nov
    *  2026): a `login_share` refusal said which key, not which model, and a
    *  plan's share is counted per model. An id, or the line drops it. */
@@ -528,13 +531,18 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
   }
 }
 
+/** Who pays a tool route's call (POST /v1/browse, POST /v1/docs): the key's own job and limits, as its model calls;
+ *  a login key's tools are its own pay as you go (loginTools), never the login's share. */
+function toolPayerOf(who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], customer: string | undefined): CallWho {
+  const meterAs: CallWho = { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
+  return who.grant.credential === "login" ? loginTools(meterAs) : meterAs;
+}
+
 async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], input: BrowseInput, customer: string | undefined, invocation: string | undefined, signal: AbortSignal): Promise<void> {
   const rate = await rateLimit(`gwb:${who.keyId}`, 30, 60);
   if (!rate.allowed) return fail(res, 429, "this key may open 30 pages a minute in the cloud browser — wait a moment", { "retry-after": String(rate.retryAfter) });
-  const meterAs: CallWho = { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
-  const payer = who.grant.credential === "login" ? loginTools(meterAs) : meterAs;
   if (signal.aborted) return;
-  const held = await holdToolCall(payer, "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
+  const held = await holdToolCall(toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
   if (!held.ok) return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
   let ok = false;
   try {
@@ -790,6 +798,174 @@ export async function secondOpinionOfRun(
   }
 }
 
+/** POST /v1/docs: what a body may weigh (a library name, a topic of at most 500 characters). */
+const DOCS_BODY_MAX = 16 * 1024;
+
+/** POST /v1/docs (FOL-303): `{input: {library, topic?, tokens?}, options?: {}}`
+ *  in — the docs_read server tool's input, in the one envelope of the tool
+ *  routes (foldrun-infra docs/api-tool-endpoints-plan.md) — `{id, tool,
+ *  status, result | error, usage}` out, always 200 once accepted: a read
+ *  takes seconds, so it never answers 202 and there is nothing to poll.
+ *  Refused before it runs (auth, a bad body, the key's rate): the API's
+ *  error envelope. The same runner as the server tool (the account's caps,
+ *  one rate bucket per key), on foldrun's Context7 account; one look-up at
+ *  the console's pricing.tool_docs, held and charged as the server tool's
+ *  (holdToolCall: plan credit, then the wallet), a failed read free, a replay
+ *  never charged again. An Idempotency-Key replays the first
+ *  answer (bound to the key, the customer and the input; another input under
+ *  it is 422, one still running 409), in review's claim store until FOL-520's
+ *  tool_calls. Taken by an API key with model access as by a gateway key, as
+ *  browse and review are (Codex review asked why not refused, as transcription
+ *  is): a docs read is priced per call and held by the key's rate, and the
+ *  same key reaches it as docs_read on /v1/messages anyway —
+ *  koder's own `foldrun login` key is such a key. */
+async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const cancel = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) cancel.abort();
+  });
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) {
+    noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "docs" });
+    return fail(res, auth.status, auth.message, {}, auth.reason);
+  }
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "docs" });
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > DOCS_BODY_MAX) return fail(res, 413, `a docs request is at most ${DOCS_BODY_MAX / 1024} KB`, {}, "input_too_long");
+    chunks.push(c as Buffer);
+  }
+  let body: Record<string, unknown>;
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object");
+    body = v as Record<string, unknown>;
+  } catch {
+    return fail(res, 400, 'the body is JSON: {"input": {"library": "next.js", "topic": "…", "tokens": 5000}}', {}, "invalid_tool_input");
+  }
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a docs request: it takes input and options`, {}, "invalid_tool_input");
+  const options = body.options === undefined ? {} : body.options;
+  if (!options || typeof options !== "object" || Array.isArray(options) || Object.keys(options).length) return fail(res, 400, "options is an empty object: a docs read has none yet", {}, "invalid_tool_input");
+  const checked = checkDocsInput(body.input);
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  const rawIdem = req.headers["idempotency-key"];
+  const invocation = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
+  if (rawIdem !== undefined && (invocation === undefined || !/^[\x21-\x7e]{1,255}$/.test(invocation))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
+  // The end customer (FOL-168), as on /v1/messages: required where the key says so, checked, held while it runs.
+  const rawCustomer = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && rawCustomer === undefined) return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer");
+  let customerHeld: { release: () => Promise<void> } | null = null;
+  let customer = "";
+  if (rawCustomer !== undefined) {
+    const v = Array.isArray(rawCustomer) ? rawCustomer[0] : rawCustomer;
+    const problem = customerProblem(v);
+    if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
+    try {
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+    } catch (err) {
+      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
+      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+    }
+    customer = v as string;
+  }
+  // Bound to the key and the customer: another's call with the same Idempotency-Key is its own.
+  const bound = invocation ? `docs|${who.keyId}|${customer}|${invocation}` : null;
+  let claim: string | null = null;
+  try {
+    // Every request of the key, replays too, before the claim store is touched (Codex review): a key past it costs
+    // the database nothing. Four times the read rate, so replays never eat the reads; the reads have their own bucket.
+    // foldrun's own docs (FOL-628) have buckets of their own, so free reads never use up the paid ones.
+    const own = isFoldrunLibrary(checked.input.library);
+    const admit = await rateLimit(own ? `gwdf:${who.keyId}` : `gwd:${who.keyId}`, (own ? FOLDRUN_DOCS_RATE_PER_MINUTE : DOCS_RATE_PER_MINUTE) * 4, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
+    if (!admit.allowed) return fail(res, 429, "too many docs requests for this key — wait a moment", { "retry-after": String(admit.retryAfter > 0 ? admit.retryAfter : 10) }, "too_many_requests");
+    if (bound) {
+      const inputHash = crypto.createHash("sha256").update(JSON.stringify(["docs", checked.input.library, checked.input.topic ?? null, checked.input.tokens])).digest("hex");
+      const c = await claimReview(who.tenant, bound, inputHash);
+      if (c.kind === "conflict") return fail(res, 422, "this Idempotency-Key was used for another docs read", { "x-should-retry": "false" }, "idempotency_conflict");
+      if (c.kind === "running") return fail(res, 409, "a docs read with this Idempotency-Key is still running — ask again in a moment", { "retry-after": "5" }, "in_progress");
+      if (c.kind === "lost") return fail(res, 409, "the docs read under this Idempotency-Key never finished — send a new key to read again", { "x-should-retry": "false" }, "idempotency_lost");
+      if (c.kind === "replay") {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "idempotent-replayed": "true" });
+        return void res.end(JSON.stringify(c.result));
+      }
+      claim = c.owner;
+    }
+    const runners = serverToolRunnersFn(who.tenant, who.keyId ?? null);
+    if (!runners.docs) return fail(res, 503, "library docs are not offered on this platform", {}, "unavailable");
+    // A refusal made before anything ran frees the key first, so a retry that arrives at once is not told it is still
+    // running; when it cannot be freed, a 503 to retry (the finally below tries once more), never the refusal.
+    const release = async (): Promise<boolean> => {
+      if (!claim || !bound) return true;
+      const freed = await forgetReview(who.tenant, bound, claim).then(() => true, (err) => (opsError("gateway.docs_forget_failed", err, { tenant: who.tenant }), false));
+      if (freed) claim = null;
+      return freed;
+    };
+    // Held before it runs, as a docs_read server tool call is (pricedRunners): pricing.tool_docs from the plan's
+    // credit, then the wallet, under every limit a model call meets; charged only when the docs came back.
+    // A meter that did not answer is a 503 to retry, never a payment refusal (Codex review). foldrun's own docs are
+    // free (FOL-628): no hold, no ledger row, the meter never asked.
+    const held = own
+      ? { ok: true as const, close: async (_charged: boolean) => {} }
+      : await holdToolCall(toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
+    if (!held.ok) {
+      if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
+      if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
+      return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
+    }
+    let charge = false;
+    try {
+      const got = await runners.docs(checked.input, { maxChars: RESULT_TEXT_MAX, signal: cancel.signal }).catch(() => ({ error: "unavailable" as const }));
+      if (cancel.signal.aborted) return;
+      // Refused by foldrun's own limits (the key's rate, the account's caps) before anything was asked: a 429 to retry.
+      // Context7's own 429 is a read that was admitted and ran, so it is a failed answer, as any other (Codex review).
+      if ("error" in got && got.error === "too_many_requests" && !got.vendor) {
+        if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
+        return fail(res, 429, "too many docs reads at once for this key or account — wait a moment", { "retry-after": String(got.retryAfter && got.retryAfter > 0 ? got.retryAfter : 10) }, "too_many_requests");
+      }
+      const id = `docs_${crypto.randomBytes(12).toString("base64url")}`;
+      let answer: Record<string, unknown>;
+      if ("error" in got) {
+        const message = own
+          ? got.error === "no_results"
+            ? 'foldrun\'s docs have no such page or part, and nothing for that topic: ask with no topic for the list of pages'
+            : "foldrun's docs are not on this server: read them at https://docs.foldrun.io"
+          : got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
+        answer = { id, tool: "docs", status: "failed", error: { type: got.error, message }, usage: { requests: 0 } };
+      } else {
+        answer = { id, tool: "docs", status: "succeeded", result: got.result, usage: { requests: 1 } };
+      }
+      // Every accepted read is logged with its id and outcome, so the id a caller quotes finds it (Codex review).
+      opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "docs", requestId: id, outcome: "error" in got ? got.error : "succeeded", count: "error" in got ? 0 : 1, provider: "error" in got ? (own ? "foldrun" : "context7") : got.via, streaming: false });
+      // Charged when the docs came back, whatever happens to the answer next: a failed read is free (and foldrun's own
+      // docs always are: their hold above is none).
+      charge = !own && !("error" in got);
+      if (bound && claim) {
+        // The answer under a key is sent only once it is kept, so every retry gets this same answer (Codex review).
+        // Not known to be kept (the write failed, or its acknowledgement was lost while the row committed): the read
+        // ran and is charged, and the key is NOT freed — a retry under it replays the answer when the save landed, or
+        // is told it never finished (409 idempotency_lost once stale): never read twice, never replayed free.
+        const kept = await finishReview(who.tenant, bound, claim, answer).catch((err) => (opsError("gateway.docs_finish_failed", err, { tenant: who.tenant }), false));
+        claim = null;
+        // Retry the same key first: it replays the answer if the save did land; only a later 409 idempotency_lost
+        // means a new key, which reads (and is charged) again (Codex review).
+        if (!kept) return fail(res, 503, "the docs read may not have been kept under its Idempotency-Key — retry with the same key: it replays the answer if it was kept, else answers 409 idempotency_lost (a new key then reads, and is charged, again)", { "retry-after": "5" }, "idempotency_lost");
+      }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify(answer));
+    } finally {
+      await held.close(charge).catch((err) => opsError("gateway.tool_charge_failed", err, { tenant: who.tenant, kind: "docs_read" }));
+    }
+  } finally {
+    // Refused or cut off before an answer: the key is free again, so a retry reads.
+    if (claim && bound) await forgetReview(who.tenant, bound, claim).catch((err) => opsError("gateway.docs_forget_failed", err, { tenant: who.tenant }));
+    await customerHeld?.release();
+  }
+}
+
 /** Routes renamed on 29 Nov 2026 (FOL-518): the old path, for the 404 that says where it went. */
 const MOVED_ROUTES: Readonly<Record<string, string>> = {
   "/v1/foldrun/transcribe": "POST /v1/transcribe",
@@ -806,6 +982,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   });
   const method = (req.method ?? "GET").toUpperCase();
   const pathname = (req.url ?? "/").split("?")[0]!;
+  // A request that sends `foldrun-server-tools: none` is told so on every answer, whatever the route or error.
+  if (noServerTools(req)) res.setHeader("foldrun-server-tools", "none");
   if (pathname === "/healthz") {
     res.writeHead(200, { "content-type": "text/plain" });
     return void res.end("ok");
@@ -814,6 +992,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (method === "POST" && pathname === "/v1/transcribe") return transcribeRoute(req, res);
   if (method === "POST" && pathname === "/v1/browse") return browseRoute(req, res);
   if (method === "POST" && pathname === "/v1/review") return reviewRoute(req, res);
+  if (method === "POST" && pathname === "/v1/docs") return docsRoute(req, res);
   // The old spellings (owner, 29 Nov 2026: no platform name in an API path,
   // FOL-518) are gone with no alias: a caller still using one is told where
   // the route lives now, and nothing runs.
@@ -825,8 +1004,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // Which server tools this gateway runs itself (FOL-313), on every answer of
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
-  if (known) res.setHeader("foldrun-server-tools", Object.keys(SERVER_TOOL_TYPES).join(","));
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse and POST /v1/review`);
+  // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
+  if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().join(","));
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review and POST /v1/docs`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
   const auth = await authenticate(req.headers);
@@ -992,6 +1172,11 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // foldrun_extract (FOL-519) is not charged, as /v1/extract is not (the
     // console's extract prices are charged: false); priced when /v1/extract is.
     ...(inner.extract ? { extract: inner.extract.bind(inner) } : {}),
+    // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
+    // the docs came back (not found, nothing for the topic, Context7 busy or
+    // silent: free), as POST /v1/docs is.
+    // foldrun's own docs (FOL-628, library "foldrun") are free: no hold, the meter never asked.
+    ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
   };
 }
 
@@ -1119,7 +1304,9 @@ export function callEnd(o: { finished: boolean; status: number; note?: CallEnd; 
  *  country, the size its request declared, how long the call lasted, the
  *  bytes sent back (the socket's count, headers included), the status, and
  *  how and where it ended. Counts only (core ops-log FIELDS); no address, no
- *  content. A call a run makes through its lease is not the door's caller and
+ *  content. On this line `inputTokens` is every input token the provider
+ *  counted, cache reads and writes included (gateway.call's leaves the cached
+ *  ones out), so reqBytes / inputTokens is the call's bytes per token (FOL-612). A call a run makes through its lease is not the door's caller and
  *  is not logged here.
  *
  *  Behind nginx the door never sees a slow upload: nginx reads the whole body
@@ -1136,6 +1323,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
     const { outcome, phase } = callEnd({ finished: res.writableFinished, status: res.statusCode, note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
     const seen = observed.get(res);
     const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
+    const totalInput = shape ? shape.inputTokens + shape.cachedInputTokens : 0;
     if (seen?.request !== undefined) {
       const ms = Date.now() - t0;
       recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? res.statusCode : 0, ms, shape });
@@ -1155,6 +1343,11 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
       ms: Date.now() - t0,
       reqBytes: declared,
       bytes: sock ? sock.bytesWritten - out0 : undefined,
+      // For the hold's bytes-per-token ratio (FOL-612): with reqBytes, every
+      // input token the provider counted (cached ones too), and whose.
+      inputTokens: totalInput || undefined,
+      provider: seen?.provider,
+      model: seen?.model || undefined,
     });
   });
 }
@@ -1321,8 +1514,17 @@ export async function callSecondModel(
   }
 }
 
+/** The request asked that no server tool run (`foldrun-server-tools: none`): an idle
+ *  compaction of a client's own conversation must never spend on a search. */
+function noServerTools(req: http.IncomingMessage): boolean {
+  const h = req.headers["foldrun-server-tools"];
+  return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
+}
+
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[]): Promise<void> {
   let gone = false;
+  const none = noServerTools(req);
+  if (none) res.setHeader("foldrun-server-tools", "none");
   const rounds = new Set<CaptureResponse>();
   // Ends a search or fetch in flight, and the ones not started, when the
   // caller leaves (Codex review, 25 Nov 2026).
@@ -1373,7 +1575,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // calls (through its lease, network-held) never get it (Codex): only the
   // step's own tools reach the web for it, under its network: list. Nor
   // foldrun_extract: a step reads files with its own extract tool (the
-  // egress proxy's /text door, its lease's place and network: list).
+  // egress proxy's /text door, its lease's place and network: list). Nor
+  // docs_read: a step has the gallery docs tool, under its network: list.
   const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
   const runners = pricedRunners(opts.fromLease ? { search: base.search, fetchPage: base.fetchPage } : base, () => payer);
   // foldrun_debate and foldrun_review (FOL-416, FOL-417): one call to a
@@ -1433,7 +1636,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
         });
       },
       isGone,
-    }, { signal: abort.signal });
+    }, { signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
     (keep as ReturnType<typeof sseKeepAlive> | null)?.stop();
     if (!res.writableEnded) res.end();
     return log(done.ran, done.vias, true);
@@ -1445,7 +1648,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
   };
-  const done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal });
+  const done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
   if (Buffer.isBuffer(done.body)) {

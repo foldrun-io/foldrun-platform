@@ -33,12 +33,13 @@ import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import type { RunContext, RunInput, SessionMessage } from "../../foldrun-core/src/conversation.ts";
+import { compactionNow, conversationSummariesSupported, type RunContext, type RunInput, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 import { holdRunInputs, sweepHeldInputs, MissingInput, type RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { admitCustomerStart, withinOpenRuns } from "./customers.ts";
 import { pinSnapshotToRun, SnapshotRefused } from "./snapshots.ts";
 import {
   accountDir,
+  workspaceDir,
   listTenants,
   listWorkspaces,
   listRunSummaries,
@@ -73,6 +74,7 @@ import { databaseEnabled, orm, tx } from "./db.ts";
 import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
+import crypto from "node:crypto";
 import {
   claimNextDb,
   accountQueueTopDb,
@@ -94,7 +96,8 @@ import {
 } from "./queue-db.ts";
 import { settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
-import { pruneRunRequests } from "./run-requests.ts";
+import { pruneRunRequests, withRequestLock } from "./run-requests.ts";
+import { runOfRequest } from "./run-lookup.ts";
 import { markGet, markPut, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
 
@@ -479,6 +482,74 @@ export async function enqueueFlowRun(
 }
 
 /**
+ * Automatic compaction. A finished agent run of a conversation whose block
+ * left earlier turns out (`history.omitted`) lines up ONE compaction run for
+ * that conversation: an ordinary agent run of the same agent, the same
+ * context, payer, starter and customer, through the normal queue — billed,
+ * metered and budgeted like any run (nothing is paid on the side).
+ *
+ * What decides is read at the moment of queueing, under the conversation's
+ * lock, not from what the triggering run saw: the triggering run is read
+ * again (still there, still in this conversation) and its agent must still
+ * exist; the conversation's block is worked out again as an ordinary turn
+ * made now would read it (the newest checkpoint, then the turns after it),
+ * and when nothing is left out nothing is queued; nothing is queued while a
+ * compaction of the conversation is queued, running or parked. The
+ * idempotency key is the conversation, the newest checkpoint (or none) and
+ * the newest turn after it — not the triggering run — so two turns finishing
+ * at once, or one trigger twice, make one. Only top-level steps count: a run
+ * that delegated to helpers (their steps are `subagentOf`) is still an agent
+ * run. A compaction run, a test run, an outside agent's (A2A) conversation
+ * and a run that was stopped never queue one.
+ * Returns the run it queued, else null. Never throws: a failure is logged.
+ */
+export async function queueCompactionAfter(tenant: string, workspace: string, run: RunRecord): Promise<RunRecord | null> {
+  try {
+    const ctx = run.context;
+    if (!ctx || ctx.compaction === true || ctx.a2a === true || run.a2a || run.test === true || run.stopRequested) return null;
+    if (run.status !== "completed" && run.status !== "failed") return null;
+    // An agent run: the one top-level step of the agents route (flow `adhoc:<agent>`).
+    const agent = run.flow.startsWith("adhoc:") ? run.flow.slice("adhoc:".length) : null;
+    const top = run.steps.filter((s) => !s.subagentOf);
+    if (!agent || top.length !== 1 || top[0]!.agent !== agent) return null;
+    if (!((top[0]!.history?.omitted ?? 0) > 0)) return null;
+    // Only where checkpoints are supported: a records adapter with conversationWindow (the database).
+    if (!conversationSummariesSupported(tenant, workspace)) return null;
+    const lock = `compact-ctx-${ctx.key}`;
+    return await withRequestLock(tenant, workspace, lock, async () => {
+      // The triggering run, read again: it may have been deleted, or be no longer of this conversation.
+      const fresh = readRun(tenant, workspace, run.id);
+      if (!fresh || fresh.context?.key !== ctx.key || fresh.context.compaction === true || fresh.stopRequested) return null;
+      if (!fs.existsSync(path.join(workspaceDir(tenant, workspace), "agents", agent, "agent.md"))) return null;
+      // One at a time for the conversation: any compaction of it still queued, running or parked.
+      const waiting = listRunSummaries(tenant, workspace).some(
+        (s) => s.context?.key === ctx.key && s.context.compaction === true && s.test !== true && s.status !== "completed" && s.status !== "failed",
+      );
+      if (waiting) return null;
+      // What an ordinary turn made now would leave out: the two queries again.
+      const now = compactionNow(tenant, workspace, ctx);
+      if (now.omitted <= 0 || !now.newest) return null;
+      const request = `compact-${crypto.createHash("sha256").update(JSON.stringify([ctx.key, now.checkpoint, now.newest])).digest("hex").slice(0, 32)}`;
+      if (runOfRequest(tenant, workspace, request)) return null;
+      return enqueueFlowRun(
+        tenant, workspace,
+        [{ agent, instruction: "", group: 1, optional: false }],
+        run.flow, undefined, ["compaction"], run.startedBy ?? null,
+        {
+          request,
+          conversation: { context: { ...ctx, compaction: true }, input: { text: "" } },
+          ...(run.customer ? { customer: run.customer } : {}),
+          ...(run.payer ? { payer: run.payer } : {}),
+        },
+      );
+    });
+  } catch (err) {
+    opsError("queue.compaction_not_queued", err, { tenant, workspace, runId: run.id });
+    return null;
+  }
+}
+
+/**
  * Line an existing run back up — the approval API calls this for a parked
  * run once a decision lands. driveRun re-enters on the record as saved, so
  * the job carries no model override: a resumed step's model was already
@@ -650,6 +721,7 @@ export async function afterReconciled(tenant: string, workspace: string, runId: 
   void exportRunTrace(tenant, workspace, run);
   await sendRunNotification(tenant, workspace, run);
   await fireChainedFlows(tenant, workspace, run);
+  await queueCompactionAfter(tenant, workspace, run);
 }
 
 /**
@@ -698,6 +770,11 @@ export async function startFlowFromStep(
   }, opts.customer, opts.payer ?? null);
   await enqueue({ tenant, workspace, runId: run.id }, { first: true });
   return run;
+}
+
+function withoutCompaction(c: RunContext): RunContext {
+  const { compaction: _dropped, ...rest } = c;
+  return rest;
 }
 
 /**
@@ -890,7 +967,8 @@ export async function rerunFrom(
     const r: RunRecord = {
       id: `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       flow: source.flow,
-      tags: source.tags,
+      // An edited compaction turn is an ordinary turn: it drops the compaction tag with the flag.
+      tags: edited && source.context?.compaction ? source.tags?.filter((t) => t !== "compaction") : source.tags,
       status: "queued",
       startedAt: now,
       finishedAt: null,
@@ -906,7 +984,9 @@ export async function rerunFrom(
       ...(source.snapshot ? { snapshot: { id: source.snapshot.id } } : {}),
       // A turn of a conversation is re-run as a turn of the same one (FOL-162):
       // the earlier turns it reads are those before the re-run was made.
-      ...(source.context ? { context: source.context } : {}),
+      // Except a compaction turn re-run with another instruction: that is
+      // no longer a checkpoint request, so it is an ordinary turn.
+      ...(source.context ? { context: edited && source.context.compaction ? withoutCompaction(source.context) : source.context } : {}),
       ...(source.input ? { input: source.input } : {}),
       // Session messages the source turn included are part of what it was
       // asked: the re-run reads the same ones (they stay the source's).
@@ -1828,6 +1908,9 @@ export function startWorker() {
             // trigger: flow — whatever chains on this run starts now, from
             // the same settle that told a person about it.
             if (settled) await fireChainedFlows(tenant, workspace, settled);
+            // Conversation compaction: a finished turn whose history left
+            // turns out lines up one compaction run (never throws).
+            if (settled) await queueCompactionAfter(tenant, workspace, settled);
           }
         } catch (err) {
           opsError("worker.run_threw", err, { runId: claim.job.runId });

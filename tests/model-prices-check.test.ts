@@ -5,7 +5,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { anthropicModelIds, unpricedModels } from "../scripts/model-prices-check.ts";
+import { anthropicModelIds, modelListKey, unpricedModels } from "../scripts/model-prices-check.ts";
+import { operatorCredential } from "../src/gateway-door.ts";
 
 test("every model Anthropic lists without a price row is named; Mythos is left out; a repeat is named once", () => {
   const priced = new Set(["claude-opus-5-5", "claude-haiku-4-5"]);
@@ -42,4 +43,16 @@ test("Anthropic's list is read page by page with the key and version headers; a 
   await assert.rejects(anthropicModelIds("k", page({ data: [{ id: "a" }], has_more: "true", last_id: "a" }), "https://example.test"), /whether it has more/);
   await assert.rejects(anthropicModelIds("k", page({ data: [{ id: "a" }, { nope: 1 }], has_more: false }), "https://example.test"), /no id/);
   await assert.rejects(anthropicModelIds("k", page({ data: [{ id: "a" }], has_more: true, last_id: "a" }), "https://example.test"), /ran past 50 pages|no next page/);
+});
+
+test("the list is asked with the sealed key, else the operator's API key, never a login", () => {
+  assert.equal(modelListKey("sealed", { kind: "key", value: "env" }), "sealed");
+  assert.equal(modelListKey(null, { kind: "key", value: "env" }), "env");
+  assert.equal(modelListKey(null, { kind: "login", value: "sk-ant-oat-x" }), null);
+  assert.equal(modelListKey(null, { kind: "bearer", value: "b" }), null);
+  assert.equal(modelListKey(null, null), null);
+  // Dev's gateway (found 30 Nov 2026): no sealed key, ANTHROPIC_API_KEY in its env.
+  assert.equal(modelListKey(null, operatorCredential({ ANTHROPIC_API_KEY: " sk-ant-api-x " })), "sk-ant-api-x");
+  // A key meant for another endpoint is never sent to Anthropic.
+  assert.equal(modelListKey(null, operatorCredential({ ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "https://elsewhere.example" })), null);
 });
