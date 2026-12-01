@@ -18,6 +18,7 @@ test("the pod carries the same hardening as the docker flags", () => {
     metadata: { labels: Record<string, string>; namespace: string };
     spec: {
       restartPolicy: string;
+      enableServiceLinks?: boolean;
       runtimeClassName?: string;
       containers: {
         securityContext: {
@@ -29,6 +30,7 @@ test("the pod carries the same hardening as the docker flags", () => {
     };
   };
   assert.equal(pod.spec.restartPolicy, "Never");
+  assert.equal(pod.spec.enableServiceLinks, false, "no other tenant's Service env vars in a sandbox");
   assert.equal(pod.metadata.labels.app, "foldrun-run", "the NetworkPolicy selector");
   const sc = pod.spec.containers[0].securityContext;
   assert.deepEqual(sc.capabilities.drop, ["ALL"]);
