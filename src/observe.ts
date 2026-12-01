@@ -77,6 +77,10 @@ export interface AgentStat {
 
 export interface ToolStat {
   name: string;
+  /** The tool as recorded, server-qualified (`mcp__foldrun_scripts__ask_person`): what the row is grouped by, so a
+   *  customer's script never shares a row (or a title) with a built-in of the same name. `name` is it without
+   *  foldrun's scripts/apis prefix, as before. */
+  tool: string;
   calls: number;
   errors: number;
   /** Calls whose duration the tool itself reported. */
@@ -356,9 +360,10 @@ export function observeWorkspace(
       // ones that measured themselves.
       for (const e of s.events ?? []) {
         if (e.type === "tool") {
-          const name = e.text.replace(/^mcp__foldrun_(scripts|apis)__/, "");
-          const t = tools.get(name) ?? {
-            name, calls: 0, errors: 0, measured: 0, ms: sampled([]), resultSize: sampled([]), resultChars: 0, heavyCalls: 0, agents: [],
+          const tool = e.text;
+          const name = tool.replace(/^mcp__foldrun_(scripts|apis)__/, "");
+          const t = tools.get(tool) ?? {
+            name, tool, calls: 0, errors: 0, measured: 0, ms: sampled([]), resultSize: sampled([]), resultChars: 0, heavyCalls: 0, agents: [],
             _ms: [], _sizes: [], _agents: new Set<string>(),
           };
           // A call is a pair of events — the call, then its completion, which
@@ -372,12 +377,14 @@ export function observeWorkspace(
             if (e.bytes > HEAVY_RESULT_CHARS) t.heavyCalls += 1;
           }
           t._agents.add(s.agent);
-          tools.set(name, t);
+          tools.set(tool, t);
         } else if (e.type === "info") {
           const parsed = parseToolLog(e.text);
           if (!parsed) continue;
-          const t = tools.get(parsed.name) ?? {
-            name: parsed.name, calls: 0, errors: 0, measured: 0, ms: sampled([]), resultSize: sampled([]), resultChars: 0, heavyCalls: 0, agents: [],
+          // Joined to its tool event by the same qualified identity (a script's line names it bare).
+          const tool = `mcp__foldrun_${parsed.kind === "script" ? "scripts" : "apis"}__${parsed.name}`;
+          const t = tools.get(tool) ?? {
+            name: parsed.name, tool, calls: 0, errors: 0, measured: 0, ms: sampled([]), resultSize: sampled([]), resultChars: 0, heavyCalls: 0, agents: [],
             _ms: [], _sizes: [], _agents: new Set<string>(),
           };
           // A script tool's outcome line describes a call its `tool` event
@@ -393,7 +400,7 @@ export function observeWorkspace(
             t.measured += 1;
           }
           t._agents.add(s.agent);
-          tools.set(parsed.name, t);
+          tools.set(tool, t);
         }
       }
     }
