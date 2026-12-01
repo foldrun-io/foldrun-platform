@@ -24,6 +24,7 @@ import {
 } from "../src/search-k8s.ts";
 import { runPodManifest } from "../src/run-k8s.ts";
 import { readLedger, recordSearchSession } from "../src/ledger.ts";
+import "./gvisor-env.ts";
 
 type Any = Record<string, any>;
 
@@ -46,7 +47,7 @@ test("the pod is the shared deployment's spec, labelled for one account, small, 
   assert.equal(pod.metadata.annotations["foldrun.io/last-used"], "2026-09-06T10:00:00.000Z");
   assert.equal(pod.spec.automountServiceAccountToken, false);
   assert.equal(pod.spec.securityContext.runAsNonRoot, true);
-  assert.equal(pod.spec.runtimeClassName, undefined, "no RuntimeClass configured, none asked for");
+  assert.equal(pod.spec.runtimeClassName, "gvisor", "always the sandbox (no RuntimeClass configured is a refusal, below)");
   const c = pod.spec.containers[0];
   assert.match(c.image, /^docker\.io\/searxng\/searxng@sha256:/, "pinned by digest");
   assert.equal(c.resources.requests.memory, "768Mi");

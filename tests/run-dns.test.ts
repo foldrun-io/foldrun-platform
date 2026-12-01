@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runPodManifest } from "../src/run-k8s.ts";
 import { DNS_LABEL, dnsWallEnabled, egressHostAliases, resumedDnsLine, walledDnsSpec } from "../src/run-dns.ts";
+import "./gvisor-env.ts";
 
 type Pod = {
   metadata: { labels: Record<string, string> };

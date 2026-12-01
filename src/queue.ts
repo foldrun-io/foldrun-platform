@@ -1697,6 +1697,12 @@ export function stopWorkerForTests(): void {
  */
 export function assertIsolationSafe(): void {
   const isolation = process.env.FOLDRUN_RUN_ISOLATION;
+  // On a cluster the sandbox is the RuntimeClass (gVisor). Without it a pod
+  // is built on plain runc (FOL-237): no tenant count to wait for, it is wrong
+  // the first time a step runs.
+  if (isolation === "k8s" && !process.env.FOLDRUN_RUNNER_RUNTIME?.trim()) {
+    throw new Error("refusing to start: FOLDRUN_RUN_ISOLATION is k8s but FOLDRUN_RUNNER_RUNTIME (the gVisor RuntimeClass) is not set. Run pods would start on the node's own kernel.");
+  }
   if (isolation === "container" || isolation === "k8s") return;
 
   const declared = process.env.FOLDRUN_MULTI_TENANT === "1";

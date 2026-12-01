@@ -14,6 +14,7 @@ import { CA_TRUST_SCRIPT, egressCaConfigMap, egressCaConfigMapName, egressCaPemO
 import { egressCaPem, leafFor } from "../src/egress-ca.ts";
 import { runPodManifest } from "../src/run-k8s.ts";
 import { GALLERY } from "../src/gallery.ts";
+import "./gvisor-env.ts";
 
 process.env.FOLDRUN_SECRET_KEY ??= "egress-ca-trust-test-key";
 const b64 = (s: string) => Buffer.from(s).toString("base64");

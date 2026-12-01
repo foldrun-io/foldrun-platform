@@ -87,6 +87,18 @@ export const RUN_APP = "foldrun-run";
 export const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 export const namespace = () => process.env.FOLDRUN_K8S_NAMESPACE ?? "foldrun-runs";
 
+/** The RuntimeClass every pod that runs model-directed code asks for. FAILS
+ *  CLOSED (FOL-237): with none configured a pod used to be built without a
+ *  runtimeClassName, which is plain runc on the node's own kernel, next to
+ *  the platform's pods on a cluster whose RuntimeClass is what routes a pod
+ *  to the runner pool. Throwing here means the run, browser, search and
+ *  browse pods are never made unsandboxed; the pod builders all call it. */
+export function runnerRuntime(env: NodeJS.ProcessEnv = process.env): string {
+  const name = (env.FOLDRUN_RUNNER_RUNTIME ?? "").trim();
+  if (!name) throw new Error("FOLDRUN_RUNNER_RUNTIME is not set: refusing to make a pod that would run outside the sandbox (gVisor)");
+  return name;
+}
+
 /**
  * One kind of account service. The pod is the kind's own — search is a
  * SearXNG with a settings file, the browser a Playwright server on the

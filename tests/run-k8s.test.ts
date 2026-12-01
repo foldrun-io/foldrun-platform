@@ -12,6 +12,7 @@ import { runPodManifest, accountCachePvcManifest, envFileShell, accountServiceEn
 import { accountSegment, policyManifests } from "../src/account-pod.ts";
 import { SEARCH, searchPodManifest } from "../src/search-k8s.ts";
 import { k8sMemory } from "../../foldrun-core/src/run-container.ts";
+import "./gvisor-env.ts";
 
 test("the pod carries the same hardening as the docker flags", () => {
   const pod = runPodManifest("foldrun-run-x", "foldrun-runner:abc") as {
