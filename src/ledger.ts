@@ -601,9 +601,10 @@ export function attributeToAgents(
     // In whole micro-dollars, the leftover ones handed out one each, so the
     // shares sum to the charge and none is negative (FOL-635, Codex).
     const total = Math.round(charge * 1e6);
-    const parts = [...counts.entries()].map(([agent, n]) => ({ agent, n, m: Math.floor((total * n) / ran.length) }));
+    const parts = [...counts.entries()].map(([agent, n]) => ({ agent, m: Math.floor((total * n) / ran.length), frac: ((total * n) % ran.length) / ran.length }));
     let left = total - parts.reduce((x, p) => x + p.m, 0);
-    for (const p of [...parts].sort((a, b) => b.n - a.n)) { if (left <= 0) break; p.m += 1; left -= 1; }
+    // Largest remainder first, so each share stays as close to its exact part as a micro-dollar allows.
+    for (const p of [...parts].sort((a, b) => b.frac - a.frac)) { if (left <= 0) break; p.m += 1; left -= 1; }
     for (const p of parts) out[p.agent] = p.m / 1e6;
     return out;
   }
