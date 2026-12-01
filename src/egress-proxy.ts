@@ -107,6 +107,9 @@ import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
 import { enforceVendorRequest, vendorForHost, type MintedCredential } from "./vendor-session-policy.ts";
+import { readRun } from "../../foldrun-core/src/store.ts";
+import { cloudJobParent } from "../../foldrun-core/src/conversation.ts";
+import { sendSessionMessage, SessionMessagesUnavailable, TooManyWaiting } from "./session-messages.ts";
 import { mintVendorCredential, revokeVendorCredentialsForLease, saveVendorCredential, vendorCredentialStore, type VendorCredential } from "./vendor-egress-credentials.ts";
 import {
   JOB_MAX as DELEGATE_JOB_MAX,
@@ -2229,7 +2232,7 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
  *  (foldrun-core operator.ts); `/delegate/<lease>` (POST {agent, job}) and
  *  `/delegate/<lease>/<id>` (GET waits for the reply, DELETE cancels) —
  *  its `sandbox: own` sub-agents (foldrun-core delegate-tools.ts). */
-export function parseOperatorPath(rawUrl: string): { kind: "ask" | "answer" | "inbox" | "peers" | "tell" | "delegate" | "delegation"; token: string; id?: string; wait?: number } | null {
+export function parseOperatorPath(rawUrl: string): { kind: "ask" | "answer" | "inbox" | "peers" | "tell" | "session" | "delegate" | "delegation"; token: string; id?: string; wait?: number } | null {
   const [p, q] = rawUrl.split("?");
   const wait = Number(new URLSearchParams(q ?? "").get("wait"));
   let m = p.match(/^\/ask\/([A-Za-z0-9_-]{16,})\/?$/);
@@ -2242,6 +2245,8 @@ export function parseOperatorPath(rawUrl: string): { kind: "ask" | "answer" | "i
   if (m) return { kind: "peers", token: m[1] };
   m = p.match(/^\/peers\/([A-Za-z0-9_-]{16,})\/message\/?$/);
   if (m) return { kind: "tell", token: m[1] };
+  m = p.match(/^\/session\/([A-Za-z0-9_-]{16,})\/message\/?$/);
+  if (m) return { kind: "session", token: m[1] };
   m = p.match(/^\/delegate\/([A-Za-z0-9_-]{16,})\/?$/);
   if (m) return { kind: "delegate", token: m[1] };
   m = p.match(/^\/delegate\/([A-Za-z0-9_-]{16,})\/([A-Za-z0-9_-]{1,64})\/?$/);
@@ -2398,6 +2403,46 @@ async function handleOperator(
     const from = PEER_BY_PREFIX + (typeof lease.step === "number" ? peerAddress({ agent: lease.agent, step: lease.step }) : lease.agent);
     for (const t of targets) await postMessage(lease.tenant, lease.runId, text, from, t.step);
     return send({ to: targets.map(peerAddress) });
+  }
+  if (op.kind === "session") {
+    // A cloud job's line to the koder session that started it (session_send). One target, fixed by the run's own
+    // conversation id (`<session>.job<n>-<request>`): the job names no recipient and cannot widen it. The sender is the
+    // run, stamped here. A test run sends nothing. Stored for the session's next turn, which reads it as information.
+    if (req.method !== "POST") return deny(405, "operator: POST {text}");
+    if (!lease.agent || !lease.peers) return deny(403, "operator: this step was not granted tools: [peers]");
+    if (lease.test) return deny(403, "operator: a test run sends no session message");
+    const workspace = lease.who?.workspace;
+    if (!workspace) return deny(403, "operator: this step has no project to send in");
+    let raw = "";
+    for await (const c of req) {
+      raw += c;
+      if (raw.length > 16_000) return deny(413, "operator: a message is at most 16 KB");
+    }
+    let body: { text?: unknown };
+    try {
+      body = JSON.parse(raw || "{}");
+    } catch {
+      return deny(400, "operator: the body is JSON {text}");
+    }
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, PEER_TEXT_MAX) : "";
+    if (!text) return deny(400, "operator: expected {text}");
+    let run: ReturnType<typeof readRun> | null = null;
+    try {
+      run = readRun(lease.tenant, workspace, lease.runId);
+    } catch {
+      run = null;
+    }
+    const own = run?.context?.id;
+    const parent = typeof own === "string" ? cloudJobParent(own) : null;
+    if (!run || run.test === true || !own || !parent) return deny(403, "operator: only a cloud job started by a koder session can message it");
+    try {
+      await sendSessionMessage({ tenant: lease.tenant, workspace, context: parent, sender: `run:${lease.runId}`, senderName: `cloud job ${lease.agent}`, fromContext: own, text, fromPlace: "cloud" });
+    } catch (err) {
+      if (err instanceof TooManyWaiting) return deny(409, "operator: that session already has too many messages waiting");
+      if (err instanceof SessionMessagesUnavailable) return deny(503, "operator: session messages are unavailable");
+      throw err;
+    }
+    return send({ to: parent });
   }
   if (req.method !== "GET") return deny(405, "operator: GET");
   if (op.kind === "peers") {
