@@ -145,7 +145,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   const errs = blocks.filter((b) => b.type === "web_fetch_tool_result").map((b) => (b.content as Json).error_code ?? "ok");
   assert.deepEqual(errs, ["url_not_in_prior_context", "ok", "ok"]);
   assert.deepEqual(log, ["fetch:https://given.com/doc", "search:a", "fetch:https://a.com/page"], "the unseen URL was never fetched");
-  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
 });
 
 test("max_uses, pause_turn after the round limit, and a client tool handed back", async () => {
@@ -215,7 +215,7 @@ test("streaming: text relayed, our tool_use sent as server_tool_use, indexes run
     },
   });
   assert.equal(started, 200);
-  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
   const events: { event: string; data: Json }[] = [];
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   assert.equal(events.filter((e) => e.event === "message_start").length, 1);
@@ -339,7 +339,7 @@ test("a forced tool_choice decides the first round only", async () => {
 test("max_uses counts the searches already made in the turn being continued", async () => {
   const prior = { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "1" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [] }] };
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }], messages: [{ role: "user", content: "go" }, prior] };
-  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
   const log: string[] = [];
   const answers = [reply([{ type: "tool_use", id: "b", name: "web_search", input: { query: "2" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
@@ -354,7 +354,7 @@ test("error blocks use the SDK's names; a changed encrypted_content is refused",
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
   const res = ((r.body as Json).content as Json[]).find((b) => b.type === "web_fetch_tool_result")!;
   assert.deepEqual(res.content, { type: "web_fetch_tool_result_error", error_code: "invalid_tool_input" });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 }, "a refused call is not counted for the meter");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 }, "a refused call is not counted for the meter");
   const forged = Buffer.from(JSON.stringify({ v: 1, t: "other text", m: "x" })).toString("base64");
   assert.throws(() => st.lowerMessages([{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }]), /changed/);
 });
@@ -843,7 +843,7 @@ test("every /v1/messages and /v1/models answer names the server tools this gatew
     for (const [method, p] of [["GET", "/v1/models"], ["POST", "/v1/messages"]] as const) {
       const r = await fetch(`http://127.0.0.1:${d.port}${p}`, { method, ...(method === "POST" ? { body: "{}" } : {}) });
       await r.text();
-      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201", `${method} ${p} (${r.status})`);
+      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201,code_run_20261201", `${method} ${p} (${r.status})`);
     }
   } finally {
     await d.close();
@@ -897,7 +897,7 @@ test("no server tools asked: a call the model makes is not run, not charged, and
   const m = r.body as Json;
   assert.deepEqual(log, [], "the tool did not run");
   assert.equal(sent.length, 1, "no round after it");
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
   assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
   assert.equal(m.stop_reason, "tool_use");
   // the same request without the flag runs it
@@ -955,7 +955,7 @@ test("foldrun_debate: the second model is sent the call's input only; its answer
   assert.equal(res.tool_use_id, (m.content as Json[])[1]!.id);
   assert.deepEqual(res.content, { type: "foldrun_debate_result", model: "openai/gpt-x", text: "200 writes a second is past one writer.\nVerdict: does not stand", usage: { input_tokens: 50, output_tokens: 20 } });
   assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0, foldrun_debate_requests: 1 });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0 });
   // What the second model got: the three parts of the input, the fixed brief, the named model — and nothing of the conversation.
   assert.equal(asked.length, 1);
   assert.equal(asked[0]!.model, "openai/gpt-x");

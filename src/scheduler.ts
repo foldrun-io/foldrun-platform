@@ -975,6 +975,19 @@ export async function housekeepingPass(now: number): Promise<void> {
       if (pods) opsLog("info", "scheduler.browse_job_pods_swept", { count: pods });
     })
     .catch((err) => opsError("scheduler.browse_job_sweep_failed", err));
+  // code_run jobs (FOL-303) past their deadline (free), holds a worker did not
+  // settle, holds no job took (closed at zero), live jobs' holds kept alive,
+  // and the pods of jobs that are over.
+  await import("./code-jobs.ts")
+    .then(async (m) => {
+      const deps = await m.codeJobDeps();
+      const n = await m.sweepCodeJobs(deps.settle);
+      if (n) opsLog("info", "scheduler.code_jobs_swept", { count: n });
+      const live = await m.liveCodeJobIds();
+      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => live.has(job));
+      if (pods) opsLog("info", "scheduler.code_job_pods_swept", { count: pods });
+    })
+    .catch((err) => opsError("scheduler.code_job_sweep_failed", err));
   // Snapshots no run keeps any more, past their seven days (snapshots.ts).
   await sweepSnapshots(new Date(now))
     .then((n) => n && opsLog("info", "scheduler.snapshots_swept", { count: n }))

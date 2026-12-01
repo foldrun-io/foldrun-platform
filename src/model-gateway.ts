@@ -1153,6 +1153,25 @@ export async function holdToolCall(
 }
 
 /**
+ * code_run (FOL-303; owner, 1 Dec 2026: D10): hold the most a code call can
+ * cost — its size × its whole timeout at the compute prices in force — under
+ * every rule a model call meets (admitCall's fixed-price mode: the plan's
+ * credit, else the wallet). The hold's id goes on the code job; the worker
+ * settles it at what the command ran (code-jobs.ts settleCodeJob), never
+ * more. `release` closes it at zero, for a call that is refused before it
+ * is queued. Billing off: no hold, nothing charged.
+ */
+export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0): Promise<{ ok: true; holdId: string | null; release: () => Promise<void> } | { ok: false; message: string; status?: number }> {
+  if (!(usd > 0) || !Number.isFinite(usd)) return { ok: true, holdId: null, release: async () => {} };
+  const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: "tool:code_run", usd, priceVersion });
+  // The meter's own status kept (a key limit 429, a billing read 503, money 402), never all shown as payment.
+  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
+  if (!("metered" in admitted)) return { ok: true, holdId: null, release: async () => {} };
+  const call = admitted.call;
+  return { ok: true, holdId: call.id, release: async () => void (await call.finish(0, true)) };
+}
+
+/**
  * FOL-508: a Messages or token-count call on pooled supply that names state
  * kept on the provider's side, or whose body cannot be read as a JSON object
  * (it is not sent on for the provider to read its own way). Null when the
@@ -1178,7 +1197,7 @@ export async function admitCall(
    *  lock, the extra-usage switch and limit, the wallet's rule — but its row
    *  is provider "foldrun", model "tool:<name>", at this price, margin 1;
    *  `provider` is the round's, for the account's standing on it. */
-  fixed?: { model: string; usd: number },
+  fixed?: { model: string; usd: number; /** The price snapshot the usd came from (code_run's compute prices); 0 otherwise. */ priceVersion?: number },
 ): Promise<{ refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall }> {
   const p = SUPPLY_PROVIDERS[provider];
   const rule = fixed ? "metered" : routeRule(p, method, pathname);
@@ -1323,7 +1342,7 @@ export async function admitCall(
   const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),

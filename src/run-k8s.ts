@@ -1995,6 +1995,9 @@ async function runStepInK8sOnce(
       waiting: args.room?.waiting,
       mayDefer: args.room?.mayDefer,
       recorded: recordedWaiters,
+      // Code calls admitted on this account whose pods are not made yet
+      // (FOL-303): counted, so a step never starts into room one was given.
+      ...(args.tenant ? { reserved: async (pods: PodLike[]) => (await import("./code-jobs.ts")).codeReservations(args.tenant!, pods) } : {}),
       listPods: async () => {
         // Bounded: the check holds this worker's start lock, and kubectl's
         // own default is to wait for the API server forever. (By kc's own

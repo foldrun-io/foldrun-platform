@@ -1822,6 +1822,59 @@ export const browseJobs = pgTable(
 );
 
 /**
+ * One code_run call (FOL-303; owner, 1 Dec 2026: D1–D12, foldrun-infra
+ * docs/platform-tools-plan.md): a bash command in a single-use pod with no
+ * network, with no run behind it. The gateway holds the most it can cost on
+ * the meter (hold_id) and writes the row; a worker claims it under the
+ * account's room lock, makes the pod, sends its one call, and writes the
+ * answer with what it is charged (charge_usd) in one statement; the hold is
+ * then settled from the row (settled_at). The input is blanked when the job
+ * ends; the row and its result are deleted after a day (D12).
+ */
+export const codeJobs = pgTable(
+  "code_jobs",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    keyId: text("key_id"),
+    customer: text("customer"),
+    /** The caller's Idempotency-Key, bound to its key and customer. */
+    invocation: text("invocation"),
+    /** sha256 of input + options: the key reused for another call is refused. */
+    fingerprint: text("fingerprint").notNull(),
+    input: jsonb("input").notNull(),
+    options: jsonb("options").notNull(),
+    /** The size given (name, vcpu, memGiB, diskGiB): what it is charged on. */
+    size: jsonb("size").notNull(),
+    /** The compute prices it was admitted under; null where nothing is charged. */
+    rates: jsonb("rates"),
+    /** The meter's hold (model_usage.id). */
+    holdId: text("hold_id"),
+    state: text("state").notNull(),
+    cancelRequested: boolean("cancel_requested").notNull().default(false),
+    worker: text("worker"),
+    podName: text("pod_name"),
+    result: jsonb("result"),
+    error: text("error"),
+    chargeUsd: numeric("charge_usd", { precision: 14, scale: 6 }),
+    notBefore: timestamp("not_before", { withTimezone: true }).notNull().default(now()),
+    startDeadline: timestamp("start_deadline", { withTimezone: true }).notNull(),
+    deadline: timestamp("deadline", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    settledAt: timestamp("settled_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("code_jobs_state_idx").on(t.state, t.notBefore, t.createdAt),
+    index("code_jobs_tenant_idx").on(t.tenant, t.state),
+    index("code_jobs_hold_idx").on(t.holdId),
+    uniqueIndex("code_jobs_invocation_idx").on(t.tenant, t.invocation),
+  ],
+);
+
+/**
  * POST /v1/review (FOL-417): one review per caller's Idempotency-Key,
  * so a retry gets the answer it paid for and never a second model call.
  * `invocation` is bound to the key and the customer; `inputHash` refuses the

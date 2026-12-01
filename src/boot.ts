@@ -679,6 +679,18 @@ async function startLoopsOnce(): Promise<void> {
       .then(async (m) => m.startBrowseJobs(await m.browseJobDeps()))
       .catch((err) => opsError("browse_job.start_failed", err));
   }
+  // code_run (FOL-303, code-jobs.ts): bash in a single-use pod with no network.
+  // Only where this worker can make such pods: the cluster, an image and gVisor
+  // (code-pods.ts codePodsUnavailable) — never on the node's own kernel.
+  void import("./code-pods.ts")
+    .then(async (p) => {
+      if (p.codePodsUnavailable()) return;
+      const notGvisor = await p.verifyGvisor();
+      if (notGvisor) return void opsLog("warn", "code_job.not_started", { reason: notGvisor });
+      const m = await import("./code-jobs.ts");
+      m.startCodeJobs(await m.codeJobDeps());
+    })
+    .catch((err) => opsError("code_job.start_failed", err));
   // Images and PDFs in gateway calls (FOL-268, media-reads.ts): the gateway may not reach the parser, so the
   // worker reads them — where this worker can read files at all (a fixed parser, or its pods on demand).
   void import("./extract.ts")

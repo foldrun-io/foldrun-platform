@@ -741,13 +741,15 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
     const rows = await ormRequired()
       .select()
       .from(modelUsage)
-      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`))
+      // An open code_run hold is code-jobs.ts's to close (from its job's row), never this pass's: left out before the
+      // limit, so a backlog of them never fills the page (FOL-303, Codex review).
+      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);
   }
   return readFile()
-    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()))
+    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()) && !(x.status === "open" && x.provider === "foldrun" && x.model === "tool:code_run"))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, limit);
 }

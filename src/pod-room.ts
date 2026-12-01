@@ -164,6 +164,20 @@ export function roomTaken(pods: PodLike[], account: string | null, workspace: st
   return t;
 }
 
+/** What the pods show, plus room the account holds that they do not list
+ *  yet (FOL-303: a code job admitted, its pod not made). */
+export function withReserved(t: RoomTaken, r: { gib: number; cpu: number; disk: number; count: number }): RoomTaken {
+  return {
+    ...t,
+    usedGiB: t.usedGiB + r.gib,
+    usedDiskGiB: (t.usedDiskGiB ?? 0) + r.disk,
+    accountPods: t.accountPods + r.count,
+    accountGiB: t.accountGiB + r.gib,
+    accountCpu: t.accountCpu + r.cpu,
+    accountDiskGiB: (t.accountDiskGiB ?? 0) + r.disk,
+  };
+}
+
 export interface RoomLimits {
   /** GiB the run namespace may reserve; 0 is no limit. */
   budgetGiB: number;
@@ -433,6 +447,10 @@ export interface AdmitOptions {
   limits?: RoomLimits;
   /** The run namespace's pods, or null when the cluster did not answer. */
   listPods: () => Promise<PodLike[] | null>;
+  /** What the account holds that the cluster does not list yet (code jobs
+   *  admitted, their pods not made: code-jobs.ts codeReservations), added to
+   *  what the pods show. Unreadable: the step waits, never starts blind. */
+  reserved?: (pods: PodLike[]) => Promise<{ gib: number; cpu: number; disk: number; count: number }>;
   emit: (line: string) => void;
   /** When this step first found no room (ms), from its record — its place
    *  in line. Absent: now. */
@@ -498,8 +516,17 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: () => void; 
       const pods = await o.listPods();
       // A cluster that does not answer is not a full one: go ahead, and let
       // the create say what is wrong, as it did before this gate existed.
-      const block = pods ? roomBlock(roomTaken(pods, o.account, me.workspace ?? null, me.runId ?? null), o.needGiB, limits, needCpu, needDisk) : null;
-      let why = block?.why ?? null;
+      let taken = pods ? roomTaken(pods, o.account, me.workspace ?? null, me.runId ?? null) : null;
+      let unread: string | null = null;
+      if (taken && pods && o.reserved) {
+        try {
+          taken = withReserved(taken, await o.reserved(pods));
+        } catch {
+          unread = "the account's code calls could not be read";
+        }
+      }
+      const block = taken ? roomBlock(taken, o.needGiB, limits, needCpu, needDisk) : null;
+      let why = unread ?? block?.why ?? null;
       if (!why && pods) {
         let recorded: RoomWaiter[] = [];
         try { recorded = (await o.recorded?.()) ?? []; } catch { /* unreadable records order nothing */ }

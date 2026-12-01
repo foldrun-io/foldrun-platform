@@ -21,11 +21,15 @@
 //   POST /v1/review                a code review by another provider's model
 //   POST /v1/docs                  a library's current docs, from Context7
 //                                  (docs-read.ts), as the docs_read server tool
+//   POST /v1/code, GET /v1/code/{id}  one bash command in a cloud sandbox of
+//                                  its own (code-jobs.ts), as code_run
 // — Anthropic models only; the key's own limits sit on top of the account's
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
 import { checkBrowseInput, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
+import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
+import { startCodeCall } from "./code-run.ts";
 import { mediaToText } from "./gateway-media.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -39,7 +43,7 @@ import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/sr
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdToolCall, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
@@ -121,7 +125,7 @@ const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "
 interface Caller {
   tenant?: string;
   key?: string;
-  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs";
+  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code";
   /** The model the call names, once serveModelCall has read it (19 Nov
    *  2026): a `login_share` refusal said which key, not which model, and a
    *  plan's share is counted per model. An id, or the line drops it. */
@@ -966,6 +970,151 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   }
 }
 
+/** POST /v1/code: what a body may weigh (a 64 KB script, JSON-escaped, and its options). */
+const CODE_BODY_MAX = 512 * 1024;
+
+/** `?wait=` in seconds, 0–60 (default 60): how long a request holds for the answer before it is a 202 to poll. */
+function waitOf(req: http.IncomingMessage): number | null {
+  const raw = new URL(req.url ?? "/", "http://x").searchParams.get("wait");
+  if (raw === null) return 60;
+  return /^\d{1,2}$/.test(raw) && Number(raw) <= 60 ? Number(raw) : null;
+}
+
+/** A code job as the tool routes' one envelope: `{id, tool, status, result | error, usage}`. */
+function codeEnvelope(j: CodeJob): Record<string, unknown> {
+  const a = codeAnswerOf(j);
+  const usage = { seconds: a.ok ? a.result.seconds : 0, cost_usd: j.chargeUsd ?? 0 };
+  if (a.ok) return { id: j.id, tool: "code", status: "succeeded", result: a.result, usage };
+  if (a.running) return { id: j.id, tool: "code", status: "running", usage: { seconds: 0, cost_usd: 0 } };
+  return { id: j.id, tool: "code", status: "failed", error: { type: a.error, message: a.message }, usage };
+}
+
+async function answerCode(res: http.ServerResponse, id: string, waitS: number, signal: AbortSignal, replayed: boolean): Promise<void> {
+  // Even at wait=0 the read goes through waitCodeJob once: a job past its start deadline is answered failed now.
+  await waitCodeJob(id, waitS * 1000, signal);
+  if (signal.aborted) return;
+  const j = await getCodeJob(id);
+  // Its answer is kept a day (D12): after that, as if there were none — whatever billing still keeps of the row.
+  if (!j || j.state === "holding" || (j.finishedAt !== null && j.finishedAt < Date.now() - 86_400_000)) return fail(res, 404, "no such code call (results are kept a day)", {}, "not_found");
+  const env = codeEnvelope(j);
+  const running = env.status === "running";
+  res.writeHead(running ? 202 : 200, { "content-type": "application/json", "cache-control": "no-store", ...(running ? { location: `/v1/code/${j.id}`, "retry-after": "2" } : {}), ...(replayed ? { "idempotent-replayed": "true" } : {}) });
+  res.end(JSON.stringify(env));
+}
+
+/** POST /v1/code (FOL-303; owner, 1 Dec 2026: D1–D12): `{input: {command},
+ *  options?: {size?: small|large|heavy, timeout_s?}}` in, the tool routes'
+ *  envelope out. Waits up to `?wait=` (0–60 s, default 60) for the answer,
+ *  then answers 202 with Location: GET /v1/code/{id} until it ends. Refused
+ *  before acceptance (auth, a bad body, the switch off, a size that never
+ *  fits, the start rate, busy, the meter): the API's error envelope, nothing
+ *  held. Accepted: the worst case is held (code-run.ts), and the call ends
+ *  charged at the seconds it ran or free (code-jobs.ts) — a caller that
+ *  leaves does not stop a command that began, and its answer waits a day
+ *  under its id. An Idempotency-Key (bound to the key and the customer)
+ *  returns the same call: another input under it is 422. */
+async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const cancel = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) cancel.abort();
+  });
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) {
+    noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "code" });
+    return fail(res, auth.status, auth.message, {}, auth.reason);
+  }
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "code" });
+  const waitS = waitOf(req);
+  if (waitS === null) return fail(res, 400, "wait is a whole number of seconds from 0 to 60", {}, "invalid_tool_input");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > CODE_BODY_MAX) return fail(res, 413, `a code request is at most ${CODE_BODY_MAX / 1024} KB`, {}, "input_too_long");
+    chunks.push(c as Buffer);
+  }
+  let body: Record<string, unknown>;
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object");
+    body = v as Record<string, unknown>;
+  } catch {
+    return fail(res, 400, 'the body is JSON: {"input": {"command": "python3 -c \'print(2+2)\'"}, "options": {"size": "small", "timeout_s": 60}}', {}, "invalid_tool_input");
+  }
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input");
+  const checked = checkCodeInput(body.input, body.options);
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  const rawIdem = req.headers["idempotency-key"];
+  const idem = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
+  if (rawIdem !== undefined && (idem === undefined || !/^[\x21-\x7e]{1,255}$/.test(idem))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
+  const rawCustomer = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && rawCustomer === undefined) return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer");
+  let customerHeld: { release: () => Promise<void> } | null = null;
+  let customer = "";
+  if (rawCustomer !== undefined) {
+    const v = Array.isArray(rawCustomer) ? rawCustomer[0] : rawCustomer;
+    const problem = customerProblem(v);
+    if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
+    try {
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+    } catch (err) {
+      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
+      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+    }
+    customer = v as string;
+  }
+  try {
+    const started = await startCodeCall({
+      tenant: who.tenant,
+      keyId: who.keyId ?? null,
+      customer: customer || null,
+      // Bound to the key and the customer: another's call with the same Idempotency-Key is its own.
+      invocation: idem ? `code|${who.keyId}|${customer}|${idem}` : null,
+      input: checked.input,
+      options: checked.options,
+      asked: checked.asked,
+      payer: { who: toolPayerOf(who, customer || undefined), provider: "anthropic" },
+      hold: holdCodeCall,
+    });
+    if ("refused" in started) return fail(res, started.status, started.message, started.retryAfter ? { "retry-after": String(started.retryAfter) } : {}, started.code);
+    opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "code", requestId: started.job.id, outcome: started.replayed ? "replayed" : "accepted", count: 1, provider: "foldrun-code", streaming: false });
+    await answerCode(res, started.job.id, waitS, cancel.signal, started.replayed);
+  } finally {
+    await customerHeld?.release();
+  }
+}
+
+/** GET /v1/code/{id}: the call's envelope, waiting up to `?wait=` for it to
+ *  end. Only the key that started it may read it (another key of the same
+ *  account is told there is no such call). */
+async function codeGetRoute(req: http.IncomingMessage, res: http.ServerResponse, id: string): Promise<void> {
+  const cancel = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) cancel.abort();
+  });
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "code" });
+  const waitS = waitOf(req);
+  if (waitS === null) return fail(res, 400, "wait is a whole number of seconds from 0 to 60", {}, "invalid_tool_input");
+  // The end customer as on the POST: a key that requires one names it here too, and a call made for one customer is
+  // read only under that customer (a shared key never reads another's output by its id).
+  const rawCustomer = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && rawCustomer === undefined) return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer");
+  const customer = rawCustomer === undefined ? null : (Array.isArray(rawCustomer) ? rawCustomer[0] : rawCustomer) ?? null;
+  if (customer !== null) {
+    const problem = customerProblem(customer);
+    if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
+  }
+  const j = await getCodeJob(id);
+  if (!j || j.state === "holding" || j.tenant !== who.tenant || (j.keyId ?? null) !== (who.keyId ?? null) || (j.customer ?? null) !== customer) return fail(res, 404, "no such code call (results are kept a day)", {}, "not_found");
+  await answerCode(res, id, waitS, cancel.signal, false);
+}
+
 /** Routes renamed on 29 Nov 2026 (FOL-518): the old path, for the 404 that says where it went. */
 const MOVED_ROUTES: Readonly<Record<string, string>> = {
   "/v1/foldrun/transcribe": "POST /v1/transcribe",
@@ -993,6 +1142,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (method === "POST" && pathname === "/v1/browse") return browseRoute(req, res);
   if (method === "POST" && pathname === "/v1/review") return reviewRoute(req, res);
   if (method === "POST" && pathname === "/v1/docs") return docsRoute(req, res);
+  if (method === "POST" && pathname === "/v1/code") return codeRoute(req, res);
+  if (method === "GET" && /^\/v1\/code\/cj_[A-Za-z0-9]{1,80}$/.test(pathname)) return codeGetRoute(req, res, pathname.slice("/v1/code/".length));
   // The old spellings (owner, 29 Nov 2026: no platform name in an API path,
   // FOL-518) are gone with no alias: a caller still using one is told where
   // the route lives now, and nothing runs.
@@ -1006,7 +1157,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // it runs it, so none is ever forwarded to a provider by an older one.
   // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
   if (known) res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().join(","));
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review and POST /v1/docs`);
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code and GET /v1/code/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
   const auth = await authenticate(req.headers);
@@ -1177,6 +1328,9 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // silent: free), as POST /v1/docs is.
     // foldrun's own docs (FOL-628, library "foldrun") are free: no hold, the meter never asked.
     ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
+    // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
+    // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
+    ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
   };
 }
 
