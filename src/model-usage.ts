@@ -767,7 +767,11 @@ export async function runsWithUnsettledCalls(tenant: string): Promise<Set<string
     return new Set(rows.flatMap((r) => (r.runId ? [r.runId] : [])));
   }
   let rows: ModelUsageRow[] = [];
-  if (fs.existsSync(file())) rows = JSON.parse(fs.readFileSync(file(), "utf8")) as ModelUsageRow[];
+  try {
+    rows = JSON.parse(fs.readFileSync(file(), "utf8")) as ModelUsageRow[];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
   return new Set(rows.filter((x) => x.tenant === tenant && x.settledKey === null && x.runId).map((x) => x.runId as string));
 }
 

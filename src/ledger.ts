@@ -598,10 +598,13 @@ export function attributeToAgents(
     const counts = new Map<string, number>();
     for (const s of ran) counts.set(s.agent, (counts.get(s.agent) ?? 0) + 1);
     const out: Record<string, number> = {};
-    for (const [agent, n] of counts) out[agent] = micro((charge * n) / ran.length);
-    // The rounding difference to the agent with the most steps, so the shares sum to the charge (FOL-635, Codex).
-    const most = [...counts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
-    if (most) out[most] = micro(out[most] + charge - Object.values(out).reduce((n, v) => n + v, 0));
+    // In whole micro-dollars, the leftover ones handed out one each, so the
+    // shares sum to the charge and none is negative (FOL-635, Codex).
+    const total = Math.round(charge * 1e6);
+    const parts = [...counts.entries()].map(([agent, n]) => ({ agent, n, m: Math.floor((total * n) / ran.length) }));
+    let left = total - parts.reduce((x, p) => x + p.m, 0);
+    for (const p of [...parts].sort((a, b) => b.n - a.n)) { if (left <= 0) break; p.m += 1; left -= 1; }
+    for (const p of parts) out[p.agent] = p.m / 1e6;
     return out;
   }
   const out: Record<string, number> = {};
