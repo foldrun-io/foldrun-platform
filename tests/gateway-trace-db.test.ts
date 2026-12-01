@@ -3,8 +3,10 @@
 //     node --test tests/gateway-trace-db.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
+import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+takeTurnsOnLiveDb(url); // postgres-live.test.ts drops every table of this database
 // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
 // with the password in it (CI's) otherwise left the driver none.
 if (url) {
