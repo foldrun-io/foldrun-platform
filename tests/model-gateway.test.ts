@@ -222,6 +222,12 @@ function fakeProvider() {
     req.on("end", () => {
       seen.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
       if (req.url === "/v1/messages" && JSON.parse(body).model === "nohead") return; // never answers: the client leaves first (FOL-589)
+      // A Claude login Anthropic says is used up (FOL-638): its week rejected.
+      if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-used") {
+        res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) });
+        res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
+        return;
+      }
       if (req.url === "/v1/messages") {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
@@ -1307,7 +1313,7 @@ test("a run the wallet 'already paid for' counts closed wallet calls only — an
 
 /** A lease the runner now hands a step on foldrun's models (one door, 23 Nov
  *  2026): its calls go to foldrun's door, which the proxy answers itself. */
-async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>, opts: { allowed?: boolean; metered?: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string } } = {}) {
+async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>, opts: { allowed?: boolean; metered?: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string }; operator?: { kind: "key" | "bearer" | "login"; value: string } } = {}) {
   const door = await import("../src/gateway-door.ts");
   const up = await fakeProvider();
   const proxy = await startEgressProxy(0);
@@ -1319,7 +1325,7 @@ async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: 
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 10, key: (p) => `real-${p}-key-0000`, host: () => up.host, plainHttp: () => true });
   door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
-  door.setGatewayOperatorCredentialForTests(() => ({ kind: "key", value: "sk-ant-operator" }));
+  door.setGatewayOperatorCredentialForTests(() => opts.operator ?? { kind: "key", value: "sk-ant-operator" });
   const grant: EgressGrant = { secrets: {} };
   addSupplyGrant(grant, SUPPLY_KEY_NAME, "anthropic", "models.foldrun.internal", via, opts.metered);
   const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-door", grant, step: 3, ...(opts.secondModel ? { secondModel: opts.secondModel } : {}) } as Parameters<typeof egressHooks.lease>[0]))!;
@@ -1407,6 +1413,101 @@ test("one door: a step on the operator's credential is sent on it by the door an
     assert.match(await res.text(), /may not use the operator's model credential/);
     assert.equal(up.seen.length, 0);
   }, { allowed: false });
+});
+
+/** A login pool that only answers the operator's picks (FOL-638): the
+ *  logins given in order, skipping those tried; every record kept. */
+function operatorPool(logins: { login: string; token: string }[], opts: { refuseAll?: boolean; noPick?: boolean } = {}) {
+  const records: { login: string; status: number; usage: unknown; tenant: string }[] = [];
+  const picks: string[][] = [];
+  const pool = {
+    pick: async () => ({ refuse: { status: 503, message: "not used here" } }),
+    record: async () => {},
+    shareOf: async () => null,
+    ...(opts.noPick ? {} : {
+      operatorPick: async (_key: string, _now: Date, skip: ReadonlySet<string> = new Set()) => {
+        picks.push([...skip]);
+        if (opts.refuseAll) return { refuse: { freeAt: new Date(Date.now() + 3_600_000).toISOString(), when: "08:00" } };
+        const got = logins.find((l) => !skip.has(l.login));
+        return got ?? { refuse: { freeAt: new Date(Date.now() + 7_200_000).toISOString(), when: "09:00" } };
+      },
+      operatorRecord: async (call: { login: string; status: number; usage: unknown; tenant: string }) => {
+        records.push({ login: call.login, status: call.status, usage: call.usage, tenant: call.tenant });
+      },
+    }),
+  };
+  return { pool, records, picks };
+}
+
+async function withOperatorPool(p: ReturnType<typeof operatorPool>, fn: () => Promise<void>) {
+  const door = await import("../src/gateway-door.ts");
+  door.setGatewayLoginPoolForTests(() => p.pool as never);
+  try {
+    await fn();
+  } finally {
+    door.setGatewayLoginPoolForTests(null);
+  }
+}
+
+test("FOL-638: the operator's Claude login is the pool's pick — a used-up login is told to the pool and the call goes on the next login with room, metered once to the run", async () => {
+  const p = operatorPool([{ login: "main", token: "tok-used" }, { login: "first", token: "tok-ok" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 200, await res.clone().text());
+    await res.text();
+    assert.equal(up.seen.length, 2, "tried main, then first");
+    assert.equal(up.seen[0].headers.authorization, "Bearer tok-used");
+    assert.equal(up.seen[1].headers.authorization, "Bearer tok-ok");
+    assert.equal(up.seen[1].headers["x-api-key"], undefined);
+    assert.deepEqual(p.picks, [[], ["main"]], "the second pick skips the login just tried");
+    assert.deepEqual(p.records.map((r) => [r.login, r.status]), [["main", 429], ["first", 200]]);
+    assert.ok(p.records[1].usage, "the answered call's tokens go to the login that carried it");
+    const rows = await usage.callsOfRun("acme", "run-door");
+    assert.equal(rows.length, 1, "metered once to the run, whatever login carried it");
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("FOL-638: every login used up — foldrun's supply is said, with when it comes back, never Anthropic's 'your account's rate limit'; nothing charged", async () => {
+  const p = operatorPool([{ login: "main", token: "tok-used" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    assert.ok(Number(res.headers.get("retry-after")) >= 60);
+    const text = await res.text();
+    assert.match(text, /supply_busy/);
+    assert.match(text, /foldrun's own supply, not your plan or wallet/);
+    assert.match(text, /09:00/);
+    assert.doesNotMatch(text, /your account's rate limit/);
+    assert.equal(up.seen.length, 1);
+    const rows = await usage.callsOfRun("acme", "run-door");
+    assert.equal(rows.reduce((n, r) => n + Number((r as { costUsd?: number }).costUsd ?? 0), 0), 0, "closed at nothing");
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+  // Every login already set aside before the call: refused, nothing sent.
+  const none = operatorPool([], { refuseAll: true });
+  await withOperatorPool(none, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    assert.match(await res.text(), /back at about 08:00/);
+    assert.equal(up.seen.length, 0);
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("FOL-638: an API key as the operator's credential, or a pool that cannot pick, is sent as before", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-ok" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 200);
+    await res.text();
+    assert.equal(up.seen[0].headers["x-api-key"], "sk-ant-operator");
+    assert.equal(p.picks.length, 0, "a key is never swapped for a login");
+  }, { metered: true }));
+  const old = operatorPool([], { noPick: true });
+  await withOperatorPool(old, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 200);
+    await res.text();
+    assert.equal(up.seen[0].headers.authorization, "Bearer tok-file");
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
 });
 
 test("one door: the operator's marker at a provider's own host is refused", async () => {

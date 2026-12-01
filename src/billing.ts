@@ -345,6 +345,16 @@ export interface LoginPool {
    *  against. The gateway says it when it starts and every hour, so the
    *  logins count without a call having gone through them lately. */
   announce?(now: Date): Promise<void>;
+  /** A login for a call on the operator's own credential when that is a
+   *  Claude login (FOL-638): koder's and the runs' calls, admitted and
+   *  metered by the gateway as on the login file. The pool only picks which
+   *  login: never a paused or cooling one, nor one in `skip` (tried in this
+   *  call). Null: the pool holds no login (the login file goes, as before).
+   *  `refuse`: every login is set aside; `when` is when the first is free. */
+  operatorPick?(keyId: string, now: Date, skip?: ReadonlySet<string>): Promise<{ login: string; token: string } | { refuse: { freeAt: string | null; when: string | null } } | null>;
+  /** What such a call got back: a used-up refusal cools the login, and its
+   *  tokens count on the login's own windows, never on a plan's share. */
+  operatorRecord?(call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; keyId: string; tenant: string }, now: Date): Promise<void>;
 }
 
 /** A subscription login the gateway may send one provider's call on in

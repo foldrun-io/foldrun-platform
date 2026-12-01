@@ -1534,6 +1534,25 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // A second model's call goes on an API key or not at all: the operator's
   // own Claude login is a subscription too.
   if (opts.secondModel && operator?.kind === "login") operator = null;
+  // The operator's credential, when it is a Claude login, is the pool's to
+  // pick (FOL-638, 1 Dec 2026): it was the login file alone (`main`), so when
+  // that login's week was used up every koder call and every run was refused
+  // while another login had room. Admitted and metered below exactly as
+  // before; only the token changes. A pool that holds no login leaves the
+  // login file in place.
+  let opLogin: string | null = null;
+  const triedOpLogins = new Set<string>();
+  if (operator?.kind === "login") {
+    const pool = loginPoolFn();
+    if (pool?.operatorPick) {
+      const got = await pool.operatorPick(who.keyId, new Date()).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+      if (got && "refuse" in got) return fail(res, 503, supplyBusy(got.refuse.when), { "retry-after": retryAfterOf(got.refuse.freeAt), [UNSENT]: "1" }, "supply_busy");
+      if (got) {
+        operator = { kind: "login", value: got.token };
+        opLogin = got.login;
+      }
+    }
+  }
   // Strip SDK fingerprints and account/customer identifiers before translation
   // or login selection. Customer limits and accounting stay internal.
   const namedBody = pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens"
@@ -1946,6 +1965,34 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         continue;
       }
     }
+    // The operator's credential on a pooled login (FOL-638): a 429 tells the
+    // pool (a used-up one cools that login until its reset) and the call goes
+    // at once on another login with room — no try was billed, the same hold
+    // and body serve it. Bounded: each login once per call. When none is
+    // left and Anthropic said the login is used up, the caller is told it is
+    // foldrun's supply, with the time it comes back, never Anthropic's "your
+    // account's rate limit" (which read as the person's own).
+    if (opLogin && reply && reply.status === 429 && !isGone() && !res.destroyed) {
+      const pool = loginPoolFn();
+      triedOpLogins.add(opLogin);
+      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: 429, headers: limitHeaders(reply), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+      const next = (await pool?.operatorPick?.(who.keyId, new Date(), triedOpLogins).catch((e) => (opsError("gateway.login_pick_failed", e), null))) ?? null;
+      if (next && !("refuse" in next) && !abort.signal.aborted) {
+        await reply.body?.cancel().catch(() => {});
+        headers.authorization = `Bearer ${next.token}`;
+        opsLog("warn", "gateway.operator_login_moved", { provider, status: reply.status, count: triedOpLogins.size, tenant: who.tenant, key: who.keyId });
+        opLogin = next.login;
+        tries--;
+        continue;
+      }
+      if (/rejected/i.test(reply.headers.get("anthropic-ratelimit-unified-status") ?? "")) {
+        await reply.body?.cancel().catch(() => {});
+        await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+        clearTimeout(idle);
+        const freeAt = next && "refuse" in next ? next.refuse : null;
+        return fail(res, 503, supplyBusy(freeAt?.when ?? null), { "retry-after": retryAfterOf(freeAt?.freeAt ?? null), [UNSENT]: "1" }, "supply_busy");
+      }
+    }
     const wait = tries < policy.retries && !isGone() && !res.destroyed && !abort.signal.aborted ? retryWaitMs(reply ? reply.status : null, code, reply?.headers.get("retry-after") ?? null, tries, policy) : null;
     if (wait === null) {
       if (reply) {
@@ -2093,10 +2140,16 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // A pooled login's reply is read for its usage (a message only), and the
   // pool is told what came back — once, whatever happens to the stream.
   const ok = upstream.status >= 200 && upstream.status < 300;
-  const reader = pooled && ok && pathname === "/v1/messages" ? new UsageReader("anthropic", upstream.headers.get("content-type")) : null;
+  const reader = (pooled || opLogin) && ok && pathname === "/v1/messages" ? new UsageReader("anthropic", upstream.headers.get("content-type")) : null;
   // Read to its end; a cut one tells the pool what it used so far (FOL-589).
   let complete = false;
   const tell = async () => {
+    // The operator's call on a pooled login (FOL-638): its tokens count on
+    // that login's own windows; the call itself was metered above.
+    if (opLogin) {
+      const pool = loginPoolFn();
+      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    }
     if (!pooled) return;
     await pooled.pool
       .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
@@ -2617,6 +2670,19 @@ function drained(res: http.ServerResponse): Promise<void> {
 
 /** What a reply says about the provider's limits: the headers a login pool
  *  reads (login-pool usedUpUntil). */
+/** The refusal when every Claude login foldrun runs on is set aside
+ *  (FOL-638): foldrun's supply, said so, with when it comes back — not the
+ *  person's plan, wallet or "account's rate limit". */
+export function supplyBusy(when: string | null): string {
+  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is foldrun's own supply, not your plan or wallet: nothing was charged. Try again then, or pick a model from another provider with /model`;
+}
+/** Seconds until `freeAt` (at least 60, at most a day), for Retry-After. */
+export function retryAfterOf(freeAt: string | null, now = Date.now()): string {
+  const at = freeAt ? Date.parse(freeAt) : NaN;
+  const s = Number.isFinite(at) ? Math.ceil((at - now) / 1000) : 300;
+  return String(Math.min(86_400, Math.max(60, s)));
+}
+
 function limitHeaders(reply: Response): Record<string, string> {
   const out: Record<string, string> = {};
   reply.headers.forEach((v, k) => {
