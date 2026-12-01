@@ -58,6 +58,8 @@ data/
 /tests/billing-details.test.ts
 /tests/billing-hosted.test.ts
 /tests/billing-money.test.ts
+/tests/claude-list.ts
+/tests/tool-prices.test.ts
 /tests/ledger-billing.test.ts
 /tests/model-settle-billing.test.ts
 /tests/plans.test.ts
