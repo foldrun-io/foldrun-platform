@@ -34,6 +34,8 @@ import { assertSafeName } from "../../foldrun-core/src/store.ts";
 import { deleteSearchPod, perAccountSearchEnabled } from "./search-k8s.ts";
 import { deleteBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
 import { deleteAccountBrowsePods } from "./browse-service.ts";
+import { accountSegment } from "./account-pod.ts";
+import { deleteAccountCodePods } from "./code-pods.ts";
 import { deleteTenantDeliveries } from "./webhook-deliveries.ts";
 import { deleteTenantPreferences } from "./email-preferences.ts";
 import { deleteTenantFlags } from "./flags.ts";
@@ -96,6 +98,10 @@ export async function deleteTenant(
   if (perAccountSearchEnabled()) await deleteSearchPod(tenant).catch(() => {});
   if (perAccountBrowserEnabled()) await deleteBrowserPod(tenant).catch(() => {});
   if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await deleteAccountBrowsePods(tenant).catch(() => {});
+  if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
+    const seg = accountSegment(tenant);
+    if (seg) await deleteAccountCodePods(seg).catch((err) => opsError("tenant_delete.code_pods_failed", err, { tenant }));
+  }
 
   // The folders it sent for agents to work on (snapshots.ts): outside its
   // `t/` prefix and not sealed with its key, so removed by name — and FIRST,
@@ -142,10 +148,29 @@ export async function deleteTenant(
       // whether the account is still there (FOL-490).
       report.keysRevoked = await revokeTenantKeysDb(tenant, t);
 
+      // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
+      // cancelled here (free before its start; one running is stopped, charged its seconds as any cut call), and one
+      // after it finds its key revoked and is refused (queueCodeJob). What it ran and printed goes; the rows stay for
+      // their holds' settlement, as the ledger does.
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
+      await t.execute(sql`
+        UPDATE code_jobs SET cancel_requested = true,
+          state = CASE WHEN state IN ('holding', 'queued') THEN 'cancelled' ELSE state END,
+          charge_usd = CASE WHEN state IN ('holding', 'queued') THEN 0 ELSE charge_usd END,
+          error = CASE WHEN state IN ('holding', 'queued') THEN 'cancelled: the account was deleted before the command began' ELSE error END,
+          finished_at = CASE WHEN state IN ('holding', 'queued') THEN now() ELSE finished_at END,
+          input = '{"command":""}'::jsonb, result = NULL
+        WHERE tenant = ${tenant}`);
+
       const people = await deleteTenantPeopleDb(tenant, t);
       report.peopleRemoved = people.removed;
       report.peopleMoved = people.moved;
     });
+
+    if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
+      const seg = accountSegment(tenant);
+      if (seg) await deleteAccountCodePods(seg).catch((err) => opsError("tenant_delete.code_pods_failed", err, { tenant }));
+    }
 
     // The platform's records about the account: its flows' cursors, the
     // notices sent, the links it minted, what the operator set. The audit

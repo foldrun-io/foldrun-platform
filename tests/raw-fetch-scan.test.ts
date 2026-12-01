@@ -24,6 +24,7 @@ const SRC = path.join(import.meta.dirname, "..", "src");
 const RAW = /(^|[^.\w$])(fetch|undiciFetch)\(|\bhttps?\.(request|get)\(/g;
 
 const ALLOWED: Record<string, { count: number; why: string }> = {
+  "code-jobs.ts": { count: 1, why: "postCodeCall: the one call to a code job's own pod, at the address the worker's kubectl wait gave it (FOL-303), never a tenant's URL" },
   "ssrf.ts": { count: 4, why: "the guard itself: one hop on its public-only (or client-certificate) dispatcher, plain fetch only when FOLDRUN_EGRESS_ALLOW_PRIVATE=1, and upgradePublic — a WebSocket handshake on the same lookup guard" },
   "gallery.ts": { count: 26, why: "the gallery's web tools, as text: scripts written into a workspace and run inside a step's sandbox (the 23rd is browse-remote.mjs's call to its own door on the egress proxy); the 24th is the docs tool's call to Context7, also in the sandbox; the 25th is prose in the cloudhost-deploy skill (`fetch(request, env, ctx)` handlers); the 26th is browse.mjs's live session reading its own Chrome's tab list (/json/list on 127.0.0.1, the DevTools address it wrote into live.json itself)" },
   "search-door.ts": { count: 1, why: "the account's own search pod, an in-cluster address the door computes from the lease's tenant (search-k8s.ts searchUrl) — nothing of the caller's names it; no redirect is followed" },

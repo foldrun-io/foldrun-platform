@@ -94,6 +94,13 @@ export const FLAGS = [
     default: false,
     beta: true,
   },
+  {
+    name: "code-run",
+    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. Off until the account is in the beta or the operator turns it on (owner, 1 Dec 2026: D10).",
+    owner: "platform",
+    default: false,
+    beta: true,
+  },
 ] as const satisfies readonly FlagDef[];
 
 export type FlagName = (typeof FLAGS)[number]["name"];

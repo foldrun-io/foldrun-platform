@@ -1,0 +1,441 @@
+// code_run (FOL-303; owner, 1 Dec 2026: D1–D12): the pod's program, the
+// pod and its network policy, the room a job takes, and the hold-then-settle
+// money path — each guard with a test that fails without it.
+//
+//   node --test tests/code-run.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
+
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-code-run-"));
+delete process.env.FOLDRUN_DATABASE_URL;
+
+const cj = await import("../src/code-jobs.ts");
+const pods = await import("../src/code-pods.ts");
+const room = await import("../src/code-room.ts");
+const podRoom = await import("../src/pod-room.ts");
+const svc = await import("../src/code-service.mjs");
+const st = await import("../src/server-tools.ts");
+const { RUN_LABEL } = await import("../../foldrun-core/src/run-container.ts");
+
+const line = (o: object) => JSON.stringify(o);
+const b64 = (s: string) => Buffer.from(s).toString("base64");
+const RATES = { usdPerCoreSec: 0.06 / 3600, usdPerGibSec: 0.02 / 3600, version: 7 };
+const SMALL = { name: "small" as const, vcpu: 1, memGiB: 1, diskGiB: 2 };
+
+// ---------------------------------------------------------------- input
+
+test("input: a bash command within 64 KB; size small|large|heavy; timeout 1..900 — nothing else", () => {
+  const ok = cj.checkCodeInput({ command: "echo hi" }, { size: "large", timeout_s: 30 });
+  assert.ok("input" in ok);
+  assert.deepEqual(ok.options, { size: "large", timeout_s: 30 });
+  const d = cj.checkCodeInput({ command: "echo hi" });
+  assert.ok("input" in d && d.options.size === "small" && d.options.timeout_s === 300);
+  for (const [i, o] of [
+    [{}, {}], [{ command: "" }, {}], [{ command: "x", env: { A: "1" } }, {}], [{ command: "a\0b" }, {}], [{ command: "x".repeat(64 * 1024 + 1) }, {}],
+    [{ command: "x" }, { size: "huge" }], [{ command: "x" }, { timeout_s: 901 }], [{ command: "x" }, { timeout_s: 1.5 }], [{ command: "x" }, { network: true }],
+  ] as [unknown, unknown][]) assert.ok("error" in cj.checkCodeInput(i, o), JSON.stringify([i, o]));
+});
+
+// ---------------------------------------------------------------- money
+
+test("price: the size given × the seconds it ran at the compute prices — started seconds, at least one", () => {
+  assert.equal(cj.chargedSeconds(0.2), 1);
+  assert.equal(cj.chargedSeconds(3.0), 3);
+  assert.equal(cj.chargedSeconds(3.01), 4);
+  // 1 vCPU + 1 GiB for an hour at the locked prices: $0.06 + $0.02.
+  assert.equal(cj.codeCost(3600, SMALL, RATES), 0.08);
+  // The hold is the whole timeout.
+  assert.equal(cj.codeHoldUsd({ size: "small", timeout_s: 1800 / 2 }, SMALL, RATES), cj.codeCost(900, SMALL, RATES));
+});
+
+const JOB = { size: SMALL, rates: RATES, options: { size: "small" as const, timeout_s: 5 } };
+const at = (lines: string[], secs: number | null) => ({ lines, startAt: secs === null ? null : 1000, endAt: secs === null ? null : 1000 + secs * 1000 });
+
+test("the result is read from the pod's stream on the WORKER's clock: the pod's own count is never what is charged", () => {
+  // The pod says 0.1 s; the worker saw 2.4 s: 3 s are charged.
+  const r = cj.readCodeStream(at([line({ t: "start" }), line({ t: "out", d: b64("4\n") }), line({ t: "exit", code: 0, signal: null, timed_out: false, secs: 0.1, out_bytes: 2, err_bytes: 0 })], 2.4), JOB);
+  assert.ok("result" in r);
+  assert.equal(r.result.stdout, "4\n");
+  assert.equal(r.result.seconds, 3);
+  assert.equal(r.result.cost_usd, cj.codeCost(3, SMALL, RATES));
+  for (const [lines, why] of [[[line({ t: "refused" })], "refused"], [[line({ t: "not_started", why: "spawn_failed" })], "spawn failed"], [[], "lost before start"]] as const) {
+    const x = cj.readCodeStream(at([...lines], null), JOB);
+    assert.ok("error" in x, why);
+  }
+  // Cut after the start (the command stopped the pod's program): charged the seconds the worker saw, marked cut.
+  const cut = cj.readCodeStream(at([line({ t: "start" }), line({ t: "out", d: b64("x") })], 3.5), JOB);
+  assert.ok("result" in cut && cut.cut && cut.result.seconds === 4 && cut.result.cut === true);
+  // Never past the timeout, and the result's price is the charge.
+  const over = cj.readCodeStream(at([line({ t: "start" }), line({ t: "exit", code: null, signal: "SIGKILL", timed_out: true, secs: 5, out_bytes: 0, err_bytes: 0 })], 5.8), JOB);
+  assert.ok("result" in over && over.result.timed_out && over.result.seconds === 5 && over.result.cost_usd === cj.codeCost(5, SMALL, RATES));
+  // A NUL the program printed is kept as U+FFFD (jsonb holds no NUL).
+  const nul = cj.readCodeStream(at([line({ t: "start" }), line({ t: "out", d: b64("a\u0000b") }), line({ t: "exit", code: 0, secs: 1, out_bytes: 3, err_bytes: 0 })], 1), JOB);
+  assert.ok("result" in nul && nul.result.stdout === "a\uFFFDb");
+});
+
+function fakeDeps(over: Partial<import("../src/code-jobs.ts").CodeJobDeps> = {}) {
+  const settled: [string, number][] = [];
+  const deleted: string[] = [];
+  const calls: unknown[] = [];
+  const deps: import("../src/code-jobs.ts").CodeJobDeps = {
+    room: async () => ({ ok: true }),
+    ensurePod: async ({ job }) => ({ pod: `pod-${job.id}`, ip: "10.0.0.9" }),
+    deletePod: async (p) => void deleted.push(p),
+    call: async (o) => {
+      calls.push(o.body);
+      o.onStart?.();
+      return at([line({ t: "start" }), line({ t: "out", d: b64("ok") }), line({ t: "exit", code: 0, signal: null, timed_out: false, secs: 1.5, out_bytes: 2, err_bytes: 0 })], 1.5);
+    },
+    settle: async (id, usd) => void settled.push([id, usd]),
+    touch: async () => {},
+    ...over,
+  };
+  return { deps, settled, deleted, calls };
+}
+
+async function queued(id: string, holdId: string | null = `hold-${id}`, timeout = 60) {
+  return cj.queueCodeJob({ id, tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "echo ok" }, options: { size: "small", timeout_s: timeout }, size: SMALL, rates: RATES, holdId });
+}
+
+test("hold then settle: the worker settles the hold once, at the seconds the command ran, never above the hold", async () => {
+  cj.resetCodeJobsForTests();
+  const j = await queued("cj_a");
+  const f = fakeDeps();
+  await cj.drainCodeJobs(f.deps);
+  await new Promise((r) => setTimeout(r, 50));
+  const done = await cj.getCodeJob("cj_a");
+  assert.equal(done?.state, "done");
+  assert.equal(done?.chargeUsd, cj.codeCost(2, SMALL, RATES));
+  assert.deepEqual(f.settled, [["hold-cj_a", cj.codeCost(2, SMALL, RATES)]]);
+  assert.equal(f.calls.length, 1, "one call, never two");
+  assert.deepEqual(f.deleted, [`pod-${j.id}`]);
+  assert.equal(done?.input.command, "", "the input is dropped when the job ends (D12)");
+  // A pod clock past the timeout is still charged no more than the hold.
+  cj.resetCodeJobsForTests();
+  await queued("cj_b", "hold-b", 5);
+  const g = fakeDeps({ call: async () => at([line({ t: "start" }), line({ t: "exit", code: 0, signal: null, timed_out: true, secs: 9, out_bytes: 0, err_bytes: 0 })], 9) });
+  await cj.drainCodeJobs(g.deps);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(g.settled, [["hold-b", cj.codeCost(5, SMALL, RATES)]]);
+});
+
+test("free: no pod, a call the sandbox refused, a command that never spawned, a call lost before its start — each settled at zero", async () => {
+  for (const [name, over, state] of [
+    ["no pod", { ensurePod: async () => ({ error: "x", reason: "never_ready" }) }, "failed"],
+    ["refused", { call: async () => at([line({ t: "refused" })], null) }, "failed"],
+    ["not started", { call: async () => at([line({ t: "not_started", why: "spawn_failed" })], null) }, "failed"],
+    ["lost before start", { call: async () => at([], null) }, "unknown"],
+    ["threw", { call: async () => { throw new Error("reset"); } }, "unknown"],
+  ] as const) {
+    cj.resetCodeJobsForTests();
+    await queued("cj_f");
+    const f = fakeDeps(over as Partial<import("../src/code-jobs.ts").CodeJobDeps>);
+    await cj.drainCodeJobs(f.deps);
+    await new Promise((r) => setTimeout(r, 50));
+    const j = await cj.getCodeJob("cj_f");
+    assert.equal(j?.state, state, name);
+    assert.equal(j?.chargeUsd, 0, name);
+    assert.deepEqual(f.settled, [["hold-cj_f", 0]], name);
+  }
+});
+
+test("no room: the job waits in the queue, then fails free at its start deadline; a size that never fits fails free at once", async () => {
+  cj.resetCodeJobsForTests();
+  const j = await queued("cj_r");
+  const f = fakeDeps({ room: async () => ({ wait: "full" }) });
+  await cj.drainCodeJobs(f.deps);
+  assert.equal((await cj.getCodeJob("cj_r"))?.state, "queued");
+  assert.equal(f.calls.length, 0);
+  // Past the start deadline.
+  const raw = (await cj.getCodeJob("cj_r"))!;
+  void raw;
+  const late = Date.now() + 200_000;
+  const orig = Date.now;
+  Date.now = () => late;
+  try {
+    await cj.drainCodeJobs(f.deps);
+  } finally {
+    Date.now = orig;
+  }
+  const after = await cj.getCodeJob("cj_r");
+  assert.equal(after?.state, "failed");
+  assert.equal(after?.chargeUsd, 0);
+  await cj.sweepCodeJobs(f.deps.settle);
+  assert.deepEqual(f.settled, [[`hold-${j.id}`, 0]]);
+  cj.resetCodeJobsForTests();
+  await queued("cj_n");
+  const g = fakeDeps({ room: async () => ({ never: "too big" }) });
+  await cj.drainCodeJobs(g.deps);
+  assert.match((await cj.getCodeJob("cj_n"))?.error ?? "", /^too_large/);
+});
+
+test("the sweep settles what a worker did not: a final row's hold at its charge; a lost live job ends free", async () => {
+  cj.resetCodeJobsForTests();
+  await queued("cj_s");
+  const settled: [string, number][] = [];
+  // A live job past its deadline (its worker died): failed, free, settled at zero.
+  const far = Date.now() + 2 * 3600_000;
+  await cj.sweepCodeJobs(async (id, usd) => void settled.push([id, usd]), far);
+  const j = await cj.getCodeJob("cj_s");
+  assert.equal(j?.state, "failed");
+  assert.deepEqual(settled, [["hold-cj_s", 0]]);
+  // Settled once: a second sweep settles nothing more.
+  await cj.sweepCodeJobs(async (id, usd) => void settled.push([id, usd]), far);
+  assert.equal(settled.length, 1);
+});
+
+test("limits: one live call per key, two per account (D8); a key's Idempotency-Key is one call", async () => {
+  cj.resetCodeJobsForTests();
+  await queued("cj_1");
+  await assert.rejects(queued("cj_2"), /already running/);
+  await cj.queueCodeJob({ id: "cj_3", tenant: "acme", keyId: "k2", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 5 }, size: SMALL, rates: RATES, holdId: null });
+  await assert.rejects(cj.queueCodeJob({ id: "cj_4", tenant: "acme", keyId: "k3", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 5 }, size: SMALL, rates: RATES, holdId: null }), /already running/);
+  cj.resetCodeJobsForTests();
+  await cj.queueCodeJob({ id: "cj_5", tenant: "acme", keyId: "k1", customer: null, invocation: "code|k1||abc", input: { command: "x" }, options: { size: "small", timeout_s: 5 }, size: SMALL, rates: RATES, holdId: null });
+  cj.resetCodeJobsForTests();
+});
+
+test("a cut-off turn cancels a call not begun (free)", async () => {
+  cj.resetCodeJobsForTests();
+  await queued("cj_c");
+  await cj.cancelCodeJob("cj_c");
+  const j = await cj.getCodeJob("cj_c");
+  assert.equal(j?.state, "cancelled");
+  assert.equal(j?.chargeUsd, 0);
+  cj.resetCodeJobsForTests();
+});
+
+// ---------------------------------------------------------------- the room
+
+const pod = (labels: Record<string, string>, cpu = "1", mem = "1Gi") => ({ metadata: { labels }, status: { phase: "Running" }, spec: { containers: [{ resources: { requests: { cpu, memory: mem }, limits: { cpu, memory: mem } } }] } });
+const LIMITS = { budgetGiB: 0, accountPods: 0, nodeGiB: 0, accountGiB: 2, accountVcpu: 2, accountDiskGiB: 0 };
+
+test("room: a code job counts the account's run pods, and code jobs admitted but not yet listed (shared reservation)", () => {
+  const runPod = pod({ [RUN_LABEL]: "run-1", "foldrun.io/account": "acme" });
+  assert.deepEqual(room.codeRoomFrom([runPod], "acme", { gib: 0, cpu: 0, disk: 0, count: 0 }, SMALL, LIMITS), { ok: true });
+  // Another worker just admitted one (its pod not made yet): this one waits.
+  const r = room.codeRoomFrom([runPod], "acme", { gib: 1, cpu: 1, disk: 2, count: 1 }, SMALL, LIMITS);
+  assert.ok("wait" in r, JSON.stringify(r));
+  assert.ok("never" in room.codeRoomFrom([], "acme", { gib: 0, cpu: 0, disk: 0, count: 0 }, { ...SMALL, vcpu: 3 }, { ...LIMITS, stepVcpu: 2 }));
+});
+
+test("room: a code pod carries the run and account labels, so a flow's step counts it as it counts a run pod", () => {
+  const m = pods.codePodManifest({ token: "t".repeat(32), seg: "acme", job: "cj_x", size: SMALL, configMap: "cm", deadlineSec: 100, timeoutMaxS: 60 }) as { metadata: { labels: Record<string, string> } };
+  const counted = podRoom.roomTaken([{ ...pod({}), metadata: m.metadata }] as never, "acme");
+  assert.equal(counted.accountPods, 1);
+  assert.equal(counted.accountCpu, 1);
+});
+
+test("room: a flow's step adds what code jobs reserved before their pods show (admitPod reserved)", async () => {
+  const opts = { account: "acme", needGiB: 1, needCpu: 1, limits: LIMITS, emit: () => {}, listPods: async () => [pod({ [RUN_LABEL]: "run-1", "foldrun.io/account": "acme" })] as never, mayDefer: () => true };
+  const free = await podRoom.admitPod(opts);
+  assert.ok("release" in free);
+  free.release();
+  const held = await podRoom.admitPod({ ...opts, reserved: async () => ({ gib: 1, cpu: 1, disk: 0, count: 1 }) });
+  assert.ok("deferred" in held, JSON.stringify(held));
+  // Unreadable reservations: the step waits, never starts blind.
+  const unread = await podRoom.admitPod({ ...opts, reserved: async () => { throw new Error("db down"); } });
+  assert.ok("deferred" in unread);
+});
+
+test("room: a step's room is decided once more under the shared lock (commit): a reservation another worker made there holds it back; with room the pod is reserved, and a failed create drops it", async () => {
+  const opts = { account: "acme", needGiB: 1, needCpu: 1, limits: LIMITS, emit: () => {}, listPods: async () => [pod({ [RUN_LABEL]: "run-1", "foldrun.io/account": "acme" })] as never, mayDefer: () => true };
+  const full = await podRoom.admitPod({ ...opts, commit: async (_p, blocked) => {
+    const why = blocked({ gib: 1, cpu: 1, disk: 0, count: 1 });
+    return why ? { wait: why } : { release: async () => {} };
+  } });
+  assert.ok("deferred" in full, JSON.stringify(full));
+  const drops: boolean[] = [];
+  const ok = await podRoom.admitPod({ ...opts, commit: async (_p, blocked) => (blocked({ gib: 0, cpu: 0, disk: 0, count: 0 }) ? { wait: "x" } : { release: async (c) => void drops.push(c) }) });
+  assert.ok("release" in ok);
+  ok.release(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(drops, [false]);
+  const broken = await podRoom.admitPod({ ...opts, commit: async () => { throw new Error("db down"); } });
+  assert.ok("deferred" in broken, "an unreadable reservation: the step waits");
+});
+
+// ---------------------------------------------------------------- the pod
+
+test("pod: gVisor is required — no runtime class, no pod", () => {
+  assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img" } as NodeJS.ProcessEnv), "no_gvisor");
+  assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img", FOLDRUN_RUNNER_RUNTIME: "gvisor" } as NodeJS.ProcessEnv), null);
+  assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUNNER_RUNTIME: "gvisor", FOLDRUN_RUNNER_SLIM_IMAGE: "img" } as NodeJS.ProcessEnv), "no_cluster");
+});
+
+test("pod: not root, no capabilities, read-only root, no token or service links, bounded life, requests = limits", () => {
+  process.env.FOLDRUN_RUNNER_RUNTIME = "gvisor";
+  try {
+    const m = pods.codePodManifest({ token: "t".repeat(32), seg: "acme", job: "cj_x", size: SMALL, configMap: "cm", deadlineSec: 100, timeoutMaxS: 60 }) as any;
+    assert.equal(m.spec.runtimeClassName, "gvisor");
+    assert.equal(m.spec.automountServiceAccountToken, false);
+    assert.equal(m.spec.enableServiceLinks, false);
+    assert.equal(m.spec.activeDeadlineSeconds, 100);
+    assert.equal(m.spec.securityContext.runAsNonRoot, true);
+    assert.equal(m.spec.dnsPolicy, "None");
+    const c = m.spec.containers[0];
+    assert.deepEqual(c.securityContext.capabilities.drop, ["ALL"]);
+    assert.equal(c.securityContext.readOnlyRootFilesystem, true);
+    assert.equal(c.securityContext.allowPrivilegeEscalation, false);
+    assert.deepEqual(c.resources.requests, c.resources.limits);
+    assert.match(c.command.join(" "), /ulimit -u \d+/);
+    assert.ok(!JSON.stringify(c.env).includes("t".repeat(32)), "the token itself is never in the pod: only its hash");
+    assert.ok(!c.env.some((e: { name: string }) => /PROXY|TOKEN$|SECRET|KEY/.test(e.name)), JSON.stringify(c.env));
+    assert.ok(m.spec.volumes.every((v: Record<string, unknown>) => !("hostPath" in v) && !("secret" in v)));
+  } finally {
+    delete process.env.FOLDRUN_RUNNER_RUNTIME;
+  }
+});
+
+test("network policy: nothing out at all (no DNS, no cluster service, no metadata), in only from the worker on the service port", () => {
+  const p = pods.codePolicyManifest() as any;
+  assert.deepEqual(p.spec.policyTypes, ["Ingress", "Egress"]);
+  assert.deepEqual(p.spec.egress, []);
+  assert.equal(p.spec.ingress.length, 1);
+  assert.deepEqual(p.spec.ingress[0].ports, [{ protocol: "TCP", port: pods.CODE_PORT }]);
+  assert.deepEqual(p.spec.ingress[0].from[0].podSelector, { matchLabels: { app: "foldrun-worker" } });
+  assert.deepEqual(p.spec.podSelector, { matchLabels: { app: pods.CODE_APP } });
+});
+
+// ---------------------------------------------------------------- the pod's program
+
+async function service(opts: Record<string, unknown> = {}) {
+  svc.resetCodeServiceForTests();
+  const token = crypto.randomBytes(24).toString("base64url");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "code-svc-"));
+  const s = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(token).digest("hex"), work, ...opts })) as http.Server;
+  const port = (s.address() as { port: number }).port;
+  const post = (body: unknown, tok = token) => cj.postCodeCall({ host: "127.0.0.1", port }, tok, body, new AbortController().signal);
+  const SVC = { size: SMALL, rates: RATES, options: { size: "small" as const, timeout_s: 5 } };
+  void SVC;
+  return { s, post, token };
+}
+
+test("service: only the worker's token is served, and only one call", async () => {
+  const { s, post } = await service();
+  try {
+    assert.deepEqual((await post({ command: "echo x", timeout_s: 5 }, "w".repeat(32))).lines, [line({ t: "refused" })]);
+    const first = await post({ command: "echo hi", timeout_s: 5 });
+    const r = cj.readCodeStream(first, JOB);
+    assert.ok("result" in r && r.result.stdout === "hi\n" && r.result.exit_code === 0, JSON.stringify(r));
+    assert.deepEqual((await post({ command: "echo again", timeout_s: 5 })).lines, [line({ t: "refused" })], "a pod answers one call");
+  } finally {
+    s.close();
+  }
+});
+
+test("service: the command sees no proxy, token or platform variable; its time limit kills its whole process group", async () => {
+  process.env.HTTPS_PROXY = "http://proxy:8090";
+  process.env.FOLDRUN_SECRET_THING = "s3cret";
+  const { s, post } = await service();
+  try {
+    const r = cj.readCodeStream(await post({ command: "env; (sleep 30 &); sleep 30", timeout_s: 1 }), JOB);
+    assert.ok("result" in r);
+    assert.ok(!/PROXY|FOLDRUN|s3cret/.test(r.result.stdout), r.result.stdout);
+    assert.equal(r.result.timed_out, true);
+    assert.ok(r.result.seconds <= 3, String(r.result.seconds));
+  } finally {
+    s.close();
+    delete process.env.HTTPS_PROXY;
+    delete process.env.FOLDRUN_SECRET_THING;
+  }
+});
+
+test("service: each stream is kept to its cap and counted past it", async () => {
+  const { s, post } = await service({ streamMax: 1000 });
+  try {
+    const r = cj.readCodeStream(await post({ command: "head -c 5000 /dev/zero | tr '\\0' a", timeout_s: 5 }), JOB);
+    assert.ok("result" in r);
+    assert.equal(r.result.stdout.length, 1000);
+    assert.equal(r.result.stdout_bytes, 5000);
+  } finally {
+    s.close();
+  }
+});
+
+// ---------------------------------------------------------------- the server tool
+
+test("server tool: code_run_20261201 is offered as code_run, one paid run a turn by default, max_uses at most 10, no domain lists", () => {
+  const cfg = st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run" }] } as never);
+  assert.equal(cfg?.[0]?.kind, "code");
+  assert.equal(st.CODE_DEFAULT_USES, 1);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run", max_uses: 11 }] } as never), /at most 10/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run", allowed_domains: ["a.com"] }] } as never), /no domain lists/);
+  assert.ok(st.advertisedServerToolTypes().includes("code_run_20261201"));
+});
+
+test("an Idempotency-Key's fingerprint is over what the caller asked: the console's default moving never turns a retry into a 422", () => {
+  const prev = process.env.FOLDRUN_CODE_TIMEOUT_S;
+  try {
+    process.env.FOLDRUN_CODE_TIMEOUT_S = "300";
+    const a = cj.checkCodeInput({ command: "echo hi" });
+    process.env.FOLDRUN_CODE_TIMEOUT_S = "120";
+    const b = cj.checkCodeInput({ command: "echo hi" });
+    assert.ok("asked" in a && "asked" in b);
+    assert.deepEqual(a.asked, {});
+    assert.equal(cj.codeFingerprint(a.input, a.asked), cj.codeFingerprint(b.input, b.asked));
+    const c = cj.checkCodeInput({ command: "echo hi" }, { timeout_s: 60 });
+    assert.ok("asked" in c && c.asked.timeout_s === 60);
+    assert.notEqual(cj.codeFingerprint(c.input, c.asked), cj.codeFingerprint(a.input, a.asked));
+  } finally {
+    if (prev === undefined) delete process.env.FOLDRUN_CODE_TIMEOUT_S;
+    else process.env.FOLDRUN_CODE_TIMEOUT_S = prev;
+  }
+});
+
+test("disk is priced where the console prices it, and free where it does not", () => {
+  assert.equal(cj.codeCost(10, SMALL, RATES), cj.codeCost(10, SMALL, { ...RATES, usdPerDiskGibSec: 0 }));
+  assert.ok(cj.codeCost(3600, SMALL, { ...RATES, usdPerDiskGibSec: 0.1 / (30 * 24 * 3600) }) > cj.codeCost(3600, SMALL, RATES));
+});
+
+test("the worker holds the START deadline until the command is seen to start: a call that never starts is cut there, free", async () => {
+  cj.resetCodeJobsForTests();
+  const was = cj.CODE_LIMITS.startMs;
+  (cj.CODE_LIMITS as { startMs: number }).startMs = 300; // its start deadline brought close
+  const j = await queued("cj_sd", "hold-sd", 60);
+  (cj.CODE_LIMITS as { startMs: number }).startMs = was;
+  const f = fakeDeps({
+    call: (o) => new Promise((resolve) => o.signal.addEventListener("abort", () => resolve({ lines: [], startAt: null, endAt: null }), { once: true })),
+  });
+  const t0 = Date.now();
+  await cj.drainCodeJobs(f.deps);
+  for (let i = 0; i < 40 && !["unknown", "failed"].includes((await cj.getCodeJob(j.id))!.state); i++) await new Promise((r) => setTimeout(r, 50));
+  const done = await cj.getCodeJob(j.id);
+  assert.ok(["unknown", "failed"].includes(done!.state), done!.state);
+  assert.equal(done!.chargeUsd, 0);
+  assert.ok(Date.now() - t0 < 3000, "cut at the start deadline, not the job's whole deadline");
+  assert.equal(f.deleted.length, 1, "its pod deleted");
+});
+
+test("a confirmed result whose first write fails is written again as it was: never replaced by a free unknown", async () => {
+  cj.resetCodeJobsForTests();
+  const j = await queued("cj_fw", "hold-fw", 60);
+  const f = fakeDeps();
+  cj.failNextFinishForTests(1);
+  await cj.drainCodeJobs(f.deps);
+  for (let i = 0; i < 40 && (await cj.getCodeJob(j.id))!.state !== "done"; i++) await new Promise((r) => setTimeout(r, 50));
+  const done = await cj.getCodeJob(j.id);
+  assert.equal(done!.state, "done");
+  assert.equal(done!.chargeUsd, cj.codeCost(2, SMALL, RATES));
+});
+
+test("a split hold settles plan first: the plan's hold up to what it held, the rest on the wallet's; under it, all on the plan's", async () => {
+  assert.deepEqual(cj.splitCharge(0.07, { hold2Id: "w", holdUsd: 0.04 }), { first: 0.04, second: 0.03 });
+  assert.deepEqual(cj.splitCharge(0.01, { hold2Id: "w", holdUsd: 0.04 }), { first: 0.01, second: 0 });
+  assert.deepEqual(cj.splitCharge(0.07, { hold2Id: null, holdUsd: null }), { first: 0.07, second: 0 });
+  cj.resetCodeJobsForTests();
+  const c = await cj.queueCodeJob({ id: "cj_sp", tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "echo ok" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: null });
+  const on = await cj.activateCodeJob(c.id, "plan-h", { hold2Id: "wallet-h", holdUsd: 0.000001 });
+  assert.equal(on?.hold2Id, "wallet-h");
+  const f = fakeDeps();
+  await cj.drainCodeJobs(f.deps);
+  for (let i = 0; i < 40 && f.settled.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  const charge = cj.codeCost(2, SMALL, RATES);
+  assert.deepEqual(f.settled, [["plan-h", 0.000001], ["wallet-h", Math.round((charge - 0.000001) * 1e6) / 1e6]]);
+});

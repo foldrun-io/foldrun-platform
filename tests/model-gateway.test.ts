@@ -888,7 +888,7 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
@@ -905,6 +905,7 @@ async function atBalance<T>(opts: { balance: number | null; price?: (provider: s
       opts.locks?.push(tenant);
       return fn();
     },
+    planRoom: async () => opts.planRoom ?? null,
   });
   try {
     return await body();
@@ -1511,4 +1512,45 @@ test("a two-card model is held on the first card only when the body cannot hold 
     const doc = await held({ messages: [{ role: "user", content: [{ type: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" } }] }] });
     assert.ok(doc >= (1000 * 2.5) / 1e6, `a document can be any length: the dearer card (${doc})`);
   });
+});
+
+test("code_run's hold splits at the end of the plan's credit (D10): what the plan has left on the plan, the rest on the wallet, each its own row; refused on the wallet, the plan's part is released", async () => {
+  const day = new Date().toISOString().slice(0, 10);
+  const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:code_run");
+  const who = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+  // The plan has 4¢ left; the hold is 10¢: the plan covers the first part, the wallet (it stands) the rest.
+  await atBalance({ balance: 10, planRoom: 0.04, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
+    const h = await gw.holdCodeCall(who, "anthropic", 0.1, 3);
+    assert.ok(h.ok && h.split, JSON.stringify(h));
+    assert.equal(h.split.holdUsd, 0.04);
+    const got = await rows();
+    const plan = got.find((r) => r.id === h.holdId)!;
+    const wallet = got.find((r) => r.id === h.split!.hold2Id)!;
+    assert.equal(plan.costUsd, 0.04, "an open row holds its estimate");
+    assert.equal(plan.covered, true);
+    assert.equal(wallet.costUsd, 0.06);
+    assert.notEqual(wallet.covered, true);
+    assert.equal(plan.priceVersion, 3, "the price snapshot's version is on the row");
+    await h.release();
+  });
+  usage.resetModelUsageForTests();
+  // The plan's part held, the wallet's refused (pay as you go off): the call is refused and the plan's part released.
+  await atBalance({ balance: 10, planRoom: 0.04, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "refused", message: "used" }, { kind: "refused", message: "used" }] }, async () => {
+    const h = await gw.holdCodeCall(who, "anthropic", 0.1);
+    assert.equal(h.ok, false);
+    const got = await rows();
+    assert.equal(got.length, 1);
+    assert.equal(got[0]!.status, "closed");
+    assert.equal(got[0]!.costUsd, 0, "released at nothing");
+  });
+  usage.resetModelUsageForTests();
+  // Room for all of it, or none: one hold, as before.
+  for (const planRoom of [0.5, 0, null]) {
+    await atBalance({ balance: 10, planRoom, cover: planRoom ? { kind: "covered" } : null }, async () => {
+      const h = await gw.holdCodeCall(who, "anthropic", 0.1);
+      assert.ok(h.ok && !h.split, `room ${planRoom}`);
+      await h.release();
+    });
+    usage.resetModelUsageForTests();
+  }
 });

@@ -539,5 +539,16 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     async docs(input, ctx) {
       return readDocs(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },
+    // code_run (FOL-303): one code job, held at its worst case on the round's
+    // payer (gateway-door.ts pricedRunners hands it in) and charged by what
+    // the worker writes down. No Idempotency-Key: a resent /v1/messages runs
+    // the model again, and its calls are new ones (as browse). Its size is
+    // small and its timeout the console's default; POST /v1/code takes both.
+    // A turn cut off cancels a call that has not started (free); one that has
+    // runs out its own time limit and is charged (D5).
+    async code(input, ctx) {
+      const { runCodeTool } = await import("./code-run.ts");
+      return runCodeTool({ tenant, keyId, input, payer: ctx.payer ?? null, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    },
   };
 }

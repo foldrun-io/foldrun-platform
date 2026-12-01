@@ -117,6 +117,8 @@ export interface GatewayDeps {
   plainHttp(): boolean;
   /** A plan's cover for a run's calls (billing().planCover), or null. */
   planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
+  /** What the plan has left for a foldrun tool, in dollars (billing().planRoomUsd); null: no plan or no limit. */
+  planRoom(tenant: string, provider: string): Promise<number | null>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
    *  across every copy of the gateway): the plan's room is read again and
    *  the call held in one step (Codex review, 20 Nov 2026). */
@@ -200,6 +202,7 @@ const realDeps: GatewayDeps = {
   host: (provider) => SUPPLY_PROVIDERS[provider].host,
   plainHttp: () => false,
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
+  planRoom: async (tenant, provider) => (await billing().planRoomUsd?.(tenant, provider)) ?? null,
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
   entitlement: (tenant) => entitlementOf(tenant),
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
@@ -1153,6 +1156,73 @@ export async function holdToolCall(
 }
 
 /**
+ * code_run (FOL-303; owner, 1 Dec 2026: D10): hold the most a code call can
+ * cost — its size × its whole timeout at the compute prices in force — under
+ * every rule a model call meets (admitCall's fixed-price mode: the plan's
+ * credit, else the wallet). The hold's id goes on the code job; the worker
+ * settles it at what the command ran (code-jobs.ts settleCodeJob), never
+ * more. `release` closes it at zero, for a call that is refused before it
+ * is queued. Billing off: no hold, nothing charged.
+ */
+export type CodeHold =
+  | { ok: true; holdId: string | null; release: () => Promise<void>; split?: { hold2Id: string; holdUsd: number } }
+  | { ok: false; message: string; status?: number };
+
+/** code_run's hold (FOL-303): the worst case (size × whole timeout) under every
+ *  rule a tool call meets. Where the plan has some room but not all of it,
+ *  the hold is SPLIT (D10, owner 1 Dec 2026): what the plan has left on the
+ *  plan, the rest on the wallet, each admitted under the plan lock as any call
+ *  is (a second call at once sees the first's part). The wallet's part needs
+ *  the account's pay-as-you-go switch like any call past the plan; refused,
+ *  the plan's part is released and the call refused (with pay as you go off a
+ *  call the plan cannot hold whole is refused). The charge settles plan first
+ *  (code-jobs.ts settleCodeJob). */
+export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0): Promise<CodeHold> {
+  if (!(usd > 0) || !Number.isFinite(usd)) return { ok: true, holdId: null, release: async () => {} };
+  const one = async (amount: number): Promise<{ ok: true; call: MeteredCall | null } | { ok: false; message: string; status?: number }> => {
+    const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: "tool:code_run", usd: amount, priceVersion });
+    // The meter's own status kept (a key limit 429, a billing read 503, money 402), never all shown as payment.
+    if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
+    return { ok: true, call: "metered" in admitted ? admitted.call : null };
+  };
+  const planKind = who.kind === "run" || who.kind === "coding" || who.kind === "judge" || who.kind === "grade" || who.kind === "draft";
+  const room = planKind && who.planCover !== false ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
+  const micro6 = (n: number) => Math.round(n * 1e6) / 1e6;
+  const planPart = room !== null ? micro6(room) : 0;
+  if (planPart > 0 && planPart < usd) {
+    const first = await one(planPart);
+    if (!first.ok) return first;
+    const releaseFirst = async () => void (await first.call?.finish(0, true));
+    const second = await one(micro6(usd - planPart));
+    if (!second.ok) {
+      await releaseFirst().catch(() => undefined);
+      return second;
+    }
+    if (!first.call || !second.call) {
+      // Not metered here (no billing): one hold or none, as below.
+      const only = first.call ?? second.call;
+      return { ok: true, holdId: only?.id ?? null, release: async () => void (await only?.finish(0, true)) };
+    }
+    const a = first.call;
+    const b = second.call;
+    return {
+      ok: true,
+      holdId: a.id,
+      split: { hold2Id: b.id, holdUsd: planPart },
+      release: async () => {
+        await a.finish(0, true);
+        await b.finish(0, true);
+      },
+    };
+  }
+  const got = await one(usd);
+  if (!got.ok) return got;
+  if (!got.call) return { ok: true, holdId: null, release: async () => {} };
+  const call = got.call;
+  return { ok: true, holdId: call.id, release: async () => void (await call.finish(0, true)) };
+}
+
+/**
  * FOL-508: a Messages or token-count call on pooled supply that names state
  * kept on the provider's side, or whose body cannot be read as a JSON object
  * (it is not sent on for the provider to read its own way). Null when the
@@ -1178,7 +1248,7 @@ export async function admitCall(
    *  lock, the extra-usage switch and limit, the wallet's rule — but its row
    *  is provider "foldrun", model "tool:<name>", at this price, margin 1;
    *  `provider` is the round's, for the account's standing on it. */
-  fixed?: { model: string; usd: number },
+  fixed?: { model: string; usd: number; /** The price snapshot the usd came from (code_run's compute prices); 0 otherwise. */ priceVersion?: number },
 ): Promise<{ refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall }> {
   const p = SUPPLY_PROVIDERS[provider];
   const rule = fixed ? "metered" : routeRule(p, method, pathname);
@@ -1323,7 +1393,7 @@ export async function admitCall(
   const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? 0 : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),

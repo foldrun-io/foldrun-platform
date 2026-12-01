@@ -144,3 +144,24 @@ test("storage: one measure (the seam FOL-126 replaces), shown with where it came
     setStorageMeasurer(prev);
   }
 });
+
+test("code_run's calls are compute: a code meter of the seconds charged and their credits, never a model row (FOL-303)", async () => {
+  const cj = await import("../src/code-jobs.ts");
+  cj.resetCodeJobsForTests();
+  fs.mkdirSync(path.join(root, "coder/workspaces/w/runs"), { recursive: true });
+  const held = await reserveCall({ tenant: "coder", kind: "coding", job: "gateway:k1", provider: "foldrun", model: "tool:code_run", estimateUsd: 0.5, priceVersion: 1, margin: 1 }, 0);
+  assert.ok(held.ok);
+  await closeCall(held.id, { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.02 });
+  const job = await cj.queueCodeJob({ id: "cj_use", tenant: "coder", keyId: "k1", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: { name: "small", vcpu: 1, memGiB: 1, diskGiB: 2 }, rates: { usdPerCoreSec: 0.06 / 3600, usdPerGibSec: 0.02 / 3600, version: 1 }, holdId: held.id });
+  const f = { room: async () => ({ ok: true as const }), ensurePod: async () => ({ pod: "p", ip: "10.0.0.1" }), deletePod: async () => {}, settle: async () => {}, touch: async () => {},
+    call: async (o: { onStart?: () => void }) => { o.onStart?.(); return { lines: ['{"t":"start"}', '{"t":"exit","code":0,"secs":7}', ""], startAt: 0, endAt: 7000 }; } };
+  await cj.drainCodeJobs(f as never);
+  for (let i = 0; i < 40 && (await cj.getCodeJob(job.id))?.state !== "done"; i++) await new Promise((r) => setTimeout(r, 25));
+  const u = await accountUsage("coder");
+  assert.equal(u.tokens.byModel.some((r) => r.model === "tool:code_run"), false, "not a model row");
+  const code = u.compute.meters.find((m) => m.meter === "code")!;
+  assert.equal(code.quantity, 7);
+  assert.equal(code.unit, "second");
+  assert.ok(code.credits > 0);
+  assert.match(code.note!, /1 call,/);
+});
