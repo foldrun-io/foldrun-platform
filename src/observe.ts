@@ -125,6 +125,11 @@ export interface DayStat {
 export interface ObserveCharges {
   usd: Map<string, number>;
   agents: Map<string, Record<string, number>>;
+  /** One run's money and whether it is final, when the caller knows better
+   *  than `usd` (its model calls' lines and plan credit, FOL-635). */
+  chargeOf?(r: RunRecord): { usd: number; settled: boolean };
+  /** One run's whole charge split by agent, summing to chargeOf's figure. */
+  agentsOf?(r: RunRecord): Record<string, number>;
 }
 
 export interface Failure {
@@ -298,8 +303,9 @@ export function observeWorkspace(
     }
 
     const f = flows.get(r.flow) ?? { flow: r.flow, runs: 0, failed: 0, seconds: sampled([]), costUsd: 0, chargedUsd: 0, _secs: [] };
-    const settled = charges?.usd.get(r.id);
-    const charge = settled ?? listPrice(r);
+    const own = charges?.chargeOf?.(r);
+    const settled = own ? (own.settled ? own.usd : undefined) : charges?.usd.get(r.id);
+    const charge = own ? own.usd : settled ?? listPrice(r);
     chargedUsd += charge;
     f.chargedUsd += charge;
     d.chargedUsd += charge;
@@ -409,7 +415,7 @@ export function observeWorkspace(
     // until then the one run estimate, split the way the ledger will split
     // it — pricing each agent alone would charge the run fee once per agent
     // (Codex review).
-    const split = charges?.agents.get(r.id) ?? (settled === undefined ? attributeToAgents(r.steps ?? [], charge, r.pricing ?? null) : {});
+    const split = charges?.agentsOf?.(r) ?? charges?.agents.get(r.id) ?? (settled === undefined ? attributeToAgents(r.steps ?? [], charge, r.pricing ?? null) : {});
     for (const [name, share] of Object.entries(split)) {
       const a = agents.get(name);
       if (a) a.chargedUsd += share;
