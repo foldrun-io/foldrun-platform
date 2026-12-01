@@ -78,10 +78,16 @@ test("the process boots as the gateway, serves the door and its health, and exit
     }
     assert.ok(door, `the door never listened:\n${out}`);
     assert.equal(door!.status, 200);
-    const h = await fetch(`http://127.0.0.1:${healthPort}/healthz`);
-    const body = (await h.json()) as { role: string; database: boolean };
+    // The health server may start a moment after the door: wait for it the same way.
+    let h: Response | null = null;
+    for (let i = 0; i < 100 && !h; i++) {
+      h = await fetch(`http://127.0.0.1:${healthPort}/healthz`).catch(() => null);
+      if (!h) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(h, `the health port never listened:\n${out}`);
+    const body = (await h!.json()) as { role: string; database: boolean };
     assert.equal(body.role, "gateway");
-    assert.equal(h.status, 503, "no database here: not ready to serve keys");
+    assert.equal(h!.status, 503, "no database here: not ready to serve keys");
     assert.match(out, /gateway\.ready/);
     const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
     child.kill("SIGTERM");
