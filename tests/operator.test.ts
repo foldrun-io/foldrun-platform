@@ -15,6 +15,8 @@ test("the operator paths carry the lease, and a question id", () => {
   assert.deepEqual(parseOperatorPath(`/inbox/${T}`), { kind: "inbox", token: T });
   assert.deepEqual(parseOperatorPath(`/peers/${T}`), { kind: "peers", token: T });
   assert.deepEqual(parseOperatorPath(`/peers/${T}/message`), { kind: "tell", token: T });
+  assert.deepEqual(parseOperatorPath(`/session/${T}/message`), { kind: "session", token: T });
+  assert.equal(parseOperatorPath(`/session/${T}`), null);
   assert.equal(parseOperatorPath("/ask/short"), null);
   assert.equal(parseOperatorPath(`/e/${T}/https://x.com`), null);
 });
@@ -168,5 +170,22 @@ test("tools: [peers] — a step reads its roster from the lease and messages a s
     await assert.rejects(httpChannel(plain.url)!.tell!("writer", "x"), /not granted tools: \[peers\]/, "a lease without the grant has no line to colleagues");
     assert.deepEqual(await httpChannel(plain.url)!.peers!(), []);
     for (const l of [planner, writer, plain]) await l.release();
+  });
+});
+
+test("session_send — a cloud job reaches only the session that started it; anything else is refused", async () => {
+  await withProxy(async () => {
+    const who = { workspace: "desk", agent: "coder" };
+    const peers = [{ agent: "writer", step: 1, instruction: "write" }];
+    const noGrant = (await egressHooks.lease({ tenant: "acme", runId: "run-s1", grant: { secrets: {} }, who }))!;
+    const asTest = (await egressHooks.lease({ tenant: "acme", runId: "run-s2", grant: { secrets: {} }, step: 0, agent: "coder", peers, who, test: true }))!;
+    const notAJob = (await egressHooks.lease({ tenant: "acme", runId: "run-s3", grant: { secrets: {} }, step: 0, agent: "coder", peers, who }))!;
+    await assert.rejects(httpChannel(noGrant.url)!.report!("hi"), /not granted tools: \[peers\]/, "no grant, no line");
+    await assert.rejects(httpChannel(asTest.url)!.report!("hi"), /a test run sends no session message/);
+    // A run with no record, or one that is no koder job (its conversation is not <session>.job<n>-<request>), has no target.
+    await assert.rejects(httpChannel(notAJob.url)!.report!("hi"), /only a cloud job started by a koder session can message it/);
+    await noGrant.release();
+    await asTest.release();
+    await notAJob.release();
   });
 });
