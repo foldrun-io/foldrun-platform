@@ -152,6 +152,9 @@ test("refused: off the list, a bound site, another port, a private literal, a na
 });
 
 test("caps: connections at once and opens a minute, per lease", async () => {
+  // Opens are counted per clock minute: start with at least 5 s of this minute left, or the third open lands in the next one.
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < 5_000) await new Promise((r) => setTimeout(r, left + 50));
   const store = memoryVendorCredentialStore();
   const t = await door(store, { caps: { connections: 1, opensPerMinute: 2, bytes: 1_000_000 } });
   try {
