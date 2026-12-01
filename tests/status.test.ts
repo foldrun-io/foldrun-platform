@@ -101,6 +101,8 @@ test("an unreachable or failing provider is an outage or degraded; no mail key i
   let p = await status.probeAll(T0);
   assert.equal(p.providers.status, "outage");
   assert.match(p.providers.detail, /did not answer/);
+  // The public page says that it did not answer, never what the error said (FOL-237).
+  assert.doesNotMatch(p.providers.detail, /fetch failed|TypeError|ECONN|\d+\.\d+\.\d+\.\d+/);
   assert.equal(p.email.status, "unknown");
   hosts({ "api.anthropic.com": 503 });
   p = await status.probeAll(T0);
