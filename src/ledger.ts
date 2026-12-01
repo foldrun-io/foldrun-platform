@@ -599,6 +599,9 @@ export function attributeToAgents(
     for (const s of ran) counts.set(s.agent, (counts.get(s.agent) ?? 0) + 1);
     const out: Record<string, number> = {};
     for (const [agent, n] of counts) out[agent] = micro((charge * n) / ran.length);
+    // The rounding difference to the agent with the most steps, so the shares sum to the charge (FOL-635, Codex).
+    const most = [...counts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
+    if (most) out[most] = micro(out[most] + charge - Object.values(out).reduce((n, v) => n + v, 0));
     return out;
   }
   const out: Record<string, number> = {};

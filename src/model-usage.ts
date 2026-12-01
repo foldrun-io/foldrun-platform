@@ -20,7 +20,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
@@ -752,26 +752,23 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
     .slice(0, limit);
 }
 
-/** Which of these runs still have a model call no ledger line has charged
- *  (FOL-635): a run's charge is final only once every call it made is in.
- *  An open call counts too — it is still running, or will be charged at its
- *  estimate. Read by model_usage_run_idx. */
-export async function runsWithUnsettledCalls(tenant: string, runIds: readonly string[]): Promise<Set<string>> {
-  const ids = [...new Set(runIds)];
-  if (!ids.length) return new Set();
+/** The account's runs that still have a model call no ledger line has
+ *  charged (FOL-635): a run's charge is final only once every call it made
+ *  is in. An open call counts too — still running, or to be charged at its
+ *  estimate. Unsettled rows are few (the settlement runs every five
+ *  minutes), so this reads all of them, by model_usage_run_idx. A store it
+ *  cannot read throws: nothing reads as settled on a guess. */
+export async function runsWithUnsettledCalls(tenant: string): Promise<Set<string>> {
   if (databaseEnabled()) {
-    const out = new Set<string>();
-    for (let i = 0; i < ids.length; i += 500) {
-      const rows = await ormRequired()
-        .selectDistinct({ runId: modelUsage.runId })
-        .from(modelUsage)
-        .where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, ids.slice(i, i + 500)), isNull(modelUsage.settledKey)));
-      for (const r of rows) if (r.runId) out.add(r.runId);
-    }
-    return out;
+    const rows = await ormRequired()
+      .selectDistinct({ runId: modelUsage.runId })
+      .from(modelUsage)
+      .where(and(eq(modelUsage.tenant, tenant), isNotNull(modelUsage.runId), isNull(modelUsage.settledKey)));
+    return new Set(rows.flatMap((r) => (r.runId ? [r.runId] : [])));
   }
-  const want = new Set(ids);
-  return new Set(readFile().filter((x) => x.tenant === tenant && x.settledKey === null && x.runId && want.has(x.runId)).map((x) => x.runId as string));
+  let rows: ModelUsageRow[] = [];
+  if (fs.existsSync(file())) rows = JSON.parse(fs.readFileSync(file(), "utf8")) as ModelUsageRow[];
+  return new Set(rows.filter((x) => x.tenant === tenant && x.settledKey === null && x.runId).map((x) => x.runId as string));
 }
 
 /** An account's calls a plan stood behind that are not in the plan's
