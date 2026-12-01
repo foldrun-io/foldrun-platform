@@ -813,6 +813,11 @@ export async function rerunFrom(
   const edited = typeof opts.instruction === "string" && opts.instruction.trim() ? opts.instruction.trim().slice(0, 20_000) : null;
   const source = readRun(tenant, workspace, runId);
   if (!source) throw refusal(`run ${runId} not found`, 404);
+  // A shared-agent turn (FOL-550) is never re-run: a copy would join the shared conversation outside the one-at-a-time
+  // rule and the published history. Every door re-runs through here (…/rerun, …/runs/bulk, the dashboard).
+  if (source.context?.shared === true) {
+    throw refusal(`run ${runId} is a turn of the project's shared agent — take the next turn instead (POST …/shared-agent)`, 409);
+  }
   if (source.status !== "completed" && source.status !== "failed") {
     throw refusal(`run ${runId} is ${source.status} — only a finished run can be re-run`, 409);
   }

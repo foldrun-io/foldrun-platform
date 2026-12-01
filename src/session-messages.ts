@@ -126,6 +126,8 @@ export function messageTextProblem(text: unknown): string | null {
 
 /** The lock a project's sends share and its delete or rename holds alone. */
 const projectLock = (tenant: string, workspace: string) => `session_messages_project:${tenant}:${workspace}`;
+/** The same lock, for the project's other shared records (the shared agent, FOL-550). */
+export const projectLockName = projectLock;
 
 export async function sendSessionMessage(m: {
   tenant: string;
@@ -358,7 +360,31 @@ async function underProjectLock(tenant: string, workspace: string, sql: (c: Pool
  * same step as the folder (`during`) — one fails, neither moved.
  */
 export async function renameWorkspaceSessionMessages(tenant: string, from: string, to: string, during?: () => Promise<void>): Promise<void> {
-  await underProjectLock(tenant, from, (c) => c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]), during);
+  await underProjectLock(
+    tenant,
+    from,
+    async (c) => {
+      await c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // The shared agent's revision and history move with the project (FOL-550), and so does the snapshot that
+      // holds its code: snapshot rows are per project, the blob per account, so the row moves (kept as long as it was).
+      await c.query(
+        `INSERT INTO snapshots (tenant, workspace, sha256, files, bytes, compressed_bytes, created_at, expires_at, run_ids)
+           SELECT s.tenant, $3, s.sha256, s.files, s.bytes, s.compressed_bytes, s.created_at, s.expires_at, '{}'::text[]
+             FROM snapshots s JOIN shared_agents a ON a.tenant = s.tenant AND a.workspace = s.workspace AND a.snapshot = s.sha256
+            WHERE s.tenant=$1 AND s.workspace=$2
+         ON CONFLICT (tenant, workspace, sha256) DO UPDATE SET expires_at = GREATEST(snapshots.expires_at, EXCLUDED.expires_at)`,
+        [tenant, from, to],
+      );
+      await c.query(
+        `DELETE FROM snapshots s USING shared_agents a
+          WHERE s.tenant=$1 AND s.workspace=$2 AND a.tenant = s.tenant AND a.workspace = s.workspace AND a.snapshot = s.sha256 AND cardinality(s.run_ids) = 0`,
+        [tenant, from],
+      );
+      await c.query(`UPDATE shared_agents SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      await c.query(`UPDATE shared_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+    },
+    during,
+  );
 }
 
 /**
@@ -381,6 +407,15 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
     projectLock(tenant, workspace),
     async (lock) => {
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      // The shared agent goes with the project: a project made again under the name starts with none (FOL-550).
+      await lock.query(`DELETE FROM shared_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      // Its code is no longer held for years: the snapshot ends now, and the sweep takes it (as any unused one).
+      await lock.query(
+        `UPDATE snapshots s SET expires_at = LEAST(s.expires_at, now()) FROM shared_agents a
+          WHERE s.tenant=$1 AND s.workspace=$2 AND a.tenant = s.tenant AND a.workspace = s.workspace AND a.snapshot = s.sha256`,
+        [tenant, workspace],
+      );
+      await lock.query(`DELETE FROM shared_agents WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       await during?.();
     },
     10 * 60_000,
@@ -391,5 +426,9 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
 /** An account was deleted. */
 export async function deleteTenantSessionMessages(tenant: string): Promise<void> {
   if (!db()) return;
-  await withClient((c) => c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]));
+  await withClient(async (c) => {
+    await c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM shared_turns WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM shared_agents WHERE tenant=$1`, [tenant]);
+  });
 }

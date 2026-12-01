@@ -158,3 +158,29 @@ test("outputs/ swapped for a file by the agent: the patch is still placed (Codex
   assert.ok(fs.statSync(path.join(out, "agents/coder/outputs")).isDirectory());
   assert.ok(fs.existsSync(path.join(out, "agents/coder/outputs/snapshot.json")));
 });
+
+// FOL-550: a shared-agent turn also leaves the whole tree it ended with, as a
+// tar the strict snapshot reader takes (no pax header, modes 0644/0755).
+test("with `tree`, the script also leaves the full tree, which the strict reader takes back", { skip }, async () => {
+  const { unpackSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
+  const zlib = await import("node:zlib");
+  fs.mkdirSync(SHARED, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(SHARED, "snaptree-"));
+  const snap = path.join(dir, "ws/agents/coder/snapshot");
+  fs.mkdirSync(snap, { recursive: true });
+  for (const e of BASE) fs.writeFileSync(path.join(snap, e.path), e.content, { mode: e.mode });
+  tree(snap, { "a.txt": "one\nTWO\n", "src/new.ts": "export {};\n" });
+  fs.rmSync(path.join(snap, "del.txt"));
+  const base = packSnapshot(BASE).archive.toString("base64");
+  const r = spawnSync("docker", ["run", "-i", "--rm", "--network", "none", "--entrypoint", "sh", "-v", `${dir}:/t`, IMAGE, "-c", `${SNAPSHOT_PATCH_SH}\ncp /t/out/after.tar /t/after.tar && chmod 644 /t/after.tar`, "sh", "agents/coder", "/t/ws", "/t/out", "tree"], { input: base, encoding: "utf8" });
+  assert.equal(r.status, 0, (r.stdout ?? "") + (r.stderr ?? ""));
+  assert.match(r.stdout, /FOLDRUN_SNAPSHOT_OK/);
+  const { entries } = unpackSnapshot(zlib.gzipSync(fs.readFileSync(path.join(dir, "after.tar"))));
+  const by = Object.fromEntries(entries.map((e) => [e.path, e]));
+  assert.equal(by["a.txt"]!.content.toString(), "one\nTWO\n");
+  assert.equal(by["src/new.ts"]!.content.toString(), "export {};\n");
+  assert.equal(by["del.txt"], undefined);
+  assert.equal(by["run.sh"]!.mode, 0o755);
+  assert.equal(by["img.bin"]!.content.equals(Buffer.from([0, 1, 2, 3, 255])), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

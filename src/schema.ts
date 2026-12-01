@@ -2103,3 +2103,67 @@ export const gatewayTraceSteps = pgTable(
   },
   (t) => [index("gateway_trace_steps_tenant_at_idx").on(t.tenant, t.at)],
 );
+
+/**
+ * A project's one shared coding agent (FOL-550): the revision of its shared
+ * code and the turn running now, if any. One row per project, made on first
+ * use. `busy_run` is the run of the turn that holds it: one turn at a time,
+ * given by a conditional write, cleared only by the write that finishes
+ * that run (compare-and-set on the id), so a turn's end is counted once.
+ */
+export const sharedAgents = pgTable(
+  "shared_agents",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    /** 0 before any code was published; +1 for each published revision. */
+    revision: integer("revision").notNull().default(0),
+    /** The snapshot (sha256) that holds the code at `revision`; null at 0. */
+    snapshot: text("snapshot"),
+    busyRun: text("busy_run"),
+    busyTurn: text("busy_turn"),
+    busySince: timestamp("busy_since", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace] })],
+);
+
+/**
+ * The shared agent's published history (FOL-550): each turn an editor took
+ * and each revision one published from their own copy. The same for every
+ * member: no per-viewer field. `author` is the person's users.id; it is
+ * shown as their name, never as the id.
+ */
+export const sharedTurns = pgTable(
+  "shared_turns",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    /** `turn` (a cloud run of the agent) or `publish` (a revision sent from a person's own copy). */
+    kind: text("kind").notNull(),
+    author: text("author").notNull(),
+    prompt: text("prompt"),
+    /** running → done | failed | stopped. */
+    status: text("status").notNull(),
+    runId: text("run_id"),
+    answer: text("answer"),
+    /** The revision it started from, and the one it made (null: it made none). */
+    baseRevision: integer("base_revision").notNull(),
+    revision: integer("revision"),
+    /** The snapshot the worker saved from the turn's tree when it ended, before the turn is finished. */
+    afterSnapshot: text("after_snapshot"),
+    /** Why no revision was made, in plain words. */
+    note: text("note"),
+    /** The caller's id for this start: a retry with it answers this turn, never a second one. */
+    request: text("request"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("shared_turns_project_idx").on(t.tenant, t.workspace, t.createdAt),
+    uniqueIndex("shared_turns_request_idx").on(t.tenant, t.workspace, t.request).where(sql`${t.request} IS NOT NULL`),
+    index("shared_turns_run_idx").on(t.tenant, t.workspace, t.runId),
+    check("shared_turns_kind", sql`${t.kind} in ('turn','publish')`),
+  ],
+);
