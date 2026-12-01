@@ -24,7 +24,7 @@ import { flagOn } from "./flags.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 
-export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<{ ok: true; holdId: string | null; release: () => Promise<void> } | { ok: false; message: string; status?: number }>;
+export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<import("./model-gateway.ts").CodeHold>;
 
 export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "idempotency_conflict"; message: string; retryAfter?: number };
 export type Started = { job: CodeJob; replayed: boolean };
@@ -119,7 +119,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
     return { refused: true, status, code: "tool_refused", message: `foldrun's tools: ${held.message}`, ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
   }
   try {
-    const job = await activateCodeJob(claimed.id, held.holdId);
+    const job = await activateCodeJob(claimed.id, held.holdId, "split" in held && held.split ? held.split : null);
     if (job) return { job, replayed: false };
     // Too late: the sweep failed the claim (free). Its hold is released here; nothing will run against it.
     await held.release().catch((e) => opsError("code_run.release_failed", e, { tenant: a.tenant }));

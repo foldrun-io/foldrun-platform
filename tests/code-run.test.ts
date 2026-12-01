@@ -244,6 +244,23 @@ test("room: a flow's step adds what code jobs reserved before their pods show (a
   assert.ok("deferred" in unread);
 });
 
+test("room: a step's room is decided once more under the shared lock (commit): a reservation another worker made there holds it back; with room the pod is reserved, and a failed create drops it", async () => {
+  const opts = { account: "acme", needGiB: 1, needCpu: 1, limits: LIMITS, emit: () => {}, listPods: async () => [pod({ [RUN_LABEL]: "run-1", "foldrun.io/account": "acme" })] as never, mayDefer: () => true };
+  const full = await podRoom.admitPod({ ...opts, commit: async (_p, blocked) => {
+    const why = blocked({ gib: 1, cpu: 1, disk: 0, count: 1 });
+    return why ? { wait: why } : { release: async () => {} };
+  } });
+  assert.ok("deferred" in full, JSON.stringify(full));
+  const drops: boolean[] = [];
+  const ok = await podRoom.admitPod({ ...opts, commit: async (_p, blocked) => (blocked({ gib: 0, cpu: 0, disk: 0, count: 0 }) ? { wait: "x" } : { release: async (c) => void drops.push(c) }) });
+  assert.ok("release" in ok);
+  ok.release(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(drops, [false]);
+  const broken = await podRoom.admitPod({ ...opts, commit: async () => { throw new Error("db down"); } });
+  assert.ok("deferred" in broken, "an unreadable reservation: the step waits");
+});
+
 // ---------------------------------------------------------------- the pod
 
 test("pod: gVisor is required — no runtime class, no pod", () => {
@@ -406,4 +423,19 @@ test("a confirmed result whose first write fails is written again as it was: nev
   const done = await cj.getCodeJob(j.id);
   assert.equal(done!.state, "done");
   assert.equal(done!.chargeUsd, cj.codeCost(2, SMALL, RATES));
+});
+
+test("a split hold settles plan first: the plan's hold up to what it held, the rest on the wallet's; under it, all on the plan's", async () => {
+  assert.deepEqual(cj.splitCharge(0.07, { hold2Id: "w", holdUsd: 0.04 }), { first: 0.04, second: 0.03 });
+  assert.deepEqual(cj.splitCharge(0.01, { hold2Id: "w", holdUsd: 0.04 }), { first: 0.01, second: 0 });
+  assert.deepEqual(cj.splitCharge(0.07, { hold2Id: null, holdUsd: null }), { first: 0.07, second: 0 });
+  cj.resetCodeJobsForTests();
+  const c = await cj.queueCodeJob({ id: "cj_sp", tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "echo ok" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: null });
+  const on = await cj.activateCodeJob(c.id, "plan-h", { hold2Id: "wallet-h", holdUsd: 0.000001 });
+  assert.equal(on?.hold2Id, "wallet-h");
+  const f = fakeDeps();
+  await cj.drainCodeJobs(f.deps);
+  for (let i = 0; i < 40 && f.settled.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  const charge = cj.codeCost(2, SMALL, RATES);
+  assert.deepEqual(f.settled, [["plan-h", 0.000001], ["wallet-h", Math.round((charge - 0.000001) * 1e6) / 1e6]]);
 });

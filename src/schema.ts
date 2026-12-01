@@ -1831,6 +1831,24 @@ export const browseJobs = pgTable(
  * then settled from the row (settled_at). The input is blanked when the job
  * ends; the row and its result are deleted after a day (D12).
  */
+/** A step's pod admitted and about to be made (FOL-303, D8 option (a), owner 1 Dec 2026): written under the account's
+ *  room lock by the worker that admitted it, so a code claim on another worker counts it before the pod is listed.
+ *  Counted until the pod shows or the row expires; never deleted on success (a delete could land between another
+ *  check's pod list and its lock). */
+export const podReservations = pgTable(
+  "pod_reservations",
+  {
+    pod: text("pod").primaryKey(),
+    tenant: text("tenant").notNull(),
+    vcpu: doublePrecision("vcpu").notNull(),
+    memGiB: doublePrecision("mem_gib").notNull(),
+    diskGiB: doublePrecision("disk_gib").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [index("pod_reservations_tenant_idx").on(t.tenant, t.expiresAt)],
+);
+
 export const codeJobs = pgTable(
   "code_jobs",
   {
@@ -1850,6 +1868,10 @@ export const codeJobs = pgTable(
     rates: jsonb("rates"),
     /** The meter's hold (model_usage.id). */
     holdId: text("hold_id"),
+    /** The second hold when the plan's credit could not hold all of it (D10): the wallet's part, settled after the
+     *  plan's. hold_usd is the first hold's amount (the plan's), what it settles up to. */
+    hold2Id: text("hold2_id"),
+    holdUsd: numeric("hold_usd", { precision: 14, scale: 6 }),
     state: text("state").notNull(),
     cancelRequested: boolean("cancel_requested").notNull().default(false),
     worker: text("worker"),
@@ -1870,6 +1892,7 @@ export const codeJobs = pgTable(
     index("code_jobs_state_idx").on(t.state, t.notBefore, t.createdAt),
     index("code_jobs_tenant_idx").on(t.tenant, t.state),
     index("code_jobs_hold_idx").on(t.holdId),
+    index("code_jobs_hold2_idx").on(t.hold2Id),
     uniqueIndex("code_jobs_invocation_idx").on(t.tenant, t.invocation),
   ],
 );

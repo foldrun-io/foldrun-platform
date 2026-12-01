@@ -1,5 +1,5 @@
 {
-  "id": "a41ad29e-b339-4d73-86dc-edf7d7c0d60d",
+  "id": "791c32cb-1f7c-4ac4-a120-3526ec85915b",
   "prevId": "93415ccc-8868-4072-9482-037fb9169e3e",
   "version": "7",
   "dialect": "postgresql",
@@ -1553,6 +1553,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "hold2_id": {
+          "name": "hold2_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hold_usd": {
+          "name": "hold_usd",
+          "type": "numeric(14, 6)",
+          "primaryKey": false,
+          "notNull": false
+        },
         "state": {
           "name": "state",
           "type": "text",
@@ -1701,6 +1713,21 @@
           "columns": [
             {
               "expression": "hold_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "code_jobs_hold2_idx": {
+          "name": "code_jobs_hold2_idx",
+          "columns": [
+            {
+              "expression": "hold2_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -4281,6 +4308,84 @@
         }
       },
       "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.pod_reservations": {
+      "name": "pod_reservations",
+      "schema": "",
+      "columns": {
+        "pod": {
+          "name": "pod",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "tenant": {
+          "name": "tenant",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "vcpu": {
+          "name": "vcpu",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "mem_gib": {
+          "name": "mem_gib",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "disk_gib": {
+          "name": "disk_gib",
+          "type": "double precision",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "pod_reservations_tenant_idx": {
+          "name": "pod_reservations_tenant_idx",
+          "columns": [
+            {
+              "expression": "tenant",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},

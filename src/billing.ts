@@ -479,6 +479,11 @@ export interface Billing {
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
+  /** What a plan has left now for a call on this provider, in the dollars a
+   *  foldrun tool weighs (its price): the least room of its limited windows.
+   *  Null: no plan covers it, or no window limits it. Throws when the plan
+   *  cannot be read. code_run splits its hold at this (D10, FOL-303). */
+  planRoomUsd?(tenant: string, provider: string): Promise<number | null>;
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a
    *  model the plan leaves out (Fable on Pro)? What the model catalogue

@@ -195,6 +195,10 @@ export interface CodeJob {
   rates: CodeRates | null;
   /** The meter's hold (model_usage id), settled from charge_usd. */
   holdId: string | null;
+  /** The wallet's part of a split hold (D10), settled after the plan's; null when one hold carries it all. */
+  hold2Id: string | null;
+  /** The first hold's amount: what it settles up to when there is a second. */
+  holdUsd: number | null;
   state: JobState;
   cancelRequested: boolean;
   worker: string | null;
@@ -230,13 +234,13 @@ export const codeFingerprint = (input: CodeInput, options: Partial<CodeOptions>)
 
 type Row = {
   id: string; tenant: string; key_id: string | null; customer: string | null; invocation: string | null; fingerprint: string; input: CodeInput; options: CodeOptions; size: CodeSize; rates: CodeRates | null;
-  hold_id: string | null; state: JobState; cancel_requested: boolean; worker: string | null; pod_name: string | null; result: CodeResult | null; error: string | null; charge_usd: string | number | null;
+  hold_id: string | null; hold2_id?: string | null; hold_usd?: string | number | null; state: JobState; cancel_requested: boolean; worker: string | null; pod_name: string | null; result: CodeResult | null; error: string | null; charge_usd: string | number | null;
   not_before: Date | string; start_deadline: Date | string; deadline: Date | string; created_at: Date | string; finished_at?: Date | string | null; settled_at: Date | string | null;
 };
 const ms = (d: Date | string) => new Date(d).getTime();
 const fromRow = (r: Row): CodeJob => ({
   id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates,
-  holdId: r.hold_id, state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
+  holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
   chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
 
@@ -293,7 +297,7 @@ export interface QueueArgs {
 export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<CodeJob> {
   const job: CodeJob = {
     id: o.id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, invocation: o.invocation, fingerprint: codeFingerprint(o.input, o.asked ?? o.options), input: o.input, options: o.options, size: o.size, rates: o.rates,
-    holdId: o.holdId, state: o.holdId ? "queued" : "holding", cancelRequested: false, worker: null, podName: null, result: null, error: null, chargeUsd: null,
+    holdId: o.holdId, hold2Id: null, holdUsd: null, state: o.holdId ? "queued" : "holding", cancelRequested: false, worker: null, podName: null, result: null, error: null, chargeUsd: null,
     notBefore: now, startDeadline: now + CODE_LIMITS.startMs,
     // Room to start, the command's budget, and time to write the answer down.
     deadline: now + CODE_LIMITS.startMs + o.options.timeout_s * 1000 + 30_000,
@@ -352,18 +356,24 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
  *  still holding (the sweep fails one left too long, and then its hold is
  *  closed at zero: this answers false and the caller releases the hold). Its
  *  deadlines start now, so time spent at the meter is not its start time. */
-export async function activateCodeJob(id: string, holdId: string | null): Promise<CodeJob | null> {
+/** A split hold (D10): the plan's hold (holdId, `holdUsd` of it) and the wallet's (hold2Id). */
+export interface SplitHold {
+  hold2Id: string;
+  holdUsd: number;
+}
+
+export async function activateCodeJob(id: string, holdId: string | null, split: SplitHold | null = null): Promise<CodeJob | null> {
   if (!databaseEnabled()) {
     const j = mem.get(id);
     const now = Date.now();
     if (!j || j.state !== "holding" || j.cancelRequested || j.createdAt < now - 120_000) return null;
-    Object.assign(j, { holdId, state: "queued", notBefore: now, startDeadline: now + CODE_LIMITS.startMs, deadline: now + CODE_LIMITS.startMs + j.options.timeout_s * 1000 + 30_000 });
+    Object.assign(j, { holdId, hold2Id: split?.hold2Id ?? null, holdUsd: split?.holdUsd ?? null, state: "queued", notBefore: now, startDeadline: now + CODE_LIMITS.startMs, deadline: now + CODE_LIMITS.startMs + j.options.timeout_s * 1000 + 30_000 });
     memWake();
     return structuredClone(j);
   }
   const r = await ormRequired().execute(sql`
     WITH up AS (
-      UPDATE code_jobs SET hold_id = ${holdId}, state = 'queued', not_before = now(),
+      UPDATE code_jobs SET hold_id = ${holdId}, hold2_id = ${split?.hold2Id ?? null}, hold_usd = ${split ? String(split.holdUsd) : null}::numeric, state = 'queued', not_before = now(),
         start_deadline = now() + make_interval(secs => ${CODE_LIMITS.startMs / 1000}),
         deadline = now() + make_interval(secs => ${CODE_LIMITS.startMs / 1000} + (options->>'timeout_s')::int + 30)
       WHERE id = ${id} AND state = 'holding' AND NOT cancel_requested AND created_at > now() - interval '2 minutes' RETURNING *)
@@ -488,7 +498,49 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
     t.disk += j.size.diskGiB;
     t.count += 1;
   }
+  // Steps' pods admitted on any worker and not listed yet (pod_reservations, reserveFlowPod).
+  if (databaseEnabled()) {
+    const listed = new Set((pods ?? []).map((p) => (p as { metadata?: { name?: string } }).metadata?.name).filter((x): x is string => !!x));
+    const rows = (await (q ?? ormRequired()).execute(sql`SELECT pod, vcpu, mem_gib, disk_gib FROM pod_reservations WHERE tenant = ${tenant} AND expires_at > now()`)).rows as { pod: string; vcpu: number; mem_gib: number; disk_gib: number }[];
+    for (const r of rows) {
+      if (listed.has(r.pod)) continue;
+      t.gib += Number(r.mem_gib);
+      t.cpu += Number(r.vcpu);
+      t.disk += Number(r.disk_gib);
+      t.count += 1;
+    }
+  }
   return t;
+}
+
+/** How long a step's reservation is counted when its pod never shows (a create that failed and whose delete was
+ *  lost): far longer than a create takes, short enough not to hold room. */
+const FLOW_RESERVATION_S = 120;
+
+/** A step's room, decided under the account's room lock that code claims take too (D8 option (a), owner 1 Dec 2026):
+ *  every reservation read again on this lock's connection — code jobs admitted, other steps' pods admitted on any
+ *  worker — and, if `blocked` still finds room, a row written for this pod before it is made. `pods` is the list the
+ *  caller's check read. A wait answers why; room answers a release that drops the row when the create FAILED (on
+ *  success the row stays until it expires: the pod is counted by its listing from then on). */
+export async function reserveFlowPod(o: { tenant: string; pod: string; vcpu: number; memGiB: number; diskGiB: number; pods: PodLike[]; blocked: (reserved: { gib: number; cpu: number; disk: number; count: number }) => string | null }): Promise<{ wait: string } | { release: (created: boolean) => Promise<void> }> {
+  if (!databaseEnabled()) return { release: async () => {} };
+  const out = await ormRequired().transaction(async (t) => {
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`pod-room:${o.tenant}`}))`);
+    const why = o.blocked(await codeReservations(o.tenant, o.pods, t));
+    if (why) return { wait: why };
+    await t.execute(sql`
+      INSERT INTO pod_reservations (pod, tenant, vcpu, mem_gib, disk_gib, created_at, expires_at)
+      VALUES (${o.pod}, ${o.tenant}, ${o.vcpu}, ${o.memGiB}, ${o.diskGiB}, now(), now() + make_interval(secs => ${FLOW_RESERVATION_S}))
+      ON CONFLICT (pod) DO UPDATE SET expires_at = EXCLUDED.expires_at, vcpu = EXCLUDED.vcpu, mem_gib = EXCLUDED.mem_gib, disk_gib = EXCLUDED.disk_gib`);
+    return null;
+  });
+  if (out) return out;
+  return {
+    release: async (created) => {
+      if (created) return;
+      await ormRequired().execute(sql`DELETE FROM pod_reservations WHERE pod = ${o.pod}`).catch(() => undefined);
+    },
+  };
 }
 
 // ---------------------------------------------------------------- the worker
@@ -637,10 +689,21 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
   return (r.rowCount ?? 0) === 1;
 }
 
-/** Settle a final job's hold at what the row says, once. */
-export async function settleCodeJob(job: Pick<CodeJob, "id" | "holdId" | "chargeUsd">, settle: CodeJobDeps["settle"]): Promise<void> {
-  if (!job.holdId) return markSettled(job.id);
-  await settle(job.holdId, job.chargeUsd ?? 0);
+/** How a charge is shared by a split hold (D10): the plan's hold first, up to what it held; the rest the wallet's.
+ *  One hold: all of it. */
+export function splitCharge(chargeUsd: number, job: Pick<CodeJob, "hold2Id" | "holdUsd">): { first: number; second: number } {
+  const c = Math.max(0, chargeUsd);
+  if (!job.hold2Id) return { first: c, second: 0 };
+  const first = micro(Math.min(c, Math.max(0, job.holdUsd ?? 0)));
+  return { first, second: micro(c - first) };
+}
+
+/** Settle a final job's hold(s) at what the row says, once: a split hold plan first, then the wallet. A settle that
+ *  lands twice is the meter's no-op (closeUntilLanded), so a retry after a crash between the two never charges twice. */
+export async function settleCodeJob(job: Pick<CodeJob, "id" | "holdId" | "hold2Id" | "holdUsd" | "chargeUsd">, settle: CodeJobDeps["settle"]): Promise<void> {
+  const { first, second } = splitCharge(job.chargeUsd ?? 0, job);
+  if (job.holdId) await settle(job.holdId, first);
+  if (job.hold2Id) await settle(job.hold2Id, second);
   await markSettled(job.id);
 }
 async function markSettled(id: string): Promise<void> {
@@ -724,10 +787,11 @@ const cancelled = async (id: string) => (await getCodeJob(id))?.cancelRequested 
 /** Run one claimed job to its end. Never throws; never sends a call twice. */
 export async function runCodeJob(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let beat: NodeJS.Timeout | null = null;
-  if (job.holdId) {
-    const id = job.holdId;
-    void deps.touch(id).catch(() => undefined);
-    beat = setInterval(() => void deps.touch(id).catch(() => undefined), 30_000);
+  const holds = [job.holdId, job.hold2Id].filter((x): x is string => !!x);
+  if (holds.length) {
+    const touch = () => holds.forEach((id) => void deps.touch(id).catch(() => undefined));
+    touch();
+    beat = setInterval(touch, 30_000);
     beat.unref?.();
   }
   try {
@@ -856,14 +920,15 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   // Not started by its start deadline (no worker serving, a worker lost before the call went out): failed, free, at
   // once — not held until the whole job's deadline.
   await expireLateCodeJobs(db);
+  await db.execute(sql`DELETE FROM pod_reservations WHERE expires_at < now() - interval '1 minute'`);
   // (Claims left holding past two minutes are failed by expireLateCodeJobs above — before any hold they made is five
   // minutes old, and the orphan close below also waits while the account has a claim holding.)
   // A live job's hold is kept alive here too, not only by its worker: the
   // meter settles an open row it has not heard from in fifteen minutes at its
   // whole estimate, and a job may live longer than that (a worker lost early
   // in a long command is only swept at the job's deadline).
-  const live = (await db.execute(sql`SELECT hold_id FROM code_jobs WHERE state IN ('holding', 'queued', 'running', 'sent') AND hold_id IS NOT NULL`)).rows as { hold_id: string }[];
-  for (const h of live) await touchCall(h.hold_id).catch(() => undefined);
+  const live = (await db.execute(sql`SELECT hold_id, hold2_id FROM code_jobs WHERE state IN ('holding', 'queued', 'running', 'sent') AND hold_id IS NOT NULL`)).rows as { hold_id: string; hold2_id: string | null }[];
+  for (const h of live) for (const id of [h.hold_id, h.hold2_id]) if (id) await touchCall(id).catch(() => undefined);
   // A worker settles its own job at once; one that has not after a minute is the sweep's.
   const due = (await db.execute(sql`SELECT * FROM code_jobs WHERE state NOT IN ('queued', 'running', 'sent') AND settled_at IS NULL AND finished_at < now() - interval '1 minute' LIMIT 200`)).rows as Row[];
   for (const row of due) await settleCodeJob(fromRow(row), settle).catch((err) => opsError("code_job.settle_failed", err, { tenant: row.tenant }));
@@ -871,7 +936,7 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   // minutes with no code job naming them. Closed at zero — nothing ran.
   const orphans = (await db.execute(sql`
     SELECT u.id FROM model_usage u WHERE u.provider = 'foldrun' AND u.model = ${CODE_MODEL} AND u.status = 'open' AND u.settled_key IS NULL
-      AND u.created_at < now() - interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.hold_id = u.id)
+      AND u.created_at < now() - interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.hold_id = u.id OR j.hold2_id = u.id)
       -- Never while the account has a claim being admitted: a hold is made after its claim commits, so a hold whose
       -- claim could still be activated is seen with that claim here, whatever the gateway's clock wrote on the hold
       -- (Codex review). A claim failed or activated cannot then name this hold.

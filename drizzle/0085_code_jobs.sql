@@ -10,6 +10,8 @@ CREATE TABLE "code_jobs" (
 	"size" jsonb NOT NULL,
 	"rates" jsonb,
 	"hold_id" text,
+	"hold2_id" text,
+	"hold_usd" numeric(14, 6),
 	"state" text NOT NULL,
 	"cancel_requested" boolean DEFAULT false NOT NULL,
 	"worker" text,
@@ -27,7 +29,19 @@ CREATE TABLE "code_jobs" (
 	"settled_at" timestamp with time zone
 );
 --> statement-breakpoint
+CREATE TABLE "pod_reservations" (
+	"pod" text PRIMARY KEY NOT NULL,
+	"tenant" text NOT NULL,
+	"vcpu" double precision NOT NULL,
+	"mem_gib" double precision NOT NULL,
+	"disk_gib" double precision NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"expires_at" timestamp with time zone NOT NULL
+);
+--> statement-breakpoint
 CREATE INDEX "code_jobs_state_idx" ON "code_jobs" USING btree ("state","not_before","created_at");--> statement-breakpoint
 CREATE INDEX "code_jobs_tenant_idx" ON "code_jobs" USING btree ("tenant","state");--> statement-breakpoint
 CREATE INDEX "code_jobs_hold_idx" ON "code_jobs" USING btree ("hold_id");--> statement-breakpoint
-CREATE UNIQUE INDEX "code_jobs_invocation_idx" ON "code_jobs" USING btree ("tenant","invocation");
+CREATE INDEX "code_jobs_hold2_idx" ON "code_jobs" USING btree ("hold2_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "code_jobs_invocation_idx" ON "code_jobs" USING btree ("tenant","invocation");--> statement-breakpoint
+CREATE INDEX "pod_reservations_tenant_idx" ON "pod_reservations" USING btree ("tenant","expires_at");

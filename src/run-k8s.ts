@@ -1998,6 +1998,13 @@ async function runStepInK8sOnce(
       // Code calls admitted on this account whose pods are not made yet
       // (FOL-303): counted, so a step never starts into room one was given.
       ...(args.tenant ? { reserved: async (pods: PodLike[]) => (await import("./code-jobs.ts")).codeReservations(args.tenant!, pods) } : {}),
+      // And the pod reserved under the lock code claims and other workers take, before it is made (FOL-303, D8 (a)).
+      ...(args.tenant && !resuming
+        ? {
+            commit: async (pods: PodLike[], blocked: (r: { gib: number; cpu: number; disk: number; count: number }) => string | null) =>
+              (await import("./code-jobs.ts")).reserveFlowPod({ tenant: args.tenant!, pod: name, vcpu: Number(held.cpus) || 0, memGiB: memGiB(k8sMemory(held.memory)), diskGiB: memGiB(diskOf(args.size, held.disk)), pods, blocked }),
+          }
+        : {}),
       listPods: async () => {
         // Bounded: the check holds this worker's start lock, and kubectl's
         // own default is to wait for the API server forever. (By kc's own
@@ -2035,7 +2042,7 @@ async function runStepInK8sOnce(
     {
       const stopped = stoppedHere("before its sandbox was created");
       if (stopped) {
-        room.release();
+        room.release(false);
         return stopped;
       }
     }
@@ -2048,7 +2055,7 @@ async function runStepInK8sOnce(
     if (chosen.pod) args.emit("info", "image: slim — browses through the account's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
     else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
     else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
-    let applied: { status: number | null; out: string };
+    let applied: { status: number | null; out: string } | undefined;
     try {
       // Walled from DNS as well (FOL-128): the proxy's address goes in the
       // pod's /etc/hosts, found now — and when it cannot be, the step does
@@ -2073,8 +2080,8 @@ async function runStepInK8sOnce(
       }
       applied = await applyRetrying(kc, JSON.stringify(pod), (line) => args.emit("info", line));
     } finally {
-      // The pod is counted from here on: the next step's check sees it.
-      room.release();
+      // The pod is counted from here on: the next step's check sees it (a failed create drops its reservation).
+      room.release(applied?.status === 0);
     }
     if (applied.status !== 0) throw new Error(`pod create failed:\n${applied.out.slice(0, 800)}`);
     created = true;

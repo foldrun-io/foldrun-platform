@@ -139,4 +139,24 @@ if (!url) {
     await cj.sweepCodeJobs(realSettle);
     assert.equal((await row(h)).status, "open", "a hold its job names is never an orphan");
   });
+
+  test("a step's pod reserved on one worker is counted by a code claim on another before the pod is listed (D8 (a)); once listed, counted once; a failed create drops it", async () => {
+    const t = tenant();
+    const blocked = (cap: number) => (r: { cpu: number }) => (r.cpu + 1 > cap ? "full" : null);
+    const pod = `foldrun-run-${t}`;
+    const got = await cj.reserveFlowPod({ tenant: t, pod, vcpu: 1, memGiB: 1, diskGiB: 2, pods: [], blocked: blocked(1) });
+    assert.ok("release" in got);
+    // A code claim's read (or a second step's): the step's vCPU counted while its pod is not listed.
+    assert.equal((await cj.codeReservations(t, [])).cpu, 1);
+    const second = await cj.reserveFlowPod({ tenant: t, pod: `${pod}-b`, vcpu: 1, memGiB: 1, diskGiB: 2, pods: [], blocked: blocked(1) });
+    assert.deepEqual(second, { wait: "full" }, "a second step on another worker sees the first's reservation");
+    // Listed: its pod counts it, the row does not count it again.
+    assert.equal((await cj.codeReservations(t, [{ metadata: { name: pod, labels: {} } } as never])).cpu, 0);
+    await (got as { release: (c: boolean) => Promise<void> }).release(true);
+    assert.equal((await cj.codeReservations(t, [])).cpu, 1, "a created pod's row stays until it expires");
+    const third = await cj.reserveFlowPod({ tenant: t, pod: `${pod}-c`, vcpu: 1, memGiB: 1, diskGiB: 2, pods: [], blocked: blocked(5) });
+    await (third as { release: (c: boolean) => Promise<void> }).release(false);
+    assert.equal((await cj.codeReservations(t, [])).cpu, 1, "a failed create's row is dropped");
+    await orm().execute(sql`DELETE FROM pod_reservations WHERE tenant = ${t}`);
+  });
 }

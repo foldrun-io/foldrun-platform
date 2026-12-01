@@ -451,6 +451,10 @@ export interface AdmitOptions {
    *  admitted, their pods not made: code-jobs.ts codeReservations), added to
    *  what the pods show. Unreadable: the step waits, never starts blind. */
   reserved?: (pods: PodLike[]) => Promise<{ gib: number; cpu: number; disk: number; count: number }>;
+  /** The room, decided once more under the lock every worker and code claim share, and the pod reserved there
+   *  before it is made (code-jobs.ts reserveFlowPod; FOL-303, D8 (a)). Given what this check read, it answers why to
+   *  wait, or a release taking whether the create worked. Unreadable: the step waits. */
+  commit?: (pods: PodLike[], blocked: (reserved: { gib: number; cpu: number; disk: number; count: number }) => string | null) => Promise<{ wait: string } | { release: (created: boolean) => Promise<void> }>;
   emit: (line: string) => void;
   /** When this step first found no room (ms), from its record — its place
    *  in line. Absent: now. */
@@ -479,7 +483,7 @@ export interface AdmitOptions {
  * only one no wait can cure (too big, or stopped). A wait for room has no
  * time limit: the 30-minute failure (FOLDRUN_ROOM_WAIT_SEC) is gone.
  */
-export async function admitPod(o: AdmitOptions): Promise<{ release: () => void; waitedMs: number } | { failed: string } | { deferred: string }> {
+export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: boolean) => void; waitedMs: number } | { failed: string } | { deferred: string }> {
   const limits = o.limits ?? roomLimits();
   const needCpu = o.needCpu ?? 0;
   const needDisk = o.needDisk ?? 0;
@@ -532,9 +536,27 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: () => void; 
         try { recorded = (await o.recorded?.()) ?? []; } catch { /* unreadable records order nothing */ }
         why = waitYourTurn(me, [...waiters], pods, recorded);
       }
+      let dropReservation: ((created: boolean) => Promise<void>) | null = null;
+      if (!why && pods && o.commit) {
+        const base = roomTaken(pods, o.account, me.workspace ?? null, me.runId ?? null);
+        try {
+          const c = await o.commit(pods, (reserved) => roomBlock(withReserved(base, reserved), o.needGiB, limits, needCpu, needDisk)?.why ?? null);
+          if ("wait" in c) why = c.wait;
+          else dropReservation = c.release;
+        } catch {
+          why = "the account's room could not be reserved just now";
+        }
+      }
       if (!why) {
         if (lastSaid) o.emit(`room: starting after ${Math.round((now() - start) / 1000)}s waiting`);
-        return { release: unlock, waitedMs: now() - start };
+        const drop = dropReservation;
+        return {
+          release: (created = true) => {
+            unlock();
+            if (drop) void drop(created).catch(() => undefined);
+          },
+          waitedMs: now() - start,
+        };
       }
       unlock();
       // Said when it starts waiting, when the reason changes, and every five
