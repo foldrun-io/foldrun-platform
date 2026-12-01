@@ -1985,7 +1985,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         tries--;
         continue;
       }
-      if (/rejected/i.test(reply.headers.get("anthropic-ratelimit-unified-status") ?? "")) {
+      if (usedUpReply(reply)) {
         await reply.body?.cancel().catch(() => {});
         await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
         clearTimeout(idle);
@@ -2146,7 +2146,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const tell = async () => {
     // The operator's call on a pooled login (FOL-638): its tokens count on
     // that login's own windows; the call itself was metered above.
-    if (opLogin) {
+    // A 429 was already told to the pool in the loop: not twice.
+    if (opLogin && !(upstream.status === 429 && triedOpLogins.has(opLogin))) {
       const pool = loginPoolFn();
       await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     }
@@ -2675,6 +2676,16 @@ function drained(res: http.ServerResponse): Promise<void> {
  *  person's plan, wallet or "account's rate limit". */
 export function supplyBusy(when: string | null): string {
   return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is foldrun's own supply, not your plan or wallet: nothing was charged. Try again then, or pick a model from another provider with /model`;
+}
+/** Whether Anthropic's reply says the login is used up: any of the plan's
+ *  own ("unified") limits, not its overage, rejected — the pool's own rule
+ *  (login-pool.ts usedUpUntil), so the two never disagree. */
+export function usedUpReply(reply: Response): boolean {
+  let out = false;
+  reply.headers.forEach((v, k) => {
+    if (/^anthropic-ratelimit-unified-(.+-)?status$/i.test(k) && !/overage/i.test(k) && /rejected/i.test(v)) out = true;
+  });
+  return out;
 }
 /** Seconds until `freeAt` (at least 60, at most a day), for Retry-After. */
 export function retryAfterOf(freeAt: string | null, now = Date.now()): string {

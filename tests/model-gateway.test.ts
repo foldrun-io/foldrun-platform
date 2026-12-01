@@ -223,6 +223,12 @@ function fakeProvider() {
       seen.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, body });
       if (req.url === "/v1/messages" && JSON.parse(body).model === "nohead") return; // never answers: the client leaves first (FOL-589)
       // A Claude login Anthropic says is used up (FOL-638): its week rejected.
+      if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-week") {
+        // Only the week's limit says rejected, not the plan's overall status.
+        res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-overage-status": "rejected" });
+        res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
+        return;
+      }
       if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-used") {
         res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) });
         res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
@@ -1489,6 +1495,17 @@ test("FOL-638: every login used up — foldrun's supply is said, with when it co
     assert.equal(res.status, 503);
     assert.match(await res.text(), /back at about 08:00/);
     assert.equal(up.seen.length, 0);
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("FOL-638: a login whose week alone is rejected is used up too — the pool's rule; told once, no retry on it, foldrun's words", async () => {
+  const p = operatorPool([{ login: "main", token: "tok-week" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    assert.match(await res.text(), /supply_busy/);
+    assert.equal(up.seen.length, 1, "not sent again to the login just set aside");
+    assert.deepEqual(p.records.map((r) => [r.login, r.status]), [["main", 429]], "recorded once");
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
 });
 
