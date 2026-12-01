@@ -89,12 +89,28 @@ export interface PlanTerms {
   paysForTokens: boolean;
 }
 
+/** The plan's allowance as an account sees it: one bar per window, a
+ *  percentage and when it resets, never the figures behind it. */
+export interface PlanAllowanceBars {
+  windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string }[];
+  /** The GB of stored files the plan includes. */
+  storageGb: number;
+  extraUsage: boolean;
+  room: boolean;
+  freeAt: string | null;
+}
+
 /** The account's credits as the Usage page shows them. */
 export interface AccountCredits {
   pots: CreditPots;
   plan: (PlanTerms & { status: "active" | "past_due" | "cancelled" | null; resetsAt: string | null }) | null;
   /** When the oldest bought credit still unspent expires, if any. */
   boughtOldestExpiresAt: string | null;
+  /** The live plan's allowance as the account sees it: a percentage per
+   *  window and when it resets. Null: no live plan, or it could not be read.
+   *  Absent: an install whose billing does not give it. The plan credits
+   *  above are only what is left of an old grant, which no subscription has. */
+  allowance?: PlanAllowanceBars | null;
 }
 
 /** One size of the one subscription (owner, 26–27 Nov 2026: Starter, Pro,
