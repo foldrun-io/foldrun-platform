@@ -102,6 +102,9 @@ export interface ConnectInput {
   tls_client_cert?: string;
   tls_client_key?: string;
   tls_client_passphrase?: string;
+  /** The resource the app's tokens are for (RFC 8707, an MCP server): part
+   *  of which saved app this is, and kept on it (FOL-677). */
+  resource?: string;
 }
 
 /**
@@ -133,10 +136,12 @@ export async function rememberConnection(
   let client: string | null = null;
   if (authorize && opts.keepSavedClients) {
     const saved = await listOAuthClients(tenant);
-    client = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id)?.name ?? null;
+    client = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""))?.name ?? null;
   } else if (authorize) {
     const saved = await listOAuthClients(tenant);
-    const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id);
+    // Two MCP servers may share an authorization server and one client id
+    // (a metadata document): the resource tells their apps apart.
+    const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""));
     const base = provider ?? (new URL(input.token_url).hostname.split(".").slice(-2, -1)[0] ?? "oauth").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     client = same?.name
       ?? (saved.some((c) => c.name === base) ? `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}` : base);
@@ -160,6 +165,8 @@ export async function rememberConnection(
       ...((input.revocation_url ?? same?.revocation_url) ? { revocation_url: input.revocation_url ?? same?.revocation_url } : {}),
       ...((input.device_url ?? same?.device_url) ? { device_url: input.device_url ?? same?.device_url } : {}),
       ...((input.par_url ?? same?.par_url) ? { par_url: input.par_url ?? same?.par_url } : {}),
+      // The resource is part of the app's identity (matched above): kept.
+      ...(input.resource ? { resource: input.resource } : {}),
       // A recipe says DPoP by holding a key (migration lifts recipes).
       // An explicit false turns it off; unsaid keeps the saved app's (Codex review).
       ...(input.dpop === false ? {} : (input.dpop || (input as { dpop_key?: string }).dpop_key || same?.dpop) ? { dpop: true } : {}),
@@ -228,7 +235,7 @@ export async function migrateConnections(tenant: string): Promise<number> {
     // stays unlinked: its secret's config (its own app, its own consent
     // page) is not the account's to save (Codex, 30 Oct 2026).
     if (existing?.linkOnly) {
-      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id)?.name ?? null;
+      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (cfg.extra?.resource ?? ""))?.name ?? null;
       if (linked !== existing.client) {
         await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client: linked });
         moved++;
@@ -237,7 +244,8 @@ export async function migrateConnections(tenant: string): Promise<number> {
     }
     // Nothing to lift: an unknown provider with no authorize URL stays as it is.
     if (existing && !existing.client && !providerOf(cfg.token_url)) continue;
-    const client = await rememberConnection(tenant, s.name, s.workspace, cfg, { connectedAt: s.updatedAt });
+    const resource = cfg.extra?.resource;
+    const client = await rememberConnection(tenant, s.name, s.workspace, resource ? { ...cfg, resource } : cfg, { connectedAt: s.updatedAt });
     if (existing) {
       // Keep what the old record knew about health; only the client is new.
       await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client });

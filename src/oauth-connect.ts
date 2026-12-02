@@ -21,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { setSecret, setOAuth2Secret, setSecretSites, secretSites, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
+import { setSecret, setOAuth2Secret, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
 import { oauthTokenRequest, readTokenResponse, type TokenAuth, type TokenResponse } from "../../foldrun-core/src/oauth-token.ts";
 import { startDeviceAuthorization, pollDeviceToken } from "../../foldrun-core/src/oauth-device.ts";
 import { generateDpopKey, dpopProof, dpopNonceFor, noteDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -501,15 +501,13 @@ async function exchangeAndStore(pending: Pending, code: string, redirectUri: str
   return storeGrant(pending, payload, dpopKey);
 }
 
-/** A connection made for a resource (an MCP server) is bound to that
- *  server's host the first time it is stored: the sandbox then holds only
- *  `${NAME}` and the egress proxy fills the token in requests to that host
- *  alone. Sites a person set already are left as they are. */
-function bindToResource(pending: Pick<Pending, "tenant" | "name" | "workspace" | "config">): void {
-  if (!pending.config.resource) return;
-  const host = new URL(pending.config.resource).hostname.toLowerCase();
-  if (secretSites(pending.tenant, [pending.name], pending.workspace)[pending.name]?.length) return;
-  setSecretSites(pending.tenant, pending.name, [host], pending.workspace);
+/** A connection made for a resource (an MCP server) is stored bound to that
+ *  server's host and no other, in the same write as its value: the sandbox
+ *  holds only `${NAME}` and the egress proxy fills the token in requests to
+ *  that host alone. Sites an earlier value of the name had are replaced, so
+ *  the token is never usable where the old one was (Codex, FOL-677). */
+function resourceSites(config: OAuthProviderConfig): { sites?: string[] } {
+  return config.resource ? { sites: [new URL(config.resource).hostname.toLowerCase()] } : {};
 }
 
 /** Store what a provider granted — a consent's code exchange or an approved
@@ -557,8 +555,8 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
         ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
       },
       pending.workspace,
+      resourceSites(pending.config),
     );
-    bindToResource(pending);
     // Keep the client beside the secret, so the next reconnect is one click.
     await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
       refreshExpiresIn: payload.refresh_token_expires_in,
@@ -575,8 +573,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   if (isRecipeValue(payload.access_token!)) {
     throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
   }
-  setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace);
-  bindToResource(pending);
+  setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, resourceSites(pending.config));
   // Which app made it, and at what scopes: Reconnect needs both.
   await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
   const revoked = await revokeReplaced(pending.tenant, pending.name, pending.workspace, before, pending.config);

@@ -7,6 +7,7 @@
 //
 //   data/<tenant>/oauth-clients.json    client_secret encrypted, 0600
 
+import { SITE } from "../../foldrun-core/src/network.ts";
 import path from "node:path";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
@@ -112,6 +113,9 @@ export async function saveOAuthClient(
   if (config.iss_parameter !== undefined && typeof config.iss_parameter !== "boolean") throw new Error("iss_parameter is true or false");
   // https (or loopback), no fragment: a resource indicator is an absolute URI (RFC 8707 §2).
   if (config.resource !== undefined && (typeof config.resource !== "string" || !isSecureUrl(config.resource) || config.resource.includes("#"))) throw new Error("resource must be an https URL with no fragment");
+  // A connection made from the app is bound to the resource's host, and a
+  // site is a domain name: an address that could never be bound is refused here.
+  if (config.resource !== undefined && !SITE.test(new URL(config.resource).hostname.toLowerCase())) throw new Error("resource must be on a domain name (not an IPv6 address)");
   // The public half of a signing key, shown wherever the app is listed.
   const publicJwk = config.token_auth === "private_key_jwt" && config.client_assertion_key
     ? publicJwkOf(config.client_assertion_key, { ...(config.client_assertion_kid ? { kid: config.client_assertion_kid } : {}), ...(config.client_assertion_alg ? { alg: config.client_assertion_alg } : {}) }) as Record<string, unknown>

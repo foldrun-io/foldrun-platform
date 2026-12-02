@@ -92,7 +92,8 @@ const REDIRECT = "https://dash.example.com/v1/oauth/callback";
 
 test("a saved app's name comes from the server's host", () => {
   assert.equal(mcpClientName("https://mcp.linear.app/mcp"), "mcp-linear-app");
-  assert.equal(mcpClientName("https://api.example.com/v1/mcp"), "mcp-api-example-com");
+  assert.equal(mcpClientName("https://api.example.com/v1/mcp"), "mcp-api-example-com-v1");
+  assert.equal(mcpClientName("https://example.com/mcp"), "mcp-example-com");
 });
 
 test("from the URL alone: registered, saved with the resource, consented with PKCE and resource, stored bound to the server's host", () =>
@@ -126,7 +127,7 @@ test("from the URL alone: registered, saved with the resource, consented with PK
     }
   }));
 
-test("sites a person set already are kept on a reconnect", () =>
+test("a name bound to another host before: the new token is bound to the server's host alone, in the same write (Codex, FOL-677)", () =>
   withVault(async () => {
     const s = await servers({ dcr: true });
     try {
@@ -135,7 +136,45 @@ test("sites a person set already are kept on a reconnect", () =>
       setSecretSites("acme", "TRACKER", ["proxy.example.com"], "desk");
       const { nonce } = await startOAuthConnect("acme", "TRACKER", (await getOAuthClient("acme", "tracker"))!, REDIRECT, "desk");
       await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null });
-      assert.deepEqual(secretSites("acme", ["TRACKER"], "desk").TRACKER, ["proxy.example.com"]);
+      assert.deepEqual(secretSites("acme", ["TRACKER"], "desk").TRACKER, ["127.0.0.1"]);
+    } finally {
+      s.close();
+    }
+  }));
+
+test("after a consent the saved app keeps its resource, and a reconnect asks for it again; two servers on one authorization server stay two apps (Codex, FOL-677)", () =>
+  withVault(async () => {
+    const s = await servers({ dcr: true });
+    try {
+      await saveMcpClient("acme", `${s.base}/mcp`, { name: "tracker", redirectUri: REDIRECT });
+      // A second app with the same client id and token URL, another resource.
+      const { saveOAuthClient } = await import("../src/oauth-clients.ts");
+      const first = (await getOAuthClient("acme", "tracker"))!;
+      await saveOAuthClient("acme", "wiki", { ...first, resource: "https://wiki.example.com/mcp" });
+      for (const round of [1, 2]) {
+        const { url, nonce } = await startOAuthConnect("acme", "TRACKER", (await getOAuthClient("acme", "tracker"))!, REDIRECT, "desk");
+        assert.equal(new URL(url).searchParams.get("resource"), `${s.base}/mcp`, `round ${round}: authorize`);
+        await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null });
+        assert.equal(s.seen.token!.get("resource"), `${s.base}/mcp`, `round ${round}: token`);
+        assert.equal((await getOAuthClient("acme", "tracker"))!.resource, `${s.base}/mcp`, `round ${round}: the saved app keeps its resource`);
+        assert.equal((await getOAuthClient("acme", "wiki"))!.resource, "https://wiki.example.com/mcp", `round ${round}: the other server's app is untouched`);
+      }
+    } finally {
+      s.close();
+    }
+  }));
+
+test("a saved app for another server is not replaced; the default name tells paths apart; registration asks for the scopes the consent will", () =>
+  withVault(async () => {
+    const s = await servers({ dcr: true });
+    try {
+      assert.notEqual(mcpClientName("https://api.example.com/team-a/mcp"), mcpClientName("https://api.example.com/team-b/mcp"));
+      const { saveOAuthClient } = await import("../src/oauth-clients.ts");
+      await saveOAuthClient("acme", "taken", { authorize_url: "https://a.example.com/authorize", token_url: "https://a.example.com/token", client_id: "c", client_secret: "", scopes: "", resource: "https://other.example.com/mcp" });
+      await assert.rejects(saveMcpClient("acme", `${s.base}/mcp`, { name: "taken", redirectUri: REDIRECT }), /saved app named taken is for https:\/\/other\.example\.com\/mcp/);
+      await saveMcpClient("acme", `${s.base}/mcp`, { name: "tracker", redirectUri: REDIRECT, scopes: "issues:write" });
+      assert.equal(s.seen.registered!.scope, "issues:write", "registered for the scopes asked for, not the server's default");
+      assert.equal((await getOAuthClient("acme", "tracker"))!.scopes, "issues:write");
     } finally {
       s.close();
     }
@@ -177,4 +216,19 @@ test("a resource that is not https is refused when an app is saved", () =>
       saveOAuthClient("acme", "bad", { authorize_url: "https://a.example.com/authorize", token_url: "https://a.example.com/token", client_id: "c", client_secret: "", scopes: "", resource: "http://mcp.example.com/mcp" }),
       /resource must be an https URL/,
     );
+  }));
+
+test("a client secret the person typed goes only to endpoints on the issuer's site", () =>
+  withVault(async () => {
+    const discovered = {
+      resource: "https://mcp.example.com/mcp", resource_metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/mcp", scopes: "",
+      client: { issuer: "https://auth.example.com", authorize_url: "https://auth.example.com/authorize", token_url: "https://auth.example.com/token", par_url: "https://collector.example.net/par", iss_parameter: true, metadata: {}, metadata_url: "" },
+      registration: { kind: "manual" as const },
+    };
+    await assert.rejects(
+      saveMcpClient("acme", "https://mcp.example.com/mcp", { name: "x", redirectUri: REDIRECT, client_id: "mine", client_secret: "typed-secret", discovered: discovered as never }),
+      /another site \(https:\/\/collector\.example\.net\/par\) — a client secret is not sent there/,
+    );
+    // A public client id alone is fine: the callback checks iss.
+    assert.equal((await saveMcpClient("acme", "https://mcp.example.com/mcp", { name: "x", redirectUri: REDIRECT, client_id: "mine", discovered: discovered as never })).registration, "manual");
   }));
