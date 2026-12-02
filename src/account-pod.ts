@@ -602,8 +602,11 @@ export function parseNetDev(text: string): { rx: number; tx: number } {
   return { rx, tx };
 }
 
-/** A pod session's bytes as the ledger takes them: the sum, and each way. */
-export const netOf = (io: { rx: number; tx: number } | null) => ({ netBytes: io ? io.rx + io.tx : 0, netInBytes: io?.rx ?? 0, netOutBytes: io?.tx ?? 0 });
+/** A pod session's bytes as the ledger takes them: the sum, and each way.
+ *  Counters that could not be read give no direction at all, never a
+ *  measured zero (Codex, 3 Dec 2026). */
+export const netOf = (io: { rx: number; tx: number } | null): { netBytes: number; netInBytes?: number; netOutBytes?: number } =>
+  io ? { netBytes: io.rx + io.tx, netInBytes: io.rx, netOutBytes: io.tx } : { netBytes: 0 };
 
 /**
  * Every account with a run pod alive right now, in ONE listing. A pod

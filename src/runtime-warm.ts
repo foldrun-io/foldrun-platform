@@ -426,7 +426,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   // The rates in force when the pod is made are the ones it is billed at.
   const pricing = billing().priceSnapshot?.() ?? null;
   const startedAt = new Date();
-  let net = { netBytes: 0, netInBytes: 0, netOutBytes: 0 };
+  let net: { netBytes: number; netInBytes?: number; netOutBytes?: number } = { netBytes: 0 };
   let ran = false;
   let placed: number | null = null;
   let seenAt: number | null = null;
@@ -459,7 +459,11 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     }
     const logs = await kc(["logs", name, "-n", ns]);
     const result = parseWarmOutput(logs.out);
-    net = { netBytes: result.netBytes ?? 0, netInBytes: result.netInBytes ?? 0, netOutBytes: result.netOutBytes ?? 0 };
+    // Each way only as the line said it: a line with a total alone stays
+    // a total (Codex), not two measured zeros.
+    net = { netBytes: result.netBytes ?? 0, ...(result.netInBytes !== undefined ? { netInBytes: result.netInBytes } : {}), ...(result.netOutBytes !== undefined ? { netOutBytes: result.netOutBytes } : {}) };
+    // A line that says bytes moved proves the pod ran, as a counter read does.
+    if ((result.netInBytes ?? 0) > 0 || (result.netOutBytes ?? 0) > 0 || (result.netBytes ?? 0) > 0) ran = true;
     // No line to say it (the build was cut off at its deadline, still
     // running): ask the pod's own counters before it goes (Codex, 3 Dec
     // 2026 — a timed-out build that downloaded packages read as nothing).

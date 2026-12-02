@@ -17,9 +17,9 @@ test("/proc/net/dev: bytes received and sent apart, every interface but the loop
   assert.deepEqual(parseNetDev(""), { rx: 0, tx: 0 });
 });
 
-test("a pod session's bytes: the sum and each way; a pod that could not answer moved nothing", () => {
+test("a pod session's bytes: the sum and each way; a pod that could not answer names no direction", () => {
   assert.deepEqual(netOf({ rx: 30, tx: 5 }), { netBytes: 35, netInBytes: 30, netOutBytes: 5 });
-  assert.deepEqual(netOf(null), { netBytes: 0, netInBytes: 0, netOutBytes: 0 });
+  assert.deepEqual(netOf(null), { netBytes: 0 }, "unread: no direction, never a measured zero");
 });
 
 test("a warm build's line carries received and sent; an older line its total alone", () => {
