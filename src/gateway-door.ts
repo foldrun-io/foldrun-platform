@@ -2262,9 +2262,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The model list kept to what can be called (below) is asked for whole, so
   // no page of it comes back empty to a paging SDK, which stops there (Codex).
   const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && who.grant.credential !== "login" && !(opts.operatorRun && operator && !opts.operatorMetered);
+  // Fable is a Max model (owner, 16 Nov 2026; 2 Dec 2026: "models doesn't
+  // offer fable, only offers for max"): an account on Starter or Pro is not
+  // offered it, whichever way the list comes (a priced list, or the login's
+  // own), so Claude Desktop never picks a model its plan refuses.
+  const hideFable = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (await fableHiddenFor(who.tenant));
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
   const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
-  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced ? wholeListQuery(search) : search}`;
+  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable ? wholeListQuery(search) : search}`;
   let target = onLogin ? onLogin.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -2607,6 +2612,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (typeof model !== "string") return false;
       // A model mapped to a provider taken off the list is refused too (Codex).
       if (routed.provider !== "anthropic" && !offered.includes(routed.provider)) return false;
+      if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(model))) return false;
       const price = listedPrice(routed.provider, model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS[routed.provider], price) === null;
     });
@@ -2615,6 +2621,23 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     out["content-type"] = "application/json";
     res.writeHead(200, out);
     res.end(shown);
+    return;
+  }
+  if (hideFable && upstream.status === 200) {
+    // The login's own list (a subscriber's key on the Claude logins): asked
+    // for whole above, Fable left out, then paged as the caller asked, so no
+    // page comes back empty with a cursor missing (Codex). A model the key
+    // maps onto Fable is left out too.
+    const got = await readCapped(upstream, MODEL_LIST_MAX_BYTES);
+    clearTimeout(idle);
+    if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
+    const listed = pricedModels(got, search, (id) => !FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider)));
+    if (typeof listed !== "string") return fail(res, 400, listed.error);
+    out["content-type"] = "application/json";
+    res.writeHead(200, out);
+    res.end(listed);
     return;
   }
   res.writeHead(upstream.status, out);
@@ -3637,6 +3660,34 @@ async function readCapped(r: Response, max: number): Promise<string | null> {
  *  (default 20, 1–1000), after_id, before_id — as Anthropic pages it (Codex).
  *  A body that is not a list goes back as it came. Past 1000 models the
  *  provider's later pages are not read: Anthropic lists a few dozen. */
+export const FABLE_ID = /fable/i;
+
+/** The model a call naming `id` is sent as: the key's own model map, then
+ *  the route (a tier name resolved), as the priced list reads it (Codex). */
+function resolvedModelOf(id: string, models: GatewayWho["grant"]["models"], leased?: Parameters<typeof routeOf>[3]): string {
+  const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), models), leased);
+  if ("error" in routed || !routed.body) return id;
+  try {
+    const m = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;
+    return typeof m === "string" ? m : id;
+  } catch {
+    return id;
+  }
+}
+
+/** Whether an account's model list leaves Fable out: everyone but a live
+ *  Max plan (owner, 2 Dec 2026: "only offers for max"). Unread plan: left
+ *  out. An install that sells no plans (no livePlan): offered. */
+async function fableHiddenFor(tenant: string): Promise<boolean> {
+  const read = billing().livePlan;
+  if (!read) return false;
+  try {
+    return (await read(tenant)) !== "max";
+  } catch {
+    return true;
+  }
+}
+
 export function pricedModels(body: string, search: string, priced: (id: string) => boolean): string | { error: string } {
   let j: { data?: unknown; first_id?: unknown; last_id?: unknown };
   try {

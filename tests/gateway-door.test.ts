@@ -3377,3 +3377,10 @@ test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan
     door.setGatewayPlanNowForTests(null);
   }
 });
+
+test("Starter and Pro are not offered Fable (owner, 2 Dec 2026): the whole list without Fable, paged after, so a first page is never empty with a cursor missing", () => {
+  const body = JSON.stringify({ data: [{ id: "claude-fable-5-2" }, { id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }], has_more: false, first_id: "claude-fable-5-2", last_id: "claude-sonnet-5-5" });
+  const keep = (id: string) => !door.FABLE_ID.test(id);
+  assert.deepEqual(JSON.parse(door.pricedModels(body, "?limit=1", keep) as string), { data: [{ id: "claude-opus-5-5" }], has_more: true, first_id: "claude-opus-5-5", last_id: "claude-opus-5-5" });
+  assert.deepEqual(JSON.parse(door.pricedModels(body, "", keep) as string).data.map((m: { id: string }) => m.id), ["claude-opus-5-5", "claude-sonnet-5-5"]);
+});
