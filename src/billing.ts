@@ -350,7 +350,7 @@ export interface LoginPool {
   /** `code` on a refusal: the error code to answer with (`model_unavailable`
    *  for a model the console's price list does not name, FOL-604); absent,
    *  `login_share`. */
-  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number } }>;
+  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),

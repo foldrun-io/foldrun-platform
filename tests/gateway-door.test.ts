@@ -3101,6 +3101,55 @@ test("an account on its Claude subscription: every key goes through the login po
   }
 });
 
+test("no foldrun API key (owner, 2 Dec 2026): a call naming an end customer goes on the login pool too — metered every call, the key's own limits held, never on the plan's share", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_customers", { id: "cust", gateway: { capUsd: 20, dailyUsd: null }, requireCustomer: true });
+  const picks: { keyId: string; metered?: boolean }[] = [];
+  const records: { extra?: boolean }[] = [];
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+  door.setGatewayLoginAllowedForTests(() => true);
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick(who, _model, _now, metered) {
+      picks.push({ keyId: who.keyId, metered });
+      return { login: "a", token: "sk-ant-oat01-pool-a" };
+    },
+    async record(_who, c) {
+      records.push({ extra: c.extra });
+    },
+    async shareOf() {
+      return { windows: [] };
+    },
+  }));
+  try {
+    await withDoor({ noKey: true }, table, async ({ url, up }) => {
+      const e = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_customers", "x-foldrun-customer": "c1" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }) });
+      assert.equal(e.status, 200, await e.clone().text());
+      await e.text();
+      assert.deepEqual(picks, [{ keyId: "cust", metered: true }], "the pool, asked for a call the wallet pays in full");
+      assert.equal(up.seen[0].headers.authorization, "Bearer sk-ant-oat01-pool-a");
+      assert.equal(up.seen[0].headers["x-api-key"], undefined, "no key");
+      assert.ok((await usage.spentByJob("acme", "gateway:cust")) > 0, "metered against the key");
+      for (let i = 0; i < 20 && !records.length; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(records, [{ extra: true }], "told to the pool as paid, not on the plan's share");
+    });
+    // A login key naming an end customer: the wallet's in full too (Codex).
+    const t2: Record<string, ApiKeyRow> = {};
+    add(t2, "mda_lk", { id: "lk", gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
+    picks.length = 0;
+    await withDoor({}, t2, async ({ url }) => {
+      const e = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_lk", "x-foldrun-customer": "c2" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }) });
+      assert.equal(e.status, 200, await e.clone().text());
+      await e.text();
+      assert.deepEqual(picks, [{ keyId: "lk", metered: true }]);
+      assert.ok((await usage.spentByJob("acme", "gateway:lk")) > 0, "metered");
+    });
+  } finally {
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
+  }
+});
+
 test("on a lease, a bare model id and a model list are the lease provider's own", () => {
   const r = door.routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "deepseek-chat-bare", messages: [] })), "moonshot");
   assert.ok(!("error" in r) && r.provider === "moonshot");
