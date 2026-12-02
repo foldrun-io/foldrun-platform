@@ -5,15 +5,19 @@
 // meter per lease and leg on this process (never a meter per request: a
 // page load is hundreds of them, and each meter is a field in the receipt).
 //
-// The unit is the HTTP bytes the exchange moved upstream: its request head
-// and body as sent, its response head and body as they came (compressed
-// when the site compressed them, never decoded). TLS framing and the
-// handshake belong to a pooled connection, not an exchange, and are not
-// counted here; an unread CONNECT tunnel counts them (its socket is the
-// exchange). Written down in foldrun-infra docs/traffic-billing-plan.md.
+// The unit is the exchange's HTTP bytes, normalised: each head as HTTP/1.1
+// writes it (Host included), each body as it was encoded on the way
+// (compressed when the site compressed it, never decoded), no transfer
+// framing. The same number whether the connection spoke HTTP/1.1 or
+// HTTP/2, chunked or not. TLS framing and the handshake belong to a pooled
+// connection, not an exchange, and are not counted here; an unread CONNECT
+// tunnel counts them (its socket is the exchange). A request's bytes count
+// once the site starts its answer: one refused before that sent nothing.
+// Written down in foldrun-infra docs/traffic-billing-plan.md.
 //
 // A meter closes when its lease is released on this process
-// (closeExchangesOf), or once idle with nothing in flight; it checkpoints on
+// (closeExchangesOf: at once with nothing in flight, else when the last
+// exchange ends, within RELEASE_MS), or once idle with nothing in flight; it checkpoints on
 // bytes and on the clock meanwhile, so a replica that never sees the release
 // still lands what it counted within CHECKPOINT_MS.
 
@@ -26,6 +30,8 @@ export class ExchangeMeter {
   private inflight = 0;
   private idle: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Released: closes when the last exchange ends. */
+  private releasing: NodeJS.Timeout | null = null;
   private readonly meter: RelayMeter;
   private readonly forget: () => void;
 
@@ -57,6 +63,7 @@ export class ExchangeMeter {
   end(): void {
     this.inflight = Math.max(0, this.inflight - 1);
     if (this.inflight || this.closed) return;
+    if (this.releasing) return this.close();
     if (this.idle) clearTimeout(this.idle);
     this.idle = setTimeout(() => this.close(), idleMs());
     this.idle.unref?.();
@@ -66,15 +73,34 @@ export class ExchangeMeter {
     return this.closed;
   }
 
+  /** The lease is released: close now with nothing in flight, else when the
+   *  last exchange ends — its tail counted — or at RELEASE_MS at the latest. */
+  release(): void {
+    if (this.closed || this.releasing) return;
+    if (!this.inflight) return this.close();
+    this.releasing = setTimeout(() => this.close(), RELEASE_MS);
+    this.releasing.unref?.();
+  }
+
+  /** Resolves once what it counted has landed, or the meter gave up. */
+  landed(): Promise<void> {
+    return this.meter.landed().done;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
     if (this.idle) clearTimeout(this.idle);
     this.idle = null;
+    if (this.releasing) clearTimeout(this.releasing);
+    this.releasing = null;
     this.forget();
     this.meter.close(this.counts());
   }
 }
+
+/** How long a released meter waits for its exchanges in flight. */
+const RELEASE_MS = 60_000;
 
 /** How long a meter with nothing in flight stays open for the next request. */
 function idleMs(): number {
@@ -105,14 +131,26 @@ export function exchangeMeter(lease: { token: string; tenant: string; runId: str
   return made;
 }
 
-/** A lease released here: its meters send their last bytes now. */
+/** A lease released here: its meters send their last bytes once the
+ *  exchanges in flight have ended (Codex: a release must not drop a
+ *  response still streaming). */
 export function closeExchangesOf(token: string): void {
-  for (const m of [...(meters.get(token)?.values() ?? [])]) m.close();
+  for (const m of [...(meters.get(token)?.values() ?? [])]) m.release();
 }
 
 /** The proxy stopping: every meter sends what it has. */
 export function closeAllExchanges(): void {
   for (const byLeg of [...meters.values()]) for (const m of [...byLeg.values()]) m.close();
+}
+
+/** The proxy exiting: every meter closes, and this resolves once their last
+ *  checkpoints landed, or after `ms` (Codex: an exit must not drop them). */
+export async function flushAllExchanges(ms: number): Promise<void> {
+  const all = [...meters.values()].flatMap((byLeg) => [...byLeg.values()]);
+  for (const m of all) m.close();
+  let t: NodeJS.Timeout | undefined;
+  await Promise.race([Promise.all(all.map((m) => m.landed())), new Promise<void>((r) => (t = setTimeout(r, ms)))]);
+  clearTimeout(t);
 }
 
 /** For tests. */

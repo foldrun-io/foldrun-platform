@@ -31,6 +31,7 @@
 // Runs on the runner image's Node (22), no packages of its own.
 
 import http from "node:http";
+import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -94,12 +95,11 @@ export function callEnv(sent, token, opts = {}) {
   }
   const egress = opts.egress ?? EGRESS;
   const u = new URL(egress);
-  // The proxy's signed name for this lease's browse service, when it sent
-  // one (traffic plan C4: browsing is inside the browse price): the forward
-  // door counts what the browser moves as exempt. Anything else, the plain
-  // name (the step's own traffic).
-  const user = typeof opts.user === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(opts.user) ? opts.user : "foldrun";
-  const door = `${u.protocol}//${user}:${token}@${u.host}`;
+  // The browser's proxy: the call's own relay on this pod's loopback when
+  // there is one (startBrowseRelay — it adds the proxy's signed name, which
+  // never enters this environment), else the proxy itself.
+  const via = typeof opts.relay === "string" && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(opts.relay) ? new URL(opts.relay) : u;
+  const door = `${via.protocol}//foldrun:${token}@${via.host}`;
   Object.assign(env, {
     HTTPS_PROXY: door, HTTP_PROXY: door, https_proxy: door, http_proxy: door,
     // The service's own calls (none, today) and the live-view frames go to
@@ -222,6 +222,7 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
   const scratch = fs.mkdtempSync(path.join(SCRATCH, "call-"));
   const root = path.join(scratch, "w");
   const tmp = path.join(scratch, "tmp");
+  let relay = null;
   try {
     fs.mkdirSync(tmp, { recursive: true });
     fs.mkdirSync(root, { recursive: true });
@@ -243,8 +244,13 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     try { fs.lstatSync(wsLink); } catch { wsTaken = false; }
     if (!wsTaken) fs.symlinkSync(path.relative(cwd, root) || ".", wsLink, "dir");
     const ca = typeof req.headers["x-foldrun-egress-ca"] === "string" ? req.headers["x-foldrun-egress-ca"] : undefined;
-    const user = typeof req.headers["x-foldrun-browse-user"] === "string" ? req.headers["x-foldrun-browse-user"] : undefined;
-    const { env, dropped } = callEnv(body.env, token, { tmp, ca, user });
+    // The proxy's signed name for this lease's browse service (traffic plan
+    // C4: browsing is inside the browse price). Held here, in the service,
+    // by the call's relay: never in the call's environment, where a secret
+    // name the step picks could read it (Codex).
+    const user = typeof req.headers["x-foldrun-browse-user"] === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(req.headers["x-foldrun-browse-user"]) ? req.headers["x-foldrun-browse-user"] : null;
+    if (user) relay = await startBrowseRelay(EGRESS, user, token);
+    const { env, dropped } = callEnv(body.env, token, { tmp, ca, ...(relay ? { relay: relay.url } : {}) });
     if (gone.yes || res.destroyed) return;
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
@@ -307,8 +313,78 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     send({ t: "exit", code: filesLost && code === 0 ? 1 : code });
     res.end();
   } finally {
+    relay?.close();
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * A call's proxy relay, on this pod's loopback: the browser's HTTPS_PROXY
+ * points here, and every request, tunnel and WebSocket it makes goes on to
+ * the egress proxy with `user` — the proxy's name signed for this lease —
+ * in place of whatever login the client sent. The name lives in this
+ * process only. Anything that reaches the relay is this call's browsing,
+ * which is what the name says; it goes nowhere but the egress proxy.
+ */
+export function startBrowseRelay(egress, user, token) {
+  const up = new URL(egress);
+  const upPort = Number(up.port) || 80;
+  const auth = `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    // Plain HTTP, in the absolute form a proxy is sent.
+    // As they came, a flat list (repeats kept), the login swapped.
+    const headers = [];
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i].toLowerCase() !== "proxy-authorization") headers.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
+    }
+    headers.push("Proxy-Authorization", auth);
+    const out = http.request({ host: up.hostname, port: upPort, method: req.method, path: req.url, headers, agent: false }, (r) => {
+      res.writeHead(r.statusCode ?? 502, r.statusMessage, r.rawHeaders);
+      r.pipe(res);
+      r.on("error", () => res.destroy());
+    });
+    out.on("error", () => (res.headersSent ? res.destroy() : res.writeHead(502).end("browse relay: the egress proxy did not answer")));
+    res.on("close", () => out.destroy());
+    req.pipe(out);
+  });
+  // A tunnel (CONNECT) or an upgrade: the head rewritten, then bytes both ways.
+  const raw = (req, client, head) => {
+    const lines = [`${req.method} ${req.url} HTTP/1.1`];
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i].toLowerCase() !== "proxy-authorization") lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    }
+    lines.push(`Proxy-Authorization: ${auth}`);
+    const out = net.connect(upPort, up.hostname);
+    sockets.add(out);
+    const end = () => { client.destroy(); out.destroy(); };
+    out.on("error", end);
+    client.on("error", end);
+    out.on("close", () => { sockets.delete(out); client.destroy(); });
+    client.on("close", () => out.destroy());
+    out.on("connect", () => {
+      out.write(`${lines.join("\r\n")}\r\n\r\n`);
+      if (head?.length) out.write(head);
+      out.pipe(client);
+      client.pipe(out);
+    });
+  };
+  server.on("connect", raw);
+  server.on("upgrade", raw);
+  server.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        close: () => {
+          server.close();
+          for (const s of sockets) s.destroy();
+        },
+      });
+    });
+  });
 }
 
 export function startBrowseService(port = PORT) {

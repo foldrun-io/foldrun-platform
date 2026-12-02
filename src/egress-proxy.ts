@@ -84,7 +84,7 @@ import { egressCaPrk, hkdfExpand, leaseId, openForLease, sealForLease, signLease
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
 import { readReceipt, receiptKeyOf, RelayMeter, type Leg } from "./traffic-receipts.ts";
-import { closeAllExchanges, closeExchangesOf, exchangeMeter } from "./traffic-exchanges.ts";
+import { closeAllExchanges, closeExchangesOf, exchangeMeter, flushAllExchanges } from "./traffic-exchanges.ts";
 import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -3851,8 +3851,10 @@ async function forward(
   const wire = exchange ? { rx: (n: number) => exchange.add(n, 0), tx: (n: number) => exchange.add(0, n) } : undefined;
   if (exchange) {
     exchange.begin();
-    // The response's close is every way this exchange ends.
-    res.once("close", () => exchange.end());
+    // The response's close is every way this exchange ends; one that closed
+    // while the request was prepared has ended already (Codex).
+    if (res.destroyed || (res as unknown as { closed?: boolean }).closed || req.socket.destroyed) exchange.end();
+    else res.once("close", () => exchange.end());
   }
   let upstream: Response;
   try {
@@ -4226,7 +4228,8 @@ export async function forwardUpgrade(
   const exchange = exchangeMeter(lease, browse || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable");
   if (exchange) {
     exchange.begin();
-    socket.once("close", () => exchange.end());
+    if (socket.destroyed) exchange.end();
+    else socket.once("close", () => exchange.end());
   }
   const meterSocket = (s: net.Socket) => {
     if (!exchange) return;
@@ -4246,8 +4249,14 @@ export async function forwardUpgrade(
     s.on("drain", sample);
     s.once("end", sample);
     s.once("finish", sample);
+    // What the client sends is written upstream by the pipe after its data
+    // event: sampled on the next turn, so a frame sent just before a reset
+    // is counted while the socket still lives (Codex).
+    const onClient = () => setImmediate(sample);
+    socket.on("data", onClient);
     s.once("close", () => {
       clearInterval(clock);
+      socket.off("data", onClient);
       sample();
     });
   };
@@ -4951,9 +4960,9 @@ export function drainEgressProxy(graceMs: number): Promise<boolean> {
       s.closeAllConnections?.();
       // …and the tunnels, which closeAllConnections does not reach.
       closeAllTunnels();
-      closeAllExchanges();
       stopSweep();
-      resolve(false);
+      // The exchanges' last checkpoints land before the process exits (Codex).
+      void flushAllExchanges(5_000).then(() => resolve(false));
     }, graceMs);
     timer.unref();
     s.close(() => {
@@ -4961,7 +4970,7 @@ export function drainEgressProxy(graceMs: number): Promise<boolean> {
       done = true;
       clearTimeout(timer);
       stopSweep();
-      resolve(true);
+      void flushAllExchanges(5_000).then(() => resolve(true));
     });
     // Keep-alive sockets with nothing in flight would hold close() open.
     s.closeIdleConnections?.();

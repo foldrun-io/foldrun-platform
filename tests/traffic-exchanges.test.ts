@@ -184,6 +184,15 @@ async function tlsSite() {
   server.on("upgrade", (req, socket: net.Socket) => {
     const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (req.url === "/up") {
+      // Read the client's upload, then reset without a word back.
+      let got = 0;
+      socket.on("data", (d: Buffer) => {
+        got += d.length;
+        if (got >= 3_000) socket.destroy();
+      });
+      return;
+    }
     const payload = Buffer.alloc(2_000, 3);
     socket.end(Buffer.concat([Buffer.from([0x82, 126, payload.length >> 8, payload.length & 0xff]), payload]));
   });
@@ -242,13 +251,157 @@ test("intercepted HTTPS and a WebSocket inside it are counted; under the browse 
   }
 });
 
-test("the browse service's browser uses the signed name it was handed, and the plain one for anything else", async () => {
+test("the browse service holds the signed name in its relay: the call's environment never has it, and what the browser sends through it is exempt", async () => {
+  const { callEnv, startBrowseRelay } = await import("../src/browse-service.mjs");
+  const s = await site();
+  try {
+    await withProxy(async (port) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x7", grant: open(), step: 0, meter: meterId() } as never))!;
+      const token = tokenOf(lease.proxy!);
+      const user = browseProxyUser(token)!;
+      const relay = await startBrowseRelay(`http://127.0.0.1:${port}`, user, token);
+      try {
+        const { env } = callEnv({}, token, { egress: `http://127.0.0.1:${port}`, relay: relay.url });
+        assert.ok(!JSON.stringify(env).includes(user), "the signed name is nowhere in the call's environment");
+        assert.equal(new URL(env.HTTPS_PROXY).host, new URL(relay.url).host, "the browser's proxy is the relay");
+        assert.equal(decodeURIComponent(new URL(env.HTTPS_PROXY).username), "foldrun");
+        // Plain HTTP through the relay, with the plain login the browser has.
+        const relayPort = Number(new URL(relay.url).port);
+        const got = await viaProxy(relayPort, `http://localhost:${s.port}/a`, auth("foldrun", token));
+        assert.equal(got.body.length, PLAIN);
+        // A tunnel through the relay (CONNECT), unread by the proxy.
+        const tunnelSite = net.createServer((c) => c.once("data", () => c.end(Buffer.alloc(4_000, 1))));
+        await new Promise<void>((r) => tunnelSite.listen(0, "127.0.0.1", r));
+        const tport = (tunnelSite.address() as net.AddressInfo).port;
+        const sock = await new Promise<net.Socket>((resolve, reject) => {
+          const req = http.request({ host: "127.0.0.1", port: relayPort, method: "CONNECT", path: `localhost:${tport}`, headers: { "proxy-authorization": auth("foldrun", token) } });
+          req.on("connect", (res, c) => (res.statusCode === 200 ? resolve(c) : reject(new Error(`CONNECT ${res.statusCode}`))));
+          req.on("error", reject);
+          req.end();
+        });
+        let n = 0;
+        await new Promise<void>((resolve) => {
+          sock.on("data", (d) => (n += d.length));
+          sock.on("close", () => resolve());
+          sock.write("hi");
+        });
+        assert.equal(n, 4_000);
+        tunnelSite.close();
+      } finally {
+        relay.close();
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      await lease.release();
+      const r = (await lease.traffic!())!;
+      assert.equal(r.rxBytes + r.txBytes, 0, "nothing billable");
+      assert.ok(r.exemptRxBytes > GZ.length + 4_000, `exempt ${r.exemptRxBytes}`);
+    });
+  } finally {
+    s.close();
+  }
+});
+
+test("the call's environment points at the relay only when it is a loopback address", async () => {
   const { callEnv } = await import("../src/browse-service.mjs");
   const token = "x".repeat(20);
-  const signed = `browse.${"b".repeat(43)}`;
-  const userOf = (opts: Record<string, unknown>) => decodeURIComponent(new URL(callEnv({}, token, { egress: "http://egress:8090", ...opts }).env.HTTPS_PROXY).username);
-  assert.equal(userOf({ user: signed }), signed);
-  assert.equal(userOf({}), "foldrun");
-  assert.equal(userOf({ user: "browse.short" }), "foldrun");
-  assert.equal(userOf({ user: `evil@host:${signed}` }), "foldrun");
+  const hostOf = (relay?: string) => new URL(callEnv({}, token, { egress: "http://egress:8090", ...(relay ? { relay } : {}) }).env.HTTPS_PROXY).host;
+  assert.equal(hostOf("http://127.0.0.1:4567"), "127.0.0.1:4567");
+  assert.equal(hostOf(), "egress:8090");
+  assert.equal(hostOf("http://evil.example:80"), "egress:8090");
+});
+
+test("a release while a response still streams: its tail is counted before the meter closes", async () => {
+  // A site that sends 50,000 bytes slowly.
+  const slow = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-length": "50000" });
+    let n = 0;
+    const iv = setInterval(() => {
+      res.write(Buffer.alloc(5_000));
+      if (++n === 10) {
+        clearInterval(iv);
+        res.end();
+      }
+    }, 30);
+  });
+  await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
+  const sp = (slow.address() as net.AddressInfo).port;
+  try {
+    await withProxy(async (port) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x8", grant: open(), step: 0, meter: meterId() } as never))!;
+      const done = viaProxy(port, `http://localhost:${sp}/slow`, auth("foldrun", tokenOf(lease.proxy!)));
+      await new Promise((r) => setTimeout(r, 100));
+      await lease.release();
+      const got = await done;
+      assert.equal(got.body.length, 50_000);
+      await new Promise((r) => setTimeout(r, 100));
+      const r = (await lease.traffic!())!;
+      assert.ok(r.rxBytes >= 50_000, `received ${r.rxBytes}: the whole answer, not what had come by the release`);
+    });
+  } finally {
+    slow.close();
+  }
+});
+
+test("a request refused before it reached a site counts nothing", async () => {
+  // A port nothing listens on.
+  const dead = net.createServer();
+  await new Promise<void>((r) => dead.listen(0, "127.0.0.1", r));
+  const dp = (dead.address() as net.AddressInfo).port;
+  await new Promise<void>((r) => dead.close(() => r()));
+  await withProxy(async (port) => {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x9", grant: open(), step: 0, meter: meterId() } as never))!;
+    const got = await viaProxy(port, `http://localhost:${dp}/x`, auth("foldrun", tokenOf(lease.proxy!)), { method: "POST", body: Buffer.alloc(3_000) });
+    assert.equal(got.status, 502);
+    await lease.release();
+    const r = await lease.traffic!();
+    assert.equal((r?.rxBytes ?? 0) + (r?.txBytes ?? 0), 0, `nothing counted: ${JSON.stringify(r)}`);
+  });
+});
+
+test("a WebSocket upload just before a reset is counted; under the browse service's login, as exempt", async () => {
+  const s = await tlsSite();
+  process.env.FOLDRUN_NETWORK_ENFORCE = "1";
+  const upload = async (user: (token: string) => string) => {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: `run-ws-${crypto.randomUUID()}`, grant: bound(), step: 0, meter: meterId() } as never))!;
+    const token = tokenOf(lease.proxy!);
+    const ws = await intercepted(port_, `localhost:${s.port}`, auth(user(token), token), lease.ca!);
+    const key = crypto.randomBytes(16).toString("base64");
+    const closed = new Promise<void>((r) => ws.on("close", () => r()));
+    ws.on("error", () => undefined);
+    let head = "";
+    await new Promise<void>((resolve) => {
+      const onData = (d: Buffer) => {
+        head += d.toString("latin1");
+        if (head.includes("\r\n\r\n")) {
+          ws.off("data", onData);
+          resolve();
+        }
+      };
+      ws.on("data", onData);
+      ws.write(`GET /up HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+    });
+    assert.match(head, /^HTTP\/1\.1 101 /);
+    // One masked binary frame of 3,000 bytes.
+    const payload = Buffer.alloc(3_000, 9);
+    const mask = crypto.randomBytes(4);
+    ws.write(Buffer.concat([Buffer.from([0x82, 0x80 | 126, payload.length >> 8, payload.length & 0xff]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]));
+    await closed;
+    await new Promise((r) => setTimeout(r, 100));
+    await lease.release();
+    return (await lease.traffic!())!;
+  };
+  let port_ = 0;
+  try {
+    await withProxy(async (port) => {
+      port_ = port;
+      const own = await upload(() => "foldrun");
+      assert.ok(own.txBytes > 3_000, `sent ${own.txBytes}: the frame, though the site reset at once`);
+      const browsing = await upload((t) => browseProxyUser(t)!);
+      assert.equal(browsing.rxBytes + browsing.txBytes, 0, "nothing billable");
+      assert.ok(browsing.exemptTxBytes > 3_000, `exempt sent ${browsing.exemptTxBytes}`);
+    });
+  } finally {
+    delete process.env.FOLDRUN_NETWORK_ENFORCE;
+    s.close();
+  }
 });

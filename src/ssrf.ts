@@ -350,8 +350,9 @@ async function* countedBody(body: AsyncIterable<unknown> | Iterable<unknown>, c:
 
 /** The handler fetch gave, with the response's head and body counted as
  *  they arrive (raw: before fetch decodes them). Both of undici's handler
- *  shapes are counted; it calls one or the other, never both. */
-function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler): Dispatcher.DispatchHandler {
+ *  shapes are counted; it calls one or the other, never both. `started`
+ *  runs as the answer begins. */
+function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler, started: () => void): Dispatcher.DispatchHandler {
   type Fn = (...a: unknown[]) => unknown;
   const h = handler as unknown as Record<string | symbol, unknown>;
   const call = (name: string, args: unknown[]) => (typeof h[name] === "function" ? (h[name] as Fn).apply(handler, args) : undefined);
@@ -359,6 +360,7 @@ function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler): Dis
     get(target, prop) {
       if (prop === "onResponseStart") {
         return (controller: unknown, statusCode: number, headers: unknown, statusMessage?: string) => {
+          started();
           c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusMessage ?? ""}`, headers));
           return call("onResponseStart", [controller, statusCode, headers, statusMessage]);
         };
@@ -371,6 +373,7 @@ function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler): Dis
       }
       if (prop === "onHeaders" && typeof h.onHeaders === "function") {
         return (statusCode: number, rawHeaders: unknown, resume: unknown, statusText?: string) => {
+          started();
           c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusText ?? ""}`, rawHeaders));
           return call("onHeaders", [statusCode, rawHeaders, resume, statusText]);
         };
@@ -387,17 +390,47 @@ function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler): Dis
   });
 }
 
-/** The dispatcher, counting each exchange it carries into `c`. */
+/** The headers as sent: the Host undici adds when none is given. */
+function withHost(headers: unknown, origin: unknown): unknown {
+  let host = "";
+  try {
+    host = new URL(String(origin)).host;
+  } catch {
+    return headers;
+  }
+  if (Array.isArray(headers)) return headers.some((v, i) => i % 2 === 0 && String(v).toLowerCase() === "host") ? headers : [...headers, "host", host];
+  if (headers && typeof headers === "object") return Object.keys(headers).some((k) => k.toLowerCase() === "host") ? headers : { ...headers, host };
+  return { host };
+}
+
+/** The dispatcher, counting each exchange it carries into `c` — the
+ *  normalised unit (traffic-exchanges.ts): heads as HTTP/1.1 writes them,
+ *  bodies as encoded, no transfer framing. What the request sends is held
+ *  until the site starts its answer: a request refused before it (a name
+ *  that does not resolve, a refused connection, a failed handshake) sent
+ *  nothing that counts (Codex). */
 function counted(d: Dispatcher, c: WireCount): Dispatcher {
   return d.compose((dispatch) => (opts, handler) => {
-    c.tx(headBytes(`${opts.method} ${opts.path} HTTP/1.1`, opts.headers));
+    let pending = 0;
+    let begun = false;
+    const tx: WireCount = {
+      tx: (n) => (begun ? c.tx(n) : (pending += n)),
+      rx: (n) => c.rx(n),
+    };
+    const started = () => {
+      if (begun) return;
+      begun = true;
+      c.tx(pending);
+      pending = 0;
+    };
+    tx.tx(headBytes(`${opts.method} ${opts.path} HTTP/1.1`, withHost(opts.headers, opts.origin)));
     const b = opts.body as unknown;
     let body = opts.body;
     if (b != null) {
-      if (typeof b === "string" || (b && typeof (b as ArrayBufferView).byteLength === "number")) c.tx(bodyBytes(b));
-      else if (b && (typeof (b as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function" || typeof (b as Iterable<unknown>)[Symbol.iterator] === "function")) body = countedBody(b as AsyncIterable<unknown>, c) as never;
+      if (typeof b === "string" || (b && typeof (b as ArrayBufferView).byteLength === "number")) tx.tx(bodyBytes(b));
+      else if (b && (typeof (b as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function" || typeof (b as Iterable<unknown>)[Symbol.iterator] === "function")) body = countedBody(b as AsyncIterable<unknown>, tx) as never;
     }
-    return dispatch({ ...opts, body }, countingHandler(c, handler));
+    return dispatch({ ...opts, body }, countingHandler(c, handler, started));
   });
 }
 
