@@ -202,3 +202,14 @@ test("closeQuestions: an ended attempt's questions leave the open list, and a la
   assert.equal(late?.closed, true, "a late answer to a closed question is refused");
   assert.equal((await getQuestion("t655", "run-655", a.id))?.answer, undefined);
 });
+
+test("closeQuestions with the step's index also closes one whose reply never reached the pod (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion } = await import("../src/operator-store.ts");
+  const lost = await postQuestion("t655b", "run-655b", { question: "Ship it?", step: 2 });
+  const other = await postQuestion("t655b", "run-655b", { question: "Which domain?", step: 3 });
+  const elsewhere = await postQuestion("t655b", "run-other", { question: "Same step, other run?", step: 2 });
+  await egressHooks.closeQuestions!({ tenant: "t655b", runId: "run-655b", ids: [], step: 2 });
+  assert.deepEqual((await openQuestions("t655b")).map((q) => q.id).sort(), [other.id, elsewhere.id].sort());
+  assert.equal((await answerQuestion("t655b", "run-655b", lost.id, "yes", "dev@example.com"))?.closed, true);
+});

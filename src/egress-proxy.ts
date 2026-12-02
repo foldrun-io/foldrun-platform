@@ -121,6 +121,7 @@ import {
   getDelegation,
   getQuestion,
   markStepEnded,
+  openQuestions,
   postDelegation,
   postMessage,
   postQuestion,
@@ -1349,9 +1350,15 @@ export const egressHooks: EgressHooks = {
     await markStepEnded(tenant, runId, step);
   },
   // FOL-655: the attempt that asked these is over; off the open list, and a
-  // late answer is refused (closeQuestion keeps one that was answered).
-  async closeQuestions({ tenant, runId, ids }) {
-    for (const id of ids) await closeQuestion(tenant, runId, id);
+  // late answer is refused (closeQuestion keeps one that was answered). With
+  // the step's index, every question still open under it goes too: one the
+  // store took whose reply never reached the pod is in no trace.
+  async closeQuestions({ tenant, runId, ids, step }) {
+    const all = new Set(ids);
+    if (typeof step === "number") {
+      for (const q of await openQuestions(tenant)) if (q.runId === runId && q.step === step) all.add(q.id);
+    }
+    for (const id of all) await closeQuestion(tenant, runId, id);
   },
   delegations: serveDelegations,
   async lease({ tenant, runId, grant, test, step, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number }) {

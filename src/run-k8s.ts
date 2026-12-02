@@ -72,16 +72,17 @@ import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAl
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
 
-/** On a test run's pod; the label the run namespace's deny-world policy selects on. */
-
 /** A deadline outside the step (the pod's activeDeadlineSeconds, the
  *  worker's backstop): its `timeout:`, room for every question it may ask
  *  a person to wait in full (FOL-654: those waits stop the step's own clock),
- *  and `marginSec`. No `timeout:`, no deadline. */
+ *  and `marginSec`. Whole seconds, rounded up: activeDeadlineSeconds takes an
+ *  integer, and `ask: {timeout: 30.5}` is a valid duration. No `timeout:`,
+ *  no deadline. */
 export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number } | null }, marginSec: number): number | undefined {
-  return input.timeoutSec ? input.timeoutSec + askAllowanceSec(input.ask) + marginSec : undefined;
+  return input.timeoutSec ? Math.ceil(input.timeoutSec + askAllowanceSec(input.ask) + marginSec) : undefined;
 }
 
+/** On a test run's pod; the label the run namespace's deny-world policy selects on. */
 export const TEST_LABEL = "foldrun.io/test";
 import { isPlatformPath, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
