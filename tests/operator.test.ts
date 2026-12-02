@@ -189,3 +189,16 @@ test("session_send — a cloud job reaches only the session that started it; any
     await notAJob.release();
   });
 });
+
+test("closeQuestions: an ended attempt's questions leave the open list, and a late answer is refused (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion } = await import("../src/operator-store.ts");
+  const a = await postQuestion("t655", "run-655", { question: "Ship it?", step: 4 });
+  const b = await postQuestion("t655", "run-655", { question: "Which domain?", step: 5 });
+  assert.equal((await openQuestions("t655")).length, 2);
+  await egressHooks.closeQuestions!({ tenant: "t655", runId: "run-655", ids: [a.id] });
+  assert.deepEqual((await openQuestions("t655")).map((q) => q.id), [b.id], "only the other step's question stays open");
+  const late = await answerQuestion("t655", "run-655", a.id, "yes", "dev@example.com");
+  assert.equal(late?.closed, true, "a late answer to a closed question is refused");
+  assert.equal((await getQuestion("t655", "run-655", a.id))?.answer, undefined);
+});

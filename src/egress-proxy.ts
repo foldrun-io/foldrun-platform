@@ -1348,6 +1348,11 @@ export const egressHooks: EgressHooks = {
   async stepEnded({ tenant, runId, step }) {
     await markStepEnded(tenant, runId, step);
   },
+  // FOL-655: the attempt that asked these is over; off the open list, and a
+  // late answer is refused (closeQuestion keeps one that was answered).
+  async closeQuestions({ tenant, runId, ids }) {
+    for (const id of ids) await closeQuestion(tenant, runId, id);
+  },
   delegations: serveDelegations,
   async lease({ tenant, runId, grant, test, step, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number }) {
     const base = egressUrl();
