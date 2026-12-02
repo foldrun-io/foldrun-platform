@@ -13,13 +13,28 @@
 import type net from "node:net";
 
 const open = new Map<string, Set<net.Socket>>();
+/** Leases released on this process, for a while: a CONNECT that passed its
+ *  lease check before the release but registers after it is closed at once,
+ *  not left to the next sweep (Codex). */
+const released = new Map<string, number>();
+const RELEASED_MS = 10 * 60_000;
+
 /** What a connection does before it is closed by its lease's release: its
  *  traffic meter sends its last checkpoint now, not ticks later. */
 const finishers = new WeakMap<net.Socket, () => void>();
 
 /** Hold `socket` under the lease `token` until it closes. */
-export function trackTunnel(token: string, socket: net.Socket, finish?: () => void): void {
+export function trackTunnel(token: string, socket: net.Socket, finish?: () => void): boolean {
   if (finish) finishers.set(socket, finish);
+  if (released.has(token)) {
+    try {
+      finish?.();
+    } catch {
+      // closed anyway
+    }
+    socket.destroy();
+    return false;
+  }
   let set = open.get(token);
   if (!set) open.set(token, (set = new Set()));
   set.add(socket);
@@ -29,6 +44,7 @@ export function trackTunnel(token: string, socket: net.Socket, finish?: () => vo
     s.delete(socket);
     if (!s.size) open.delete(token);
   });
+  return true;
 }
 
 /** How many connections are open under `token` (tests, and the sweep's count). */
@@ -67,6 +83,12 @@ export async function closeEndedTunnels(alive: (token: string) => Promise<boolea
  *  released here, so their last bytes reach the receipt before the runner
  *  reads it (traffic-receipts.ts), not at the next sweep. */
 export function closeTunnelsOf(token: string): number {
+  const now = Date.now();
+  released.set(token, now);
+  for (const [t, at] of released) {
+    if (now - at <= RELEASED_MS) break; // inserted in time order
+    released.delete(t);
+  }
   const set = open.get(token);
   if (!set) return 0;
   for (const s of [...set]) {

@@ -4600,7 +4600,7 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     secure.on("error", () => undefined);
     (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port };
     // Closed when the lease ends, as a tunnel is (egress-tunnels.ts).
-    trackTunnel(lease.token, socket);
+    if (!trackTunnel(lease.token, socket)) return;
     holdToDeadline(lease, socket);
     intercepted.emit("connection", secure);
     return;
@@ -4623,21 +4623,32 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   // back, sent is what went to it. A shadow meter: nothing is priced from it.
   const receipt = receiptKeyOf(lease);
   let meter: RelayMeter | null = null;
+  let sent = { rx: 0, tx: 0 };
+  let counts = () => sent;
   upstream.on("connect", () => {
     opened = true;
     // Sent: what left for the site, not what waits in the socket's buffer
     // (Codex: a tunnel reset before it drains would count bytes never sent).
-    const counts = () => ({ rx: upstream.bytesRead, tx: Math.max(0, upstream.bytesWritten - upstream.writableLength) });
+    // Sampled only while the socket lives: once it is destroyed Node drops
+    // its buffer and writableLength reads 0, so a reset would count a write
+    // that never left (Codex). The close takes the last live sample then.
+    counts = () => (upstream.destroyed ? sent : (sent = { rx: upstream.bytesRead, tx: Math.max(sent.tx, upstream.bytesWritten - upstream.writableLength) }));
     if (receipt) {
       const m = (meter = new RelayMeter(receipt, "billable", counts));
       // On bytes too, not only the clock: a fast transfer checkpoints every
       // CHECKPOINT_BYTES, so a proxy that dies loses at most that (Codex).
+      // An upload's chunk is written upstream by the pipe after this
+      // listener runs: sample on the next turn, and when the buffer drains.
       upstream.on("data", () => m.update(counts()));
-      socket.on("data", () => m.update(counts()));
+      socket.on("data", () => setImmediate(() => m.update(counts())));
+      upstream.on("drain", () => m.update(counts()));
     }
     // Held under its lease: a tunnel is checked when it opens, and must not
     // outlive the step it was opened for (egress-tunnels.ts).
-    trackTunnel(lease.token, socket, () => meter?.close(counts()));
+    if (!trackTunnel(lease.token, socket, () => meter?.close(counts()))) {
+      upstream.destroy();
+      return;
+    }
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) upstream.write(head);
     upstream.pipe(socket);
@@ -4653,9 +4664,11 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     refuseConnect(socket, inward ? 403 : 502, `egress: ${inward ? "" : "could not reach "}${target.host}:${target.port} — ${err.message}`);
   });
   socket.on("close", () => upstream.destroy());
-  upstream.on("close", () => {
+  upstream.on("close", (hadError) => {
     socket.destroy();
-    meter?.close({ rx: upstream.bytesRead, tx: Math.max(0, upstream.bytesWritten - upstream.writableLength) });
+    // A clean close sent everything it wrote; a reset only what the last
+    // live sample saw leave. Received bytes are counted either way.
+    meter?.close(hadError ? { rx: upstream.bytesRead, tx: sent.tx } : { rx: upstream.bytesRead, tx: upstream.bytesWritten });
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }
@@ -4707,7 +4720,7 @@ export function startEgressProxy(listenPort = port()): Promise<{ port: number; c
         if (!g) return answerSocket(socket, 403, "egress: a WebSocket through this door is for a held vendor browser's own vendor only");
         if ("refuse" in g) return answerSocket(socket, 403, `egress: ${g.refuse}`);
         // Closed when the lease ends, as every tunnel is (egress-tunnels.ts).
-        trackTunnel(lease.token, socket);
+        if (!trackTunnel(lease.token, socket)) return;
         return forwardUpgrade(req, socket, head, lease, g.target, host, Date.now());
       })().catch((err) => answerSocket(socket, 502, `egress: ${err instanceof Error ? err.message : err}`));
     });

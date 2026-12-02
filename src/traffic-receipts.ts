@@ -71,35 +71,36 @@ function pruneMemory(now: number): void {
   for (const [k, rec] of memory) if (now - rec.at > RETAIN_SEC * 1000) memory.delete(k);
 }
 
-/** Checkpoints this replica has sent and not yet seen land, by receipt: a
- *  read on this replica waits for them (bounded), so a relay closed just
- *  before is in the figure. */
-const pending = new Map<string, Set<Promise<unknown>>>();
-function track(k: string, p: Promise<unknown>): void {
-  let set = pending.get(k);
-  if (!set) pending.set(k, (set = new Set()));
-  set.add(p);
-  void p.finally(() => {
-    set!.delete(p);
-    if (!set!.size) pending.delete(k);
-  }).catch(() => undefined);
+/** A store call that does not answer in time fails: the client has a
+ *  connect timeout but no command timeout (Codex). */
+const STORE_MS = 5_000;
+function inTime<T>(p: Promise<T>, ms = STORE_MS): Promise<T> {
+  let t: NodeJS.Timeout;
+  return Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`traffic receipt store: no answer in ${ms} ms`)), ms)))]).finally(() => clearTimeout(t));
 }
+
+/** Meters on this replica whose bytes have not all landed, by receipt: a
+ *  read here waits for them (bounded), so a relay closed just before is in
+ *  the figure. A meter leaves when everything it counted has landed, or it
+ *  gives up retrying. */
+const unsettled = new Map<string, Set<RelayMeter>>();
 
 /** Apply one writer's cumulative checkpoint. True when it advanced. */
 export async function checkpoint(key: ReceiptKey, writer: string, seq: number, rx: number, tx: number, leg: Leg): Promise<boolean> {
   rx = Math.max(0, Math.round(rx));
   tx = Math.max(0, Math.round(tx));
   if (cacheEnabled()) {
-    return Number(await cache()!.eval(CHECKPOINT, 1, rk(key), writer, String(seq), String(rx), String(tx), leg, String(RETAIN_SEC))) === 1;
+    return Number(await inTime(cache()!.eval(CHECKPOINT, 1, rk(key), writer, String(seq), String(rx), String(tx), leg, String(RETAIN_SEC)) as Promise<unknown>)) === 1;
   }
   const k = rk(key);
   const now = Date.now();
   pruneMemory(now);
   const rec = memory.get(k) ?? { writers: new Map(), totals: { rxBytes: 0, txBytes: 0, exemptRxBytes: 0, exemptTxBytes: 0 }, at: now };
-  rec.at = now;
   memory.set(k, rec);
   const last = rec.writers.get(writer) ?? { seq: 0, rx: 0, tx: 0 };
   if (seq <= last.seq) return false;
+  // Only an accepted checkpoint keeps the receipt longer, as on Redis.
+  rec.at = now;
   const drx = Math.max(0, rx - last.rx);
   const dtx = Math.max(0, tx - last.tx);
   rec.writers.set(writer, { seq, rx: Math.max(rx, last.rx), tx: Math.max(tx, last.tx) });
@@ -116,37 +117,66 @@ export async function checkpoint(key: ReceiptKey, writer: string, seq: number, r
 /** What the step's relays have checkpointed so far, every lease together.
  *  Null where there is no receipt (the proxy saw nothing, or it expired). */
 export async function readReceipt(key: ReceiptKey, waitMs = 2_000): Promise<Receipt | null> {
-  const waiting = pending.get(rk(key));
-  if (waiting?.size) await Promise.race([Promise.allSettled([...waiting]), new Promise((r) => setTimeout(r, waitMs).unref?.())]);
+  const waiting = unsettled.get(rk(key));
+  if (waiting?.size) {
+    let t: NodeJS.Timeout;
+    await Promise.race([Promise.allSettled([...waiting].map((m) => m.landed())), new Promise((r) => (t = setTimeout(r, waitMs)))]).finally(() => clearTimeout(t));
+  }
   if (cacheEnabled()) {
     // The four totals only: the writers' checkpoints grow with the tunnels.
-    const [brx, btx, erx, etx] = await cache()!.hmget(rk(key), "billable:rx", "billable:tx", "exempt:rx", "exempt:tx");
+    const [brx, btx, erx, etx] = await inTime(cache()!.hmget(rk(key), "billable:rx", "billable:tx", "exempt:rx", "exempt:tx"));
     if (brx == null && btx == null && erx == null && etx == null) return null;
     const n = (v: string | null) => Number(v ?? 0) || 0;
     return { rxBytes: n(brx), txBytes: n(btx), exemptRxBytes: n(erx), exemptTxBytes: n(etx) };
   }
   const rec = memory.get(rk(key));
-  return rec ? { ...rec.totals } : null;
+  if (!rec) return null;
+  if (Date.now() - rec.at > RETAIN_SEC * 1000) {
+    memory.delete(rk(key));
+    return null;
+  }
+  return { ...rec.totals };
 }
 
 /** For tests: forget the in-memory receipts. */
 export function resetReceiptsForTest(): void {
   memory.clear();
+  unsettled.clear();
 }
+
+/** The write a meter makes: the store, or a test's stand-in. */
+let write = checkpoint;
+/** For tests: put a stand-in in front of the store's checkpoint (null restores). */
+export function setCheckpointForTest(fn: typeof checkpoint | null): void {
+  write = fn ?? checkpoint;
+}
+
+/** How many times a meter tries one checkpoint before it gives up. */
+const RETRIES = 5;
 
 /**
  * One relay's meter. Give it the relay's cumulative wire counters with
  * `update`, as often as is convenient; it checkpoints on a byte threshold
- * or a clock, and `close` sends the last one. A checkpoint that fails is
- * logged and the next one carries its bytes, because each is cumulative.
+ * or a clock, and `close` sends the last one. One write at a time: a write
+ * that fails is retried (one chain per meter, backing off), always with the
+ * newest cumulative counts, so an outage costs a handful of writes, not one
+ * chain per threshold crossed.
  */
 export class RelayMeter {
   private seq = 0;
-  private sent = { rx: 0, tx: 0 };
+  /** What has landed in the store. */
+  private stored = { rx: 0, tx: 0 };
+  /** What has been counted. */
   private last = { rx: 0, tx: 0 };
+  /** What has been asked to land (a flush): a read waits only for this. */
+  private target = { rx: 0, tx: 0 };
   private at = Date.now();
   private timer: NodeJS.Timeout | null = null;
+  private retry: NodeJS.Timeout | null = null;
+  private inflight = false;
+  private failures = 0;
   private closed = false;
+  private waiters: (() => void)[] = [];
   readonly writer = crypto.randomUUID();
   private readonly key: ReceiptKey;
   private readonly leg: Leg;
@@ -162,36 +192,89 @@ export class RelayMeter {
     }
   }
 
+  private get owed(): number {
+    return this.last.rx + this.last.tx - (this.stored.rx + this.stored.tx);
+  }
+
   update(c: { rx: number; tx: number }): void {
     if (this.closed) return;
-    this.last = c;
-    const moved = c.rx + c.tx - (this.sent.rx + this.sent.tx);
-    if (moved >= CHECKPOINT_BYTES || (moved > 0 && Date.now() - this.at >= CHECKPOINT_MS)) this.flush();
+    this.count(c);
+    if (this.owed >= CHECKPOINT_BYTES || (this.owed > 0 && Date.now() - this.at >= CHECKPOINT_MS)) this.flush();
   }
 
   close(c?: { rx: number; tx: number }): void {
     if (this.closed) return;
     if (this.timer) clearInterval(this.timer);
-    this.last = c ?? this.read?.() ?? this.last;
-    if (this.last.rx + this.last.tx > this.sent.rx + this.sent.tx) this.flush();
+    this.count(c ?? this.read?.() ?? this.last);
     this.closed = true;
+    this.flush();
   }
 
-  private flush(attempt = 0): void {
+  /** Resolves when everything counted so far has landed, or the meter has
+   *  given up on it. */
+  landed(): Promise<void> {
+    if (!this.unsettledNow()) return Promise.resolve();
+    return new Promise((r) => this.waiters.push(r));
+  }
+
+  private count(c: { rx: number; tx: number }): void {
+    // Counters only rise.
+    this.last = { rx: Math.max(this.last.rx, c.rx), tx: Math.max(this.last.tx, c.tx) };
+  }
+
+  private unsettledNow(): boolean {
+    return this.target.rx + this.target.tx > this.stored.rx + this.stored.tx && this.failures <= RETRIES;
+  }
+
+  private settle(): void {
+    const k = rk(this.key);
+    if (this.unsettledNow() || this.inflight || this.retry) {
+      let set = unsettled.get(k);
+      if (!set) unsettled.set(k, (set = new Set()));
+      set.add(this);
+      return;
+    }
+    const set = unsettled.get(k);
+    set?.delete(this);
+    if (set && !set.size) unsettled.delete(k);
+    for (const w of this.waiters.splice(0)) w();
+  }
+
+  private flush(): void {
+    this.target = { ...this.last };
+    if (this.owed <= 0) return this.settle();
+    // One write at a time; the one in flight is followed by the newest counts.
+    if (this.inflight || this.retry) return this.settle();
+    this.inflight = true;
     this.seq += 1;
-    this.sent = { ...this.last };
     this.at = Date.now();
-    const { seq, sent } = this;
-    const p = checkpoint(this.key, this.writer, seq, sent.rx, sent.tx, this.leg).catch((err) => {
-      console.error(`[egress] traffic receipt ${this.key.tenant}/${this.key.runId}#${this.key.meter}: ${err instanceof Error ? err.message : err}`);
-      // Not landed: send again, cumulative and with a newer sequence, so the
-      // bytes are not lost to one failed write, even after close (Codex).
-      if (attempt < 5) {
-        const t = setTimeout(() => this.flush(attempt + 1), 500 * 2 ** attempt);
-        t.unref?.();
-      }
-    });
-    track(rk(this.key), p);
+    const sent = { ...this.last };
+    this.settle();
+    void write(this.key, this.writer, this.seq, sent.rx, sent.tx, this.leg).then(
+      () => {
+        this.inflight = false;
+        this.failures = 0;
+        this.stored = sent;
+        // Asked for while it was in flight: send it now.
+        if (this.target.rx + this.target.tx > sent.rx + sent.tx) {
+          this.flush();
+          this.target = { ...this.last };
+        } else this.settle();
+      },
+      (err) => {
+        this.inflight = false;
+        this.failures += 1;
+        console.error(`[egress] traffic receipt ${this.key.tenant}/${this.key.runId}#${this.key.meter}: ${err instanceof Error ? err.message : err}`);
+        if (this.failures <= RETRIES) {
+          const t = (this.retry = setTimeout(() => {
+            this.retry = null;
+            this.flush();
+          }, 250 * 2 ** (this.failures - 1)));
+          t.unref?.();
+        }
+        this.settle();
+      },
+    );
   }
 }
 

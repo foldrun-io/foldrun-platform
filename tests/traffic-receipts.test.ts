@@ -175,3 +175,64 @@ test("a tunnel still open at release is closed by it, and its bytes are in the r
     echo.close();
   }
 });
+
+test("an outage: one write at a time, the newest counts land once the store answers, and a read waits for them", async () => {
+  resetReceiptsForTest();
+  const { setCheckpointForTest } = await import("../src/traffic-receipts.ts");
+  let fails = 3;
+  const calls: number[] = [];
+  let inFlight = 0;
+  let most = 0;
+  setCheckpointForTest(async (k, w, seq, rx, tx, leg) => {
+    calls.push(rx);
+    most = Math.max(most, ++inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight -= 1;
+    if (fails-- > 0) throw new Error("store down");
+    return checkpoint(k, w, seq, rx, tx, leg);
+  });
+  const quiet = console.error;
+  console.error = () => undefined;
+  try {
+    const m = new RelayMeter(key, "billable");
+    m.update({ rx: 5_000, tx: 0 }); // past the threshold: a write (fails)
+    m.update({ rx: 9_000, tx: 0 }); // another crossing while it is in flight: queued, not a second chain
+    m.close({ rx: 9_500, tx: 10 });
+    const r = await readReceipt(key, 10_000);
+    assert.deepEqual(r, { rxBytes: 9_500, txBytes: 10, exemptRxBytes: 0, exemptTxBytes: 0 }, "the read waited through the retries for the close's counts");
+    assert.equal(most, 1, "never two writes of one meter at once");
+    assert.ok(calls.length <= 5, `a handful of writes, not a chain per crossing: ${calls}`);
+    assert.equal(calls.at(-1), 9_500, "the last write carries the newest counts");
+  } finally {
+    console.error = quiet;
+    setCheckpointForTest(null);
+  }
+});
+
+test("an open meter under the threshold does not keep a read waiting", async () => {
+  resetReceiptsForTest();
+  const m = new RelayMeter(key, "billable");
+  m.update({ rx: 10, tx: 0 });
+  const t0 = Date.now();
+  assert.equal(await readReceipt(key, 5_000), null);
+  assert.ok(Date.now() - t0 < 500, "nothing was asked to land");
+  m.close();
+});
+
+test("a CONNECT that registers after its lease was released here is closed at once", async () => {
+  const { closeTunnelsOf, trackTunnel, tunnelsOpen } = await import("../src/egress-tunnels.ts");
+  const server = net.createServer(() => undefined);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as net.AddressInfo).port;
+  try {
+    closeTunnelsOf("tok-late");
+    const s = await new Promise<net.Socket>((r) => { const c = net.connect(port, "127.0.0.1", () => r(c)); });
+    let finished = 0;
+    assert.equal(trackTunnel("tok-late", s, () => (finished += 1)), false);
+    assert.equal(s.destroyed, true);
+    assert.equal(finished, 1, "its meter finished first");
+    assert.equal(tunnelsOpen("tok-late"), 0);
+  } finally {
+    server.close();
+  }
+});
