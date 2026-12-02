@@ -37,3 +37,13 @@ test("a line outside the period is left out; a non-usage line has no value", asy
   const old = await membersUsage("acme", { from: "2020-01-01", to: "2020-01-31" });
   assert.deepEqual(old.members, []);
 });
+
+test("a pod session the plan covered in full counts, as a usage line does", () => {
+  // What chargePodSession writes for a plan-covered pod (foldrun-admin credits.ts).
+  const pod = { t: now, kind: "adjustment", reason: "pod", usd: 0, split: { modelUsd: 0, computeUsd: 0, networkUsd: 0, coveredUsd: 0.75 }, payer: "u3", key: "p" } as never;
+  const v = lineValue(pod);
+  assert.ok(v, "a covered pod line has a value");
+  assert.deepEqual([v.usd, v.covered, v.wallet + 0], [0.75, 0.75, 0]);
+  // A zero line with nothing covered is still nothing.
+  assert.equal(lineValue({ t: now, kind: "adjustment", reason: "pod", usd: 0, payer: "u3", key: "q" } as never), null);
+});
