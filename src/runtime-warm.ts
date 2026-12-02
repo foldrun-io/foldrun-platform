@@ -125,12 +125,12 @@ export function needsWarm(
 const WARM_NET_JS =
   " const net = () => { const t = { rx: 0, tx: 0 }; try { for (const l of require(\"fs\").readFileSync(\"/proc/net/dev\", \"utf8\").split(\"\\n\")) {" +
   " const m = l.match(/^\\s*(\\S+):\\s*(.*)$/); if (!m || m[1] === \"lo\") continue;" +
-  " const f = m[2].trim().split(/\\s+/).map(Number); if (f.length >= 9) { t.rx += f[0] || 0; t.tx += f[8] || 0; } } } catch {} return t; };";
+  " const f = m[2].trim().split(/\\s+/).map(Number); if (f.length >= 9) { t.rx += f[0] || 0; t.tx += f[8] || 0; } } } catch { return null; } return t; };";
 const WARM_JS =
   'import("@foldrun/core/runtime").then((m) => {' +
   WARM_NET_JS +
   " const r = m.prepareRuntime(process.argv[2] || \"runner\", JSON.parse(process.argv[1]));" +
-  " const n = net(); console.log(JSON.stringify({ log: r.log, error: r.error, netBytes: n.rx + n.tx, netInBytes: n.rx, netOutBytes: n.tx }));" +
+  " const n = net(); console.log(JSON.stringify({ log: r.log, error: r.error, ...(n ? { netBytes: n.rx + n.tx, netInBytes: n.rx, netOutBytes: n.tx } : {}) }));" +
   " process.exit(r.error ? 1 : 0);" +
   " }).catch((e) => { console.log(JSON.stringify({ log: [], error: String(e) })); process.exit(1); });";
 
@@ -369,9 +369,11 @@ function warmMs(): number {
 
 /** Read the pod's one JSON line; anything else is the error. */
 export function parseWarmOutput(out: string): { log: string[]; error: string | null; netBytes?: number; netInBytes?: number; netOutBytes?: number } {
-  const count = (v: unknown) => {
+  // A measured zero stays a zero; a field not sent (counters unread) or not a count stays absent (Codex).
+  const count = (v: unknown): number | undefined => {
+    if (v === undefined || v === null) return undefined;
     const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
   };
   for (const line of out.trim().split("\n").reverse()) {
     try {
@@ -380,7 +382,7 @@ export function parseWarmOutput(out: string): { log: string[]; error: string | n
         const net = count(v.netBytes);
         const inB = count(v.netInBytes);
         const outB = count(v.netOutBytes);
-        return { log: v.log.map(String), error: v.error ? String(v.error) : null, ...(net ? { netBytes: net } : {}), ...(inB ? { netInBytes: inB } : {}), ...(outB ? { netOutBytes: outB } : {}) };
+        return { log: v.log.map(String), error: v.error ? String(v.error) : null, ...(net !== undefined ? { netBytes: net } : {}), ...(inB !== undefined ? { netInBytes: inB } : {}), ...(outB !== undefined ? { netOutBytes: outB } : {}) };
       }
     } catch {
       // not the result line
