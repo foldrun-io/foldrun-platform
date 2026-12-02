@@ -40,6 +40,7 @@ import { importSharesFile } from "./shares.ts";
 import { importOperatorFiles } from "./admin.ts";
 import { syncAllGalleryCopies } from "./gallery.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
+import { assertInProcessTrust } from "./in-process-trust.ts";
 import { liveClaimedRuns, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
 import { startScheduler } from "./scheduler.ts";
 import { startAssistantWorker } from "./assistant/jobs.ts";
@@ -661,6 +662,9 @@ async function startLoopsOnce(): Promise<void> {
   if (movedJobs) opsLog("info", "db.jobs_moved", { count: movedJobs });
   // A multi-tenant install without step isolation must not come up at all.
   assertIsolationSafe();
+  // And the rest of who may run code in this process: open sign-up, writers
+  // besides the owner, an account list that cannot be read (in-process-trust.ts).
+  await assertInProcessTrust();
   const { requeued, dropped } = await recoverQueue();
   if (requeued.length || dropped.length) {
     opsLog("info", "queue.recovered", { count: requeued.length, tries: dropped.length });

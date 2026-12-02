@@ -1873,9 +1873,10 @@ export function assertIsolationSafe(): void {
   let tenants: string[] = [];
   try {
     tenants = listTenants();
-  } catch {
-    // An unreadable data root is a different problem; do not mask it as this one.
-    return;
+  } catch (err) {
+    // Unreadable is not "one account": without isolation that is refused
+    // (in-process trust, 2 Dec 2026). It used to boot as if single-account.
+    throw new Error(`refusing to start: the account list could not be read (${err instanceof Error ? err.message : String(err)}), and FOLDRUN_RUN_ISOLATION is unset, so steps would run in this process. Set FOLDRUN_RUN_ISOLATION=k8s or =container, or fix the data directory.`);
   }
   if (!declared && tenants.length <= 1) return;
 
