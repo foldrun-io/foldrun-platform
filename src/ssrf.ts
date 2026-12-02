@@ -99,6 +99,61 @@ export const guardedLookup: typeof dns.lookup = ((hostname: string, options: dns
   });
 }) as typeof dns.lookup;
 
+/** True for this machine's own addresses: loopback and unspecified, in v4,
+ *  v6 and v4-mapped form. Where a request carries a secret bound to sites,
+ *  these are refused even on an install that allows private egress — at the
+ *  proxy they are the platform's own services (fix-secret-binding-3). */
+export function isLoopbackAddress(ip: string): boolean {
+  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
+  const v4 = net.isIPv4(bare) ? bare : net.isIPv6(bare) ? embeddedV4(bare) : null;
+  if (v4) return v4.startsWith("127.") || v4 === "0.0.0.0";
+  return bare === "::1" || bare === "::";
+}
+
+/** guardedLookup's twin for a request carrying a site-bound secret on an
+ *  install that allows private egress: every address checked, loopback
+ *  refused. (Without private egress guardedLookup already refuses it.) */
+export const boundLookup: typeof dns.lookup = ((hostname: string, options: dns.LookupOptions | ((...a: unknown[]) => void), callback?: (...a: unknown[]) => void) => {
+  const cb = (typeof options === "function" ? options : callback)!;
+  const opts: dns.LookupOptions = typeof options === "object" && options ? options : {};
+  dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
+    if (err) return cb(err);
+    const list = addresses as dns.LookupAddress[];
+    const bad = list.find((a) => isLoopbackAddress(a.address));
+    if (bad) return cb(new PrivateAddressError(`${hostname} resolves to ${bad.address}, this machine's own address, and the request carries a secret bound to sites`));
+    if (opts.all) return cb(null, list);
+    const first = list[0];
+    if (!first) return cb(Object.assign(new Error(`no address for ${hostname}`), { code: "ENOTFOUND" }));
+    cb(null, first.address, first.family);
+  });
+}) as typeof dns.lookup;
+
+/** The lookup and IP-literal check a connection uses: public only, or (private
+ *  egress allowed) no loopback when it carries a site-bound secret, or none. */
+function connectGuard(bound: boolean): { lookup?: typeof dns.lookup; refuses: (host: string) => string | null } {
+  if (!privateAllowed()) {
+    return { lookup: guardedLookup, refuses: (h) => (net.isIP(h) && isPrivateAddress(h) ? `${h} is a private or internal address` : null) };
+  }
+  if (bound) {
+    return { lookup: boundLookup, refuses: (h) => (net.isIP(h) && isLoopbackAddress(h) ? `${h} is this machine's own address, and the request carries a secret bound to sites` : null) };
+  }
+  return { refuses: () => null };
+}
+
+let boundAgent: Agent | null = null;
+/** The dispatcher for a request carrying a site-bound secret on an install
+ *  that allows private egress: anywhere but this machine. */
+export function boundDispatcher(): Agent {
+  if (boundAgent) return boundAgent;
+  const guard = connectGuard(true);
+  const base = buildConnector({ lookup: guard.lookup } as buildConnector.BuildOptions);
+  const connect: buildConnector.connector = (opts, cb) => {
+    const why = guard.refuses(String(opts.hostname ?? "").replace(/^\[|\]$/g, ""));
+    return why ? cb(new PrivateAddressError(why), null) : base(opts, cb);
+  };
+  return (boundAgent = new Agent({ connect }));
+}
+
 let agent: Agent | null = null;
 /** The dispatcher for a fetch to a tenant-chosen URL. The lookup guards a
  *  name; an IP literal never reaches a lookup (the socket connects to it
@@ -147,8 +202,10 @@ function retire(pool: string): void {
 /** The guarded dispatcher, presenting a client certificate: the same lookup
  *  guard and IP-literal check as publicOnlyDispatcher, with the certificate
  *  added to the TLS options. Server certificates are still verified. */
-export function certDispatcher(c: ClientCert): Agent {
+export function certDispatcher(c: ClientCert, bound = false): Agent {
   const now = Date.now();
+  // A site-bound request has its own pool: its connections are guarded apart.
+  if (bound && privateAllowed()) c = { ...c, pool: `${c.pool}#bound` };
   for (const [pool, v] of certAgents) if (now - v.usedAt > CERT_POOL_IDLE_MS) retire(pool);
   const have = certAgents.get(c.pool);
   if (have) {
@@ -164,13 +221,11 @@ export function certDispatcher(c: ClientCert): Agent {
     retire(oldest![0]);
   }
   const tls = { cert: c.cert, key: c.key, ...(c.passphrase ? { passphrase: c.passphrase } : {}) };
-  const base = buildConnector({ ...(privateAllowed() ? {} : { lookup: guardedLookup }), ...tls } as buildConnector.BuildOptions);
+  const guard = connectGuard(bound);
+  const base = buildConnector({ ...(guard.lookup ? { lookup: guard.lookup } : {}), ...tls } as buildConnector.BuildOptions);
   const connect: buildConnector.connector = (opts, cb) => {
-    const host = String(opts.hostname ?? "");
-    if (!privateAllowed() && net.isIP(host.replace(/^\[|\]$/g, "")) && isPrivateAddress(host)) {
-      return cb(new PrivateAddressError(`${host} is a private or internal address`), null);
-    }
-    return base(opts, cb);
+    const why = guard.refuses(String(opts.hostname ?? "").replace(/^\[|\]$/g, ""));
+    return why ? cb(new PrivateAddressError(why), null) : base(opts, cb);
   };
   const made = new Agent({ connect });
   certAgents.set(c.pool, { agent: made, usedAt: now, identity: c.identity });
@@ -213,15 +268,16 @@ const CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie"];
  *  Throws PrivateAddressError before connecting for an inward URL. */
 export function upgradePublic(
   url: string,
-  init: { headers: http.OutgoingHttpHeaders; clientCert?: Pick<ClientCert, "cert" | "key" | "passphrase"> },
+  init: { headers: http.OutgoingHttpHeaders; clientCert?: Pick<ClientCert, "cert" | "key" | "passphrase">; bound?: boolean },
 ): http.ClientRequest {
   const why = refuseInternalUrl(url);
   if (why) throw new PrivateAddressError(why);
   const u = new URL(url);
   if (u.protocol !== "https:") throw new Error(`an upgrade goes over https only, not ${u.protocol}`);
   const hostname = u.hostname.replace(/^\[|\]$/g, "");
-  const guarded = !privateAllowed();
-  if (guarded && net.isIP(hostname) && isPrivateAddress(hostname)) throw new PrivateAddressError(`${hostname} is a private or internal address`);
+  const guard = connectGuard(init.bound === true);
+  const inward = guard.refuses(hostname);
+  if (inward) throw new PrivateAddressError(inward);
   const c = init.clientCert;
   return https.request({
     host: hostname,
@@ -231,7 +287,7 @@ export function upgradePublic(
     headers: init.headers,
     ...(net.isIP(hostname) ? {} : { servername: hostname }),
     agent: false,
-    ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}),
+    ...(guard.lookup ? { lookup: guard.lookup as unknown as net.LookupFunction } : {}),
     ...(c ? { cert: c.cert, key: c.key, ...(c.passphrase ? { passphrase: c.passphrase } : {}) } : {}),
   });
 }
@@ -252,7 +308,7 @@ export function upgradePublic(
  *  caller says): past it the body errors with ResponseTooLarge, never ends
  *  short as if whole. Infinity for a caller that streams with its own
  *  limits (the egress proxy). */
-export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number } = {}): Promise<Response> {
+export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number; bound?: boolean } = {}): Promise<Response> {
   const maxBytes = opts.maxBytes ?? MAX_BYTES;
   const mode = init.redirect ?? "follow";
   let current = url;
@@ -263,7 +319,7 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
   for (let hop = 0; ; hop++) {
     const why = refuseInternalUrl(current);
     if (why) throw new PrivateAddressError(hop ? `redirected to ${why}` : why);
-    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert);
+    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert, opts.bound === true);
     const location = res.headers.get("location");
     if (!REDIRECTS.has(res.status) || !location || mode === "manual") return capBody(res, maxBytes, current);
     if (mode === "error") {
@@ -302,10 +358,14 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
  *  "public" first hop in front of a loopback server. */
 export const hop_ = { fetch: fetchOnce };
 
-async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert): Promise<Response> {
+async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false): Promise<Response> {
   // A client certificate rides on its own guarded dispatcher (certDispatcher).
-  if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: certDispatcher(clientCert) } as never)) as unknown as Response;
-  if (privateAllowed()) return fetch(url, init);
+  if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: certDispatcher(clientCert, bound) } as never)) as unknown as Response;
+  if (privateAllowed()) {
+    // Private egress allowed, but a site-bound secret never goes to this machine.
+    if (bound) return (await undiciFetch(url, { ...init, dispatcher: boundDispatcher() } as never)) as unknown as Response;
+    return fetch(url, init);
+  }
   // undici's own fetch: a dispatcher from this package handed to Node's
   // bundled fetch is a cross-version pairing that breaks on upgrades.
   return (await undiciFetch(url, { ...init, dispatcher: publicOnlyDispatcher() } as never)) as unknown as Response;

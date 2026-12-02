@@ -1,0 +1,43 @@
+// fix-secret-binding-3 (Codex, P1-c/d): a request carrying a secret bound to
+// sites never reaches this machine, even on an install that allows private
+// egress — checked on the address the connection uses, not the name, and on
+// every way out (a request, a client certificate's, a WebSocket upgrade).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { isLoopbackAddress, boundLookup, fetchPublic, upgradePublic, PrivateAddressError } from "../src/ssrf.ts";
+
+function withPrivate<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+  return fn().finally(() => {
+    if (prev === undefined) delete process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+    else process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = prev;
+  });
+}
+
+test("isLoopbackAddress: v4, v6, v4-mapped and unspecified; private ranges are not loopback", () => {
+  for (const a of ["127.0.0.1", "127.9.9.9", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "[::1]", "::ffff:7f00:1"]) assert.equal(isLoopbackAddress(a), true, a);
+  for (const a of ["10.0.0.1", "192.168.1.1", "8.8.8.8", "2001:db8::1"]) assert.equal(isLoopbackAddress(a), false, a);
+});
+
+test("boundLookup refuses a name that resolves to this machine", async () => {
+  const err = await new Promise<Error | null>((resolve) => boundLookup("localhost", {}, (e: Error | null) => resolve(e)));
+  assert.ok(err instanceof PrivateAddressError, String(err));
+  assert.match(err!.message, /this machine's own address/);
+});
+
+test("private egress allowed: a bound request to a name resolving to loopback is refused at connect; an unbound one is not refused by the guard", () =>
+  withPrivate(async () => {
+    await assert.rejects(fetchPublic("https://localhost:47123/", { method: "GET" }, { bound: true, maxBytes: 10 }), (e: Error) => /own address/.test(`${e.message} ${(e as { cause?: Error }).cause?.message ?? ""}`));
+    // Unbound: the guard lets it try, so the failure is the closed port, not a refusal.
+    await assert.rejects(fetchPublic("https://localhost:47123/", { method: "GET" }, { maxBytes: 10 }), (e: Error) => !/own address/.test(`${e.message} ${(e as { cause?: Error }).cause?.message ?? ""}`));
+  }));
+
+test("private egress allowed: a bound WebSocket upgrade to a loopback literal is refused before connecting", () =>
+  withPrivate(async () => {
+    assert.throws(() => upgradePublic("https://127.0.0.1:47123/ws", { headers: {}, bound: true }), PrivateAddressError);
+    const req = upgradePublic("https://127.0.0.1:47123/ws", { headers: {} });
+    assert.equal(typeof req.end, "function", "unbound: allowed to try");
+    req.on("error", () => {});
+    req.destroy();
+  }));

@@ -3638,6 +3638,15 @@ async function forward(
     used.add(picked.name!);
     await store().append(lease.key, { kind: "line", text: `egress: ${host} — client certificate ${picked.name} presented` });
   }
+  // Once every credential is chosen (a client certificate is one): the
+  // site-bound ones hold the request to https off this machine, and its
+  // connection to an address that is not this machine's (Codex, fsb3).
+  const boundUsed = [...used, ...(bound.certName ? [bound.certName] : [])].filter((n) => lease.grant.secrets[n]?.https);
+  const heldLate = boundSecretRefusal(url.text, boundUsed);
+  if (heldLate) {
+    await store().append(lease.key, { kind: "line", text: `egress: ${method} ${host} refused — ${heldLate}` });
+    return deny(403, `egress: ${heldLate}`);
+  }
   if (supplyCall) {
     // FOL-168: the run's end customer — on the lease, which the worker
     // wrote from the run record. A blocked one's run stops at its next model
@@ -3718,7 +3727,7 @@ async function forward(
       signal: abort.signal,
       // A step's own traffic — a page, a download — streamed straight back to
       // the sandbox, never held here, so no read limit on the platform's side.
-    } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity });
+    } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0 });
     if (bound.dpop) {
       noteDpopNonce(url.text, upstream, bound.dpop.key);
       // The resource wants its nonce in the proof (RFC 9449 §9): once more, at
@@ -3726,7 +3735,7 @@ async function forward(
       if (body === undefined && wantsDpopNonce(upstream)) {
         await upstream.body?.cancel().catch(() => {});
         headers.DPoP = dpopProof(bound.dpop.key, { htm: method, htu: url.text, ath: dpopAth(bound.dpop.token), nonce: dpopNonceFor(url.text, bound.dpop.key)! });
-        upstream = await fetchPublic(url.text, { method, headers, redirect: "manual", signal: abort.signal } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity });
+        upstream = await fetchPublic(url.text, { method, headers, redirect: "manual", signal: abort.signal } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0 });
         noteDpopNonce(url.text, upstream, bound.dpop.key);
       }
     }
@@ -4058,6 +4067,13 @@ export async function forwardUpgrade(
   // The proxy's proof is the only one: any DPoP header the sandbox sent goes.
   if (bound.dpop) for (const k of Object.keys(headers)) if (k.toLowerCase() === "dpop") delete headers[k];
   if (picked.cert) used.add(picked.name!);
+  // The same bound check as forward(), once the certificate is chosen.
+  const wsBound = [...used, ...(bound.certName ? [bound.certName] : [])].filter((n) => lease.grant.secrets[n]?.https);
+  const wsHeld = boundSecretRefusal(url.text, wsBound);
+  if (wsHeld) {
+    await store().append(lease.key, { kind: "line", text: `egress: WebSocket ${host} refused — ${wsHeld}` }).catch(() => {});
+    return answerSocket(socket, 403, `egress: ${wsHeld}`);
+  }
 
   const record = async (status: number) => {
     await store().append(lease.key, { kind: "call", key: `GET ${host}${shown} → ${status}${status === 101 ? " (WebSocket)" : ""}`, ms: Date.now() - started, secrets: [...used] }).catch(() => {});
@@ -4083,6 +4099,7 @@ export async function forwardUpgrade(
       out = upgradePublic(url.text, {
         headers: { ...headers, host: u.host, connection: "Upgrade", upgrade: String(req.headers.upgrade) },
         ...(clientCert ? { clientCert } : {}),
+        bound: wsBound.length > 0,
       });
     } catch (err) {
       void refuse(err instanceof PrivateAddressError ? 403 : 400, err instanceof Error ? err.message : String(err));
