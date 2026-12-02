@@ -53,6 +53,7 @@ import {
   agentStartSh,
   aptSnapshotKey,
   SHARED_RUNTIMES,
+  stagePinned,
   type ContainerStepOutcome,
   type RunInContainerArgs,
   type StepLimits,
@@ -1868,7 +1869,9 @@ async function runStepInK8sOnce(
     // give every blob; otherwise the folder (stage-from-head.ts).
     // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
     const skipStaged = args.snapshot ? (rel: string) => isPlatformPath(rel) || sharedOutputsPath(rel) : isPlatformPath;
-    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
+    // FOL-668: a reuse: step is given exactly the files its key was made from, and nothing else.
+    if (args.pinned) stagePinned(args.pinned, wsIn, libIn);
+    const fromHead = args.pinned ? true : args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
       fs.cpSync(args.workspaceRoot, wsIn, {
         recursive: true,
@@ -1927,9 +1930,11 @@ async function runStepInK8sOnce(
     // unpackIntoPod. Outside wsIn: it is the job's, not the workspace's.
     fs.writeFileSync(path.join(jobIn, "mtimes.json"), JSON.stringify(mtimeManifest(wsIn)));
     baseline = wsIn;
-    if (args.galleryRoot && fs.existsSync(args.galleryRoot)) fs.cpSync(args.galleryRoot, libIn, { recursive: true });
-    if (fs.existsSync(args.libraryRoot)) fs.cpSync(args.libraryRoot, libIn, { recursive: true });
-    else fs.mkdirSync(libIn, { recursive: true });
+    if (!args.pinned) {
+      if (args.galleryRoot && fs.existsSync(args.galleryRoot)) fs.cpSync(args.galleryRoot, libIn, { recursive: true });
+      if (fs.existsSync(args.libraryRoot)) fs.cpSync(args.libraryRoot, libIn, { recursive: true });
+      else fs.mkdirSync(libIn, { recursive: true });
+    }
     fs.writeFileSync(path.join(jobIn, "input.json"), JSON.stringify(args.input, null, 2));
     // The account's key for its runtime: system: snapshots, for the pod's
     // root start-up alone: rootStartSh moves it out of the job folder, where

@@ -12,6 +12,8 @@
 // boot, before anything runs a step or reads a secret. A process that does
 // not is a local install, which is the safe failure.
 
+import { pgReuseStore } from "./step-reuse-pg.ts";
+import { localReuseStore } from "../../foldrun-core/src/step-reuse.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,7 +28,7 @@ import { INSTALL_MARKER } from "../../foldrun-core/src/layout.ts";
 import { setSecretHealthStore } from "../../foldrun-core/src/secret-health.ts";
 import { setVaultStore } from "../../foldrun-core/src/secrets.ts";
 import { pgVaultStore } from "./vault-pg.ts";
-import { databaseEnabled } from "./db.ts";
+import { databaseEnabled, db } from "./db.ts";
 import { pgRecords, recordsInDatabase } from "./records-pg.ts";
 import { pgRevisionStore } from "./revision-store-pg.ts";
 import { pgBlobPins } from "./blob-pins.ts";
@@ -43,7 +45,7 @@ import { syncPublicShares } from "./shares.ts";
 import { tenantKey } from "./tenant-keys.ts";
 import { egressHooks } from "./egress-proxy.ts";
 import { markScheduleDirty } from "./scheduler.ts";
-import { runMeter } from "../../foldrun-core/src/store.ts";
+import { runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
 import { fetchPublic, refuseInternalUrl } from "./ssrf.ts";
@@ -203,6 +205,13 @@ export function installPlatform(): void {
     holdsSnapshot: (isolation) => isolation === "k8s",
     // A run's inputs (FOL-163): staged into the pod, never copied back.
     holdsInputs: (isolation) => isolation === "k8s",
+    // FOL-668: run-k8s stages a reuse: step's pinned files alone.
+    holdsPinned: (isolation) => isolation === "k8s",
+    // FOL-668: kept answers in the database when there is one; beside the runs when not (core's default).
+    reuse: {
+      get: (tenant, workspace, key) => (db() ? pgReuseStore().get(tenant, workspace, key) : localReuseStore(workspaceDir(tenant, workspace)).get(key)),
+      put: (tenant, workspace, entry) => (db() ? pgReuseStore().put(tenant, workspace, entry) : localReuseStore(workspaceDir(tenant, workspace)).put(entry)),
+    },
     // run: command steps (FOL-667): the pod runs core's own driver, which runs input.command and reports its exit.
     runsCommands: (isolation) => isolation === "k8s",
     // ...with `<file>.txt` beside the media ones, when this install has the
