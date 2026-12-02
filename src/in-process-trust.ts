@@ -40,20 +40,35 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
  */
 export function accountFolders(root: string = dataRoot()): string[] {
   if (singleWorkspace()) return [];
-  if (!fs.existsSync(root)) return [];
+  const missing = (err: unknown) => ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
+  let names: string[];
+  try {
+    // Read directly: existsSync says false for a root it cannot reach (Codex r4).
+    names = fs.readdirSync(root);
+  } catch (err) {
+    if (missing(err)) return [];
+    throw err;
+  }
   const out: string[] = [];
-  for (const name of fs.readdirSync(root)) {
+  for (const name of names) {
     if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) continue;
     const dir = path.join(root, name);
-    if (!fs.statSync(dir).isDirectory()) continue;
+    let isDir: boolean;
+    try {
+      isDir = fs.statSync(dir).isDirectory();
+    } catch (err) {
+      // A dangling link is no account; anything else unreadable is refused.
+      if (missing(err)) continue;
+      throw err;
+    }
+    if (!isDir) continue;
     for (const w of ["workspaces", "projects"]) {
       try {
         fs.statSync(path.join(dir, w));
         out.push(name);
         break;
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+        if (!missing(err)) throw err;
       }
     }
   }

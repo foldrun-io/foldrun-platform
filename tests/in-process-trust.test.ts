@@ -123,9 +123,15 @@ test("accountFolders: an account folder that cannot be read throws, it never rea
     fs.mkdirSync(path.join(root, "acme", "workspaces"), { recursive: true });
     fs.mkdirSync(path.join(root, ".runtimes"));
     fs.mkdirSync(path.join(root, "notyet"));
-    assert.deepEqual(accountFolders(root), ["acme"]);
+    fs.symlinkSync(path.join(root, "gone"), path.join(root, "retired"));
+    assert.deepEqual(accountFolders(root), ["acme"], "a dangling link is no account");
+    assert.deepEqual(accountFolders(path.join(root, "absent")), [], "no data root yet");
     fs.chmodSync(path.join(root, "acme"), 0o000);
     assert.throws(() => accountFolders(root), /EACCES/);
+    fs.chmodSync(path.join(root, "acme"), 0o755);
+    const inner = path.join(root, "acme", "workspaces");
+    fs.chmodSync(path.join(root, "acme"), 0o000);
+    assert.throws(() => accountFolders(inner), /EACCES/, "a root behind an unreadable parent is refused, not empty");
   } finally {
     fs.chmodSync(path.join(root, "acme"), 0o755);
     fs.rmSync(root, { recursive: true, force: true });
