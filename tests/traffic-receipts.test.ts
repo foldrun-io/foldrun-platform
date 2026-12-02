@@ -145,8 +145,9 @@ test("on Redis: advance only, writers add, exempt apart, kept with an expiry", {
     console.log(JSON.stringify(out));
     await cache().quit();
   `], { encoding: "utf8", env: { ...process.env }, timeout: 20_000 });
-  assert.equal(run.error, undefined, `the Redis check did not finish (is ${redisUrl} up?): ${run.error}`);
-  assert.equal(run.status, 0, run.stderr);
+  // The code only: the URL may carry credentials (Codex).
+  assert.ok(!run.error, `the Redis check did not finish (is FOLDRUN_TEST_REDIS_URL up?): ${(run.error as NodeJS.ErrnoException | undefined)?.code}`);
+  assert.equal(run.status, 0, run.stderr.replaceAll(redisUrl!, "<FOLDRUN_TEST_REDIS_URL>"));
   const out = JSON.parse(run.stdout.trim().split("\n").at(-1)!);
   assert.deepEqual(out.slice(0, 6), [true, false, true, false, true, true]);
   assert.deepEqual(out[6], { rxBytes: 3e12 + 50, txBytes: 35, exemptRxBytes: 7, exemptTxBytes: 1 }, "large counters survive the script's number handling");

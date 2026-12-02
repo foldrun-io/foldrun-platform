@@ -4714,6 +4714,9 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     const arm = () => {
       clearTimeout(t);
       t = setTimeout(() => {
+        // Still handing bytes to a slow client (the pipe has paused the
+        // site meanwhile): that is not idle (Codex).
+        if (socket.writableLength > 0) return arm();
         counts();
         upstream.destroy();
         socket.destroy();
@@ -4722,9 +4725,11 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     };
     arm();
     upstream.on("data", arm);
+    socket.on("drain", arm);
     socket.once("close", () => {
       clearTimeout(t);
       upstream.off("data", arm);
+      socket.off("drain", arm);
     });
   });
   upstream.on("close", () => {
