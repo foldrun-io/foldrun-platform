@@ -320,6 +320,61 @@ test("plain http:// through HTTP_PROXY is held to the same list and filled the s
   }
 });
 
+test("a secret bound to sites in the vault is never filled into a plain http:// request, nor for this machine's own address (FOL-677, Codex r4/r5)", async () => {
+  const seen: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push(String(req.headers["x-key"]));
+    res.end("ok");
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as net.AddressInfo).port;
+  try {
+    await withProxy(async (port) => {
+      process.env.FOLDRUN_NETWORK_ENFORCE = "1";
+      const lease = (await egressHooks.lease({
+        tenant: "acme",
+        runId: "run-http-bound",
+        grant: { secrets: { K: { value: "vvvvvvvv", hosts: ["api.bound.example", "localhost"], https: true } }, network: { level: "trusted", hosts: ["api.bound.example"] } },
+      }))!;
+      const ask = (host: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port,
+          method: "GET",
+          path: `http://${host}:${upPort}/`,
+          headers: { "proxy-authorization": basic(tokenOf(lease.proxy!)), "x-key": "${K}" },
+        }, (res) => {
+          let body = "";
+          res.on("data", (d) => (body += d));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      const off = await ask("api.bound.example");
+      assert.equal(off.status, 403, off.body);
+      assert.match(off.body, /https only/);
+      const local = await ask("localhost");
+      assert.equal(local.status, 403, local.body);
+      assert.match(local.body, /this machine's own address/);
+      assert.deepEqual(seen, [], "nothing was sent, and the value never left");
+      await lease.release();
+    });
+  } finally {
+    upstream.close();
+  }
+});
+
+test("boundSecretRefusal: https off this machine only, for site-bound secrets alone", async () => {
+  const { boundSecretRefusal } = await import("../src/egress-proxy.ts");
+  assert.equal(boundSecretRefusal("https://api.bound.example/x", ["K"]), null);
+  assert.equal(boundSecretRefusal("http://api.bound.example/x", []), null, "no bound secret used: as before");
+  assert.match(boundSecretRefusal("http://api.bound.example/x", ["K"])!, /https only/);
+  for (const t of ["https://127.0.0.1:8443/", "https://localhost/", "https://[::1]/", "https://0.0.0.0/", "https://a.localhost/"]) {
+    assert.match(boundSecretRefusal(t, ["K"])!, /own address/, t);
+  }
+});
+
 test("with the door turned off, a lease names no forward proxy and pods go direct", async () => {
   process.env.FOLDRUN_EGRESS_FORWARD = "0";
   try {

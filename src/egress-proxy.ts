@@ -3428,6 +3428,26 @@ async function prepareRequest(
  * the forward door (an intercepted TLS request to a bound site, or a plain
  * `http://` one) — so the rules are the same whichever way a request came.
  */
+/** Why a request may not carry these site-bound secrets, or null. Filled
+ *  over TLS only — a plain http:// request would carry them on the wire in
+ *  the clear — and never to a loopback address, which here is the proxy's
+ *  own host: the platform's own services (FOL-677, Codex; no exemption). */
+export function boundSecretRefusal(target: string, bound: string[]): string | null {
+  if (!bound.length) return null;
+  let u: URL;
+  try {
+    u = new URL(target);
+  } catch {
+    return `${bound.join(", ")}: not a URL`;
+  }
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h) || h === "::1" || h === "0.0.0.0" || /^::ffff:127\./.test(h)) {
+    return `${bound.join(", ")} is bound to sites and never filled for this machine's own address`;
+  }
+  if (u.protocol !== "https:") return `${bound.join(", ")} is filled over https only`;
+  return null;
+}
+
 async function forward(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -3447,6 +3467,11 @@ async function forward(
   const prepared = await prepareRequest(req, lease, target, host);
   if ("status" in prepared) return deny(prepared.status, prepared.message);
   const { raw, live, url, headers, used } = prepared;
+  const held = boundSecretRefusal(target, [...used].filter((n) => lease.grant.secrets[n]?.https));
+  if (held) {
+    await store().append(lease.key, { kind: "line", text: `egress: ${req.method} ${host} refused — ${held}` });
+    return deny(403, `egress: ${held}`);
+  }
 
   const method = req.method ?? "GET";
   const hasBody = !["GET", "HEAD"].includes(method);
