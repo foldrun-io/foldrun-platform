@@ -339,7 +339,8 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
   const site = net.createServer({ allowHalfOpen: true }, (s) => {
     held.push(s);
     s.on("data", () => undefined);
-    s.on("end", () => undefined);
+    // It answers after the client's FIN, and keeps its own half open.
+    s.on("end", () => s.write("after-fin"));
   });
   await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
   const sitePort = (site.address() as net.AddressInfo).port;
@@ -359,9 +360,20 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
     const late = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
     await new Promise<void>((r) => late.once("connect", () => r()));
     late.write(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
-    await new Promise<void>((r) => late.once("data", () => r()));
-    late.resume();
+    const head = await new Promise<string>((r) => late.once("data", (d) => r(String(d))));
+    assert.match(head, /^HTTP\/1\.1 200/, "the tunnel opened");
+    assert.ok(tunnelsOpen(token) >= 1, "and is on the books");
+    const marker = new Promise<string>((r) => {
+      let got = "";
+      late.on("data", (d) => {
+        got += String(d);
+        if (got.includes("after-fin")) r(got);
+      });
+    });
     late.end();
+    // The site's answer after the FIN still reaches the client: the proxy
+    // does not cut the tunnel at the FIN itself.
+    assert.match(await marker, /after-fin/);
     const t0 = Date.now();
     while (tunnelsOpen(token) > 0 && Date.now() - t0 < 3_000) await new Promise((r) => setTimeout(r, 50));
     assert.equal(tunnelsOpen(token), 0, "the proxy closed the tunnel after the grace period, not at the lease's end");
