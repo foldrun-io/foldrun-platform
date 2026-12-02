@@ -249,7 +249,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     if (kind === "tool") {
       const fallback = path.basename(f.path) === "tool.md" ? folder : path.basename(f.path, ".md");
       const def = parseToolDef(front, fallback, body);
-      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script and MCP shapes");
+      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script, MCP and GraphQL shapes");
       if (typeof front.run === "string") {
         const program = path.posix.join(path.posix.dirname(f.path), front.run);
         if (path.basename(f.path) !== "tool.md") add(f.path, "a tool with run: is a folder: write it as tools/<name>/tool.md with the program beside it");
@@ -271,7 +271,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
 const READABLE = /^(AGENTS\.md|(agents|flows|skills|tools|hooks|knowledge|evals|scripts)\/.+|\.(claude|agents)\/(agents|skills)\/.+)$/;
 /** The library's shelves, less memory: what agents wrote is not what they are told. */
 const LIBRARY_KINDS: string[] = SHELVES.filter((k) => k !== "memory");
-const TEXTY = /\.(md|py|mjs|cjs|js|ts|sh|rb|sql|txt|json|ya?ml|toml|csv)$/i;
+const TEXTY = /\.(md|py|mjs|cjs|js|ts|sh|rb|sql|txt|json|ya?ml|toml|csv|graphql|gql)$/i;
 
 function readableTree(tenant: string, workspace: string): { path: string; size: number }[] {
   // A file over the checks' cap is listed by its size, never read whole.
