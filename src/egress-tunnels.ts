@@ -44,6 +44,15 @@ const finishers = new WeakMap<net.Socket, () => void>();
 /** Hold `socket` under the lease `token` until it closes. */
 export function trackTunnel(token: string, socket: net.Socket, finish?: () => void): boolean {
   if (finish) finishers.set(socket, finish);
+  // Already closed: its close event has fired, so it would never leave the books.
+  if (socket.destroyed) {
+    try {
+      finish?.();
+    } catch {
+      // gone anyway
+    }
+    return false;
+  }
   if (released.has(token)) {
     try {
       finish?.();
