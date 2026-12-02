@@ -347,17 +347,20 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
   const proxy = await startEgressProxy(0);
   process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
   const { tunnelsOpen } = await import("../src/egress-tunnels.ts");
+  const clients: net.Socket[] = [];
   try {
     const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-fin", grant: { secrets: {}, network: { level: "trusted", hosts: ["localhost"] } }, step: 0, meter: "ff00ff00-1111-2222-3333-444455556666" } as never))!;
     const auth = Buffer.from(`foldrun:${new URL(lease.proxy!).password}`).toString("base64");
     const token = decodeURIComponent(new URL(lease.proxy!).password);
     // 1. The FIN with the request: at most one dial, then nothing open.
     const early = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+    clients.push(early);
     await new Promise<void>((r) => early.once("connect", () => r()));
     early.end(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
     early.resume();
     // 2. The FIN once the tunnel is up.
     const late = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+    clients.push(late);
     await new Promise<void>((r) => late.once("connect", () => r()));
     late.write(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
     // Read until the whole response head, however TCP splits it.
@@ -408,6 +411,8 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
     late.destroy();
   } finally {
     delete process.env.FOLDRUN_EGRESS_HALF_OPEN_MS;
+    // Whatever failed, nothing half-open keeps the test process alive.
+    for (const c of clients) c.destroy();
     for (const s of held) s.destroy();
     await stopEgressProxy();
     delete process.env.FOLDRUN_EGRESS_URL;
