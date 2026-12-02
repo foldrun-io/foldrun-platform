@@ -28,7 +28,10 @@ export interface MembersUsage {
 
 /** The value of one metered line, or null when it is not usage. */
 export function lineValue(e: LedgerEntry): { usd: number; covered: number; wallet: number } | null {
-  if (!isUsage(e) && !(e.usd === 0 && entryReason(e) === "usage" && (e.split?.coveredUsd ?? 0) > 0)) return null;
+  // A line the plan covered in full writes usd 0 with its covered share:
+  // usage and pod sessions alike (a pod's is written by chargePodSession).
+  const reason = entryReason(e);
+  if (!isUsage(e) && !(e.usd === 0 && (reason === "usage" || reason === "pod") && (e.split?.coveredUsd ?? 0) > 0)) return null;
   const wallet = -e.usd;
   const covered = e.split?.coveredUsd ?? 0;
   return { usd: micro(wallet + covered), covered, wallet };
