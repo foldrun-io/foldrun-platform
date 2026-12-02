@@ -104,6 +104,18 @@ test("a finished agent run with omitted turns queues one compaction: same agent,
   });
 });
 
+test("the project's shared conversation is never compacted in the background: it runs only through its turns (FOL-690, Codex r1)", async () => {
+  await withData(async () => {
+    earlierTurns(25);
+    const turn = await finishedTurn({ omitted: 4, payer: "u_ana", by: "ana@acme.test" });
+    // The same turn, in the shared conversation: only the flag differs from the case above that queues one.
+    const shared = { ...turn, context: { ...turn.context!, shared: true as const } };
+    writeRun("acme", "desk", shared);
+    assert.equal(await queueCompactionAfter("acme", "desk", shared), null);
+    assert.equal(compactions().length, 0, "no background run of the shared conversation");
+  });
+});
+
 test("two triggers make one compaction, keyed by the newest checkpoint and the newest uncovered turn; one waiting blocks every other trigger", async () => {
   await withData(async () => {
     earlierTurns(25);

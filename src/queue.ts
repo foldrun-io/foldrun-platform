@@ -70,7 +70,7 @@ import { bindReservation, dropReservation, heldUsd, releaseReservation, reserveA
 import { dispatchRefusal, type BillingRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
-import { databaseEnabled, orm, tx } from "./db.ts";
+import { databaseEnabled, orm, tx, type Db } from "./db.ts";
 import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
@@ -216,7 +216,7 @@ function pendingFileFor(runId: string): string | null {
   return hit ? path.join(dir, hit) : null;
 }
 
-async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
+async function enqueue(job: QueueJob, opts: { first?: boolean; fence?: (t: Db) => Promise<void> } = {}) {
   // One pending job per run, ever. Approving two steps in quick succession, or
   // reconcile racing the approval API, must not line the same run up twice —
   // driveRun on an already-finished record would find no pending steps and
@@ -233,7 +233,10 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
     if (opts.first) {
       // A new run's first job: its wide event's queue facts in the same
       // transaction (run-events.ts), so no claim can come before the row.
+      // A fence (a shared-agent turn's claim, FOL-690) is checked first in
+      // that same transaction: it throws, and no job exists.
       await tx(async (t) => {
+        if (opts.fence) await opts.fence(t);
         await lineUpDb(lined, t);
         await recordEnqueued(t, job);
       });
@@ -242,6 +245,7 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
     await lineUpDb(lined);
     return;
   }
+  if (opts.fence) throw new Error("a fenced job needs the platform's database");
 
   const dir = queueDir("pending");
   fs.mkdirSync(dir, { recursive: true });
@@ -430,6 +434,13 @@ export async function enqueueFlowRun(
     /** FOL-595: the member who pays (a user id): the person who started
      *  it. Unset for automation — unattributed. Recorded only. */
     payer?: string | null;
+    /** FOL-690: checked in the transaction that writes the run's first queue
+     *  job, before the row; a throw leaves no job (the record is the
+     *  caller's to end). A shared-agent turn's claim. */
+    fence?: (t: Db) => Promise<void>;
+    /** FOL-690: called once the first job is committed — from then on the
+     *  run is real, whatever fails after. */
+    queued?: () => void;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -473,7 +484,8 @@ export async function enqueueFlowRun(
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
-  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
+  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true, ...(opts.fence ? { fence: opts.fence } : {}) });
+  opts.queued?.();
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
   // work happens, not about who asked for it.
@@ -507,6 +519,10 @@ export async function queueCompactionAfter(tenant: string, workspace: string, ru
   try {
     const ctx = run.context;
     if (!ctx || ctx.compaction === true || ctx.a2a === true || run.a2a || run.test === true || run.stopRequested) return null;
+    // The project's shared conversation (FOL-690) runs only through its turns, one at a time under the shared
+    // agent's claim: a background run of it here would hold no claim, make no turn and run beside the next one.
+    // Not compacted automatically (a limit, for now).
+    if (ctx.shared === true) return null;
     if (run.status !== "completed" && run.status !== "failed") return null;
     // An agent run: the one top-level step of the agents route (flow `adhoc:<agent>`).
     const agent = run.flow.startsWith("adhoc:") ? run.flow.slice("adhoc:".length) : null;

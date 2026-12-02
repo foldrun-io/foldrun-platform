@@ -29,6 +29,7 @@ if (!url) {
     const { deleteTenantSessionMessages } = await import("../src/session-messages.ts");
     await deleteTenantSessionMessages(T);
     const { db } = await import("../src/db.ts");
+    await db()?.query(`DELETE FROM users WHERE tenant=$1`, [T]);
     await db()?.end();
   });
   const sa = () => import("../src/shared-agent.ts");
@@ -58,6 +59,53 @@ if (!url) {
       return { ok: true as const };
     },
   });
+
+  /** People of T in the platform's store (the fence reads them in its own transaction): an owner, then editors. */
+  const people = async (...ids: string[]) => {
+    const { db } = await import("../src/db.ts");
+    const at = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();
+    await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, owner) VALUES ($1, $2, $3, 'x', 'x', $4, true) ON CONFLICT (id) DO NOTHING`, [`own-${T}`, `own@${T}.test`, T, at(0)]);
+    for (const [i, id] of ids.entries()) {
+      await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, role) VALUES ($1, $2, $3, 'x', 'x', $4, 'editor') ON CONFLICT (id) DO UPDATE SET role='editor', tenant=EXCLUDED.tenant, email=EXCLUDED.email, created_at=EXCLUDED.created_at`, [id, `${id}@example.com`, T, at(i + 1)]);
+    }
+  };
+  /** A project folder with the coder agent, as a shared turn needs. */
+  const coderProject = async (W: string) => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+    const { SHARED_AGENT_NAME } = await sa();
+    fs.mkdirSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME, "agent.md"), "---\nname: coder\n---\nYou code.\n");
+  };
+  const jobOf = async (runId: string) => {
+    const { db } = await import("../src/db.ts");
+    return (await db()!.query(`SELECT run_id FROM queue WHERE run_id=$1`, [runId])).rows.length > 0;
+  };
+  /** Holds the project's agent row locked on its own connection until `release` (as a finisher mid-write would). */
+  const holdAgentRow = async (W: string) => {
+    const { db } = await import("../src/db.ts");
+    const c = await db()!.connect();
+    await c.query("BEGIN");
+    await c.query(`SELECT 1 FROM shared_agents WHERE tenant=$1 AND workspace=$2 FOR UPDATE`, [T, W]);
+    return {
+      c,
+      release: async () => {
+        await c.query("COMMIT");
+        c.release();
+      },
+    };
+  };
+  /** Until some statement waits on a row lock taken FOR UPDATE OF a (the fence). */
+  const fenceWaits = async () => {
+    const { db } = await import("../src/db.ts");
+    for (let i = 0; i < 200; i++) {
+      const r = await db()!.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE OF a%'`);
+      if (r.rows[0].n > 0) return;
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    throw new Error("the start never reached the fence");
+  };
 
   test("two starts at once: one turn holds the agent, the other waits; a retry answers the same turn, waiting or started", async () => {
     const { reserveSharedTurn, readSharedAgent, finishSharedTurns } = await sa();
@@ -261,6 +309,7 @@ if (!url) {
     const path = await import("node:path");
     const { workspaceDir, readRun } = await import("../../foldrun-core/src/store.ts");
     const W = "real-start";
+    await people("ana", "ben-id");
     fs.mkdirSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME), { recursive: true });
     fs.writeFileSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME, "agent.md"), "---\nname: coder\n---\nYou code.\n");
     await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "rs-0" });
@@ -290,6 +339,111 @@ if (!url) {
     assert.equal(t.status, "failed");
     assert.match(t.note ?? "", /no coder agent/);
     assert.equal(s.busy, null);
+  });
+
+  test("a start whose claim moved while it waited on the agent row writes no job; its record ends failed, the new holder untouched (Codex r1)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const W = "fence-claim";
+    await people("ana", "ben");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `fc-a-${T}` });
+    const held = await holdAgentRow(W);
+    const going = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await fenceWaits();
+    // Meanwhile (as an orphan let go and another start): the turn failed, the agent held by another run.
+    await held.c.query(`UPDATE shared_turns SET status='failed', ended_at=now() WHERE id=$1`, [a.turn.id]);
+    await held.c.query(`UPDATE shared_agents SET busy_run='other-run', busy_turn='st-other' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    await held.release();
+    const out = await going;
+    assert.equal(out.ok, false);
+    assert.equal(await jobOf(a.turn.runId!), false, "no queue job");
+    assert.equal(readRun(T, W, a.turn.runId!)?.status, "failed", "the record made before the fence is ended");
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.runId, "other-run", "the new holder is untouched");
+  });
+
+  test("a sender demoted while the start waited on the agent row: no job, the turn failed with a note, the agent free (Codex r1)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { db } = await import("../src/db.ts");
+    const W = "fence-demote";
+    await people("ana", "dee");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "dee", prompt: "p", runId: `fd-a-${T}` });
+    const held = await holdAgentRow(W);
+    const going = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "dee", authorName: "dee@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await fenceWaits();
+    await db()!.query(`UPDATE users SET role='viewer' WHERE id='dee'`);
+    await held.release();
+    const out = await going;
+    assert.equal(out.ok, false);
+    assert.equal(await jobOf(a.turn.runId!), false, "no queue job, nothing to charge");
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy, null);
+    const t = s.turns.find((x) => x.id === a.turn.id)!;
+    assert.equal(t.status, "failed");
+    assert.match(t.note ?? "", /no longer an editor/);
+  });
+
+  test("a starter paused past the orphan rule makes no job when it resumes; the turn started meanwhile keeps the agent (Codex r1)", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, startSharedRun, SHARED_ORPHAN_MS } = await sa();
+    const W = "stale-starter";
+    await people("ana", "ben", "cy");
+    await coderProject(W);
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: `ss-0-${T}` });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    const c = await reserveSharedTurn(T, W, { author: "cy", prompt: "cy's", runId: "_" });
+    const runs = new Map<string, { status: string; answer: string | null }>([[`ss-0-${T}`, { status: "completed", answer: "ok" }]]);
+    let resume!: () => void;
+    const gate = new Promise<void>((r) => (resume = r));
+    let paused: Start | null = null;
+    let staleOut: Awaited<ReturnType<typeof startSharedRun>> | null = null;
+    // Finisher 1 claims Ben's turn, then stalls before making its run.
+    const f1 = finisher(runs, new Set(["ana", "ben", "cy"]), [], [], async (s) => {
+      paused = s;
+      await gate;
+      staleOut = await startSharedRun(T, W, s);
+      return staleOut.ok ? { ok: true } : { ok: false, code: "not_started", message: staleOut.message };
+    });
+    const first = finishSharedTurns(T, W, f1);
+    for (let i = 0; i < 200 && !paused; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(paused, "finisher 1 claimed Ben's turn");
+    // Ten minutes on, finisher 2 lets the orphan go and starts Cy's.
+    const started: Start[] = [];
+    await finishSharedTurns(T, W, finisher(runs, new Set(["ana", "ben", "cy"]), [], started), Date.now() + SHARED_ORPHAN_MS + 1000);
+    assert.deepEqual(started.map((x) => x.turn), [c.turn.id]);
+    // Finisher 1 resumes: no job for Ben's stale run, and Cy keeps the agent.
+    resume();
+    await first;
+    assert.equal(staleOut!.ok, false);
+    assert.equal(await jobOf(paused!.runId), false);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, c.turn.id);
+    assert.equal(s.turns.find((t) => t.id === b.turn.id)!.status, "failed");
+  });
+
+  test("once the run's job is written, a failure after it does not fail the turn or free the agent (Codex r1)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { db } = await import("../src/db.ts");
+    const W = "after-queued";
+    await people("ana");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `aq-a-${T}` });
+    // noteRunStarted (after the job) fails for this project.
+    await db()!.query(`CREATE OR REPLACE FUNCTION fol690_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.workspace = 'after-queued' THEN RAISE EXCEPTION 'flow_state is down'; END IF; RETURN NEW; END $$`);
+    await db()!.query(`DROP TRIGGER IF EXISTS fol690_refuse ON flow_state`);
+    await db()!.query(`CREATE TRIGGER fol690_refuse BEFORE INSERT OR UPDATE ON flow_state FOR EACH ROW EXECUTE FUNCTION fol690_refuse()`);
+    try {
+      const out = await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+      assert.equal(out.ok, true);
+    } finally {
+      await db()!.query(`DROP TRIGGER IF EXISTS fol690_refuse ON flow_state`);
+      await db()!.query(`DROP FUNCTION IF EXISTS fol690_refuse()`);
+    }
+    assert.equal(await jobOf(a.turn.runId!), true);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.runId, a.turn.runId);
+    assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "running");
   });
 
   test("a completed turn that changed the code makes the next revision, once, however many finish it", async () => {

@@ -45,7 +45,8 @@ import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import fs from "node:fs";
 import path from "node:path";
-import { db, databaseEnabled } from "./db.ts";
+import { sql } from "drizzle-orm";
+import { db, databaseEnabled, type Db } from "./db.ts";
 import { projectLockName } from "./session-messages.ts";
 import { SHARED_CHANNEL, sharedNotifyKey } from "./shared-notify.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -103,6 +104,21 @@ export class SharedTurnNotWaiting extends Error {
   constructor(status: string | null) {
     super(status === null ? "no such turn of the shared agent" : `that turn is not waiting (it is ${status})`);
     this.status = status;
+  }
+}
+
+/**
+ * A turn's run was about to be made by someone who no longer holds the agent
+ * for it (FOL-690, Codex r1): the claim moved on (the turn was let go as an
+ * orphan and another started, the project was deleted or renamed), or its
+ * sender is no longer an editor. Thrown inside the transaction that would
+ * have written the run's queue job, so no job exists.
+ */
+export class SharedClaimLost extends Error {
+  readonly why: "claim" | "editor";
+  constructor(why: "claim" | "editor") {
+    super(why === "editor" ? "its sender is no longer an editor of the project, so it did not start" : "the turn no longer holds the shared agent, so its run was not made");
+    this.why = why;
   }
 }
 
@@ -361,10 +377,18 @@ export async function releaseSharedTurn(tenant: string, workspace: string, turn:
  */
 export async function startSharedRun(tenant: string, workspace: string, s: SharedStart, opts: { rethrow?: boolean } = {}): Promise<SharedStartResult> {
   const fail = async (code: "code_gone" | "no_agent" | "not_started", message: string, note: string): Promise<SharedStartResult> => {
+    // Only if this turn still holds the agent (releaseSharedTurn names the run): a starter whose claim moved on
+    // touches nothing of the turn that holds it now.
     await releaseSharedTurn(tenant, workspace, s.turn, s.runId, note).catch((err) => opsError("shared_agent.release_failed", err, { tenant, workspace, turn: s.turn }));
     return { ok: false, code, message };
   };
+  let queued = false;
   try {
+    // Cheap look first, so a starter whose claim is gone makes no record at all; the fence below is the check.
+    if (!(await holdsClaim(tenant, workspace, s))) {
+      const lost = new SharedClaimLost("claim");
+      return fail("not_started", lost.message, lost.message);
+    }
     const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
     if (!fs.existsSync(path.join(workspaceDir(tenant, workspace), "agents", SHARED_AGENT_NAME, "agent.md"))) {
       const why = `the project has no ${SHARED_AGENT_NAME} agent any more`;
@@ -393,15 +417,88 @@ export async function startSharedRun(tenant: string, workspace: string, s: Share
       undefined,
       ["shared-agent"],
       s.authorName || null,
-      { id: s.runId, snapshot, conversation: { context: sharedRunContext(workspace), input: { text: s.prompt } }, payer: s.author },
+      {
+        id: s.runId,
+        snapshot,
+        conversation: { context: sharedRunContext(workspace), input: { text: s.prompt } },
+        payer: s.author,
+        // The claim, checked in the transaction that writes the run's queue job (FOL-690, Codex r1).
+        fence: (t) => fenceSharedStart(t, tenant, workspace, s),
+        queued: () => {
+          queued = true;
+        },
+      },
     );
     return { ok: true };
   } catch (err) {
+    // The job exists: the run is real and the turn is running, whatever failed after it (Codex r1).
+    if (queued) {
+      opsError("shared_agent.after_queued_failed", err, { tenant, workspace, turn: s.turn, runId: s.runId });
+      return { ok: true };
+    }
+    await endUnqueuedRun(tenant, workspace, s.runId, err instanceof Error ? err.message : "the run could not be started");
     const why = err instanceof Error ? err.message : "the run could not be started";
     const out = await fail("not_started", why, why);
     // A direct start answers the refusal as it was (a billing refusal carries its offer); the queue only notes it.
     if (opts.rethrow) throw err;
     return out;
+  }
+}
+
+/** Does this start still hold the agent? (busy_run is its run, busy_turn its turn, the turn running.) A look, not a guarantee. */
+async function holdsClaim(tenant: string, workspace: string, s: SharedStart): Promise<boolean> {
+  const pool = db();
+  if (!pool) throw new SharedAgentUnavailable();
+  const r = (await pool.query<{ ok: boolean }>(
+    `SELECT true AS ok FROM shared_agents a JOIN shared_turns t ON t.id = a.busy_turn
+      WHERE a.tenant=$1 AND a.workspace=$2 AND a.busy_run=$3 AND a.busy_turn=$4 AND t.status='running' AND t.run_id=$3`,
+    [tenant, workspace, s.runId, s.turn],
+  )).rows[0];
+  return r?.ok === true;
+}
+
+/**
+ * The claim, checked in the transaction that writes the run's first queue job,
+ * on that transaction's own connection (a second connection could starve a
+ * small pool): the project's shared lock (a delete or rename holds it alone),
+ * the agent row locked, its busy_run and busy_turn this start's, the turn
+ * running with this run and this sender — so a project deleted and made again
+ * under the name, whose rows are new, fails it — and the sender an editor now,
+ * read after the lock. Throws SharedClaimLost: the transaction rolls back and
+ * no job exists.
+ */
+async function fenceSharedStart(t: Db, tenant: string, workspace: string, s: SharedStart): Promise<void> {
+  await t.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLockName(tenant, workspace)}, 0))`);
+  const r = (await t.execute(sql`
+    SELECT a.busy_run, a.busy_turn, t.status, t.run_id, t.author
+      FROM shared_agents a LEFT JOIN shared_turns t ON t.id = a.busy_turn
+     WHERE a.tenant = ${tenant} AND a.workspace = ${workspace}
+     FOR UPDATE OF a`)).rows[0] as { busy_run: string | null; busy_turn: string | null; status: string | null; run_id: string | null; author: string | null } | undefined;
+  if (!r || r.busy_run !== s.runId || r.busy_turn !== s.turn || r.status !== "running" || r.run_id !== s.runId || r.author !== s.author) throw new SharedClaimLost("claim");
+  if (!(await sharedMember(tenant, workspace, s.author, t))?.editor) throw new SharedClaimLost("editor");
+}
+
+/** A run record made for a start whose job was never written: ended as failed, its admission let go, so nothing waits on it or is charged. */
+async function endUnqueuedRun(tenant: string, workspace: string, runId: string, why: string): Promise<void> {
+  try {
+    const { readRun, writeRun } = await import("../../foldrun-core/src/store.ts");
+    const run = readRun(tenant, workspace, runId);
+    if (!run || run.status !== "queued") return;
+    const now = new Date().toISOString();
+    run.status = "failed";
+    run.finishedAt = now;
+    for (const step of run.steps) {
+      if (step.status === "pending") {
+        step.status = "skipped";
+        step.skipReason = "not started";
+      }
+    }
+    run.steps[0]?.events.push({ t: now, type: "info", text: `not started: ${why.slice(0, 300)}` });
+    writeRun(tenant, workspace, run);
+    const { releaseReservation } = await import("./reservations.ts");
+    await releaseReservation(tenant, runId).catch(() => {});
+  } catch (err) {
+    opsError("shared_agent.end_unqueued_failed", err, { tenant, workspace, runId });
   }
 }
 
@@ -690,9 +787,10 @@ export async function keepSharedTree(tenant: string, workspace: string, runId: s
  * A member as the shared agent needs them, read from the platform's people
  * (the same records and rules as the web's roleOfUser / allowedWorkspaces):
  * an editor (or above) whose project scope includes this project, and the
- * email a run's trail names them by. Null for a non-member.
+ * email a run's trail names them by. Null for a non-member. With `on`, read
+ * in that transaction, on its connection.
  */
-export async function sharedMember(tenant: string, workspace: string, userId: string): Promise<{ editor: boolean; email: string } | null> {
+export async function sharedMember(tenant: string, workspace: string, userId: string, on?: Db): Promise<{ editor: boolean; email: string } | null> {
   const { expandPeople } = await import("./people.ts");
   const { roleOf, can } = await import("./permissions.ts");
   const { ownerOf } = await import("./ownership.ts");
@@ -700,7 +798,8 @@ export async function sharedMember(tenant: string, workspace: string, userId: st
   let stored: unknown[];
   if (databaseEnabled()) {
     const { allUsersDb } = await import("./users-db.ts");
-    stored = await allUsersDb();
+    // Inside the caller's transaction when it passes one: read on its connection, after its locks.
+    stored = await allUsersDb(on);
   } else {
     const file = path.join(dataRoot(), "users.json");
     stored = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as unknown[]) : [];
