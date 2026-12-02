@@ -185,18 +185,18 @@ test("idle is one rule for every kind: unused past the window AND no run pod ali
 test("a reaped browser pod is one ledger line: default-size compute plus bytes, once, named by kind", { skip: needsBilling }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-browser-ledger-"));
   await withEnv(
-    { FOLDRUN_DATA: root, FOLDRUN_BILLING: "1", FOLDRUN_COMPUTE_USD_PER_SEC: "0.001", FOLDRUN_NET_USD_PER_GB: "0.10", FOLDRUN_MIN_RUN_FEE: "0.000001" },
+    { FOLDRUN_DATA: root, FOLDRUN_BILLING: "1", FOLDRUN_COMPUTE_USD_PER_SEC: "0.001", FOLDRUN_TRAFFIC_IN_USD_PER_GB: "0.10", FOLDRUN_TRAFFIC_OUT_USD_PER_GB: "0.30", FOLDRUN_MIN_RUN_FEE: "0.000001" },
     async () => {
       fs.mkdirSync(path.join(root, "acme/workspaces"), { recursive: true });
-      const session = { kind: "browser", podName: "foldrun-browser-acme", secs: 600, netBytes: 256 * 1024 * 1024, from: "2026-09-15T10:00:00Z" };
+      const session = { kind: "browser", podName: "foldrun-browser-acme", secs: 600, netBytes: 250e6, netInBytes: 200e6, netOutBytes: 50e6, from: "2026-09-15T10:00:00Z" };
       const e = await recordAccountPodSession("acme", session);
       assert.ok(e);
       assert.equal(e!.kind, "adjustment");
-      // 600 s × $0.001 + 0.25 GB × $0.10
-      assert.equal(e!.usd, -(0.6 + 0.025));
+      // 600 s × $0.001 + 0.2 GB in × $0.10 + 0.05 GB out × $0.30 (a GB is 10^9 bytes)
+      assert.equal(e!.usd, -(0.6 + 0.02 + 0.015));
       assert.equal(e!.cost, 0, "nothing was bought from a provider");
-      assert.deepEqual(e!.meter, { steps: 0, computeSecs: 600, netBytes: 256 * 1024 * 1024 });
-      assert.match(e!.note!, /^browser foldrun-browser-acme 600s 256\.0MB since 2026-09-15T10:00:00Z$/);
+      assert.deepEqual(e!.meter, { steps: 0, computeSecs: 600, netBytes: 250e6, netInBytes: 200e6, netOutBytes: 50e6 });
+      assert.match(e!.note!, /^browser foldrun-browser-acme 600s 200\.0MB in 50\.0MB out since 2026-09-15T10:00:00Z$/);
       assert.equal(await recordAccountPodSession("acme", session), null, "the same pod session is not billed twice");
       // A search pod of the same account at the same moment is a different line.
       assert.ok(await recordAccountPodSession("acme", { ...session, kind: "search", podName: "foldrun-search-acme", vcpu: 0.25, memGiB: 0.75 }));

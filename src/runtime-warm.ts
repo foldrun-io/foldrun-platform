@@ -118,18 +118,19 @@ export function needsWarm(
 
 // The program the warm pod runs, as the agent user, beside the mounted cache:
 // build the spec (or find it built) and print one JSON line saying how it went.
-// The line also carries the bytes the pod moved (its own /proc/net/dev, both
-// directions, the way a step's are read): a build downloads packages, and
-// the pod is gone before anyone could ask it (FOL-125, warm builds are billed).
+// The line also carries the bytes the pod moved (its own /proc/net/dev,
+// received and sent apart, the way a step's are read): a build downloads
+// packages, and the pod is gone before anyone could ask it (FOL-125, warm
+// builds are billed; each direction priced apart since 3 Dec 2026).
 const WARM_NET_JS =
-  " const net = () => { try { let t = 0; for (const l of require(\"fs\").readFileSync(\"/proc/net/dev\", \"utf8\").split(\"\\n\")) {" +
+  " const net = () => { const t = { rx: 0, tx: 0 }; try { for (const l of require(\"fs\").readFileSync(\"/proc/net/dev\", \"utf8\").split(\"\\n\")) {" +
   " const m = l.match(/^\\s*(\\S+):\\s*(.*)$/); if (!m || m[1] === \"lo\") continue;" +
-  " const f = m[2].trim().split(/\\s+/).map(Number); if (f.length >= 9) t += (f[0] || 0) + (f[8] || 0); } return t; } catch { return 0; } };";
+  " const f = m[2].trim().split(/\\s+/).map(Number); if (f.length >= 9) { t.rx += f[0] || 0; t.tx += f[8] || 0; } } } catch {} return t; };";
 const WARM_JS =
   'import("@foldrun/core/runtime").then((m) => {' +
   WARM_NET_JS +
   " const r = m.prepareRuntime(process.argv[2] || \"runner\", JSON.parse(process.argv[1]));" +
-  " console.log(JSON.stringify({ log: r.log, error: r.error, netBytes: net() }));" +
+  " const n = net(); console.log(JSON.stringify({ log: r.log, error: r.error, netBytes: n.rx + n.tx, netInBytes: n.rx, netOutBytes: n.tx }));" +
   " process.exit(r.error ? 1 : 0);" +
   " }).catch((e) => { console.log(JSON.stringify({ log: [], error: String(e) })); process.exit(1); });";
 
@@ -367,13 +368,19 @@ function warmMs(): number {
 }
 
 /** Read the pod's one JSON line; anything else is the error. */
-export function parseWarmOutput(out: string): { log: string[]; error: string | null; netBytes?: number } {
+export function parseWarmOutput(out: string): { log: string[]; error: string | null; netBytes?: number; netInBytes?: number; netOutBytes?: number } {
+  const count = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  };
   for (const line of out.trim().split("\n").reverse()) {
     try {
-      const v = JSON.parse(line) as { log?: unknown; error?: unknown; netBytes?: unknown };
+      const v = JSON.parse(line) as { log?: unknown; error?: unknown; netBytes?: unknown; netInBytes?: unknown; netOutBytes?: unknown };
       if (v && Array.isArray(v.log)) {
-        const net = Number(v.netBytes);
-        return { log: v.log.map(String), error: v.error ? String(v.error) : null, ...(Number.isFinite(net) && net > 0 ? { netBytes: Math.round(net) } : {}) };
+        const net = count(v.netBytes);
+        const inB = count(v.netInBytes);
+        const outB = count(v.netOutBytes);
+        return { log: v.log.map(String), error: v.error ? String(v.error) : null, ...(net ? { netBytes: net } : {}), ...(inB ? { netInBytes: inB } : {}), ...(outB ? { netOutBytes: outB } : {}) };
       }
     } catch {
       // not the result line
@@ -419,7 +426,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   // The rates in force when the pod is made are the ones it is billed at.
   const pricing = billing().priceSnapshot?.() ?? null;
   const startedAt = new Date();
-  let netBytes = 0;
+  let net = { netBytes: 0, netInBytes: 0, netOutBytes: 0 };
   let ran = false;
   let placed: number | null = null;
   let seenAt: number | null = null;
@@ -452,7 +459,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     }
     const logs = await kc(["logs", name, "-n", ns]);
     const result = parseWarmOutput(logs.out);
-    netBytes = result.netBytes ?? 0;
+    net = { netBytes: result.netBytes ?? 0, netInBytes: result.netInBytes ?? 0, netOutBytes: result.netOutBytes ?? 0 };
     if (exit !== null) {
       // Built on the pod's own disk: pack it into the store before the pod goes.
       if (exit === "0" && !result.error) {
@@ -494,7 +501,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
       // first seen running, never from the request (it may have waited).
       const from = new Date(Math.max(placed ?? seenAt ?? Date.now(), startedAt.getTime()));
       const secs = Math.max(1, (Date.now() - from.getTime()) / 1000);
-      await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, netBytes, from: from.toISOString(), ...warmPodSize(disk), pricing }).catch((err) =>
+      await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...warmPodSize(disk), pricing }).catch((err) =>
         opsError("runtime_warm.bill_failed", err, { tenant }, "warn"),
       );
     }

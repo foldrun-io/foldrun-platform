@@ -576,20 +576,34 @@ async function listAccountPods(k: AccountPodKind): Promise<AccountPodInfo[]> {
     .map(([name, seg, createdAt, lastUsed, pricing, size]) => ({ name, seg, createdAt, lastUsed: lastUsed || createdAt, pricing: pricingOf(pricing), size: size || undefined }));
 }
 
-/** Bytes both ways on the pod's interfaces, read from its own kernel books
- *  the way the run driver reads a step's. Null when the pod cannot answer. */
-export async function podNetBytes(name: string): Promise<number | null> {
+/** Bytes the pod received and sent on its interfaces, read from its own
+ *  kernel books the way the run driver reads a step's — apart, since each
+ *  direction has its own price (3 Dec 2026). Null when the pod cannot answer. */
+export async function podNetIO(name: string): Promise<{ rx: number; tx: number } | null> {
   const res = await kc(["exec", name, "-n", namespace(), "--", "cat", "/proc/net/dev"]);
   if (res.status !== 0) return null;
-  let total = 0;
-  for (const line of res.out.split("\n")) {
+  return parseNetDev(res.out);
+}
+
+/** /proc/net/dev → bytes received (field 1) and sent (field 9), every
+ *  interface but the loopback. */
+export function parseNetDev(text: string): { rx: number; tx: number } {
+  let rx = 0;
+  let tx = 0;
+  for (const line of text.split("\n")) {
     const m = line.match(/^\s*(\S+):\s*(.*)$/);
     if (!m || m[1] === "lo") continue;
     const f = m[2].trim().split(/\s+/).map(Number);
-    if (f.length >= 9) total += (f[0] || 0) + (f[8] || 0);
+    if (f.length >= 9) {
+      rx += f[0] || 0;
+      tx += f[8] || 0;
+    }
   }
-  return total;
+  return { rx, tx };
 }
+
+/** A pod session's bytes as the ledger takes them: the sum, and each way. */
+export const netOf = (io: { rx: number; tx: number } | null) => ({ netBytes: io ? io.rx + io.tx : 0, netInBytes: io?.rx ?? 0, netOutBytes: io?.tx ?? 0 });
 
 /**
  * Every account with a run pod alive right now, in ONE listing. A pod
@@ -642,7 +656,7 @@ export async function reapIdleAccountPods(
   let reaped = 0;
   const gone = new Set<string>();
   for (const p of idleAccountPods(pods, busy, Date.now(), k.idleMs())) {
-    const netBytes = (await podNetBytes(p.name)) ?? 0;
+    const net = netOf(await podNetIO(p.name));
     const secs = Math.max(1, (Date.now() - Date.parse(p.createdAt)) / 1000);
     await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
     const tenant = tenantOf(p.seg);
@@ -650,7 +664,7 @@ export async function reapIdleAccountPods(
     // many processes for that long, and the note says which. Keyed by the
     // pod and its start, so the same pass run twice — a lease handover, a
     // second pod's reaper — writes it once.
-    if (tenant) await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs, netBytes, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
+    if (tenant) await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
     gone.add(p.name);
     reaped++;
   }

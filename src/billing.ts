@@ -60,7 +60,13 @@ export interface MeterRates {
   diskUsdPerGibMonth: number;
   /** Per GB-month of stored files over the plan's allowance. */
   storageUsdPerGbMonth: number;
+  /** @deprecated the dearer of networkInUsdPerGb and networkOutUsdPerGb
+   *  (3 Dec 2026: each direction has its own price). */
   networkUsdPerGb: number;
+  /** Per GB (10^9 bytes) a sandbox received from the internet; 0: not charged. */
+  networkInUsdPerGb: number;
+  /** Per GB (10^9 bytes) a sandbox sent to the internet; 0: not charged. */
+  networkOutUsdPerGb: number;
   /** The multiple on provider token prices on foldrun's models. */
   margin: number;
 }
@@ -146,7 +152,7 @@ export interface PricingCatalogue {
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   contact: { label: string };
-  meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network"; unit: string; usd: number; over?: string }[];
+  meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network_in" | "network_out"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
    *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */
@@ -214,6 +220,10 @@ export interface PodSession {
   podName: string;
   secs: number;
   netBytes: number;
+  /** netBytes by direction (3 Dec 2026), priced apart; absent on a session
+   *  replayed from before: no traffic charged for it. */
+  netInBytes?: number;
+  netOutBytes?: number;
   from: string;
   /** What the pod held while it lived (pod-sizes.ts): vCPU, GiB of memory,
    *  GiB of disk. The session is billed at these, seconds × each, at the

@@ -29,6 +29,8 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 // A GB is 2^30 bytes here, as on the ledger's storage line and in priceRun's
 // network leg — one unit on the page, the plan and the bill.
 const GB = 1024 ** 3;
+/** A GB of traffic is 10^9 bytes (owner LOCK, 30 Nov 2026), not a GiB. */
+const TRAFFIC_GB = 1e9;
 const MONTH_HOURS = 30 * 24;
 
 export interface TokenRow {
@@ -55,7 +57,7 @@ export interface MeterLine {
    *  runtime-build pods (FOL-125, 8 Nov 2026): each is charged like a step —
    *  the vCPU and GiB it held for its seconds, plus the bytes it moved — and
    *  its credits are what the ledger charged over the period. */
-  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "search" | "browser" | "warm" | "code";
+  meter: "vcpu" | "ram" | "disk" | "storage" | "network_in" | "network_out" | "search" | "browser" | "warm" | "code";
   quantity: number | null;
   unit: string;
   /** Credits per unit; null where nothing is priced here. */
@@ -70,6 +72,9 @@ export interface MeterLine {
    *  inside the pod line, not on the network meter). */
   sessions?: number;
   networkGb?: number;
+  /** networkGb by direction (3 Dec 2026): received and sent, each priced apart. */
+  networkInGb?: number;
+  networkOutGb?: number;
   /** Pod meters: who pays and why, in a line the page can show. */
   note?: string;
 }
@@ -182,7 +187,7 @@ export async function usageBreakdowns(
   }
 
   let byokTokens = 0;
-  const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netBytes: 0 };
+  const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netInBytes: 0, netOutBytes: 0 };
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
   for (const run of runs) {
     for (const s of run.steps) {
@@ -194,7 +199,8 @@ export async function usageBreakdowns(
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
       }
-      comp.netBytes += (s.actual?.rxBytes ?? 0) + (s.actual?.txBytes ?? 0);
+      comp.netInBytes += s.actual?.rxBytes ?? 0;
+      comp.netOutBytes += s.actual?.txBytes ?? 0;
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
       sz.steps += 1;
       sz.secs += secs;
@@ -241,6 +247,8 @@ export async function usageBreakdowns(
     const lines = podLines(...kinds);
     const secs = lines.reduce((n, e) => n + (e.meter?.computeSecs ?? 0), 0);
     const net = lines.reduce((n, e) => n + (e.meter?.netBytes ?? 0), 0);
+    const netIn = lines.reduce((n, e) => n + (e.meter?.netInBytes ?? 0), 0);
+    const netOut = lines.reduce((n, e) => n + (e.meter?.netOutBytes ?? 0), 0);
     return {
       meter,
       quantity: accountWide ? r3(hours(secs)) : null,
@@ -248,7 +256,9 @@ export async function usageBreakdowns(
       rateCreditsPerUnit: null,
       credits: r3(lines.reduce((n, e) => n - e.usd, 0) / creditUsd),
       sessions: lines.length,
-      networkGb: r3(net / GB),
+      networkGb: r3(net / TRAFFIC_GB),
+      networkInGb: r3(netIn / TRAFFIC_GB),
+      networkOutGb: r3(netOut / TRAFFIC_GB),
       note,
     };
   };
@@ -263,7 +273,9 @@ export async function usageBreakdowns(
     // allowance. Its credits are what the daily storage lines charged in the
     // period (only the GB over the allowance are charged).
     { meter: "storage", quantity: r3(storageGb), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.storageUsdPerGbMonth), credits: r3(storageCredits), ...(includedGb === null ? {} : { includedGb }), overGb: r3(overGb), basis: opts.storageBasis ?? "filesystem" },
-    { meter: "network", quantity: r3(comp.netBytes / GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkUsdPerGb), credits: 0 },
+    // Compute traffic, each way at its own price (owner, 2 Dec 2026).
+    { meter: "network_in", quantity: r3(comp.netInBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkInUsdPerGb), credits: 0 },
+    { meter: "network_out", quantity: r3(comp.netOutBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkOutUsdPerGb), credits: 0 },
     podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives, and the bytes it moves."),
     podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live, and the bytes they move."),
     podMeter("warm", ["warm"], "Runtime builds when a workspace is deployed: the work a first step would otherwise do, so the account pays for it at the same rates."),
