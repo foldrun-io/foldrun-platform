@@ -146,7 +146,7 @@ test("the subscription grant only in x-api-key, only on Claude's model routes", 
   });
 });
 
-test("the logins cannot serve and the platform has no key for Claude (23 Nov 2026): the supply's error, said as it is — not the plan's, nothing sent", async (t) => {
+test("the logins cannot serve and there is no foldrun API key (owner, 2 Dec 2026): a wait for a login, said as foldrun's supply with when — not the plan's, nothing sent", async (t) => {
   const pick: LoginPool["pick"] = async () => ({ refuse: { status: 503, message: "this gateway cannot serve this key right now", supply: true } });
   const prevSupply = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
@@ -156,8 +156,11 @@ test("the logins cannot serve and the platform has no key for Claude (23 Nov 202
     gw.setGatewayDepsForTests({ price: () => ({ version: 7, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 }), balance: async () => 10, key: () => null, host: () => up.host, plainHttp: () => true });
     const res = await call(url);
     assert.equal(res.status, 503);
-    assert.equal(res.headers.get("x-should-retry"), "false");
-    assert.match(await res.text(), /anthropic has no usable key on this platform/);
+    assert.ok(Number(res.headers.get("retry-after")) >= 60);
+    const text = await res.text();
+    assert.match(text, /foldrun's Claude models are at their limit for now/);
+    assert.match(text, /supply_busy/);
+    assert.doesNotMatch(text, /key/);
     assert.equal(up.seen.length, 0);
   });
 });

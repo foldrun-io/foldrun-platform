@@ -641,10 +641,17 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
       assert.equal(up.seen.length, 0);
     });
     await withDoor({ noKey: true }, table, async ({ url, up }) => {
+      // No foldrun API key (owner, 2 Dec 2026): every login busy is a wait,
+      // said with the limit and when — never "no Claude API key".
       const r = await call(url, { "x-api-key": "mda_login" });
-      assert.equal(r.status, 402, "the limit, not a 503 the client would retry");
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage cannot run right now/);
+      assert.equal(r.status, 503);
+      assert.ok(Number(r.headers.get("retry-after")) >= 60);
+      const text = await r.text();
+      assert.match(text, /your Claude Code Pro limit is reached — pay as you go is on, but foldrun's Claude models are all busy right now/);
+      assert.match(text, /supply_busy/);
+      assert.doesNotMatch(text, /API key/);
       assert.equal(up.seen.length, 0);
+      assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "nothing held or charged");
     });
   } finally {
     door.setGatewayLoginPoolForTests(null);
@@ -2527,6 +2534,41 @@ test("extra usage on a retry (Codex review, 15 Nov 2026): a login cooled under t
   }
 });
 
+test("no foldrun API key, on a retry (owner, 2 Dec 2026): a login cooled under the call and no login left is a wait with when, nothing sent on a key", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
+  door.setGatewayLoginAllowedForTests(() => true);
+  let cooled = false;
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick() {
+      return cooled ? { refuse: { status: 402, message: "your Pro limit is reached", wallet: true, freeAt: Date.now() + 2 * 3600_000 } } : { login: "a", token: "sk-ant-oat01-pool-a" };
+    },
+    async record(_who, c) {
+      if (c.status === 529) cooled = true;
+    },
+    async shareOf() {
+      return { windows: [] };
+    },
+  }));
+  try {
+    await withRetryEnv({}, async () => {
+      await withDoor({ noKey: true }, table, async ({ url, up }) => {
+        const res = await call(url, { "x-api-key": "mda_login", "anthropic-beta": "claude-code-20250219" }, "flaky-login");
+        assert.equal(res.status, 503);
+        const retry = Number(res.headers.get("retry-after"));
+        assert.ok(retry > 7000 && retry <= 7200, `retry-after ${retry}`);
+        const text = await res.text();
+        assert.match(text, /your Pro limit is reached — pay as you go is on, but foldrun's Claude models are all busy right now; back at about/);
+        assert.equal(up.seen.length, 1, "only the login's try went out");
+        assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "nothing charged");
+      });
+    });
+  } finally {
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+  }
+});
+
 test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next login stays metered on one hold; a refusal then closes the hold at nothing", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
@@ -3398,4 +3440,11 @@ test("both key headers (Claude Code with a stored key and the setup's token): th
   });
   assert.deepEqual(door.presentedKeys({ "x-api-key": "a", authorization: "Bearer a" }), ["a"]);
   assert.deepEqual(door.presentedKeys({ "x-api-key": " a ", authorization: "bearer b" }), ["a", "b"]);
+});
+
+test("busyWhen and walletBusy: a pool's freeAt said as HH:MM UTC, and the limit first (owner, 2 Dec 2026)", () => {
+  assert.equal(door.busyWhen(Date.parse("2026-12-03T04:30:00Z"), Date.parse("2026-12-03T01:00:00Z")), "04:30");
+  assert.equal(door.busyWhen(Date.parse("2026-12-14T00:00:00Z"), Date.parse("2026-12-03T01:00:00Z")), "2026-12-14 00:00");
+  assert.equal(door.busyWhen(undefined), null);
+  assert.match(door.walletBusy("limit reached", "04:30"), /^limit reached — pay as you go is on, .* back at about 04:30 UTC\. Try again then/);
 });

@@ -339,17 +339,18 @@ export interface LoginPool {
    *  Past its plan's share with "extra usage" on (owner, 15 Nov 2026), the
    *  call still goes on a login while one has room: `extra` on the pick,
    *  the limit it is past — the gateway meters it and the wallet pays
-   *  Anthropic's API price for it. `wallet` on a refusal: no login has room — the gateway sends the
-   *  call on foldrun's own Anthropic key instead, metered and paid from the
-   *  wallet the same way, and answers with the refusal only if that is
-   *  refused. `supply` on a refusal (23 Nov 2026): the logins cannot serve
+   *  Anthropic's API price for it. `wallet` on a refusal: no login has room — with no foldrun API key
+   *  (owner, 2 Dec 2026: everything through the pool) the gateway answers a
+   *  503 wait, said with `freeAt` (ms, when the first login is free again);
+   *  only an install that does hold a key sends the call on it, metered and
+   *  paid from the wallet the same way. `supply` on a refusal (23 Nov 2026): the logins cannot serve
    *  (none, or none with room) while the caller is inside its own share — a
    *  run on the subscription then goes on foldrun's own key, on the same
    *  allowance, instead of failing. */
   /** `code` on a refusal: the error code to answer with (`model_unavailable`
    *  for a model the console's price list does not name, FOL-604); absent,
    *  `login_share`. */
-  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string } }>;
+  pick(who: LoginCaller, model: string | null, now: Date): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),

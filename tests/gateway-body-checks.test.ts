@@ -1,3 +1,4 @@
+import { billing } from "../src/billing.ts";
 // FOL-508: no call on foldrun's pooled supply reaches a provider organisation's
 // files, containers, MCP servers or earlier messages, and no query parameter
 // the route does not document reaches the provider. A caller's own key may
@@ -361,11 +362,13 @@ test("unknown query parameters never reach the provider; the documented ones do"
     assert.equal(priced.status, 200);
     await priced.text();
     assert.equal(up.seen.at(-1)!.path, "/v1/models?beta=true&limit=1000");
-    // A login key's list goes as asked — its paging kept, the rest dropped.
+    // A login key's list goes as asked — its paging kept, the rest dropped;
+    // where plans are sold and the account is not on Max, it is asked for
+    // whole so Fable can be left out before paging (2 Dec 2026).
     const whole = await fetch(`${url}/v1/models?beta=true&limit=1&after_id=a&before_id=b&evil=1`, { headers: { "x-api-key": "mda_login", "user-agent": CLAUDE_CODE_UA } });
     assert.equal(whole.status, 200);
     await whole.text();
-    assert.equal(up.seen.at(-1)!.path, "/v1/models?beta=true&limit=1&after_id=a&before_id=b");
+    assert.equal(up.seen.at(-1)!.path, billing().livePlan ? "/v1/models?beta=true&limit=1000" : "/v1/models?beta=true&limit=1&after_id=a&before_id=b");
     // The lifecycle filter (the SDK's array form) is kept on the priced list and on a login's.
     for (const key of ["mda_metered", "mda_login"]) {
       const l = await fetch(`${url}/v1/models?lifecycle%5B%5D=active&lifecycle%5B%5D=retired&evil=1`, { headers: { "x-api-key": key, "user-agent": CLAUDE_CODE_UA } });
