@@ -1215,4 +1215,9 @@ test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps
     const r2 = await rerunFrom("acme", "desk", "run-pk-old", { step: 3 });
     assert.equal(r2.steps.length, 4);
     assert.equal(r2.steps[2]!.delegated, true);
+    // A chooser that picked nobody chooses again.
+    const none = { ...source, id: "run-pk-none", steps: [source.steps[0], source.steps[1], { ...source.steps[2], events: [{ t: "x", type: "info", text: "delegate: chose nobody (could have called on a, b)" }] }] } as unknown as RunRecord;
+    writeRun("acme", "desk", none);
+    const r3 = await rerunFrom("acme", "desk", "run-pk-none", { step: 3 });
+    assert.equal(r3.steps[2]!.delegated, undefined);
   }));

@@ -1052,6 +1052,10 @@ export async function rerunFrom(
   // Choosers that run again and whose picks are marked: those picks are dropped and the chooser picks afresh. A run
   // from before picks were marked keeps its picks and its chooser stays expanded, as before (Codex r4).
   const rePickers = new Set(source.steps.flatMap((st, i) => (st.pickOf && chooserOf(i) >= idx ? [chooserOf(i)] : [])));
+  // A chooser that picked nobody has no picks to drop: it chooses again too (its own event says so) (Codex r5).
+  source.steps.forEach((st, i) => {
+    if (i >= idx && st.delegated && st.events?.some((e) => e.text?.startsWith("delegate: chose nobody"))) rePickers.add(i);
+  });
   const carriedJobs = new Set(source.steps.slice(0, idx).flatMap((st) => (st.delegations ?? []).map((d) => d.id)));
   for (let i = 0; i < source.steps.length; i++) {
     const s = source.steps[i];
