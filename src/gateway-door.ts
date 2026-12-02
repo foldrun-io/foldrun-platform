@@ -181,11 +181,23 @@ export interface GatewayWho {
 /** The key a request carries: `x-api-key` (ANTHROPIC_API_KEY) or a Bearer
  *  token (ANTHROPIC_AUTH_TOKEN), nothing else. */
 export function presentedKey(headers: http.IncomingHttpHeaders): string | null {
+  return presentedKeys(headers)[0] ?? null;
+}
+
+/** Every key a request carries, `x-api-key` first. Claude Code sends both
+ *  headers when it holds two credentials (a key it stored earlier as
+ *  x-api-key, the foldrun setup's ANTHROPIC_AUTH_TOKEN as Bearer): a tester's
+ *  setup failed 401 on the stored one (prod 2 Dec 2026 10:44Z, 10:56Z). */
+export function presentedKeys(headers: http.IncomingHttpHeaders): string[] {
+  const out: string[] = [];
   const x = headers["x-api-key"];
-  if (typeof x === "string" && x.trim()) return x.trim();
+  if (typeof x === "string" && x.trim()) out.push(x.trim());
   const a = headers.authorization;
-  if (typeof a === "string" && /^bearer\s+\S/i.test(a)) return a.replace(/^bearer\s+/i, "").trim();
-  return null;
+  if (typeof a === "string" && /^bearer\s+\S/i.test(a)) {
+    const b = a.replace(/^bearer\s+/i, "").trim();
+    if (!out.includes(b)) out.push(b);
+  }
+  return out;
 }
 
 /** Key lookups and "last used" go through key-cache.ts, the one the
@@ -209,8 +221,21 @@ export function setGatewayKeyLookupForTests(fn: Parameters<typeof setKeyLookupFo
 export interface GatewayRefusal { status: number; message: string; reason: string; tenant?: string; keyId?: string }
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
-  const presented = presentedKey(headers);
-  if (!presented) return { status: 401, message: "send your foldrun gateway key as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  const keys = presentedKeys(headers);
+  if (!keys.length) return { status: 401, message: "send your foldrun gateway key as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  // Both headers: the first that opens the door wins; else the refusal of
+  // the first one foldrun knows (revoked, expired, no model access), else
+  // unknown — never an answer that says which header held what.
+  let refused: GatewayRefusal | null = null;
+  for (const presented of keys) {
+    const got = await authenticateOne(presented, now);
+    if ("who" in got) return got;
+    if (!refused || (refused.reason === "key_unknown" && got.reason !== "key_unknown")) refused = got;
+  }
+  return refused!;
+}
+
+async function authenticateOne(presented: string, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const record = await cachedKeyByHash(crypto.createHash("sha256").update(presented).digest("hex"), now);
   if (!record) return { status: 401, message: "invalid API key", reason: "key_unknown" };
   if (record.revokedAt) return { status: 401, message: "API key revoked", reason: "key_revoked", tenant: record.tenant, keyId: record.id };
@@ -1596,7 +1621,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     const kept = withoutDroppedBetaParts(req.headers, opts.body);
     logDroppedParts(kept.dropped, who.tenant, "gateway");
     const ref = providerStateRef(jsonObjectOf(kept.body ?? opts.body) ?? {}, "pooled");
-    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
+    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, ref.slice(0, 80));
     return serveModelCallOnce(req, res, who, { ...opts, body: kept.body ?? opts.body });
   }
   const raw = await readBody(req);
@@ -1622,7 +1647,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // the pool or the install, the operator's — so every call here is checked;
   // a caller's own key never comes through the door (see gateway-body-checks.ts).
   const stateRef = providerStateRef(json, "pooled");
-  if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
+  if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
   let configs: ServerToolConfig[] | null;
   try {
     configs = serverToolsOf(json);
