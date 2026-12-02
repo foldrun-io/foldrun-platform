@@ -1189,3 +1189,24 @@ test("an end customer's open runs (FOL-168 phase 2): counted from the records, r
     }
   });
 });
+
+test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps those of a carried one, and zeroes carried side spend", async () =>
+  await withWorkspace(async () => {
+    const done = { status: "completed", events: [], costUsd: 0.1 };
+    const source = {
+      id: "run-pk", flow: "pick-flow", status: "completed", startedAt: "2026-12-01T00:00:00.000Z", finishedAt: "2026-12-01T00:10:00.000Z",
+      steps: [
+        { agent: "lead", instruction: "choose", group: 1, optional: false, delegate: ["a", "b"], delegated: true, result: "a: do a", sideCostUsd: 0.7, ...done },
+        { agent: "a", instruction: "do a", group: 1, optional: false, pickOf: "lead", result: "a done", ...done },
+        { agent: "lead", instruction: "choose again", group: 2, optional: false, delegate: ["a", "b"], delegated: true, result: "a: again", ...done },
+        { agent: "a", instruction: "again", group: 2, optional: false, pickOf: "lead", result: "ok", ...done },
+      ],
+    } as unknown as RunRecord;
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", "run-pk", { step: 3 });
+    assert.deepEqual(rerun.steps.map((s) => `${s.agent}:${s.instruction}:${s.status}`), [
+      "lead:choose:completed", "a:do a:completed", "lead:choose again:pending",
+    ]);
+    assert.equal(rerun.steps[0]!.sideCostUsd, undefined, "carried side spend is not this run's");
+    assert.equal(rerun.steps[2]!.delegated, undefined, "the chooser expands its new picks");
+  }));

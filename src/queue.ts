@@ -1053,6 +1053,8 @@ export async function rerunFrom(
         // Its bytes are the source run's; any it moves again here, its own.
         traffic: null,
         costUsd: null,
+        // Its side-model spend too: kept, it counted against this run's budget for that agent (Codex FOL-668 r3).
+        sideCostUsd: undefined,
         computeSecs: null,
         startupSecs: null,
         // Ran there: its model calls are on that run, like its events.
@@ -1064,6 +1066,13 @@ export async function rerunFrom(
       continue;
     }
     if (s.item) continue; // an instance of a fan-out that will re-expand
+    // A delegate pick whose chooser runs again: the chooser picks afresh (Codex FOL-668 r3). A pick whose chooser is
+    // carried stays, and runs again as asked.
+    if (s.pickOf) {
+      let j = i - 1;
+      while (j >= 0 && !(source.steps[j]!.agent === s.pickOf && source.steps[j]!.delegate?.length && source.steps[j]!.group === s.group)) j--;
+      if (j >= idx) continue;
+    }
     // An on-fail rescue in the reset range is not work of the flow: its step
     // is reset to pending and will be rescued afresh if it fails again. Copied,
     // it ran as an ordinary step (21 Oct 2026: blog-desk rerun
@@ -1117,6 +1126,8 @@ export async function rerunFrom(
       reuseSpoiled: undefined,
       reuseTried: undefined,
       pinnedRun: undefined,
+      // A chooser running again expands its new picks (its old ones were dropped above).
+      delegated: undefined,
       // Side-model spend and data were that run's too: inherited, side spend counted against this run's budget, and a
       // no-data answer here would sit beside the old data (Codex FOL-668 r2).
       sideCostUsd: undefined,
