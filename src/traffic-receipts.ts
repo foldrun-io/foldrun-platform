@@ -91,7 +91,7 @@ function inTime<T>(p: Promise<T>, ms = STORE_MS): Promise<T> {
  *  just closed is in the figure. */
 const unsettled = new Map<string, Set<RelayMeter>>();
 /** A read of a receipt the store has not answered yet, by receipt. */
-const reading = new Map<string, Promise<(string | null)[]>>();
+const reading = new Map<string, { p: Promise<(string | null)[]>; at: number }>();
 
 /** Apply one writer's cumulative checkpoint. True when it advanced. */
 export async function checkpoint(key: ReceiptKey, writer: string, seq: number, rx: number, tx: number, leg: Leg): Promise<boolean> {
@@ -151,14 +151,17 @@ export async function readReceipt(key: ReceiptKey, waitMs = 2_000): Promise<Rece
     // One read of a receipt at a time on the client: a store that stopped
     // answering is not sent a queue of them (Codex).
     const k = rk(key);
-    let raw = reading.get(k);
-    if (!raw) {
-      raw = cache()!.hmget(k, "billable:rx", "billable:tx", "exempt:rx", "exempt:tx");
-      reading.set(k, raw);
-      const mine = raw;
-      void mine.finally(() => reading.get(k) === mine && reading.delete(k)).catch(() => undefined);
+    let cur = reading.get(k);
+    // One already past its time: the store is not answering; say so now,
+    // without hanging another wait on the call (Codex).
+    if (cur && Date.now() - cur.at > STORE_MS) throw new Error(`traffic receipt store: no answer in ${STORE_MS} ms`);
+    if (!cur) {
+      const p = cache()!.hmget(k, "billable:rx", "billable:tx", "exempt:rx", "exempt:tx");
+      const mine = (cur = { p, at: Date.now() });
+      reading.set(k, mine);
+      void p.finally(() => reading.get(k) === mine && reading.delete(k)).catch(() => undefined);
     }
-    const [brx, btx, erx, etx] = await inTime(raw);
+    const [brx, btx, erx, etx] = await inTime(cur.p, Math.max(1, STORE_MS - (Date.now() - cur.at)));
     if (brx == null && btx == null && erx == null && etx == null) return null;
     const n = (v: string | null) => Number(v ?? 0) || 0;
     return { rxBytes: n(brx), txBytes: n(btx), exemptRxBytes: n(erx), exemptTxBytes: n(etx) };
@@ -184,6 +187,9 @@ let write = checkpoint;
 export function setCheckpointForTest(fn: typeof checkpoint | null): void {
   write = fn ?? checkpoint;
 }
+
+/** How long a closed meter keeps trying to land its last bytes. */
+const CLOSED_MS = 60_000;
 
 /** How many times a meter tries one checkpoint before it gives up. */
 const RETRIES = 5;
@@ -248,13 +254,21 @@ export class RelayMeter {
     if (this.timer) clearInterval(this.timer);
     this.count(c ?? this.read?.() ?? this.last);
     this.closed = true;
-    // The last bytes: a full set of tries, and a read waits for them.
-    if (this.gaveUp) {
-      this.gaveUp = false;
-      this.failures = 0;
+    // The last bytes: a fresh set of tries starting now, and a read waits
+    // for them — whatever backoff the meter was in (Codex).
+    this.gaveUp = false;
+    this.failures = 0;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
+    // A closed meter does not live for ever: past CLOSED_MS it is dropped,
+    // whatever it still owes, a store call that never settles included.
+    const end = setTimeout(() => {
+      this.gaveUp = true;
       if (this.retry) clearTimeout(this.retry);
       this.retry = null;
-    }
+      this.settle();
+    }, CLOSED_MS);
+    end.unref?.();
     this.flush();
   }
 
@@ -280,14 +294,19 @@ export class RelayMeter {
 
   /** Wake the waits that are met (or that the meter has given up on), and
    *  keep the meter listed while anything it was asked for is still due. */
-  private settle(): void {
+  private wake(): void {
     const stored = this.total(this.stored);
-    for (const w of [...this.waiters]) {
+    for (const w of this.waiters) {
       if (this.gaveUp || w.need <= stored) {
         this.waiters.delete(w);
         w.resolve();
       }
     }
+  }
+
+  private settle(): void {
+    this.wake();
+    const stored = this.total(this.stored);
     const k = rk(this.key);
     const due = !this.closed || (!this.gaveUp && (this.inflight !== null || this.retry !== null || this.waiters.size > 0 || this.total(this.last) > stored));
     if (due) {
@@ -302,6 +321,7 @@ export class RelayMeter {
   }
 
   private flush(): void {
+    if (this.closed && this.gaveUp) return this.settle();
     if (this.total(this.last) <= this.total(this.stored)) return this.settle();
     // One at a time: what was counted meanwhile goes when this one settles.
     if (this.inflight || this.retry) return this.settle();
@@ -338,9 +358,14 @@ export class RelayMeter {
         clearTimeout(limit);
         this.inflight = null;
         if (this.total(sent) > this.total(this.stored)) {
-          // It failed: retry on the one chain, or give up for now.
+          // It failed: retry on the one chain, or give up — for now while
+          // the relay is open, for good once it is closed (Codex).
+          if (this.gaveUp && this.closed) return this.settle();
           const delay = this.failures > RETRIES ? CHECKPOINT_MS : 250 * 2 ** (Math.max(1, this.failures) - 1);
-          if (this.failures > RETRIES) this.gaveUp = true;
+          if (this.failures > RETRIES) {
+            this.gaveUp = true;
+            if (this.closed) return this.settle();
+          }
           const t = (this.retry = setTimeout(() => {
             this.retry = null;
             this.flush();
@@ -348,7 +373,8 @@ export class RelayMeter {
           t.unref?.();
           return this.settle();
         }
-        // Landed. Counted meanwhile: send it if it is owed now.
+        // Landed: wake the waits it met first, then send what is still owed.
+        this.wake();
         const owed = this.total(this.last) - this.total(this.stored);
         if (owed > 0 && (this.closed || owed >= CHECKPOINT_BYTES || this.waiters.size > 0)) return this.flush();
         this.settle();

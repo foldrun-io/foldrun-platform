@@ -4560,6 +4560,10 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   const got = await leaseFor(req.headers["proxy-authorization"]);
   if ("status" in got) return refuseConnect(socket, got.status, got.message);
   const { lease } = got;
+  // Past its lease check and opening: a release meanwhile is remembered
+  // until this connection is registered or gone (egress-tunnels.ts).
+  const opened_ = connectOpening(lease.token);
+  socket.once("close", opened_);
   const verdict = await siteVerdict(lease, target.host, target.port);
   if (!verdict.ok) return refuseConnect(socket, 403, verdict.message);
   // FOL-145, a held vendor browser's step (Codex review): a vendor's API is
@@ -4600,7 +4604,9 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     secure.on("error", () => undefined);
     (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port };
     // Closed when the lease ends, as a tunnel is (egress-tunnels.ts).
-    if (!trackTunnel(lease.token, socket)) return;
+    const keptHere = trackTunnel(lease.token, socket);
+    opened_();
+    if (!keptHere) return;
     holdToDeadline(lease, socket);
     intercepted.emit("connection", secure);
     return;
@@ -4616,7 +4622,6 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     return refuseConnect(socket, 403, `egress: ${target.host} is a private or internal address`);
   }
   const upstream = net.connect({ host: target.host, port: target.port, ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}) });
-  const opened_ = connectOpening(lease.token);
   upstream.once("close", opened_);
   let opened = false;
   holdToDeadline(lease, socket, upstream);

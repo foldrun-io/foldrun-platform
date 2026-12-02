@@ -102,9 +102,10 @@ export async function closeEndedTunnels(alive: (token: string) => Promise<boolea
  *  reads it (traffic-receipts.ts), not at the next sweep. */
 export function closeTunnelsOf(token: string): number {
   const now = Date.now();
+  released.delete(token); // to the end, so the map stays in time order
   released.set(token, now);
-  for (const [t, at] of [...released]) {
-    if (now - at <= RELEASED_MS) break; // inserted in time order
+  for (const [t, at] of released) {
+    if (now - at <= RELEASED_MS) break; // inserted in time order; deleting the current entry is safe
     if (!opening.has(t)) released.delete(t);
   }
   const set = open.get(token);

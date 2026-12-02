@@ -289,3 +289,39 @@ test("a CONNECT that registers after its lease was released here is closed at on
     server.close();
   }
 });
+
+test("a closed meter stops for good after its tries, and a close mid-backoff starts its tries at once", async () => {
+  resetReceiptsForTest();
+  const { setCheckpointForTest } = await import("../src/traffic-receipts.ts");
+  let calls = 0;
+  let down = true;
+  const at: number[] = [];
+  setCheckpointForTest(async (k, w, seq, rx, tx, leg) => {
+    calls += 1;
+    at.push(Date.now());
+    if (down) throw new Error("store down");
+    return checkpoint(k, w, seq, rx, tx, leg);
+  });
+  const quiet = console.error;
+  console.error = () => undefined;
+  try {
+    const m = new RelayMeter(key, "billable");
+    m.update({ rx: 2_000, tx: 0 });
+    await new Promise((r) => setTimeout(r, 1_000)); // two retries in, backing off
+    const before = calls;
+    const t0 = Date.now();
+    m.close({ rx: 2_500, tx: 0 });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(calls === before + 1 && at.at(-1)! - t0 < 50, "the close's first try is now, not after the pending backoff");
+    // Its five retries: 250 + 500 + 1000 + 2000 + 4000 ms.
+    await new Promise((r) => setTimeout(r, 8_500));
+    const done = calls;
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(calls, done, "no more tries once a closed meter has used its own");
+    down = false;
+    assert.equal(await readReceipt(key, 200), null, "a read does not wait on a meter that gave up");
+  } finally {
+    console.error = quiet;
+    setCheckpointForTest(null);
+  }
+});
