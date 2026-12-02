@@ -21,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { setSecret, setOAuth2Secret, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
+import { setSecret, setOAuth2Secret, setSecretSites, secretSites, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
 import { oauthTokenRequest, readTokenResponse, type TokenAuth, type TokenResponse } from "../../foldrun-core/src/oauth-token.ts";
 import { startDeviceAuthorization, pollDeviceToken } from "../../foldrun-core/src/oauth-device.ts";
 import { generateDpopKey, dpopProof, dpopNonceFor, noteDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -82,6 +82,10 @@ export interface OAuthProviderConfig {
   tls_client_cert?: string;
   tls_client_key?: string;
   tls_client_passphrase?: string;
+  /** The resource the tokens are for (RFC 8707): an MCP server's canonical
+   *  URL (oauth-mcp-connect.ts). Sent as `resource` on the authorize, token
+   *  and every refresh request, and the stored secret is bound to its host. */
+  resource?: string;
 }
 
 /** The client certificate an app authenticates with, as fetchPublic takes it. */
@@ -331,6 +335,9 @@ export async function startOAuthConnect(
   url.searchParams.set("response_type", "code");
   if (config.scopes.trim()) url.searchParams.set("scope", config.scopes.trim());
   url.searchParams.set("state", nonce);
+  // RFC 8707: the token is for this resource and no other. Set after the
+  // extras, so an authorize_extra cannot point the consent elsewhere.
+  if (config.resource) url.searchParams.set("resource", config.resource);
   if (verifier) {
     url.searchParams.set("code_challenge", crypto.createHash("sha256").update(verifier).digest("base64url"));
     url.searchParams.set("code_challenge_method", "S256");
@@ -465,6 +472,7 @@ async function exchangeAndStore(pending: Pending, code: string, redirectUri: str
       code,
       redirect_uri: redirectUri,
       ...(pending.verifier ? { code_verifier: pending.verifier } : {}),
+      ...(pending.config.resource ? { resource: pending.config.resource } : {}),
     }, { audience: tokenUrl });
     const nonce = dpopKey ? dpopNonceFor(tokenUrl, dpopKey) : undefined;
     res = await fetchPublic(tokenUrl, {
@@ -491,6 +499,17 @@ async function exchangeAndStore(pending: Pending, code: string, redirectUri: str
     );
   }
   return storeGrant(pending, payload, dpopKey);
+}
+
+/** A connection made for a resource (an MCP server) is bound to that
+ *  server's host the first time it is stored: the sandbox then holds only
+ *  `${NAME}` and the egress proxy fills the token in requests to that host
+ *  alone. Sites a person set already are left as they are. */
+function bindToResource(pending: Pick<Pending, "tenant" | "name" | "workspace" | "config">): void {
+  if (!pending.config.resource) return;
+  const host = new URL(pending.config.resource).hostname.toLowerCase();
+  if (secretSites(pending.tenant, [pending.name], pending.workspace)[pending.name]?.length) return;
+  setSecretSites(pending.tenant, pending.name, [host], pending.workspace);
 }
 
 /** Store what a provider granted — a consent's code exchange or an approved
@@ -534,9 +553,12 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
           ...(pending.config.tls_client_passphrase ? { tls_client_passphrase: pending.config.tls_client_passphrase } : {}),
         } : {}),
         ...(Object.keys(payload.fields).length ? { fields: payload.fields } : {}),
+        // Every refresh asks for the same resource (RFC 8707 §2.2).
+        ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
       },
       pending.workspace,
     );
+    bindToResource(pending);
     // Keep the client beside the secret, so the next reconnect is one click.
     await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
       refreshExpiresIn: payload.refresh_token_expires_in,
@@ -554,6 +576,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
     throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
   }
   setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace);
+  bindToResource(pending);
   // Which app made it, and at what scopes: Reconnect needs both.
   await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
   const revoked = await revokeReplaced(pending.tenant, pending.name, pending.workspace, before, pending.config);

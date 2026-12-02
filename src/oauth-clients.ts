@@ -51,6 +51,8 @@ export interface OAuthClientRecord {
   tls_client_cert?: string;
   tls_client_key?: { iv: string; tag: string; data: string };
   tls_client_passphrase?: { iv: string; tag: string; data: string };
+  /** RFC 8707: the resource its tokens are for (an MCP server, FOL-677). */
+  resource?: string;
   createdAt: string;
 }
 
@@ -63,7 +65,7 @@ const store = keyedStore<OAuthClientRecord>(oauthClients, oauthClientFile);
 
 const TEXT_FIELDS = [
   "authorize_url", "token_url", "client_id", "client_secret", "scopes", "issuer", "token_auth",
-  "revocation_url", "device_url", "par_url",
+  "revocation_url", "device_url", "par_url", "resource",
   "client_assertion_key", "client_assertion_kid", "client_assertion_alg", "client_assertion_cert",
 ] as const;
 
@@ -108,6 +110,8 @@ export async function saveOAuthClient(
     if (config[k] !== undefined && (typeof config[k] !== "string" || !isSecureUrl(config[k]!))) throw new Error(`${k} must be https`);
   }
   if (config.iss_parameter !== undefined && typeof config.iss_parameter !== "boolean") throw new Error("iss_parameter is true or false");
+  // https (or loopback), no fragment: a resource indicator is an absolute URI (RFC 8707 §2).
+  if (config.resource !== undefined && (typeof config.resource !== "string" || !isSecureUrl(config.resource) || config.resource.includes("#"))) throw new Error("resource must be an https URL with no fragment");
   // The public half of a signing key, shown wherever the app is listed.
   const publicJwk = config.token_auth === "private_key_jwt" && config.client_assertion_key
     ? publicJwkOf(config.client_assertion_key, { ...(config.client_assertion_kid ? { kid: config.client_assertion_kid } : {}), ...(config.client_assertion_alg ? { alg: config.client_assertion_alg } : {}) }) as Record<string, unknown>
@@ -127,6 +131,7 @@ export async function saveOAuthClient(
     ...(config.revocation_url ? { revocation_url: config.revocation_url } : {}),
     ...(config.device_url ? { device_url: config.device_url } : {}),
     ...(config.par_url ? { par_url: config.par_url } : {}),
+    ...(config.resource ? { resource: config.resource } : {}),
     ...(publicJwk ? {
       client_assertion_key: encryptValue(tenant, config.client_assertion_key!),
       ...(config.client_assertion_kid ? { client_assertion_kid: config.client_assertion_kid } : {}),
@@ -179,6 +184,7 @@ export async function getOAuthClient(tenant: string, name: string): Promise<OAut
     ...(rec.revocation_url ? { revocation_url: rec.revocation_url } : {}),
     ...(rec.device_url ? { device_url: rec.device_url } : {}),
     ...(rec.par_url ? { par_url: rec.par_url } : {}),
+    ...(rec.resource ? { resource: rec.resource } : {}),
     ...(assertionKey ? {
       client_assertion_key: assertionKey,
       ...(rec.client_assertion_kid ? { client_assertion_kid: rec.client_assertion_kid } : {}),
