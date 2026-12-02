@@ -149,7 +149,7 @@ export const boundLookup: typeof dns.lookup = ((hostname: string, options: dns.L
 
 /** The lookup and IP-literal check a connection uses: public only, or (private
  *  egress allowed) no loopback when it carries a site-bound secret, or none. */
-function connectGuard(bound: boolean): { lookup?: typeof dns.lookup; refuses: (host: string) => string | null } {
+export function connectGuard(bound: boolean): { lookup?: typeof dns.lookup; refuses: (host: string) => string | null } {
   const inward = (h: string) => (net.isIP(h) && !privateAllowed() && isPrivateAddress(h) ? `${h} is a private or internal address` : null);
   if (bound) {
     // Whatever the policy: never an address of this machine, public or not.

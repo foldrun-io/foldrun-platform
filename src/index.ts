@@ -49,6 +49,7 @@ import { runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
 import { fetchPublic, refuseInternalUrl } from "./ssrf.ts";
+import { connectPublic } from "./ws-connect.ts";
 import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
 import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
@@ -283,6 +284,7 @@ export function installPlatform(): void {
     // Webhooks, OAuth token endpoints, provider base URLs, OpenAPI sources:
     // URLs a tenant chose, fetched from a tier that can reach inward.
     fetchUntrusted: fetchPublic,
+    connectUntrusted: connectPublic,
     // The early refusal for those URLs — a remotes: card, a provider base URL
     // — before anything is sent: an internal or private address named
     // outright, then core's https rule. fetchPublic still checks every hop.
