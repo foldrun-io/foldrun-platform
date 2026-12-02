@@ -4721,6 +4721,11 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
       t = setTimeout(() => {
         // Still handing bytes to a slow client that is taking them (the
         // pipe has paused the site meanwhile): not idle. Stalled: closed.
+        // Known limit (Codex round 15, accepted): Node shows no progress
+        // inside one pending write, so a client that after its FIN needs
+        // longer than the grace (30 s) to drain one pipe chunk (≤ 64 KB,
+        // i.e. under ~2 KB/s) is cut. Raise FOLDRUN_EGRESS_HALF_OPEN_MS if
+        // that ever matters.
         if (socket.writableLength > 0 && delivered() > seen) return arm();
         counts();
         upstream.destroy();
