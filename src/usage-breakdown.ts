@@ -57,7 +57,7 @@ export interface MeterLine {
    *  runtime-build pods (FOL-125, 8 Nov 2026): each is charged like a step —
    *  the vCPU and GiB it held for its seconds, plus the bytes it moved — and
    *  its credits are what the ledger charged over the period. */
-  meter: "vcpu" | "ram" | "disk" | "storage" | "network_in" | "network_out" | "search" | "browser" | "warm" | "code";
+  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "network_in" | "network_out" | "search" | "browser" | "warm" | "code";
   quantity: number | null;
   unit: string;
   /** Credits per unit; null where nothing is priced here. */
@@ -72,9 +72,12 @@ export interface MeterLine {
    *  inside the pod line, not on the network meter). */
   sessions?: number;
   networkGb?: number;
-  /** networkGb by direction (3 Dec 2026): received and sent, each priced apart. */
+  /** networkGb by direction (3 Dec 2026): received and sent, each priced
+   *  apart, in GB of 10^9 bytes (networkGb keeps its GiB for older readers). */
   networkInGb?: number;
   networkOutGb?: number;
+  /** GB (10^9 bytes) of lines from before the split, no direction known. */
+  networkUnsplitGb?: number;
   /** Pod meters: who pays and why, in a line the page can show. */
   note?: string;
 }
@@ -242,13 +245,17 @@ export async function usageBreakdowns(
   // Each pod meter is the sum of its ledger lines (the kind is the note's
   // first word). The browser meter is both of Chromium's pods: the account's
   // pool and the per-step browse pod.
-  const podLines = (...kinds: string[]) => ledger.filter((e) => e.usd < 0 && entryReason(e) === "pod" && kinds.includes((e.note ?? "").split(" ")[0] ?? ""));
+  // A session the plan covered is written at $0 (coveredUsd on it): it ran,
+  // so it counts here too (Codex, 3 Dec 2026), its credits adding nothing.
+  const podLines = (...kinds: string[]) => ledger.filter((e) => e.usd <= 0 && entryReason(e) === "pod" && kinds.includes((e.note ?? "").split(" ")[0] ?? ""));
   const podMeter = (meter: "search" | "browser" | "warm", kinds: string[], note: string): MeterLine => {
     const lines = podLines(...kinds);
     const secs = lines.reduce((n, e) => n + (e.meter?.computeSecs ?? 0), 0);
     const net = lines.reduce((n, e) => n + (e.meter?.netBytes ?? 0), 0);
     const netIn = lines.reduce((n, e) => n + (e.meter?.netInBytes ?? 0), 0);
     const netOut = lines.reduce((n, e) => n + (e.meter?.netOutBytes ?? 0), 0);
+    // A line from before the split says its total alone, no direction.
+    const unsplit = lines.reduce((n, e) => n + (e.meter?.netInBytes === undefined && e.meter?.netOutBytes === undefined ? (e.meter?.netBytes ?? 0) : 0), 0);
     return {
       meter,
       quantity: accountWide ? r3(hours(secs)) : null,
@@ -256,9 +263,10 @@ export async function usageBreakdowns(
       rateCreditsPerUnit: null,
       credits: r3(lines.reduce((n, e) => n - e.usd, 0) / creditUsd),
       sessions: lines.length,
-      networkGb: r3(net / TRAFFIC_GB),
+      networkGb: r3(net / GB),
       networkInGb: r3(netIn / TRAFFIC_GB),
       networkOutGb: r3(netOut / TRAFFIC_GB),
+      ...(unsplit > 0 ? { networkUnsplitGb: r3(unsplit / TRAFFIC_GB) } : {}),
       note,
     };
   };
@@ -273,7 +281,10 @@ export async function usageBreakdowns(
     // allowance. Its credits are what the daily storage lines charged in the
     // period (only the GB over the allowance are charged).
     { meter: "storage", quantity: r3(storageGb), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.storageUsdPerGbMonth), credits: r3(storageCredits), ...(includedGb === null ? {} : { includedGb }), overGb: r3(overGb), basis: opts.storageBasis ?? "filesystem" },
-    // Compute traffic, each way at its own price (owner, 2 Dec 2026).
+    // Both ways in GiB at the deprecated one rate, as API pins before
+    // 3 Dec 2026 read it (Codex: removing it broke them); then each way, in
+    // GB of 10^9 bytes at its own price (owner, 2 Dec 2026).
+    { meter: "network", quantity: r3((comp.netInBytes + comp.netOutBytes) / GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkUsdPerGb), credits: 0 },
     { meter: "network_in", quantity: r3(comp.netInBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkInUsdPerGb), credits: 0 },
     { meter: "network_out", quantity: r3(comp.netOutBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkOutUsdPerGb), credits: 0 },
     podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives, and the bytes it moves."),

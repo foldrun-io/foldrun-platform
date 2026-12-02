@@ -152,7 +152,7 @@ export interface PricingCatalogue {
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
   contact: { label: string };
-  meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network_in" | "network_out"; unit: string; usd: number; over?: string }[];
+  meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "network_in" | "network_out"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
    *  unit; `charged: false` is listed but not charged yet (extract);
    *  a failed call is free. Absent from an older build. */

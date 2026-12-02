@@ -46,7 +46,7 @@ async function withInstall(front: string, body: (root: string) => Promise<void>)
 // ---------------------------------------------------------------- freeBilling
 
 test("free pricing is the model tokens and nothing else", () => {
-  const meter = { tokenCostUsd: 0.1234567, steps: 3, computeSecs: 90, netBytes: 5 * 1024 ** 3, compute: { coreSecs: 90, gibSecs: 180, busyCpuSecs: 40, flatSecs: 0 } };
+  const meter = { tokenCostUsd: 0.1234567, steps: 3, computeSecs: 90, netBytes: 5e9, netInBytes: 4e9, netOutBytes: 1e9, compute: { coreSecs: 90, gibSecs: 180, busyCpuSecs: 40, flatSecs: 0 } };
   assert.deepEqual(freeBilling.price(meter), { totalUsd: 0.123457, modelUsd: 0.123457, computeUsd: 0, networkUsd: 0 });
   assert.deepEqual(freeBilling.price(0.5), { totalUsd: 0.5, modelUsd: 0.5, computeUsd: 0, networkUsd: 0 }, "a bare number is a token-only run");
   assert.equal(freeBilling.price({ tokenCostUsd: 0, steps: 4, computeSecs: 600 }).totalUsd, 0, "a BYOK run costs the install nothing");

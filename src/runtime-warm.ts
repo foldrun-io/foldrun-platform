@@ -29,7 +29,7 @@ import { fingerprint, systemInstallSh, type RuntimeSpec } from "../../foldrun-co
 import { RUNTIME_CACHE, classDisk, heldCores, memoryGiB, resolveResources } from "../../foldrun-core/src/run-container.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
 import { anyMemoryMi } from "../../foldrun-core/src/resources.ts";
-import { kc, namespace } from "./account-pod.ts";
+import { kc, namespace, netOf, podNetIO } from "./account-pod.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import type { PodSize } from "./pod-sizes.ts";
@@ -460,6 +460,13 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     const logs = await kc(["logs", name, "-n", ns]);
     const result = parseWarmOutput(logs.out);
     net = { netBytes: result.netBytes ?? 0, netInBytes: result.netInBytes ?? 0, netOutBytes: result.netOutBytes ?? 0 };
+    // No line to say it (the build was cut off at its deadline, still
+    // running): ask the pod's own counters before it goes (Codex, 3 Dec
+    // 2026 — a timed-out build that downloaded packages read as nothing).
+    if (result.netInBytes === undefined && result.netOutBytes === undefined && phase === "Running") {
+      const io = await podNetIO(name, ns).catch(() => null);
+      if (io) net = netOf(io);
+    }
     if (exit !== null) {
       // Built on the pod's own disk: pack it into the store before the pod goes.
       if (exit === "0" && !result.error) {

@@ -579,8 +579,8 @@ async function listAccountPods(k: AccountPodKind): Promise<AccountPodInfo[]> {
 /** Bytes the pod received and sent on its interfaces, read from its own
  *  kernel books the way the run driver reads a step's — apart, since each
  *  direction has its own price (3 Dec 2026). Null when the pod cannot answer. */
-export async function podNetIO(name: string): Promise<{ rx: number; tx: number } | null> {
-  const res = await kc(["exec", name, "-n", namespace(), "--", "cat", "/proc/net/dev"]);
+export async function podNetIO(name: string, ns = namespace()): Promise<{ rx: number; tx: number } | null> {
+  const res = await kc(["exec", name, "-n", ns, "--", "cat", "/proc/net/dev"]);
   if (res.status !== 0) return null;
   return parseNetDev(res.out);
 }
