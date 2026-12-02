@@ -213,3 +213,17 @@ test("closeQuestions with the step's index also closes one whose reply never rea
   assert.deepEqual((await openQuestions("t655b")).map((q) => q.id).sort(), [other.id, elsewhere.id].sort());
   assert.equal((await answerQuestion("t655b", "run-655b", lost.id, "yes", "dev@example.com"))?.closed, true);
 });
+
+test("closeAttempt: an ended sandbox attempt's questions close by its id, and it reads as over (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion, closeAttempt, attemptClosed } = await import("../src/operator-store.ts");
+  const a = await postQuestion("t655c", "run-c", { question: "Ship it?", step: 1, attempt: "go-1" });
+  const b = await postQuestion("t655c", "run-c", { question: "Retry's own?", step: 1, attempt: "go-2" });
+  assert.equal(await attemptClosed("t655c", "run-c", "go-1"), false);
+  await egressHooks.closeQuestions!({ tenant: "t655c", runId: "run-c", ids: [], attempt: "go-1" });
+  assert.equal(await attemptClosed("t655c", "run-c", "go-1"), true, "a question posted after this sees the mark");
+  assert.deepEqual((await openQuestions("t655c")).map((q) => q.id), [b.id], "the replacement attempt's question stays open");
+  assert.equal((await answerQuestion("t655c", "run-c", a.id, "yes", "dev@example.com"))?.closed, true);
+  await closeAttempt("t655c", "run-c", "go-unknown");
+  assert.equal(await attemptClosed("t655c", "run-c", "go-unknown"), true);
+});
