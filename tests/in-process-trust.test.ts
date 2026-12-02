@@ -1,7 +1,7 @@
 // Who may make an agent run in this process (in-process-trust.ts).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inProcessVerdict, peopleChangeRefusal, extraWritersOf, trustFactsNow, assertInProcessTrust, IN_PROCESS_WARNING, type TrustFacts } from "../src/in-process-trust.ts";
+import { inProcessVerdict, peopleChangeRefusal, extraWritersOf, trustFactsNow, assertInProcessTrust, inProcessClaimRefusal, resetInProcessGateForTests, IN_PROCESS_WARNING, type TrustFacts } from "../src/in-process-trust.ts";
 import { validateSettingChanges } from "../src/settings.ts";
 
 const base: TrustFacts = { isolated: false, declared: false, tenants: ["acme"], openSignup: false, extraWriters: 0, ack: false };
@@ -43,15 +43,16 @@ test("extraWritersOf counts editors and admins (unmarked = admin), never the own
   assert.equal(extraWritersOf([owner, editor, viewer, legacy]).get("acme"), 2);
 });
 
-test("people change: the first writer besides the owner is refused in-process; viewers, removals and isolated or hosted installs are not", () => {
-  const off = { isolated: false, hosted: false, ack: false };
+test("people change: a second account and the first writer besides the owner are refused in-process; viewers, removals and isolated installs are not", () => {
+  const off = { isolated: false, ack: false };
   assert.match(peopleChangeRefusal([owner], [owner, editor], off)!, /besides the owner/);
   assert.equal(peopleChangeRefusal([owner], [owner, viewer], off), null, "a viewer writes nothing");
   assert.equal(peopleChangeRefusal([owner, editor], [owner], off), null, "removing is never refused");
-  assert.equal(peopleChangeRefusal([owner, editor], [owner, editor, { ...viewer, role: "admin" as const }], off), null, "already there: the next boot decides");
+  assert.equal(peopleChangeRefusal([owner, editor], [owner, editor, { ...viewer, role: "admin" as const }], off), null, "already there: the gate and the next boot decide");
+  assert.match(peopleChangeRefusal([owner], [owner, other], off)!, /second account/, "an owner-only second account (a sign-up link)");
+  assert.match(peopleChangeRefusal([owner], [owner, other], { ...off, ack: true })!, /second account/, "the acknowledgment never allows a second account");
   assert.equal(peopleChangeRefusal([owner], [owner, editor], { ...off, ack: true }), null);
   assert.equal(peopleChangeRefusal([owner], [owner, editor, other], { ...off, isolated: true }), null);
-  assert.equal(peopleChangeRefusal([owner], [owner, editor, other], { ...off, hosted: true }), null);
   assert.equal(peopleChangeRefusal([], [owner], off), null, "the install's first account");
 });
 
@@ -61,7 +62,13 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   assert.equal(broken.tenants, null);
   const noPeople = await trustFactsNow({ env, tenants: () => ["acme"], people: async () => { throw new Error("db down"); }, openSignup: () => false, ack: () => false });
   assert.equal(noPeople.tenants, null);
-  await assert.rejects(assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, openSignup: () => false, ack: () => false }), /refusing to start: the account list could not be read/);
+  // An account in the people store with no folder yet still counts.
+  const union = await trustFactsNow({ env, tenants: () => ["acme"], people: async () => [owner, other], openSignup: () => false, ack: () => false });
+  assert.deepEqual(union.tenants!.sort(), ["acme", "beta"]);
+  // Settings or the paid offer that cannot be read: open, so refused.
+  const unknown = await trustFactsNow({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw new Error("settings down"); }, ack: () => false });
+  assert.equal(unknown.openSignup, true);
+  await assert.rejects(assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }), /refusing to start: the account list could not be read/);
   const warned: string[] = [];
   await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => false, ack: () => false }, (t) => warned.push(t));
   assert.deepEqual(warned, [IN_PROCESS_WARNING]);
@@ -82,4 +89,21 @@ test("turning sign-up on is refused while steps run in-process; allowed when iso
     if (prev === undefined) delete process.env.FOLDRUN_RUN_ISOLATION;
     else process.env.FOLDRUN_RUN_ISOLATION = prev;
   }
+});
+
+test("the worker's claim gate: refuses while the rule would, re-asks after its interval, and is nothing when isolated", async () => {
+  resetInProcessGateForTests();
+  let people = [owner, editor];
+  let ack = false;
+  const i = { env: {} as NodeJS.ProcessEnv, tenants: () => ["acme"], people: async () => people, openSignup: () => false, ack: () => ack };
+  assert.match((await inProcessClaimRefusal(1_000, 30_000, i))!, /besides the owner/);
+  ack = true; // turned on: cached until the interval passes
+  assert.ok(await inProcessClaimRefusal(2_000, 30_000, i));
+  assert.equal(await inProcessClaimRefusal(40_000, 30_000, i), null);
+  ack = false; // turned off while running: the next look refuses again
+  assert.ok(await inProcessClaimRefusal(80_000, 30_000, i));
+  people = [owner];
+  assert.equal(await inProcessClaimRefusal(120_000, 30_000, i), null);
+  assert.equal(await inProcessClaimRefusal(120_001, 30_000, { ...i, env: { FOLDRUN_RUN_ISOLATION: "container" } as NodeJS.ProcessEnv, people: async () => [owner, editor, other] }), null);
+  resetInProcessGateForTests();
 });
