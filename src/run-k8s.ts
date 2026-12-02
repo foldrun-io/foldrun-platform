@@ -68,7 +68,7 @@ import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser
 import { BROWSE_SERVICE_ENV, browseDoorUrl, browseServiceOn, leaseTokenOf } from "./browse-door.ts";
 import { deleteBrowsePod, ensureBrowsePod } from "./browse-service.ts";
 import { egressCaConfigMapName, egressCaPemOf, ensureEgressCaConfigMap, SYSTEM_CA_LINE, withSystemCaTrust } from "./egress-ca-trust.ts";
-import { NETWORK_LABEL, runnerRuntime } from "./account-pod.ts";
+import { NETWORK_LABEL, parseNetDev, runnerRuntime } from "./account-pod.ts";
 import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAliases, resumedDnsLine, walledDnsSpec, type HostAlias } from "./run-dns.ts";
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
@@ -2511,6 +2511,16 @@ async function runStepInK8sOnce(
     if (detaching) {
       // Someone else's run now. The pod stays; the record says where we got to.
       return { status: "failed", result: null, costUsd: null, reason: "driver detached — resumed by the next driver" };
+    }
+    // No done line (the backstop, a driver that exited without one): the
+    // still-held pod's own counters, so a step cut off mid-download is not
+    // read as moving nothing (Codex, 3 Dec 2026).
+    if (!outcome.res) {
+      const dev = await kc(["exec", "-n", ns, name, "--", "cat", "/proc/net/dev"], undefined, 30_000).catch(() => null);
+      if (dev && dev.status === 0) {
+        const io = parseNetDev(dev.out);
+        outcome.res = { busyCpuSecs: null, peakMemBytes: null, rxBytes: io.rx, txBytes: io.tx };
+      }
     }
 
     // A snapshot step's patch, made in the still-held pod by our own script

@@ -467,7 +467,13 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     // gap after the last (Codex). A pod never started answers nothing.
     if (result.netInBytes === undefined && result.netOutBytes === undefined) {
       const io = await podNetIO(name, ns).catch(() => null);
-      if (io) net = netOf(io);
+      if (io) {
+        net = netOf(io);
+        // A pod that moved bytes ran: its session is billed even if every
+        // poll and the placement lookup missed it (Codex). An empty answer
+        // proves nothing.
+        if (io.rx > 0 || io.tx > 0) ran = true;
+      }
     }
     if (exit !== null) {
       // Built on the pod's own disk: pack it into the store before the pod goes.

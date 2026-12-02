@@ -130,6 +130,14 @@ test("pod traffic: a session the plan covered ($0) still counts; a line from bef
   assert.deepEqual([m.networkInGb, m.networkOutGb, m.networkUnsplitGb], [0.75, 0.25, 2], "the covered line each way; the old line's total apart");
 });
 
+test("pod traffic: an empty period names no direction; a session that measured zero each way does", async () => {
+  const empty = (await accountUsage("pods4")).compute.meters.find((x) => x.meter === "search")!;
+  assert.equal(empty.networkInGb, undefined, "nothing measured");
+  await append("pods5", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netInBytes: 0, netOutBytes: 0 }, note: "search s-z 60s", key: "pod:search:s-z:x", reason: "pod" as const });
+  const zero = (await accountUsage("pods5")).compute.meters.find((x) => x.meter === "search")!;
+  assert.deepEqual([zero.networkInGb, zero.networkOutGb], [0, 0], "measured, and nothing moved");
+});
+
 test("pod traffic: a period of pre-split sessions alone names no direction", async () => {
   await append("pods3", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netBytes: 100_000 }, note: "warm w-old 60s 0.1MB", key: "pod:warm:w-old:x", reason: "pod" as const });
   const m = (await accountUsage("pods3")).compute.meters.find((x) => x.meter === "warm")!;

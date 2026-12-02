@@ -1020,6 +1020,8 @@ export async function rerunFrom(
       steps.push({
         ...s,
         carriedFrom: runId,
+        // Its bytes are the source run's; any it moves again here, its own.
+        traffic: null,
         costUsd: null,
         computeSecs: null,
         startupSecs: null,

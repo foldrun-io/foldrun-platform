@@ -17,7 +17,7 @@
 // Without billing (an install that bills nothing) the quantities are still
 // reported; rates and credits are null/0.
 
-import { listRuns, listWorkspaces, billedTokenCost, stepTraffic, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { callsInDays } from "./model-usage.ts";
@@ -74,7 +74,8 @@ export interface MeterLine {
   networkGb?: number;
   /** networkGb by direction (3 Dec 2026): received and sent, each priced
    *  apart, in GB of 10^9 bytes (networkGb keeps its GiB for older readers).
-   *  Absent when every session in the period is from before the split. */
+   *  Absent when no session in the period measured a direction (none, or
+   *  only sessions from before the split). */
   networkInGb?: number;
   networkOutGb?: number;
   /** GB (10^9 bytes) of lines from before the split, no direction known. */
@@ -195,6 +196,12 @@ export async function usageBreakdowns(
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
   for (const run of runs) {
     for (const s of run.steps) {
+      // Bytes moved count whatever the status now and carried or not, as the
+      // run meter reads them (a rewound loop step, a carried step run again).
+      if (s.traffic) {
+        comp.netInBytes += s.traffic.rxBytes;
+        comp.netOutBytes += s.traffic.txBytes;
+      }
       if (s.status !== "completed" && s.status !== "failed") continue;
       if (s.carriedFrom) continue;
       const secs = s.computeSecs ?? 0;
@@ -203,9 +210,11 @@ export async function usageBreakdowns(
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
       }
-      const moved = stepTraffic(s);
-      comp.netInBytes += moved.rxBytes;
-      comp.netOutBytes += moved.txBytes;
+      if (s.traffic === undefined) {
+        // A record from before 3 Dec 2026: its last sandbox's.
+        comp.netInBytes += s.actual?.rxBytes ?? 0;
+        comp.netOutBytes += s.actual?.txBytes ?? 0;
+      }
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
       sz.steps += 1;
       sz.secs += secs;
@@ -269,7 +278,7 @@ export async function usageBreakdowns(
       networkGb: r3(net / GB),
       // Each way only where some session measured it: a period of older
       // sessions alone has no direction to show, not 0 and 0 (Codex).
-      ...(split || !lines.length ? { networkInGb: r3(netIn / TRAFFIC_GB), networkOutGb: r3(netOut / TRAFFIC_GB) } : {}),
+      ...(split ? { networkInGb: r3(netIn / TRAFFIC_GB), networkOutGb: r3(netOut / TRAFFIC_GB) } : {}),
       ...(unsplit > 0 ? { networkUnsplitGb: r3(unsplit / TRAFFIC_GB) } : {}),
       note,
     };
