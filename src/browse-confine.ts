@@ -1,3 +1,4 @@
+import { dnsWallEnabled } from "./run-dns.ts";
 // Hosted enforcement of `network:` for browsing (FOL-110 phase 3,
 // foldrun-docs/proposals/browse-egress.md).
 //
@@ -37,4 +38,11 @@ export function confinesBrowsing(kind: string): boolean {
  *  web search goes through the proxy's search door (FOL-128). */
 export function wallsRestrictedSteps(kind: string): boolean {
   return kind === "k8s" && process.env.FOLDRUN_RUN_ISOLATION === "k8s" && !!process.env.FOLDRUN_EGRESS_URL && process.env.FOLDRUN_EGRESS_FORWARD !== "0";
+}
+
+/** Platform.holdsRunHosts (FOL-695): a step of a run started with its own
+ *  hosts is held to them only in a walled pod (wallsRestrictedSteps) whose DNS
+ *  is walled too (FOLDRUN_RUN_DNS_WALL=1) — a lookup is a way out as well. */
+export function holdsRunHosts(kind: string): boolean {
+  return wallsRestrictedSteps(kind) && dnsWallEnabled();
 }

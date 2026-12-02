@@ -97,7 +97,7 @@ import {
   statsDb,
   takeJobDb,
 } from "./queue-db.ts";
-import { settingText } from "./settings.ts";
+import { setting, settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests, withRequestLock } from "./run-requests.ts";
 import { runOfRequest } from "./run-lookup.ts";
@@ -120,6 +120,21 @@ export interface QueueJob {
  *  as the sibling routes answer — not every refusal a 400 (30 Oct 2026). */
 function refusal(message: string, status: number): Error {
   return Object.assign(new Error(message), { status });
+}
+
+/** FOL-695: a held run is queued only while the operator's switch is on
+ *  (runs.held_hosts) — every way in: a start, a start from a later step, a
+ *  re-run, a compaction turn. Off, a worker from before held runs may be
+ *  serving, and would run it unheld (Codex r4). */
+export class HeldRunsOff extends Error {
+  readonly status = 409;
+  readonly code = "held_runs_off";
+  constructor() {
+    super("allowedHosts: this install has not turned on runs held to their own hosts (admin console → Runs held to their own hosts) — nothing was started");
+  }
+}
+function assertHeldRunsOn(list: string[] | undefined): void {
+  if (list !== undefined && setting("runs.held_hosts") !== true) throw new HeldRunsOff();
 }
 
 function queueDir(state: "pending" | "claimed") {
@@ -433,6 +448,8 @@ export async function enqueueFlowRun(
     /** FOL-595: the member who pays (a user id): the person who started
      *  it. Unset for automation — unattributed. Recorded only. */
     payer?: string | null;
+    /** FOL-695: the hosts the run is held to (RunRecord.allowedHosts). */
+    allowedHosts?: string[];
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -440,6 +457,7 @@ export async function enqueueFlowRun(
   // enforces billing (FOLDRUN_BILLING=1).
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
+  assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer);
   // Session messages are bound to the run's id before its record exists:
   // no crash after this leaves them claimable by a second turn — at worst
@@ -470,6 +488,8 @@ export async function enqueueFlowRun(
       opts.request,
       // Who pays (FOL-595), likewise.
       opts.payer ?? undefined,
+      // The hosts it is held to (FOL-695), likewise — before any worker sees it.
+      opts.allowedHosts,
     ),
     opts.customer,
     opts.payer ?? null,
@@ -645,6 +665,8 @@ export async function queueCompactionAfter(tenant: string, workspace: string, ru
           conversation: { context: { ...ctx, compaction: true }, input: { text: "" } },
           ...(run.customer ? { customer: run.customer } : {}),
           ...(run.payer ? { payer: run.payer } : {}),
+          // FOL-695: a turn of a held run's conversation is held the same.
+          ...(run.allowedHosts ? { allowedHosts: run.allowedHosts } : {}),
         },
       );
     });
@@ -859,8 +881,9 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null } = {},
+  opts: { test?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[] } = {},
 ): Promise<RunRecord> {
+  assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer);
   const flow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
   if (!flow) throw new Error(`flow ${flowName} not found`);
@@ -874,7 +897,7 @@ export async function startFlowFromStep(
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined);
+    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts);
     for (const step of r.steps) {
       if (step.group < fromStep) {
         step.status = "skipped";
@@ -967,6 +990,8 @@ export async function rerunFrom(
   await assertNotPaused(tenant, workspace);
   // A blocked end customer's run is not re-run either (FOL-168).
   if (source.customer) await admitCustomerStart(tenant, source.customer);
+  // Nor a held one while held runs are off (FOL-695).
+  assertHeldRunsOn(source.allowedHosts);
 
   // Re-runs exist to iterate: fix the flow, re-run the step. So the reset
   // steps take their orders from the flow file as it reads *now*, not as it
@@ -1115,6 +1140,8 @@ export async function rerunFrom(
       ...(source.inputs?.length ? { inputs: source.inputs } : {}),
       // FOL-168: for the same end customer.
       ...(source.customer ? { customer: source.customer } : {}),
+      // FOL-695: held to the same hosts — a re-run never runs wider.
+      ...(source.allowedHosts ? { allowedHosts: source.allowedHosts } : {}),
       // FOL-595: who asked for the re-run pays for it, as they started it.
       ...(opts.payer ? { payer: opts.payer } : {}),
       rerunOf: { run: runId, step: idx + 1, ...(edited ? { instruction: edited } : {}) },

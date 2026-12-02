@@ -44,7 +44,7 @@ import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/sr
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
@@ -1361,7 +1361,7 @@ export interface ModelCallOptions {
    *  the run is a test. The lease already carries the runner's decision on
    *  the credential: the account's route is not asked again here. */
   /** `secondModel`: the tools: [debate, review] grant the runner wrote on the lease (FOL-418); null, none. */
-  fromLease?: { provider: SupplyProviderName; test: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string } | null };
+  fromLease?: { provider: SupplyProviderName; test: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string } | null; /** FOL-695: the run was started with its own hosts — the door fetches and searches nothing for it. */ runHeld?: boolean };
   /** The request body, already read (the server-tool loop reads it once and
    *  sends each round's own body). Absent: read from `req`. */
   body?: Buffer;
@@ -1615,6 +1615,8 @@ function jsonObjectOf(body: Buffer): Record<string, unknown> | null {
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
   if (opts.body) {
+    // FOL-695: a held run's call never takes this path unchecked.
+    if (opts.fromLease?.runHeld && mediaUrlIn(opts.body)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
     // Already read by the caller: checked here too (FOL-508), whatever
     // credential it goes out on. A body that is not a JSON object is the
     // route's own 400 below.
@@ -1626,6 +1628,8 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   }
   const raw = await readBody(req);
   if (raw === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
+  // FOL-695: a run held to its hosts hands the provider no URL to fetch.
+  if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
   // FOL-603: an optional part a dropped beta brings (the advisor tool, fast
   // mode's speed) leaves with the beta, before any check reads the body: a
   // 400 for a feature the gateway never turns on helps nobody. Auto mode's
@@ -1826,7 +1830,12 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // egress proxy's /text door, its lease's place and network: list). Nor
   // docs_read: a step has the gallery docs tool, under its network: list.
   const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
-  const runners = pricedRunners(opts.fromLease ? { search: base.search, fetchPage: base.fetchPage } : base, () => payer);
+  // FOL-695: a run held to its hosts — its model's web_search and
+  // web_fetch would reach the web from here, past the list: unavailable.
+  const leaseRunners: ToolRunners = opts.fromLease?.runHeld
+    ? { search: async () => ({ error: "unavailable" as const }), fetchPage: async () => ({ error: "unavailable" as const }) }
+    : { search: base.search, fetchPage: base.fetchPage };
+  const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer);
   // foldrun_debate and foldrun_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
   // and metered as the round that asked for it is (its payer, the plan and

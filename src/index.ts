@@ -51,7 +51,7 @@ import { deliverWebhook } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
 import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
 import { modelSupplyFor, ownModelKeysOn } from "./model-choice.ts";
-import { confinesBrowsing, wallsRestrictedSteps } from "./browse-confine.ts";
+import { confinesBrowsing, holdsRunHosts, wallsRestrictedSteps } from "./browse-confine.ts";
 import { setMirrorGate, setLocalDiskGate } from "../../foldrun-core/src/mirror-base.ts";
 import { setCallsBackend } from "../../foldrun-core/src/captured-calls.ts";
 
@@ -235,6 +235,8 @@ export function installPlatform(): void {
     // FOL-128: a restricted, enforced step is walled on the k8s tier, and
     // searches through the proxy's search door (search-door.ts).
     wallsRestricted: wallsRestrictedSteps,
+    // FOL-695: a run started with its own hosts — walled pod, walled DNS.
+    holdsRunHosts,
     // The platform's own model credential (the operator's key or Claude
     // login) is for the operator's accounts; every other account brings an
     // API key (Settings → Models). Hosted: the operator's per-account lever,

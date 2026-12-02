@@ -1114,6 +1114,48 @@ test("an end customer (FOL-168): on the run from its first write, carried on a r
   });
 });
 
+test("a run held to its hosts (FOL-695): on the record from its first write, [] kept as a list, carried on a re-run", async (t) => {
+  process.env.FOLDRUN_HELD_RUNS = "1";
+  t.after(() => delete process.env.FOLDRUN_HELD_RUNS);
+  await withWorkspace(async () => {
+    const steps = [{ agent: "writer", instruction: "go", group: 1, optional: false }];
+    const run = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, { allowedHosts: ["Preview-42.example.com", "preview-42.example.com."] });
+    const stored = readRun("acme", "desk", run.id)!;
+    assert.deepEqual(stored.allowedHosts, ["preview-42.example.com"], "kept lowercase, each once");
+    stored.status = "completed";
+    stored.finishedAt = new Date().toISOString();
+    stored.steps = stored.steps.map((st) => ({ ...st, status: "completed" as const, result: "ok" }));
+    writeRun("acme", "desk", stored);
+    const again = await rerunFrom("acme", "desk", run.id, { step: 1 });
+    assert.deepEqual(again.allowedHosts, ["preview-42.example.com"], "a re-run never runs wider");
+    const none = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, { allowedHosts: [] });
+    assert.deepEqual(readRun("acme", "desk", none.id)!.allowedHosts, [], "[] is a list: no host");
+    const open = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, {});
+    assert.equal(readRun("acme", "desk", open.id)!.allowedHosts, undefined, "absent: as network: allows");
+  });
+});
+
+test("held runs switched off (FOL-695, Codex r4): neither a start nor a re-run of a held run is queued", async () => {
+  await withWorkspace(async () => {
+    const { HeldRunsOff } = await import("../src/queue.ts");
+    const steps = [{ agent: "writer", instruction: "go", group: 1, optional: false }];
+    process.env.FOLDRUN_HELD_RUNS = "1";
+    const run = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, { allowedHosts: ["preview-42.example.com"] });
+    const stored = readRun("acme", "desk", run.id)!;
+    stored.status = "completed";
+    stored.finishedAt = new Date().toISOString();
+    stored.steps = stored.steps.map((st) => ({ ...st, status: "completed" as const, result: "ok" }));
+    writeRun("acme", "desk", stored);
+    delete process.env.FOLDRUN_HELD_RUNS;
+    const before = listRunSummariesAll();
+    await assert.rejects(enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, { allowedHosts: [] }), (e: unknown) => e instanceof HeldRunsOff && (e as InstanceType<typeof HeldRunsOff>).status === 409);
+    await assert.rejects(rerunFrom("acme", "desk", run.id, { step: 1 }), (e: unknown) => e instanceof HeldRunsOff);
+    assert.equal(listRunSummariesAll(), before, "no run was made");
+    const open = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, {});
+    assert.ok(open.id, "a run without a list is untouched");
+  });
+});
+
 test("an end customer's open runs (FOL-168 phase 2): counted from the records, refused 429 at its most, room again once one ends; another customer is not held", async () => {
   await withWorkspace(async () => {
     const customers = await import("../src/customers.ts");

@@ -451,6 +451,46 @@ export const WALLET_BOUND_DOCUMENT_TOKENS = 2_000_000;
  *  allowance; a document by URL (pages unknown) is refused. Inline media
  *  is in the body, and its bytes already count. */
 export const MEDIA_URL_TOKENS = 10_000;
+/** FOL-695: said when a held run's model call hands the provider a URL. */
+export const RUN_HOSTS_MEDIA = "this run was started with its own hosts, and a model call may not hand the provider a URL to fetch (an image or a document by URL) — send it inline";
+
+/** FOL-695: does a call's body hand the provider a URL to fetch — an image
+ *  or a document by URL, in any provider's shape? Only media blocks count:
+ *  the messages' (or Responses input's) content, nested tool results
+ *  included — never a tool's schema that names a `file_url` property. A run
+ *  held to its hosts sends none: the provider's fetch is a way out no list
+ *  holds. */
+export function mediaUrlIn(body: Buffer): boolean {
+  let json: unknown;
+  try {
+    json = JSON.parse(body.toString("utf8"));
+  } catch {
+    return false;
+  }
+  if (!json || typeof json !== "object") return false;
+  const isUrl = (v: unknown): boolean => typeof v === "string" && !v.startsWith("data:");
+  const block = (b: unknown, depth: number): boolean => {
+    if (depth > 32 || !b || typeof b !== "object" || Array.isArray(b)) return false;
+    const o = b as Record<string, unknown>;
+    const src = o.source as Record<string, unknown> | undefined;
+    if (src && typeof src === "object" && src.type === "url") return true;
+    if (o.type === "image_url" || o.type === "input_image") {
+      if (isUrl(o.image_url)) return true;
+      if (o.image_url && typeof o.image_url === "object" && isUrl((o.image_url as Record<string, unknown>).url)) return true;
+    }
+    if ((o.type === "input_file" || o.type === "file") && (o.file_url !== undefined || (o.file && typeof o.file === "object" && (o.file as Record<string, unknown>).file_url !== undefined))) return true;
+    // Nested media: a block's content (a tool result's), an Anthropic
+    // document's own content blocks, a Responses tool result's output (Codex r2).
+    const inner = [o.content, src && typeof src === "object" ? src.content : undefined, o.output];
+    return inner.some((list) => Array.isArray(list) && list.some((x) => block(x, depth + 1)));
+  };
+  const j = json as Record<string, unknown>;
+  const turns = [...(Array.isArray(j.messages) ? j.messages : []), ...(Array.isArray(j.input) ? j.input : [])];
+  // A turn is read as a block: its content, or (a Responses item) its output.
+  // Never `tools` and never a tool call's input/arguments.
+  return turns.some((t) => block(t, 0));
+}
+
 function mediaOf(p: SupplyProvider, json: Record<string, unknown>): number | string {
   let tokens = 0;
   if (p.format === "responses") {
