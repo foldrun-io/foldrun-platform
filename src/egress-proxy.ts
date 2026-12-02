@@ -4523,6 +4523,12 @@ export function browseProxyUser(token: string): string | null {
   return `browse.${crypto.createHmac("sha256", key).update(`browse\0${token}`).digest("base64url")}`;
 }
 
+/** The signed forward credential's password, `<token>.<signature>`: a
+ *  proxy older than C4 refuses it (its token rule has no dot), so a
+ *  mixed-version rollout can never count the service's pages as the
+ *  step's (Codex). The signature is browseProxyUser's, without its prefix. */
+const SIGNED_PASSWORD = /^([A-Za-z0-9_-]{16,})\.([A-Za-z0-9_-]{43})$/;
+
 /** Did this Proxy-Authorization come from the lease's browse service? */
 export function isBrowseCredential(header: string | string[] | undefined, token: string): boolean {
   const v = Array.isArray(header) ? header[0] : header;
@@ -4530,11 +4536,12 @@ export function isBrowseCredential(header: string | string[] | undefined, token:
   if (!m) return false;
   const decoded = Buffer.from(m[1], "base64").toString("utf8");
   const i = decoded.indexOf(":");
-  if (i < 0 || decoded.slice(i + 1) !== token) return false;
+  const signed = i >= 0 ? decoded.slice(i + 1).match(SIGNED_PASSWORD) : null;
+  if (!signed || signed[1] !== token) return false;
   const want = browseProxyUser(token);
   if (!want) return false;
-  const got = Buffer.from(decoded.slice(0, i));
-  const exp = Buffer.from(want);
+  const got = Buffer.from(signed[2]);
+  const exp = Buffer.from(want.slice("browse.".length));
   return got.length === exp.length && crypto.timingSafeEqual(got, exp);
 }
 
@@ -4547,6 +4554,9 @@ export function proxyToken(header: string | string[] | undefined): string | null
   const decoded = Buffer.from(m[1], "base64").toString("utf8");
   const i = decoded.indexOf(":");
   const token = i >= 0 ? decoded.slice(i + 1) : decoded;
+  // The browse service's signed form carries the token before its dot.
+  const signed = token.match(SIGNED_PASSWORD);
+  if (signed) return signed[1];
   return /^[A-Za-z0-9_-]{16,}$/.test(token) ? token : null;
 }
 

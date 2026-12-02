@@ -29,6 +29,8 @@ import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
 
 const meterId = () => crypto.randomUUID();
 const auth = (user: string, token: string) => `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
+/** The browse service's signed login, as its relay sends it: `foldrun:<token>.<sig>`. */
+const signedAuth = (user: string, token: string) => auth("foldrun", `${token}.${user.slice("browse.".length)}`);
 const tokenOf = (proxyUrl: string) => decodeURIComponent(new URL(proxyUrl).password);
 
 /** A site that answers a GET with 100,000 zero bytes gzipped, and a POST
@@ -115,11 +117,14 @@ test("the browse service's signed login is exempt (C4); a made-up one is the ste
       const token = tokenOf(lease.proxy!);
       const user = browseProxyUser(token)!;
       assert.match(user, /^browse\.[A-Za-z0-9_-]{43}$/);
-      assert.equal(isBrowseCredential(auth(user, token), token), true);
-      assert.equal(isBrowseCredential(auth(user, "another-token-0123456789"), token), false, "signed for another lease");
+      assert.equal(isBrowseCredential(signedAuth(user, token), token), true);
+      assert.equal(isBrowseCredential(auth(user, token), token), false, "the old form, the name as the user, is not signed");
+      assert.equal(isBrowseCredential(signedAuth(user, "another-token-0123456789"), token), false, "signed for another lease");
       const forged = `browse.${"A".repeat(43)}`;
-      assert.equal(isBrowseCredential(auth(forged, token), token), false);
-      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, auth(user, token))).status, 200);
+      assert.equal(isBrowseCredential(signedAuth(forged, token), token), false);
+      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, signedAuth(user, token))).status, 200);
+      // A proxy older than C4 takes only a dotless token: the signed form is refused there.
+      assert.equal(/^[A-Za-z0-9_-]{16,}$/.test(`${token}.${user.slice(7)}`), false);
       await lease.release();
       const r = (await lease.traffic!())!;
       assert.equal(r.rxBytes + r.txBytes, 0, "nothing billable");
@@ -127,7 +132,7 @@ test("the browse service's signed login is exempt (C4); a made-up one is the ste
 
       const lease2 = (await egressHooks.lease({ tenant: "acme", runId: "run-x3", grant: open(), step: 0, meter: meterId() } as never))!;
       const token2 = tokenOf(lease2.proxy!);
-      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, auth(forged, token2))).status, 200, "a made-up name still opens the lease's own door");
+      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, signedAuth(forged, token2))).status, 200, "a made-up name still opens the lease's own door");
       await lease2.release();
       const r2 = (await lease2.traffic!())!;
       assert.ok(r2.rxBytes > GZ.length, "counted as billable");
@@ -243,7 +248,7 @@ test("intercepted HTTPS and a WebSocket inside it are counted; under the browse 
       // The browse service's: the same, exempt.
       const lease2 = (await egressHooks.lease({ tenant: "acme", runId: "run-x6", grant: bound(), step: 0, meter: meterId() } as never))!;
       const token2 = tokenOf(lease2.proxy!);
-      const b = await intercepted(port, `localhost:${s.port}`, auth(browseProxyUser(token2)!, token2), lease2.ca!);
+      const b = await intercepted(port, `localhost:${s.port}`, signedAuth(browseProxyUser(token2)!, token2), lease2.ca!);
       await exchange(b, "GET /p HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
       await lease2.release();
       const r2 = (await lease2.traffic!())!;
@@ -370,7 +375,8 @@ test("a WebSocket upload just before a reset is counted; under the browse servic
   const upload = async (user: (token: string) => string) => {
     const lease = (await egressHooks.lease({ tenant: "acme", runId: `run-ws-${crypto.randomUUID()}`, grant: bound(), step: 0, meter: meterId() } as never))!;
     const token = tokenOf(lease.proxy!);
-    const ws = await intercepted(port_, `localhost:${s.port}`, auth(user(token), token), lease.ca!);
+    const name = user(token);
+    const ws = await intercepted(port_, `localhost:${s.port}`, name === "foldrun" ? auth(name, token) : signedAuth(name, token), lease.ca!);
     const key = crypto.randomBytes(16).toString("base64");
     const closed = new Promise<void>((r) => ws.on("close", () => r()));
     ws.on("error", () => undefined);

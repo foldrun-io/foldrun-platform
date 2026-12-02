@@ -346,7 +346,10 @@ export function startBrowseRelay(egress, user, token) {
   // then browses through the proxy directly, its pages billable.
   if (up.protocol !== "http:") return Promise.reject(new Error(`browse relay: the egress proxy is ${up.protocol}, not http:`));
   const upPort = Number(up.port) || 80;
-  const auth = `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
+  // The signature rides in the password, `<token>.<sig>`: a proxy older
+  // than C4 refuses that form outright (407) instead of taking the lease
+  // and counting the pages as the step's (Codex).
+  const auth = `Basic ${Buffer.from(`foldrun:${token}.${user.slice("browse.".length)}`).toString("base64")}`;
   // Only the call's own login opens the relay: what the browser holds in
   // HTTPS_PROXY. Anything else on this loopback is refused (Codex).
   const expected = `Basic ${Buffer.from(`foldrun:${token}`).toString("base64")}`;
