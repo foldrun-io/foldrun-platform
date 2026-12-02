@@ -198,7 +198,7 @@ export type SharedStartResult = { ok: true } | { ok: false; code: "code_gone" | 
 /** What finishing a turn needs from the caller's side of the platform. */
 export interface SharedFinisher {
   /** The run's status, its final answer, and whether it was stopped; null when there is no such run. */
-  run(runId: string): { status: string; answer: string | null; stopped: boolean } | null;
+  run(runId: string): { status: string; answer: string | null; stopped: boolean; stopPending?: boolean } | null;
   /** Is this person still an editor (or above) of the project? */
   stillEditor(author: string): Promise<boolean>;
   /** The same, read in the caller's transaction (on its connection, after its locks); without it, stillEditor. */
@@ -644,8 +644,8 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
       orphan: false,
     };
   } else {
-    // Still running: its starter must still be an editor to keep it going.
-    if (row.author && !(await f.stillEditor(row.author))) await f.stop(runId);
+    // Still running: a stop owed (stopRequested, Codex r5) is made now; else its starter must still be an editor.
+    if (run.stopPending || (row.author && !(await f.stillEditor(row.author)))) await f.stop(runId);
     return;
   }
   let unstarted: "demoted" | "stranded" | null = null;
@@ -781,12 +781,18 @@ async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, 
  * stopped as a person's stop does (its sandboxes destroyed, what it used
  * settled). A job not tagged `shared-agent` is not this rule's: `go`.
  */
+let claimFault: ((at: "committed") => Promise<void> | void) | null = null;
+/** For tests: awaited after a refusal's commit, before its stop (a worker that dies there). */
+export function setSharedClaimFaultForTests(fn: typeof claimFault): void {
+  claimFault = fn;
+}
+
 export async function admitSharedClaim(job: { tenant: string; workspace: string; runId: string; tags?: string[] | null }, claimedBy: string): Promise<"go" | "refused"> {
   if (!job.tags?.includes("shared-agent")) return "go";
   const pool = db();
   if (!pool) return "refused";
   const { tenant, workspace, runId } = job;
-  const out = await withClient(async (c): Promise<"go" | "refused" | "stop"> => {
+  const out = await withClient(async (c): Promise<"go" | "refused" | "stop" | "lost"> => {
     await c.query("BEGIN");
     try {
       const { PEOPLE_LOCK } = await import("./users-db.ts");
@@ -798,20 +804,35 @@ export async function admitSharedClaim(job: { tenant: string; workspace: string;
         [tenant, workspace],
       )).rows[0];
       const mine = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1 AND claimed_by=$2 FOR UPDATE`, [runId, claimedBy])).rows.length > 0;
-      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
+      // A claim this worker lost (its lease ran out and another worker has the job now, or the job is gone): it is
+      // not this worker's to judge, so it touches nothing — no fail, no release, no stop, no kick (Codex r5).
+      if (!mine) {
+        await c.query("COMMIT");
+        return "lost";
+      }
+      const rec = (await c.query<{ status: string; record: unknown }>(`SELECT status, record FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
       const held = row?.busy_run === runId && Boolean(row.busy_turn) && row.status === "running" && row.run_id === runId && Boolean(row.author);
       const { ormOn } = await import("./db.ts");
-      const editor = held && mine ? (await sharedMember(tenant, workspace, row!.author!, ormOn(c)))?.editor === true : false;
+      const editor = held ? (await sharedMember(tenant, workspace, row!.author!, ormOn(c)))?.editor === true : false;
       const live = rec !== undefined && rec.status !== "completed" && rec.status !== "failed";
-      if (mine && held && editor && live) {
+      if (held && editor && live) {
         await c.query("COMMIT");
         return "go";
       }
-      const why = !mine ? null : !held ? "not started: the shared agent is no longer held by this run" : !editor ? "not started: its sender is no longer an editor of the project" : "not started: its record is gone";
+      const why = !held ? "not started: the shared agent is no longer held by this run" : !editor ? "not started: its sender is no longer an editor of the project" : "not started: its record is gone";
       const resumed = live && rec!.status !== "queued";
       if (resumed) {
-        // Admitted before: its job goes here, the run itself is stopped after commit (sandboxes, settling).
+        // Admitted before: its job goes here, and in the same transaction its record says the stop is owed
+        // (stopRequested), so a crash before the stop below leaves it to the next finisher or recovery, which stop a
+        // running shared run that asks for it (Codex r5). The stop after commit is only the fast path.
         await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_by=$2`, [runId, claimedBy]);
+        const { summarizeRun } = await import("../../foldrun-core/src/store.ts");
+        type Run = Parameters<typeof summarizeRun>[0];
+        const run = (typeof rec!.record === "string" ? JSON.parse(rec!.record) : rec!.record) as Run;
+        run.stopRequested = true;
+        run.steps[0]?.events.push({ t: new Date().toISOString(), type: "info", text: why ?? "stop owed" });
+        const { runRewriteOn } = await import("./records-pg.ts");
+        await runRewriteOn(c, tenant, workspace, run, summarizeRun(run), true);
       } else {
         // Never ran: its job, a queued record and its hold, together.
         await endUnstartedOn(c, tenant, workspace, runId, why ?? "not started", claimedBy);
@@ -825,7 +846,7 @@ export async function admitSharedClaim(job: { tenant: string; workspace: string;
       }
       await c.query(`SELECT pg_notify($1, $2)`, [SHARED_CHANNEL, sharedNotifyKey(tenant, workspace)]);
       await c.query("COMMIT");
-      if (why) opsError("shared_agent.claim_refused", new Error(why), { tenant, workspace, runId });
+      opsError("shared_agent.claim_refused", new Error(why), { tenant, workspace, runId });
       return resumed ? "stop" : "refused";
     } catch (err) {
       await c.query("ROLLBACK").catch(() => {});
@@ -833,7 +854,9 @@ export async function admitSharedClaim(job: { tenant: string; workspace: string;
     }
   });
   if (out === "go") return "go";
+  if (out === "lost") return "refused";
   if (out === "stop") {
+    await claimFault?.("committed");
     try {
       const { stopRun } = await import("./queue.ts");
       stopRun(tenant, workspace, runId, { by: "the shared agent's admission" });
@@ -1040,7 +1063,9 @@ export async function platformSharedFinisher(tenant: string, workspace: string):
   return {
     run: (runId) => {
       const run = readRun(tenant, workspace, runId);
-      return run ? { status: run.status, answer: runResult(run), stopped: run.status === "failed" && run.stopRequested === true } : null;
+      return run
+        ? { status: run.status, answer: runResult(run), stopped: run.status === "failed" && run.stopRequested === true, stopPending: run.status === "running" && run.stopRequested === true }
+        : null;
     },
     stillEditor: async (author) => (await sharedMember(tenant, workspace, author))?.editor === true,
     editorOn: async (author, on) => (await sharedMember(tenant, workspace, author, on))?.editor === true,

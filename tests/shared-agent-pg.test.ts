@@ -854,6 +854,93 @@ if (!url) {
     }
   });
 
+  test("a worker that lost its claim touches nothing: A claims and stalls, its lease runs out, B claims, A resumes and leaves B's run alone (Codex r5)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent, admitSharedClaim } = await sa();
+    const { readRun, writeRun } = await import("../../foldrun-core/src/store.ts");
+    const { claimNextDb } = await import("../src/queue-db.ts");
+    const { db } = await import("../src/db.ts");
+    await people("ana");
+    for (const state of ["queued", "running"] as const) {
+      const W = `lost-claim-${state}`;
+      await coderProject(W);
+      const a = await reserveSharedTurn(T, W, { author: "ana", prompt: state, runId: `lc-${state}-${T}` });
+      assert.deepEqual(await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: state, snapshot: null, revision: 0 }), { ok: true });
+      await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${a.turn.runId}`, T, W, a.turn.runId]);
+      if (state === "running") writeRun(T, W, { ...readRun(T, W, a.turn.runId!)!, status: "running" });
+      // Ana demoted too: were A to judge, it would refuse — yet the claim is no longer A's.
+      await db()!.query(`UPDATE users SET role='viewer' WHERE id='ana'`);
+      try {
+        // A claims (only this job: the others are claimed by a bystander first and kept).
+        await db()!.query(`UPDATE queue SET claimed_at=now(), claimed_by='bystander' WHERE claimed_at IS NULL AND run_id<>$1`, [a.turn.runId]);
+        const byA = await claimNextDb("worker-A");
+        assert.equal(byA?.runId, a.turn.runId);
+        // A's lease runs out: the job is handed back, and B claims it.
+        await db()!.query(`UPDATE queue SET claimed_at=NULL, claimed_by=NULL WHERE run_id=$1`, [a.turn.runId]);
+        const byB = await claimNextDb("worker-B");
+        assert.equal(byB?.runId, a.turn.runId);
+        // A resumes: refused for itself, and nothing of B's is touched.
+        assert.equal(await admitSharedClaim(byA!, "worker-A"), "refused");
+        const job = (await db()!.query(`SELECT claimed_by FROM queue WHERE run_id=$1`, [a.turn.runId])).rows[0];
+        assert.equal(job?.claimed_by, "worker-B", `${state}: B's claim stands`);
+        const rec = readRun(T, W, a.turn.runId!)!;
+        assert.equal(rec.status, state, `${state}: the record untouched`);
+        assert.notEqual(rec.stopRequested, true, `${state}: no stop asked`);
+        assert.equal(await holdOf(a.turn.runId!), 1, `${state}: the hold kept`);
+        const s = await readSharedAgent(T, W);
+        assert.equal(s.busy?.runId, a.turn.runId, `${state}: the agent still held`);
+        assert.equal(s.turns.find((t) => t.id === a.turn.id)?.status, "running");
+      } finally {
+        await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
+        await db()!.query(`DELETE FROM queue WHERE claimed_by IN ('bystander', 'worker-B')`);
+      }
+    }
+  });
+
+  test("a refusal's stop is durable: a worker that dies between the job's deletion and the stop leaves a stop that recovery or the next finisher makes (Codex r5)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent, setSharedClaimFaultForTests, kickSharedAfterRun } = await sa();
+    const { readRun, writeRun } = await import("../../foldrun-core/src/store.ts");
+    const { claimNext, recoverQueue } = await import("../src/queue.ts");
+    const { db } = await import("../src/db.ts");
+    await people("ana");
+    for (const by of ["recovery", "finisher"] as const) {
+      const W = `durable-stop-${by}`;
+      await coderProject(W);
+      const a = await reserveSharedTurn(T, W, { author: "ana", prompt: by, runId: `ds-${by}-${T}` });
+      assert.deepEqual(await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: by, snapshot: null, revision: 0 }), { ok: true });
+      // Started, then handed back (a deploy): its record running, its job unclaimed. Ana demoted meanwhile.
+      writeRun(T, W, { ...readRun(T, W, a.turn.runId!)!, status: "running" });
+      await db()!.query(`UPDATE users SET role='viewer' WHERE id='ana'`);
+      setSharedClaimFaultForTests(() => {
+        throw new Error("the worker died after its commit");
+      });
+      try {
+        for (let claim = await claimNext(); claim; claim = await claimNext()) {
+          assert.notEqual(claim.job.runId, a.turn.runId, "never driven");
+          await claim.release();
+        }
+        setSharedClaimFaultForTests(null);
+        assert.equal(await jobOf(a.turn.runId!), false, "its job is gone");
+        const owed = readRun(T, W, a.turn.runId!)!;
+        assert.equal(owed.status, "running", "not stopped yet: the worker died first");
+        assert.equal(owed.stopRequested, true, "the stop is owed, in the record");
+        // Ana an editor again: the owed stop is made because it is owed, not because of her role now.
+        await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
+        if (by === "recovery") await recoverQueue();
+        else await kickSharedAfterRun(T, W);
+        const done = readRun(T, W, a.turn.runId!)!;
+        assert.equal(done.status, "failed", `${by}: stopped`);
+        // The finisher sees it stopped and settles the turn on its next pass.
+        await kickSharedAfterRun(T, W);
+        const s = await readSharedAgent(T, W);
+        assert.equal(s.turns.find((t) => t.id === a.turn.id)?.status, "stopped", `${by}: the turn settled`);
+        assert.equal(s.busy, null);
+      } finally {
+        setSharedClaimFaultForTests(null);
+        await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
+      }
+    }
+  });
+
   test("the worker's pass tries the least recently tried projects first: 60 busy ones are all tried within two passes of 50; passes never overlap (Codex r4)", async () => {
     const { kickWaitingShared } = await sa();
     const { writeRun } = await import("../../foldrun-core/src/store.ts");

@@ -1381,6 +1381,20 @@ export async function recoverQueue(): Promise<QueueRecovery> {
       for (const tenant of listTenants()) {
         for (const workspace of listWorkspaces(tenant)) {
           for (const summary of listRunSummaries(tenant, workspace.name)) {
+            // A shared run refused at its claim after it had started owes a stop (its record asks for it, written with
+            // its job's deletion, Codex r5): a worker that died before making it left its sandbox alive. Made here.
+            if (summary.status === "running" && summary.context?.shared === true && !lined.has(summary.id)) {
+              const run = readRun(tenant, workspace.name, summary.id);
+              if (run?.status === "running" && run.stopRequested === true) {
+                try {
+                  stopRun(tenant, workspace.name, summary.id, { by: "the shared agent's admission" });
+                  dropped.push(summary.id);
+                } catch (err) {
+                  opsError("queue.recovery_shared_stop_failed", err, { tenant, workspace: workspace.name, runId: summary.id });
+                }
+              }
+              continue;
+            }
             if (summary.status !== "queued" || lined.has(summary.id)) continue;
             // A shared-agent turn's record is written with its job, in one transaction (FOL-690): one without a job
             // was never started under the agent's claim, so it is never lined up here (the finisher settles it).
