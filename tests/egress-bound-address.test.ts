@@ -4,7 +4,8 @@
 // every way out (a request, a client certificate's, a WebSocket upgrade).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isLoopbackAddress, boundLookup, fetchPublic, upgradePublic, PrivateAddressError } from "../src/ssrf.ts";
+import os from "node:os";
+import { isLoopbackAddress, isOwnAddress, boundLookup, fetchPublic, upgradePublic, PrivateAddressError } from "../src/ssrf.ts";
 
 function withPrivate<T>(fn: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
@@ -41,3 +42,10 @@ test("private egress allowed: a bound WebSocket upgrade to a loopback literal is
     req.on("error", () => {});
     req.destroy();
   }));
+
+test("isOwnAddress: this machine's own interface addresses count, not only loopback (Codex, fix-secret-binding-3)", () => {
+  const lan = Object.values(os.networkInterfaces()).flat().find((a) => a && !a.internal && a.family === "IPv4");
+  if (lan) assert.equal(isOwnAddress(lan.address), true, lan.address);
+  assert.equal(isOwnAddress("127.0.0.1"), true);
+  assert.equal(isOwnAddress("8.8.8.8"), false);
+});

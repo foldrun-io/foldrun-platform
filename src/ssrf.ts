@@ -17,6 +17,7 @@
 import dns from "node:dns";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import type http from "node:http";
 import { Agent, buildConnector, fetch as undiciFetch } from "undici";
 import { capBody, MAX_BYTES } from "../../foldrun-core/src/untrusted-fetch.ts";
@@ -110,6 +111,22 @@ export function isLoopbackAddress(ip: string): boolean {
   return bare === "::1" || bare === "::";
 }
 
+/** True for any address of this machine: loopback, unspecified, and every
+ *  address on its own interfaces (its LAN address too), read per call so an
+ *  address the machine gains later counts. */
+export function isOwnAddress(ip: string): boolean {
+  if (isLoopbackAddress(ip)) return true;
+  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
+  const v4 = net.isIPv6(bare) ? embeddedV4(bare) : null;
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const a of list ?? []) {
+      const own = a.address.replace(/%.*$/, "").toLowerCase();
+      if (own === bare || (v4 && own === v4)) return true;
+    }
+  }
+  return false;
+}
+
 /** guardedLookup's twin for a request carrying a site-bound secret on an
  *  install that allows private egress: every address checked, loopback
  *  refused. (Without private egress guardedLookup already refuses it.) */
@@ -119,7 +136,7 @@ export const boundLookup: typeof dns.lookup = ((hostname: string, options: dns.L
   dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
     if (err) return cb(err);
     const list = addresses as dns.LookupAddress[];
-    const bad = list.find((a) => isLoopbackAddress(a.address));
+    const bad = list.find((a) => isOwnAddress(a.address));
     if (bad) return cb(new PrivateAddressError(`${hostname} resolves to ${bad.address}, this machine's own address, and the request carries a secret bound to sites`));
     if (opts.all) return cb(null, list);
     const first = list[0];
@@ -135,7 +152,7 @@ function connectGuard(bound: boolean): { lookup?: typeof dns.lookup; refuses: (h
     return { lookup: guardedLookup, refuses: (h) => (net.isIP(h) && isPrivateAddress(h) ? `${h} is a private or internal address` : null) };
   }
   if (bound) {
-    return { lookup: boundLookup, refuses: (h) => (net.isIP(h) && isLoopbackAddress(h) ? `${h} is this machine's own address, and the request carries a secret bound to sites` : null) };
+    return { lookup: boundLookup, refuses: (h) => (net.isIP(h) && isOwnAddress(h) ? `${h} is this machine's own address, and the request carries a secret bound to sites` : null) };
   }
   return { refuses: () => null };
 }
@@ -205,7 +222,8 @@ function retire(pool: string): void {
 export function certDispatcher(c: ClientCert, bound = false): Agent {
   const now = Date.now();
   // A site-bound request has its own pool: its connections are guarded apart.
-  if (bound && privateAllowed()) c = { ...c, pool: `${c.pool}#bound` };
+  // Its identity too, so a bound and an unbound use never retire each other.
+  if (bound && privateAllowed()) c = { ...c, pool: `${c.pool}#bound`, identity: `${c.identity}#bound` };
   for (const [pool, v] of certAgents) if (now - v.usedAt > CERT_POOL_IDLE_MS) retire(pool);
   const have = certAgents.get(c.pool);
   if (have) {
