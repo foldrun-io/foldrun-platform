@@ -519,6 +519,9 @@ function longCache(v: unknown, depth = 0): boolean {
 const ANTHROPIC_FIELDS = new Set([
   "model", "messages", "system", "max_tokens", "metadata", "stop_sequences", "stream", "temperature", "top_p", "top_k",
   "tools", "tool_choice", "thinking", "context_management", "output_format", "output_config", "service_tier",
+  // Automatic caching: one cache point for the request, billed as cache
+  // tokens like any other; its ttl is checked below (longCache).
+  "cache_control",
 ]);
 const OPENAI_FIELDS = new Set([
   "model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature", "top_p",

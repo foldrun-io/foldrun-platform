@@ -1964,7 +1964,17 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // business (owner, 23 Nov 2026), and Anthropic refuses a login call
   // without it — the account's cloud step, Claude Code itself, sends it.
   const onLoginCredential = who.grant.credential === "login" || operator?.kind === "login";
-  const customerBody = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin) ? withClaudeCodeIdentity(namedBody) : namedBody;
+  // The body a meter reads has every cache point five minutes (shortCache),
+  // made only when a call is metered: a login's call goes from the body as
+  // sent, made an hour (routedBody); a waiting step's is made an hour after
+  // it is admitted (stepWaits). Not on an operator's call that is not
+  // metered: no price check reads it, and the hour it asked for is sent as
+  // asked (Codex review).
+  const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin) ? withClaudeCodeIdentity(namedBody) : namedBody;
+  const unmeteredOperator = !!opts.operatorRun && operator !== null && !opts.operatorMetered;
+  const shortens = sp.format === "anthropic" && !unmeteredOperator && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens");
+  let meteredBody: Buffer | null | undefined;
+  const customerBody = (): Buffer | null => (meteredBody === undefined ? (meteredBody = shortens ? shortCache(asSent) : asSent) : meteredBody);
   // A Claude login is a subscription: its cache points are kept an hour, as
   // Claude Code keeps them when it is signed in itself (see longCache).
   // Not on the operator's login: that call is metered at the price list,
@@ -1983,7 +1993,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // caller is refused as unpriced: model-gateway.ts paidExtra) and made an
   // hour only on the body that leaves, just before the send below.
   const stepWaits = !!opts.operatorRun && opts.waitsOnOthers === true && operator?.kind === "login" && pathname === "/v1/messages";
-  const routedBody = who.grant.credential === "login" && pathname === "/v1/messages" ? longCache(customerBody) : customerBody;
+  const routedBody = who.grant.credential === "login" && pathname === "/v1/messages" ? longCache(asSent) : customerBody();
   // The model is known from here: every refusal below (a plan's share used,
   // the wallet, the provider's own answer) says which model it was for. Only
   // a caller the door noted gets it — the egress proxy's run calls have none,
@@ -2074,8 +2084,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // Metered from here on: the body as the customer sent it (the hour-long
     // cache points are the subscription's; on the API they cost double, and
     // extra usage is priced as the API would price it).
-    sendBody = customerBody;
-    outBody = customerBody;
+    sendBody = customerBody();
+    outBody = customerBody();
   }
   // Who the metered call is: a run on the platform's key inside its plan is
   // the run's own call, the plan may cover it; extra usage is the wallet's.
@@ -2251,20 +2261,20 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       metered = null;
       admittedExtra = false;
-      sendBody = customerBody;
+      sendBody = customerBody();
     }
     const admitted = await admitCall(
       covered ? { ...meterAs, optInOnly: true } : meterPaid,
       provider,
       method,
       route.path,
-      customerBody,
+      customerBody(),
     );
     if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
     metered = "metered" in admitted ? admitted.call : null;
-    sendBody = "metered" in admitted ? admitted.body : customerBody;
+    sendBody = "metered" in admitted ? admitted.body : customerBody();
     if (res instanceof CaptureResponse) res.meterWho = { who: covered ? { ...meterAs, optInOnly: true } : meterPaid, provider };
     return null;
   };
@@ -3249,6 +3259,24 @@ export function mapModel(body: Buffer | null, models: GatewayGrant["models"]): B
  *  gives the same body out, so the cached prefix stays byte-stable turn to
  *  turn. Returned as it came when nothing changes or it is not JSON. */
 export function longCache(body: Buffer | null): Buffer | null {
+  return cacheTtl(body, "1h");
+}
+
+/** The body with every hour-long cache point made five minutes. A metered
+ *  call is priced at the price list's cache-write figure, which is the
+ *  five-minute one, and an hour asked for is refused there as unpriced
+ *  (model-gateway.ts paidExtra). Claude Code and Claude Desktop ask for the
+ *  hour on every conversation, so a metered call from them (a key not on a
+ *  login, extra usage, the platform's key past the pool) was refused with
+ *  "a one-hour prompt cache … use your own key" (prod, 1 Dec 2026: a Pro
+ *  subscriber on Claude Desktop with a key from the dashboard). The cache
+ *  still works, it lives five minutes, and the call is charged what the
+ *  provider charges for it. */
+export function shortCache(body: Buffer | null): Buffer | null {
+  return cacheTtl(body, "5m");
+}
+
+function cacheTtl(body: Buffer | null, ttl: "1h" | "5m"): Buffer | null {
   if (!body) return body;
   let json: Record<string, unknown>;
   try {
@@ -3264,8 +3292,11 @@ export function longCache(body: Buffer | null): Buffer | null {
     const cc = (o as Record<string, unknown>).cache_control;
     if (!cc || typeof cc !== "object" || Array.isArray(cc)) return;
     const c = cc as Record<string, unknown>;
-    if (c.type !== "ephemeral" || c.ttl === "1h") return;
-    (o as Record<string, unknown>).cache_control = { ...c, ttl: "1h" };
+    if (c.type !== "ephemeral" || c.ttl === ttl) return;
+    // Made five minutes: only an hour, the one other life there is; a ttl
+    // that is neither is left for the price check to name.
+    if (ttl === "5m" && c.ttl !== "1h") return;
+    (o as Record<string, unknown>).cache_control = { ...c, ttl };
     changed = true;
   };
   const each = (list: unknown, also?: (o: Record<string, unknown>) => void) => {

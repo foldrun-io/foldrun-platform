@@ -958,6 +958,42 @@ test("a login key's cache points go upstream as 1h; a metered key's go as the ca
   }
 });
 
+test("a metered key's hour-long cache points go upstream as five minutes, priced, never refused (prod 1 Dec 2026: Claude Desktop on a dashboard key)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  // Hossein's key: made in the dashboard, a lifetime cap, no credential.
+  add(table, "mda_capped", { gateway: { capUsd: 20, dailyUsd: null } });
+  const hour = { type: "ephemeral", ttl: "1h" };
+  const body = { model: "claude-x", max_tokens: 4000, stream: true, cache_control: hour, system: [{ type: "text", text: "sys", cache_control: hour }], tools: [{ name: "Bash", input_schema: {}, cache_control: hour }], messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: hour }] }] };
+  await withDoor({ balance: 100 }, table, async ({ url, up }) => {
+    const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "Claude-Desktop/1.0", "x-api-key": "mda_capped" }, body: JSON.stringify(body) });
+    assert.equal(r.status, 200, await r.clone().text());
+    await r.text();
+    const sent = JSON.parse(up.seen[0].body);
+    const five = { type: "ephemeral", ttl: "5m" };
+    assert.deepEqual(sent.cache_control, five, "the request's own cache point (automatic caching) too");
+    assert.deepEqual(sent.system[0].cache_control, five);
+    assert.deepEqual(sent.tools[0].cache_control, five);
+    assert.deepEqual(sent.messages[0].content[0].cache_control, five);
+    // count_tokens with the same body is not refused either.
+    const c = await fetch(`${url}/v1/messages/count_tokens`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_capped" }, body: JSON.stringify({ model: "claude-x", system: body.system, messages: body.messages }) });
+    await c.text();
+    const counted = up.seen.find((x) => x.path.endsWith("/v1/messages/count_tokens"));
+    assert.ok(counted, "the count went upstream, not refused at the door");
+    assert.doesNotMatch(counted!.body, /"ttl":"1h"/);
+    assert.match(counted!.body, /"ttl":"5m"/);
+  });
+});
+
+test("shortCache: an hour becomes five minutes; a point with no ttl, or another value, is left as sent", () => {
+  const h = { type: "ephemeral", ttl: "1h" };
+  const out = JSON.parse(door.shortCache(Buffer.from(JSON.stringify({ system: [{ type: "text", text: "a", cache_control: h }, { type: "text", text: "b", cache_control: { type: "ephemeral" } }, { type: "text", text: "c", cache_control: { type: "ephemeral", ttl: "9m" } }] })))!.toString());
+  assert.deepEqual(out.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(out.system[1].cache_control, { type: "ephemeral" });
+  assert.deepEqual(out.system[2].cache_control, { type: "ephemeral", ttl: "9m" }, "left for the price check to refuse by name");
+  const none = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "hi" }] }));
+  assert.equal(door.shortCache(none), none);
+});
+
 test("a login key's call from Claude Code goes upstream opening with Claude Code's identity line; another client's is refused (429, as Anthropic answered), unsent; a metered key's goes as sent", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
