@@ -1244,7 +1244,9 @@ export interface AccountServiceEnv {
 /** Is a step with this network walled (`foldrun.io/network: filtered`)? An
  *  enforced list that is not open: the base run policy then gives its pod the
  *  egress proxy and nothing else (DNS too, unless FOLDRUN_RUN_DNS_WALL). */
-export function wantsFiltered(network: { level: string; enforced: boolean } | undefined): boolean {
+export function wantsFiltered(network: { level: string; enforced: boolean; held?: true } | undefined): boolean {
+  // FOL-695: a run started with its own hosts is walled at every level.
+  if (network?.held === true) return true;
   return network?.enforced === true && network.level !== "open";
 }
 
@@ -1838,6 +1840,11 @@ async function runStepInK8sOnce(
       const dnsLabel = await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.metadata.labels.foldrun\\.io/dns}"]);
       const dnsLine = dnsLabel.status === 0 ? resumedDnsLine(dnsLabel.out.trim() === "none", wantsFiltered(args.network) && dnsWallEnabled()) : null;
       if (dnsLine) args.emit("info", dnsLine);
+      // FOL-695: a run held to its hosts never runs on in a sandbox without
+      // both walls — whatever made it so, the step stops here.
+      if (args.network?.held === true && (label.status !== 0 || label.out.trim() !== "filtered" || dnsLabel.status !== 0 || dnsLabel.out.trim() !== "none")) {
+        throw new Error("network: this run was started with its own hosts, and the sandbox it would re-attach to is not walled to the egress proxy and DNS — stopped, not run on");
+      }
     }
     // Stage exactly what the docker path stages — same single definition of
     // platform-owned, so the two executors cannot drift.

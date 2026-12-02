@@ -74,6 +74,7 @@ import { Readable } from "node:stream";
 import { decryptValue, encryptValue, getSecret, isOAuth2Value, materializeSecrets, replaceOAuth2RefreshToken } from "../../foldrun-core/src/secrets.ts";
 import { SUPPLY_DOOR_HOST, SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { allowedQuery } from "./gateway-body-checks.ts";
+import { mediaUrlIn, RUN_HOSTS_MEDIA } from "./model-gateway.ts";
 import { admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
 
 /** The largest model request the gateway reads (it must read the whole body
@@ -87,10 +88,11 @@ import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
 import { mintIdentityToken } from "./oidc-issuer.ts";
 import { leafFor, egressCaPem } from "./egress-ca.ts";
-import { networkAllows, refusalText, siteCovers } from "../../foldrun-core/src/network.ts";
+import { networkAllows, normalHost, refusalText, runHostAllows, siteCovers } from "../../foldrun-core/src/network.ts";
 import {
   HOP_BY_HOP,
   hostOf,
+  isModelKeyName,
   placeholderNames,
   substitutePlaceholders,
   type EgressGrant,
@@ -1088,6 +1090,9 @@ export async function openLease(token: string, door: LeaseDoor, now?: number): P
 export function leaseOpensAt(lease: { grant: EgressGrant; v2?: boolean; test?: boolean }, door: LeaseDoor, now = Date.now()): boolean {
   const g = lease.grant;
   if (g.purpose === undefined) return true;
+  // FOL-695: a held run's step — every door, as any step's lease, but only
+  // with its list; the purpose is there so an older proxy opens nothing.
+  if (g.purpose === "run-hosts") return Array.isArray(g.runAllow);
   if (g.purpose !== "browse-job") return false;
   if (door !== "forward") return false;
   if (typeof g.expiresAt !== "number" || !Number.isFinite(g.expiresAt) || !(now < g.expiresAt)) return false;
@@ -1100,7 +1105,7 @@ export function leaseOpensAt(lease: { grant: EgressGrant; v2?: boolean; test?: b
  *  passed or the client is already gone (nothing is sent); otherwise its
  *  response is destroyed at the expiry, the timer cleared when it ends. */
 export function requestDeadline(lease: Lease, res: http.ServerResponse): boolean {
-  const at = lease.grant.purpose !== undefined ? lease.grant.expiresAt : undefined;
+  const at = lease.grant.purpose === "browse-job" ? lease.grant.expiresAt : undefined;
   if (typeof at !== "number") return true;
   const left = at - Date.now();
   if (left <= 0 || res.destroyed || res.writableEnded) return false;
@@ -1116,7 +1121,7 @@ export function requestDeadline(lease: Lease, res: http.ServerResponse): boolean
  *  now, not at the next sweep (which a store outage would skip). Ordinary
  *  leases: nothing changes. */
 export function holdToDeadline(lease: Lease, ...sockets: (net.Socket | undefined | null)[]): void {
-  const at = lease.grant.purpose !== undefined ? lease.grant.expiresAt : undefined;
+  const at = lease.grant.purpose === "browse-job" ? lease.grant.expiresAt : undefined;
   if (typeof at !== "number") return;
   const cut = () => {
     for (const s of sockets) s?.destroy();
@@ -2100,6 +2105,20 @@ export function placeholdersInUrl(url: string, host: string, grant: EgressGrant)
   return out;
 }
 
+/** FOL-695: the sentence refusing `host` to a lease whose run was started
+ *  with its own hosts, or null when the run named none or names this one. */
+export function runHostsRefusal(grant: EgressGrant, host: string): string | null {
+  if (!grant.runAllow) return null;
+  if (runHostAllows(grant.runAllow, host)) return null;
+  return `egress: ${normalHost(host)} is not among the hosts this run was started with (allowedHosts). Refused.`;
+}
+
+/** A host the step's own model supply is granted for (foldrun's models):
+ *  reached by a held run only for the model call itself (forward()). */
+function supplyHost(grant: EgressGrant, host: string): boolean {
+  return Object.values(grant.secrets).some((g) => !!g.supply && g.hosts.some((h) => grantCovers(h, host)));
+}
+
 /** Is `host` one a secret on this grant may be sent to? A grant's hosts may
  *  be sites (`*.example.com`) since secrets can be bound to them. */
 export function grantedHost(grant: EgressGrant, host: string): boolean {
@@ -2606,6 +2625,7 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
   if (lease.test) return deny(403, "browse: a test run browses in its own sandbox");
   if (lease.job) return deny(403, "browse: not a step's lease");
   if (browseHeld(lease)) return deny(403, "browse: this step is held to its network: list — its browser runs inside its own walled sandbox");
+  if (lease.grant.runAllow) return deny(403, "browse: this run was started with its own hosts — its browser runs inside its own walled sandbox");
   const n = browseInFlight.get(lease.key) ?? 0;
   if (n >= BROWSE_PER_LEASE) return deny(429, "browse: this step already has calls in flight");
   browseInFlight.set(lease.key, n + 1);
@@ -2686,7 +2706,9 @@ async function handleSearchDoor(req: http.IncomingMessage, res: http.ServerRespo
     out = await answerSearchDoor(req.method, door, {
       lease: async (token) => {
         const l = await openLease(token, "search");
-        return l ? { key: l.key, token: l.token, tenant: l.tenant, grant: l.grant } : null;
+        // FOL-695: a run held to its hosts has no search door, whatever
+        // its grant says — the query's words would leave to the engine.
+        return l ? { key: l.key, token: l.token, tenant: l.tenant, grant: l.grant.runAllow ? { ...l.grant, search: undefined } : l.grant } : null;
       },
       // Fail-closed: a lease kept in Redis has its line written there or the
       // search is not sent — never to this replica's memory alone, which the
@@ -3513,6 +3535,14 @@ async function forward(
   const deny = denier(res);
   if (override?.target) target = override.target;
   const parsed = { target };
+  // FOL-695 (Codex r1): off a held run's list, nothing is filled — no secret
+  // is made live for a request that will not go — unless it is the model
+  // supply's own host, whose call is checked below.
+  const earlyRunRefused = runHostsRefusal(lease.grant, host);
+  if (earlyRunRefused && !supplyHost(lease.grant, host)) {
+    await store().append(lease.key, { kind: "line", text: earlyRunRefused });
+    return deny(403, earlyRunRefused);
+  }
   const prepared = await prepareRequest(req, lease, target, host);
   if ("status" in prepared) return deny(prepared.status, prepared.message);
   const { raw, live, url, headers, used } = prepared;
@@ -3535,6 +3565,13 @@ async function forward(
   // every other check here, so no refusal in between leaves a held call.
   let supplyCall: { provider: SupplyProviderName; pathname: string; refuse: (status: number, message: string, transient?: boolean) => Promise<void> } | null = null;
   const supplyUsed = [...used].filter((n) => lease.grant.secrets[n]?.supply);
+  // FOL-695: a run held to its hosts reaches another host only with the
+  // model call itself, checked below as every supply call is.
+  const runRefused = runHostsRefusal(lease.grant, host);
+  if (runRefused && !supplyUsed.length) {
+    await store().append(lease.key, { kind: "line", text: runRefused });
+    return deny(403, runRefused);
+  }
   if (supplyUsed.length) {
     // The platform's decision on a call: said in the shape the Anthropic
     // and OpenAI SDKs read, and marked not to retry — a cap or a missing
@@ -3601,9 +3638,29 @@ async function forward(
         gatewayBody = kept.body ?? gatewayBody;
       }
     }
+    if (lease.grant.runAllow && gatewayBody && mediaUrlIn(gatewayBody)) return refuse(403, RUN_HOSTS_MEDIA);
     supplyCall = { provider: providerName, pathname, refuse };
     // The body is sent as bytes now: its length is fetch's to set.
     for (const k of Object.keys(headers)) if (k.toLowerCase() === "content-length") delete headers[k];
+  }
+
+  // FOL-695 (Codex r3): a held run's model call on its own key (the step's
+  // FOLDRUN_MODEL_KEY, any provider) is held to the same rule as foldrun's
+  // models: the provider is handed no URL to fetch.
+  if (lease.grant.runAllow && hasBody && !supplyUsed.length && !gatewayBody && [...used].some((n) => isModelKeyName(n))) {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const c of req) {
+      size += (c as Buffer).byteLength;
+      if (size > GATEWAY_BODY_MAX) return deny(413, `egress: a model request may be at most ${GATEWAY_BODY_MAX / 1024 / 1024} MB`);
+      chunks.push(c as Buffer);
+    }
+    gatewayBody = Buffer.concat(chunks);
+    for (const k of Object.keys(headers)) if (k.toLowerCase() === "content-length") delete headers[k];
+    if (mediaUrlIn(gatewayBody)) {
+      await store().append(lease.key, { kind: "line", text: `egress: ${method} ${host} — refused: ${RUN_HOSTS_MEDIA}` });
+      return deny(403, `egress: ${RUN_HOSTS_MEDIA}`);
+    }
   }
 
   // Test mode, decided here and nowhere the pod can reach — see
@@ -4004,7 +4061,7 @@ async function forwardToDoor(
     // The lease's own decision goes with the call: its provider (a model of
     // another is refused), its credential (never re-decided at the door),
     // and whether it is a test.
-    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => false, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
+    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => false, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
   } finally {
     await slot.release();
   }
@@ -4070,6 +4127,9 @@ export async function forwardUpgrade(
     await store().append(lease.key, { kind: "line", text: `egress: WebSocket ${host} — refused: ${message}` }).catch(() => {});
     answerSocket(socket, status, `egress: ${message}`);
   };
+  // FOL-695: every WebSocket of a held run, through either door.
+  const runRefused = runHostsRefusal(lease.grant, host);
+  if (runRefused) return refuse(403, runRefused.replace(/^egress: /, ""));
   const prepared = await prepareRequest(req, lease, target, host);
   if ("status" in prepared) return answerSocket(socket, prepared.status, prepared.message);
   const { raw, live, url, headers, used } = prepared;
@@ -4302,12 +4362,20 @@ export async function siteVerdict(lease: Lease, host: string, port?: number): Pr
   const policy = lease.grant.network ?? { level: "none" as const, hosts: [] };
   // A browse job (FOL-313): the web on 80 and 443 only, and its blocked
   // sites refused on every connection — whatever enforce says (Codex).
-  if (lease.grant.purpose) {
+  if (lease.grant.purpose === "browse-job") {
     if (port !== undefined && port !== 80 && port !== 443) {
       const message = `egress: a browser call reaches ports 80 and 443 only (${host}:${port} refused)`;
       await store().append(lease.key, { kind: "line", text: message });
       return { ok: false, message };
     }
+  }
+  // FOL-695: the run's own hosts, before anything that could let it out — a
+  // secret's hosts and the step's list alike. The model supply's host passes
+  // here only to reach forward(), which sends nothing there but the call.
+  const runRefused = runHostsRefusal(lease.grant, host);
+  if (runRefused && !supplyHost(lease.grant, host)) {
+    await store().append(lease.key, { kind: "line", text: runRefused });
+    return { ok: false, message: runRefused };
   }
   if (policy.deny?.some((d) => siteCovers(d, host))) {
     const message = `egress: ${host} is blocked for this call. Refused.`;
@@ -4316,7 +4384,9 @@ export async function siteVerdict(lease: Lease, host: string, port?: number): Pr
   }
   if (grantedHost(lease.grant, host) || networkAllows(policy, host)) return { ok: true };
   const message = refusalText(policy, host);
-  if (lease.grant.enforce) {
+  // FOL-695 (Codex r1): a run held to its hosts is the intersection with the
+  // step's network:, so that list refuses too — never report-only for it.
+  if (lease.grant.enforce || lease.grant.runAllow) {
     await store().append(lease.key, { kind: "line", text: `${message} Refused.` });
     return { ok: false, message };
   }
@@ -4377,6 +4447,24 @@ async function handleForwardHttp(req: http.IncomingMessage, res: http.ServerResp
   return forward(req, res, got.lease, target, host, started);
 }
 
+/** The URL an intercepted request goes to: the tunnel's own host and port,
+ *  and the request's path — origin-form only, so nothing the client writes
+ *  (an absolute URL, `@other.host`, a backslash) changes where it goes. Null:
+ *  refused. FOL-695 (Codex r1): the authority is checked after parsing. */
+export function interceptedTarget(t: { host: string; port: number }, raw: string | undefined): string | null {
+  const p = raw ?? "/";
+  if (!p.startsWith("/") || p.startsWith("//") || p.includes("\\")) return null;
+  const target = `https://${t.host}${t.port === 443 ? "" : `:${t.port}`}${p}`;
+  try {
+    const u = new URL(target);
+    if (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() !== t.host.replace(/^\[|\]$/g, "").toLowerCase() || u.username || u.password) return null;
+    if ((u.port ? Number(u.port) : 443) !== t.port) return null;
+  } catch {
+    return null;
+  }
+  return target;
+}
+
 /** The socket property an intercepted connection carries its lease on. */
 const TUNNEL = Symbol("foldrun.tunnel");
 type Tunneled = { token: string; host: string; port: number };
@@ -4397,7 +4485,8 @@ const intercepted = http.createServer((req, res) => {
       throw err;
     }
     if (!lease) return deny(401, "egress: no such lease — the step it belonged to is over");
-    const target = `https://${t.host}${t.port === 443 ? "" : `:${t.port}`}${req.url ?? "/"}`;
+    const target = interceptedTarget(t, req.url);
+    if (!target) return deny(400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
     const gate = await vendorGate(req, lease, target, t.host);
     if (gate && "refuse" in gate) return deny(gate.status, `egress: ${gate.refuse}`);
@@ -4429,7 +4518,8 @@ intercepted.on("upgrade", (req: http.IncomingMessage, socket: net.Socket, head: 
       throw err;
     }
     if (!lease) return answerSocket(socket, 401, "egress: no such lease — the step it belonged to is over");
-    const target = `https://${t.host}${t.port === 443 ? "" : `:${t.port}`}${req.url ?? "/"}`;
+    const target = interceptedTarget(t, req.url);
+    if (!target) return answerSocket(socket, 400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
     const g = await vendorUpgradeGate(lease, target, t.host);
     if (g && "refuse" in g) return answerSocket(socket, 403, `egress: ${g.refuse}`);
@@ -4470,7 +4560,11 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     }
   }
 
-  if (grantedHost(lease.grant, target.host)) {
+  // A bound site — or any host of a run held to its hosts (FOL-695): TLS
+  // ends here, so each request inside goes upstream to this tunnel's host
+  // alone, whatever name the client put in its Host header or SNI (a shared
+  // ingress routes by those: a sibling's preview stays out of reach).
+  if (grantedHost(lease.grant, target.host) || lease.grant.runAllow) {
     // A bound site: TLS ends here, so its requests can be filled.
     let leaf: { cert: string; key: string };
     try {

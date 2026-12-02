@@ -141,6 +141,11 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // turns them on. Off: an account cannot store or run on a key of its own,
   // and a deploy whose files name a provider: is refused — every model call
   // goes through foldrun's models (hosted) or the install's own credential.
+  // FOL-695: runs held to hosts named at start (allowedHosts). Off until the
+  // operator turns it on once a deploy has replaced every worker: a worker
+  // from before it would run such a run unheld (Codex r3). Off again before
+  // rolling back past it, and while held runs are still queued or running.
+  { key: "runs.held_hosts", env: "FOLDRUN_HELD_RUNS", type: "boolean", default: false, group: "access", label: "Runs held to their own hosts", help: "A flow run may be started with allowedHosts, holding every step to those hosts. Turn on only once every worker runs a release that holds them; turn off before rolling back to one that does not.", confirm: "on", owner: true },
   { key: "models.byok", env: "FOLDRUN_BYOK", type: "boolean", default: false, group: "access", label: "Own model keys (BYOK)", help: "Accounts may bring their own model key or endpoint (Settings → Models, provider: in their files). Off: every model call goes through the platform's models.", confirm: "on", owner: true },
   // The API's front for callers in Iran (FOL-402, 27 Nov 2026), and the one
   // notice the API answers them: a console change, not a deploy, when the
