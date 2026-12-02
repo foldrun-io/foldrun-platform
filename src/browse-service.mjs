@@ -253,7 +253,9 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
       // No relay, no call: browsing with the plain login would bill the
       // pages C4 puts inside the browse price (Codex). The step sees why.
       relay = await startBrowseRelay(EGRESS, user, token).catch(() => null);
-      if (!relay) return refuse(res, 503, "browse service: this call's proxy relay could not start — try the call again");
+      // 502, which the step's tool never repeats or browses itself after: a
+      // 503 would send it to browse in its own sandbox, billed (Codex).
+      if (!relay) return refuse(res, 502, "browse service: this call's proxy relay could not start — the call did not run; try it again");
     }
     const { env, dropped } = callEnv(body.env, token, { tmp, ca, ...(relay ? { relay: relay.url } : {}) });
     if (gone.yes || res.destroyed) return;

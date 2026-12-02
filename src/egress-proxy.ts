@@ -2655,6 +2655,11 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
   if (lease.job) return deny(403, "browse: not a step's lease");
   if (browseHeld(lease)) return deny(403, "browse: this step is held to its network: list — its browser runs inside its own walled sandbox");
   if (lease.grant.runAllow) return deny(403, "browse: this run was started with its own hosts — its browser runs inside its own walled sandbox");
+  // Its browser's signed login (C4) or no call: without it the service would
+  // browse with the plain one and the pages would be billed (Codex). 502, so
+  // the step's tool neither repeats it nor browses in its own sandbox.
+  const browseUser = browseProxyUser(token);
+  if (!browseUser) return deny(502, "browse: this proxy has no key to sign the browse service's login — the call did not run");
   const n = browseInFlight.get(lease.key) ?? 0;
   if (n >= BROWSE_PER_LEASE) return deny(429, "browse: this step already has calls in flight");
   browseInFlight.set(lease.key, n + 1);
@@ -2675,10 +2680,7 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
           ...(ca ? { "x-foldrun-egress-ca": ca } : {}),
           // Its browser's proxy login (C4): its pages are inside the browse
           // price. Only this pod gets it, never the step.
-          ...((): Record<string, string> => {
-            const user = browseProxyUser(token);
-            return user ? { "x-foldrun-browse-user": user } : {};
-          })(),
+          "x-foldrun-browse-user": browseUser,
         },
       });
       let size = 0;
