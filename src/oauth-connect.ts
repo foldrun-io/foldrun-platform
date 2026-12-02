@@ -82,6 +82,10 @@ export interface OAuthProviderConfig {
   tls_client_cert?: string;
   tls_client_key?: string;
   tls_client_passphrase?: string;
+  /** The resource the tokens are for (RFC 8707): an MCP server's canonical
+   *  URL (oauth-mcp-connect.ts). Sent as `resource` on the authorize, token
+   *  and every refresh request, and the stored secret is bound to its host. */
+  resource?: string;
 }
 
 /** The client certificate an app authenticates with, as fetchPublic takes it. */
@@ -331,6 +335,9 @@ export async function startOAuthConnect(
   url.searchParams.set("response_type", "code");
   if (config.scopes.trim()) url.searchParams.set("scope", config.scopes.trim());
   url.searchParams.set("state", nonce);
+  // RFC 8707: the token is for this resource and no other. Set after the
+  // extras, so an authorize_extra cannot point the consent elsewhere.
+  if (config.resource) url.searchParams.set("resource", config.resource);
   if (verifier) {
     url.searchParams.set("code_challenge", crypto.createHash("sha256").update(verifier).digest("base64url"));
     url.searchParams.set("code_challenge_method", "S256");
@@ -465,6 +472,7 @@ async function exchangeAndStore(pending: Pending, code: string, redirectUri: str
       code,
       redirect_uri: redirectUri,
       ...(pending.verifier ? { code_verifier: pending.verifier } : {}),
+      ...(pending.config.resource ? { resource: pending.config.resource } : {}),
     }, { audience: tokenUrl });
     const nonce = dpopKey ? dpopNonceFor(tokenUrl, dpopKey) : undefined;
     res = await fetchPublic(tokenUrl, {
@@ -491,6 +499,15 @@ async function exchangeAndStore(pending: Pending, code: string, redirectUri: str
     );
   }
   return storeGrant(pending, payload, dpopKey);
+}
+
+/** A connection made for a resource (an MCP server) is stored bound to that
+ *  server's host and no other, in the same write as its value: the sandbox
+ *  holds only `${NAME}` and the egress proxy fills the token in requests to
+ *  that host alone. Sites an earlier value of the name had are replaced, so
+ *  the token is never usable where the old one was (Codex, FOL-677). */
+function resourceSites(config: OAuthProviderConfig): { sites?: string[] } {
+  return config.resource ? { sites: [new URL(config.resource).hostname.toLowerCase()] } : {};
 }
 
 /** Store what a provider granted — a consent's code exchange or an approved
@@ -534,8 +551,11 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
           ...(pending.config.tls_client_passphrase ? { tls_client_passphrase: pending.config.tls_client_passphrase } : {}),
         } : {}),
         ...(Object.keys(payload.fields).length ? { fields: payload.fields } : {}),
+        // Every refresh asks for the same resource (RFC 8707 §2.2).
+        ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
       },
       pending.workspace,
+      resourceSites(pending.config),
     );
     // Keep the client beside the secret, so the next reconnect is one click.
     await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
@@ -553,7 +573,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   if (isRecipeValue(payload.access_token!)) {
     throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
   }
-  setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace);
+  setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, resourceSites(pending.config));
   // Which app made it, and at what scopes: Reconnect needs both.
   await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
   const revoked = await revokeReplaced(pending.tenant, pending.name, pending.workspace, before, pending.config);

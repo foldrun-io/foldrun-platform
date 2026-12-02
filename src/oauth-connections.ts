@@ -13,6 +13,8 @@
 // the refresh token runs out if the provider said (LinkedIn does, ~365 days).
 
 import path from "node:path";
+import crypto from "node:crypto";
+import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
 import { accountDir, listWorkspaces } from "../../foldrun-core/src/store.ts";
 import { listSecrets, getSecret, isOAuth2Value, type OAuth2Config } from "../../foldrun-core/src/secrets.ts";
 import type { TokenAuth } from "../../foldrun-core/src/oauth-token.ts";
@@ -22,6 +24,7 @@ import { oauthConnections } from "./schema.ts";
 import { OAUTH_PRESETS } from "../../foldrun-core/src/oauth-presets.ts";
 import { sendPlainNotification } from "../../foldrun-core/src/notify.ts";
 import { saveOAuthClient, listOAuthClients, getOAuthClient } from "./oauth-clients.ts";
+import type { OAuthProviderConfig } from "./oauth-connect.ts";
 
 export interface ConnectionRecord {
   name: string;
@@ -102,6 +105,20 @@ export interface ConnectInput {
   tls_client_cert?: string;
   tls_client_key?: string;
   tls_client_passphrase?: string;
+  /** The resource the app's tokens are for (RFC 8707, an MCP server): part
+   *  of which saved app this is, and kept on it (FOL-677); valid per
+   *  mcpResourceProblem, else ignored. */
+  resource?: string;
+}
+
+/** The MCP resource a connection's app is for: `resource`, else a recipe's
+ *  `extra.resource` — but only an https URL on one exact host. Any other
+ *  audience (a URN a provider wants) is a refresh extra, not an app. */
+function mcpResourceOf(input: ConnectInput & { extra?: Record<string, string> }): string | undefined {
+  const r = input.resource ?? input.extra?.resource;
+  // The same rule a saved app's resource is held to, so an inferred one can
+  // always be saved (a URN, user info or a bare "#" stays a refresh extra).
+  return typeof r === "string" && mcpResourceProblem(r) === null ? r : undefined;
 }
 
 /**
@@ -126,6 +143,9 @@ export async function rememberConnection(
     keepSavedClients?: boolean;
   } = {},
 ): Promise<string | null> {
+  // A recipe carries its resource in extra (PUT /v1/secrets, the lift
+  // below); it names an MCP app only when it is an https URL on one host.
+  input = { ...input, resource: mcpResourceOf(input) };
   const provider = providerOf(input.token_url);
   const preset = provider ? OAUTH_PRESETS[provider] : undefined;
   const authorize = input.authorize_url ?? preset?.authorize_url;
@@ -133,14 +153,18 @@ export async function rememberConnection(
   let client: string | null = null;
   if (authorize && opts.keepSavedClients) {
     const saved = await listOAuthClients(tenant);
-    client = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id)?.name ?? null;
+    client = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""))?.name ?? null;
   } else if (authorize) {
     const saved = await listOAuthClients(tenant);
-    const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id);
+    // Two MCP servers may share an authorization server and one client id
+    // (a metadata document): the resource tells their apps apart.
+    const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""));
     const base = provider ?? (new URL(input.token_url).hostname.split(".").slice(-2, -1)[0] ?? "oauth").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    client = same?.name
-      ?? (saved.some((c) => c.name === base) ? `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}` : base);
-    await saveOAuthClient(tenant, client, {
+    // A name not taken yet: the base, then the client id, then (apps for
+    // different resources sharing both) a hash of the resource.
+    const byId = `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}`;
+    const byResource = `${byId}-${crypto.createHash("sha256").update(input.resource ?? "").digest("hex").slice(0, 6)}`;
+    const app: OAuthProviderConfig = {
       authorize_url: authorize,
       token_url: input.token_url,
       client_id: input.client_id,
@@ -160,6 +184,8 @@ export async function rememberConnection(
       ...((input.revocation_url ?? same?.revocation_url) ? { revocation_url: input.revocation_url ?? same?.revocation_url } : {}),
       ...((input.device_url ?? same?.device_url) ? { device_url: input.device_url ?? same?.device_url } : {}),
       ...((input.par_url ?? same?.par_url) ? { par_url: input.par_url ?? same?.par_url } : {}),
+      // The resource is part of the app's identity (matched above): kept.
+      ...(input.resource ? { resource: input.resource } : {}),
       // A recipe says DPoP by holding a key (migration lifts recipes).
       // An explicit false turns it off; unsaid keeps the saved app's (Codex review).
       ...(input.dpop === false ? {} : (input.dpop || (input as { dpop_key?: string }).dpop_key || same?.dpop) ? { dpop: true } : {}),
@@ -171,7 +197,25 @@ export async function rememberConnection(
         ...(input.client_assertion_alg ? { client_assertion_alg: input.client_assertion_alg } : {}),
         ...(input.client_assertion_cert ? { client_assertion_cert: input.client_assertion_cert } : {}),
       } : {}),
-    });
+    };
+    // A generated name is claimed in the write (only: "identity"): one held
+    // by another app — taken since the list above, by a racing connect — is
+    // never written over; the next name is tried.
+    const names = same ? [same.name] : [base, byId, byResource, ...Array.from({ length: 5 }, (_, i) => `${byResource}-${i + 2}`)].filter((n) => !saved.some((c) => c.name === n));
+    // Always a fresh name last: a candidate taken between the list and its
+    // claim must not end the connect after the credential is stored.
+    const candidates = [...names, `${byResource}-${crypto.randomBytes(3).toString("hex")}`];
+    client = null;
+    for (const name of candidates) {
+      try {
+        await saveOAuthClient(tenant, name, app, { only: "identity" });
+        client = name;
+        break;
+      } catch (err) {
+        if ((err as { status?: number }).status !== 409) throw err;
+      }
+    }
+    if (!client) throw new Error(`no free name for the saved app of ${name} — remove an unused saved app and connect again`);
   }
 
   const now = opts.connectedAt ?? new Date().toISOString();
@@ -228,7 +272,7 @@ export async function migrateConnections(tenant: string): Promise<number> {
     // stays unlinked: its secret's config (its own app, its own consent
     // page) is not the account's to save (Codex, 30 Oct 2026).
     if (existing?.linkOnly) {
-      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id)?.name ?? null;
+      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (mcpResourceOf(cfg) ?? ""))?.name ?? null;
       if (linked !== existing.client) {
         await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client: linked });
         moved++;
