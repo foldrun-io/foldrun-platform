@@ -2113,6 +2113,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let credential: Record<string, string> = {};
   let betaExtra: string | null = null;
   let pooled: { pool: LoginPool; login: string; model: string | null } | null = null;
+  // A call nobody pays for (a token count): a wait for it never names the wallet.
+  const freeCall = route.estimate !== undefined || /\/count_tokens$/.test(pathname);
   // One of the operator's subscription logins for this provider in place of
   // its key (FOL-549): admitted, priced and metered as on the key, sent to
   // the login's own address. Its id is told what each try got.
@@ -2158,6 +2160,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } catch (err) {
         opsError("gateway.login_pick_failed", err);
         return fail(res, 503, "this key's usage could not be read — try again in a moment", { "retry-after": "5" });
+      }
+      // No login has room and there is no foldrun API key to fall back on
+      // (owner, 2 Dec 2026: "there is no foldrun own api key, everything goes
+      // via llmproxy and via pool"): extra usage on the wallet and a run on
+      // the plan both wait for a login, said with when — never a refusal
+      // that blames a missing key, and nothing held or charged.
+      // A full pool is a wait for a direct login key too, key or none (Codex).
+      if ("refuse" in picked && ((picked.refuse.supply && !poolOnly) || ((picked.refuse.wallet || (poolOnly && picked.refuse.supply)) && !supplyKeyOf(provider)))) {
+        return fail(res, 503, busyMessage(picked.refuse, freeCall), { "retry-after": retryAfterOf(busyAt(picked.refuse.freeAt)), [UNSENT]: "1" }, "supply_busy");
       }
       if ("refuse" in picked && poolOnly && picked.refuse.supply) {
         opsLog("warn", "gateway.run_on_platform_key", { tenant: who.tenant, status: picked.refuse.status });
@@ -2499,14 +2510,33 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       if (usedUpReply(reply)) {
         await reply.body?.cancel().catch(() => {});
-        await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+        // "Nothing was charged" and UNSENT only once the close landed (Codex).
+        const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
         clearTimeout(idle);
         const freeAt = next && "refuse" in next ? next.refuse : null;
-        return fail(res, 503, supplyBusy(freeAt?.when ?? null), { "retry-after": retryAfterOf(freeAt?.freeAt ?? null), [UNSENT]: "1" }, "supply_busy");
+        return fail(res, 503, supplyBusy(freeAt?.when ?? null, free), { "retry-after": retryAfterOf(freeAt?.freeAt ?? null), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
       }
     }
     const wait = tries < policy.retries && !isGone() && !res.destroyed && !abort.signal.aborted ? retryWaitMs(reply ? reply.status : null, code, reply?.headers.get("retry-after") ?? null, tries, policy) : null;
     if (wait === null) {
+      // A login Anthropic says is used up, with no retry left (a long
+      // Retry-After, or the budget spent): the pool hears of it, and if no
+      // login has room and there is no foldrun API key, a wait said with
+      // when — not Anthropic's own 429 (Codex, 2 Dec 2026).
+      if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (!poolOnly || !supplyKeyOf(provider))) {
+        const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
+        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        const next = await pooled.pool.pick(caller, pooled.model, new Date()).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        if (next && "refuse" in next && ((next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
+          await reply.body?.cancel().catch(() => {});
+          const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
+          clearTimeout(idle);
+          return fail(res, 503, busyMessage(next.refuse, freeCall, free), { "retry-after": retryAfterOf(busyAt(next.refuse.freeAt)), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
+        }
+        // Another login has room: the 429 goes back as it came, and the
+        // pool, told above, is not told of the same try again.
+        pooled = null;
+      }
       if (reply) {
         upstream = reply;
         break;
@@ -2544,11 +2574,17 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           // A run the logins can no longer serve goes on foldrun's key,
           // covered, as on the first pick.
           const onKey = poolOnly && next.refuse.supply === true;
-          const no: Refused | null = onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey) : next.refuse;
-          if (no) {
-            await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+          // No foldrun API key to go on: the logins are busy, said with when.
+          const isBusy = (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
+          const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey) : next.refuse;
+          if (isBusy || no) {
+            // UNSENT, and "nothing was charged", only once the hold's close
+            // at nothing has landed: one that did not may still settle at
+            // its estimate (Codex).
+            const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
             clearTimeout(idle);
-            return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share", no.detail);
+            if (isBusy) return fail(res, 503, busyMessage(next.refuse, freeCall, free), { "retry-after": retryAfterOf(busyAt(next.refuse.freeAt)), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
+            return fail(res, no!.status, no!.message, no!.headers ?? {}, no!.code ?? "login_share", no!.detail);
           }
         } else {
           // Past the share now (extra usage on): metered from this try on.
@@ -3207,8 +3243,8 @@ function drained(res: http.ServerResponse): Promise<void> {
 /** The refusal when every Claude login foldrun runs on is set aside
  *  (FOL-638): foldrun's supply, said so, with when it comes back — not the
  *  person's plan, wallet or "account's rate limit". */
-export function supplyBusy(when: string | null): string {
-  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is foldrun's own supply, not your plan or wallet: nothing was charged. Try again then, or pick a model from another provider with /model`;
+export function supplyBusy(when: string | null, free = true): string {
+  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is foldrun's own supply, not your plan or wallet${free ? ": nothing was charged" : ""}. Try again then, or pick a model from another provider with /model`;
 }
 /** Whether Anthropic's reply says the login is used up: any of the plan's
  *  own ("unified") limits, not its overage, rejected — the pool's own rule
@@ -3221,6 +3257,27 @@ export function usedUpReply(reply: Response): boolean {
   return out;
 }
 /** Seconds until `freeAt` (at least 60, at most a day), for Retry-After. */
+/** Past the plan's share with pay as you go on, while every Claude login is
+ *  busy: the limit, then that the wallet will pay once a login is free. */
+export function walletBusy(limit: string, when: string | null): string {
+  return `${limit} — pay as you go is on, but foldrun's Claude models are all busy right now${when ? `; back at about ${when} UTC` : ""}. Try again then; the wallet pays for the call once it runs`;
+}
+/** What a wait says: past the share with pay as you go on (and a call the
+ *  wallet would pay), the limit and the wallet; else foldrun's own supply. */
+function busyMessage(r: { message: string; wallet?: boolean; supply?: boolean; freeAt?: number }, freeCall: boolean, free = true): string {
+  return r.wallet && !r.supply && !freeCall ? walletBusy(r.message, busyWhen(r.freeAt)) : supplyBusy(busyWhen(r.freeAt), free);
+}
+/** A pool refusal's `freeAt` (ms) as the ISO time retryAfterOf reads. */
+function busyAt(freeAt: number | undefined): string | null {
+  return typeof freeAt === "number" && Number.isFinite(freeAt) ? new Date(freeAt).toISOString() : null;
+}
+/** …and as supplyBusy says it (UTC): HH:MM today, else the date too, so a
+ *  reset days away does not read as the next midnight (Codex). */
+export function busyWhen(freeAt: number | undefined, now = Date.now()): string | null {
+  const iso = busyAt(freeAt);
+  if (!iso) return null;
+  return iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? iso.slice(11, 16) : `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+}
 export function retryAfterOf(freeAt: string | null, now = Date.now()): string {
   const at = freeAt ? Date.parse(freeAt) : NaN;
   const s = Number.isFinite(at) ? Math.ceil((at - now) / 1000) : 300;
