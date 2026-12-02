@@ -360,15 +360,40 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
     const late = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
     await new Promise<void>((r) => late.once("connect", () => r()));
     late.write(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
-    const head = await new Promise<string>((r) => late.once("data", (d) => r(String(d))));
+    // Read until the whole response head, however TCP splits it.
+    const head = await new Promise<string>((resolve, reject) => {
+      let got = "";
+      const t = setTimeout(() => reject(new Error(`no response head: ${JSON.stringify(got)}`)), 3_000);
+      const on = (d: Buffer) => {
+        got += String(d);
+        if (got.includes("\r\n\r\n")) {
+          clearTimeout(t);
+          late.off("data", on);
+          resolve(got);
+        }
+      };
+      late.on("data", on);
+    });
     assert.match(head, /^HTTP\/1\.1 200/, "the tunnel opened");
     assert.ok(tunnelsOpen(token) >= 1, "and is on the books");
-    const marker = new Promise<string>((r) => {
+    // Fails, not hangs, when the proxy cuts the tunnel at the FIN or it
+    // stays open and silent.
+    const marker = new Promise<string>((resolve, reject) => {
       let got = "";
+      const t = setTimeout(() => reject(new Error("no answer from the site within 3 s of the FIN")), 3_000);
+      const cut = () => reject(new Error(`closed before the site's answer: ${JSON.stringify(got)}`));
       late.on("data", (d) => {
         got += String(d);
-        if (got.includes("after-fin")) r(got);
+        if (got.includes("after-fin")) {
+          clearTimeout(t);
+          late.off("end", cut);
+          late.off("close", cut);
+          resolve(got);
+        }
       });
+      late.once("end", cut);
+      late.once("close", cut);
+      late.once("error", reject);
     });
     late.end();
     // The site's answer after the FIN still reaches the client: the proxy
