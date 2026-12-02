@@ -16,6 +16,7 @@
 // - `exempt` holds bytes inside another price (C4: browsing). The two totals
 //   are kept apart, so they can be reconciled.
 
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import { cache, cacheEnabled } from "./cache.ts";
 
@@ -137,9 +138,11 @@ export async function readReceipt(key: ReceiptKey, waitMs = 2_000): Promise<Rece
     let t: NodeJS.Timeout | undefined;
     await Promise.race([
       Promise.allSettled(waits.map((w) => w.done)),
+      // Not unref'd: someone awaits this read, and the meters' retries it
+      // waits through are (CI, with nothing else alive, cancelled the wait
+      // as an empty loop). Bounded by waitMs, cleared once it is met.
       new Promise<void>((r) => {
         t = setTimeout(r, waitMs);
-        t.unref?.();
       }),
     ]);
     clearTimeout(t);
@@ -344,7 +347,7 @@ export class RelayMeter {
     this.settle();
     const fail = (err: unknown) => {
       this.failures += 1;
-      console.error(`[egress] traffic receipt ${this.key.tenant}/${this.key.runId}#${this.key.meter}: ${err instanceof Error ? err.message : err}`);
+      opsError("egress.traffic_receipt_failed", err, { tenant: this.key.tenant, runId: this.key.runId, meter: this.key.meter, failures: this.failures }, "warn");
     };
     // Late is a failure for retrying, but nothing new is sent until the call
     // itself settles; if it lands after all, it counts as landed.
