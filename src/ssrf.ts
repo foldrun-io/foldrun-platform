@@ -353,7 +353,7 @@ async function* countedBody(body: AsyncIterable<unknown> | Iterable<unknown>, c:
 
 /** A status line by its code alone: the reason phrase a site sends (or an
  *  HTTP/2 answer's none) does not change the count (Codex). */
-function statusLine(code: number): string {
+export function statusLine(code: number): string {
   return `HTTP/1.1 ${code} ${http.STATUS_CODES[code] ?? ""}`;
 }
 

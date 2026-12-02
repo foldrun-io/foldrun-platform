@@ -182,6 +182,11 @@ async function tlsSite() {
   const own = leafFor("localhost");
   const server = https.createServer({ cert: own.cert, key: own.key }, (_req, res) => res.writeHead(200, { "content-type": "text/plain" }).end(Buffer.alloc(3_000, 1)));
   server.on("upgrade", (req, socket: net.Socket) => {
+    if (req.url === "/deny") {
+      // A refusal with its own reason phrase, which the count ignores.
+      socket.end("HTTP/1.1 401 Nope\r\ncontent-length: 7\r\nx: y\r\n\r\nno, sir");
+      return;
+    }
     const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     if (req.url === "/up") {
@@ -443,4 +448,25 @@ test("the relay opens only for the call's own login and a proxy's request forms;
       await lease.release();
     }
   });
+});
+
+test("a refused WebSocket counts as forward() counts an answer: the status line by its code, the body as it came", async () => {
+  const s = await tlsSite();
+  process.env.FOLDRUN_NETWORK_ENFORCE = "1";
+  try {
+    await withProxy(async (port) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x11", grant: bound(), step: 0, meter: meterId() } as never))!;
+      const token = tokenOf(lease.proxy!);
+      const ws = await intercepted(port, `localhost:${s.port}`, auth("foldrun", token), lease.ca!);
+      const key = crypto.randomBytes(16).toString("base64");
+      const got = await exchange(ws, `GET /deny HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+      assert.match(got.toString(), /^HTTP\/1\.1 401 /);
+      await lease.release();
+      const r = (await lease.traffic!())!;
+      assert.equal(r.rxBytes, headBytes("HTTP/1.1 401 Unauthorized", ["content-length", "7", "x", "y"]) + 7, "the site's own phrase does not change the count");
+    });
+  } finally {
+    delete process.env.FOLDRUN_NETWORK_ENFORCE;
+    s.close();
+  }
 });

@@ -84,8 +84,8 @@ import { egressCaPrk, hkdfExpand, leaseId, openForLease, sealForLease, signLease
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
 import { readReceipt, receiptKeyOf, RelayMeter, type Leg } from "./traffic-receipts.ts";
-import { closeAllExchanges, closeExchangesOf, exchangeMeter, exchangesSettled, flushAllExchanges } from "./traffic-exchanges.ts";
-import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
+import { closeAllExchanges, closeExchangesOf, exchangeMeter, exchangePending, exchangesSettled, flushAllExchanges } from "./traffic-exchanges.ts";
+import { fetchPublic, guardedLookup, headBytes, statusLine, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
 import { mintIdentityToken } from "./oidc-issuer.ts";
@@ -3550,7 +3550,18 @@ export function boundSecretRefusal(target: string, bound: string[]): string | nu
   return null;
 }
 
-async function forward(
+/** forward(), its exchange known to the lease's release from the start: a
+ *  read after the release waits for a request still being prepared (Codex). */
+async function forward(...args: Parameters<typeof forwardExchange>): Promise<void> {
+  const done = exchangePending(args[2].token);
+  try {
+    return await forwardExchange(...args);
+  } finally {
+    done();
+  }
+}
+
+async function forwardExchange(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   lease: Lease,
@@ -3846,13 +3857,6 @@ async function forward(
       body = admitted.body;
     } else if (gatewayBody) body = gatewayBody;
   }
-  // What this exchange moves upstream, for the step's traffic receipt
-  // (traffic-exchanges.ts). Exempt: foldrun's model calls (C3 — the
-  // platform's key only; a customer's own key is traffic), and browsing (C4:
-  // the lease's browse service, and a held vendor browser's own vendor).
-  const leg: Leg = browse || supplyUsed.length > 0 || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable";
-  const exchange = exchangeMeter(lease, leg);
-  const wire = exchange ? { rx: (n: number) => exchange.add(n, 0), tx: (n: number) => exchange.add(0, n) } : undefined;
   // The client gone while the request was prepared: nothing is sent, and a
   // model call already admitted is closed free (Codex).
   if (res.destroyed || (res as unknown as { closed?: boolean }).closed || req.socket.destroyed) {
@@ -3860,6 +3864,13 @@ async function forward(
     if (metered) await metered.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
     return;
   }
+  // What this exchange moves upstream, for the step's traffic receipt
+  // (traffic-exchanges.ts). Exempt: foldrun's model calls (C3 — the
+  // platform's key only; a customer's own key is traffic), and browsing (C4:
+  // the lease's browse service, and a held vendor browser's own vendor).
+  const leg: Leg = browse || supplyUsed.length > 0 || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable";
+  const exchange = exchangeMeter(lease, leg);
+  const wire = exchange ? { rx: (n: number) => exchange.add(n, 0), tx: (n: number) => exchange.add(0, n) } : undefined;
   if (exchange) {
     exchange.begin();
     // The response's close is every way this exchange ends.
@@ -4166,7 +4177,17 @@ function headersOf(h: http.IncomingHttpHeaders): Headers {
  * run, a host test mode does not hold read-safe — the frames go both ways
  * and are not read, so a write they carry could not be refused.
  */
-export async function forwardUpgrade(
+/** forwardUpgrade(), known to the lease's release while it prepares. */
+export async function forwardUpgrade(...args: Parameters<typeof upgradeExchange>): Promise<void> {
+  const done = exchangePending(args[3].token);
+  try {
+    return await upgradeExchange(...args);
+  } finally {
+    done();
+  }
+}
+
+async function upgradeExchange(
   req: http.IncomingMessage,
   socket: net.Socket,
   head: Buffer,
@@ -4234,26 +4255,37 @@ export async function forwardUpgrade(
   // attempt's own connection (upgradePublic pools nothing), its handshake,
   // an answer that refused it, and every frame after a 101 — the HTTP bytes
   // above TLS, as forward() counts them. Browsing is exempt (C4).
+  // The client gone while the handshake was prepared — closed, or a clean
+  // FIN that leaves it half-open: nothing is opened, nothing metered (Codex).
+  if (socket.destroyed || (socket as unknown as { _readableState?: { ended?: boolean } })._readableState?.ended === true) {
+    socket.destroy();
+    return;
+  }
   const exchange = exchangeMeter(lease, browse || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable");
-  // The client gone while the handshake was prepared: nothing is opened.
-  if (socket.destroyed) return;
   if (exchange) {
     exchange.begin();
     socket.once("close", () => exchange.end());
   }
-  // The attempt's sampler, for the pipe to call once it is attached.
-  let sampleNow: (() => void) | null = null;
-  const meterSocket = (s: net.Socket) => {
-    if (!exchange) return;
-    let last = { rx: 0, tx: 0 };
+  // The handshake and an answer that refused it count by the normalised
+  // rules forward() uses (traffic-exchanges.ts): the request head as sent,
+  // once the site answers; the status line by its code; the answer's body
+  // as it came. Only the frames after a 101 count from the socket.
+  const handshakeBytes = (sent: http.OutgoingHttpHeaders) => headBytes(`GET ${u.pathname}${u.search} HTTP/1.1`, sent);
+  const answerHead = (status: number, rawHeaders: string[]) => headBytes(statusLine(status), rawHeaders);
+  /** Frames after a 101, from the upgraded socket's own counters. */
+  const meterFrames = (s: net.Socket, upHead: Buffer): (() => void) => {
+    if (!exchange) return () => undefined;
+    // From here: what the socket moved before (the handshake) is counted
+    // already; the bytes that came with the 101 are the first frames.
+    let last = { rx: s.bytesRead - upHead.length, tx: s.bytesWritten - s.writableLength };
     // Sent: what left, not what waits in the buffer; sampled only while the
     // socket lives (a destroyed one reads its buffer as empty). Received
     // stays true after the close.
     const sample = () => {
       const rx = s.bytesRead;
       const tx = s.destroyed ? last.tx : Math.max(last.tx, s.bytesWritten - s.writableLength);
-      exchange.add(Math.max(0, rx - last.rx), tx - last.tx);
-      last = { rx: Math.max(rx, last.rx), tx };
+      exchange.add(Math.max(0, rx - last.rx), Math.max(0, tx - last.tx));
+      last = { rx: Math.max(rx, last.rx), tx: Math.max(tx, last.tx) };
     };
     const clock = setInterval(sample, 5_000);
     clock.unref?.();
@@ -4261,11 +4293,11 @@ export async function forwardUpgrade(
     s.on("drain", sample);
     s.once("end", sample);
     s.once("finish", sample);
-    sampleNow = sample;
     s.once("close", () => {
       clearInterval(clock);
       sample();
     });
+    return sample;
   };
   const record = async (status: number) => {
     await store().append(lease.key, { kind: "call", key: `GET ${host}${shown} → ${status}${status === 101 ? " (WebSocket)" : ""}`, ms: Date.now() - started, secrets: [...used] }).catch(() => {});
@@ -4297,7 +4329,7 @@ export async function forwardUpgrade(
       void refuse(err instanceof PrivateAddressError ? 403 : 400, err instanceof Error ? err.message : String(err));
       return;
     }
-    out.once("socket", meterSocket);
+    const sentHeaders = out.getHeaders();
     let settled = false;
     // An attempt given up for a retry: what it does as it closes is not the
     // client's business.
@@ -4334,14 +4366,15 @@ export async function forwardUpgrade(
       for (let k = 0; k + 1 < res.rawHeaders.length; k += 2) lines.push(`${res.rawHeaders[k]}: ${res.rawHeaders[k + 1]}`);
       socket.write(`${lines.join("\r\n")}\r\n\r\n`);
       if (upHead.length) socket.write(upHead);
+      exchange?.add(answerHead(101, res.rawHeaders), handshakeBytes(sentHeaders));
+      const sample = meterFrames(upstream, upHead);
       if (head.length) upstream.write(head);
       // What the client sends is written upstream by the pipe after its data
       // event: sampled on the next turn, so a frame sent just before a reset
       // counts while the socket still lives. Listened to only now, with the
       // pipe attached: earlier it would put the client socket in flowing
       // mode and lose bytes before the 101 (Codex).
-      const sample = sampleNow;
-      if (sample) {
+      if (exchange) {
         setImmediate(sample);
         const onClient = () => setImmediate(sample);
         socket.on("data", onClient);
@@ -4356,6 +4389,9 @@ export async function forwardUpgrade(
     });
     out.on("response", (res) => {
       const status = res.statusCode ?? 502;
+      // An answer that is not a 101: counted as forward() counts one.
+      exchange?.add(answerHead(status, res.rawHeaders), handshakeBytes(sentHeaders));
+      res.on("data", (d: Buffer) => exchange?.add(d.length, 0));
       if (bound.dpop) {
         const seen = headersOf(res.headers);
         noteDpopNonce(url.text, { headers: seen }, bound.dpop.key);

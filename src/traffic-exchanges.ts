@@ -160,18 +160,42 @@ export function closeExchangesOf(token: string): void {
   }
 }
 
-/** A read after the release: waits, at most `ms`, for the lease's released
- *  exchanges to end and their last checkpoints to land, so the receipt the
- *  runner reads is whole (Codex). Nothing released here: at once. */
+/** Requests of a lease being handled here, from their start (before any
+ *  meter exists for them): by lease token. */
+const pending = new Map<string, Set<Promise<void>>>();
+
+/** A request of the lease starts here; call what this returns when it is
+ *  done, however it ends. */
+export function exchangePending(token: string): () => void {
+  let set = pending.get(token);
+  if (!set) pending.set(token, (set = new Set()));
+  let done!: () => void;
+  const p = new Promise<void>((r) => (done = r));
+  set.add(p);
+  return () => {
+    done();
+    set!.delete(p);
+    if (!set!.size && pending.get(token) === set) pending.delete(token);
+  };
+}
+
+/** A read after the release: waits, at most `ms`, for the lease's requests
+ *  still being handled here (a request preparing at the release registers
+ *  its meter late), then for its released meters to close and land, so the
+ *  receipt the runner reads is whole (Codex). Nothing here: at once. */
 export async function exchangesSettled(token: string, ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  const within = async (p: Promise<unknown>) => {
+    let t: NodeJS.Timeout | undefined;
+    await Promise.race([p, new Promise<void>((r) => (t = setTimeout(r, Math.max(0, until - Date.now()))))]);
+    clearTimeout(t);
+  };
+  const inFlight = pending.get(token);
+  if (inFlight?.size) await within(Promise.all([...inFlight]));
+  // A meter one of them registered after the release is released now.
+  closeExchangesOf(token);
   const set = released.get(token);
-  if (!set?.size) return;
-  let t: NodeJS.Timeout | undefined;
-  await Promise.race([
-    Promise.all([...set].map((m) => m.closedNow.then(() => m.landed()))),
-    new Promise<void>((r) => (t = setTimeout(r, ms))),
-  ]);
-  clearTimeout(t);
+  if (set?.size) await within(Promise.all([...set].map((m) => m.closedNow.then(() => m.landed()))));
 }
 
 /** The proxy stopping: every meter sends what it has. */
