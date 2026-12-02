@@ -74,6 +74,7 @@ test("compute by meter: reserved vCPU, RAM and disk hours and the network GB, ea
   assert.equal(m.disk!.quantity, 16);
   assert.equal(m.network!.quantity, Math.round((4e9 / 2 ** 30) * 1000) / 1000, "the deprecated row as before: both ways, in GB of 2^30 bytes");
   assert.equal(m.network_in!.quantity, 2, "1e9 bytes received, twice, in GB of 10^9 bytes");
+  assert.equal(m.network!.credits, 0, "the deprecated row prices nothing: network_in and network_out price the same bytes");
   assert.equal(m.network_out!.quantity, 2, "1e9 bytes sent, twice");
   assert.equal(m.vcpu!.unit, "vCPU-hour");
   const small = u.compute.bySize.find((s) => s.size === "small")!;

@@ -299,7 +299,10 @@ export async function usageBreakdowns(
     }
   }
   for (const m of meters) {
-    if (m.meter === "storage" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
+    // The deprecated both-ways row carries no credits of its own: network_in
+    // and network_out price the same bytes, and a client adding up the rows
+    // must not count them twice (Codex, 3 Dec 2026).
+    if (m.meter === "storage" || m.meter === "network" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
     m.credits = r3(m.quantity * m.rateCreditsPerUnit);
   }
 
