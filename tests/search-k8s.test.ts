@@ -155,8 +155,9 @@ test("a reaped pod is one ledger line: small compute plus bytes, once", { skip: 
     assert.ok(e);
     assert.equal(e!.kind, "adjustment");
     // The pod holds 0.25 vCPU and 0.75 GiB (pod-sizes.ts: requests = limits), not one flat rate:
-    // 1235 s × (0.25 × $0.001 + 0.75 × $0.002) + 0.5 GB in (10^9 bytes a GB) × $0.10 = 2.16125 + 0.05
-    assert.equal(e!.usd, -2.21125);
+    // 1235 s × (0.25 × $0.001 + 0.75 × $0.002) = 2.16125; its 0.5 GB is on
+    // the line, not priced: search is a platform tool (owner, 2 Dec 2026).
+    assert.equal(e!.usd, -2.16125);
     assert.equal(e!.cost, 0, "nothing was bought from a provider");
     assert.deepEqual(e!.meter, { steps: 0, computeSecs: 1235, podHold: { vcpu: 0.25, memGiB: 0.75, diskGiB: 0 }, netBytes: 500e6, netInBytes: 500e6 });
     assert.match(e!.note!, /^search foldrun-search-acme 1235s 500\.0MB in 0\.0MB out since 2026-09-06T10:00:00Z$/);

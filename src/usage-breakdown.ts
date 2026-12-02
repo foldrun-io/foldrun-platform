@@ -300,8 +300,8 @@ export async function usageBreakdowns(
     { meter: "network", quantity: r3((comp.netInBytes + comp.netOutBytes) / GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkUsdPerGb), credits: 0 },
     { meter: "network_in", quantity: r3(comp.netInBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkInUsdPerGb), credits: 0 },
     { meter: "network_out", quantity: r3(comp.netOutBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkOutUsdPerGb), credits: 0 },
-    podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives, and the bytes it moves."),
-    podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live, and the bytes they move."),
+    podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives; the bytes it moves are inside the search price."),
+    podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live; the bytes they move are inside the browse price."),
     podMeter("warm", ["warm"], "Runtime builds when a workspace is deployed: the work a first step would otherwise do, so the account pays for it at the same rates."),
   ];
   // code_run (FOL-303): the seconds its sandboxes were charged, at the size each held (so no one rate), account-wide.

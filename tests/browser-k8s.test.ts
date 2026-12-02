@@ -192,14 +192,15 @@ test("a reaped browser pod is one ledger line: default-size compute plus bytes, 
       const e = await recordAccountPodSession("acme", session);
       assert.ok(e);
       assert.equal(e!.kind, "adjustment");
-      // 600 s × $0.001 + 0.2 GB in × $0.10 + 0.05 GB out × $0.30 (a GB is 10^9 bytes)
-      assert.equal(e!.usd, -(0.6 + 0.02 + 0.015));
+      // 600 s × $0.001; its bytes are on the line, not priced: browsing has its own price.
+      assert.equal(e!.usd, -0.6);
+      assert.deepEqual([e!.meter?.netInBytes, e!.meter?.netOutBytes], [200e6, 50e6]);
       assert.equal(e!.cost, 0, "nothing was bought from a provider");
       assert.deepEqual(e!.meter, { steps: 0, computeSecs: 600, netBytes: 250e6, netInBytes: 200e6, netOutBytes: 50e6 });
       assert.match(e!.note!, /^browser foldrun-browser-acme 600s 200\.0MB in 50\.0MB out since 2026-09-15T10:00:00Z$/);
       assert.equal(await recordAccountPodSession("acme", session), null, "the same pod session is not billed twice");
       // A search pod of the same account at the same moment is a different line.
-      assert.ok(await recordAccountPodSession("acme", { ...session, kind: "search", podName: "foldrun-search-acme", vcpu: 0.25, memGiB: 0.75 }));
+      assert.ok(await recordAccountPodSession("acme", { ...session, kind: "search", podName: "foldrun-search-acme" }));
       assert.equal((await readLedger("acme")).length, 2);
     },
   );
