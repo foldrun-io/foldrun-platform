@@ -4554,9 +4554,12 @@ export function proxyToken(header: string | string[] | undefined): string | null
   const decoded = Buffer.from(m[1], "base64").toString("utf8");
   const i = decoded.indexOf(":");
   const token = i >= 0 ? decoded.slice(i + 1) : decoded;
-  // The browse service's signed form carries the token before its dot.
+  // The browse service's signed form carries the token before its dot, and
+  // counts only with a signature this proxy can check: a replica that cannot
+  // (no key, another key mid-rotation) refuses it, never takes it as the
+  // step's own billable traffic (Codex).
   const signed = token.match(SIGNED_PASSWORD);
-  if (signed) return signed[1];
+  if (signed) return isBrowseCredential(Array.isArray(header) ? header[0] : header, signed[1]) ? signed[1] : null;
   return /^[A-Za-z0-9_-]{16,}$/.test(token) ? token : null;
 }
 

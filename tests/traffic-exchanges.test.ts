@@ -22,7 +22,7 @@ delete process.env.FOLDRUN_REDIS_URL;
 
 const { resetReceiptsForTest } = await import("../src/traffic-receipts.ts");
 const { openExchangeMetersForTest } = await import("../src/traffic-exchanges.ts");
-const { browseProxyUser, egressHooks, isBrowseCredential, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
+const { browseProxyUser, egressHooks, isBrowseCredential, proxyToken, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
 const { headBytes } = await import("../src/ssrf.ts");
 const { leafFor } = await import("../src/egress-ca.ts");
 import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
@@ -122,6 +122,8 @@ test("the browse service's signed login is exempt (C4); a made-up one is the ste
       assert.equal(isBrowseCredential(signedAuth(user, "another-token-0123456789"), token), false, "signed for another lease");
       const forged = `browse.${"A".repeat(43)}`;
       assert.equal(isBrowseCredential(signedAuth(forged, token), token), false);
+      assert.equal(proxyToken(signedAuth(user, token)), token, "a signed login this proxy can check opens the lease");
+      assert.equal(proxyToken(signedAuth(forged, token)), null, "a signed form it cannot check is refused (407), never the step's own");
       assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, signedAuth(user, token))).status, 200);
       // A proxy older than C4 takes only a dotless token: the signed form is refused there.
       assert.equal(/^[A-Za-z0-9_-]{16,}$/.test(`${token}.${user.slice(7)}`), false);
@@ -132,7 +134,8 @@ test("the browse service's signed login is exempt (C4); a made-up one is the ste
 
       const lease2 = (await egressHooks.lease({ tenant: "acme", runId: "run-x3", grant: open(), step: 0, meter: meterId() } as never))!;
       const token2 = tokenOf(lease2.proxy!);
-      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, signedAuth(forged, token2))).status, 200, "a made-up name still opens the lease's own door");
+      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, signedAuth(forged, token2))).status, 407, "a forged signature is refused, never counted");
+      assert.equal((await viaProxy(port, `http://localhost:${s.port}/a`, auth(forged, token2))).status, 200, "a made-up name as the user still opens the lease's own door");
       await lease2.release();
       const r2 = (await lease2.traffic!())!;
       assert.ok(r2.rxBytes > GZ.length, "counted as billable");
