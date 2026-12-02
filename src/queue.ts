@@ -1043,6 +1043,15 @@ export async function rerunFrom(
   const steps: RunRecord["steps"] = [];
   // sandbox: own jobs sit at the end of the record, whatever step asked for
   // them: those of a carried step are carried with it.
+  // FOL-668: the chooser a delegate pick (pickOf) came from — same agent, a delegate: list, same group, nearest before.
+  const chooserOf = (i: number) => {
+    let j = i - 1;
+    while (j >= 0 && !(source.steps[j]!.agent === source.steps[i]!.pickOf && source.steps[j]!.delegate?.length && source.steps[j]!.group === source.steps[i]!.group)) j--;
+    return j;
+  };
+  // Choosers that run again and whose picks are marked: those picks are dropped and the chooser picks afresh. A run
+  // from before picks were marked keeps its picks and its chooser stays expanded, as before (Codex r4).
+  const rePickers = new Set(source.steps.flatMap((st, i) => (st.pickOf && chooserOf(i) >= idx ? [chooserOf(i)] : [])));
   const carriedJobs = new Set(source.steps.slice(0, idx).flatMap((st) => (st.delegations ?? []).map((d) => d.id)));
   for (let i = 0; i < source.steps.length; i++) {
     const s = source.steps[i];
@@ -1068,11 +1077,7 @@ export async function rerunFrom(
     if (s.item) continue; // an instance of a fan-out that will re-expand
     // A delegate pick whose chooser runs again: the chooser picks afresh (Codex FOL-668 r3). A pick whose chooser is
     // carried stays, and runs again as asked.
-    if (s.pickOf) {
-      let j = i - 1;
-      while (j >= 0 && !(source.steps[j]!.agent === s.pickOf && source.steps[j]!.delegate?.length && source.steps[j]!.group === s.group)) j--;
-      if (j >= idx) continue;
-    }
+    if (s.pickOf && rePickers.has(chooserOf(i))) continue;
     // An on-fail rescue in the reset range is not work of the flow: its step
     // is reset to pending and will be rescued afresh if it fails again. Copied,
     // it ran as an ordinary step (21 Oct 2026: blog-desk rerun
@@ -1127,7 +1132,7 @@ export async function rerunFrom(
       reuseTried: undefined,
       pinnedRun: undefined,
       // A chooser running again expands its new picks (its old ones were dropped above).
-      delegated: undefined,
+      delegated: rePickers.has(i) ? undefined : s.delegated,
       // Side-model spend and data were that run's too: inherited, side spend counted against this run's budget, and a
       // no-data answer here would sit beside the old data (Codex FOL-668 r2).
       sideCostUsd: undefined,

@@ -1209,4 +1209,10 @@ test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps
     ]);
     assert.equal(rerun.steps[0]!.sideCostUsd, undefined, "carried side spend is not this run's");
     assert.equal(rerun.steps[2]!.delegated, undefined, "the chooser expands its new picks");
+    // A run from before picks were marked: the pick is copied and the chooser stays expanded, so nothing runs twice.
+    const old = { ...source, id: "run-pk-old", steps: source.steps.map((st) => { const { pickOf: _p, ...rest } = st as unknown as Record<string, unknown>; return rest; }) } as unknown as RunRecord;
+    writeRun("acme", "desk", old);
+    const r2 = await rerunFrom("acme", "desk", "run-pk-old", { step: 3 });
+    assert.equal(r2.steps.length, 4);
+    assert.equal(r2.steps[2]!.delegated, true);
   }));
