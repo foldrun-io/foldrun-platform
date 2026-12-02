@@ -1708,7 +1708,9 @@ export async function callSecondModel(
   if (!listedPrice(target.provider, target.model)) return refused("unavailable");
   // Nor one with no key or login here: said before the call, so it is known
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true) return refused("unavailable");
+  // Claude with no key goes on the login pool where the install has one
+  // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
+  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -1926,6 +1928,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let poolOnly = opts.poolOnly === true;
   // An account key put on the subscription's login by the account's route.
   let routedLogin = false;
+  // A call the wallet pays in full that still goes on a login (owner, 2 Dec
+  // 2026: no foldrun API key, everything through the pool): one naming an
+  // end customer, or a second model. Metered every call — the key's own and
+  // the customer's limits count every dollar — and never on the plan's share.
+  let meteredOnLogin = false;
   // Watched from here as well: a caller gone before the listener above fired.
   let left = false;
   res.on("close", () => {
@@ -2014,6 +2021,17 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       poolOnly = true;
       routedLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
+    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider)) {
+      // Not on the plan (those calls are counted against limits a login call
+      // is not), but with no foldrun API key the pool still carries them:
+      // metered on a login, the wallet pays the list price, the key's and
+      // the customer's limits hold as on a key (owner, 2 Dec 2026).
+      who = { ...who, grant: { ...who.grant, credential: "login" } };
+      meterPaid = { ...meterAs, planCover: false };
+      poolOnly = true;
+      routedLogin = true;
+      meteredOnLogin = true;
+      if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
     }
   }
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
@@ -2135,6 +2153,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // allowance the pool reads (planCoverOf counts acct:<tenant> too), so the
   // payer is unchanged and nothing is covered twice.
   let onPlatform = false;
+  // A login key's call naming an end customer is the wallet's in full too,
+  // never inside the plan's share: its customer's limits count every dollar
+  // (Codex, 2 Dec 2026).
+  if (who.grant.credential === "login" && !meteredOnLogin && (customer || who.requireCustomer)) {
+    meteredOnLogin = true;
+    meterPaid = { ...meterAs, planCover: false };
+  }
   if (who.grant.credential === "login") {
     // A Claude login is Anthropic's alone.
     if (provider !== "anthropic") return fail(res, 403, `this key is for Claude models only — ${provider} needs a gateway key with a spending limit`);
@@ -2146,8 +2171,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // token is read fresh each call, as the runner reads it, so a refresh
     // reaches the next call with no restart.
     const standing = await loginStandingOf(who.tenant);
-    if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5" }, "billing_unreadable");
-    if (standing === "no") return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", {}, "subscription_required");
+    if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5", [UNSENT]: "1" }, "billing_unreadable");
+    if (standing === "no") return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     // Where the install keeps several logins (billing().loginPool), the pool
     // says which one this call goes on — or that the key's share is used.
     const pool = loginPoolFn();
@@ -2156,10 +2181,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const model = namedModel(routedBody);
       let picked: Awaited<ReturnType<LoginPool["pick"]>>;
       try {
-        picked = await pool.pick({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, model, new Date());
+        picked = await pool.pick({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, model, new Date(), meteredOnLogin);
       } catch (err) {
         opsError("gateway.login_pick_failed", err);
-        return fail(res, 503, "this key's usage could not be read — try again in a moment", { "retry-after": "5" });
+        return fail(res, 503, "this key's usage could not be read — try again in a moment", { "retry-after": "5", [UNSENT]: "1" });
       }
       // No login has room and there is no foldrun API key to fall back on
       // (owner, 2 Dec 2026: "there is no foldrun own api key, everything goes
@@ -2191,7 +2216,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       betaExtra = OAUTH_BETA;
     }
   }
-  if (onWallet || extraOnLogin || onPlatform) {
+  if (onWallet || extraOnLogin || onPlatform || meteredOnLogin) {
     // Metered from here on: the body as the customer sent it (the hour-long
     // cache points are the subscription's; on the API they cost double, and
     // extra usage is priced as the API would price it).
@@ -2209,7 +2234,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (opts.operatorRun && operator && !opts.operatorMetered) {
     credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
     if (operator.kind === "login") betaExtra = OAUTH_BETA;
-  } else if (who.grant.credential !== "login" || onWallet || extraOnLogin || onPlatform) {
+  } else if (who.grant.credential !== "login" || onWallet || extraOnLogin || onPlatform || meteredOnLogin) {
     // The key's limits are held in reserveCall alone, with the call's
     // estimate (the pre-check that summed the key's spend twice more is gone:
     // Codex review, 10 Nov 2026). A spent limit is a 402, not a 429: Claude
@@ -2247,7 +2272,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
       const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
-      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, {}, admitted.refuse.code, admitted.refuse.detail);
+      // Refused before any hold or send: said so, so a caller inside the
+      // door (review, debate) keeps nothing claimed (Codex).
+      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code, admitted.refuse.detail);
     }
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
@@ -2257,7 +2284,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Admitted and metered above; sent on the operator's credential.
       credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
       if (operator.kind === "login") betaExtra = OAUTH_BETA;
-    } else if (!extraOnLogin) {
+    } else if (!extraOnLogin && !(meteredOnLogin && !onWallet)) {
       const key = supplyKeyOf(provider);
       // A subscription login for this provider first, where the operator has
       // one with room for the model; the key when none has (FOL-549).
@@ -2297,7 +2324,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // route's allowed parameters (Codex review: /v1/models?after_id=… pages).
   // The model list kept to what can be called (below) is asked for whole, so
   // no page of it comes back empty to a paging SDK, which stops there (Codex).
-  const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && who.grant.credential !== "login" && !(opts.operatorRun && operator && !opts.operatorMetered);
+  const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (who.grant.credential !== "login" || meteredOnLogin) && !(opts.operatorRun && operator && !opts.operatorMetered);
   // Fable is a Max model (owner, 16 Nov 2026; 2 Dec 2026: "models doesn't
   // offer fable, only offers for max"): an account on Starter or Pro is not
   // offered it, whichever way the list comes (a priced list, or the login's
@@ -2352,7 +2379,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // metered, as on the first pick — admitted and held once, the body as the
   // customer sent it — on a login with room (`extra`) or else on the
   // platform's key. A refusal to answer with, or null when it goes on.
-  let admittedExtra = Boolean(onWallet || extraOnLogin);
+  let admittedExtra = Boolean(onWallet || extraOnLogin || meteredOnLogin);
   // Which payer the hold above was taken for: extra usage (the wallet), or
   // the run's own call on the plan (a covered move to the platform's key).
   let admittedCovered = false;
@@ -2526,7 +2553,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (!poolOnly || !supplyKeyOf(provider))) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date()).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         if (next && "refuse" in next && ((next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
           await reply.body?.cancel().catch(() => {});
           const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
@@ -2560,15 +2587,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // The pool hears of this try, and says which login the next goes on.
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date()).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         // No login to go on: the pool's own refusal, as on the first pick
         // (a used-up share is not mended by coming back in a moment).
         // Each way out here closes an extra-usage hold at nothing: the tries
         // so far were not billed (Codex review, 15 Nov 2026).
         if (!next) {
-          await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+          const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
           clearTimeout(idle);
-          return fail(res, 503, "this key's usage could not be read — try again in a moment", { "retry-after": "5" });
+          return fail(res, 503, "this key's usage could not be read — try again in a moment", { "retry-after": "5", ...(free ? { [UNSENT]: "1" } : {}) });
         }
         if ("refuse" in next) {
           // A run the logins can no longer serve goes on foldrun's key,
@@ -2593,7 +2620,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
             clearTimeout(idle);
             return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share", no.detail);
           }
-          if (!next.extra && metered) {
+          if (!next.extra && metered && !meteredOnLogin) {
             // Inside the share again (its window turned over while this
             // waited): the plan covers it — the hold closes at nothing and the
             // subscription's body goes (Codex review, 15 Nov 2026).
