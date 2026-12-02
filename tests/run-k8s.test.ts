@@ -789,16 +789,20 @@ esac
   Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUNNER_IMAGE: "img", FOLDRUN_K8S_EXIT_WATCH_MS: "50", FOLDRUN_K8S_EXIT_GRACE_MS: String(opts.graceMs ?? 0) });
   const errors: string[] = [];
   const infos: string[] = [];
+  const events: { type: string; text: string; extra?: Record<string, unknown> }[] = [];
   try {
     const out = await runStepInK8s({
       workspaceRoot: dir,
       libraryRoot: path.join(dir, "library"),
       input: {} as never,
       env: {},
-      emit: (type, text) => void (type === "error" ? errors.push(text) : type === "info" && infos.push(text)),
+      emit: (type, text, extra) => {
+        events.push({ type, text, extra: extra as Record<string, unknown> | undefined });
+        void (type === "error" ? errors.push(text) : type === "info" && infos.push(text));
+      },
       resume: { ref: "foldrun-run-held", consumed: 0 },
     });
-    return { out, errors, infos };
+    return { out, errors, infos, events };
   } finally {
     keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2083,4 +2087,19 @@ test("a step that may ask a person gets deadlines with room for every wait (FOL-
   // FOL-654: the step's paid waiting left, not every question in full.
   assert.equal(stepDeadlineSec({ timeoutSec: 3600, ask: { timeoutSec: 24 * 3600, waitLeftSec: 1500 } }, 180), 3600 + 1500 + 180);
   assert.equal(stepDeadlineSec({ timeoutSec: 3600, ask: { timeoutSec: 1800, waitLeftSec: 0 } }, 120), 3720, "used up: no room for waiting");
+});
+
+test("FOL-708: a done line found only in a re-read brings the lines the stream missed with it — a command's exit line first", async () => {
+  const log = [
+    '{"e":"event","type":"info","text":"run: npm test","commandStarted":true}',
+    '{"e":"event","type":"info","text":"run: the command exited 0","exitCode":0}',
+    JSON.stringify({ e: "done", status: "completed", result: "ok", costUsd: 0 }),
+    "",
+  ].join("\n");
+  const { out, events, errors } = await exitWatchRun({ log, doneFile: null });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  const start = events.findIndex((e) => e.extra?.commandStarted === true);
+  const exit = events.findIndex((e) => e.extra?.exitCode === 0);
+  assert.ok(start >= 0 && exit > start, JSON.stringify(events));
+  assert.equal(events.filter((e) => e.text === "run: npm test").length, 1, "each line once");
 });

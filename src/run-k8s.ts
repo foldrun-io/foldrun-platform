@@ -2331,8 +2331,14 @@ async function runStepInK8sOnce(
        *  loses one. */
       // What the step declared: a tool line's display names one of these or is dropped (FOL-608).
       const displayDeclared = displayDeclaredOf(args.input);
+      // The last log line applied (1-based), across the stream, its re-attaches and every re-read.
+      let handled = resuming ? resuming.consumed : 0;
       const handle = (raw: string, index: number): boolean => {
         if (detaching) return true;
+        // Each line once, by its place in the log: the stream, a recovery re-read and the exit watcher's re-read
+        // can each reach the same line (FOL-708).
+        if (index <= handled) return false;
+        handled = index;
         // A start-up mark from the shim or the driver: on the record's
         // phases, never the step's output (and not its first output).
         const marked = parseDriverMark(raw);
@@ -2486,10 +2492,14 @@ async function runStepInK8sOnce(
         // nothing: try again next tick. The stream's own recovery, the
         // backstop and the shim's hold still bound how long that can go on.
         if (full.status !== 0) return;
-        const found = doneInLog(full.out);
-        if (found) {
+        if (doneInLog(full.out)) {
           args.emit("info", "the done line arrived only in a full re-read of the log — the stream had missed it");
-          finish(found);
+          // Every line the stream missed, in order, up to the done line: a command step's exit line among them,
+          // which is what says the command passed (FOL-708). Lines already applied are skipped by their place.
+          const lines = full.out.split("\n");
+          if (lines.length && lines[lines.length - 1] === "") lines.pop();
+          for (let i = 0; i < lines.length; i += 1) if (handle(lines[i]!, i + 1) || settled) return;
+          // Not reached: the done line is in the log, so handle() finished on it.
           return;
         }
         // The driver keeps its outcome in the job folder too (FOL-374): a done
