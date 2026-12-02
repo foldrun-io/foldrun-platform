@@ -181,11 +181,23 @@ export interface GatewayWho {
 /** The key a request carries: `x-api-key` (ANTHROPIC_API_KEY) or a Bearer
  *  token (ANTHROPIC_AUTH_TOKEN), nothing else. */
 export function presentedKey(headers: http.IncomingHttpHeaders): string | null {
+  return presentedKeys(headers)[0] ?? null;
+}
+
+/** Every key a request carries, `x-api-key` first. Claude Code sends both
+ *  headers when it holds two credentials (a key it stored earlier as
+ *  x-api-key, the foldrun setup's ANTHROPIC_AUTH_TOKEN as Bearer): a tester's
+ *  setup failed 401 on the stored one (prod 2 Dec 2026 10:44Z, 10:56Z). */
+export function presentedKeys(headers: http.IncomingHttpHeaders): string[] {
+  const out: string[] = [];
   const x = headers["x-api-key"];
-  if (typeof x === "string" && x.trim()) return x.trim();
+  if (typeof x === "string" && x.trim()) out.push(x.trim());
   const a = headers.authorization;
-  if (typeof a === "string" && /^bearer\s+\S/i.test(a)) return a.replace(/^bearer\s+/i, "").trim();
-  return null;
+  if (typeof a === "string" && /^bearer\s+\S/i.test(a)) {
+    const b = a.replace(/^bearer\s+/i, "").trim();
+    if (!out.includes(b)) out.push(b);
+  }
+  return out;
 }
 
 /** Key lookups and "last used" go through key-cache.ts, the one the
@@ -209,8 +221,21 @@ export function setGatewayKeyLookupForTests(fn: Parameters<typeof setKeyLookupFo
 export interface GatewayRefusal { status: number; message: string; reason: string; tenant?: string; keyId?: string }
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
-  const presented = presentedKey(headers);
-  if (!presented) return { status: 401, message: "send your foldrun gateway key as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  const keys = presentedKeys(headers);
+  if (!keys.length) return { status: 401, message: "send your foldrun gateway key as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  // Both headers: the first that opens the door wins; else the refusal of
+  // the first one foldrun knows (revoked, expired, no model access), else
+  // unknown — never an answer that says which header held what.
+  let refused: GatewayRefusal | null = null;
+  for (const presented of keys) {
+    const got = await authenticateOne(presented, now);
+    if ("who" in got) return got;
+    if (!refused || (refused.reason === "key_unknown" && got.reason !== "key_unknown")) refused = got;
+  }
+  return refused!;
+}
+
+async function authenticateOne(presented: string, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const record = await cachedKeyByHash(crypto.createHash("sha256").update(presented).digest("hex"), now);
   if (!record) return { status: 401, message: "invalid API key", reason: "key_unknown" };
   if (record.revokedAt) return { status: 401, message: "API key revoked", reason: "key_revoked", tenant: record.tenant, keyId: record.id };
@@ -1596,7 +1621,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     const kept = withoutDroppedBetaParts(req.headers, opts.body);
     logDroppedParts(kept.dropped, who.tenant, "gateway");
     const ref = providerStateRef(jsonObjectOf(kept.body ?? opts.body) ?? {}, "pooled");
-    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
+    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, ref.slice(0, 80));
     return serveModelCallOnce(req, res, who, { ...opts, body: kept.body ?? opts.body });
   }
   const raw = await readBody(req);
@@ -1622,7 +1647,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // the pool or the install, the operator's — so every call here is checked;
   // a caller's own key never comes through the door (see gateway-body-checks.ts).
   const stateRef = providerStateRef(json, "pooled");
-  if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE);
+  if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
   let configs: ServerToolConfig[] | null;
   try {
     configs = serverToolsOf(json);
@@ -2262,9 +2287,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The model list kept to what can be called (below) is asked for whole, so
   // no page of it comes back empty to a paging SDK, which stops there (Codex).
   const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && who.grant.credential !== "login" && !(opts.operatorRun && operator && !opts.operatorMetered);
+  // Fable is a Max model (owner, 16 Nov 2026; 2 Dec 2026: "models doesn't
+  // offer fable, only offers for max"): an account on Starter or Pro is not
+  // offered it, whichever way the list comes (a priced list, or the login's
+  // own), so Claude Desktop never picks a model its plan refuses.
+  const hideFable = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (await fableHiddenFor(who.tenant));
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
   const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
-  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced ? wholeListQuery(search) : search}`;
+  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable ? wholeListQuery(search) : search}`;
   let target = onLogin ? onLogin.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -2607,6 +2637,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (typeof model !== "string") return false;
       // A model mapped to a provider taken off the list is refused too (Codex).
       if (routed.provider !== "anthropic" && !offered.includes(routed.provider)) return false;
+      if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(model))) return false;
       const price = listedPrice(routed.provider, model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS[routed.provider], price) === null;
     });
@@ -2615,6 +2646,23 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     out["content-type"] = "application/json";
     res.writeHead(200, out);
     res.end(shown);
+    return;
+  }
+  if (hideFable && upstream.status === 200) {
+    // The login's own list (a subscriber's key on the Claude logins): asked
+    // for whole above, Fable left out, then paged as the caller asked, so no
+    // page comes back empty with a cursor missing (Codex). A model the key
+    // maps onto Fable is left out too.
+    const got = await readCapped(upstream, MODEL_LIST_MAX_BYTES);
+    clearTimeout(idle);
+    if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
+    const listed = pricedModels(got, search, (id) => !FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider)));
+    if (typeof listed !== "string") return fail(res, 400, listed.error);
+    out["content-type"] = "application/json";
+    res.writeHead(200, out);
+    res.end(listed);
     return;
   }
   res.writeHead(upstream.status, out);
@@ -3637,6 +3685,34 @@ async function readCapped(r: Response, max: number): Promise<string | null> {
  *  (default 20, 1–1000), after_id, before_id — as Anthropic pages it (Codex).
  *  A body that is not a list goes back as it came. Past 1000 models the
  *  provider's later pages are not read: Anthropic lists a few dozen. */
+export const FABLE_ID = /fable/i;
+
+/** The model a call naming `id` is sent as: the key's own model map, then
+ *  the route (a tier name resolved), as the priced list reads it (Codex). */
+function resolvedModelOf(id: string, models: GatewayWho["grant"]["models"], leased?: Parameters<typeof routeOf>[3]): string {
+  const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), models), leased);
+  if ("error" in routed || !routed.body) return id;
+  try {
+    const m = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;
+    return typeof m === "string" ? m : id;
+  } catch {
+    return id;
+  }
+}
+
+/** Whether an account's model list leaves Fable out: everyone but a live
+ *  Max plan (owner, 2 Dec 2026: "only offers for max"). Unread plan: left
+ *  out. An install that sells no plans (no livePlan): offered. */
+async function fableHiddenFor(tenant: string): Promise<boolean> {
+  const read = billing().livePlan;
+  if (!read) return false;
+  try {
+    return (await read(tenant)) !== "max";
+  } catch {
+    return true;
+  }
+}
+
 export function pricedModels(body: string, search: string, priced: (id: string) => boolean): string | { error: string } {
   let j: { data?: unknown; first_id?: unknown; last_id?: unknown };
   try {
