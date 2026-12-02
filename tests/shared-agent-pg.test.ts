@@ -629,6 +629,103 @@ if (!url) {
     assert.equal(s.busy?.turn, fresh.turn.id, "the new project's turn is untouched");
   });
 
+  test("Stop pressed while the starter is inside its transaction, before the claim check: the turn ends stopped, nothing is made or held (review r3)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent, stopSharedTurn } = await sa();
+    const W = "stop-early";
+    await people("ana");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `se-${T}` });
+    const gate = await pauseAt("claim");
+    const going = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await gate.reached;
+    assert.equal(await stopSharedTurn(T, W, a.turn.runId!), "stopped");
+    gate.open();
+    assert.equal((await going).ok, false);
+    gate.done();
+    assert.equal(await recordOf(W, a.turn.runId!), false, "no record");
+    assert.equal(await jobOf(a.turn.runId!), false, "no job");
+    assert.equal(await holdOf(a.turn.runId!), 0, "nothing held, nothing charged");
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy, null);
+    assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "stopped");
+  });
+
+  test("Stop pressed while the start holds the agent row: it waits for the commit, then finds the run and stops that (review r3)", async () => {
+    const { reserveSharedTurn, startSharedRun, stopSharedTurn } = await sa();
+    const W = "stop-late";
+    await people("ana");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `sl-${T}` });
+    const gate = await pauseAt("job");
+    const going = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await gate.reached;
+    const stopping = stopSharedTurn(T, W, a.turn.runId!);
+    await new Promise((r) => setTimeout(r, 300));
+    gate.open();
+    assert.equal((await going).ok, true);
+    gate.done();
+    assert.equal(await stopping, "run", "the run committed: it is stopped through the queue, not left running unseen");
+  });
+
+  test("a shared run left queued with no job past the orphan time is failed under the lock, its hold let go, and the next turn starts (review r3)", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, SHARED_ORPHAN_MS } = await sa();
+    const { writeRun, readRun } = await import("../../foldrun-core/src/store.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "stranded";
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `st-run-${T}` });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "next", runId: "_" });
+    writeRun(T, W, {
+      id: a.turn.runId!, flow: "adhoc:coder", status: "queued", startedAt: new Date().toISOString(), finishedAt: null, context: { id: "shared", key: "k", shared: true },
+      steps: [{ agent: "coder", instruction: "x", group: 1, optional: false, status: "pending", events: [], result: null, costUsd: null }],
+    } as never);
+    const real = (id: string) => { const r = readRun(T, W, id); return r ? { status: r.status, answer: null, stopped: false } : null; };
+    const started: Start[] = [];
+    const f = { ...finisher(new Map(), new Set(["ana", "ben"]), [], started), run: real };
+    // Inside the orphan time: a queued run waits for a worker as any run does.
+    await finishSharedTurns(T, W, f);
+    assert.equal((await readSharedAgent(T, W)).busy?.runId, a.turn.runId);
+    // A job for it, past the orphan time: still a run on its way.
+    await db()!.query(`UPDATE shared_agents SET busy_since = now() - interval '11 minutes' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    await db()!.query(`INSERT INTO queue (tenant, workspace, run_id, seq) VALUES ($1, $2, $3, 1)`, [T, W, a.turn.runId]);
+    await finishSharedTurns(T, W, f, Date.now() + SHARED_ORPHAN_MS);
+    assert.equal((await readSharedAgent(T, W)).busy?.runId, a.turn.runId, "with a job it is not stranded");
+    await db()!.query(`DELETE FROM queue WHERE run_id=$1`, [a.turn.runId]);
+    // No job, past the orphan time: failed, and Ben's turn goes.
+    await finishSharedTurns(T, W, f, Date.now() + SHARED_ORPHAN_MS);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "failed");
+    assert.match(s.turns.find((t) => t.id === a.turn.id)!.note ?? "", /queued with no job/);
+    assert.equal(readRun(T, W, a.turn.runId!)?.status, "failed");
+    assert.deepEqual(started.map((x) => x.turn), [b.turn.id]);
+  });
+
+  test("a start refused for now (runs paused) leaves the turn waiting, first in line; it starts once there is room again (review r3: room wait, no fail)", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent } = await sa();
+    const { setPaused } = await import("../src/admin.ts");
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const W = "room-wait";
+    await people("ana", "ben");
+    await coderProject(W);
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: `rw-0-${T}` });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    await setPaused(T, W, { pause: { by: "test" } });
+    const runs = new Map([[`rw-0-${T}`, { status: "completed", answer: "ok" }]]);
+    const real = (id: string) => runs.get(id) ?? ((r) => (r ? { status: r.status, answer: null, stopped: false } : null))(readRun(T, W, id));
+    const f = { ...finisher(runs, new Set(["ana", "ben"])), run: real, start: undefined };
+    try {
+      await finishSharedTurns(T, W, f);
+      const held = await readSharedAgent(T, W);
+      assert.equal(held.busy, null, "nothing holds the agent");
+      assert.deepEqual(held.waiting.map((w) => w.id), [b.turn.id], "Ben's turn still waits, first");
+    } finally {
+      await setPaused(T, W, { resume: { by: "test" } });
+    }
+    await finishSharedTurns(T, W, f);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, b.turn.id, "it starts once there is room");
+    assert.ok(await jobOf(s.busy!.runId));
+  });
+
   test("a completed turn that changed the code makes the next revision, once, however many finish it", async () => {
     const { reserveSharedTurn, recordSharedAfter, finishSharedTurns, readSharedAgent } = await sa();
     const W = "advance";

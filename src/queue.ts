@@ -495,6 +495,18 @@ export class SharedStartUnknown extends Error {
   }
 }
 
+/**
+ * A shared-agent turn's start refused by the account's or project's admission
+ * for now (FOL-690, review r3: "room wait, no fail"): nothing of the run was
+ * made, and the turn waits for a later finisher to try again. `cause` is the
+ * refusal as it was (a billing refusal carries its offer).
+ */
+export class SharedStartDeferred extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 let sharedStartFault: ((at: string) => void | Promise<void>) | null = null;
 /** For tests: called (and awaited) at each point of a shared start; a throw there is the starter failing there, a wait a stall. */
 export function setSharedStartFaultForTests(f: ((at: string) => void | Promise<void>) | null): void {
@@ -522,17 +534,24 @@ export async function enqueueSharedRun(
   opts: { id: string; snapshot: string; conversation: { context: RunContext; input?: RunInput }; payer: string; within: (t: Db) => Promise<void> },
 ): Promise<RunRecord> {
   if (!databaseEnabled() || records(tenant, workspace) === null) throw new Error(SHARED_NEEDS_RECORDS);
-  await assertAccountActive(tenant);
-  await assertNotPaused(tenant, workspace);
-  await assertWaitingRoom(tenant, () => jobCountDb(tenant));
-  const hold = await reserveAdmission(tenant, workspace, flowName, opts.payer);
+  // The account's and project's admission: a refusal here is for now (a full waiting room, runs paused, an empty
+  // wallet, a suspension), never the turn's fault. It says so (SharedStartDeferred): the turn waits, never fails.
+  let hold: string | null;
+  try {
+    await assertAccountActive(tenant);
+    await assertNotPaused(tenant, workspace);
+    await assertWaitingRoom(tenant, () => jobCountDb(tenant));
+    hold = await reserveAdmission(tenant, workspace, flowName, opts.payer);
+  } catch (err) {
+    throw new SharedStartDeferred(err);
+  }
   let sent = false;
   try {
     const run = buildFlowRun(tenant, workspace, [step], flowName, "queued", ["shared-agent"], startedBy, {}, undefined, opts.snapshot, opts.conversation, undefined, undefined, undefined, opts.id, undefined, opts.payer);
     const pricing = billing().priceSnapshot?.() ?? null;
     if (pricing) run.pricing = pricing;
     const job: QueueJob = { tenant, workspace, runId: run.id, tags: ["shared-agent"] };
-    const lined = { ...job, ...(await laneOf(job)) };
+    const lined = { ...job, ...(await laneOf(job, flowName)) };
     await tx(async (t) => {
       await sharedStartFault?.("claim");
       await opts.within(t);
@@ -1469,10 +1488,11 @@ async function priorityFor(tenant: string, workspace: string, flowName: string |
 
 /** Where a job stands in the queue: its account's cap, its lane and its
  *  account's weight — what every row a worker writes must carry. */
-async function laneOf(job: QueueJob) {
+async function laneOf(job: QueueJob, flow?: string) {
   return {
     accountCap: await accountCapFor(job.tenant),
-    priority: await priorityFor(job.tenant, job.workspace, readRun(job.tenant, job.workspace, job.runId)?.flow),
+    // The flow is passed when its record is not written yet (a shared turn's start writes both in one transaction).
+    priority: await priorityFor(job.tenant, job.workspace, flow ?? readRun(job.tenant, job.workspace, job.runId)?.flow),
     accountWeight: await accountWeight(job.tenant),
   };
 }
