@@ -228,7 +228,9 @@ export class RelayMeter {
   readonly writer = crypto.randomUUID();
   private readonly key: ReceiptKey;
   private readonly leg: Leg;
-  private readonly read?: () => { rx: number; tx: number };
+  /** Dropped at close: a store call that never answers keeps the meter
+   *  alive through its callbacks, and must not keep the socket too (Codex). */
+  private read?: () => { rx: number; tx: number };
 
   constructor(key: ReceiptKey, leg: Leg, read?: () => { rx: number; tx: number }) {
     this.key = key;
@@ -256,6 +258,7 @@ export class RelayMeter {
     if (this.closed) return;
     if (this.timer) clearInterval(this.timer);
     this.count(c ?? this.read?.() ?? this.last);
+    this.read = undefined;
     this.closed = true;
     // The last bytes: a fresh set of tries starting now, and a read waits
     // for them — whatever backoff the meter was in (Codex).

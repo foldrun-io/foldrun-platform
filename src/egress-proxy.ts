@@ -4564,12 +4564,20 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   // until this connection is registered or gone (egress-tunnels.ts).
   const opened_ = connectOpening(lease.token);
   socket.once("close", opened_);
-  // Gone already while its lease was looked up: no close event is coming,
-  // and nothing more is done for it (Codex).
-  if (socket.destroyed) return opened_();
+  // Gone already while its lease was looked up — closed, or a clean FIN that
+  // leaves it half-open (destroyed stays false): nothing more is done for it
+  // (Codex).
+  const gone = () => socket.destroyed || (socket as unknown as { _readableState?: { ended?: boolean } })._readableState?.ended === true;
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   const verdict = await siteVerdict(lease, target.host, target.port);
-  // The client may have gone during the check: its close already fired.
-  if (socket.destroyed) return opened_();
+  // The client may have gone during the check.
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   if (!verdict.ok) return refuseConnect(socket, 403, verdict.message);
   // FOL-145, a held vendor browser's step (Codex review): a vendor's API is
   // reached only where the proxy opens the connection (its key is bound
@@ -4626,7 +4634,10 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     await store().append(lease.key, { kind: "line", text: `egress: CONNECT ${target.host}:${target.port} refused — a private or internal address` });
     return refuseConnect(socket, 403, `egress: ${target.host} is a private or internal address`);
   }
-  if (socket.destroyed) return opened_();
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   const upstream = net.connect({ host: target.host, port: target.port, ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}) });
   upstream.once("close", opened_);
   let opened = false;
