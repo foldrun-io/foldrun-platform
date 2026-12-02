@@ -373,7 +373,7 @@ test("the door: a live, non-test, non-held lease reaches its own pod — named b
         assert.equal(ok.status, 200);
         assert.match(await ok.text(), /"exit"/);
         assert.equal(seen.at(-1)!.lease, token);
-        assert.equal(seen.at(-1)!.path, "/call");
+        assert.equal(seen.at(-1)!.path, "/call/signed", "the signed call's own path");
         assert.match(Buffer.from(seen.at(-1)!.ca!, "base64").toString(), /BEGIN CERTIFICATE/);
         assert.equal((await post("tok_no_such_lease_0000000000000")).status, 401);
         const test = (await egressHooks.lease({ tenant: "acme", runId: "run-b2", grant: { secrets: {}, network: { level: "open", hosts: [] } }, test: true }))!;
@@ -396,6 +396,16 @@ test("the door: a live, non-test, non-held lease reaches its own pod — named b
           assert.equal(r.status, 502, "ambiguous: never a 503 the shim would browse again after");
         });
         rude.close();
+        // A pod still on an older service knows /call only: its 404 means
+        // nothing ran, and it is a terminal 502, never a plain-login browse.
+        const older = http.createServer((req, res) => { req.resume(); res.writeHead(req.url === "/call" ? 200 : 404).end(req.url === "/call" ? '{"t":"exit","code":0}\n' : '{"error":{"message":"browse service: POST /call"}}'); });
+        await new Promise<void>((r) => older.listen(0, "127.0.0.1", r));
+        await withEnv({ FOLDRUN_BROWSE_SERVICE_ADDR: `127.0.0.1:${(older.address() as net.AddressInfo).port}` }, async () => {
+          const r = await post(token);
+          assert.equal(r.status, 502, "an older pod: refused, terminal");
+          assert.match((await r.json()).error.message, /older version/);
+        });
+        older.close();
         for (const l of [open, test, held]) await l.release();
       }));
   } finally {

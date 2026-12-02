@@ -2673,7 +2673,10 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
         host: target.host,
         port: target.port,
         method: "POST",
-        path: "/call",
+        // The signed call's own path: a pod still on an older service (it
+        // keeps the program it started with) answers 404 here instead of
+        // browsing with the plain login, billable (Codex). See below.
+        path: "/call/signed",
         headers: {
           "content-type": "application/json",
           "x-foldrun-lease": token,
@@ -2693,6 +2696,13 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
       up.on("socket", (s) => (s.connecting ? s.once("connect", () => { connected = true; }) : (connected = true)));
       up.on("response", (r) => {
         answered = true;
+        if (r.statusCode === 404) {
+          // An older browse service, mid-rollout: nothing ran. 502, which the
+          // step's tool neither repeats nor browses itself after.
+          r.resume();
+          deny(502, "browse: this step's browse service is an older version that cannot take a signed call — the call did not run; try it again");
+          return done();
+        }
         res.writeHead(r.statusCode ?? 502, { "content-type": String(r.headers["content-type"] ?? "application/json") });
         r.pipe(res);
         r.on("end", () => done());

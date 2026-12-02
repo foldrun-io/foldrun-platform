@@ -423,7 +423,9 @@ export function startBrowseService(port = PORT) {
   const server = http.createServer((req, res) => {
     const url = (req.url ?? "").split("?")[0];
     if (req.method === "GET" && url === "/healthz") { res.writeHead(200).end("ok"); return; }
-    if (req.method !== "POST" || url !== "/call") return refuse(res, 404, "browse service: POST /call");
+    // /call/signed is the proxy's (C4: the call carries the signed login);
+    // /call stays for a single-use job's own caller and older proxies.
+    if (req.method !== "POST" || (url !== "/call" && url !== "/call/signed")) return refuse(res, 404, "browse service: POST /call");
     call(req, res).catch((err) => {
       if (!res.headersSent) refuse(res, 500, `browse service: ${err?.message ?? err}`);
       else res.end();
