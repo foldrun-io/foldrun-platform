@@ -52,6 +52,9 @@ async function bootWorker(data: string) {
         ...process.env,
         FOLDRUN_DATA: data,
         FOLDRUN_ROLE: "worker",
+        // Steps isolated, as every deploy shape runs them: this tests the entry, not in-process trust,
+        // and a shared test database holds other tests' accounts.
+        FOLDRUN_RUN_ISOLATION: "container",
         FOLDRUN_WORKER_PORT: String(port),
         FOLDRUN_VERSION: "vtest",
         FOLDRUN_DATABASE_URL: "",
@@ -149,6 +152,9 @@ for (const [label, cwd] of [
         ...process.env,
         FOLDRUN_DATA: data,
         FOLDRUN_ROLE: "worker",
+        // Steps isolated, as every deploy shape runs them: this tests the entry, not in-process trust,
+        // and a shared test database holds other tests' accounts.
+        FOLDRUN_RUN_ISOLATION: "container",
         FOLDRUN_WORKER_PORT: String(port),
         FOLDRUN_DATABASE_URL: `${u.protocol}//${u.username}@${u.host}${u.pathname}`,
         FOLDRUN_DATABASE_PASSWORD: u.password,

@@ -260,7 +260,12 @@ export async function assertInProcessTrust(
   warn: (text: string) => void = () => console.warn("[foldrun] Agents run with this worker's filesystem and vault access. Run only code you would execute yourself on this host."),
 ): Promise<void> {
   const v = inProcessVerdict(await trustFactsNow(i));
-  if (v.kind === "refuse") throw new Error(`refusing to start: ${v.why}`);
+  if (v.kind === "refuse") {
+    // The reason as a word the log keeps (worker.boot_failed carries no message): an operator, or a
+    // test that spawns a worker, sees why it stopped instead of a worker that never became ready.
+    opsLog("error", "isolation.in_process_refused", { reason: v.reason });
+    throw new Error(`refusing to start: ${v.why}`);
+  }
   if (v.kind === "warn") warn(v.text);
 }
 
