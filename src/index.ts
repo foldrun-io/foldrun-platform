@@ -203,6 +203,8 @@ export function installPlatform(): void {
     holdsSnapshot: (isolation) => isolation === "k8s",
     // A run's inputs (FOL-163): staged into the pod, never copied back.
     holdsInputs: (isolation) => isolation === "k8s",
+    // run: command steps (FOL-667): the pod runs core's own driver, which runs input.command and reports its exit.
+    runsCommands: (isolation) => isolation === "k8s",
     // ...with `<file>.txt` beside the media ones, when this install has the
     // extraction pods (FOLDRUN_EXTRACT_URL); without them, no hook, no .txt,
     // and nothing promised in the step's prompt.
