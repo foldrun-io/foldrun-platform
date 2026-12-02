@@ -241,13 +241,19 @@ export async function setPaused(
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
     return next;
   }
-  return tx(async (t) => {
+  const stored = await tx(async (t) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
     const stored = JSON.parse(JSON.stringify(apply((row?.state as AdminState) ?? {}))) as AdminState;
     await t.update(operatorAccounts).set({ state: stored, updatedAt: new Date(at) }).where(eq(operatorAccounts.tenant, tenant));
     return stored;
   });
+  // Resumed: shared-agent turns refused while paused wait with no run to start them; try them now (Codex r3).
+  if ("resume" in change) {
+    const { kickWaitingShared } = await import("./shared-agent.ts");
+    await kickWaitingShared({ tenant });
+  }
+  return stored;
 }
 
 /** What holds runs in this workspace now — the account's pause first, as

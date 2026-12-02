@@ -502,6 +502,11 @@ export function orm(): NodePgDatabase<typeof schema> | null {
   return ormInstance;
 }
 
+/** The ORM over one client the caller holds (its transaction, its locks): the same statements, on that connection. */
+export function ormOn(c: import("pg").PoolClient): NodePgDatabase<typeof schema> {
+  return drizzle(c, { schema });
+}
+
 /** The ORM, or a thrown error where a caller has already decided a
  *  database must exist. */
 export function ormRequired(): NodePgDatabase<typeof schema> {

@@ -1,0 +1,1 @@
+ALTER TABLE "shared_agents" ADD COLUMN "last_kicked" timestamp with time zone;

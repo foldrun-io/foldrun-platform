@@ -232,6 +232,12 @@ export async function bindReservation(tenant: string, id: string | null, runId: 
   });
 }
 
+/** bindReservation in the caller's transaction (FOL-690: a shared turn's start binds its hold with its record and job). */
+export async function bindReservationOn(t: Db, id: string | null, runId: string): Promise<void> {
+  if (!id) return;
+  await t.update(reservations).set({ runId }).where(sql`${reservations.id} = ${id}`);
+}
+
 /** The gate admitted but the record was never written: let the hold go. */
 export async function dropReservation(tenant: string, id: string | null): Promise<void> {
   if (!id) return;

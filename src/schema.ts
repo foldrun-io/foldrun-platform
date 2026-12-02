@@ -2124,6 +2124,8 @@ export const sharedAgents = pgTable(
     busyTurn: text("busy_turn"),
     busySince: timestamp("busy_since", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+    /** When the worker's pass last tried this project's waiting turns (kickWaitingShared): it takes the least recently tried first. */
+    lastKicked: timestamp("last_kicked", { withTimezone: true }),
   },
   (t) => [primaryKey({ columns: [t.tenant, t.workspace] })],
 );
@@ -2144,7 +2146,7 @@ export const sharedTurns = pgTable(
     kind: text("kind").notNull(),
     author: text("author").notNull(),
     prompt: text("prompt"),
-    /** running → done | failed | stopped. */
+    /** waiting → running → done | failed | stopped (FOL-690: a turn sent while another runs waits, with no run_id). */
     status: text("status").notNull(),
     runId: text("run_id"),
     answer: text("answer"),

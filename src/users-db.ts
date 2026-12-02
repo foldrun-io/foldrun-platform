@@ -123,6 +123,25 @@ export async function allUsersDb(on?: Db): Promise<UserRow[]> {
   return rows.map(({ u: r, also }) => withJoined(fromRow(r), also));
 }
 
+/** The people of one account, as allUsersDb hands them out (each with all their stays, so ownership and roles read
+ *  the same), in one statement: those whose first account it is, and those who joined it. What a check about one
+ *  account's member reads instead of every person of the install (FOL-690, review r3). */
+export async function tenantPeopleDb(tenant: string, on?: Db): Promise<UserRow[]> {
+  const q = on ?? orm();
+  if (!q) return [];
+  const rows = await q
+    .select({
+      u: users,
+      also: sql<{ id: string; tenant: string; role: string | null; workspaces: string[] | null; owner: boolean; at: string }[] | null>`(
+        select json_agg(json_build_object('id', m.id, 'tenant', m.tenant, 'role', m.role, 'workspaces', m.workspaces, 'owner', m.owner, 'at', m.created_at) order by m.created_at, m.tenant)
+        from ${memberships} m where m.user_id = "users"."id")`,
+    })
+    .from(users)
+    .where(sql`"users"."tenant" = ${tenant} OR EXISTS (select 1 from ${memberships} m2 where m2.user_id = "users"."id" and m2.tenant = ${tenant})`)
+    .orderBy(asc(users.createdAt), asc(users.id));
+  return rows.map(({ u: r, also }) => withJoined(fromRow(r), also));
+}
+
 type AlsoJson = { id: string; tenant: string; role: string | null; workspaces: string[] | null; owner: boolean; at: string }[] | null;
 
 /** A person's joined accounts, as the store hands them out. */

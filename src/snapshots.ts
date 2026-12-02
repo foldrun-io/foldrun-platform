@@ -310,8 +310,16 @@ export async function pinSnapshotToRun(
   id: string,
   runId: string,
   now = new Date(),
+  /** In the caller's transaction (FOL-690: a shared turn's start pins with its record and job): the same lock, taken there. */
+  on?: Db,
 ): Promise<void> {
-  await withTenantLock(tenant, async (t) => {
+  const locked = on
+    ? async (fn: (t: Db | null) => Promise<void>) => {
+        await on.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"snapshots:" + tenant}))`);
+        return fn(on);
+      }
+    : (fn: (t: Db | null) => Promise<void>) => withTenantLock(tenant, fn);
+  await locked(async (t) => {
     // Checked under the same lock as the pin: a snapshot that is gone, or
     // expired and about to be swept, is refused here — never "pinned" by an
     // update that matched nothing (Codex).
