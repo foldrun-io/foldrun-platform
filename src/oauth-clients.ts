@@ -7,7 +7,7 @@
 //
 //   data/<tenant>/oauth-clients.json    client_secret encrypted, 0600
 
-import { SITE } from "../../foldrun-core/src/network.ts";
+import { exactHost } from "../../foldrun-core/src/oauth-mcp.ts";
 import path from "node:path";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
@@ -77,7 +77,13 @@ export async function saveOAuthClient(
   /** generateKey: token_auth private_key_jwt with no key given — make one
    *  (EC P-256) and keep it; the answer's publicJwk is what the provider
    *  registers. */
-  opts: { generateKey?: boolean } = {},
+  opts: {
+    generateKey?: boolean;
+    /** Only replace a saved app for this same resource (or none): checked
+     *  inside the write, so two connects racing for one name cannot both
+     *  win (FOL-677). */
+    sameResource?: boolean;
+  } = {},
 ): Promise<{ publicJwk?: Record<string, unknown> }> {
   if (typeof name !== "string" || !CLIENT_NAME.test(name)) throw new Error(`client name "${String(name)}" — kebab-case only`);
   // Every field the checks below call a string method on, or store as text,
@@ -115,12 +121,12 @@ export async function saveOAuthClient(
   if (config.resource !== undefined && (typeof config.resource !== "string" || !isSecureUrl(config.resource) || config.resource.includes("#"))) throw new Error("resource must be an https URL with no fragment");
   // A connection made from the app is bound to the resource's host, and a
   // site is a domain name: an address that could never be bound is refused here.
-  if (config.resource !== undefined && !SITE.test(new URL(config.resource).hostname.toLowerCase())) throw new Error("resource must be on a domain name (not an IPv6 address)");
+  if (config.resource !== undefined && !exactHost(new URL(config.resource).hostname)) throw new Error("resource must be on one domain name (not an IPv6 address or a wildcard)");
   // The public half of a signing key, shown wherever the app is listed.
   const publicJwk = config.token_auth === "private_key_jwt" && config.client_assertion_key
     ? publicJwkOf(config.client_assertion_key, { ...(config.client_assertion_kid ? { kid: config.client_assertion_kid } : {}), ...(config.client_assertion_alg ? { alg: config.client_assertion_alg } : {}) }) as Record<string, unknown>
     : undefined;
-  await store.put(tenant, name, {
+  const record: OAuthClientRecord = {
     name,
     authorize_url: config.authorize_url,
     token_url: config.token_url,
@@ -150,7 +156,20 @@ export async function saveOAuthClient(
       ...(config.tls_client_passphrase ? { tls_client_passphrase: encryptValue(tenant, config.tls_client_passphrase) } : {}),
     } : {}),
     createdAt: new Date().toISOString(),
-  });
+  };
+  if (opts.sameResource) {
+    let held: string | undefined;
+    await store.update(tenant, name, (current) => {
+      if (current && (current.resource ?? "") !== (config.resource ?? "")) {
+        held = current.resource ?? "";
+        return null;
+      }
+      return record;
+    });
+    if (held !== undefined) throw Object.assign(new Error(`a saved app named ${name} is ${held ? `for ${held}` : "for another provider"} — give this one another name`), { status: 409 });
+  } else {
+    await store.put(tenant, name, record);
+  }
   return publicJwk ? { publicJwk } : {};
 }
 

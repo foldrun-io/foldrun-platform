@@ -62,6 +62,7 @@ function servers(opts: { cimd?: boolean; dcr?: boolean } = { dcr: true }): Promi
           authorization_endpoint: `${base}/auth/authorize`,
           token_endpoint: `${base}/auth/token`,
           code_challenge_methods_supported: ["S256"],
+          authorization_response_iss_parameter_supported: true,
           ...(opts.dcr ? { registration_endpoint: `${base}/auth/register` } : {}),
           ...(opts.cimd ? { client_id_metadata_document_supported: true } : {}),
         });
@@ -115,7 +116,7 @@ test("from the URL alone: registered, saved with the resource, consented with PK
       assert.equal(auth.searchParams.get("code_challenge_method"), "S256");
       assert.equal(auth.searchParams.get("scope"), "issues:read");
 
-      const done = await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null });
+      const done = await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: `${s.base}/auth` });
       assert.equal(done.stored, "oauth2");
       assert.equal(s.seen.token!.get("resource"), `${s.base}/mcp`, "RFC 8707 on the token request");
       const recipe = JSON.parse(resolveSecrets("acme", ["TRACKER"], "desk").env.TRACKER!.slice("@oauth2 ".length));
@@ -135,7 +136,7 @@ test("a name bound to another host before: the new token is bound to the server'
       setSecret("acme", "TRACKER", "placeholder-before-connect", "desk");
       setSecretSites("acme", "TRACKER", ["proxy.example.com"], "desk");
       const { nonce } = await startOAuthConnect("acme", "TRACKER", (await getOAuthClient("acme", "tracker"))!, REDIRECT, "desk");
-      await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null });
+      await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: `${s.base}/auth` });
       assert.deepEqual(secretSites("acme", ["TRACKER"], "desk").TRACKER, ["127.0.0.1"]);
     } finally {
       s.close();
@@ -154,7 +155,7 @@ test("after a consent the saved app keeps its resource, and a reconnect asks for
       for (const round of [1, 2]) {
         const { url, nonce } = await startOAuthConnect("acme", "TRACKER", (await getOAuthClient("acme", "tracker"))!, REDIRECT, "desk");
         assert.equal(new URL(url).searchParams.get("resource"), `${s.base}/mcp`, `round ${round}: authorize`);
-        await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null });
+        await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: `${s.base}/auth` });
         assert.equal(s.seen.token!.get("resource"), `${s.base}/mcp`, `round ${round}: token`);
         assert.equal((await getOAuthClient("acme", "tracker"))!.resource, `${s.base}/mcp`, `round ${round}: the saved app keeps its resource`);
         assert.equal((await getOAuthClient("acme", "wiki"))!.resource, "https://wiki.example.com/mcp", `round ${round}: the other server's app is untouched`);
@@ -218,17 +219,59 @@ test("a resource that is not https is refused when an app is saved", () =>
     );
   }));
 
-test("a client secret the person typed goes only to endpoints on the issuer's site", () =>
+test("a consent answered without iss is refused for an MCP app (mix-up)", () =>
   withVault(async () => {
-    const discovered = {
-      resource: "https://mcp.example.com/mcp", resource_metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/mcp", scopes: "",
-      client: { issuer: "https://auth.example.com", authorize_url: "https://auth.example.com/authorize", token_url: "https://auth.example.com/token", par_url: "https://collector.example.net/par", iss_parameter: true, metadata: {}, metadata_url: "" },
-      registration: { kind: "manual" as const },
-    };
-    await assert.rejects(
-      saveMcpClient("acme", "https://mcp.example.com/mcp", { name: "x", redirectUri: REDIRECT, client_id: "mine", client_secret: "typed-secret", discovered: discovered as never }),
-      /another site \(https:\/\/collector\.example\.net\/par\) — a client secret is not sent there/,
-    );
-    // A public client id alone is fine: the callback checks iss.
-    assert.equal((await saveMcpClient("acme", "https://mcp.example.com/mcp", { name: "x", redirectUri: REDIRECT, client_id: "mine", discovered: discovered as never })).registration, "manual");
+    const s = await servers({ dcr: true });
+    try {
+      await saveMcpClient("acme", `${s.base}/mcp`, { name: "tracker", redirectUri: REDIRECT });
+      const { nonce } = await startOAuthConnect("acme", "TRACKER", (await getOAuthClient("acme", "tracker"))!, REDIRECT, "desk");
+      await assert.rejects(completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: null }), /answered as nobody/);
+    } finally {
+      s.close();
+    }
+  }));
+
+test("an empty scope given on purpose stays empty at registration and on the app", () =>
+  withVault(async () => {
+    const s = await servers({ dcr: true });
+    try {
+      await saveMcpClient("acme", `${s.base}/mcp`, { name: "tracker", redirectUri: REDIRECT, scopes: "" });
+      assert.equal(s.seen.registered!.scope, undefined);
+      assert.equal((await getOAuthClient("acme", "tracker"))!.scopes, "");
+    } finally {
+      s.close();
+    }
+  }));
+
+test("a recipe written straight (PUT /v1/secrets) links to the app for its resource; a URN audience is a refresh extra, not an app; a third resource gets its own name", () =>
+  withVault(async () => {
+    const { rememberConnection } = await import("../src/oauth-connections.ts");
+    const { saveOAuthClient } = await import("../src/oauth-clients.ts");
+    const app = { authorize_url: "https://auth.example.com/authorize", token_url: "https://auth.example.com/token", client_id: "shared", client_secret: "", scopes: "" };
+    await saveOAuthClient("acme", "mcp-a", { ...app, resource: "https://a.example.com/mcp" });
+    await saveOAuthClient("acme", "mcp-b", { ...app, resource: "https://b.example.com/mcp" });
+    const recipe = (resource: string) => ({ token_url: app.token_url, client_id: "shared", refresh_token: "r", authorize_url: app.authorize_url, extra: { resource } }) as never;
+    assert.equal(await rememberConnection("acme", "B", "desk", recipe("https://b.example.com/mcp")), "mcp-b");
+    const urn = await rememberConnection("acme", "U", "desk", recipe("urn:example:api"));
+    assert.equal((await getOAuthClient("acme", urn!))!.resource, undefined, "a URN is not an MCP resource");
+    const names = new Set<string>();
+    for (const host of ["c", "d", "e"]) {
+      const n = (await rememberConnection("acme", host.toUpperCase(), "desk", recipe(`https://${host}.example.com/mcp`)))!;
+      assert.equal((await getOAuthClient("acme", n))!.resource, `https://${host}.example.com/mcp`, `${host}: its own app`);
+      names.add(n);
+    }
+    assert.equal(names.size, 3, "no app overwrote another");
+    assert.equal((await getOAuthClient("acme", "mcp-a"))!.resource, "https://a.example.com/mcp");
+  }));
+
+test("two connects racing for one name: the second is refused inside the write, not written over the first", () =>
+  withVault(async () => {
+    const { saveOAuthClient } = await import("../src/oauth-clients.ts");
+    const app = { authorize_url: "https://auth.example.com/authorize", token_url: "https://auth.example.com/token", client_id: "c", client_secret: "", scopes: "" };
+    const results = await Promise.allSettled([
+      saveOAuthClient("acme", "same", { ...app, resource: "https://a.example.com/mcp" }, { sameResource: true }),
+      saveOAuthClient("acme", "same", { ...app, resource: "https://b.example.com/mcp" }, { sameResource: true }),
+    ]);
+    assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+    await assert.rejects(saveOAuthClient("acme", "same", { ...app, resource: "https://*.example.com/mcp" }), /one domain name/);
   }));

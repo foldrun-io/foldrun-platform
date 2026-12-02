@@ -6,7 +6,7 @@
 // runs through /v1/oauth/start, the callback stores the secret bound to the
 // server's host, refresh and revocation work as for every connection.
 
-import { discoverMcpSignIn, registerMcpClient, endpointsOffIssuer, type McpSignIn } from "../../foldrun-core/src/oauth-mcp.ts";
+import { discoverMcpSignIn, registerMcpClient, type McpSignIn } from "../../foldrun-core/src/oauth-mcp.ts";
 import { pickTokenAuth, isSecureUrl } from "../../foldrun-core/src/oauth-discovery.ts";
 import { fetchPublic } from "./ssrf.ts";
 import { saveOAuthClient, getOAuthClient } from "./oauth-clients.ts";
@@ -48,8 +48,10 @@ export async function saveMcpClient(
     name?: string;
     redirectUri: string;
     metadataDocument?: string;
+    /** A public client the person registered by hand (no secret: a
+     *  confidential app is saved by hand with its own URLs, never paired
+     *  with endpoints an MCP server chose). */
     client_id?: string;
-    client_secret?: string;
     scopes?: string;
     /** Tests: another way to the network than the SSRF guard. */
     fetch?: typeof fetcher;
@@ -66,20 +68,14 @@ export async function saveMcpClient(
   if (existing && existing.resource !== found.resource) {
     throw new Error(`a saved app named ${name} is ${existing.resource ? `for ${existing.resource}` : "for another provider"} — give this one another name`);
   }
-  // One set of scopes, asked for at registration and at consent alike.
-  const scopes = opts.scopes?.trim() || found.scopes;
-  // A secret the person typed is the app's: it may go only to endpoints on
-  // the issuer's own site, whatever the server's document claims.
-  if (opts.client_id?.trim() && opts.client_secret) {
-    const off = endpointsOffIssuer(found.client, found.registration.kind === "dynamic" ? [found.registration.registration_endpoint] : []);
-    if (off.length) throw new Error(`${found.client.issuer} names endpoints on another site (${off.join(", ")}) — a client secret is not sent there; save the app by hand with its own URLs`);
-  }
+  // One set of scopes, asked for at registration and at consent alike; an
+  // empty one given on purpose stays empty.
+  const scopes = opts.scopes !== undefined ? opts.scopes.trim() : found.scopes;
   let clientId: string;
   let clientSecret = "";
   let registration: McpClientSaved["registration"];
   if (opts.client_id?.trim()) {
     clientId = opts.client_id.trim();
-    clientSecret = opts.client_secret ?? "";
     registration = "manual";
   } else if (found.registration.kind === "metadata-document" && opts.metadataDocument && new URL(opts.metadataDocument).protocol === "https:") {
     // The server reads foldrun's document from this URL: it must be one the
@@ -109,10 +105,10 @@ export async function saveMcpClient(
     resource: found.resource,
     ...(found.client.revocation_url ? { revocation_url: found.client.revocation_url } : {}),
     ...(found.client.par_url ? { par_url: found.client.par_url } : {}),
-    // A secret the server insisted on is sent the way it takes one.
+    // A secret the server's registration insisted on is sent the way it takes one.
     ...(clientSecret ? pickTokenAuth(found.client.metadata.token_endpoint_auth_methods_supported, { hasSecret: true }) : {}),
   };
-  await saveOAuthClient(tenant, name, config);
+  await saveOAuthClient(tenant, name, config, { sameResource: true });
   return {
     name,
     resource: found.resource,

@@ -13,6 +13,8 @@
 // the refresh token runs out if the provider said (LinkedIn does, ~365 days).
 
 import path from "node:path";
+import crypto from "node:crypto";
+import { exactHost } from "../../foldrun-core/src/oauth-mcp.ts";
 import { accountDir, listWorkspaces } from "../../foldrun-core/src/store.ts";
 import { listSecrets, getSecret, isOAuth2Value, type OAuth2Config } from "../../foldrun-core/src/secrets.ts";
 import type { TokenAuth } from "../../foldrun-core/src/oauth-token.ts";
@@ -107,6 +109,20 @@ export interface ConnectInput {
   resource?: string;
 }
 
+/** The MCP resource a connection's app is for: `resource`, else a recipe's
+ *  `extra.resource` — but only an https URL on one exact host. Any other
+ *  audience (a URN a provider wants) is a refresh extra, not an app. */
+function mcpResourceOf(input: ConnectInput & { extra?: Record<string, string> }): string | undefined {
+  const r = input.resource ?? input.extra?.resource;
+  if (typeof r !== "string") return undefined;
+  try {
+    const u = new URL(r);
+    return u.protocol === "https:" && !u.hash && exactHost(u.hostname) ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A secret was just connected (consent callback, CLI, or a PUT with an oauth2
  * recipe): keep its client as a saved one — reusing an identical saved client
@@ -129,6 +145,9 @@ export async function rememberConnection(
     keepSavedClients?: boolean;
   } = {},
 ): Promise<string | null> {
+  // A recipe carries its resource in extra (PUT /v1/secrets, the lift
+  // below); it names an MCP app only when it is an https URL on one host.
+  input = { ...input, resource: mcpResourceOf(input) };
   const provider = providerOf(input.token_url);
   const preset = provider ? OAUTH_PRESETS[provider] : undefined;
   const authorize = input.authorize_url ?? preset?.authorize_url;
@@ -143,8 +162,11 @@ export async function rememberConnection(
     // (a metadata document): the resource tells their apps apart.
     const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""));
     const base = provider ?? (new URL(input.token_url).hostname.split(".").slice(-2, -1)[0] ?? "oauth").toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    client = same?.name
-      ?? (saved.some((c) => c.name === base) ? `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}` : base);
+    // A name not taken yet: the base, then the client id, then (apps for
+    // different resources sharing both) a hash of the resource.
+    const byId = `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}`;
+    const byResource = `${byId}-${crypto.createHash("sha256").update(input.resource ?? "").digest("hex").slice(0, 6)}`;
+    client = same?.name ?? [base, byId, byResource].find((n) => !saved.some((c) => c.name === n)) ?? byResource;
     await saveOAuthClient(tenant, client, {
       authorize_url: authorize,
       token_url: input.token_url,
@@ -235,7 +257,7 @@ export async function migrateConnections(tenant: string): Promise<number> {
     // stays unlinked: its secret's config (its own app, its own consent
     // page) is not the account's to save (Codex, 30 Oct 2026).
     if (existing?.linkOnly) {
-      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (cfg.extra?.resource ?? ""))?.name ?? null;
+      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (mcpResourceOf(cfg) ?? ""))?.name ?? null;
       if (linked !== existing.client) {
         await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client: linked });
         moved++;
@@ -244,8 +266,7 @@ export async function migrateConnections(tenant: string): Promise<number> {
     }
     // Nothing to lift: an unknown provider with no authorize URL stays as it is.
     if (existing && !existing.client && !providerOf(cfg.token_url)) continue;
-    const resource = cfg.extra?.resource;
-    const client = await rememberConnection(tenant, s.name, s.workspace, resource ? { ...cfg, resource } : cfg, { connectedAt: s.updatedAt });
+    const client = await rememberConnection(tenant, s.name, s.workspace, cfg, { connectedAt: s.updatedAt });
     if (existing) {
       // Keep what the old record knew about health; only the client is new.
       await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client });
