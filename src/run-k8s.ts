@@ -23,6 +23,7 @@ import { startTicker } from "./start-ticker.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { askAllowanceSec } from "../../foldrun-core/src/operator.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
 import { refusedLine, keptLine, type RefusedPath } from "../../foldrun-core/src/copy-back.ts";
 import fs from "node:fs";
@@ -72,6 +73,15 @@ import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, to
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
 
 /** On a test run's pod; the label the run namespace's deny-world policy selects on. */
+
+/** A deadline outside the step (the pod's activeDeadlineSeconds, the
+ *  worker's backstop): its `timeout:`, room for every question it may ask
+ *  a person to wait in full (FOL-654: those waits stop the step's own clock),
+ *  and `marginSec`. No `timeout:`, no deadline. */
+export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number } | null }, marginSec: number): number | undefined {
+  return input.timeoutSec ? input.timeoutSec + askAllowanceSec(input.ask) + marginSec : undefined;
+}
+
 export const TEST_LABEL = "foldrun.io/test";
 import { isPlatformPath, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
@@ -1942,7 +1952,7 @@ async function runStepInK8sOnce(
       ensureSearch: hooks.ensureSearch,
       ensureBrowser: hooks.ensureBrowser,
       ...(hooks.ensureBrowse ? { ensureBrowse: hooks.ensureBrowse } : {}),
-      ...(args.input.timeoutSec ? { deadlineSec: args.input.timeoutSec + 180 } : {}),
+      ...(args.input.timeoutSec ? { deadlineSec: stepDeadlineSec(args.input, 180)! } : {}),
     });
     if (services.env[BROWSE_SERVICE_ENV] && args.tenant) browseLease = { token: leaseTokenOf(services.env.FOLDRUN_EGRESS)!, tenant: args.tenant };
     if (services.failed) {
@@ -2055,7 +2065,9 @@ async function runStepInK8sOnce(
     // The pod's own deadline mirrors the in-process backstop (below), plus a
     // small margin so the watch loop is normally the one to act — the pod
     // deadline is the fallback for when the platform is not there to.
-    const deadlineSec = args.input.timeoutSec ? args.input.timeoutSec + 180 : undefined;
+    // A wait for a person's answer does not count against timeout: (FOL-654),
+    // so both deadlines also leave room for every question the step may ask.
+    const deadlineSec = stepDeadlineSec(args.input, 180);
     if (chosen.pod) args.emit("info", "image: slim — browses through the account's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
     else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
     else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
@@ -2267,7 +2279,8 @@ async function runStepInK8sOnce(
       // No `timeout:` on the step means no backstop: the step runs until it
       // finishes. There used to be a silent 15-minute default here, and it
       // killed an enricher that was doing exactly what it was asked.
-      const backstopMs = args.input.timeoutSec ? (args.input.timeoutSec + 120) * 1000 : null;
+      const backstopSec = stepDeadlineSec(args.input, 120);
+      const backstopMs = backstopSec ? backstopSec * 1000 : null;
       const finish = (value: ContainerStepOutcome) => {
         if (settled) return;
         settled = true;

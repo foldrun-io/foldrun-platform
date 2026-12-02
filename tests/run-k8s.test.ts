@@ -2070,3 +2070,11 @@ test("FOL-46 browser: a stop raised while the browser is still pending → stopp
     stub.done();
   }
 });
+
+test("a step that may ask a person gets deadlines with room for every wait (FOL-654)", async () => {
+  const { stepDeadlineSec } = await import("../src/run-k8s.ts");
+  const { ASK_PER_STEP } = await import("../../foldrun-core/src/operator.ts");
+  assert.equal(stepDeadlineSec({}, 180), undefined, "no timeout, no deadline");
+  assert.equal(stepDeadlineSec({ timeoutSec: 3600 }, 180), 3780);
+  assert.equal(stepDeadlineSec({ timeoutSec: 3600, ask: { timeoutSec: 1800 } }, 120), 3600 + 1800 * ASK_PER_STEP + 120);
+});
