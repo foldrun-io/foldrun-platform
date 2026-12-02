@@ -62,3 +62,17 @@ test("default policy (no private egress): a bound request to this machine's own 
     if (prev !== undefined) process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = prev;
   }
 });
+
+test("a public address on this machine's interface is refused for a bound request, never for an unbound one's guard choice (Codex r3)", () => {
+  const real = os.networkInterfaces;
+  (os as { networkInterfaces: typeof os.networkInterfaces }).networkInterfaces = () => ({ eth9: [{ address: "8.8.4.4", netmask: "255.255.255.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "8.8.4.4/24" }] });
+  const prev = process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  delete process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  try {
+    assert.equal(isOwnAddress("8.8.4.4"), true);
+    assert.throws(() => upgradePublic("https://8.8.4.4:47123/ws", { headers: {}, bound: true }), PrivateAddressError);
+  } finally {
+    (os as { networkInterfaces: typeof os.networkInterfaces }).networkInterfaces = real;
+    if (prev !== undefined) process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = prev;
+  }
+});
