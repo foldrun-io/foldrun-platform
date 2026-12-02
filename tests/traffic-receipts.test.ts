@@ -140,3 +140,38 @@ test("on Redis: advance only, writers add, exempt apart, kept with an expiry", {
   assert.deepEqual(out[6], { rxBytes: 3e12 + 50, txBytes: 35, exemptRxBytes: 7, exemptTxBytes: 1 }, "large counters survive the script's number handling");
   assert.ok(out[7] > 13 * 86_400, `kept with an expiry: ${out[7]}`);
 });
+
+test("a tunnel still open at release is closed by it, and its bytes are in the read right after", async () => {
+  resetReceiptsForTest();
+  const echo = net.createServer((s) => s.pipe(s));
+  await new Promise<void>((r) => echo.listen(0, "127.0.0.1", r));
+  const echoPort = (echo.address() as net.AddressInfo).port;
+  const proxy = await startEgressProxy(0);
+  process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
+  try {
+    const meter = "aa11bb22-3333-4444-5555-666677778888";
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-open", grant: { secrets: {}, network: { level: "trusted", hosts: ["localhost"] } }, step: 0, meter } as never))!;
+    const sock = await new Promise<net.Socket>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: proxy.port, method: "CONNECT", path: `localhost:${echoPort}`, headers: { "proxy-authorization": `Basic ${Buffer.from(`foldrun:${new URL(lease.proxy!).password}`).toString("base64")}` } });
+      req.on("connect", (_res, s) => resolve(s));
+      req.on("error", reject);
+      req.end();
+    });
+    await new Promise<void>((resolve) => {
+      let got = 0;
+      sock.on("data", (d) => {
+        got += d.length;
+        if (got >= 400) resolve();
+      });
+      sock.write(Buffer.alloc(400, 3));
+    });
+    await lease.release();
+    const r = await lease.traffic!();
+    assert.deepEqual([r?.rxBytes, r?.txBytes], [400, 400], "the echo's 400 bytes each way, counted at release, not at the next sweep");
+    sock.destroy();
+  } finally {
+    await stopEgressProxy();
+    delete process.env.FOLDRUN_EGRESS_URL;
+    echo.close();
+  }
+});

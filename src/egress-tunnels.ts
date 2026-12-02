@@ -13,9 +13,13 @@
 import type net from "node:net";
 
 const open = new Map<string, Set<net.Socket>>();
+/** What a connection does before it is closed by its lease's release: its
+ *  traffic meter sends its last checkpoint now, not ticks later. */
+const finishers = new WeakMap<net.Socket, () => void>();
 
 /** Hold `socket` under the lease `token` until it closes. */
-export function trackTunnel(token: string, socket: net.Socket): void {
+export function trackTunnel(token: string, socket: net.Socket, finish?: () => void): void {
+  if (finish) finishers.set(socket, finish);
   let set = open.get(token);
   if (!set) open.set(token, (set = new Set()));
   set.add(socket);
@@ -57,6 +61,24 @@ export async function closeEndedTunnels(alive: (token: string) => Promise<boolea
     open.delete(token);
   }
   return closed;
+}
+
+/** Close this replica's connections under `token` now: its lease was
+ *  released here, so their last bytes reach the receipt before the runner
+ *  reads it (traffic-receipts.ts), not at the next sweep. */
+export function closeTunnelsOf(token: string): number {
+  const set = open.get(token);
+  if (!set) return 0;
+  for (const s of [...set]) {
+    try {
+      finishers.get(s)?.();
+    } catch {
+      // a meter that cannot finish does not keep the connection open
+    }
+    s.destroy();
+  }
+  open.delete(token);
+  return set.size;
 }
 
 /** Close every tracked connection: the proxy is stopping, or its drain ran

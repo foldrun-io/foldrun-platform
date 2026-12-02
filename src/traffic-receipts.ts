@@ -62,7 +62,28 @@ redis.call('HINCRBY', KEYS[1], ARGV[5] .. ':tx', dtx)
 redis.call('EXPIRE', KEYS[1], ARGV[6])
 return 1`;
 
-const memory = new Map<string, { writers: Map<string, { seq: number; rx: number; tx: number }>; totals: Receipt }>();
+const memory = new Map<string, { writers: Map<string, { seq: number; rx: number; tx: number }>; totals: Receipt; at: number }>();
+let pruned = Date.now();
+/** The memory store keeps receipts as long as Redis would, and no longer. */
+function pruneMemory(now: number): void {
+  if (now - pruned < 60_000) return;
+  pruned = now;
+  for (const [k, rec] of memory) if (now - rec.at > RETAIN_SEC * 1000) memory.delete(k);
+}
+
+/** Checkpoints this replica has sent and not yet seen land, by receipt: a
+ *  read on this replica waits for them (bounded), so a relay closed just
+ *  before is in the figure. */
+const pending = new Map<string, Set<Promise<unknown>>>();
+function track(k: string, p: Promise<unknown>): void {
+  let set = pending.get(k);
+  if (!set) pending.set(k, (set = new Set()));
+  set.add(p);
+  void p.finally(() => {
+    set!.delete(p);
+    if (!set!.size) pending.delete(k);
+  }).catch(() => undefined);
+}
 
 /** Apply one writer's cumulative checkpoint. True when it advanced. */
 export async function checkpoint(key: ReceiptKey, writer: string, seq: number, rx: number, tx: number, leg: Leg): Promise<boolean> {
@@ -72,7 +93,10 @@ export async function checkpoint(key: ReceiptKey, writer: string, seq: number, r
     return Number(await cache()!.eval(CHECKPOINT, 1, rk(key), writer, String(seq), String(rx), String(tx), leg, String(RETAIN_SEC))) === 1;
   }
   const k = rk(key);
-  const rec = memory.get(k) ?? { writers: new Map(), totals: { rxBytes: 0, txBytes: 0, exemptRxBytes: 0, exemptTxBytes: 0 } };
+  const now = Date.now();
+  pruneMemory(now);
+  const rec = memory.get(k) ?? { writers: new Map(), totals: { rxBytes: 0, txBytes: 0, exemptRxBytes: 0, exemptTxBytes: 0 }, at: now };
+  rec.at = now;
   memory.set(k, rec);
   const last = rec.writers.get(writer) ?? { seq: 0, rx: 0, tx: 0 };
   if (seq <= last.seq) return false;
@@ -91,12 +115,15 @@ export async function checkpoint(key: ReceiptKey, writer: string, seq: number, r
 
 /** What the step's relays have checkpointed so far, every lease together.
  *  Null where there is no receipt (the proxy saw nothing, or it expired). */
-export async function readReceipt(key: ReceiptKey): Promise<Receipt | null> {
+export async function readReceipt(key: ReceiptKey, waitMs = 2_000): Promise<Receipt | null> {
+  const waiting = pending.get(rk(key));
+  if (waiting?.size) await Promise.race([Promise.allSettled([...waiting]), new Promise((r) => setTimeout(r, waitMs).unref?.())]);
   if (cacheEnabled()) {
-    const h = await cache()!.hgetall(rk(key));
-    if (!h || !Object.keys(h).length) return null;
-    const n = (f: string) => Number(h[f] ?? 0) || 0;
-    return { rxBytes: n("billable:rx"), txBytes: n("billable:tx"), exemptRxBytes: n("exempt:rx"), exemptTxBytes: n("exempt:tx") };
+    // The four totals only: the writers' checkpoints grow with the tunnels.
+    const [brx, btx, erx, etx] = await cache()!.hmget(rk(key), "billable:rx", "billable:tx", "exempt:rx", "exempt:tx");
+    if (brx == null && btx == null && erx == null && etx == null) return null;
+    const n = (v: string | null) => Number(v ?? 0) || 0;
+    return { rxBytes: n(brx), txBytes: n(btx), exemptRxBytes: n(erx), exemptTxBytes: n(etx) };
   }
   const rec = memory.get(rk(key));
   return rec ? { ...rec.totals } : null;
@@ -150,14 +177,21 @@ export class RelayMeter {
     this.closed = true;
   }
 
-  private flush(): void {
+  private flush(attempt = 0): void {
     this.seq += 1;
     this.sent = { ...this.last };
     this.at = Date.now();
     const { seq, sent } = this;
-    void checkpoint(this.key, this.writer, seq, sent.rx, sent.tx, this.leg).catch((err) =>
-      console.error(`[egress] traffic receipt ${this.key.tenant}/${this.key.runId}#${this.key.meter}: ${err instanceof Error ? err.message : err}`),
-    );
+    const p = checkpoint(this.key, this.writer, seq, sent.rx, sent.tx, this.leg).catch((err) => {
+      console.error(`[egress] traffic receipt ${this.key.tenant}/${this.key.runId}#${this.key.meter}: ${err instanceof Error ? err.message : err}`);
+      // Not landed: send again, cumulative and with a newer sequence, so the
+      // bytes are not lost to one failed write, even after close (Codex).
+      if (attempt < 5) {
+        const t = setTimeout(() => this.flush(attempt + 1), 500 * 2 ** attempt);
+        t.unref?.();
+      }
+    });
+    track(rk(this.key), p);
   }
 }
 

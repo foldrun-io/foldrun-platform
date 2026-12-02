@@ -105,7 +105,7 @@ import {
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
 import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
-import { closeAllTunnels, closeEndedTunnels, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
+import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
@@ -1432,6 +1432,11 @@ export const egressHooks: EgressHooks = {
       },
       release: async () => {
         reported.delete(token);
+        // Tunnels this process holds under the lease close now, so their last
+        // checkpoints are sent before the runner reads the receipt. A proxy
+        // replica elsewhere closes its own at its next sweep: settlement
+        // (traffic plan, step 2) covers that.
+        closeTunnelsOf(token);
         await forgetSecond(lease.key);
         // FOL-145: the step is over, so is every vendor door credential minted
         // under it — the door closes their tunnels within a second.
@@ -4620,10 +4625,19 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   let meter: RelayMeter | null = null;
   upstream.on("connect", () => {
     opened = true;
-    if (receipt) meter = new RelayMeter(receipt, "billable", () => ({ rx: upstream.bytesRead, tx: upstream.bytesWritten }));
+    // Sent: what left for the site, not what waits in the socket's buffer
+    // (Codex: a tunnel reset before it drains would count bytes never sent).
+    const counts = () => ({ rx: upstream.bytesRead, tx: Math.max(0, upstream.bytesWritten - upstream.writableLength) });
+    if (receipt) {
+      const m = (meter = new RelayMeter(receipt, "billable", counts));
+      // On bytes too, not only the clock: a fast transfer checkpoints every
+      // CHECKPOINT_BYTES, so a proxy that dies loses at most that (Codex).
+      upstream.on("data", () => m.update(counts()));
+      socket.on("data", () => m.update(counts()));
+    }
     // Held under its lease: a tunnel is checked when it opens, and must not
     // outlive the step it was opened for (egress-tunnels.ts).
-    trackTunnel(lease.token, socket);
+    trackTunnel(lease.token, socket, () => meter?.close(counts()));
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) upstream.write(head);
     upstream.pipe(socket);
@@ -4641,7 +4655,7 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   socket.on("close", () => upstream.destroy());
   upstream.on("close", () => {
     socket.destroy();
-    meter?.close({ rx: upstream.bytesRead, tx: upstream.bytesWritten });
+    meter?.close({ rx: upstream.bytesRead, tx: Math.max(0, upstream.bytesWritten - upstream.writableLength) });
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }
