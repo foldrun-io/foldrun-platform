@@ -20,7 +20,8 @@ import type { TriggerEvent } from "../../foldrun-core/src/trigger-log.ts";
 import type { FileRecord } from "../../foldrun-core/src/storage.ts";
 import { pgSync, pgSyncOne, RecordsTimeout, StaleFence, timeoutDefault, type Stmt, type Fenced } from "./pg-sync.ts";
 import { withFencedLock } from "./fenced-lock.ts";
-import { databaseEnabled, connectionConfig, guardPool } from "./db.ts";
+import { databaseEnabled, connectionConfig, guardPool, type Db } from "./db.ts";
+import { sql } from "drizzle-orm";
 import { Pool } from "pg";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { routeOf, routeForLifecycle, anyInDatabase } from "./records-routing.ts";
@@ -247,6 +248,23 @@ const RUN_UPSERT = `WITH up AS (
 const runValues = (tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean) => [
   tenant, workspace, run.id, run.flow ?? null, run.status, live, run.startedAt, run.finishedAt ?? null, JSON.stringify(summary), JSON.stringify(run),
 ];
+
+/**
+ * A run's FIRST record, written in the caller's transaction (FOL-690): one
+ * transaction makes a shared-agent turn's record, its job, its hold and its
+ * pin together, so either all exist or none. Insert only: a record already
+ * under the id throws (nothing is overwritten). Announced at commit, as every
+ * run write is.
+ */
+export async function runInsertOn(t: Db, tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean): Promise<void> {
+  const r = await t.execute(sql`WITH up AS (
+         INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, finished_at, summary, record, updated_at)
+         VALUES (${tenant}, ${workspace}, ${run.id}, ${run.flow ?? null}, ${run.status}, ${live}, ${run.startedAt}, ${run.finishedAt ?? null}, ${JSON.stringify(summary)}::jsonb, ${JSON.stringify(run)}::jsonb, clock_timestamp())
+         ON CONFLICT (tenant, workspace, run_id) DO NOTHING
+         RETURNING tenant, workspace, run_id)
+       SELECT pg_notify(${RUN_CHANNEL}, md5(up.tenant || '/' || up.workspace || '/' || up.run_id)) FROM up`);
+  if (r.rows.length !== 1) throw new Error(`a run ${run.id} is already recorded in ${workspace}`);
+}
 
 const DOC_UPSERT = `INSERT INTO workspace_docs (tenant, workspace, kind, key, data) VALUES ($1, $2, $3, $4, $5::jsonb)
   ON CONFLICT (tenant, workspace, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`;

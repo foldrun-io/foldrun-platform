@@ -24,12 +24,20 @@ if (!url) {
   before(async () => {
     const { migrate } = await import("../src/db.ts");
     await migrate();
+    // A shared turn's run is written in the database with its job (FOL-690, Codex r2): the records are there.
+    const { registerPlatform } = await import("../../foldrun-core/src/platform.ts");
+    const { pgRecords } = await import("../src/records-pg.ts");
+    registerPlatform({ records: pgRecords({ routed: false }) });
   });
   after(async () => {
     const { deleteTenantSessionMessages } = await import("../src/session-messages.ts");
     await deleteTenantSessionMessages(T);
     const { db } = await import("../src/db.ts");
     await db()?.query(`DELETE FROM users WHERE tenant=$1`, [T]);
+    await db()?.query(`DELETE FROM queue WHERE tenant=$1`, [T]);
+    await db()?.query(`DELETE FROM run_records WHERE tenant=$1`, [T]);
+    const { setSharedStartFaultForTests } = await import("../src/queue.ts");
+    setSharedStartFaultForTests(null);
     await db()?.end();
   });
   const sa = () => import("../src/shared-agent.ts");
@@ -341,7 +349,7 @@ if (!url) {
     assert.equal(s.busy, null);
   });
 
-  test("a start whose claim moved while it waited on the agent row writes no job; its record ends failed, the new holder untouched (Codex r1)", async () => {
+  test("a start whose claim moved while it waited on the agent row writes nothing: no record, no job; the new holder untouched (Codex r1, r2)", async () => {
     const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
     const { readRun } = await import("../../foldrun-core/src/store.ts");
     const W = "fence-claim";
@@ -358,7 +366,7 @@ if (!url) {
     const out = await going;
     assert.equal(out.ok, false);
     assert.equal(await jobOf(a.turn.runId!), false, "no queue job");
-    assert.equal(readRun(T, W, a.turn.runId!)?.status, "failed", "the record made before the fence is ended");
+    assert.equal(readRun(T, W, a.turn.runId!), null, "no record: it is written in the transaction the claim check refused");
     const s = await readSharedAgent(T, W);
     assert.equal(s.busy?.runId, "other-run", "the new holder is untouched");
   });
@@ -444,6 +452,181 @@ if (!url) {
     const s = await readSharedAgent(T, W);
     assert.equal(s.busy?.runId, a.turn.runId);
     assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "running");
+  });
+
+  /** A gate a start's fault hook waits on at one point: `reached` resolves when the start is there, `open()` lets it on. */
+  const pauseAt = async (point: string) => {
+    const { setSharedStartFaultForTests } = await import("../src/queue.ts");
+    let open!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const there = new Promise<void>((r) => (reached = r));
+    setSharedStartFaultForTests(async (at) => {
+      if (at !== point) return;
+      reached();
+      await gate;
+    });
+    return { reached: there, open: () => open(), done: () => setSharedStartFaultForTests(null) };
+  };
+  const recordOf = async (W: string, runId: string) => {
+    const { db } = await import("../src/db.ts");
+    return (await db()!.query(`SELECT 1 FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [T, W, runId])).rows.length > 0;
+  };
+  const holdOf = async (runId: string) => {
+    const { db } = await import("../src/db.ts");
+    return (await db()!.query(`SELECT count(*)::int AS n FROM reservations WHERE run_id=$1`, [runId])).rows[0].n as number;
+  };
+
+  test("a starter that dies at any point before COMMIT leaves nothing: no record, no job, no hold; recovery lines up nothing; the agent is freed only after the orphan time (Codex r2)", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, SHARED_ORPHAN_MS, SHARED_AGENT_NAME } = await sa();
+    const { enqueueSharedRun, setSharedStartFaultForTests, recoverQueue } = await import("../src/queue.ts");
+    const { sharedRunContext } = await import("../../foldrun-core/src/conversation.ts");
+    const { saveSnapshot } = await import("../src/snapshots.ts");
+    const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
+    for (const point of ["claim", "record", "hold", "pin", "job", "commit"]) {
+      const W = `die-${point}`;
+      await people("ana");
+      await coderProject(W);
+      const a = await reserveSharedTurn(T, W, { author: "ana", prompt: `p ${point}`, runId: `die-${point}-${T}` });
+      const snapshot = (await saveSnapshot(T, W, packSnapshot([]).archive)).snapshotId;
+      setSharedStartFaultForTests((at) => {
+        if (at === point) throw new Error(`the starter died at ${point}`);
+      });
+      // The start as the starter runs it, without its catch: a process that died there runs no clean-up.
+      const fence = (await import("../src/shared-agent.ts")).fenceForTests;
+      const s = { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: `p ${point}`, snapshot, revision: 0 };
+      await assert.rejects(
+        () => enqueueSharedRun(T, W, { agent: SHARED_AGENT_NAME, instruction: "x", group: 1, optional: false }, `adhoc:${SHARED_AGENT_NAME}`, "ana@example.com", { id: s.runId, snapshot, conversation: { context: sharedRunContext(W), input: { text: s.prompt } }, payer: "ana", within: (t) => fence(t, T, W, s) }),
+        new RegExp(`died at ${point}`),
+      );
+      setSharedStartFaultForTests(null);
+      assert.equal(await recordOf(W, s.runId), false, `${point}: no record`);
+      assert.equal(await jobOf(s.runId), false, `${point}: no job`);
+      assert.equal(await holdOf(s.runId), 0, `${point}: nothing held for it`);
+      const recovered = await recoverQueue();
+      assert.ok(!recovered.requeued.includes(s.runId), `${point}: recovery lines nothing up`);
+      const none = finisher(new Map(), new Set(["ana"]));
+      await finishSharedTurns(T, W, none);
+      assert.equal((await readSharedAgent(T, W)).busy?.runId, s.runId, `${point}: the claim stays before the orphan time`);
+      await finishSharedTurns(T, W, none, Date.now() + SHARED_ORPHAN_MS + 1000);
+      const after = await readSharedAgent(T, W);
+      assert.equal(after.busy, null, `${point}: freed after it`);
+      assert.equal(after.turns.find((t) => t.id === a.turn.id)!.status, "failed");
+    }
+  });
+
+  test("a COMMIT whose answer is lost after the job exists: the turn stays running and keeps the agent, past the orphan time too (Codex r2)", async () => {
+    const { reserveSharedTurn, startSharedRun, finishSharedTurns, readSharedAgent, SHARED_ORPHAN_MS } = await sa();
+    const { setSharedStartFaultForTests } = await import("../src/queue.ts");
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const W = "ack-lost";
+    await people("ana");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `al-${T}` });
+    // Committed, and the answer never comes back (simulated: the throw right after the commit is read as a lost answer).
+    setSharedStartFaultForTests((at) => {
+      if (at === "acknowledged") throw new Error("Connection terminated unexpectedly");
+    });
+    try {
+      const out = await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+      assert.equal(out.ok, true, "an unknown outcome is not a failure");
+    } finally {
+      setSharedStartFaultForTests(null);
+    }
+    assert.equal(await jobOf(a.turn.runId!), true);
+    assert.equal((await readSharedAgent(T, W)).busy?.runId, a.turn.runId);
+    // A finisher past the orphan time, with the run still queued: the record exists, so the turn is running.
+    const real = { run: (id: string) => { const r = readRun(T, W, id); return r ? { status: r.status, answer: null, stopped: false } : null; } };
+    await finishSharedTurns(T, W, { ...finisher(new Map(), new Set(["ana"])), ...real }, Date.now() + SHARED_ORPHAN_MS + 1000);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.runId, a.turn.runId);
+    assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "running");
+  });
+
+  test("a finisher that read 'no run' before a start committed it does not free the agent: the orphan rule reads again under the row lock (Codex r2)", async () => {
+    const { reserveSharedTurn, startSharedRun, finishSharedTurns, readSharedAgent, SHARED_ORPHAN_MS } = await sa();
+    const { db } = await import("../src/db.ts");
+    const W = "orphan-race";
+    await people("ana");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `or-${T}` });
+    await db()!.query(`UPDATE shared_agents SET busy_since = now() - interval '11 minutes' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    // B stalls inside its transaction after the claim check, holding the agent row, its record written, not committed.
+    const gate = await pauseAt("job");
+    const b = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await gate.reached;
+    // A reads "no run" (its finisher's look sees nothing) and waits on the row.
+    const aDone = finishSharedTurns(T, W, finisher(new Map(), new Set(["ana"])), Date.now() + SHARED_ORPHAN_MS);
+    await new Promise((r) => setTimeout(r, 300));
+    gate.open();
+    assert.equal((await b).ok, true);
+    gate.done();
+    await aDone;
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.runId, a.turn.runId, "B's turn keeps the agent");
+    assert.equal(s.turns.find((t) => t.id === a.turn.id)!.status, "running");
+    assert.equal(await jobOf(a.turn.runId!), true);
+  });
+
+  test("a demotion cannot commit inside the start: it waits for the start's commit, which then stands (Codex r2)", async () => {
+    const { reserveSharedTurn, startSharedRun } = await sa();
+    const { db } = await import("../src/db.ts");
+    const { PEOPLE_LOCK } = await import("../src/users-db.ts");
+    const W = "demote-inside";
+    await people("ana", "dee");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "dee", prompt: "p", runId: `di-${T}` });
+    // The start stalls after its role read (dee still an editor), before its commit.
+    const gate = await pauseAt("record");
+    const going = startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "dee", authorName: "dee@example.com", prompt: "p", snapshot: null, revision: 0 });
+    await gate.reached;
+    // A demotion, as users.ts makes one: under the people lock.
+    let demoted = false;
+    const demotion = (async () => {
+      const c = await db()!.connect();
+      try {
+        await c.query("BEGIN");
+        await c.query(`SELECT pg_advisory_xact_lock($1)`, [PEOPLE_LOCK]);
+        await c.query(`UPDATE users SET role='viewer' WHERE id='dee'`);
+        await c.query("COMMIT");
+        demoted = true;
+      } finally {
+        c.release();
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 400));
+    const waited = !demoted;
+    gate.open();
+    assert.ok(waited, "the demotion waits while the start that read the role is open");
+    assert.equal((await going).ok, true, "the start read an editor and commits as one");
+    gate.done();
+    await demotion;
+    assert.equal(demoted, true);
+  });
+
+  test("a start refused in a project deleted and made again under the name leaves the old prompt nowhere in the new project (Codex r2)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { deleteWorkspaceSessionMessages } = await import("../src/session-messages.ts");
+    const { listRunSummaries, readRun } = await import("../../foldrun-core/src/store.ts");
+    const W = "remade";
+    await people("ana", "ben");
+    await coderProject(W);
+    const old = await reserveSharedTurn(T, W, { author: "ana", prompt: "the old project's secret plan", runId: `rm-old-${T}` });
+    // The old starter stalls in its transaction before the claim check.
+    const gate = await pauseAt("claim");
+    const going = startSharedRun(T, W, { turn: old.turn.id, runId: old.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "the old project's secret plan", snapshot: null, revision: 0 });
+    await gate.reached;
+    // The project goes, and a new one of the name gets its own turn.
+    await deleteWorkspaceSessionMessages(T, W);
+    await coderProject(W);
+    const fresh = await reserveSharedTurn(T, W, { author: "ben", prompt: "new work", runId: `rm-new-${T}` });
+    gate.open();
+    assert.equal((await going).ok, false);
+    gate.done();
+    assert.equal(readRun(T, W, old.turn.runId!), null, "no record of the old start");
+    assert.ok(!JSON.stringify(listRunSummaries(T, W)).includes("secret plan"));
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, fresh.turn.id, "the new project's turn is untouched");
   });
 
   test("a completed turn that changed the code makes the next revision, once, however many finish it", async () => {

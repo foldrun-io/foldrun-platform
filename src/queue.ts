@@ -21,7 +21,8 @@
 // The timestamp prefix makes a plain directory listing FIFO. The tenant in
 // the name is cosmetic — the job body is authoritative.
 
-import { workspaceOnFiles } from "./records-pg.ts";
+import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
+import { records } from "../../foldrun-core/src/records.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { assertAccountActive, assertNotPaused, adminState, pauseOf } from "./admin.ts";
 import { noteNewHosts } from "./host-watch.ts";
@@ -49,12 +50,13 @@ import {
   runUpdatedMs,
   writeRun,
   writeRunAsync,
+  summarizeRun,
   type FlowStep,
   type RunRecord,
   isSplicedRecord,
 } from "../../foldrun-core/src/store.ts";
 import {
-  loadFlow, createFlowRun, newRunId, driveRun, drivingRuns } from "../../foldrun-core/src/runner.ts";
+  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
 import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { redriveUnsettled, settleRun } from "./settle.ts";
@@ -66,7 +68,7 @@ import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
 import { accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
-import { bindReservation, dropReservation, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
+import { bindReservation, bindReservationOn, dropReservation, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
 import { dispatchRefusal, type BillingRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
@@ -216,7 +218,7 @@ function pendingFileFor(runId: string): string | null {
   return hit ? path.join(dir, hit) : null;
 }
 
-async function enqueue(job: QueueJob, opts: { first?: boolean; fence?: (t: Db) => Promise<void> } = {}) {
+async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
   // One pending job per run, ever. Approving two steps in quick succession, or
   // reconcile racing the approval API, must not line the same run up twice —
   // driveRun on an already-finished record would find no pending steps and
@@ -233,10 +235,7 @@ async function enqueue(job: QueueJob, opts: { first?: boolean; fence?: (t: Db) =
     if (opts.first) {
       // A new run's first job: its wide event's queue facts in the same
       // transaction (run-events.ts), so no claim can come before the row.
-      // A fence (a shared-agent turn's claim, FOL-690) is checked first in
-      // that same transaction: it throws, and no job exists.
       await tx(async (t) => {
-        if (opts.fence) await opts.fence(t);
         await lineUpDb(lined, t);
         await recordEnqueued(t, job);
       });
@@ -245,7 +244,6 @@ async function enqueue(job: QueueJob, opts: { first?: boolean; fence?: (t: Db) =
     await lineUpDb(lined);
     return;
   }
-  if (opts.fence) throw new Error("a fenced job needs the platform's database");
 
   const dir = queueDir("pending");
   fs.mkdirSync(dir, { recursive: true });
@@ -434,13 +432,6 @@ export async function enqueueFlowRun(
     /** FOL-595: the member who pays (a user id): the person who started
      *  it. Unset for automation — unattributed. Recorded only. */
     payer?: string | null;
-    /** FOL-690: checked in the transaction that writes the run's first queue
-     *  job, before the row; a throw leaves no job (the record is the
-     *  caller's to end). A shared-agent turn's claim. */
-    fence?: (t: Db) => Promise<void>;
-    /** FOL-690: called once the first job is committed — from then on the
-     *  run is real, whatever fails after. */
-    queued?: () => void;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -484,14 +475,92 @@ export async function enqueueFlowRun(
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
-  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true, ...(opts.fence ? { fence: opts.fence } : {}) });
-  opts.queued?.();
+  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
   // work happens, not about who asked for it.
   await noteRunStarted(tenant, workspace, flowName);
   return run;
 }
+
+/**
+ * A shared-agent turn's start (FOL-690) could not be confirmed: its
+ * transaction's COMMIT was sent and no answer came (a connection lost). The
+ * run may exist. Never a reason to fail the turn or free the agent: the
+ * finisher decides under the agent's row lock, by whether the record exists.
+ */
+export class SharedStartUnknown extends Error {
+  constructor(cause: unknown) {
+    super(`the shared turn's start could not be confirmed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
+}
+
+let sharedStartFault: ((at: string) => void | Promise<void>) | null = null;
+/** For tests: called (and awaited) at each point of a shared start; a throw there is the starter failing there, a wait a stall. */
+export function setSharedStartFaultForTests(f: ((at: string) => void | Promise<void>) | null): void {
+  sharedStartFault = f;
+}
+
+/**
+ * A shared-agent turn's run, made in ONE transaction (FOL-690, Codex r2):
+ * `within` first (the turn's claim, checked and locked there), then the run's
+ * record, its hold bound to it, its snapshot pinned to it and its queue job,
+ * all committed together or not at all — so no queued record ever waits
+ * without a job, no record of a refused start exists, and nothing is held for
+ * a run that is not. Needs the database and the records in it (refused before
+ * anything is held otherwise). What cannot be in the transaction is done
+ * before it and is harmless if it then refuses: the admission hold (unbound,
+ * dropped here; else swept within the hour), the snapshot itself (unpinned, it
+ * expires). A COMMIT whose answer is lost throws SharedStartUnknown.
+ */
+export async function enqueueSharedRun(
+  tenant: string,
+  workspace: string,
+  step: FlowStep,
+  flowName: string,
+  startedBy: string | null,
+  opts: { id: string; snapshot: string; conversation: { context: RunContext; input?: RunInput }; payer: string; within: (t: Db) => Promise<void> },
+): Promise<RunRecord> {
+  if (!databaseEnabled() || records(tenant, workspace) === null) throw new Error(SHARED_NEEDS_RECORDS);
+  await assertAccountActive(tenant);
+  await assertNotPaused(tenant, workspace);
+  await assertWaitingRoom(tenant, () => jobCountDb(tenant));
+  const hold = await reserveAdmission(tenant, workspace, flowName, opts.payer);
+  let sent = false;
+  try {
+    const run = buildFlowRun(tenant, workspace, [step], flowName, "queued", ["shared-agent"], startedBy, {}, undefined, opts.snapshot, opts.conversation, undefined, undefined, undefined, opts.id, undefined, opts.payer);
+    const pricing = billing().priceSnapshot?.() ?? null;
+    if (pricing) run.pricing = pricing;
+    const job: QueueJob = { tenant, workspace, runId: run.id, tags: ["shared-agent"] };
+    const lined = { ...job, ...(await laneOf(job)) };
+    await tx(async (t) => {
+      await sharedStartFault?.("claim");
+      await opts.within(t);
+      await sharedStartFault?.("record");
+      await runInsertOn(t, tenant, workspace, run, summarizeRun(run), true);
+      await sharedStartFault?.("hold");
+      await bindReservationOn(t, hold, run.id);
+      await sharedStartFault?.("pin");
+      await pinSnapshotToRun(tenant, workspace, opts.snapshot, run.id, new Date(), t);
+      await sharedStartFault?.("job");
+      await lineUpDb(lined, t);
+      await recordEnqueued(t, job);
+      await sharedStartFault?.("commit");
+      sent = true;
+    });
+    await sharedStartFault?.("acknowledged");
+    // The run is real from here: what follows is bookkeeping, never a reason to undo it.
+    await noteRunStarted(tenant, workspace, flowName).catch((err) => opsError("queue.note_started_failed", err, { tenant, workspace, runId: run.id }));
+    return run;
+  } catch (err) {
+    if (sent) throw new SharedStartUnknown(err);
+    await dropReservation(tenant, hold).catch(() => {});
+    throw err;
+  }
+}
+
+/** Why a shared turn cannot start without the records in the database. */
+export const SHARED_NEEDS_RECORDS = "the project's shared agent needs the platform's database with the project's runs in it — nothing was started";
 
 /**
  * Automatic compaction. A finished agent run of a conversation whose block
@@ -1276,6 +1345,12 @@ export async function recoverQueue(): Promise<QueueRecovery> {
         for (const workspace of listWorkspaces(tenant)) {
           for (const summary of listRunSummaries(tenant, workspace.name)) {
             if (summary.status !== "queued" || lined.has(summary.id)) continue;
+            // A shared-agent turn's record is written with its job, in one transaction (FOL-690): one without a job
+            // was never started under the agent's claim, so it is never lined up here (the finisher settles it).
+            if (summary.context?.shared === true) {
+              opsLog("warn", "queue.recovery_skipped_shared", { tenant, workspace: workspace.name, runId: summary.id });
+              continue;
+            }
             const touched = runUpdatedMs(tenant, workspace.name, summary.id);
             if (touched === null) continue;
             const age = now - touched;
