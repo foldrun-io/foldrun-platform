@@ -267,10 +267,74 @@ export function resetGatewayUsageCacheForTests(): void {
   usageCache.clear();
 }
 
+/** One key, whatever made it (owner, 2 Dec 2026: "one api key to every
+ *  where disregarding where it was generated from"): a key minted in the
+ *  dashboard, by `foldrun login` or by the setup script is served the same
+ *  way once its account is on its Claude subscription — the login pool,
+ *  then the platform's key on the plan, then the wallet — and is paid and
+ *  shown as the plan's. A key that serves end customers, or a call that
+ *  names one, stays metered on its own. From the route's snapshot (a few
+ *  seconds old): for what is shown, and where a fresh read follows. */
+function onPlanKey(who: GatewayWho, customer?: string): boolean {
+  if (who.grant.credential === "login") return true;
+  if (who.requireCustomer || customer || ownModelKeysOn()) return false;
+  return accountRouteFn(who.tenant, { provider: "anthropic" }).kind === "login";
+}
+
+/** The same with the plan read now: before a key's own limits are set
+ *  aside for a call, so a plan that lapsed does not leave a wallet-only
+ *  key's call without them (Codex review). Fails closed: a read that fails
+ *  keeps the key's limits. (billing's own plan read may be ~10 s old.) */
+async function onPlanKeyNow(who: GatewayWho, customer?: string): Promise<boolean> {
+  if (who.grant.credential === "login") return true;
+  if (!onPlanKey(who, customer)) return false;
+  return planNowFn(who.tenant).catch(() => false);
+}
+
+/** Whether the account holds a live plan, read now; false when unread. */
+let planNowFn: (tenant: string) => Promise<boolean> = async (tenant) => {
+  const read = billing().livePlan;
+  return read ? Boolean(await read(tenant)) : false;
+};
+export function setGatewayPlanNowForTests(fn: ((tenant: string) => Promise<boolean>) | null): void {
+  planNowFn = fn ?? (async (tenant) => {
+    const read = billing().livePlan;
+    return read ? Boolean(await read(tenant)) : false;
+  });
+}
+
+/** Tests: who pays a key's tool call (keyPayerOf). */
+export const keyPayerOfForTests = (who: GatewayWho, customer?: string) => keyPayerOf(who, customer);
+
+/** A key's own limits for the meter, as written on it. */
+function writtenLimitsOf(who: GatewayWho): { capUsd: number | null; dailyUsd: number | null; walletUsd?: number } {
+  return { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) };
+}
+
+/** A subscriber's key's limits: none in dollars (subscription LOCK, owner
+ *  26 Nov 2026: nothing asks a subscriber for a key with a dollar amount) —
+ *  the plan's credit, then the wallet's money and its monthly pay-as-you-go
+ *  limit bind every call alike; a dollar cap written on the key before is
+ *  not read. A key set to the plan alone (walletUsd 0) keeps that: it is a
+ *  choice not to let the wallet pay, not an amount (Codex review). */
+function planKeyLimitsOf(who: GatewayWho): { capUsd: null; dailyUsd: null; walletUsd?: number } {
+  return { capUsd: null, dailyUsd: null, ...(who.grant.credential === "account" && who.grant.walletUsd === 0 ? { walletUsd: 0 } : {}) };
+}
+
+/** Who pays a tool call (browse, docs, code, review) of a key: a
+ *  subscriber's key as a login key's tools are (loginTools), with no dollar
+ *  limit of its own; any other key on its own job and limits. */
+async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promise<CallWho> {
+  const base = { tenant: who.tenant, kind: "coding" as const, job: meterJobOf(who.keyId, who.grant), ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
+  if (await onPlanKeyNow(who, customer)) return loginTools({ ...base, jobLimits: who.grant.credential === "login" ? writtenLimitsOf(who) : planKeyLimitsOf(who) });
+  return { ...base, jobLimits: writtenLimitsOf(who) };
+}
+
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
   const day = dayOf(now);
   // A login key runs on the operator's Claude login: nothing is metered.
-  if (who.grant.credential === "login") {
+  // So does any key of an account on its subscription (onPlanKey).
+  if (onPlanKey(who)) {
     const share = await loginPoolFn()?.shareOf({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, now).catch((err) => void opsError("gateway.login_share_not_read", err));
     const limits = share?.windows.map((w) => ({ name: w.name, percent: w.share !== null && w.share > 0 ? Math.min(100, Math.floor((w.used / w.share) * 100)) : null, resetsAt: w.resetsAt }));
     return { metered: false, capUsd: null, dailyUsd: null, spentUsd: 0, todayUsd: 0, day, ...(limits ? { limits } : {}) };
@@ -538,16 +602,15 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
 
 /** Who pays a tool route's call (POST /v1/browse, POST /v1/docs): the key's own job and limits, as its model calls;
  *  a login key's tools are its own pay as you go (loginTools), never the login's share. */
-function toolPayerOf(who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], customer: string | undefined): CallWho {
-  const meterAs: CallWho = { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
-  return who.grant.credential === "login" ? loginTools(meterAs) : meterAs;
+function toolPayerOf(who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], customer: string | undefined): Promise<CallWho> {
+  return keyPayerOf(who, customer);
 }
 
 async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], input: BrowseInput, customer: string | undefined, invocation: string | undefined, signal: AbortSignal): Promise<void> {
   const rate = await rateLimit(`gwb:${who.keyId}`, 30, 60);
   if (!rate.allowed) return fail(res, 429, "this key may open 30 pages a minute in the cloud browser — wait a moment", { "retry-after": String(rate.retryAfter) });
   if (signal.aborted) return;
-  const held = await holdToolCall(toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
+  const held = await holdToolCall(await toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
   if (!held.ok) return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
   let ok = false;
   try {
@@ -661,12 +724,11 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     }
     const rate = await rateLimit(`gwr:${who.keyId}`, 30, 60);
     if (!rate.allowed) return fail(res, 429, "this key may ask for 30 reviews a minute — wait a moment", { "retry-after": String(rate.retryAfter) }, "too_many_requests");
-    const meterAs: CallWho = { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
     // Paid as a tool call of the key is (as browse is): a login key's plan
     // allowance first, then pay as you go by its own switch (one subscription
     // pays for everything, owner 26 Nov 2026); the call itself is on the
     // platform's API key, never the login (callSecondModel).
-    const payer = who.grant.credential === "login" ? loginTools(meterAs) : meterAs;
+    const payer = await keyPayerOf(who, customer || undefined);
     const got = await callSecondModel({ req, who, customer, isGone: () => gone }, payer, (against as SupplyProviderName | undefined) ?? null, { ...(typeof model === "string" ? { model } : {}), maxTokens, system: REVIEW_SYSTEM, prompt: made.prompt }, cancel.signal);
     if ("error" in got && got.maybeCharged && bound && claim) {
       // It may have reached the provider and been billed: the key stays taken
@@ -915,7 +977,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     // free (FOL-628): no hold, no ledger row, the meter never asked.
     const held = own
       ? { ok: true as const, close: async (_charged: boolean) => {} }
-      : await holdToolCall(toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
+      : await holdToolCall(await toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
     if (!held.ok) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
       if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
@@ -1076,7 +1138,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       input: checked.input,
       options: checked.options,
       asked: checked.asked,
-      payer: { who: toolPayerOf(who, customer || undefined), provider: "anthropic" },
+      payer: { who: await toolPayerOf(who, customer || undefined), provider: "anthropic" },
       hold: holdCodeCall,
     });
     if ("refused" in started) return fail(res, started.status, started.message, started.retryAfter ? { "retry-after": String(started.retryAfter) } : {}, started.code);
@@ -1830,7 +1892,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
  */
 async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   const { method, pathname, customer } = opts;
-  const meterAs: CallWho = opts.meterAs ?? { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
+  // The key's own limits as written; a subscriber's key has none in dollars,
+  // taken off below once the route says so (planKeyLimitsOf, onPlanKey).
+  let meterAs: CallWho = opts.meterAs ?? { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
   // On a login key, what reaches the platform's API keys is extra usage the
   // wallet pays: never the plan's allowance (Codex review, 20 Nov 2026).
   let meterPaid: CallWho = who.grant.credential === "login" ? { ...meterAs, planCover: false } : meterAs;
@@ -1908,7 +1972,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // route says "refused" there too, as no key is usable (Codex).
     if ((ar.kind === "supply" || ar.kind === "refused") && !supplyKeyOf(provider) && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
     if (ar.kind === "operator") operator = operatorCredentialFn();
-    else if (ar.kind === "login" && !opts.secondModel && who.grant.capUsd == null && who.grant.dailyUsd == null && !who.requireCustomer && !customer) {
+    else if (ar.kind === "login" && !opts.secondModel && !who.requireCustomer && !customer) {
       // The account's Claude subscription, as its cloud steps run on it (the
       // egress proxy's door, SupplyGrant.via "login"): a login from the pool,
       // never the install's own; past the plan's share the platform's key on
@@ -1916,13 +1980,24 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // own wallet limit. Not a key with a lifetime or daily cap, or one that
       // serves end customers: a login call is not counted against those, so
       // they stay on foldrun's models, metered, every dollar against the
-      // limit (Codex review, 23 Nov 2026).
+      // limit (Codex review, 23 Nov 2026). Since 2 Dec 2026 a subscriber's
+      // key has no dollar limit of its own (planKeyLimitsOf): one key, whatever
+      // made it, so a key from the dashboard goes here too.
+      if (!opts.meterAs) meterAs = { ...meterAs, jobLimits: planKeyLimitsOf(who) };
       who = { ...who, grant: { ...who.grant, credential: "login" } };
       meterPaid = { ...meterAs, planCover: false };
       poolOnly = true;
       routedLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
     }
+  }
+  // Another provider's call from a subscriber's key (one key, owner 2 Dec
+  // 2026): metered on the plan, then the wallet, with no dollar limit of
+  // the key's own, as its Claude calls are — the plan read now (Codex).
+  if (!opts.meterAs && !routedLogin && !opts.fromLease && !opts.operatorRun && !opts.secondModel && provider !== "anthropic" && who.grant.credential !== "login" && (await onPlanKeyNow(who, customer ?? undefined))) {
+    meterAs = { ...meterAs, jobLimits: planKeyLimitsOf(who) };
+    meterPaid = meterAs;
+    if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
   // A second model's call goes on an API key or not at all: the operator's
   // own Claude login is a subscription too.

@@ -3004,11 +3004,13 @@ test("operatorCredential: the API key, else a bearer token, else the login file,
   assert.equal(door.operatorCredential({}), null);
 });
 
-test("an account on its Claude subscription: an account key with no lifetime or daily cap goes through the login pool, as its cloud steps do — a capped key stays metered on foldrun's models, so its cap holds", async () => {
+test("an account on its Claude subscription: every key goes through the login pool, as its cloud steps do — one key whatever made it, a cap written on it before is not read (owner, 2 Dec 2026)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_acct", { gateway: { capUsd: null, dailyUsd: null, walletUsd: 5, credential: "account" } });
   // As the CLI makes its own key: a daily limit on every call — kept.
   add(table, "mda_capped", { gateway: { capUsd: null, dailyUsd: 100, credential: "account", walletUsd: 5 } });
+  add(table, "mda_dash", { id: "dash", gateway: { capUsd: 20, dailyUsd: null } });
+  add(table, "mda_customers", { id: "cust", gateway: { capUsd: 20, dailyUsd: null }, requireCustomer: true });
   const picks: string[] = [];
   door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
   door.setGatewayLoginAllowedForTests(() => true);
@@ -3032,8 +3034,23 @@ test("an account on its Claude subscription: an account key with no lifetime or 
       assert.deepEqual(JSON.parse(up.seen[0].body).system, [{ type: "text", text: door.CLAUDE_CODE_IDENTITY }], "the identity line, from any caller");
       const c = await callAs(url, "mda_capped", FOLDRUN_CLI);
       await c.text();
-      assert.equal(picks.length, 1, "not the pool");
-      assert.equal(up.seen[1].headers["x-api-key"], "real-anthropic-key-0000");
+      assert.equal(picks.length, 2, "the CLI's key, its old daily limit and all, on the pool too");
+      assert.equal(up.seen[1].headers.authorization, "Bearer sk-ant-oat01-pool-a");
+      // A key made in the dashboard with a lifetime cap (prod, 1 Dec 2026), from Claude Desktop.
+      const d = await callAs(url, "mda_dash", "Claude-Desktop/1.0");
+      assert.equal(d.status, 200, await d.clone().text());
+      await d.text();
+      assert.equal(picks.length, 3, "the dashboard's key on the pool, the same as a sign-in's");
+      assert.equal(up.seen[2].headers.authorization, "Bearer sk-ant-oat01-pool-a");
+      // Shown as the plan's: no dollar limit on the key.
+      const u = await fetch(`${url}/v1/usage`, { headers: { "x-api-key": "mda_dash" } });
+      const usage = await u.json();
+      assert.equal(usage.metered, false, JSON.stringify(usage));
+      assert.equal(usage.capUsd, null);
+      // A key that serves end customers stays metered, its own limits and all.
+      const e = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_customers", "x-foldrun-customer": "c1" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }) });
+      await e.text();
+      assert.equal(picks.length, 3, "not the pool");
     });
   } finally {
     door.setGatewayLoginPoolForTests(null);
@@ -3331,4 +3348,32 @@ test("a call that offers a server tool is counted on the caller's response too, 
     const text = (await import("../src/gateway-observe.ts")).gatewayMetricsText().join("\n");
     assert.match(text, /foldrun_gateway_tools_offered_total|foldrun_gateway_calls_total\{[^}]*client="claude-cli"/);
   });
+});
+
+test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan's, with no dollar limit of its own; a plan-only key stays plan-only; a call naming a customer, a lapsed plan and a non-subscriber keep the key's limits", async () => {
+  const who = (grant: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({ keyId: "k9", tenant: "acme", grant: { capUsd: 20, dailyUsd: 5, ...grant }, ...extra }) as unknown as Parameters<typeof door.keyPayerOfForTests>[0];
+  let subscribed = true;
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+  door.setGatewayPlanNowForTests(async () => subscribed);
+  try {
+    const dash = await door.keyPayerOfForTests(who({}));
+    assert.deepEqual(dash.jobLimits, { capUsd: null, dailyUsd: null }, "the dashboard key's $20 cap is not read");
+    assert.equal(dash.optInOnly, true, "paid as a login key's tools are (loginTools)");
+    const planOnly = await door.keyPayerOfForTests(who({ credential: "account", walletUsd: 0 }));
+    assert.deepEqual(planOnly.jobLimits, { capUsd: null, dailyUsd: null, walletUsd: 0 }, "the plan-only choice stands");
+    const tagged = await door.keyPayerOfForTests(who({}), "c1");
+    assert.deepEqual(tagged.jobLimits, { capUsd: 20, dailyUsd: 5 }, "a call for an end customer keeps the key's limits");
+    const forCustomers = await door.keyPayerOfForTests(who({}, { requireCustomer: true }));
+    assert.deepEqual(forCustomers.jobLimits, { capUsd: 20, dailyUsd: 5 });
+    subscribed = false;
+    const lapsed = await door.keyPayerOfForTests(who({}));
+    assert.deepEqual(lapsed.jobLimits, { capUsd: 20, dailyUsd: 5 }, "the plan read now: lapsed a moment ago, the key's limits hold");
+    subscribed = true;
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
+    const walletOnly = await door.keyPayerOfForTests(who({}));
+    assert.deepEqual(walletOnly.jobLimits, { capUsd: 20, dailyUsd: 5 }, "an account not on its subscription keeps every key's limits");
+  } finally {
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
+    door.setGatewayPlanNowForTests(null);
+  }
 });
