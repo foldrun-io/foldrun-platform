@@ -98,6 +98,10 @@ export interface PlanAllowanceBars {
   extraUsage: boolean;
   room: boolean;
   freeAt: string | null;
+  /** The plan's credit as money (FOL-585, owner 2 Dec 2026): what the period
+   *  put in the wallet, spent from it at list price, left, and when unused
+   *  credit ends. Absent or null: no credit set for the plan (the % bars). */
+  credit?: { usd: number; usedUsd: number; leftUsd: number; endsAt: string } | null;
 }
 
 /** The account's credits as the Usage page shows them. */
