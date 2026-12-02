@@ -130,6 +130,14 @@ test("pod traffic: a session the plan covered ($0) still counts; a line from bef
   assert.deepEqual([m.networkInGb, m.networkOutGb, m.networkUnsplitGb], [0.75, 0.25, 2], "the covered line each way; the old line's total apart");
 });
 
+test("pod traffic: a period of pre-split sessions alone names no direction", async () => {
+  await append("pods3", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netBytes: 100_000 }, note: "warm w-old 60s 0.1MB", key: "pod:warm:w-old:x", reason: "pod" as const });
+  const m = (await accountUsage("pods3")).compute.meters.find((x) => x.meter === "warm")!;
+  assert.equal(m.networkInGb, undefined, "not 0: never measured");
+  assert.equal(m.networkOutGb, undefined);
+  assert.ok(m.networkUnsplitGb !== undefined, "the total is said, however small");
+});
+
 test("a caller scoped to some workspaces sees no pod hours or credits of the account's", async () => {
   const u = await accountUsage("pods", { workspaces: ["nothing"] });
   for (const k of ["search", "browser", "warm"]) {

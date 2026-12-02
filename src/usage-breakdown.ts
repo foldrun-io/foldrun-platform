@@ -17,7 +17,7 @@
 // Without billing (an install that bills nothing) the quantities are still
 // reported; rates and credits are null/0.
 
-import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { listRuns, listWorkspaces, billedTokenCost, stepTraffic, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
 import { callsInDays } from "./model-usage.ts";
@@ -73,7 +73,8 @@ export interface MeterLine {
   sessions?: number;
   networkGb?: number;
   /** networkGb by direction (3 Dec 2026): received and sent, each priced
-   *  apart, in GB of 10^9 bytes (networkGb keeps its GiB for older readers). */
+   *  apart, in GB of 10^9 bytes (networkGb keeps its GiB for older readers).
+   *  Absent when every session in the period is from before the split. */
   networkInGb?: number;
   networkOutGb?: number;
   /** GB (10^9 bytes) of lines from before the split, no direction known. */
@@ -202,8 +203,9 @@ export async function usageBreakdowns(
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
       }
-      comp.netInBytes += s.actual?.rxBytes ?? 0;
-      comp.netOutBytes += s.actual?.txBytes ?? 0;
+      const moved = stepTraffic(s);
+      comp.netInBytes += moved.rxBytes;
+      comp.netOutBytes += moved.txBytes;
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
       sz.steps += 1;
       sz.secs += secs;
@@ -255,6 +257,7 @@ export async function usageBreakdowns(
     const netIn = lines.reduce((n, e) => n + (e.meter?.netInBytes ?? 0), 0);
     const netOut = lines.reduce((n, e) => n + (e.meter?.netOutBytes ?? 0), 0);
     // A line from before the split says its total alone, no direction.
+    const split = lines.some((e) => e.meter?.netInBytes !== undefined || e.meter?.netOutBytes !== undefined);
     const unsplit = lines.reduce((n, e) => n + (e.meter?.netInBytes === undefined && e.meter?.netOutBytes === undefined ? (e.meter?.netBytes ?? 0) : 0), 0);
     return {
       meter,
@@ -264,8 +267,9 @@ export async function usageBreakdowns(
       credits: r3(lines.reduce((n, e) => n - e.usd, 0) / creditUsd),
       sessions: lines.length,
       networkGb: r3(net / GB),
-      networkInGb: r3(netIn / TRAFFIC_GB),
-      networkOutGb: r3(netOut / TRAFFIC_GB),
+      // Each way only where some session measured it: a period of older
+      // sessions alone has no direction to show, not 0 and 0 (Codex).
+      ...(split || !lines.length ? { networkInGb: r3(netIn / TRAFFIC_GB), networkOutGb: r3(netOut / TRAFFIC_GB) } : {}),
       ...(unsplit > 0 ? { networkUnsplitGb: r3(unsplit / TRAFFIC_GB) } : {}),
       note,
     };

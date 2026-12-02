@@ -463,9 +463,9 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     // No line to say it (the build was cut off at its deadline, still
     // running): ask the pod's own counters before it goes (Codex, 3 Dec
     // 2026 — a timed-out build that downloaded packages read as nothing).
-    // Asked of any pod that was placed, not only one the last poll saw
-    // running: that poll can fail, or the pod start in its gap (Codex).
-    if (result.netInBytes === undefined && result.netOutBytes === undefined && ran) {
+    // Asked whatever the polls said: one can fail, or the pod start in the
+    // gap after the last (Codex). A pod never started answers nothing.
+    if (result.netInBytes === undefined && result.netOutBytes === undefined) {
       const io = await podNetIO(name, ns).catch(() => null);
       if (io) net = netOf(io);
     }
