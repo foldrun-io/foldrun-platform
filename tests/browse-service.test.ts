@@ -225,8 +225,10 @@ async function startService(env: Record<string, string>): Promise<{ port: number
 }
 
 /** One call, its NDJSON read back. */
-async function callService(port: number, token: string, body: unknown) {
-  const r = await fetch(`http://127.0.0.1:${port}/call`, { method: "POST", headers: { "content-type": "application/json", "x-foldrun-lease": token }, body: JSON.stringify(body) });
+async function callService(port: number, token: string, body: unknown, signed = true) {
+  // The proxy's signed login (C4), in its shape: a step's pod refuses a call without it.
+  const user = signed ? { "x-foldrun-browse-user": `browse.${"A".repeat(43)}` } : {};
+  const r = await fetch(`http://127.0.0.1:${port}/call`, { method: "POST", headers: { "content-type": "application/json", "x-foldrun-lease": token, ...user }, body: JSON.stringify(body) });
   const text = await r.text();
   if (r.status !== 200) return { status: r.status, error: JSON.parse(text).error.message as string };
   const lines = text.trim().split("\n").map((l) => JSON.parse(l));
@@ -281,7 +283,7 @@ test("the service: its lease only, the platform's program only, a filtered env, 
     for (const k of ["NODE_OPTIONS", "LD_PRELOAD", "FOLDRUN_BROWSER_WS", "PLAYWRIGHT_BROWSERS_PATH", "FOLDRUN_BROWSER_EXTENSIONS"]) assert.equal(seen.env[k], null, k);
     assert.equal(seen.env.FOLDRUN_BROWSER_CONFINED, "1");
     assert.equal(seen.env.FOLDRUN_BROWSE_SERVICE_SIDE, "1");
-    assert.equal(seen.env.HTTPS_PROXY, `http://foldrun:${TOKEN}@egress.example:8090`, "the step's own lease is its browser's proxy password");
+    assert.match(seen.env.HTTPS_PROXY, new RegExp(`^http://foldrun:${TOKEN}@127\\.0\\.0\\.1:\\d+$`), "the step's own lease is its browser's proxy password, through the call's loopback relay");
     assert.equal(seen.env.FOLDRUN_EGRESS, `http://egress.example:8090/e/${TOKEN}`, "live view frames under the lease");
     assert.equal(r.files!["agents/a/outputs/page.png"], "PNGhello");
     assert.equal(r.files!["state/browser/login.json"], "{}");
@@ -290,6 +292,25 @@ test("the service: its lease only, the platform's program only, a filtered env, 
     assert.deepEqual(fs.readdirSync(path.join(dir, "scratch")), [], "scratch is gone after the call");
   } finally {
     svc.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the service: a step's pod refuses a call without the signed login, or whose relay cannot start, with a terminal 502", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-svc-"));
+  const stub = path.join(dir, "stub.mjs");
+  fs.writeFileSync(stub, "process.stdout.write('ran');\n");
+  const body = { argv: ["goto", "https://x.example"], cwd: "agents/a", files: [], env: {}, sha: crypto.createHash("sha256").update(fs.readFileSync(stub)).digest("hex") };
+  const svc = await startService({ FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "http://egress.example:8090", FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "s1") });
+  const bad = await startService({ FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "not a url", FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "s2") });
+  try {
+    const unsigned = await callService(svc.port, TOKEN, body, false);
+    assert.equal(unsigned.status, 502, "an unsigned call (an older proxy) is refused, never browsed billable");
+    const noRelay = await callService(bad.port, TOKEN, body);
+    assert.equal(noRelay.status, 502, "a relay that throws as it starts refuses the call too");
+  } finally {
+    svc.stop();
+    bad.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

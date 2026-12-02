@@ -249,10 +249,16 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     // by the call's relay: never in the call's environment, where a secret
     // name the step picks could read it (Codex).
     const user = typeof req.headers["x-foldrun-browse-user"] === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(req.headers["x-foldrun-browse-user"]) ? req.headers["x-foldrun-browse-user"] : null;
+    // A step's per-lease pod browses only with the proxy's signed login: a
+    // call without it (an older proxy mid-rollout) would be counted billable
+    // (Codex). 502, terminal for the step's tool. A single-use browse job's
+    // pod has its own caller and no signed login.
+    if (!user && !SINGLE_USE && EGRESS) return refuse(res, 502, "browse service: this call came without the proxy's signed login — the call did not run; try it again");
     if (user) {
       // No relay, no call: browsing with the plain login would bill the
       // pages C4 puts inside the browse price (Codex). The step sees why.
-      relay = await startBrowseRelay(EGRESS, user, token).catch(() => null);
+      // A synchronous throw (a malformed egress URL) is a failure too.
+      relay = await Promise.resolve().then(() => startBrowseRelay(EGRESS, user, token)).catch(() => null);
       // 502, which the step's tool never repeats or browses itself after: a
       // 503 would send it to browse in its own sandbox, billed (Codex).
       if (!relay) return refuse(res, 502, "browse service: this call's proxy relay could not start — the call did not run; try it again");
