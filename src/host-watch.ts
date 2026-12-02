@@ -70,7 +70,8 @@ export async function noteNewHosts(tenant: string, workspace: string, run: RunRe
         flow: run.flow,
         runId: run.id,
       }).catch(() => ({ ok: false, retrying: false }));
-      if (outcome.ok || outcome.retrying) {
+      // Not told while a subscription that should have it could not record it (FOL-683).
+      if ((outcome.ok || outcome.retrying) && !("missed" in outcome && outcome.missed)) {
         sent++;
         continue;
       }

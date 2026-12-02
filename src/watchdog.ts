@@ -171,7 +171,8 @@ async function warnOnAlerts(tenant: string, workspace: string, now: number): Pro
     // that failed, or a notify: not set up yet, is tried again next sweep
     // rather than silenced for a day — or, for a slow run, for good (Codex review).
     const outcome = await sendPlainNotificationOutcome(tenant, workspace, { event: "alert", headline: a.headline, detail: a.detail, ...(a.flow ? { flow: a.flow } : {}), ...(a.runId ? { runId: a.runId } : {}) }).catch(() => ({ ok: false, retrying: false }));
-    if (!outcome.ok && !outcome.retrying) continue;
+    // Not told while a subscription that should have it could not record it (FOL-683).
+    if ((!outcome.ok && !outcome.retrying) || ("missed" in outcome && outcome.missed)) continue;
     await setNotice(tenant, "alert", scope, { at: now }, now);
     opsLog("info", "watchdog.alert", { tenant, workspace, kind: a.key.split("/")[0] });
     sent++;
@@ -229,15 +230,17 @@ export async function checkProvidersDaily(tenant: string, now = Date.now()): Pro
   await setNotice(tenant, "provider", "", { checkedAt: now, results, reported: broken.map(idOf) } satisfies ProviderNotice, now);
 
   if (fresh.length) {
+    // Through the first project's notify: when there is one; with none, the
+    // account's webhook subscriptions still hear it (FOL-683).
     const first = safely(() => listWorkspaces(tenant), [])[0]?.name;
-    if (first) {
-      await sendPlainNotification(tenant, first, {
+    {
+      await sendPlainNotification(tenant, first ?? "", {
         event: "provider",
         headline: `\u26a0 ${fresh.length === 1 ? "A model provider is" : `${fresh.length} model providers are`} not answering`,
         detail: fresh
           .map((r) => `${r.provider} (${r.declaredIn}, model ${r.model}): ${r.detail}`)
           .join(" · "),
-      }).catch(() => false);
+      }, { accountWide: true }).catch(() => false);
     }
     for (const r of fresh) {
       opsLog("info", "watchdog.provider", { tenant, provider: r.provider, verdict: r.verdict });
@@ -358,7 +361,7 @@ async function reportRoomWait(tenant: string, workspace: string, run: RunRecord,
     flow: run.flow,
     runId: run.id,
   }).catch(() => ({ ok: false, retrying: false }));
-  if (!outcome.ok && !outcome.retrying) return false;
+  if ((!outcome.ok && !outcome.retrying) || ("missed" in outcome && outcome.missed)) return false;
   await setNotice(tenant, "room", scope, now, now);
   await pruneNotices("room", now - 7 * DAY_MS);
   opsLog("info", "watchdog.waiting_for_room", { tenant, workspace, runId: run.id, secs: Math.round(waited / 1000) });
@@ -425,15 +428,15 @@ async function warnOnAccountBudget(tenant: string, now: number): Promise<boolean
   if (seen && seen.month === month && seen.mark >= mark) return false;
   await setNotice(tenant, "budget", "", { month, mark }, now);
 
+  // As for providers: with no project yet, the subscriptions alone.
   const first = safely(() => listWorkspaces(tenant), [])[0]?.name;
-  if (!first) return false;
-  await sendPlainNotification(tenant, first, {
+  await sendPlainNotification(tenant, first ?? "", {
     event: "budget",
     headline: `⚠ this account has spent ${Math.round(mark * 100)}% of its budget ${windowName(cap.period)}`,
     detail:
       `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the account AGENTS.md). ` +
       `At the cap, every workspace stops starting new runs — raise it or ${windowTurnsHint(cap.period)}.`,
-  }).catch(() => false);
+  }, { accountWide: true }).catch(() => false);
   opsLog("info", "watchdog.account_budget", { tenant, percent: Math.round(fraction * 100) });
   return true;
 }

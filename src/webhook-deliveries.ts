@@ -27,21 +27,52 @@
 //   await listDeliveries(tenant, ws, { status, event, limit, offset });
 //   await redeliver(tenant, ws, id);
 //
+// An account's webhook subscriptions (FOL-683, webhook-subscriptions.ts) go
+// down the same path: publishSubscriptionEvent records one delivery per
+// subscription that takes the event, attempts it now, and the same sweep
+// retries it on the same backoff; the same switch-off watches its URL (kept
+// under `@sub/<id>` beside the workspaces' endpoints), and a test send or a
+// redelivery switches it back on.
+//
+//   await publishSubscriptionEvent(tenant, ws, { event, body });   // core's publishEvent
+//   await testSubscription(tenant, id);
+//   await listSubscriptionDeliveries(tenant, id, { status, event, limit, offset });
+//   await redeliverSubscription(tenant, id, deliveryId);
+//
 // Records, not files: Postgres when the install has one (webhook_deliveries,
-// webhook_endpoints); otherwise one JSON file per account under
-// <data>/.webhook-deliveries/, written whole through a tmp-then-rename.
+// webhook_endpoints; webhook_subscription_deliveries for subscriptions, a
+// table of its own so a release from before them never retries one through
+// a notify: url); otherwise one JSON file per account under
+// <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
+// through a tmp-then-rename.
 
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { workspaceDir } from "../../foldrun-core/src/store.ts";
+import { projectLockName } from "./session-messages.ts";
+import { holdingProjectsForSubscriptions } from "./webhook-subscriptions.ts";
 import path from "node:path";
 import { and, count, desc, eq, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { attemptWebhook, newDeliveryId, nextAttemptAt, notifyConfig, platformMail, webhookTarget, type WebhookAttempt } from "../../foldrun-core/src/notify.ts";
+import { attemptSubscriptionWebhook, attemptWebhook, newDeliveryId, nextAttemptAt, notifyConfig, platformMail, webhookTarget, type WebhookAttempt } from "../../foldrun-core/src/notify.ts";
+import { webhookEventMatches } from "../../foldrun-core/src/webhook-events.ts";
 import type { WebhookDeliveryOutcome } from "../../foldrun-core/src/platform.ts";
 import { sendMail } from "../../foldrun-core/src/mail.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { webhookDeliveries, webhookEndpoints } from "./schema.ts";
+import { webhookDeliveries, webhookEndpoints, webhookSubscriptionDeliveries, webhookSubscriptions } from "./schema.ts";
+import {
+  coversWorkspace,
+  enabledSubscriptions,
+  plainHttpProblem,
+  getSubscription,
+  lockedSubscriptionsFile,
+  readSubscriptionsFile,
+  removeSubscriptionsFile,
+  subscriptionFileTenants,
+  subscriptionWithSecret,
+  type Subscription,
+} from "./webhook-subscriptions.ts";
 import { settingText } from "./settings.ts";
 
 export type DeliveryStatus = "pending" | "delivered" | "failed" | "skipped";
@@ -49,7 +80,10 @@ export type DeliveryStatus = "pending" | "delivered" | "failed" | "skipped";
 export interface DeliveryRow {
   id: string;
   tenant: string;
+  /** The workspace the event came from; '' for a subscription's test send. */
   workspace: string;
+  /** The account subscription it is for (FOL-683); absent: the workspace's notify:. */
+  subscription?: string;
   event: string;
   status: DeliveryStatus;
   body: string;
@@ -85,7 +119,8 @@ export const disableAfterDays = () => {
 const keepDays = () => Number(process.env.FOLDRUN_WEBHOOK_LOG_DAYS) || 30;
 
 const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
-const urlHash = (raw: string) => crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+/** The key an endpoint's state is kept under: a hash of its url as written. */
+export const urlHash = (raw: string) => crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 
 // ------------------------------------------------------------------ files
 
@@ -133,13 +168,28 @@ function fileTenants(): string[] {
   }
 }
 
+/** The file a delivery lives in: the notify: deliveries file, or (`sub`)
+ *  the account's subscriptions file. */
+function lockedStore<T>(tenant: string, sub: boolean, fn: (f: TenantFile) => T): Promise<T> {
+  if (!sub) return locked(tenant, fn);
+  return lockedSubscriptionsFile(tenant, (f) => fn(f as unknown as TenantFile));
+}
+const readStore = (tenant: string, sub: boolean): TenantFile => (sub ? (readSubscriptionsFile(tenant) as unknown as TenantFile) : readFile(tenant));
+const storeTenants = (sub: boolean) => (sub ? subscriptionFileTenants() : fileTenants());
+
+/** The table a delivery lives in. The two have the same columns (the
+ *  subscriptions' one adds `subscription`), so every query but the insert
+ *  is written once against either. */
+const tbl = (sub: boolean) => (sub ? webhookSubscriptionDeliveries : webhookDeliveries) as unknown as typeof webhookDeliveries;
+
 // ---------------------------------------------------------------- the rows
 
-type DbRow = typeof webhookDeliveries.$inferSelect;
+type DbRow = typeof webhookDeliveries.$inferSelect & { subscription?: string };
 const fromDb = (r: DbRow): DeliveryRow => ({
   id: r.id,
   tenant: r.tenant,
   workspace: r.workspace,
+  ...(r.subscription ? { subscription: r.subscription } : {}),
   event: r.event,
   status: r.status as DeliveryStatus,
   body: r.body,
@@ -153,14 +203,28 @@ const fromDb = (r: DbRow): DeliveryRow => ({
   updatedAt: r.updatedAt.toISOString(),
 });
 
-async function insertDelivery(row: DeliveryRow): Promise<void> {
+/** Record a new delivery. False when it is a subscription's and the
+ *  subscription is gone: one deleted while this event was on its way gets
+ *  no orphan row (Codex review). */
+async function insertDelivery(row: DeliveryRow): Promise<boolean> {
+  // A subscription's delivery from a project is recorded only while that
+  // project is there, under its lock: a project's delete purges its rows and
+  // removes its folder holding it, so no row lands after the purge to be
+  // heard by a later project of the name (FOL-683, Codex review). "" is an
+  // account-wide notice or a test.
+  const project = row.subscription && row.workspace ? row.workspace : null;
+  const projectThere = () => !project || fs.existsSync(workspaceDir(row.tenant, project));
   if (!databaseEnabled()) {
-    await locked(row.tenant, (f) => {
-      f.deliveries[row.id] = row;
-    });
-    return;
+    const write = () =>
+      lockedStore(row.tenant, Boolean(row.subscription), (f) => {
+        if (row.subscription && !Object.hasOwn((f as unknown as { subscriptions: object }).subscriptions, row.subscription)) return false;
+        if (!projectThere()) return false;
+        f.deliveries[row.id] = row;
+        return true;
+      });
+    return project ? holdingProjectsForSubscriptions(row.tenant, [project], write) : write();
   }
-  await ormRequired().insert(webhookDeliveries).values({
+  const values = {
     id: row.id,
     tenant: row.tenant,
     workspace: row.workspace,
@@ -173,6 +237,32 @@ async function insertDelivery(row: DeliveryRow): Promise<void> {
     lastStatusCode: row.lastStatusCode,
     lastError: row.lastError,
     nextAttemptAt: row.nextAttemptAt ? new Date(row.nextAttemptAt) : null,
+  };
+  if (!row.subscription) {
+    await ormRequired().insert(webhookDeliveries).values(values);
+    return true;
+  }
+  const subscription = row.subscription;
+  // The subscription's row held FOR SHARE until the insert commits: a
+  // delete waits for it (and then takes the new row too), or went first and
+  // there is nothing to insert under.
+  return ormRequired().transaction(async (tx) => {
+    // The project's lock first (shared, before any row lock), then its folder.
+    if (project) {
+      // Bounded, so waiters never fill the pool a rename or delete needs; a
+      // timeout is an unrecorded delivery, which the caller counts as missed.
+      await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLockName(row.tenant, project)}, 0))`);
+      if (!projectThere()) return false;
+    }
+    const [there] = await tx
+      .select({ id: webhookSubscriptions.id })
+      .from(webhookSubscriptions)
+      .where(and(eq(webhookSubscriptions.tenant, row.tenant), eq(webhookSubscriptions.id, subscription)))
+      .for("share");
+    if (!there) return false;
+    await tx.insert(webhookSubscriptionDeliveries).values({ ...values, subscription });
+    return true;
   });
 }
 
@@ -181,41 +271,55 @@ async function recordAttempt(
   tenant: string,
   id: string,
   a: WebhookAttempt,
-  next: { status: DeliveryStatus; nextAttemptAt: number | null },
+  /** `keep`: append the attempt only — a person's redelivery that failed
+   *  leaves the row's state and schedule as they are NOW, not as they were
+   *  read before it was sent (Codex review). */
+  next: { status: DeliveryStatus; nextAttemptAt: number | null } | "keep",
+  sub = false,
 ): Promise<void> {
   const at = new Date();
   if (!databaseEnabled()) {
-    await locked(tenant, (f) => {
+    await lockedStore(tenant, sub, (f) => {
       const r = f.deliveries[id];
       if (!r) return;
       r.attempts = Math.max(r.attempts, a.n);
       r.attemptLog = [...r.attemptLog, a].slice(-LOG_CAP);
-      r.status = next.status;
-      r.nextAttemptAt = next.nextAttemptAt ? new Date(next.nextAttemptAt).toISOString() : null;
+      // Delivered stays delivered: a manual redelivery that fails after a
+      // scheduled retry landed meanwhile must not line it up again (Codex review).
+      if (next !== "keep" && r.status !== "delivered") {
+        r.status = next.status;
+        r.nextAttemptAt = next.nextAttemptAt ? new Date(next.nextAttemptAt).toISOString() : null;
+      }
       r.lastStatusCode = a.statusCode;
       r.lastError = a.error;
       r.updatedAt = at.toISOString();
     });
     return;
   }
+  const T = tbl(sub);
   await ormRequired()
-    .update(webhookDeliveries)
+    .update(T)
     .set({
-      attempts: sql`greatest(${webhookDeliveries.attempts}, ${a.n})`,
+      attempts: sql`greatest(${T.attempts}, ${a.n})`,
       // Appended in SQL and capped there too: the last LOG_CAP kept, as the
       // file store keeps them.
       attemptLog: sql`(
         select coalesce(jsonb_agg(t.e order by t.i), '[]'::jsonb)
-        from jsonb_array_elements(coalesce(${webhookDeliveries.attemptLog}, '[]'::jsonb) || ${JSON.stringify([a])}::jsonb) with ordinality as t(e, i)
-        where t.i > jsonb_array_length(coalesce(${webhookDeliveries.attemptLog}, '[]'::jsonb)) + 1 - ${LOG_CAP}
+        from jsonb_array_elements(coalesce(${T.attemptLog}, '[]'::jsonb) || ${JSON.stringify([a])}::jsonb) with ordinality as t(e, i)
+        where t.i > jsonb_array_length(coalesce(${T.attemptLog}, '[]'::jsonb)) + 1 - ${LOG_CAP}
       )`,
-      status: next.status,
-      nextAttemptAt: next.nextAttemptAt ? new Date(next.nextAttemptAt) : null,
+      // Delivered stays delivered, as in the file store above.
+      ...(next === "keep"
+        ? {}
+        : {
+            status: sql`case when ${T.status} = 'delivered' then 'delivered' else ${next.status} end`,
+            nextAttemptAt: sql`case when ${T.status} = 'delivered' then null else ${next.nextAttemptAt ? new Date(next.nextAttemptAt).toISOString() : null}::timestamptz end`,
+          }),
       lastStatusCode: a.statusCode,
       lastError: a.error,
       updatedAt: at,
     })
-    .where(eq(webhookDeliveries.id, id));
+    .where(eq(T.id, id));
 }
 
 export async function getDelivery(tenant: string, workspace: string, id: string): Promise<DeliveryRow | null> {
@@ -283,10 +387,63 @@ export async function listDeliveries(
   return { deliveries: rows.map((r) => redactDelivery(fromDb(r))), total: Number(n) };
 }
 
+/** One delivery to an account subscription. */
+export async function getSubscriptionDelivery(tenant: string, subscription: string, id: string): Promise<DeliveryRow | null> {
+  if (!databaseEnabled()) {
+    const r = readStore(tenant, true).deliveries[id];
+    return r && r.subscription === subscription ? r : null;
+  }
+  const T = webhookSubscriptionDeliveries;
+  const [r] = await ormRequired()
+    .select()
+    .from(T)
+    .where(and(eq(T.id, id), eq(T.tenant, tenant), eq(T.subscription, subscription)))
+    .limit(1);
+  return r ? fromDb(r) : null;
+}
+
+/** A subscription's deliveries, newest first, as listDeliveries pages a
+ *  workspace's. Gate links are not in these bodies to begin with; redacted
+ *  all the same, one rule for every log. */
+export async function listSubscriptionDeliveries(
+  tenant: string,
+  subscription: string,
+  opts: { status?: string; event?: string; limit?: number; offset?: number } = {},
+): Promise<{ deliveries: DeliveryRow[]; total: number }> {
+  const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
+  const offset = Math.max(0, opts.offset ?? 0);
+  if (!databaseEnabled()) {
+    const all = Object.values(readStore(tenant, true).deliveries)
+      .filter((r) => r.subscription === subscription && (!opts.status || r.status === opts.status) && (!opts.event || r.event === opts.event))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    return { deliveries: all.slice(offset, offset + limit).map(redactDelivery), total: all.length };
+  }
+  const T = webhookSubscriptionDeliveries;
+  const where = and(
+    eq(T.tenant, tenant),
+    eq(T.subscription, subscription),
+    opts.status ? eq(T.status, opts.status) : undefined,
+    opts.event ? eq(T.event, opts.event) : undefined,
+  );
+  const q = ormRequired();
+  const [rows, [{ n }]] = await Promise.all([
+    q.select().from(T).where(where).orderBy(desc(T.createdAt), desc(T.id)).limit(limit).offset(offset),
+    q.select({ n: count() }).from(T).where(where),
+  ]);
+  return { deliveries: rows.map((r) => redactDelivery(fromDb(r))), total: Number(n) };
+}
+
 // --------------------------------------------------------------- endpoints
 
+/** The endpoint key of an account subscription, beside the workspaces' names
+ *  (no workspace name starts with `@`). */
+export const subscriptionKey = (id: string) => `@sub/${id}`;
+const subOfKey = (key: string): string | null => (key.startsWith("@sub/") ? key.slice(5) : null);
+
+/** An endpoint's state: a workspace's notify: url (key = its name) or an
+ *  account subscription's (subscriptionKey). */
 export async function endpointState(tenant: string, workspace: string): Promise<EndpointRow | null> {
-  if (!databaseEnabled()) return readFile(tenant).endpoints[workspace] ?? null;
+  if (!databaseEnabled()) return readStore(tenant, subOfKey(workspace) !== null).endpoints[workspace] ?? null;
   const [r] = await ormRequired()
     .select()
     .from(webhookEndpoints)
@@ -306,7 +463,7 @@ export async function endpointState(tenant: string, workspace: string): Promise<
 
 async function saveEndpoint(tenant: string, workspace: string, e: EndpointRow): Promise<void> {
   if (!databaseEnabled()) {
-    await locked(tenant, (f) => {
+    await lockedStore(tenant, subOfKey(workspace) !== null, (f) => {
       f.endpoints[workspace] = e;
     });
     return;
@@ -329,7 +486,8 @@ async function saveEndpoint(tenant: string, workspace: string, e: EndpointRow): 
 /** The endpoint as it stands for the URL notify: names now — a state kept
  *  for a different URL is a fresh start. */
 async function currentEndpoint(tenant: string, workspace: string): Promise<EndpointRow> {
-  const hash = urlHash(notifyConfig(tenant, workspace)?.url ?? "");
+  const sub = subOfKey(workspace);
+  const hash = urlHash(sub ? ((await getSubscription(tenant, sub))?.url ?? "") : (notifyConfig(tenant, workspace)?.url ?? ""));
   const e = await endpointState(tenant, workspace);
   if (e && e.urlHash === hash) return e;
   return { urlHash: hash, failingSince: null, lastSuccessAt: null, lastFailureAt: null, disabledAt: null, disabledReason: null };
@@ -360,8 +518,13 @@ export async function noteEndpointResult(
   at: number,
   manual = false,
   gaveUp = true,
+  /** The URL the attempt went to, where known: a result for a URL the
+   *  subscription no longer names (changed while it was in flight) is not
+   *  the new one's health (Codex review). */
+  attempted?: string,
 ): Promise<"disabled" | "enabled" | null> {
   const e = await currentEndpoint(tenant, workspace);
+  if (attempted !== undefined && urlHash(attempted) !== e.urlHash) return null;
   const when = new Date(at).toISOString();
   let change: "disabled" | "enabled" | null = null;
   if (ok) {
@@ -429,6 +592,25 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
     return;
   }
   const base = (process.env.FOLDRUN_PUBLIC_URL ?? "").replace(/\/+$/, "");
+  const subId = subOfKey(workspace);
+  if (subId) {
+    const sub = await getSubscription(tenant, subId);
+    await sendMail({
+      tenant,
+      mail,
+      to,
+      category: "account",
+      subject: `foldrun switched off a webhook subscription (${subId})`,
+      text:
+        `The account's webhook subscription ${subId}${sub?.description ? ` ("${sub.description}")` : ""} to ${originOf(sub?.url ?? "")} has been switched off: ${e.disabledReason}.\n\n` +
+        `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
+        `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
+        `(Settings → API keys → Webhook subscriptions, or \`foldrun webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
+        `Changing its URL starts it fresh.\n` +
+        (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=api#webhook-subscriptions\n` : ""),
+    });
+    return;
+  }
   const shown = webhookTarget(tenant, workspace).shown;
   await sendMail({
     tenant,
@@ -487,42 +669,222 @@ export async function deliverWebhook(
   return { ok: a.ok, deliveryId: id, statusCode: a.statusCode, detail: a.error ?? a.response ?? "", retrying: next !== null };
 }
 
+/** The destination as a log shows it: the first 40 characters. */
+/** The host alone, for mail: a path or query may hold the receiver's own
+ *  token, and the mail may go to a billing contact (Codex review). */
+function originOf(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "its url";
+  }
+}
+
+function shownUrl(raw: string): string {
+  return raw ? `${raw.slice(0, 40)}${raw.length > 40 ? "…" : ""}` : "none";
+}
+
+/**
+ * One attempt at a subscription delivery, against the subscription as it
+ * reads NOW — a URL fixed between attempts is the one the retry goes to,
+ * and a rotated secret signs it. A deleted subscription, or one whose
+ * secret this process cannot open, is an attempt that failed with the
+ * reason, never a send.
+ */
+async function attemptForSubscription(
+  tenant: string,
+  subId: string,
+  workspace: string,
+  d: { id: string; event: string; body: string; attempt: number; manual?: boolean },
+): Promise<WebhookAttempt & { ok: boolean; skip?: boolean }> {
+  const got = await subscriptionWithSecret(tenant, subId);
+  const base = { n: d.attempt, at: new Date().toISOString(), ...(d.manual ? { manual: true } : {}), statusCode: null, durationMs: 0, response: null };
+  if (!got) return { ...base, ok: false, error: "this webhook subscription was deleted" };
+  // It goes to the URL as it is now, so only while the subscription still
+  // covers the project it came from: one moved from project A to B (and to
+  // B's receiver) never sends A's queued events there (Codex review).
+  // "" is an account-wide notice (for a subscription to every project) or a
+  // person's test (sent whatever the scope).
+  if ((workspace || d.event !== "test") && !coversWorkspace(got.sub, workspace)) {
+    return { ...base, ok: false, skip: true, error: `not attempted: the subscription no longer covers ${workspace || "the whole account"}` };
+  }
+  // Turned off after this event was handed out: no POST. A person's test
+  // or redelivery still goes — it is how they check it before turning it on.
+  if (!d.manual && !got.sub.enabled) return { ...base, ok: false, skip: true, error: "not attempted: the subscription is turned off" };
+  // Nor once it stops listing the event: a PATCH changing the URL and the
+  // events together never sends the old events' queue to the new receiver
+  // (Codex review). An approval may have been held for "asking".
+  if (!d.manual && d.event !== "test" && !webhookEventMatches(got.sub.events, d.event, { asking: isQuestion(d.body) })) {
+    return { ...base, ok: false, skip: true, error: `not attempted: the subscription no longer lists ${d.event}` };
+  }
+  if (!got.secret) return { ...base, ok: false, error: "this webhook subscription's signing secret cannot be opened — rotate it" };
+  const insecure = plainHttpProblem(got.sub.url);
+  if (insecure) return { ...base, ok: false, error: `not sent: ${insecure}` };
+  const a = await attemptSubscriptionWebhook({ id: subId, url: got.sub.url, secret: got.secret }, d);
+  sentTo.set(a, got.sub.url);
+  return a;
+}
+
+/** An agent's question: published with `asking: true` in its body. */
+function isQuestion(body: string): boolean {
+  try {
+    return (JSON.parse(body) as { asking?: unknown })?.asking === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The URL each subscription attempt went to, beside the attempt (which is
+ *  stored as it is, so it carries no extra field). */
+const sentTo = new WeakMap<object, string>();
+
+/** One delivery to one subscription: recorded, attempted now (`retry`: and
+ *  lined up on the backoff), the endpoint told. A person's test or the
+ *  first attempt of an event, alike. */
+async function deliverToSubscription(
+  tenant: string,
+  sub: Subscription,
+  workspace: string,
+  d: { event: string; body: string; retry: boolean },
+  now = Date.now(),
+): Promise<WebhookDeliveryOutcome> {
+  const id = newDeliveryId();
+  const manual = !d.retry;
+  const key = subscriptionKey(sub.id);
+  const disabled = manual ? null : await endpointDisabled(tenant, key);
+  const row: DeliveryRow = {
+    id,
+    tenant,
+    workspace,
+    subscription: sub.id,
+    event: d.event,
+    // A test starts as failed, "not finished", until its one attempt says
+    // otherwise: one cut off by a restart is never left "retrying" forever.
+    status: disabled ? "skipped" : manual ? "failed" : "pending",
+    body: d.body,
+    destination: shownUrl(sub.url),
+    attempts: 0,
+    attemptLog: [],
+    lastStatusCode: null,
+    lastError: disabled ? `not attempted: the endpoint is switched off — ${disabled}` : manual ? "not finished: the attempt was cut off" : null,
+    // A person's test is attempted once: never claimable by the sweep, even
+    // if this process dies mid-attempt (Codex review).
+    nextAttemptAt: disabled || manual ? null : new Date(now + claimMs()).toISOString(),
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+  if (!(await insertDelivery(row))) return { ok: false, deliveryId: id, statusCode: null, detail: "this webhook subscription was deleted" };
+  if (disabled) return { ok: false, deliveryId: id, statusCode: null, detail: row.lastError! };
+  const a = await attemptForSubscription(tenant, sub.id, workspace, { id, event: d.event, body: d.body, attempt: 1, manual });
+  if ("skip" in a && a.skip) {
+    await recordAttempt(tenant, id, a, { status: "skipped", nextAttemptAt: null }, true);
+    return { ok: false, deliveryId: id, statusCode: null, detail: a.error ?? "" };
+  }
+  const next = a.ok || !d.retry ? null : nextAttemptAt(1, Date.now());
+  await recordAttempt(tenant, id, a, { status: a.ok ? "delivered" : next ? "pending" : "failed", nextAttemptAt: next }, true);
+  // The delivery is recorded: endpoint health failing to save must not
+  // make it look unrecorded, and so published again under a new id.
+  await noteEndpointResult(tenant, key, a.ok, Date.now(), manual, next === null, sentTo.get(a)).catch((err) =>
+    opsError("webhooks.endpoint_state_failed", err, { tenant, subscription: sub.id }),
+  );
+  return { ok: a.ok, deliveryId: id, statusCode: a.statusCode, detail: a.error ?? a.response ?? "", retrying: next !== null };
+}
+
+/**
+ * core's publishEvent: the event to every enabled subscription that takes
+ * it from this workspace, each its own delivery, all at once. Never throws:
+ * one subscription that cannot be reached or recorded must not stop the
+ * others, the run, or the notify: send beside it.
+ */
+export async function publishSubscriptionEvent(
+  tenant: string,
+  workspace: string,
+  e: { event: string; body: string; asking?: boolean },
+): Promise<number> {
+  let subs: Subscription[];
+  try {
+    subs = (await enabledSubscriptions(tenant)).filter((s) => coversWorkspace(s, workspace) && webhookEventMatches(s.events, e.event, { asking: e.asking }));
+  } catch (err) {
+    opsError("webhooks.subscriptions_unreadable", err, { tenant, workspace });
+    return -1;
+  }
+  const outcomes = await Promise.all(
+    subs.map((s) =>
+      deliverToSubscription(tenant, s, workspace, { event: e.event, body: e.body, retry: true }).catch((err) => {
+        opsError("webhooks.subscription_delivery_failed", err, { tenant, workspace, jobId: s.id });
+        return null;
+      }),
+    ),
+  );
+  // Held: delivered, lined up for the log's retries, or recorded as not
+  // attempted (its endpoint switched off, the subscription turned off) — in
+  // the log either way, for a redelivery, so the caller must not publish it
+  // again under a new id. -1 when one that should have it could not even be
+  // recorded: the caller must not count the event as told (Codex review).
+  if (outcomes.some((o) => o === null)) return -1;
+  return outcomes.filter((o) => o && (o.ok || o.retrying || o.detail.startsWith("not attempted"))).length;
+}
+
+/**
+ * Prove a subscription works, now: one `test` delivery, recorded in its log,
+ * attempted once (a test is a person watching, not a schedule). An accepted
+ * test switches a switched-off subscription back on. A subscription a
+ * person turned off (`enabled: false`) is tested all the same: testing is
+ * how they check it before turning it on.
+ */
+export async function testSubscription(tenant: string, id: string): Promise<(WebhookDeliveryOutcome & { delivery: DeliveryRow | null }) | null> {
+  const sub = await getSubscription(tenant, id);
+  if (!sub) return null;
+  const sent = new Date().toISOString();
+  const detail = `Sent to webhook subscription ${id} at ${sent}. If you are reading this, the events it subscribes to will reach you here too.`;
+  const body = JSON.stringify({ text: `✓ test notification — ${detail}`, workspace: null, status: "test", summary: detail, subscription: id });
+  const out = await deliverToSubscription(tenant, sub, "", { event: "test", body, retry: false });
+  const row = await getSubscriptionDelivery(tenant, id, out.deliveryId);
+  return { ...out, delivery: row ? redactDelivery(row) : null };
+}
+
 /** Deliveries whose next attempt is due, claimed for this caller: no other
- *  tick will take them until the claim runs out. */
-async function claimDue(now: number, limit: number, exclude: ReadonlySet<string> = new Set()): Promise<DeliveryRow[]> {
+ *  tick will take them until the claim runs out. `sub`: the subscriptions'
+ *  deliveries rather than notify:'s. */
+async function claimDue(now: number, limit: number, exclude: ReadonlySet<string> = new Set(), sub = false): Promise<DeliveryRow[]> {
   if (!databaseEnabled()) {
     const out: DeliveryRow[] = [];
-    for (const tenant of fileTenants()) {
+    for (const tenant of storeTenants(sub)) {
       if (out.length >= limit) break;
-      const claimed = await locked(tenant, (f) => {
+      // One account's unreadable file holds up only that account (Codex review).
+      const claimed = await lockedStore(tenant, sub, (f) => {
         const due = Object.values(f.deliveries)
           .filter((r) => r.status === "pending" && r.nextAttemptAt && Date.parse(r.nextAttemptAt) <= now && !exclude.has(r.id))
           .slice(0, limit - out.length);
         for (const r of due) r.nextAttemptAt = new Date(now + claimMs()).toISOString();
         return due.map((r) => ({ ...r }));
+      }).catch((err) => {
+        opsError("webhooks.store_unreadable", err, { tenant });
+        return [] as DeliveryRow[];
       });
       out.push(...claimed);
     }
     return out;
   }
+  const T = tbl(sub);
   const q = ormRequired();
   const due = q
-    .select({ id: webhookDeliveries.id })
-    .from(webhookDeliveries)
+    .select({ id: T.id })
+    .from(T)
     .where(
       and(
-        eq(webhookDeliveries.status, "pending"),
-        lte(webhookDeliveries.nextAttemptAt, new Date(now)),
-        exclude.size ? notInArray(webhookDeliveries.id, [...exclude]) : undefined,
+        eq(T.status, "pending"),
+        lte(T.nextAttemptAt, new Date(now)),
+        exclude.size ? notInArray(T.id, [...exclude]) : undefined,
       ),
     )
-    .orderBy(webhookDeliveries.nextAttemptAt)
+    .orderBy(T.nextAttemptAt)
     .limit(limit)
     .for("update", { skipLocked: true });
   const rows = await q
-    .update(webhookDeliveries)
+    .update(T)
     .set({ nextAttemptAt: new Date(now + claimMs()) })
-    .where(inArray(webhookDeliveries.id, due))
+    .where(inArray(T.id, due))
     .returning();
   return rows.map(fromDb);
 }
@@ -530,7 +892,8 @@ async function claimDue(now: number, limit: number, exclude: ReadonlySet<string>
 let lastPrune = 0;
 
 /**
- * One pass: every delivery whose next attempt is due, attempted. From the
+ * One pass: every delivery whose next attempt is due, attempted — the
+ * workspaces' notify: deliveries first, then the subscriptions'. From the
  * scheduler's tick, on the pod holding the scheduler lease; the claim makes
  * a second pod (a handover) harmless. Returns how many were attempted.
  */
@@ -542,31 +905,60 @@ export async function sweepWebhookDeliveries(now = Date.now(), limit = 50): Prom
   // Each delivery at most once a sweep, however far ahead `now` is.
   const started = Date.now();
   const done = new Set<string>();
-  for (; done.size < limit; ) {
-    const [r] = await claimDue(now + (Date.now() - started), 1, done);
-    if (!r) break;
-    done.add(r.id);
-    try {
-      const disabled = await endpointDisabled(r.tenant, r.workspace);
-      if (disabled) {
-        await recordAttempt(
-          r.tenant,
-          r.id,
-          { n: r.attempts, at: new Date().toISOString(), statusCode: null, durationMs: 0, response: null, error: `not attempted: the endpoint is switched off — ${disabled}` },
-          { status: "skipped", nextAttemptAt: null },
-        );
-        continue;
+  // Each kind has its own `limit`: a backlog of notify: retries must not
+  // starve the subscriptions' ones, nor the reverse (Codex review).
+  for (const sub of [false, true]) {
+    for (let taken = 0; taken < limit; taken++) {
+      const [r] = await claimDue(now + (Date.now() - started), 1, done, sub);
+      if (!r) break;
+      done.add(r.id);
+      const key = r.subscription ? subscriptionKey(r.subscription) : r.workspace;
+      try {
+        const disabled = await endpointDisabled(r.tenant, key);
+        if (disabled) {
+          await recordAttempt(
+            r.tenant,
+            r.id,
+            { n: r.attempts, at: new Date().toISOString(), statusCode: null, durationMs: 0, response: null, error: `not attempted: the endpoint is switched off — ${disabled}` },
+            { status: "skipped", nextAttemptAt: null },
+            sub,
+          );
+          continue;
+        }
+        // A subscription a person switched off is not attempted, as an
+        // endpoint the platform switched off is not.
+        if (r.subscription && (await getSubscription(r.tenant, r.subscription))?.enabled === false) {
+          await recordAttempt(
+            r.tenant,
+            r.id,
+            { n: r.attempts, at: new Date().toISOString(), statusCode: null, durationMs: 0, response: null, error: "not attempted: the subscription is turned off" },
+            { status: "skipped", nextAttemptAt: null },
+            sub,
+          );
+          continue;
+        }
+        const n = r.attempts + 1;
+        const a = r.subscription
+          ? await attemptForSubscription(r.tenant, r.subscription, r.workspace, { id: r.id, event: r.event, body: r.body, attempt: n })
+          : await attemptWebhook(r.tenant, r.workspace, { id: r.id, event: r.event, body: r.body, attempt: n });
+        // The schedule counts scheduled attempts only: a redelivery is
+        // `manual`, not part of the backoff, and counting it skipped a retry.
+        const scheduled = n - r.attemptLog.filter((x) => x.manual).length;
+        if ("skip" in a && a.skip) {
+          // Renamed while this was claimed: the row (and the filter) carry
+          // the new name now; it stays pending, tried again under it when
+          // the claim runs out (Codex review).
+          const fresh = r.subscription ? await getSubscriptionDelivery(r.tenant, r.subscription, r.id) : null;
+          if (fresh && fresh.workspace !== r.workspace) continue;
+          await recordAttempt(r.tenant, r.id, a, { status: "skipped", nextAttemptAt: null }, sub);
+          continue;
+        }
+        const next = a.ok ? null : nextAttemptAt(scheduled, Date.now());
+        await recordAttempt(r.tenant, r.id, a, { status: a.ok ? "delivered" : next ? "pending" : "failed", nextAttemptAt: next }, sub);
+        await noteEndpointResult(r.tenant, key, a.ok, Date.now(), false, next === null, sentTo.get(a));
+      } catch (err) {
+        opsError("webhooks.retry_failed", err, { tenant: r.tenant, workspace: r.workspace, jobId: r.id });
       }
-      const n = r.attempts + 1;
-      const a = await attemptWebhook(r.tenant, r.workspace, { id: r.id, event: r.event, body: r.body, attempt: n });
-      // The schedule counts scheduled attempts only: a redelivery is
-      // `manual`, not part of the backoff, and counting it skipped a retry.
-      const scheduled = n - r.attemptLog.filter((x) => x.manual).length;
-      const next = a.ok ? null : nextAttemptAt(scheduled, Date.now());
-      await recordAttempt(r.tenant, r.id, a, { status: a.ok ? "delivered" : next ? "pending" : "failed", nextAttemptAt: next });
-      await noteEndpointResult(r.tenant, r.workspace, a.ok, Date.now(), false, next === null);
-    } catch (err) {
-      opsError("webhooks.retry_failed", err, { tenant: r.tenant, workspace: r.workspace, jobId: r.id });
     }
   }
   if (now - lastPrune > 3600_000) {
@@ -576,30 +968,38 @@ export async function sweepWebhookDeliveries(now = Date.now(), limit = 50): Prom
   return done.size;
 }
 
-/** Finished deliveries older than the keep window (30 days) go. */
+/** Finished deliveries older than the keep window (30 days) go, from both logs. */
 export async function pruneDeliveries(now = Date.now()): Promise<number> {
   const cutoff = now - keepDays() * 86400_000;
-  if (!databaseEnabled()) {
-    let gone = 0;
-    for (const tenant of fileTenants()) {
-      gone += await locked(tenant, (f) => {
-        let n = 0;
-        for (const [id, r] of Object.entries(f.deliveries)) {
-          if (r.status !== "pending" && Date.parse(r.createdAt) < cutoff) {
-            delete f.deliveries[id];
-            n++;
+  let gone = 0;
+  for (const sub of [false, true]) {
+    if (!databaseEnabled()) {
+      for (const tenant of storeTenants(sub)) {
+        // One account's unreadable file holds up only that account (Codex review).
+        gone += await lockedStore(tenant, sub, (f) => {
+          let n = 0;
+          for (const [id, r] of Object.entries(f.deliveries)) {
+            if (r.status !== "pending" && Date.parse(r.createdAt) < cutoff) {
+              delete f.deliveries[id];
+              n++;
+            }
           }
-        }
-        return n;
-      });
+          return n;
+        }).catch((err) => {
+          opsError("webhooks.store_unreadable", err, { tenant });
+          return 0;
+        });
+      }
+      continue;
     }
-    return gone;
+    const T = tbl(sub);
+    const rows = await ormRequired()
+      .delete(T)
+      .where(and(lt(T.createdAt, new Date(cutoff)), inArray(T.status, ["delivered", "failed", "skipped"])))
+      .returning({ id: T.id });
+    gone += rows.length;
   }
-  const rows = await ormRequired()
-    .delete(webhookDeliveries)
-    .where(and(lt(webhookDeliveries.createdAt, new Date(cutoff)), inArray(webhookDeliveries.status, ["delivered", "failed", "skipped"])))
-    .returning({ id: webhookDeliveries.id });
-  return rows.length;
+  return gone;
 }
 
 /**
@@ -611,21 +1011,109 @@ export async function pruneDeliveries(now = Date.now()): Promise<number> {
 export async function redeliver(tenant: string, workspace: string, id: string): Promise<DeliveryRow | null> {
   const r = await getDelivery(tenant, workspace, id);
   if (!r) return null;
-  const n = r.attempts + 1;
-  const a = await attemptWebhook(tenant, workspace, { id: r.id, event: r.event, body: r.body, attempt: n, manual: true });
-  const status: DeliveryStatus = a.ok ? "delivered" : r.status === "pending" ? "pending" : "failed";
-  await recordAttempt(tenant, id, a, { status, nextAttemptAt: a.ok ? null : r.status === "pending" && r.nextAttemptAt ? Date.parse(r.nextAttemptAt) : null });
-  await noteEndpointResult(tenant, workspace, a.ok, Date.now(), true);
-  const after = await getDelivery(tenant, workspace, id);
-  return after ? redactDelivery(after) : null;
+  return (await redeliverRow(r, () => getDelivery(tenant, workspace, id))).delivery;
 }
 
-/** An account's rows, for tenant-delete. */
+/** The same, for one of an account subscription's deliveries — with this
+ *  call's own attempt beside the row: the log's last entry may be another
+ *  attempt that finished meanwhile (Codex review). */
+export async function redeliverSubscription(
+  tenant: string,
+  subscription: string,
+  id: string,
+): Promise<{ delivery: DeliveryRow | null; attempt: WebhookAttempt & { ok: boolean } } | null> {
+  const r = await getSubscriptionDelivery(tenant, subscription, id);
+  if (!r) return null;
+  return redeliverRow(r, () => getSubscriptionDelivery(tenant, subscription, id));
+}
+
+async function redeliverRow(
+  r: DeliveryRow,
+  reread: () => Promise<DeliveryRow | null>,
+): Promise<{ delivery: DeliveryRow | null; attempt: WebhookAttempt & { ok: boolean } }> {
+  const { tenant, id } = r;
+  const n = r.attempts + 1;
+  const a = r.subscription
+    ? await attemptForSubscription(tenant, r.subscription, r.workspace, { id: r.id, event: r.event, body: r.body, attempt: n, manual: true })
+    : await attemptWebhook(tenant, r.workspace, { id: r.id, event: r.event, body: r.body, attempt: n, manual: true });
+  if ("skip" in a && a.skip) {
+    // Refused now (scope narrowed); its own schedule stands, in case the
+    // scope comes back before the retry is due (Codex review).
+    await recordAttempt(tenant, id, a, "keep", true);
+    const after = await reread();
+    return { delivery: after ? redactDelivery(after) : null, attempt: a };
+  }
+  await recordAttempt(tenant, id, a, a.ok ? { status: "delivered", nextAttemptAt: null } : "keep", Boolean(r.subscription));
+  await noteEndpointResult(tenant, r.subscription ? subscriptionKey(r.subscription) : r.workspace, a.ok, Date.now(), true, true, sentTo.get(a));
+  const after = await reread();
+  return { delivery: after ? redactDelivery(after) : null, attempt: a };
+}
+
+/** Delete a subscription, its deliveries and its endpoint's state. */
+export async function deleteSubscription(tenant: string, id: string): Promise<boolean> {
+  const key = subscriptionKey(id);
+  // The subscription, its deliveries and its endpoint go in one write: a
+  // failure part-way must not leave event bodies behind a 404 (Codex review).
+  if (!databaseEnabled()) {
+    return lockedStore(tenant, true, (f) => {
+      const file = f as unknown as { subscriptions: Record<string, unknown> };
+      if (!Object.hasOwn(file.subscriptions, id)) return false;
+      delete file.subscriptions[id];
+      for (const [k, r] of Object.entries(f.deliveries)) if (r.subscription === id) delete f.deliveries[k];
+      delete f.endpoints[key];
+      return true;
+    });
+  }
+  const T = webhookSubscriptionDeliveries;
+  return ormRequired().transaction(async (tx) => {
+    const gone = await tx
+      .delete(webhookSubscriptions)
+      .where(and(eq(webhookSubscriptions.tenant, tenant), eq(webhookSubscriptions.id, id)))
+      .returning({ id: webhookSubscriptions.id });
+    if (!gone.length) return false;
+    await tx.delete(T).where(and(eq(T.tenant, tenant), eq(T.subscription, id)));
+    await tx.delete(webhookEndpoints).where(and(eq(webhookEndpoints.tenant, tenant), eq(webhookEndpoints.workspace, key)));
+    return true;
+  });
+}
+
+/** An account's rows, for tenant-delete: notify: deliveries and endpoints,
+ *  and its subscriptions with theirs. */
+/** A deleted project's subscription deliveries, every state: its history
+ *  goes with it, and none is left to match a later project of its name. */
+export async function deleteWorkspaceSubscriptionDeliveries(tenant: string, workspace: string): Promise<number> {
+  if (!databaseEnabled()) {
+    return lockedStore(tenant, true, (f) => {
+      let n = 0;
+      for (const [id, r] of Object.entries(f.deliveries)) {
+        if (r.workspace !== workspace) continue;
+        delete f.deliveries[id];
+        n++;
+      }
+      return n;
+    });
+  }
+  const T = webhookSubscriptionDeliveries;
+  const gone = await ormRequired()
+    .delete(T)
+    .where(and(eq(T.tenant, tenant), eq(T.workspace, workspace)))
+    .returning({ id: T.id });
+  return gone.length;
+}
+
 export async function deleteTenantDeliveries(tenant: string): Promise<void> {
   if (!databaseEnabled()) {
     fs.rmSync(fileOf(tenant), { force: true });
+    removeSubscriptionsFile(tenant);
     return;
   }
   await ormRequired().delete(webhookDeliveries).where(eq(webhookDeliveries.tenant, tenant));
-  await ormRequired().delete(webhookEndpoints).where(eq(webhookEndpoints.tenant, tenant));
+  // Subscriptions first, in one transaction with their deliveries: an insert
+  // in flight holds its subscription FOR SHARE, so it lands before this and
+  // is taken, or finds no subscription and inserts nothing (Codex review).
+  await ormRequired().transaction(async (tx) => {
+    await tx.delete(webhookSubscriptions).where(eq(webhookSubscriptions.tenant, tenant));
+    await tx.delete(webhookSubscriptionDeliveries).where(eq(webhookSubscriptionDeliveries.tenant, tenant));
+    await tx.delete(webhookEndpoints).where(eq(webhookEndpoints.tenant, tenant));
+  });
 }

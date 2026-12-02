@@ -133,10 +133,10 @@ function wantsSecurity(tenant: string, workspace: string): boolean {
  *  were told or dropped by its own choice, false when the send failed. */
 async function deliver(tenant: string, workspace: string, notice: SecurityNotice): Promise<void> {
   if (!notice.pending.length) return;
-  if (!wantsSecurity(tenant, workspace)) {
-    notice.pending = []; // suppressed by the workspace's own choice
-    return;
-  }
+  // Sent even when this workspace's notify: does not want it: the account's
+  // webhook subscriptions may list `security` (FOL-683), and the send below
+  // goes to notify: only when its events ask for it.
+  const wants = wantsSecurity(tenant, workspace);
   const n = notice.pending.length;
   // A webhook whose first attempt failed is held by the delivery log, which
   // retries it itself (`retrying`) — retrying here would start a second
@@ -147,7 +147,10 @@ async function deliver(tenant: string, workspace: string, notice: SecurityNotice
     headline: `🔒 ${n} new security ${n === 1 ? "finding" : "findings"} in ${workspace}`,
     detail: notice.pending.slice(0, 10).map((f) => `${f.file}${f.line ? `:${f.line}` : ""} — ${f.message} [${f.rule}]`).join(" · ") + (n > 10 ? ` · and ${n - 10} more on the Checks page` : ""),
   }).catch(() => ({ ok: false, retrying: false }));
-  if (outcome.ok || outcome.retrying) notice.pending = [];
+  // Told, held for a retry, or not wanted by the workspace's own choice.
+  // Kept while a subscription that should have it could not record it.
+  const missed = "missed" in outcome && outcome.missed === true;
+  if (!missed && (outcome.ok || outcome.retrying || !wants)) notice.pending = [];
 }
 
 /** A pass that is not due a rescan still retries what it failed to tell. */
