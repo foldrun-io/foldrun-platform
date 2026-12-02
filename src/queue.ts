@@ -1931,10 +1931,11 @@ export function startWorker() {
     // same data, or a second worker from a misapplied manifest, idles here
     // instead of double-driving runs.
     if (!(await holdsWorkerLease())) return;
-    // In-process only: who may write an agent can change after boot without a
-    // guarded write (in-process-trust.ts). While refused, claim nothing.
-    if (await inProcessClaimRefusal()) return;
     while (inFlight < concurrency()) {
+      // In-process only: who may write an agent can change after boot without
+      // a guarded write (in-process-trust.ts). Asked fresh before each claim;
+      // while refused, claim nothing.
+      if (await inProcessClaimRefusal()) return;
       // Reserve the slot BEFORE awaiting the claim. The await yields, and a
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this

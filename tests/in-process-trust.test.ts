@@ -91,19 +91,25 @@ test("turning sign-up on is refused while steps run in-process; allowed when iso
   }
 });
 
-test("the worker's claim gate: refuses while the rule would, re-asks after its interval, and is nothing when isolated", async () => {
+test("the worker's gate decides fresh every time: no allow outlives the change, and nothing is read when isolated", async () => {
   resetInProcessGateForTests();
-  let people = [owner, editor];
+  let people = [owner];
   let ack = false;
   const i = { env: {} as NodeJS.ProcessEnv, tenants: () => ["acme"], people: async () => people, openSignup: () => false, ack: () => ack };
-  assert.match((await inProcessClaimRefusal(1_000, 30_000, i))!, /besides the owner/);
-  ack = true; // turned on: cached until the interval passes
-  assert.ok(await inProcessClaimRefusal(2_000, 30_000, i));
-  assert.equal(await inProcessClaimRefusal(40_000, 30_000, i), null);
-  ack = false; // turned off while running: the next look refuses again
-  assert.ok(await inProcessClaimRefusal(80_000, 30_000, i));
-  people = [owner];
-  assert.equal(await inProcessClaimRefusal(120_000, 30_000, i), null);
-  assert.equal(await inProcessClaimRefusal(120_001, 30_000, { ...i, env: { FOLDRUN_RUN_ISOLATION: "container" } as NodeJS.ProcessEnv, people: async () => [owner, editor, other] }), null);
+  assert.equal(await inProcessClaimRefusal(i), null);
+  people = [owner, editor]; // an import adds an editor: the very next look refuses
+  assert.match((await inProcessClaimRefusal(i))!, /besides the owner/);
+  ack = true;
+  assert.equal(await inProcessClaimRefusal(i), null);
+  ack = false; // revoked while running
+  assert.ok(await inProcessClaimRefusal(i));
+  let read = false;
+  assert.equal(await inProcessClaimRefusal({ ...i, env: { FOLDRUN_RUN_ISOLATION: "container" } as NodeJS.ProcessEnv, people: async () => { read = true; return [owner, editor, other]; } }), null);
+  assert.equal(read, false);
   resetInProcessGateForTests();
+});
+
+test("a people change counts account folders: a bootstrap sign-up beside a folder-only account is a second account", () => {
+  assert.match(peopleChangeRefusal([], [other], { isolated: false, ack: true, folders: ["acme"] })!, /second account/);
+  assert.equal(peopleChangeRefusal([], [owner], { isolated: false, ack: false, folders: ["acme"] }), null, "the same account: its first person");
 });

@@ -643,6 +643,11 @@ async function startLoopsOnce(): Promise<void> {
     opsError("gallery.sync_failed", err);
   }
 
+  // Who may run code in this process, before anything can: reconciling below
+  // may resume a run (in-process-trust.ts; Codex r2).
+  assertIsolationSafe();
+  await assertInProcessTrust();
+
   // Runs left `running` by a process that stopped are closed out — but
   // never a run a live neighbour is driving: ask the queue first.
   // Loud, not fatal: on 20 Oct 2026 one account's unreadable agent file threw
@@ -662,9 +667,6 @@ async function startLoopsOnce(): Promise<void> {
   if (movedJobs) opsLog("info", "db.jobs_moved", { count: movedJobs });
   // A multi-tenant install without step isolation must not come up at all.
   assertIsolationSafe();
-  // And the rest of who may run code in this process: open sign-up, writers
-  // besides the owner, an account list that cannot be read (in-process-trust.ts).
-  await assertInProcessTrust();
   const { requeued, dropped } = await recoverQueue();
   if (requeued.length || dropped.length) {
     opsLog("info", "queue.recovered", { count: requeued.length, tries: dropped.length });

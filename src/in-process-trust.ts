@@ -56,7 +56,7 @@ export interface TrustFacts {
   ack: boolean;
 }
 
-export type TrustVerdict = { kind: "ok" } | { kind: "warn"; text: string } | { kind: "refuse"; why: string };
+export type TrustVerdict = { kind: "ok" } | { kind: "warn"; text: string } | { kind: "refuse"; why: string; reason: "unreadable" | "multi_tenant" | "accounts" | "open_signup" | "writers" };
 
 const SET_ISOLATION = "Set FOLDRUN_RUN_ISOLATION=container (one box) or =k8s (a cluster).";
 
@@ -64,18 +64,19 @@ const SET_ISOLATION = "Set FOLDRUN_RUN_ISOLATION=container (one box) or =k8s (a 
 export function inProcessVerdict(f: TrustFacts): TrustVerdict {
   if (f.isolated) return { kind: "ok" };
   if (f.tenants === null) {
-    return { kind: "refuse", why: `the account list could not be read, so this worker cannot tell whether steps may run in its own process. ${SET_ISOLATION}` };
+    return { kind: "refuse", reason: "unreadable", why: `the account list could not be read, so this worker cannot tell whether steps may run in its own process. ${SET_ISOLATION}` };
   }
-  if (f.declared) return { kind: "refuse", why: `FOLDRUN_MULTI_TENANT=1 is set, and steps would run in this worker's own process. ${SET_ISOLATION}` };
+  if (f.declared) return { kind: "refuse", reason: "multi_tenant", why: `FOLDRUN_MULTI_TENANT=1 is set, and steps would run in this worker's own process. ${SET_ISOLATION}` };
   if (f.tenants.length > 1) {
-    return { kind: "refuse", why: `${f.tenants.length} accounts exist, and steps would run in this worker's own process, with every account's data in reach. ${SET_ISOLATION}` };
+    return { kind: "refuse", reason: "accounts", why: `${f.tenants.length} accounts exist, and steps would run in this worker's own process, with every account's data in reach. ${SET_ISOLATION}` };
   }
   if (f.openSignup) {
-    return { kind: "refuse", why: `sign-up is open (signup.open), so anyone could write an agent that runs in this worker's own process. Close sign-up, or ${SET_ISOLATION.charAt(0).toLowerCase()}${SET_ISOLATION.slice(1)}` };
+    return { kind: "refuse", reason: "open_signup", why: `sign-up is open (signup.open), so anyone could write an agent that runs in this worker's own process. Close sign-up, or ${SET_ISOLATION.charAt(0).toLowerCase()}${SET_ISOLATION.slice(1)}` };
   }
   if (f.extraWriters > 0 && !f.ack) {
     return {
       kind: "refuse",
+      reason: "writers",
       why: `${f.extraWriters} ${f.extraWriters === 1 ? "person" : "people"} besides the owner may write agents, and steps run in this worker's own process with its filesystem and vault. ${SET_ISOLATION} Or, if you trust everyone who can write an agent here as you trust yourself on this host, set ${IN_PROCESS_ACK_KEY} (FOLDRUN_IN_PROCESS_ACK=1).`,
     };
   }
@@ -105,14 +106,16 @@ export function extraWritersOf(people: RoleMembership[]): Map<string, number> {
 export function peopleChangeRefusal(
   before: RoleMembership[],
   after: RoleMembership[],
-  opts: { isolated: boolean; ack: boolean },
+  opts: { isolated: boolean; ack: boolean; folders?: string[] },
 ): string | null {
   if (opts.isolated) return null;
   // A second account first, whatever the acknowledgment says: it covers
   // writers inside one account, never another account's code beside this
   // one's files (a sign-up link can make one with sign-up closed, Codex).
-  const was = new Set(before.map((p) => p.tenant));
-  const now = new Set(after.map((p) => p.tenant));
+  // Accounts on disk count too: one with a folder and no people yet is still
+  // an account (Codex r2).
+  const was = new Set([...before.map((p) => p.tenant), ...(opts.folders ?? [])]);
+  const now = new Set([...after.map((p) => p.tenant), ...(opts.folders ?? [])]);
   if (now.size > 1 && [...now].some((t) => !was.has(t))) {
     return `steps run in this worker's own process (FOLDRUN_RUN_ISOLATION is not set), so a second account cannot be made here: its agents would reach the first's files and vault. ${SET_ISOLATION}`;
   }
@@ -176,9 +179,17 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
 /** signup.open, or a paid door a billing build makes effective. Throws when
  *  either cannot be read (the caller treats that as open). */
 export async function openSignupNow(): Promise<boolean> {
-  const { setting, settingsUnavailable } = await import("./settings.ts");
+  const { setting, settingsUnavailable, settingsLoadedAt, PLATFORM_KEY_MAX_AGE_MS } = await import("./settings.ts");
   if (settingsUnavailable()) throw new Error("the operator settings could not be read");
+  // A snapshot the store has stopped confirming may hold a revoked
+  // acknowledgment or a closed door that has since opened (Codex r2).
+  const at = settingsLoadedAt();
+  // As the platform key's lease reads it: a database's poll renews it.
+  if (at !== null && databaseEnabled() && Date.now() - at > PLATFORM_KEY_MAX_AGE_MS) throw new Error("the operator settings are stale");
   if (setting("signup.open") === true) return true;
+  // The paid door admits anyone only on the hosted edition (web's signup.ts).
+  const { edition } = await import("./ledger.ts");
+  if (edition() !== "hosted") return false;
   const { billing } = await import("./billing.ts");
   const offer = (await (billing() as { signupOffer?: () => unknown }).signupOffer?.()) as { paidConfigured?: boolean; paidBlocked?: string | null } | null | undefined;
   return Boolean(offer?.paidConfigured && !offer.paidBlocked);
@@ -196,31 +207,34 @@ export function bindSettingsReader(read: (key: string) => unknown): void {
 }
 
 /** At boot: throw the refusal, or log the one warning. */
-export async function assertInProcessTrust(i: TrustInputs = {}, warn: (text: string) => void = (t) => opsLog("warn", "isolation.in_process", { text: t })): Promise<void> {
+export async function assertInProcessTrust(
+  i: TrustInputs = {},
+  warn: (text: string) => void = () => console.warn("[foldrun] Agents run with this worker's filesystem and vault access. Run only code you would execute yourself on this host."),
+): Promise<void> {
   const v = inProcessVerdict(await trustFactsNow(i));
   if (v.kind === "refuse") throw new Error(`refusing to start: ${v.why}`);
   if (v.kind === "warn") warn(v.text);
 }
 
 /**
- * While running: may this in-process worker claim a run now? The state can
+ * While running: may this in-process worker start code now? The state can
  * move after boot without passing a guarded write — a settings row the
  * first read missed, a users import, the acknowledgment turned off, a paid
- * door opening — so the worker asks again before claiming, at most once per
- * `everyMs`. While refused it claims nothing and says why once.
+ * door opening — so every claim, resumed run and in-process hook asks again,
+ * fresh: an allow is never cached (Codex r2: a cached allow let a run start
+ * after the boundary moved). Says why once per new reason.
  */
-let gate: { at: number; why: string | null } | null = null;
-export async function inProcessClaimRefusal(now = Date.now(), everyMs = 30_000, i: TrustInputs = {}): Promise<string | null> {
+let lastReason: string | null = null;
+export async function inProcessClaimRefusal(i: TrustInputs = {}): Promise<string | null> {
   if (runsIsolated(i.env ?? process.env)) return null;
-  if (gate && now - gate.at < everyMs) return gate.why;
   const v = inProcessVerdict(await trustFactsNow(i));
-  const why = v.kind === "refuse" ? v.why : null;
-  if (why && why !== gate?.why) opsLog("error", "isolation.in_process_refused", { why });
-  gate = { at: now, why };
-  return why;
+  const reason = v.kind === "refuse" ? v.reason : null;
+  if (reason && reason !== lastReason) opsLog("error", "isolation.in_process_refused", { reason });
+  lastReason = reason;
+  return v.kind === "refuse" ? v.why : null;
 }
 export function resetInProcessGateForTests(): void {
-  gate = null;
+  lastReason = null;
 }
 
 /** A change of people refused because steps run in-process: 409. */
@@ -233,6 +247,12 @@ export class InProcessRefused extends Error {
  *  the environment and the acknowledgment as they stand now. */
 export function assertPeopleChange(before: RoleMembership[], after: RoleMembership[], env: NodeJS.ProcessEnv = process.env): void {
   if (runsIsolated(env)) return;
-  const why = peopleChangeRefusal(before, after, { isolated: false, ack: ackNow() });
+  let folders: string[];
+  try {
+    folders = listTenants();
+  } catch {
+    throw new InProcessRefused(`the account list could not be read, and steps run in this worker's own process. ${SET_ISOLATION}`);
+  }
+  const why = peopleChangeRefusal(before, after, { isolated: false, ack: ackNow(), folders });
   if (why) throw new InProcessRefused(why);
 }
