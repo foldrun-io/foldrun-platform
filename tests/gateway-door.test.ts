@@ -3356,7 +3356,9 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   const { flushGatewayCalls, recentGatewayCalls } = await import("../src/gateway-calls.ts");
   const { startTrace, traceView, setTraceCopy } = await import("../src/gateway-trace.ts");
   const table: Record<string, ApiKeyRow> = {};
-  add(table, "mda_obsdb");
+  // A tenant of its own: the test database keeps earlier runs' rows, and a
+  // fixed tenant counted them too (2 Dec 2026: 9 rows where 1 was written).
+  add(table, "mda_obsdb", { tenant: `fol581-${crypto.randomBytes(6).toString("hex")}` });
   await withDoor({ balance: 100 }, table, async ({ url }) => {
     const call = async () => { const r = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_obsdb" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ name: "Bash", input_schema: { type: "object" } }], messages: [{ role: "user", content: "hi" }] }) }); assert.equal(r.status, 200); await r.text(); await new Promise((ok) => setTimeout(ok, 80)); };
     await call();
