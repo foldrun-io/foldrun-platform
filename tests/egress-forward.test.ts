@@ -373,6 +373,8 @@ test("boundSecretRefusal: https off this machine only, for site-bound secrets al
   for (const t of ["https://127.0.0.1:8443/", "https://localhost/", "https://[::1]/", "https://0.0.0.0/", "https://a.localhost/"]) {
     assert.match(boundSecretRefusal(t, ["K"])!, /own address/, t);
   }
+  assert.equal(boundSecretRefusal("https://127.api.example.com/", ["K"]), null, "a name beginning 127. is a name, not loopback");
+  assert.match(boundSecretRefusal("https://[::ffff:127.0.0.1]/", ["K"])!, /own address/);
 });
 
 test("with the door turned off, a lease names no forward proxy and pods go direct", async () => {

@@ -3441,7 +3441,15 @@ export function boundSecretRefusal(target: string, bound: string[]): string | nu
     return `${bound.join(", ")}: not a URL`;
   }
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "localhost" || h.endsWith(".localhost") || /^127\./.test(h) || h === "::1" || h === "0.0.0.0" || /^::ffff:127\./.test(h)) {
+  // An address, parsed — a public name that merely begins "127." is a name.
+  // (URL writes an IPv4-mapped address in hex: ::ffff:7f00:1.)
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+  const v4 = net.isIPv4(h)
+    ? h
+    : mapped
+      ? [parseInt(mapped[1]!, 16) >> 8, parseInt(mapped[1]!, 16) & 255, parseInt(mapped[2]!, 16) >> 8, parseInt(mapped[2]!, 16) & 255].join(".")
+      : /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h)?.[1];
+  if (h === "localhost" || h.endsWith(".localhost") || (v4 !== undefined && (v4.startsWith("127.") || v4 === "0.0.0.0")) || h === "::1" || h === "::") {
     return `${bound.join(", ")} is bound to sites and never filled for this machine's own address`;
   }
   if (u.protocol !== "https:") return `${bound.join(", ")} is filled over https only`;
