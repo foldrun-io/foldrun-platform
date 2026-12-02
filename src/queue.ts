@@ -1046,6 +1046,8 @@ export async function rerunFrom(
       steps.push({
         ...s,
         carriedFrom: runId,
+        // Its bytes are the source run's; any it moves again here, its own.
+        traffic: null,
         costUsd: null,
         computeSecs: null,
         startupSecs: null,
@@ -1092,6 +1094,10 @@ export async function rerunFrom(
       // gone — the step cannot be resumed") instead of renting a fresh one.
       sandbox: null,
       carriedFrom: undefined,
+      // So are the bytes its sandboxes moved: this run's goes add their own
+      // (Codex, 3 Dec 2026 — copied, a re-run billed the source's again).
+      traffic: undefined,
+      actual: undefined,
       // Its jobs were that run's; this run's are its own.
       delegations: undefined,
       // What that run's store would not keep is that run's (FOL-496).

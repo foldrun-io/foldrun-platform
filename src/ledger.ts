@@ -47,7 +47,7 @@ export interface LedgerEntry {
    *  that says only "$0.03" cannot be argued with; one that says "4 steps,
    *  71.2 sandbox seconds" can be checked against the run it came from.
    *  Absent on entries written before run/step/compute pricing existed. */
-  meter?: { steps: number; computeSecs: number; netBytes?: number; podHold?: { vcpu: number; memGiB: number; diskGiB: number } };
+  meter?: { steps: number; computeSecs: number; netBytes?: number; netInBytes?: number; netOutBytes?: number; podHold?: { vcpu: number; memGiB: number; diskGiB: number } };
   /** The charge, split the way a customer thinks about it: what the models
    *  cost and what the platform cost. Two different things — a customer on
    *  their own key pays no model leg at all, and one whose bill jumped
@@ -301,6 +301,10 @@ export interface RunMeter {
   /** Bytes on the wire, both directions, where the sandbox could read its
    *  counters. Absent/zero on older runs and unreadable sandboxes. */
   netBytes?: number;
+  /** netBytes by direction (3 Dec 2026): received and sent, priced apart.
+   *  A meter without them (older runs) is charged no traffic. */
+  netInBytes?: number;
+  netOutBytes?: number;
 }
 
 /** A bare number is a token-only run — the CLI and self-host paths, which
@@ -560,7 +564,7 @@ export async function recordAccountPodSession(
 }
 
 /** The search pod's line, as it was before the browser joined it. */
-export const recordSearchSession = (tenant: string, session: { podName: string; secs: number; netBytes: number; from: string }) =>
+export const recordSearchSession = (tenant: string, session: { podName: string; secs: number; netBytes: number; netInBytes?: number; netOutBytes?: number; from: string }) =>
   recordAccountPodSession(tenant, { ...session, kind: "search", ...servicePodSize("search") });
 
 /**
@@ -684,13 +688,15 @@ export async function recordRunCost(
   const steps = m.steps > 0 ? m.steps : 0;
   const computeSecs = m.computeSecs > 0 ? micro(m.computeSecs) : 0;
   const netBytes = Math.round(m.netBytes ?? 0);
+  const netInBytes = Math.round(m.netInBytes ?? 0);
+  const netOutBytes = Math.round(m.netOutBytes ?? 0);
   const entry: LedgerEntry = {
     t: new Date().toISOString(),
     kind: "run",
     usd: -charge,
     cost: m.tokenCostUsd > 0 ? micro(m.tokenCostUsd) : 0,
     ...(steps || computeSecs || netBytes
-      ? { meter: { steps, computeSecs, ...(netBytes ? { netBytes } : {}) } }
+      ? { meter: { steps, computeSecs, ...(netBytes ? { netBytes } : {}), ...(netInBytes ? { netInBytes } : {}), ...(netOutBytes ? { netOutBytes } : {}) } }
       : {}),
     split: { modelUsd: price.modelUsd, computeUsd: price.computeUsd, networkUsd: price.networkUsd, ...(coveredUsd > 0 ? { coveredUsd } : {}) },
     ...(waive

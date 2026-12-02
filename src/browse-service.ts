@@ -21,7 +21,7 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, platformNamespace, podNetBytes, runnerRuntime, pricingOf, stampPricing } from "./account-pod.ts";
+import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerRuntime, pricingOf, stampPricing } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
@@ -317,11 +317,11 @@ async function deleteAndBill(name: string, tenant: string | null, createdAt: str
   // for the step are metered like any pod's (FOL-125, 8 Nov 2026 — they were
   // always recorded as 0). A pod that cannot answer is recorded as 0, as the
   // account pods are.
-  const netBytes = tenant && createdAt ? (await podNetBytes(name)) ?? 0 : 0;
+  const net = netOf(tenant && createdAt ? await podNetIO(name) : null);
   await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
   if (!tenant || !createdAt) return;
   const secs = Math.max(1, (Date.now() - Date.parse(createdAt)) / 1000);
-  await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, netBytes, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).catch(() => null);
+  await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).catch(() => null);
 }
 
 /** The step is over: its browse pod goes, billed for the time it held. */

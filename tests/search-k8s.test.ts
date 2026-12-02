@@ -140,7 +140,7 @@ test("idle means unused past the window AND no run pod alive for the account", (
 
 test("a reaped pod is one ledger line: small compute plus bytes, once", { skip: needsBilling }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-search-ledger-"));
-  const prev = Object.fromEntries(["FOLDRUN_DATA", "FOLDRUN_BILLING", "FOLDRUN_COMPUTE_USD_PER_SEC", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_NET_USD_PER_GB", "FOLDRUN_MIN_RUN_FEE"].map((k) => [k, process.env[k]]));
+  const prev = Object.fromEntries(["FOLDRUN_DATA", "FOLDRUN_BILLING", "FOLDRUN_COMPUTE_USD_PER_SEC", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_TRAFFIC_IN_USD_PER_GB", "FOLDRUN_MIN_RUN_FEE"].map((k) => [k, process.env[k]]));
   try {
     process.env.FOLDRUN_DATA = root;
     fs.mkdirSync(path.join(root, "acme/workspaces"), { recursive: true });
@@ -148,18 +148,19 @@ test("a reaped pod is one ledger line: small compute plus bytes, once", { skip: 
     process.env.FOLDRUN_COMPUTE_USD_PER_SEC = "0.001";
     process.env.FOLDRUN_COMPUTE_USD_PER_CORE_SEC = "0.001";
     process.env.FOLDRUN_COMPUTE_USD_PER_GIB_SEC = "0.002";
-    process.env.FOLDRUN_NET_USD_PER_GB = "0.10";
+    process.env.FOLDRUN_TRAFFIC_IN_USD_PER_GB = "0.10";
     process.env.FOLDRUN_MIN_RUN_FEE = "0.000001";
-    const session = { podName: "foldrun-search-acme", secs: 1234.4, netBytes: 512 * 1024 * 1024, from: "2026-09-06T10:00:00Z" };
+    const session = { podName: "foldrun-search-acme", secs: 1234.4, netBytes: 500e6, netInBytes: 500e6, from: "2026-09-06T10:00:00Z" };
     const e = await recordSearchSession("acme", session);
     assert.ok(e);
     assert.equal(e!.kind, "adjustment");
     // The pod holds 0.25 vCPU and 0.75 GiB (pod-sizes.ts: requests = limits), not one flat rate:
-    // 1235 s × (0.25 × $0.001 + 0.75 × $0.002) + 0.5 GB × $0.10 = 2.16125 + 0.05
-    assert.equal(e!.usd, -2.21125);
+    // 1235 s × (0.25 × $0.001 + 0.75 × $0.002) = 2.16125; its 0.5 GB is on
+    // the line, not priced: search is a platform tool (owner, 2 Dec 2026).
+    assert.equal(e!.usd, -2.16125);
     assert.equal(e!.cost, 0, "nothing was bought from a provider");
-    assert.deepEqual(e!.meter, { steps: 0, computeSecs: 1235, podHold: { vcpu: 0.25, memGiB: 0.75, diskGiB: 0 }, netBytes: 512 * 1024 * 1024 });
-    assert.match(e!.note!, /^search foldrun-search-acme 1235s 512\.0MB since 2026-09-06T10:00:00Z$/);
+    assert.deepEqual(e!.meter, { steps: 0, computeSecs: 1235, podHold: { vcpu: 0.25, memGiB: 0.75, diskGiB: 0 }, netBytes: 500e6, netInBytes: 500e6 });
+    assert.match(e!.note!, /^search foldrun-search-acme 1235s 500\.0MB in 0\.0MB out since 2026-09-06T10:00:00Z$/);
     assert.equal(await recordSearchSession("acme", session), null, "the same pod session is not billed twice");
     assert.equal((await readLedger("acme")).length, 1);
     // A later pod of the same name (the account came back) is a new line.

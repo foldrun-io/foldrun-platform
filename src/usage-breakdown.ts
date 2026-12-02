@@ -29,6 +29,8 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 // A GB is 2^30 bytes here, as on the ledger's storage line and in priceRun's
 // network leg — one unit on the page, the plan and the bill.
 const GB = 1024 ** 3;
+/** A GB of traffic is 10^9 bytes (owner LOCK, 30 Nov 2026), not a GiB. */
+const TRAFFIC_GB = 1e9;
 const MONTH_HOURS = 30 * 24;
 
 export interface TokenRow {
@@ -55,7 +57,7 @@ export interface MeterLine {
    *  runtime-build pods (FOL-125, 8 Nov 2026): each is charged like a step —
    *  the vCPU and GiB it held for its seconds, plus the bytes it moved — and
    *  its credits are what the ledger charged over the period. */
-  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "search" | "browser" | "warm" | "code";
+  meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "network_in" | "network_out" | "search" | "browser" | "warm" | "code";
   quantity: number | null;
   unit: string;
   /** Credits per unit; null where nothing is priced here. */
@@ -70,6 +72,14 @@ export interface MeterLine {
    *  inside the pod line, not on the network meter). */
   sessions?: number;
   networkGb?: number;
+  /** networkGb by direction (3 Dec 2026): received and sent, each priced
+   *  apart, in GB of 10^9 bytes (networkGb keeps its GiB for older readers).
+   *  Absent when no session in the period measured a direction (none, or
+   *  only sessions from before the split). */
+  networkInGb?: number;
+  networkOutGb?: number;
+  /** GB (10^9 bytes) of lines from before the split, no direction known. */
+  networkUnsplitGb?: number;
   /** Pod meters: who pays and why, in a line the page can show. */
   note?: string;
 }
@@ -182,10 +192,16 @@ export async function usageBreakdowns(
   }
 
   let byokTokens = 0;
-  const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netBytes: 0 };
+  const comp = { coreSecs: 0, gibSecs: 0, diskGibSecs: 0, netInBytes: 0, netOutBytes: 0 };
   const sizes = new Map<string, { steps: number; secs: number; core: number; gib: number; disk: number }>();
   for (const run of runs) {
     for (const s of run.steps) {
+      // Bytes moved count whatever the status now and carried or not, as the
+      // run meter reads them (a rewound loop step, a carried step run again).
+      if (s.traffic) {
+        comp.netInBytes += s.traffic.rxBytes;
+        comp.netOutBytes += s.traffic.txBytes;
+      }
       if (s.status !== "completed" && s.status !== "failed") continue;
       if (s.carriedFrom) continue;
       const secs = s.computeSecs ?? 0;
@@ -194,7 +210,11 @@ export async function usageBreakdowns(
         comp.gibSecs += secs * s.reserved.memGiB;
         comp.diskGibSecs += secs * (s.reserved.diskGiB ?? 0);
       }
-      comp.netBytes += (s.actual?.rxBytes ?? 0) + (s.actual?.txBytes ?? 0);
+      if (s.traffic === undefined) {
+        // A record from before 3 Dec 2026: its last sandbox's.
+        comp.netInBytes += s.actual?.rxBytes ?? 0;
+        comp.netOutBytes += s.actual?.txBytes ?? 0;
+      }
       const sz = sizes.get(s.size ?? "unrecorded") ?? { steps: 0, secs: 0, core: 0, gib: 0, disk: 0 };
       sz.steps += 1;
       sz.secs += secs;
@@ -236,11 +256,18 @@ export async function usageBreakdowns(
   // Each pod meter is the sum of its ledger lines (the kind is the note's
   // first word). The browser meter is both of Chromium's pods: the account's
   // pool and the per-step browse pod.
-  const podLines = (...kinds: string[]) => ledger.filter((e) => e.usd < 0 && entryReason(e) === "pod" && kinds.includes((e.note ?? "").split(" ")[0] ?? ""));
+  // A session the plan covered is written at $0 (coveredUsd on it): it ran,
+  // so it counts here too (Codex, 3 Dec 2026), its credits adding nothing.
+  const podLines = (...kinds: string[]) => ledger.filter((e) => e.usd <= 0 && entryReason(e) === "pod" && kinds.includes((e.note ?? "").split(" ")[0] ?? ""));
   const podMeter = (meter: "search" | "browser" | "warm", kinds: string[], note: string): MeterLine => {
     const lines = podLines(...kinds);
     const secs = lines.reduce((n, e) => n + (e.meter?.computeSecs ?? 0), 0);
     const net = lines.reduce((n, e) => n + (e.meter?.netBytes ?? 0), 0);
+    const netIn = lines.reduce((n, e) => n + (e.meter?.netInBytes ?? 0), 0);
+    const netOut = lines.reduce((n, e) => n + (e.meter?.netOutBytes ?? 0), 0);
+    // A line from before the split says its total alone, no direction.
+    const split = lines.some((e) => e.meter?.netInBytes !== undefined || e.meter?.netOutBytes !== undefined);
+    const unsplit = lines.reduce((n, e) => n + (e.meter?.netInBytes === undefined && e.meter?.netOutBytes === undefined ? (e.meter?.netBytes ?? 0) : 0), 0);
     return {
       meter,
       quantity: accountWide ? r3(hours(secs)) : null,
@@ -249,6 +276,10 @@ export async function usageBreakdowns(
       credits: r3(lines.reduce((n, e) => n - e.usd, 0) / creditUsd),
       sessions: lines.length,
       networkGb: r3(net / GB),
+      // Each way only where some session measured it: a period of older
+      // sessions alone has no direction to show, not 0 and 0 (Codex).
+      ...(split ? { networkInGb: r3(netIn / TRAFFIC_GB), networkOutGb: r3(netOut / TRAFFIC_GB) } : {}),
+      ...(unsplit > 0 ? { networkUnsplitGb: r3(unsplit / TRAFFIC_GB) } : {}),
       note,
     };
   };
@@ -263,9 +294,14 @@ export async function usageBreakdowns(
     // allowance. Its credits are what the daily storage lines charged in the
     // period (only the GB over the allowance are charged).
     { meter: "storage", quantity: r3(storageGb), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.storageUsdPerGbMonth), credits: r3(storageCredits), ...(includedGb === null ? {} : { includedGb }), overGb: r3(overGb), basis: opts.storageBasis ?? "filesystem" },
-    { meter: "network", quantity: r3(comp.netBytes / GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkUsdPerGb), credits: 0 },
-    podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives, and the bytes it moves."),
-    podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live, and the bytes they move."),
+    // Both ways in GiB at the deprecated one rate, as API pins before
+    // 3 Dec 2026 read it (Codex: removing it broke them); then each way, in
+    // GB of 10^9 bytes at its own price (owner, 2 Dec 2026).
+    { meter: "network", quantity: r3((comp.netInBytes + comp.netOutBytes) / GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkUsdPerGb), credits: 0 },
+    { meter: "network_in", quantity: r3(comp.netInBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkInUsdPerGb), credits: 0 },
+    { meter: "network_out", quantity: r3(comp.netOutBytes / TRAFFIC_GB), unit: "GB", rateCreditsPerUnit: rateCredits(rates, rates?.networkOutUsdPerGb), credits: 0 },
+    podMeter("search", ["search"], "The account's search engine, charged for the vCPU and GiB it holds while it lives; the bytes it moves are inside the search price."),
+    podMeter("browser", ["browser", "browse"], "The browser pods, charged for the vCPU and GiB they hold while they live; the bytes they move are inside the browse price."),
     podMeter("warm", ["warm"], "Runtime builds when a workspace is deployed: the work a first step would otherwise do, so the account pays for it at the same rates."),
   ];
   // code_run (FOL-303): the seconds its sandboxes were charged, at the size each held (so no one rate), account-wide.
@@ -276,7 +312,10 @@ export async function usageBreakdowns(
     }
   }
   for (const m of meters) {
-    if (m.meter === "storage" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
+    // The deprecated both-ways row carries no credits of its own: network_in
+    // and network_out price the same bytes, and a client adding up the rows
+    // must not count them twice (Codex, 3 Dec 2026).
+    if (m.meter === "storage" || m.meter === "network" || m.rateCreditsPerUnit === null || m.quantity === null) continue;
     m.credits = r3(m.quantity * m.rateCreditsPerUnit);
   }
 

@@ -72,7 +72,10 @@ test("compute by meter: reserved vCPU, RAM and disk hours and the network GB, ea
   assert.equal(m.vcpu!.quantity, 4, "two steps of one hour on 2 vCPU");
   assert.equal(m.ram!.quantity, 4);
   assert.equal(m.disk!.quantity, 16);
-  assert.equal(m.network!.quantity, Math.round((4e9 / 2 ** 30) * 1000) / 1000, "1e9 bytes each way, twice, in GB of 2^30 bytes");
+  assert.equal(m.network!.quantity, Math.round((4e9 / 2 ** 30) * 1000) / 1000, "the deprecated row as before: both ways, in GB of 2^30 bytes");
+  assert.equal(m.network_in!.quantity, 2, "1e9 bytes received, twice, in GB of 10^9 bytes");
+  assert.equal(m.network!.credits, 0, "the deprecated row prices nothing: network_in and network_out price the same bytes");
+  assert.equal(m.network_out!.quantity, 2, "1e9 bytes sent, twice");
   assert.equal(m.vcpu!.unit, "vCPU-hour");
   const small = u.compute.bySize.find((s) => s.size === "small")!;
   assert.deepEqual([small.steps, small.hours, small.vcpu, small.memGiB, small.diskGiB], [2, 2, 2, 2, 8]);
@@ -96,25 +99,51 @@ test("a period outside the runs sees none of them; a scoped caller sees its own 
 const { append } = await import("../src/ledger.ts");
 const { setStorageMeasurer } = await import("../src/storage-measure.ts");
 
+// The bytes split 3:1 received to sent, as a pod line has carried since 3 Dec 2026.
 const podLine = (kind: string, pod: string, secs: number, netBytes: number, usd: number) => ({
   t: new Date().toISOString(), kind: "adjustment" as const, usd: -usd, cost: 0,
-  meter: { steps: 0, computeSecs: secs, ...(netBytes ? { netBytes } : {}) },
+  meter: { steps: 0, computeSecs: secs, ...(netBytes ? { netBytes, netInBytes: netBytes * 0.75, netOutBytes: netBytes * 0.25 } : {}) },
   note: `${kind} ${pod} ${secs}s ${(netBytes / 1048576).toFixed(1)}MB since 2026-11-08T00:00:00Z`, key: `pod:${kind}:${pod}:x`, reason: "pod" as const,
 });
 
 test("search, browser and warm builds are their own meters: hours, sessions, network GB and the credits the ledger charged", async () => {
   await append("pods", podLine("search", "s-1", 3600, 0, 0.011));
-  await append("pods", podLine("search", "s-2", 1800, 2 ** 30, 0.006));
+  await append("pods", podLine("search", "s-2", 1800, 1e9, 0.006));
   await append("pods", podLine("browser", "b-1", 7200, 0, 0.05));
-  await append("pods", podLine("browse", "b-step", 1800, 2 ** 29, 0.03));
-  await append("pods", podLine("warm", "w-1", 90, 2 ** 30, 0.002));
+  await append("pods", podLine("browse", "b-step", 1800, 0.5e9, 0.03));
+  await append("pods", podLine("warm", "w-1", 90, 1e9, 0.002));
   const u = await accountUsage("pods");
   const m = Object.fromEntries(u.compute.meters.map((x) => [x.meter, x]));
-  assert.deepEqual(u.compute.meters.map((x) => x.meter), ["vcpu", "ram", "disk", "storage", "network", "search", "browser", "warm"], "every meter has its line, in this order");
-  assert.deepEqual([m.search!.quantity, m.search!.sessions, m.search!.networkGb, m.search!.credits], [1.5, 2, 1, 1.7]);
-  assert.deepEqual([m.browser!.quantity, m.browser!.sessions, m.browser!.networkGb, m.browser!.credits], [2.5, 2, 0.5, 8], "the pool pod and the per-step browse pod are both the browser");
-  assert.deepEqual([m.warm!.quantity, m.warm!.sessions, m.warm!.networkGb, m.warm!.credits], [0.025, 1, 1, 0.2]);
+  assert.deepEqual(u.compute.meters.map((x) => x.meter), ["vcpu", "ram", "disk", "storage", "network", "network_in", "network_out", "search", "browser", "warm"], "every meter has its line, in this order");
+  assert.deepEqual([m.search!.quantity, m.search!.sessions, m.search!.networkGb, m.search!.credits], [1.5, 2, 0.931, 1.7], "networkGb keeps its GiB for older readers");
+  assert.deepEqual([m.browser!.quantity, m.browser!.sessions, m.browser!.networkGb, m.browser!.credits], [2.5, 2, 0.466, 8], "the pool pod and the per-step browse pod are both the browser");
+  assert.deepEqual([m.warm!.quantity, m.warm!.sessions, m.warm!.networkGb, m.warm!.credits], [0.025, 1, 0.931, 0.2]);
+  assert.deepEqual([m.search!.networkInGb, m.search!.networkOutGb], [0.75, 0.25], "each way apart, a GB 10^9 bytes");
   assert.match(m.warm!.note!, /account pays/);
+});
+
+test("pod traffic: a session the plan covered ($0) still counts; a line from before the split is its own figure", async () => {
+  await append("pods2", { ...podLine("search", "s-c", 600, 1e9, 0), usd: 0 });
+  await append("pods2", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netBytes: 2e9 }, note: "search s-old 60s 1907.3MB since 2026-11-08T00:00:00Z", key: "pod:search:s-old:x", reason: "pod" as const });
+  const m = (await accountUsage("pods2")).compute.meters.find((x) => x.meter === "search")!;
+  assert.equal(m.sessions, 2, "the covered session ran");
+  assert.deepEqual([m.networkInGb, m.networkOutGb, m.networkUnsplitGb], [0.75, 0.25, 2], "the covered line each way; the old line's total apart");
+});
+
+test("pod traffic: an empty period names no direction; a session that measured zero each way does", async () => {
+  const empty = (await accountUsage("pods4")).compute.meters.find((x) => x.meter === "search")!;
+  assert.equal(empty.networkInGb, undefined, "nothing measured");
+  await append("pods5", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netInBytes: 0, netOutBytes: 0 }, note: "search s-z 60s", key: "pod:search:s-z:x", reason: "pod" as const });
+  const zero = (await accountUsage("pods5")).compute.meters.find((x) => x.meter === "search")!;
+  assert.deepEqual([zero.networkInGb, zero.networkOutGb], [0, 0], "measured, and nothing moved");
+});
+
+test("pod traffic: a period of pre-split sessions alone names no direction", async () => {
+  await append("pods3", { t: new Date().toISOString(), kind: "adjustment" as const, usd: -0.01, cost: 0, meter: { steps: 0, computeSecs: 60, netBytes: 100_000 }, note: "warm w-old 60s 0.1MB", key: "pod:warm:w-old:x", reason: "pod" as const });
+  const m = (await accountUsage("pods3")).compute.meters.find((x) => x.meter === "warm")!;
+  assert.equal(m.networkInGb, undefined, "not 0: never measured");
+  assert.equal(m.networkOutGb, undefined);
+  assert.ok(m.networkUnsplitGb !== undefined, "the total is said, however small");
 });
 
 test("a caller scoped to some workspaces sees no pod hours or credits of the account's", async () => {
