@@ -1010,7 +1010,7 @@ export async function rerunFrom(
   const currentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
   const freshStep = (runIdx: number) => {
     if (!currentFlow) return null;
-    const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st));
+    const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
     if (templates.length !== currentFlow.steps.length) return null;
     const tIdx = templates.indexOf(source.steps[runIdx]);
     const now_ = currentFlow.steps[tIdx];
@@ -1116,6 +1116,11 @@ export async function rerunFrom(
       reuseEvidence: undefined,
       reuseSpoiled: undefined,
       reuseTried: undefined,
+      pinnedRun: undefined,
+      // Side-model spend and data were that run's too: inherited, side spend counted against this run's budget, and a
+      // no-data answer here would sit beside the old data (Codex FOL-668 r2).
+      sideCostUsd: undefined,
+      data: undefined,
       // FOL-162: a re-run of a conversation turn reads the conversation at
       // the first step it runs — from step 1 that is the step the task
       // reaches; from a later one, the history would otherwise reach no
@@ -1145,6 +1150,9 @@ export async function rerunFrom(
       // from a run that sent nothing, and the fresh steps must not be the
       // first to act on them for real.
       ...(source.test ? { test: true } : {}),
+      // FOL-668: "re-run from here" runs the steps it names: a reuse: step among them is not answered from a kept
+      // answer (it is still kept, for later runs).
+      fresh: true,
       // A snapshot run's re-run works on the same folder (Part B3).
       ...(source.snapshot ? { snapshot: { id: source.snapshot.id } } : {}),
       // A turn of a conversation is re-run as a turn of the same one (FOL-162):

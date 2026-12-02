@@ -259,6 +259,8 @@ test("a re-run carries the finished steps and resets the rest", async () =>
           approvedAt: "2026-08-26T00:05:00.000Z",
           loop: 3, until: "SENT", loopRemaining: 0,
           sandbox: { kind: "k8s", ref: "foldrun-run-src-abcd", consumed: 12, since: "2026-08-26T00:04:00.000Z" },
+          tries: [{ attempt: 1, costUsd: 0.02 }], attemptId: "att-1", sideCostUsd: 0.4, data: { old: true },
+          reusedFrom: { run: "run-old", step: 1 }, reuseEvidence: { key: "k", attempt: "att-1", digest: "d" }, reuseSpoiled: "x", reuseTried: true, pinnedRun: true,
         },
       ],
     } as unknown as RunRecord;
@@ -292,6 +294,13 @@ test("a re-run carries the finished steps and resets the rest", async () =>
     // And never the source run's sandbox — that pod is gone, and a carried
     // ref makes the runner try to resume it instead of starting one.
     assert.equal(fresh.sandbox, null);
+    // FOL-668 (Codex): nothing summed or kept in the source run comes along — its attempt rows were billed again,
+    // its side spend counted against this run's budget, its data sat beside a new no-data answer.
+    for (const k of ["tries", "attemptId", "sideCostUsd", "data", "reusedFrom", "reuseEvidence", "reuseSpoiled", "reuseTried", "pinnedRun"] as const) {
+      assert.equal((fresh as unknown as Record<string, unknown>)[k], undefined, k);
+    }
+    // And the steps it names run: no reuse: step is answered from a kept answer.
+    assert.equal(rerun.fresh, true);
 
     // The original record is history, untouched.
     const untouched = readRun("acme", "desk", "run-src")!;
