@@ -249,7 +249,12 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     // by the call's relay: never in the call's environment, where a secret
     // name the step picks could read it (Codex).
     const user = typeof req.headers["x-foldrun-browse-user"] === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(req.headers["x-foldrun-browse-user"]) ? req.headers["x-foldrun-browse-user"] : null;
-    if (user) relay = await startBrowseRelay(EGRESS, user, token).catch(() => null);
+    if (user) {
+      // No relay, no call: browsing with the plain login would bill the
+      // pages C4 puts inside the browse price (Codex). The step sees why.
+      relay = await startBrowseRelay(EGRESS, user, token).catch(() => null);
+      if (!relay) return refuse(res, 503, "browse service: this call's proxy relay could not start — try the call again");
+    }
     const { env, dropped } = callEnv(body.env, token, { tmp, ca, ...(relay ? { relay: relay.url } : {}) });
     if (gone.yes || res.destroyed) return;
     res.writeHead(200, { "content-type": "application/x-ndjson" });

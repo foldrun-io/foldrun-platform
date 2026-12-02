@@ -17,7 +17,7 @@
 //
 // A meter closes when its lease is released on this process
 // (closeExchangesOf: at once with nothing in flight, else when the last
-// exchange ends, within RELEASE_MS), or once idle with nothing in flight; it checkpoints on
+// exchange ends, within releaseMs()), or once idle with nothing in flight; it checkpoints on
 // bytes and on the clock meanwhile, so a replica that never sees the release
 // still lands what it counted within CHECKPOINT_MS.
 
@@ -78,11 +78,11 @@ export class ExchangeMeter {
   }
 
   /** The lease is released: close now with nothing in flight, else when the
-   *  last exchange ends — its tail counted — or at RELEASE_MS at the latest. */
+   *  last exchange ends — its tail counted — or at releaseMs() at the latest. */
   release(): void {
     if (this.closed || this.releasing) return;
     if (!this.inflight) return this.close();
-    this.releasing = setTimeout(() => this.close(), RELEASE_MS);
+    this.releasing = setTimeout(() => this.close(), releaseMs());
     this.releasing.unref?.();
   }
 
@@ -108,7 +108,9 @@ export class ExchangeMeter {
 }
 
 /** How long a released meter waits for its exchanges in flight. */
-const RELEASE_MS = 60_000;
+function releaseMs(): number {
+  return Number(process.env.FOLDRUN_TRAFFIC_RELEASE_MS) || 60_000;
+}
 
 /** How long a meter with nothing in flight stays open for the next request. */
 function idleMs(): number {

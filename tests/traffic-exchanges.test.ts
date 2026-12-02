@@ -470,3 +470,35 @@ test("a refused WebSocket counts as forward() counts an answer: the status line 
     s.close();
   }
 });
+
+test("a receipt read before the release changes nothing: a response still streaming is counted whole", async () => {
+  process.env.FOLDRUN_TRAFFIC_RELEASE_MS = "100";
+  const slow = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-length": "50000" });
+    let n = 0;
+    const iv = setInterval(() => {
+      res.write(Buffer.alloc(5_000));
+      if (++n === 10) {
+        clearInterval(iv);
+        res.end();
+      }
+    }, 50);
+  });
+  await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
+  const sp = (slow.address() as net.AddressInfo).port;
+  try {
+    await withProxy(async (port) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x12", grant: open(), step: 0, meter: meterId() } as never))!;
+      const done = viaProxy(port, `http://localhost:${sp}/slow`, auth("foldrun", tokenOf(lease.proxy!)));
+      await new Promise((r) => setTimeout(r, 120));
+      await lease.traffic!(); // a progress read, mid-stream
+      assert.equal((await done).body.length, 50_000);
+      await lease.release();
+      const r = (await lease.traffic!())!;
+      assert.ok(r.rxBytes >= 50_000, `received ${r.rxBytes}: the read before the release did not close the meter`);
+    });
+  } finally {
+    delete process.env.FOLDRUN_TRAFFIC_RELEASE_MS;
+    slow.close();
+  }
+});

@@ -1415,6 +1415,7 @@ export const egressHooks: EgressHooks = {
     const mine: Issued = { lease, merged: {} };
     issued.set(key, mine);
     const door = forwardDoorUrl(base, token);
+    let releasedHere = false;
     const self: EgressLease = {
       url: `${base}/e/${token}`,
       // The search door (search-door.ts): only a grant with `search` is
@@ -1431,11 +1432,14 @@ export const egressHooks: EgressHooks = {
         const k = receiptKeyOf(lease);
         if (!k) return null;
         // After the release: the exchanges it left in flight here end first
-        // (a sandbox that is gone closes them at once), at most 10 s.
-        await exchangesSettled(token, 10_000);
+        // (a sandbox that is gone closes them at once), at most 10 s. Before
+        // it, a read is a reading of what has landed so far, and changes
+        // nothing about the meters (Codex: a read must not start a release).
+        if (releasedHere) await exchangesSettled(token, 10_000);
         return readReceipt(k);
       },
       release: async () => {
+        releasedHere = true;
         reported.delete(token);
         // Tunnels this process holds under the lease close now, so their last
         // checkpoints are sent before the runner reads the receipt. A proxy
@@ -3209,6 +3213,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     throw err;
   }
   if (!lease) return deny(401, "egress: no such lease — the step it belonged to is over");
+  heldForRelease(lease.token, res);
   const host = hostOf(parsed.target);
   if (!host) return deny(400, "egress: target is not a URL");
   // This door is for credentials: only a host a secret was granted to.
@@ -3548,6 +3553,16 @@ export function boundSecretRefusal(target: string, bound: string[]): string | nu
   }
   if (u.protocol !== "https:") return `${bound.join(", ")} is filled over https only`;
   return null;
+}
+
+/** A request under a lease, known to the lease's release from the moment
+ *  its lease was accepted until its response or socket closes: a read
+ *  after the release waits for it, whatever it was still waiting on (a
+ *  vendor gate reading its body, a site check) (Codex). */
+function heldForRelease(token: string, closer: { once(event: "close", fn: () => void): unknown; destroyed?: boolean }): void {
+  const done = exchangePending(token);
+  if (closer.destroyed) return done();
+  closer.once("close", done);
 }
 
 /** forward(), its exchange known to the lease's release from the start: a
@@ -4613,6 +4628,7 @@ async function handleForwardHttp(req: http.IncomingMessage, res: http.ServerResp
     if (got.status === 407) res.setHeader("proxy-authenticate", 'Basic realm="foldrun"');
     return deny(got.status, got.message);
   }
+  heldForRelease(got.lease.token, res);
   const target = req.url ?? "";
   const host = hostOf(target);
   if (!host) return deny(400, "egress: not an absolute http:// URL");
@@ -4669,6 +4685,7 @@ const intercepted = http.createServer((req, res) => {
       throw err;
     }
     if (!lease) return deny(401, "egress: no such lease — the step it belonged to is over");
+    heldForRelease(lease.token, res);
     const target = interceptedTarget(t, req.url);
     if (!target) return deny(400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
@@ -4702,6 +4719,7 @@ intercepted.on("upgrade", (req: http.IncomingMessage, socket: net.Socket, head: 
       throw err;
     }
     if (!lease) return answerSocket(socket, 401, "egress: no such lease — the step it belonged to is over");
+    heldForRelease(lease.token, socket);
     const target = interceptedTarget(t, req.url);
     if (!target) return answerSocket(socket, 400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
@@ -4961,6 +4979,7 @@ export function startEgressProxy(listenPort = port()): Promise<{ port: number; c
           return answerSocket(socket, 503, err instanceof Error ? err.message : "egress: the lease store did not answer");
         }
         if (!lease) return answerSocket(socket, 401, "egress: no such lease — the step it belonged to is over");
+        heldForRelease(lease.token, socket);
         const host = hostOf(parsed.target);
         if (!host || !grantedHost(lease.grant, host)) return answerSocket(socket, 403, "egress: a WebSocket through this door is for a held vendor browser's own vendor only");
         const g = await vendorUpgradeGate(lease, parsed.target, host);
