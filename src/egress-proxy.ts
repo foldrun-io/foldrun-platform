@@ -4711,12 +4711,17 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     // answer; one gone quiet is closed (Codex).
     const ms = Number(process.env.FOLDRUN_EGRESS_HALF_OPEN_MS) || 30_000;
     let t: NodeJS.Timeout;
+    // Bytes that have reached the client: progress, unlike a buffer that
+    // only waits on a client that stopped reading (Codex).
+    const delivered = () => socket.bytesWritten - socket.writableLength;
+    let seen = delivered();
     const arm = () => {
       clearTimeout(t);
+      seen = delivered();
       t = setTimeout(() => {
-        // Still handing bytes to a slow client (the pipe has paused the
-        // site meanwhile): that is not idle (Codex).
-        if (socket.writableLength > 0) return arm();
+        // Still handing bytes to a slow client that is taking them (the
+        // pipe has paused the site meanwhile): not idle. Stalled: closed.
+        if (socket.writableLength > 0 && delivered() > seen) return arm();
         counts();
         upstream.destroy();
         socket.destroy();
