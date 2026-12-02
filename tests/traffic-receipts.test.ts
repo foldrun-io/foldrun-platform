@@ -144,7 +144,8 @@ test("on Redis: advance only, writers add, exempt apart, kept with an expiry", {
     out.push(await cache().ttl("foldrun:traffic:" + key.tenant + ":" + key.runId + ":" + key.meter));
     console.log(JSON.stringify(out));
     await cache().quit();
-  `], { encoding: "utf8", env: { ...process.env } });
+  `], { encoding: "utf8", env: { ...process.env }, timeout: 20_000 });
+  assert.equal(run.error, undefined, `the Redis check did not finish (is ${redisUrl} up?): ${run.error}`);
   assert.equal(run.status, 0, run.stderr);
   const out = JSON.parse(run.stdout.trim().split("\n").at(-1)!);
   assert.deepEqual(out.slice(0, 6), [true, false, true, false, true, true]);
@@ -414,6 +415,58 @@ test("a client that sends its FIN leaves nothing open behind it, even when the s
     // Whatever failed, nothing half-open keeps the test process alive.
     for (const c of clients) c.destroy();
     for (const s of held) s.destroy();
+    await stopEgressProxy();
+    delete process.env.FOLDRUN_EGRESS_URL;
+    site.close();
+  }
+});
+
+test("after a client's FIN a site still sending finishes its answer; the grace counts idle time", async () => {
+  resetReceiptsForTest();
+  process.env.FOLDRUN_EGRESS_HALF_OPEN_MS = "300";
+  // Sends a chunk every 100 ms for a second after the FIN, then ends.
+  const site = net.createServer({ allowHalfOpen: true }, (s) => {
+    s.on("data", () => undefined);
+    s.on("end", () => {
+      let n = 0;
+      const iv = setInterval(() => {
+        s.write("x".repeat(100));
+        if (++n === 10) {
+          clearInterval(iv);
+          s.end();
+        }
+      }, 100);
+    });
+  });
+  await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
+  const sitePort = (site.address() as net.AddressInfo).port;
+  const proxy = await startEgressProxy(0);
+  process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
+  const c = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+  try {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-slow", grant: { secrets: {}, network: { level: "trusted", hosts: ["localhost"] } }, step: 0, meter: "abab1212-1111-2222-3333-444455556666" } as never))!;
+    const auth = Buffer.from(`foldrun:${new URL(lease.proxy!).password}`).toString("base64");
+    await new Promise<void>((r) => c.once("connect", () => r()));
+    let got = "";
+    const ended = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`no end: ${got.length} bytes`)), 5_000);
+      c.on("data", (d) => {
+        got += String(d);
+        if (got.includes("\r\n\r\n") && !c.writableEnded) c.end();
+      });
+      c.once("end", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    c.write(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+    await ended;
+    const body = got.slice(got.indexOf("\r\n\r\n") + 4);
+    assert.equal(body.length, 1_000, "the whole answer, a second long, past a 300 ms grace");
+    await lease.release();
+  } finally {
+    delete process.env.FOLDRUN_EGRESS_HALF_OPEN_MS;
+    c.destroy();
     await stopEgressProxy();
     delete process.env.FOLDRUN_EGRESS_URL;
     site.close();

@@ -4707,13 +4707,25 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   // both sides close — a site that keeps its half open must not hold the
   // tunnel (and its meter) until the lease ends (Codex).
   socket.once("end", () => {
-    const t = setTimeout(() => {
-      counts();
-      upstream.destroy();
-      socket.destroy();
-    }, Number(process.env.FOLDRUN_EGRESS_HALF_OPEN_MS) || 30_000);
-    t.unref?.();
-    socket.once("close", () => clearTimeout(t));
+    // Idle time, not a fixed deadline: a site still sending finishes its
+    // answer; one gone quiet is closed (Codex).
+    const ms = Number(process.env.FOLDRUN_EGRESS_HALF_OPEN_MS) || 30_000;
+    let t: NodeJS.Timeout;
+    const arm = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        counts();
+        upstream.destroy();
+        socket.destroy();
+      }, ms);
+      t.unref?.();
+    };
+    arm();
+    upstream.on("data", arm);
+    socket.once("close", () => {
+      clearTimeout(t);
+      upstream.off("data", arm);
+    });
   });
   upstream.on("close", () => {
     socket.destroy();
