@@ -164,16 +164,26 @@ export async function saveOAuthClient(
       (opts.only === "resource" || (current.token_url === config.token_url && current.client_id === config.client_id));
     // A name nobody holds: one insert-if-absent, which of two racing callers
     // exactly one wins (a row that is not there cannot be locked).
-    if (!(await store.claim(tenant, name, record))) {
+    // A name removed between a failed claim and the locked read is claimed
+    // again, never upserted (another caller may claim it in that gap).
+    for (let tries = 0; ; tries++) {
+      if (await store.claim(tenant, name, record)) break;
       let held: OAuthClientRecord | undefined;
+      let gone = false;
       await store.update(tenant, name, (current) => {
-        if (current && !fits(current)) {
+        if (!current) {
+          gone = true;
+          return null;
+        }
+        if (!fits(current)) {
           held = current;
           return null;
         }
         return record;
       });
       if (held) throw savedAppConflict(name, held.resource);
+      if (!gone) break;
+      if (tries >= 3) throw savedAppConflict(name, undefined);
     }
   } else {
     await store.put(tenant, name, record);

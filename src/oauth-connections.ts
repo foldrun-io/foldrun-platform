@@ -202,7 +202,9 @@ export async function rememberConnection(
     // by another app — taken since the list above, by a racing connect — is
     // never written over; the next name is tried.
     const names = same ? [same.name] : [base, byId, byResource, ...Array.from({ length: 5 }, (_, i) => `${byResource}-${i + 2}`)].filter((n) => !saved.some((c) => c.name === n));
-    const candidates = names.length ? names : [`${byResource}-${crypto.randomBytes(3).toString("hex")}`];
+    // Always a fresh name last: a candidate taken between the list and its
+    // claim must not end the connect after the credential is stored.
+    const candidates = [...names, `${byResource}-${crypto.randomBytes(3).toString("hex")}`];
     client = null;
     for (const name of candidates) {
       try {
