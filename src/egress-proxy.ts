@@ -4703,6 +4703,18 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     counts();
     upstream.destroy();
   });
+  // The client sent its FIN: the site gets a short while to answer, then
+  // both sides close — a site that keeps its half open must not hold the
+  // tunnel (and its meter) until the lease ends (Codex).
+  socket.once("end", () => {
+    const t = setTimeout(() => {
+      counts();
+      upstream.destroy();
+      socket.destroy();
+    }, Number(process.env.FOLDRUN_EGRESS_HALF_OPEN_MS) || 30_000);
+    t.unref?.();
+    socket.once("close", () => clearTimeout(t));
+  });
   upstream.on("close", () => {
     socket.destroy();
     // Sent: only what a live sample saw leave (a destroy, by either side or

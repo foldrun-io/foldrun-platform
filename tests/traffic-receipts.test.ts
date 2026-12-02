@@ -331,34 +331,47 @@ test("a closed meter stops for good after its tries, and a close mid-backoff sta
   }
 });
 
-test("a client that sends its FIN right after CONNECT leaves nothing open behind it", async () => {
+test("a client that sends its FIN leaves nothing open behind it, even when the site keeps its half open", async () => {
   resetReceiptsForTest();
-  let dialled = 0;
-  const site = net.createServer((s) => {
-    dialled += 1;
-    s.destroy();
+  process.env.FOLDRUN_EGRESS_HALF_OPEN_MS = "300";
+  const held: net.Socket[] = [];
+  // A site that never ends its side.
+  const site = net.createServer({ allowHalfOpen: true }, (s) => {
+    held.push(s);
+    s.on("data", () => undefined);
+    s.on("end", () => undefined);
   });
   await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
   const sitePort = (site.address() as net.AddressInfo).port;
   const proxy = await startEgressProxy(0);
   process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
+  const { tunnelsOpen } = await import("../src/egress-tunnels.ts");
   try {
     const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-fin", grant: { secrets: {}, network: { level: "trusted", hosts: ["localhost"] } }, step: 0, meter: "ff00ff00-1111-2222-3333-444455556666" } as never))!;
     const auth = Buffer.from(`foldrun:${new URL(lease.proxy!).password}`).toString("base64");
-    const c = net.connect(proxy.port, "127.0.0.1");
-    await new Promise<void>((r) => c.once("connect", () => r()));
-    // The request and the FIN together: the proxy sees a half-open client.
-    c.end(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
-    c.resume();
-    await new Promise<void>((r) => c.once("close", () => r()));
-    await new Promise((r) => setTimeout(r, 200));
-    // A paused socket has not read its FIN yet, so the proxy may still dial
-    // once (at most); the pipe then reads the FIN and both sides close.
-    assert.ok(dialled <= 1, `at most one dial: ${dialled}`);
-    const { tunnelsOpen } = await import("../src/egress-tunnels.ts");
-    assert.equal(tunnelsOpen(), 0, "no tunnel left on the books");
+    const token = decodeURIComponent(new URL(lease.proxy!).password);
+    // 1. The FIN with the request: at most one dial, then nothing open.
+    const early = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+    await new Promise<void>((r) => early.once("connect", () => r()));
+    early.end(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+    early.resume();
+    // 2. The FIN once the tunnel is up.
+    const late = net.connect({ port: proxy.port, host: "127.0.0.1", allowHalfOpen: true });
+    await new Promise<void>((r) => late.once("connect", () => r()));
+    late.write(`CONNECT localhost:${sitePort} HTTP/1.1\r\nHost: localhost:${sitePort}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+    await new Promise<void>((r) => late.once("data", () => r()));
+    late.resume();
+    late.end();
+    const t0 = Date.now();
+    while (tunnelsOpen(token) > 0 && Date.now() - t0 < 3_000) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(tunnelsOpen(token), 0, "the proxy closed the tunnel after the grace period, not at the lease's end");
+    assert.ok(held.length <= 2);
     await lease.release();
+    early.destroy();
+    late.destroy();
   } finally {
+    delete process.env.FOLDRUN_EGRESS_HALF_OPEN_MS;
+    for (const s of held) s.destroy();
     await stopEgressProxy();
     delete process.env.FOLDRUN_EGRESS_URL;
     site.close();
