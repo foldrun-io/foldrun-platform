@@ -19,7 +19,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import type http from "node:http";
-import { Agent, buildConnector, fetch as undiciFetch } from "undici";
+import { Agent, buildConnector, fetch as undiciFetch, type Dispatcher } from "undici";
 import { capBody, MAX_BYTES } from "../../foldrun-core/src/untrusted-fetch.ts";
 
 const blocked = new net.BlockList();
@@ -312,6 +312,97 @@ export function upgradePublic(
   });
 }
 
+/** What one exchange moved upstream, as HTTP bytes: told to as they pass. */
+export interface WireCount {
+  /** Bytes sent to the site: the request head, then its body. */
+  tx(n: number): void;
+  /** Bytes the site sent back: the response head, then its body as it came
+   *  (still compressed — fetch decodes after this point). */
+  rx(n: number): void;
+}
+
+/** The size of a head as HTTP/1.1 writes it: the first line, each header
+ *  line, and the blank line. Headers come as undici hands them: an object
+ *  (a value may be a list) or a flat [name, value, …] list. */
+export function headBytes(first: string, headers: unknown): number {
+  let n = Buffer.byteLength(first) + 2 + 2;
+  const line = (k: unknown, v: unknown) => {
+    for (const one of Array.isArray(v) ? v : [v]) n += Buffer.byteLength(String(k)) + 2 + Buffer.byteLength(String(one)) + 2;
+  };
+  if (Array.isArray(headers)) for (let i = 0; i + 1 < headers.length; i += 2) line(headers[i], headers[i + 1]);
+  else if (headers && typeof headers === "object") for (const [k, v] of Object.entries(headers)) if (v !== undefined) line(k, v);
+  return n;
+}
+
+function bodyBytes(chunk: unknown): number {
+  if (typeof chunk === "string") return Buffer.byteLength(chunk);
+  if (chunk && typeof (chunk as ArrayBufferView).byteLength === "number") return (chunk as ArrayBufferView).byteLength;
+  return 0;
+}
+
+/** A request body counted as undici takes it, the same body handed on. */
+async function* countedBody(body: AsyncIterable<unknown> | Iterable<unknown>, c: WireCount): AsyncGenerator<unknown> {
+  for await (const chunk of body as AsyncIterable<unknown>) {
+    c.tx(bodyBytes(chunk));
+    yield chunk;
+  }
+}
+
+/** The handler fetch gave, with the response's head and body counted as
+ *  they arrive (raw: before fetch decodes them). Both of undici's handler
+ *  shapes are counted; it calls one or the other, never both. */
+function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler): Dispatcher.DispatchHandler {
+  type Fn = (...a: unknown[]) => unknown;
+  const h = handler as unknown as Record<string | symbol, unknown>;
+  const call = (name: string, args: unknown[]) => (typeof h[name] === "function" ? (h[name] as Fn).apply(handler, args) : undefined);
+  return new Proxy(handler, {
+    get(target, prop) {
+      if (prop === "onResponseStart") {
+        return (controller: unknown, statusCode: number, headers: unknown, statusMessage?: string) => {
+          c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusMessage ?? ""}`, headers));
+          return call("onResponseStart", [controller, statusCode, headers, statusMessage]);
+        };
+      }
+      if (prop === "onResponseData") {
+        return (controller: unknown, chunk: Buffer) => {
+          c.rx(chunk.length);
+          return call("onResponseData", [controller, chunk]);
+        };
+      }
+      if (prop === "onHeaders" && typeof h.onHeaders === "function") {
+        return (statusCode: number, rawHeaders: unknown, resume: unknown, statusText?: string) => {
+          c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusText ?? ""}`, rawHeaders));
+          return call("onHeaders", [statusCode, rawHeaders, resume, statusText]);
+        };
+      }
+      if (prop === "onData" && typeof h.onData === "function") {
+        return (chunk: Buffer) => {
+          c.rx(chunk.length);
+          return call("onData", [chunk]);
+        };
+      }
+      const v = Reflect.get(target, prop, target) as unknown;
+      return typeof v === "function" ? (v as Fn).bind(target) : v;
+    },
+  });
+}
+
+/** The dispatcher, counting each exchange it carries into `c`. */
+function counted(d: Dispatcher, c: WireCount): Dispatcher {
+  return d.compose((dispatch) => (opts, handler) => {
+    c.tx(headBytes(`${opts.method} ${opts.path} HTTP/1.1`, opts.headers));
+    const b = opts.body as unknown;
+    let body = opts.body;
+    if (b != null) {
+      if (typeof b === "string" || (b && typeof (b as ArrayBufferView).byteLength === "number")) c.tx(bodyBytes(b));
+      else if (b && (typeof (b as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function" || typeof (b as Iterable<unknown>)[Symbol.iterator] === "function")) body = countedBody(b as AsyncIterable<unknown>, c) as never;
+    }
+    return dispatch({ ...opts, body }, countingHandler(c, handler));
+  });
+}
+
+let plainAgent: Agent | null = null;
+
 /** fetch() for a URL a tenant chose: refused outright when it names an
  *  internal host, and pinned to public addresses at connect time.
  *
@@ -328,7 +419,7 @@ export function upgradePublic(
  *  caller says): past it the body errors with ResponseTooLarge, never ends
  *  short as if whole. Infinity for a caller that streams with its own
  *  limits (the egress proxy). */
-export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number; bound?: boolean } = {}): Promise<Response> {
+export async function fetchPublic(url: string, init: RequestInit = {}, opts: { clientCert?: ClientCert; maxBytes?: number; bound?: boolean; count?: WireCount } = {}): Promise<Response> {
   const maxBytes = opts.maxBytes ?? MAX_BYTES;
   const mode = init.redirect ?? "follow";
   let current = url;
@@ -339,7 +430,7 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
   for (let hop = 0; ; hop++) {
     const why = refuseInternalUrl(current);
     if (why) throw new PrivateAddressError(hop ? `redirected to ${why}` : why);
-    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert, opts.bound === true);
+    const res = await hop_.fetch(current, { ...init, method, headers, body: body ?? undefined, redirect: "manual" }, cert, opts.bound === true, opts.count);
     const location = res.headers.get("location");
     if (!REDIRECTS.has(res.status) || !location || mode === "manual") return capBody(res, maxBytes, current);
     if (mode === "error") {
@@ -378,13 +469,19 @@ export async function fetchPublic(url: string, init: RequestInit = {}, opts: { c
  *  "public" first hop in front of a loopback server. */
 export const hop_ = { fetch: fetchOnce };
 
-async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false): Promise<Response> {
+async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false, count?: WireCount): Promise<Response> {
+  const via = (d: Dispatcher) => (count ? counted(d, count) : d);
   // A client certificate rides on its own guarded dispatcher (certDispatcher).
-  if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: certDispatcher(clientCert, bound) } as never)) as unknown as Response;
+  if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: via(certDispatcher(clientCert, bound)) } as never)) as unknown as Response;
   // A site-bound secret never goes to this machine, whatever the policy.
-  if (bound) return (await undiciFetch(url, { ...init, dispatcher: boundDispatcher() } as never)) as unknown as Response;
-  if (privateAllowed()) return fetch(url, init);
+  if (bound) return (await undiciFetch(url, { ...init, dispatcher: via(boundDispatcher()) } as never)) as unknown as Response;
+  if (privateAllowed()) {
+    if (!count) return fetch(url, init);
+    // Counted: undici's own fetch on a plain agent of this package, so the
+    // counting hook and the fetch are the same version.
+    return (await undiciFetch(url, { ...init, dispatcher: via((plainAgent ??= new Agent())) } as never)) as unknown as Response;
+  }
   // undici's own fetch: a dispatcher from this package handed to Node's
   // bundled fetch is a cross-version pairing that breaks on upgrades.
-  return (await undiciFetch(url, { ...init, dispatcher: publicOnlyDispatcher() } as never)) as unknown as Response;
+  return (await undiciFetch(url, { ...init, dispatcher: via(publicOnlyDispatcher()) } as never)) as unknown as Response;
 }

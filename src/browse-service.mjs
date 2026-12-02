@@ -94,7 +94,12 @@ export function callEnv(sent, token, opts = {}) {
   }
   const egress = opts.egress ?? EGRESS;
   const u = new URL(egress);
-  const door = `${u.protocol}//foldrun:${token}@${u.host}`;
+  // The proxy's signed name for this lease's browse service, when it sent
+  // one (traffic plan C4: browsing is inside the browse price): the forward
+  // door counts what the browser moves as exempt. Anything else, the plain
+  // name (the step's own traffic).
+  const user = typeof opts.user === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(opts.user) ? opts.user : "foldrun";
+  const door = `${u.protocol}//${user}:${token}@${u.host}`;
   Object.assign(env, {
     HTTPS_PROXY: door, HTTP_PROXY: door, https_proxy: door, http_proxy: door,
     // The service's own calls (none, today) and the live-view frames go to
@@ -238,7 +243,8 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     try { fs.lstatSync(wsLink); } catch { wsTaken = false; }
     if (!wsTaken) fs.symlinkSync(path.relative(cwd, root) || ".", wsLink, "dir");
     const ca = typeof req.headers["x-foldrun-egress-ca"] === "string" ? req.headers["x-foldrun-egress-ca"] : undefined;
-    const { env, dropped } = callEnv(body.env, token, { tmp, ca });
+    const user = typeof req.headers["x-foldrun-browse-user"] === "string" ? req.headers["x-foldrun-browse-user"] : undefined;
+    const { env, dropped } = callEnv(body.env, token, { tmp, ca, user });
     if (gone.yes || res.destroyed) return;
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
