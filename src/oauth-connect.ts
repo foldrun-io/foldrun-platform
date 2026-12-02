@@ -21,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { setSecret, setOAuth2Secret, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
+import { setSecret, setOAuth2Secret, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
 import { oauthTokenRequest, readTokenResponse, type TokenAuth, type TokenResponse } from "../../foldrun-core/src/oauth-token.ts";
 import { startDeviceAuthorization, pollDeviceToken } from "../../foldrun-core/src/oauth-device.ts";
 import { generateDpopKey, dpopProof, dpopNonceFor, noteDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -546,7 +546,13 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   }
 
   // No refresh token — a provider whose access tokens live long (GitHub).
-  // A static secret is the honest representation of that.
+  // A static secret is the honest representation of that. A token is the
+  // provider's data: one that begins like a stored recipe (@token-exchange,
+  // @oauth2 …) would be read as one at the next run and could send another
+  // secret where its JSON says — refused, never stored.
+  if (isRecipeValue(payload.access_token!)) {
+    throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
+  }
   setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace);
   // Which app made it, and at what scopes: Reconnect needs both.
   await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
