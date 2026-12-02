@@ -2124,6 +2124,8 @@ export const sharedAgents = pgTable(
     busyTurn: text("busy_turn"),
     busySince: timestamp("busy_since", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+    /** When the worker's pass last tried this project's waiting turns (kickWaitingShared): it takes the least recently tried first. */
+    lastKicked: timestamp("last_kicked", { withTimezone: true }),
   },
   (t) => [primaryKey({ columns: [t.tenant, t.workspace] })],
 );

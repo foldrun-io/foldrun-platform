@@ -33,9 +33,13 @@ if (!url) {
     const { deleteTenantSessionMessages } = await import("../src/session-messages.ts");
     await deleteTenantSessionMessages(T);
     const { db } = await import("../src/db.ts");
-    await db()?.query(`DELETE FROM users WHERE tenant=$1`, [T]);
-    await db()?.query(`DELETE FROM queue WHERE tenant=$1`, [T]);
-    await db()?.query(`DELETE FROM run_records WHERE tenant=$1`, [T]);
+    for (const t of [T, `${T}k`]) {
+      await db()?.query(`DELETE FROM users WHERE tenant=$1`, [t]);
+      await db()?.query(`DELETE FROM queue WHERE tenant=$1`, [t]);
+      await db()?.query(`DELETE FROM run_records WHERE tenant=$1`, [t]);
+      await db()?.query(`DELETE FROM shared_turns WHERE tenant=$1`, [t]);
+      await db()?.query(`DELETE FROM shared_agents WHERE tenant=$1`, [t]);
+    }
     const { setSharedStartFaultForTests } = await import("../src/queue.ts");
     setSharedStartFaultForTests(null);
     await db()?.end();
@@ -773,6 +777,77 @@ if (!url) {
     } finally {
       await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
     }
+  });
+
+  test("a sender demoted after the job was queued, and the worker claims it first: refused at the claim, nothing runs or is held, the next turn starts (Codex r4)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const { claimNext } = await import("../src/queue.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "demoted-claim";
+    await people("ana", "ben");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "ana's", runId: `dc-${T}` });
+    assert.deepEqual(await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "ana's", snapshot: null, revision: 0 }), { ok: true });
+    await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${a.turn.runId}`, T, W, a.turn.runId]);
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    // Demoted, and no finisher runs before the worker: the claim is the first to look.
+    await db()!.query(`UPDATE users SET role='viewer' WHERE id='ana'`);
+    try {
+      const took: string[] = [];
+      for (let claim = await claimNext(); claim; claim = await claimNext()) {
+        took.push(claim.job.runId);
+        if (claim.job.runId !== a.turn.runId) await claim.release();
+      }
+      assert.ok(!took.includes(a.turn.runId!), "the worker never gets her job to drive");
+      assert.equal(await jobOf(a.turn.runId!), false);
+      assert.equal(readRun(T, W, a.turn.runId!)?.status, "failed");
+      assert.equal(await holdOf(a.turn.runId!), 0);
+      const s = await readSharedAgent(T, W);
+      const t = s.turns.find((x) => x.id === a.turn.id)!;
+      assert.equal(t.status, "failed");
+      assert.match(t.note ?? "", /no longer an editor/);
+      assert.equal(s.busy?.turn ?? s.turns.find((x) => x.id === b.turn.id)?.id, b.turn.id, "Ben's turn was kicked");
+      assert.notEqual(s.turns.find((x) => x.id === b.turn.id)?.status, "waiting");
+    } finally {
+      await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
+    }
+  });
+
+  test("the worker's pass tries the least recently tried projects first: 60 busy ones are all tried within two passes of 50; passes never overlap (Codex r4)", async () => {
+    const { kickWaitingShared } = await sa();
+    const { writeRun } = await import("../../foldrun-core/src/store.ts");
+    const { db } = await import("../src/db.ts");
+    const K = `${T}k`;
+    const at = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();
+    await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, owner) VALUES ($1, $2, $3, 'x', 'x', $4, true) ON CONFLICT (id) DO NOTHING`, [`own-${K}`, `own@${K}.test`, K, at(0)]);
+    await db()!.query(`INSERT INTO users (id, email, tenant, salt, hash, created_at, role) VALUES ($1, $2, $3, 'x', 'x', $4, 'editor') ON CONFLICT (id) DO NOTHING`, [`kay-${K}`, `kay@${K}.test`, K, at(1)]);
+    // Sixty projects, each with a turn whose run a worker has (claimed, its sender still an editor) and a turn
+    // waiting: a pass moves nothing in them. The oldest-touched fifty would be the same fifty every time.
+    for (let i = 0; i < 60; i++) {
+      const ws = `k${i}`;
+      const run = `kr${i}-${K}`;
+      await db()!.query(
+        `INSERT INTO shared_agents (tenant, workspace, busy_run, busy_turn, busy_since, updated_at) VALUES ($1, $2, $3, $4, now() - interval '11 minutes', now() - make_interval(mins => $5))`,
+        [K, ws, run, `kt${i}-${K}`, 120 - i],
+      );
+      await db()!.query(`INSERT INTO shared_turns (id, tenant, workspace, kind, author, prompt, status, run_id, base_revision) VALUES ($1, $2, $3, 'turn', $4, 'p', 'running', $5, 0)`, [`kt${i}-${K}`, K, ws, `kay-${K}`, run]);
+      await db()!.query(`INSERT INTO shared_turns (id, tenant, workspace, kind, author, prompt, status, run_id, base_revision) VALUES ($1, $2, $3, 'turn', $4, 'w', 'waiting', NULL, 0)`, [`kw${i}-${K}`, K, ws, `kay-${K}`]);
+      writeRun(K, ws, {
+        id: run, flow: "adhoc:coder", status: "queued", startedAt: new Date().toISOString(), finishedAt: null, context: { id: "shared", key: "k", shared: true },
+        steps: [{ agent: "coder", instruction: "x", group: 1, optional: false, status: "pending", events: [], result: null, costUsd: null }],
+      } as never);
+      await db()!.query(`INSERT INTO queue (tenant, workspace, run_id, seq, claimed_at, claimed_by) VALUES ($1, $2, $3, 1, now(), 'another-worker')`, [K, ws, run]);
+    }
+    assert.equal(await kickWaitingShared({ tenant: K, limit: 50 }), 50);
+    assert.equal(await kickWaitingShared({ tenant: K, limit: 50 }), 50);
+    const tried = (await db()!.query(`SELECT count(*)::int AS n FROM shared_agents WHERE tenant=$1 AND last_kicked IS NOT NULL`, [K])).rows[0].n;
+    assert.equal(tried, 60, "every project tried within two passes");
+    // Nothing moved in them: still busy, still waiting.
+    assert.equal((await db()!.query(`SELECT count(*)::int AS n FROM shared_turns WHERE tenant=$1 AND status='waiting'`, [K])).rows[0].n, 60);
+    // One install-wide pass at a time: a second one while the first runs is skipped.
+    const [, second] = await Promise.all([kickWaitingShared({ limit: 1 }), kickWaitingShared({ limit: 1 })]);
+    assert.equal(second, 0);
   });
 
   test("a stranded run's clean-up is one transaction: when part of it fails, the turn still holds the agent and nothing is half done (Codex r3)", async () => {

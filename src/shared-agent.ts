@@ -743,8 +743,10 @@ async function editorUnderLock(c: PoolClient, f: SharedFinisher, author: string)
  * and saw it unclaimed), its record failed saying why if still queued, its
  * admission hold let go — all with the turn, or none (Codex r3).
  */
-async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, runId: string, why: string): Promise<void> {
-  await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_at IS NULL`, [runId]);
+async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, runId: string, why: string, claimedBy?: string): Promise<void> {
+  // Unclaimed, or claimed by the one worker that is refusing it now (admitSharedClaim) — never another's.
+  if (claimedBy) await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_by=$2`, [runId, claimedBy]);
+  else await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_at IS NULL`, [runId]);
   const rec = (await c.query<{ record: unknown }>(`SELECT record FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
   const { summarizeRun } = await import("../../foldrun-core/src/store.ts");
   type Run = Parameters<typeof summarizeRun>[0];
@@ -759,6 +761,63 @@ async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, 
     await runRewriteOn(c, tenant, workspace, run, summarizeRun(run), false);
   }
   await c.query(`DELETE FROM reservations WHERE run_id=$1`, [runId]);
+}
+
+/**
+ * The worker just claimed a job (Codex r4): if its run is a shared turn that
+ * holds the agent, its sender must still be an editor before anything of it
+ * runs — the other end of the rule the finisher keeps while the job waits.
+ * Checked in one transaction, in the start's order: the people lock
+ * (shared; a role change takes it alone), the project's lock, the agent row,
+ * the job (still this worker's claim), then the sender's role read on this
+ * connection. Demoted: the job deleted, the record failed, the hold let go,
+ * the turn failed and the agent freed, together; the next turn is kicked;
+ * `refused`, and the worker drives nothing. Anything else: `go`.
+ */
+export async function admitSharedClaim(runId: string, claimedBy: string): Promise<"go" | "refused"> {
+  const pool = db();
+  if (!pool) return "go";
+  const held = (await pool.query<{ tenant: string; workspace: string }>(`SELECT tenant, workspace FROM shared_agents WHERE busy_run=$1`, [runId])).rows[0];
+  if (!held) return "go";
+  const { tenant, workspace } = held;
+  const refused = await withClient(async (c) => {
+    await c.query("BEGIN");
+    try {
+      const { PEOPLE_LOCK } = await import("./users-db.ts");
+      await c.query(`SELECT pg_advisory_xact_lock_shared($1)`, [PEOPLE_LOCK]);
+      await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(tenant, workspace)]);
+      const row = (await c.query<{ busy_run: string | null; busy_turn: string | null; author: string | null }>(
+        `SELECT a.busy_run, a.busy_turn, t.author FROM shared_agents a LEFT JOIN shared_turns t ON t.id = a.busy_turn
+          WHERE a.tenant=$1 AND a.workspace=$2 FOR UPDATE OF a`,
+        [tenant, workspace],
+      )).rows[0];
+      const job = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1 AND claimed_by=$2 FOR UPDATE`, [runId, claimedBy])).rows.length > 0;
+      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [tenant, workspace, runId])).rows[0];
+      if (!row || row.busy_run !== runId || !row.busy_turn || !job || rec?.status !== "queued") {
+        await c.query("COMMIT");
+        return false;
+      }
+      const { ormOn } = await import("./db.ts");
+      if (row.author && (await sharedMember(tenant, workspace, row.author, ormOn(c)))?.editor) {
+        await c.query("COMMIT");
+        return false;
+      }
+      await endUnstartedOn(c, tenant, workspace, runId, "not started: its sender is no longer an editor of the project", claimedBy);
+      await c.query(`UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3`, [
+        tenant, workspace, row.busy_turn, "its sender is no longer an editor of the project, so its run did not start: nothing ran or was charged",
+      ]);
+      await c.query(`UPDATE shared_agents SET busy_run=NULL, busy_turn=NULL, busy_since=NULL, updated_at=now() WHERE tenant=$1 AND workspace=$2 AND busy_run=$3`, [tenant, workspace, runId]);
+      await c.query(`SELECT pg_notify($1, $2)`, [SHARED_CHANNEL, sharedNotifyKey(tenant, workspace)]);
+      await c.query("COMMIT");
+      return true;
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  });
+  if (!refused) return "go";
+  await kickSharedAfterRun(tenant, workspace);
+  return "refused";
 }
 
 /**
@@ -991,19 +1050,43 @@ export async function kickSharedAfterRun(tenant: string, workspace: string): Pro
  * no run, so no run's end will kick it, and resuming, a top-up or a plan
  * change happens in many places. The worker's periodic pass and a resume call
  * this: each such project is finished and its next turn tried, at most
- * `limit` projects a pass, the least recently touched first (a project
- * refused again moves to the back). Never throws; how many were tried.
+ * `limit` projects a pass, the least recently TRIED first — every project
+ * picked is stamped `last_kicked` as it is picked, whether anything moved or
+ * not, so a pass never picks the same busy ones again before the rest
+ * (Codex r4). One pass of the whole install at a time in a process: a pass
+ * still running when the next is due is not overlapped. Never throws; how
+ * many projects were tried.
  */
 export async function kickWaitingShared(opts: { tenant?: string; limit?: number } = {}): Promise<number> {
   const pool = db();
   if (!pool) return 0;
+  if (!opts.tenant) {
+    if (kickPass) return 0;
+    kickPass = kickWaitingOnce(pool, opts).finally(() => {
+      kickPass = null;
+    });
+    return kickPass;
+  }
+  return kickWaitingOnce(pool, opts);
+}
+
+let kickPass: Promise<number> | null = null;
+
+async function kickWaitingOnce(pool: NonNullable<ReturnType<typeof db>>, opts: { tenant?: string; limit?: number }): Promise<number> {
   try {
     const rows = (await pool.query<{ tenant: string; workspace: string }>(
-      `SELECT a.tenant, a.workspace FROM shared_agents a
-        WHERE ($1::text IS NULL OR a.tenant = $1)
-          AND EXISTS (SELECT 1 FROM shared_turns w WHERE w.tenant = a.tenant AND w.workspace = a.workspace AND w.status = 'waiting')
-          AND (a.busy_run IS NULL OR a.busy_since < now() - make_interval(secs => $3))
-        ORDER BY a.updated_at ASC LIMIT $2`,
+      `WITH pick AS (
+         SELECT a.tenant, a.workspace FROM shared_agents a
+          WHERE ($1::text IS NULL OR a.tenant = $1)
+            AND EXISTS (SELECT 1 FROM shared_turns w WHERE w.tenant = a.tenant AND w.workspace = a.workspace AND w.status = 'waiting')
+            AND (a.busy_run IS NULL OR a.busy_since < now() - make_interval(secs => $3))
+          ORDER BY a.last_kicked ASC NULLS FIRST, a.tenant, a.workspace
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+       )
+       UPDATE shared_agents a SET last_kicked = clock_timestamp() FROM pick
+        WHERE a.tenant = pick.tenant AND a.workspace = pick.workspace
+       RETURNING a.tenant, a.workspace`,
       [opts.tenant ?? null, opts.limit ?? 50, SHARED_ORPHAN_MS / 1000],
     )).rows;
     for (const r of rows) await kickSharedAfterRun(r.tenant, r.workspace);

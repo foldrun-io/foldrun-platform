@@ -1255,9 +1255,27 @@ export async function claimNext(): Promise<
   { job: QueueJob; release: () => Promise<void>; touch: () => Promise<void> } | null
 > {
   if (databaseEnabled()) {
-    claimSeq = (claimSeq + 1) % 1_000_000_000;
-    const token = `${WORKER_OWNER}/${claimSeq}`;
-    const job = await claimNextDb(token, defaultAccountCap());
+    let job: Awaited<ReturnType<typeof claimNextDb>> = null;
+    let token = "";
+    // A shared turn whose sender lost the role since it was queued is refused at the claim, before anything of it
+    // runs (Codex r4): its job is gone then, and the next claim is tried.
+    for (let tries = 0; tries < 10; tries++) {
+      claimSeq = (claimSeq + 1) % 1_000_000_000;
+      token = `${WORKER_OWNER}/${claimSeq}`;
+      job = await claimNextDb(token, defaultAccountCap());
+      if (!job) return null;
+      const { admitSharedClaim } = await import("./shared-agent.ts");
+      const claimed = job;
+      const said = await admitSharedClaim(claimed.runId, token).catch(async (err) => {
+        // Not known: the claim goes back, nothing of it runs now; the next pass looks again.
+        opsError("queue.shared_claim_check_failed", err, { runId: claimed.runId });
+        await handBackDb(claimed.runId, token).catch(() => false);
+        return "unknown" as const;
+      });
+      if (said === "go") break;
+      if (said === "unknown") return null;
+      job = null;
+    }
     if (!job) return null;
     await recordClaimed(job.tenant, job.workspace, job.runId);
     await freshBeforeRun(job.tenant, job.workspace);
