@@ -370,11 +370,7 @@ function warmMs(): number {
 /** Read the pod's one JSON line; anything else is the error. */
 export function parseWarmOutput(out: string): { log: string[]; error: string | null; netBytes?: number; netInBytes?: number; netOutBytes?: number } {
   // A measured zero stays a zero; a field not sent (counters unread) or not a count stays absent (Codex).
-  const count = (v: unknown): number | undefined => {
-    if (v === undefined || v === null) return undefined;
-    const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? Math.round(n) : undefined;
-  };
+  const count = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined);
   for (const line of out.trim().split("\n").reverse()) {
     try {
       const v = JSON.parse(line) as { log?: unknown; error?: unknown; netBytes?: unknown; netInBytes?: unknown; netOutBytes?: unknown };

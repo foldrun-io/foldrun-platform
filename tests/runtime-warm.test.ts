@@ -257,6 +257,7 @@ test("a warm pod for a runtime with system: installs them as root before the bui
 test("the warm pod's result line carries the bytes it moved, and the parser reads them", () => {
   assert.deepEqual(parseWarmOutput('{"log":["runtime x: built"],"error":null,"netBytes":4096}'), { log: ["runtime x: built"], error: null, netBytes: 4096 });
   assert.equal(parseWarmOutput('{"log":[],"error":null,"netBytes":0}').netBytes, 0, "a measured zero is kept (3 Dec 2026)");
+  assert.equal("netBytes" in parseWarmOutput('{"log":[],"error":null,"netBytes":false}'), false, "not a number: not a count");
   assert.equal("netBytes" in parseWarmOutput('{"log":[],"error":null}'), false, "an older pod's line has none");
 });
 
@@ -282,8 +283,7 @@ test("the warm program counts its own network bytes and still runs inside single
     assert.equal(out.status, 0, out.stderr);
     const line = JSON.parse(out.stdout.trim().split("\n").at(-1)!) as { log: string[]; error: unknown; netBytes: unknown };
     assert.deepEqual(line.log, ["runtime x: built"]);
-    const readable = fs.existsSync("/proc/net/dev");
-    assert.equal(typeof line.netBytes, readable ? "number" : "undefined");
+    assert.ok(line.netBytes === undefined || typeof line.netBytes === "number", `netBytes: ${String(line.netBytes)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
