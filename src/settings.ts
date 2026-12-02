@@ -475,7 +475,10 @@ export function registerSettings(defs: SettingDef[], rules: SettingRule[] = []):
   for (const r of rules) if (!reg.rules.some((x) => x.id === r.id)) reg.rules.push(r);
 }
 registerSettings(OPEN_SETTINGS, OPEN_SETTING_RULES);
-bindSettingsReader((key) => setting(key));
+bindSettingsReader(
+  (key) => setting(key),
+  () => settingsUnavailable() || (databaseEnabled() && reg.snap !== null && Date.now() - reg.snap.at > PLATFORM_KEY_MAX_AGE_MS),
+);
 
 export function settingDefs(): SettingDef[] {
   return [...reg.defs.values()];

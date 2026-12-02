@@ -584,6 +584,9 @@ export function findDueFlows(
   /** Count this pass toward the install-wide reconcile. False for one
    *  account's pass (tick's `tenant`), which must not drive install work. */
   reconcile = true,
+  /** May the reconcile resume runs (in-process trust allows code here)? The
+   *  chores keep their cadence either way (Codex r3). */
+  mayResume = true,
 ): DueFlow[] {
   const due: DueFlow[] = [];
   for (const tenant of tenants) {
@@ -689,7 +692,7 @@ export function findDueFlows(
     // The chores ride this cadence too — from tick(), under their own lease.
     sweepDue = true;
     try {
-      for (const closed of reconcileAllRuns(now.getTime(), live, afterReconciled)) {
+      if (mayResume) for (const closed of reconcileAllRuns(now.getTime(), live, afterReconciled)) {
         opsLog("info", "reconcile.closed_abandoned_run", { tenant: closed.tenant, workspace: closed.workspace, runId: closed.runId, count: closed.interrupted.length });
       }
     } catch (err) {
@@ -791,6 +794,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   const mayResume = scoped ? false : !(await inProcessClaimRefusal());
   const due = findDueFlows(now, state, tenants, live, catalogueSource, (t, ws, at) =>
     pauseWindows(pauses.get(t) ?? {}, ws).some((w) => at >= w.from && (w.to === null || at <= w.to)),
+    !scoped,
     mayResume,
   );
   // Saved before anything is queued, as before: a tick that dies between

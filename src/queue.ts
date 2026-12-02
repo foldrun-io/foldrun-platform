@@ -1263,6 +1263,9 @@ export async function claimNext(): Promise<
     for (let tries = 0; tries < 10; tries++) {
       claimSeq = (claimSeq + 1) % 1_000_000_000;
       token = `${WORKER_OWNER}/${claimSeq}`;
+      // Each attempt is its own decision: in-process trust can move while an
+      // earlier attempt was being admitted (Codex r3).
+      if (tries > 0 && (await inProcessClaimRefusal())) return null;
       job = await claimNextDb(token, defaultAccountCap());
       if (!job) return null;
       const { admitSharedClaim } = await import("./shared-agent.ts");
@@ -1934,8 +1937,9 @@ export function startWorker() {
     while (inFlight < concurrency()) {
       // In-process only: who may write an agent can change after boot without
       // a guarded write (in-process-trust.ts). Asked fresh before each claim;
-      // while refused, claim nothing.
+      // while refused, claim nothing. Capacity is read again after the wait.
       if (await inProcessClaimRefusal()) return;
+      if (inFlight >= concurrency()) return;
       // Reserve the slot BEFORE awaiting the claim. The await yields, and a
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this

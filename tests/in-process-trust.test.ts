@@ -1,7 +1,7 @@
 // Who may make an agent run in this process (in-process-trust.ts).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inProcessVerdict, peopleChangeRefusal, extraWritersOf, trustFactsNow, assertInProcessTrust, inProcessClaimRefusal, resetInProcessGateForTests, IN_PROCESS_WARNING, type TrustFacts } from "../src/in-process-trust.ts";
+import { accountFolders, inProcessVerdict, peopleChangeRefusal, extraWritersOf, trustFactsNow, assertInProcessTrust, inProcessClaimRefusal, resetInProcessGateForTests, IN_PROCESS_WARNING, type TrustFacts } from "../src/in-process-trust.ts";
 import { validateSettingChanges } from "../src/settings.ts";
 
 const base: TrustFacts = { isolated: false, declared: false, tenants: ["acme"], openSignup: false, extraWriters: 0, ack: false };
@@ -112,4 +112,22 @@ test("the worker's gate decides fresh every time: no allow outlives the change, 
 test("a people change counts account folders: a bootstrap sign-up beside a folder-only account is a second account", () => {
   assert.match(peopleChangeRefusal([], [other], { isolated: false, ack: true, folders: ["acme"] })!, /second account/);
   assert.equal(peopleChangeRefusal([], [owner], { isolated: false, ack: false, folders: ["acme"] }), null, "the same account: its first person");
+});
+
+test("accountFolders: an account folder that cannot be read throws, it never reads as no account (Codex r3)", { skip: process.getuid?.() === 0 ? "root reads everything" : false }, async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-folders-"));
+  try {
+    fs.mkdirSync(path.join(root, "acme", "workspaces"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".runtimes"));
+    fs.mkdirSync(path.join(root, "notyet"));
+    assert.deepEqual(accountFolders(root), ["acme"]);
+    fs.chmodSync(path.join(root, "acme"), 0o000);
+    assert.throws(() => accountFolders(root), /EACCES/);
+  } finally {
+    fs.chmodSync(path.join(root, "acme"), 0o755);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

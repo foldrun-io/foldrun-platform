@@ -26,11 +26,39 @@
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { listTenants } from "../../foldrun-core/src/store.ts";
+import { singleWorkspace } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled } from "./db.ts";
 import { expandPeople, type PersonLike, type Stored } from "./people.ts";
 import { roleOf, type RoleMembership } from "./permissions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+
+/**
+ * listTenants, strictly: the same test (a safe name holding workspaces/ or
+ * projects/), but a folder that cannot be read THROWS instead of reading as
+ * "not an account" — listTenants skips it, and a trust rule must not count an
+ * unreadable account as absent (Codex r3).
+ */
+export function accountFolders(root: string = dataRoot()): string[] {
+  if (singleWorkspace()) return [];
+  if (!fs.existsSync(root)) return [];
+  const out: string[] = [];
+  for (const name of fs.readdirSync(root)) {
+    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) continue;
+    const dir = path.join(root, name);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const w of ["workspaces", "projects"]) {
+      try {
+        fs.statSync(path.join(dir, w));
+        out.push(name);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+      }
+    }
+  }
+  return out;
+}
 
 export const IN_PROCESS_ACK_KEY = "runner.in_process_ack";
 
@@ -160,7 +188,7 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
     // Accounts on disk AND accounts in the people store: an account's owner
     // is written before its folder, so either alone can miss one (Codex).
     const people = await (i.people ?? everyoneNow)();
-    tenants = [...new Set([...(i.tenants ?? listTenants)(), ...people.map((p) => p.tenant)])];
+    tenants = [...new Set([...(i.tenants ?? accountFolders)(), ...people.map((p) => p.tenant)])];
     extraWriters = [...extraWritersOf(people).values()].reduce((a, b) => a + b, 0);
   } catch {
     tenants = null;
@@ -196,14 +224,19 @@ export async function openSignupNow(): Promise<boolean> {
 }
 
 export function ackNow(): boolean {
+  // A snapshot a database poll has stopped confirming may hold a revoked
+  // acknowledgment: it counts as off (Codex r3).
+  if (settingsStale?.()) return false;
   return settingsValue?.(IN_PROCESS_ACK_KEY) === true;
 }
 
 /** settings.ts hands its reader over at load, so this module needs no
  *  import of it (settings.ts imports this one for its rule). */
 let settingsValue: ((key: string) => unknown) | null = null;
-export function bindSettingsReader(read: (key: string) => unknown): void {
+let settingsStale: (() => boolean) | null = null;
+export function bindSettingsReader(read: (key: string) => unknown, stale?: () => boolean): void {
   settingsValue = read;
+  settingsStale = stale ?? null;
 }
 
 /** At boot: throw the refusal, or log the one warning. */
@@ -249,7 +282,7 @@ export function assertPeopleChange(before: RoleMembership[], after: RoleMembersh
   if (runsIsolated(env)) return;
   let folders: string[];
   try {
-    folders = listTenants();
+    folders = accountFolders();
   } catch {
     throw new InProcessRefused(`the account list could not be read, and steps run in this worker's own process. ${SET_ISOLATION}`);
   }
