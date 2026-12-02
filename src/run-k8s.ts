@@ -54,6 +54,7 @@ import {
   aptSnapshotKey,
   SHARED_RUNTIMES,
   stagePinned,
+  pinnedTreeChanged,
   type ContainerStepOutcome,
   type RunInContainerArgs,
   type StepLimits,
@@ -2581,7 +2582,12 @@ async function runStepInK8sOnce(
     let applied: string[] = [];
     const refused: RefusedPath[] = [];
     const kept: RefusedPath[] = [];
-    if (ownKey && back.status === 0) {
+    // FOL-668: a pinned step writes nothing back; a change (or a failed copy-out) only stops its answer being kept.
+    let pinnedChanged: boolean | undefined;
+    if (args.pinned) {
+      pinnedChanged = back.status !== 0 || typeof baseline !== "string" || pinnedTreeChanged(baseline, wsOut);
+      if (pinnedChanged) args.emit("info", "reuse: the step changed its files or they could not be read back — nothing was applied, and its answer is not kept");
+    } else if (ownKey && back.status === 0) {
       // What the pod was handed is forgotten after the ack, below: a driver
       // that dies before it re-attaches with it, and keeps the outputs again
       // whole (not only the patch, as for a pod it knows nothing about).
@@ -2639,7 +2645,7 @@ async function runStepInK8sOnce(
     // A snapshot step whose patch was lost did not do its job, whatever the agent said.
     if (outputsLost) args.emit("error", outputsLost);
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
-    return { ...settledOutcome, timing, applied, ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
+    return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once

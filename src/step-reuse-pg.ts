@@ -28,7 +28,8 @@ export function pgReuseStore(pool: () => Pool | null = db) {
         result: r.result,
         resultDigest: r.result_digest,
         conclusion: r.conclusion,
-        ...(r.data !== null && r.data !== undefined ? { data: r.data } : {}),
+        // Stored as {"v": value}: a JSON null the step returned stays data, never "no data" (Codex r1, B12).
+        ...(r.data && typeof r.data === "object" && "v" in (r.data as object) ? { hasData: true, data: (r.data as { v: unknown }).v } : { hasData: false }),
       };
     },
     async put(tenant: string, workspace: string, e: ReuseEntry): Promise<void> {
@@ -37,7 +38,7 @@ export function pgReuseStore(pool: () => Pool | null = db) {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
          ON CONFLICT (tenant, workspace, key) DO UPDATE SET run_id = EXCLUDED.run_id, step = EXCLUDED.step, attempt = EXCLUDED.attempt,
            result = EXCLUDED.result, result_digest = EXCLUDED.result_digest, conclusion = EXCLUDED.conclusion, data = EXCLUDED.data, kept_at = EXCLUDED.kept_at`,
-        [tenant, workspace, e.key, e.run, e.step, e.attempt, e.result, e.resultDigest, e.conclusion ?? null, e.data === undefined ? null : JSON.stringify(e.data), e.at],
+        [tenant, workspace, e.key, e.run, e.step, e.attempt, e.result, e.resultDigest, e.conclusion ?? null, (e.hasData ?? e.data !== undefined) ? JSON.stringify({ v: e.data ?? null }) : null, e.at],
       );
       // The project's rows no hit can use any more go as it keeps a new one: no sweeper, and the table holds at
       // most a week of each project's keys.

@@ -1031,6 +1031,8 @@ export async function rerunFrom(
     preview: f.preview, delegate: f.delegate, output: f.output,
     schema: f.schema, schemaPath: f.schemaPath, parallel: f.parallel,
     maxTurns: f.maxTurns, limits: f.limits,
+    // FOL-668: what the step is handed and whether it may reuse, as the flow says now.
+    context: f.context, inputs: f.inputs, reuse: f.reuse,
     // The step's own output limit, else the flow's — as createFlowRun
     // snapshots it on a fresh run.
     maxOutputTokens: f.maxOutputTokens ?? f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
@@ -1105,6 +1107,15 @@ export async function rerunFrom(
       // What that run's store would not keep is that run's (FOL-496).
       outputsRefused: undefined,
       outputsRefusedCount: undefined,
+      // So are its attempt rows: recordAttempt sums them into the step's cost and compute, and copied they billed
+      // the source run's attempts again in this one (Codex, FOL-668 review, 3 Dec 2026).
+      tries: undefined,
+      attemptId: undefined,
+      // FOL-668: a reused answer, its evidence and why it was not kept were that run's.
+      reusedFrom: undefined,
+      reuseEvidence: undefined,
+      reuseSpoiled: undefined,
+      reuseTried: undefined,
       // FOL-162: a re-run of a conversation turn reads the conversation at
       // the first step it runs — from step 1 that is the step the task
       // reaches; from a later one, the history would otherwise reach no
