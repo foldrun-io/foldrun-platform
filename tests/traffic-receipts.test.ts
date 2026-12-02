@@ -12,6 +12,9 @@ import net from "node:net";
 process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
 process.env.FOLDRUN_SECRET_KEY ??= "traffic-receipts-test-key";
 process.env.FOLDRUN_TRAFFIC_CHECKPOINT_BYTES = "1000";
+// A short clock, so a test can wait past it (a meter that gave up writes no
+// faster than this).
+process.env.FOLDRUN_TRAFFIC_CHECKPOINT_MS = "2000";
 delete process.env.FOLDRUN_REDIS_URL;
 
 const { checkpoint, readReceipt, receiptKeyOf, RelayMeter, resetReceiptsForTest } = await import("../src/traffic-receipts.ts");
@@ -229,7 +232,6 @@ test("a read of an open meter under the threshold gets what it has counted, at o
 
 test("after it gives up, a meter writes no faster than its clock, and its close gets a full set of tries a read waits for", async () => {
   resetReceiptsForTest();
-  process.env.FOLDRUN_TRAFFIC_CHECKPOINT_MS ??= "30000";
   const { setCheckpointForTest } = await import("../src/traffic-receipts.ts");
   let down = true;
   let calls = 0;
@@ -316,7 +318,10 @@ test("a closed meter stops for good after its tries, and a close mid-backoff sta
     // Its five retries: 250 + 500 + 1000 + 2000 + 4000 ms.
     await new Promise((r) => setTimeout(r, 8_500));
     const done = calls;
-    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(done, before + 6, "the close's try and its five retries");
+    // Past the clock (2 s here) a meter that is still open would try again;
+    // a closed one must not.
+    await new Promise((r) => setTimeout(r, 2_500));
     assert.equal(calls, done, "no more tries once a closed meter has used its own");
     down = false;
     assert.equal(await readReceipt(key, 200), null, "a read does not wait on a meter that gave up");

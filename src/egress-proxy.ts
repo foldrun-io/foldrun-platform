@@ -4564,6 +4564,8 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   // until this connection is registered or gone (egress-tunnels.ts).
   const opened_ = connectOpening(lease.token);
   socket.once("close", opened_);
+  // Gone already while its lease was looked up: no close event is coming.
+  if (socket.destroyed) opened_();
   const verdict = await siteVerdict(lease, target.host, target.port);
   if (!verdict.ok) return refuseConnect(socket, 403, verdict.message);
   // FOL-145, a held vendor browser's step (Codex review): a vendor's API is

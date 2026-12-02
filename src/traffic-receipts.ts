@@ -221,6 +221,9 @@ export class RelayMeter {
   private failures = 0;
   private gaveUp = false;
   private closed = false;
+  /** Past its close deadline: nothing revives it (Codex). */
+  private dead = false;
+  private endTimer: NodeJS.Timeout | null = null;
   private waiters = new Set<{ need: number; resolve: () => void }>();
   readonly writer = crypto.randomUUID();
   private readonly key: ReceiptKey;
@@ -262,12 +265,14 @@ export class RelayMeter {
     this.retry = null;
     // A closed meter does not live for ever: past CLOSED_MS it is dropped,
     // whatever it still owes, a store call that never settles included.
-    const end = setTimeout(() => {
+    const end = (this.endTimer = setTimeout(() => {
+      this.endTimer = null;
+      this.dead = true;
       this.gaveUp = true;
       if (this.retry) clearTimeout(this.retry);
       this.retry = null;
       this.settle();
-    }, CLOSED_MS);
+    }, CLOSED_MS));
     end.unref?.();
     this.flush();
   }
@@ -317,11 +322,14 @@ export class RelayMeter {
       const set = unsettled.get(k);
       set?.delete(this);
       if (set && !set.size) unsettled.delete(k);
+      // Done: nothing holds the meter (or its socket) any longer.
+      if (this.endTimer) clearTimeout(this.endTimer);
+      this.endTimer = null;
     }
   }
 
   private flush(): void {
-    if (this.closed && this.gaveUp) return this.settle();
+    if (this.dead || (this.closed && this.gaveUp)) return this.settle();
     if (this.total(this.last) <= this.total(this.stored)) return this.settle();
     // One at a time: what was counted meanwhile goes when this one settles.
     if (this.inflight || this.retry) return this.settle();
@@ -347,8 +355,10 @@ export class RelayMeter {
       .then(
         () => {
           this.stored = { rx: Math.max(this.stored.rx, sent.rx), tx: Math.max(this.stored.tx, sent.tx) };
-          this.failures = 0;
-          this.gaveUp = false;
+          if (!this.dead) {
+            this.failures = 0;
+            this.gaveUp = false;
+          }
         },
         (err) => {
           if (!late) fail(err);
