@@ -105,7 +105,7 @@ import {
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
 import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
-import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
+import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
@@ -4616,6 +4616,8 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     return refuseConnect(socket, 403, `egress: ${target.host} is a private or internal address`);
   }
   const upstream = net.connect({ host: target.host, port: target.port, ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}) });
+  const opened_ = connectOpening(lease.token);
+  upstream.once("close", opened_);
   let opened = false;
   holdToDeadline(lease, socket, upstream);
   // What it moves, as the NAT carries it: the upstream socket's bytes, TLS
@@ -4642,15 +4644,26 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
       upstream.on("data", () => m.update(counts()));
       socket.on("data", () => setImmediate(() => m.update(counts())));
       upstream.on("drain", () => m.update(counts()));
+      // Everything written has left (our end finished) or the site ended:
+      // the live counters are whole here.
+      upstream.on("finish", () => m.update(counts()));
+      upstream.on("end", () => m.update(counts()));
     }
     // Held under its lease: a tunnel is checked when it opens, and must not
     // outlive the step it was opened for (egress-tunnels.ts).
-    if (!trackTunnel(lease.token, socket, () => meter?.close(counts()))) {
+    const kept = trackTunnel(lease.token, socket, () => meter?.close(counts()));
+    opened_();
+    if (!kept) {
       upstream.destroy();
       return;
     }
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length) upstream.write(head);
+    if (head.length) {
+      upstream.write(head);
+      // The head bypasses the client's data listener (Codex).
+      const m = meter;
+      if (m) setImmediate(() => m.update(counts()));
+    }
     upstream.pipe(socket);
     socket.pipe(upstream);
   });
@@ -4663,12 +4676,17 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     void store().append(lease.key, { kind: "line", text: `egress: CONNECT ${target.host}:${target.port} ${inward ? "refused" : "unreachable"} — ${err.message}` });
     refuseConnect(socket, inward ? 403 : 502, `egress: ${inward ? "" : "could not reach "}${target.host}:${target.port} — ${err.message}`);
   });
-  socket.on("close", () => upstream.destroy());
-  upstream.on("close", (hadError) => {
+  socket.on("close", () => {
+    // What had left before we cut it: sampled while the socket still lives.
+    counts();
+    upstream.destroy();
+  });
+  upstream.on("close", () => {
     socket.destroy();
-    // A clean close sent everything it wrote; a reset only what the last
-    // live sample saw leave. Received bytes are counted either way.
-    meter?.close(hadError ? { rx: upstream.bytesRead, tx: sent.tx } : { rx: upstream.bytesRead, tx: upstream.bytesWritten });
+    // Sent: only what a live sample saw leave (a destroy, by either side or
+    // the deadline, drops the buffer and its bytes were never sent; a clean
+    // end was sampled on finish). Received is counted either way (Codex).
+    meter?.close({ rx: upstream.bytesRead, tx: sent.tx });
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }

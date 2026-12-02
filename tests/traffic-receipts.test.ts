@@ -43,12 +43,20 @@ test("writers add up, from any lease of the step; exempt bytes are kept apart", 
 
 test("a relay meter checkpoints on bytes, and its close sends the rest once", async () => {
   resetReceiptsForTest();
+  const { setCheckpointForTest } = await import("../src/traffic-receipts.ts");
+  const writes: number[] = [];
+  setCheckpointForTest(async (k, w, seq, rx, tx, leg) => {
+    writes.push(rx);
+    return checkpoint(k, w, seq, rx, tx, leg);
+  });
   const m = new RelayMeter(key, "billable");
   m.update({ rx: 400, tx: 0 });
-  assert.equal(await readReceipt(key), null, "under the byte threshold and the clock: not yet");
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(writes, [], "under the byte threshold and the clock: not yet");
   m.update({ rx: 1_200, tx: 10 });
   await new Promise((r) => setImmediate(r));
-  assert.deepEqual((await readReceipt(key))?.rxBytes, 1_200, "past 1000 bytes: a checkpoint");
+  assert.deepEqual(writes, [1_200], "past 1000 bytes: a checkpoint");
+  setCheckpointForTest(null);
   m.close({ rx: 1_500, tx: 20 });
   m.close({ rx: 1_500, tx: 20 });
   m.update({ rx: 9_999, tx: 9_999 });
@@ -209,14 +217,59 @@ test("an outage: one write at a time, the newest counts land once the store answ
   }
 });
 
-test("an open meter under the threshold does not keep a read waiting", async () => {
+test("a read of an open meter under the threshold gets what it has counted, at once", async () => {
   resetReceiptsForTest();
   const m = new RelayMeter(key, "billable");
   m.update({ rx: 10, tx: 0 });
   const t0 = Date.now();
-  assert.equal(await readReceipt(key, 5_000), null);
-  assert.ok(Date.now() - t0 < 500, "nothing was asked to land");
+  assert.equal((await readReceipt(key, 5_000))?.rxBytes, 10, "the read asks the meter to send now");
+  assert.ok(Date.now() - t0 < 500);
   m.close();
+});
+
+test("after it gives up, a meter writes no faster than its clock, and its close gets a full set of tries a read waits for", async () => {
+  resetReceiptsForTest();
+  process.env.FOLDRUN_TRAFFIC_CHECKPOINT_MS ??= "30000";
+  const { setCheckpointForTest } = await import("../src/traffic-receipts.ts");
+  let down = true;
+  let calls = 0;
+  setCheckpointForTest(async (k, w, seq, rx, tx, leg) => {
+    calls += 1;
+    if (down) throw new Error("store down");
+    return checkpoint(k, w, seq, rx, tx, leg);
+  });
+  const quiet = console.error;
+  console.error = () => undefined;
+  try {
+    const m = new RelayMeter(key, "billable");
+    m.update({ rx: 2_000, tx: 0 });
+    // Through its retries (250 + 500 + 1000 + 2000 + 4000 ms) to giving up.
+    await new Promise((r) => setTimeout(r, 8_500));
+    const atGiveUp = calls;
+    assert.equal(atGiveUp, 6, "the first write and five retries");
+    for (let i = 1; i <= 10; i++) m.update({ rx: 2_000 + i * 2_000, tx: 0 });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(calls, atGiveUp, "updates past the threshold start no write while it has given up");
+    down = false;
+    m.close({ rx: 30_000, tx: 5 });
+    assert.deepEqual(await readReceipt(key, 5_000), { rxBytes: 30_000, txBytes: 5, exemptRxBytes: 0, exemptTxBytes: 0 }, "the close's bytes land and the read waited for them");
+  } finally {
+    console.error = quiet;
+    setCheckpointForTest(null);
+  }
+});
+
+test("an expired memory receipt is not revived by a new checkpoint", async () => {
+  resetReceiptsForTest();
+  const realNow = Date.now;
+  try {
+    await checkpoint(key, "old", 1, 20, 0, "billable");
+    Date.now = () => realNow() + 15 * 86_400_000;
+    await checkpoint(key, "new", 1, 1, 0, "billable");
+    assert.equal((await readReceipt(key))?.rxBytes, 1, "only the new byte");
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("a CONNECT that registers after its lease was released here is closed at once", async () => {

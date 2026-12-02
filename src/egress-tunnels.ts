@@ -18,6 +18,24 @@ const open = new Map<string, Set<net.Socket>>();
  *  not left to the next sweep (Codex). */
 const released = new Map<string, number>();
 const RELEASED_MS = 10 * 60_000;
+/** Connections past their lease check and not yet registered, by token: a
+ *  released token is remembered while any is still opening, however long
+ *  it takes (Codex). */
+const opening = new Map<string, number>();
+
+/** A connection under `token` has passed its lease check and is opening;
+ *  call the result once it is registered or has failed. */
+export function connectOpening(token: string): () => void {
+  opening.set(token, (opening.get(token) ?? 0) + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const n = (opening.get(token) ?? 1) - 1;
+    if (n > 0) opening.set(token, n);
+    else opening.delete(token);
+  };
+}
 
 /** What a connection does before it is closed by its lease's release: its
  *  traffic meter sends its last checkpoint now, not ticks later. */
@@ -85,9 +103,9 @@ export async function closeEndedTunnels(alive: (token: string) => Promise<boolea
 export function closeTunnelsOf(token: string): number {
   const now = Date.now();
   released.set(token, now);
-  for (const [t, at] of released) {
+  for (const [t, at] of [...released]) {
     if (now - at <= RELEASED_MS) break; // inserted in time order
-    released.delete(t);
+    if (!opening.has(t)) released.delete(t);
   }
   const set = open.get(token);
   if (!set) return 0;
