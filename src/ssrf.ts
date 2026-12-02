@@ -136,8 +136,10 @@ export const boundLookup: typeof dns.lookup = ((hostname: string, options: dns.L
   dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
     if (err) return cb(err);
     const list = addresses as dns.LookupAddress[];
-    const bad = list.find((a) => isOwnAddress(a.address));
-    if (bad) return cb(new PrivateAddressError(`${hostname} resolves to ${bad.address}, this machine's own address, and the request carries a secret bound to sites`));
+    // This machine's own addresses always (a public one on its interface
+    // too); and every private one where private egress is not allowed.
+    const bad = list.find((a) => isOwnAddress(a.address) || (!privateAllowed() && isPrivateAddress(a.address)));
+    if (bad) return cb(new PrivateAddressError(`${hostname} resolves to ${bad.address}, ${isOwnAddress(bad.address) ? "this machine's own address, and the request carries a secret bound to sites" : "a private or internal address"}`));
     if (opts.all) return cb(null, list);
     const first = list[0];
     if (!first) return cb(Object.assign(new Error(`no address for ${hostname}`), { code: "ENOTFOUND" }));
@@ -148,12 +150,12 @@ export const boundLookup: typeof dns.lookup = ((hostname: string, options: dns.L
 /** The lookup and IP-literal check a connection uses: public only, or (private
  *  egress allowed) no loopback when it carries a site-bound secret, or none. */
 function connectGuard(bound: boolean): { lookup?: typeof dns.lookup; refuses: (host: string) => string | null } {
-  if (!privateAllowed()) {
-    return { lookup: guardedLookup, refuses: (h) => (net.isIP(h) && isPrivateAddress(h) ? `${h} is a private or internal address` : null) };
-  }
+  const inward = (h: string) => (net.isIP(h) && !privateAllowed() && isPrivateAddress(h) ? `${h} is a private or internal address` : null);
   if (bound) {
-    return { lookup: boundLookup, refuses: (h) => (net.isIP(h) && isOwnAddress(h) ? `${h} is this machine's own address, and the request carries a secret bound to sites` : null) };
+    // Whatever the policy: never an address of this machine, public or not.
+    return { lookup: boundLookup, refuses: (h) => (net.isIP(h) && isOwnAddress(h) ? `${h} is this machine's own address, and the request carries a secret bound to sites` : inward(h)) };
   }
+  if (!privateAllowed()) return { lookup: guardedLookup, refuses: inward };
   return { refuses: () => null };
 }
 
@@ -223,7 +225,7 @@ export function certDispatcher(c: ClientCert, bound = false): Agent {
   const now = Date.now();
   // A site-bound request has its own pool: its connections are guarded apart.
   // Its identity too, so a bound and an unbound use never retire each other.
-  if (bound && privateAllowed()) c = { ...c, pool: `${c.pool}#bound`, identity: `${c.identity}#bound` };
+  if (bound) c = { ...c, pool: `${c.pool}#bound`, identity: `${c.identity}#bound` };
   for (const [pool, v] of certAgents) if (now - v.usedAt > CERT_POOL_IDLE_MS) retire(pool);
   const have = certAgents.get(c.pool);
   if (have) {
@@ -379,11 +381,9 @@ export const hop_ = { fetch: fetchOnce };
 async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert, bound = false): Promise<Response> {
   // A client certificate rides on its own guarded dispatcher (certDispatcher).
   if (clientCert) return (await undiciFetch(url, { ...init, dispatcher: certDispatcher(clientCert, bound) } as never)) as unknown as Response;
-  if (privateAllowed()) {
-    // Private egress allowed, but a site-bound secret never goes to this machine.
-    if (bound) return (await undiciFetch(url, { ...init, dispatcher: boundDispatcher() } as never)) as unknown as Response;
-    return fetch(url, init);
-  }
+  // A site-bound secret never goes to this machine, whatever the policy.
+  if (bound) return (await undiciFetch(url, { ...init, dispatcher: boundDispatcher() } as never)) as unknown as Response;
+  if (privateAllowed()) return fetch(url, init);
   // undici's own fetch: a dispatcher from this package handed to Node's
   // bundled fetch is a cross-version pairing that breaks on upgrades.
   return (await undiciFetch(url, { ...init, dispatcher: publicOnlyDispatcher() } as never)) as unknown as Response;

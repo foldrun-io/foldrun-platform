@@ -49,3 +49,16 @@ test("isOwnAddress: this machine's own interface addresses count, not only loopb
   assert.equal(isOwnAddress("127.0.0.1"), true);
   assert.equal(isOwnAddress("8.8.8.8"), false);
 });
+
+test("default policy (no private egress): a bound request to this machine's own address is refused too, a public one on its interface included (Codex, fix-secret-binding-3)", async () => {
+  const prev = process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  delete process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  try {
+    const lan = Object.values(os.networkInterfaces()).flat().find((a) => a && !a.internal && a.family === "IPv4");
+    if (lan) assert.throws(() => upgradePublic(`https://${lan.address}:47123/ws`, { headers: {}, bound: true }), PrivateAddressError);
+    const err = await new Promise<Error | null>((resolve) => boundLookup("localhost", {}, (e: Error | null) => resolve(e)));
+    assert.ok(err instanceof PrivateAddressError);
+  } finally {
+    if (prev !== undefined) process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = prev;
+  }
+});
