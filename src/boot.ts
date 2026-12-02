@@ -40,6 +40,7 @@ import { importSharesFile } from "./shares.ts";
 import { importOperatorFiles } from "./admin.ts";
 import { syncAllGalleryCopies } from "./gallery.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
+import { assertInProcessTrust } from "./in-process-trust.ts";
 import { liveClaimedRuns, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
 import { startScheduler } from "./scheduler.ts";
 import { startAssistantWorker } from "./assistant/jobs.ts";
@@ -641,6 +642,11 @@ async function startLoopsOnce(): Promise<void> {
   } catch (err) {
     opsError("gallery.sync_failed", err);
   }
+
+  // Who may run code in this process, before anything can: reconciling below
+  // may resume a run (in-process-trust.ts; Codex r2).
+  assertIsolationSafe();
+  await assertInProcessTrust();
 
   // Runs left `running` by a process that stopped are closed out — but
   // never a run a live neighbour is driving: ask the queue first.

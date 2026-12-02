@@ -18,6 +18,7 @@ import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core
 import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
 import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
+import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
@@ -583,6 +584,9 @@ export function findDueFlows(
   /** Count this pass toward the install-wide reconcile. False for one
    *  account's pass (tick's `tenant`), which must not drive install work. */
   reconcile = true,
+  /** May the reconcile resume runs (in-process trust allows code here)? The
+   *  chores keep their cadence either way (Codex r3). */
+  mayResume = true,
 ): DueFlow[] {
   const due: DueFlow[] = [];
   for (const tenant of tenants) {
@@ -688,7 +692,7 @@ export function findDueFlows(
     // The chores ride this cadence too — from tick(), under their own lease.
     sweepDue = true;
     try {
-      for (const closed of reconcileAllRuns(now.getTime(), live, afterReconciled)) {
+      if (mayResume) for (const closed of reconcileAllRuns(now.getTime(), live, afterReconciled)) {
         opsLog("info", "reconcile.closed_abandoned_run", { tenant: closed.tenant, workspace: closed.workspace, runId: closed.runId, count: closed.interrupted.length });
       }
     } catch (err) {
@@ -784,9 +788,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // synchronous, and a fire inside a pause is not one to make up.
   const pauses = new Map<string, Awaited<ReturnType<typeof adminState>>>();
   for (const t of tenants) pauses.set(t, await adminState(t).catch(() => ({})));
+  // Reconciling may resume a run (driveRun): in-process, only while the trust
+  // rule allows code here (in-process-trust.ts; Codex r2). Fires still queue:
+  // the worker's claim gate holds them.
+  const mayResume = scoped ? false : !(await inProcessClaimRefusal());
   const due = findDueFlows(now, state, tenants, live, catalogueSource, (t, ws, at) =>
     pauseWindows(pauses.get(t) ?? {}, ws).some((w) => at >= w.from && (w.to === null || at <= w.to)),
     !scoped,
+    mayResume,
   );
   // Saved before anything is queued, as before: a tick that dies between
   // the two loses a fire rather than repeating one.

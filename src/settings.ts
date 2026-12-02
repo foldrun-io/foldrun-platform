@@ -31,6 +31,7 @@
 // hosted business reads (prices, billing, Stripe), registered from there.
 // Without a database the rows are <data>/.platform-settings.json.
 
+import { bindSettingsReader, runsIsolated } from "./in-process-trust.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -168,6 +169,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "pods.search_max", env: "FOLDRUN_SEARCH_MAX_PODS", type: "integer", min: 1, max: 100, default: 3, group: "limits", label: "Search pods per account", help: "The most search pods one account's pool grows to.", unit: "pods" },
   { key: "pods.browser_max", env: "FOLDRUN_BROWSER_MAX_PODS", type: "integer", min: 1, max: 100, default: 4, group: "limits", label: "Browser pods per account", help: "The most browser pods one account's pool grows to.", unit: "pods" },
   // code_run (FOL-303; owner, 1 Dec 2026: D4, D8).
+  { key: "runner.in_process_ack", env: "FOLDRUN_IN_PROCESS_ACK", type: "boolean", default: false, group: "runner", label: "Trust everyone who writes agents (no isolation)", help: "Only matters when FOLDRUN_RUN_ISOLATION is not set, so agents run in the worker's own process with its filesystem and vault. On: people besides the owner may write agents anyway. Off: an editor or admin besides the owner is refused until steps are isolated.", confirm: "on", owner: true },
   { key: "pods.code_timeout_s", env: "FOLDRUN_CODE_TIMEOUT_S", type: "integer", min: 1, max: 900, default: 300, group: "runner", label: "code_run: default time limit", help: "Seconds a code_run command may run when the call names no timeout_s; a call may ask up to 900. Charged on the seconds it ran, never this.", unit: "s" },
   { key: "pods.code_jobs_max", env: "FOLDRUN_CODE_JOBS_MAX", type: "integer", min: 1, max: 1000, default: 20, group: "runner", label: "code_run: calls at once, install-wide", help: "code_run sandboxes queued or running at once across every account: the code share of the runner pool. Past it a new call is answered 429.", unit: "calls", owner: true },
   { key: "pods.browser_vcpu", env: "FOLDRUN_BROWSER_VCPU", type: "number", min: 0.25, max: 16, default: 1, group: "runner", label: "Browser pod cores", help: "vCPU a browser pod (the account's pool and the per-step browse pod) holds: its request AND its limit, and what its seconds are billed at. A pod keeps the size it was made with.", unit: "cores", owner: true },
@@ -321,6 +323,16 @@ export function localDiskGaps(read: (key: string) => SettingValue | null = setti
 }
 
 export const OPEN_SETTING_RULES: SettingRule[] = [
+  // Strangers signing up while agents run in the worker's own process would
+  // put anyone's code beside its filesystem and vault (in-process-trust.ts).
+  {
+    id: "signup.needs-isolation",
+    keys: ["signup.open"],
+    check: (v) =>
+      v("signup.open") === true && !runsIsolated()
+        ? "sign-up cannot open here: steps run in this worker's own process (FOLDRUN_RUN_ISOLATION is not set), so a stranger's agent would reach its filesystem and vault. Set FOLDRUN_RUN_ISOLATION=container or =k8s first."
+        : null,
+  },
   // One rule per switch, so turning the others on one at a time is never
   // refused because one is still off; only turning one OFF (or resetting it
   // to a default that is off) is.
@@ -463,6 +475,10 @@ export function registerSettings(defs: SettingDef[], rules: SettingRule[] = []):
   for (const r of rules) if (!reg.rules.some((x) => x.id === r.id)) reg.rules.push(r);
 }
 registerSettings(OPEN_SETTINGS, OPEN_SETTING_RULES);
+bindSettingsReader(
+  (key) => setting(key),
+  () => settingsUnavailable() || (databaseEnabled() && reg.snap !== null && Date.now() - reg.snap.at > PLATFORM_KEY_MAX_AGE_MS),
+);
 
 export function settingDefs(): SettingDef[] {
   return [...reg.defs.values()];

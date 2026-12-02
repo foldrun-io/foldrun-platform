@@ -24,6 +24,7 @@
 import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
+import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { assertAccountActive, assertNotPaused, adminState, pauseOf } from "./admin.ts";
 import { noteNewHosts } from "./host-watch.ts";
 import { exportRunTrace } from "./otel-export.ts";
@@ -1262,6 +1263,9 @@ export async function claimNext(): Promise<
     for (let tries = 0; tries < 10; tries++) {
       claimSeq = (claimSeq + 1) % 1_000_000_000;
       token = `${WORKER_OWNER}/${claimSeq}`;
+      // Each attempt is its own decision: in-process trust can move while an
+      // earlier attempt was being admitted (Codex r3).
+      if (tries > 0 && (await inProcessClaimRefusal())) return null;
       job = await claimNextDb(token, defaultAccountCap());
       if (!job) return null;
       const { admitSharedClaim } = await import("./shared-agent.ts");
@@ -1873,9 +1877,10 @@ export function assertIsolationSafe(): void {
   let tenants: string[] = [];
   try {
     tenants = listTenants();
-  } catch {
-    // An unreadable data root is a different problem; do not mask it as this one.
-    return;
+  } catch (err) {
+    // Unreadable is not "one account": without isolation that is refused
+    // (in-process trust, 2 Dec 2026). It used to boot as if single-account.
+    throw new Error(`refusing to start: the account list could not be read (${err instanceof Error ? err.message : String(err)}), and FOLDRUN_RUN_ISOLATION is unset, so steps would run in this process. Set FOLDRUN_RUN_ISOLATION=k8s or =container, or fix the data directory.`);
   }
   if (!declared && tenants.length <= 1) return;
 
@@ -1930,6 +1935,11 @@ export function startWorker() {
     // instead of double-driving runs.
     if (!(await holdsWorkerLease())) return;
     while (inFlight < concurrency()) {
+      // In-process only: who may write an agent can change after boot without
+      // a guarded write (in-process-trust.ts). Asked fresh before each claim;
+      // while refused, claim nothing. Capacity is read again after the wait.
+      if (await inProcessClaimRefusal()) return;
+      if (inFlight >= concurrency()) return;
       // Reserve the slot BEFORE awaiting the claim. The await yields, and a
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this
