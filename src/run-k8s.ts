@@ -24,6 +24,7 @@ import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { askAllowanceSec } from "../../foldrun-core/src/operator.ts";
+import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
 import { refusedLine, keptLine, type RefusedPath } from "../../foldrun-core/src/copy-back.ts";
 import fs from "node:fs";
@@ -2285,7 +2286,7 @@ async function runStepInK8sOnce(
       const finish = (value: ContainerStepOutcome) => {
         if (settled) return;
         settled = true;
-        if (backstop) clearTimeout(backstop);
+        backstop?.clear();
         if (exitWatch) clearInterval(exitWatch);
         child?.kill();
         resolve(value);
@@ -2297,7 +2298,7 @@ async function runStepInK8sOnce(
       // pod's own activeDeadlineSeconds sits 60s past this backstop, which
       // is the window the copy-out gets.
       const backstop = backstopMs
-        ? setTimeout(() => {
+        ? setLongTimeout(() => {
             args.emit("error", `pod exceeded its ${Math.round(backstopMs / 1000)}s backstop — stopping; copying its files out first`);
             finish({ status: "failed", result: null, costUsd: null });
           }, backstopMs)

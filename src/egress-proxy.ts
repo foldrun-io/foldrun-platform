@@ -2374,6 +2374,14 @@ async function handleOperator(
       ? body.options.map((o) => String(o).trim().slice(0, 200)).filter(Boolean).slice(0, 10)
       : undefined;
     const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step });
+    // The step may have ended while the body was read (FOL-655): its lease
+    // is released before its questions are swept, so a lease gone now means
+    // the sweep may have missed this one. Close it; nobody will read it.
+    const still = await openLease(op.token, "operator").catch(() => lease);
+    if (!still) {
+      await closeQuestion(lease.tenant, lease.runId, q.id);
+      return deny(401, "operator: no such lease — the step it belonged to is over");
+    }
     return send({ id: q.id });
   }
   if (op.kind === "answer" && req.method === "DELETE") {
