@@ -814,6 +814,46 @@ if (!url) {
     }
   });
 
+  test("a tagged shared job runs only on affirmative admission: an agent claim moved, a turn no longer running, a record gone — each refused at the claim and never driven", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent } = await sa();
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const { claimNext } = await import("../src/queue.ts");
+    const { db } = await import("../src/db.ts");
+    await people("ana");
+    const cases: Record<string, (W: string, runId: string, turn: string) => Promise<void>> = {
+      "agent-moved": async (W) => {
+        await db()!.query(`UPDATE shared_agents SET busy_run='someone-else' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+      },
+      "turn-not-running": async (W, _runId, turn) => {
+        await db()!.query(`UPDATE shared_turns SET status='stopped' WHERE tenant=$1 AND workspace=$2 AND id=$3`, [T, W, turn]);
+      },
+      "record-gone": async (W, runId) => {
+        await db()!.query(`DELETE FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [T, W, runId]);
+      },
+    };
+    for (const [name, mismatch] of Object.entries(cases)) {
+      const W = `affirm-${name}`;
+      await coderProject(W);
+      const a = await reserveSharedTurn(T, W, { author: "ana", prompt: name, runId: `af-${name}-${T}` });
+      assert.deepEqual(await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: name, snapshot: null, revision: 0 }), { ok: true }, name);
+      await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${a.turn.runId}`, T, W, a.turn.runId]);
+      await mismatch(W, a.turn.runId!, a.turn.id);
+      const took: string[] = [];
+      for (let claim = await claimNext(); claim; claim = await claimNext()) {
+        took.push(claim.job.runId);
+        await claim.release();
+      }
+      assert.ok(!took.includes(a.turn.runId!), `${name}: never driven`);
+      assert.equal(await jobOf(a.turn.runId!), false, `${name}: no job`);
+      assert.equal(await holdOf(a.turn.runId!), 0, `${name}: nothing held`);
+      const rec = readRun(T, W, a.turn.runId!);
+      assert.ok(rec === null || rec.status === "failed", `${name}: record ${rec?.status}`);
+      const s = await readSharedAgent(T, W);
+      if (name === "agent-moved") assert.equal(s.busy?.runId, "someone-else", "the new holder untouched");
+      else assert.equal(s.busy, null, `${name}: the agent let go`);
+    }
+  });
+
   test("the worker's pass tries the least recently tried projects first: 60 busy ones are all tried within two passes of 50; passes never overlap (Codex r4)", async () => {
     const { kickWaitingShared } = await sa();
     const { writeRun } = await import("../../foldrun-core/src/store.ts");

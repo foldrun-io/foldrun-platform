@@ -1266,7 +1266,7 @@ export async function claimNext(): Promise<
       if (!job) return null;
       const { admitSharedClaim } = await import("./shared-agent.ts");
       const claimed = job;
-      const said = await admitSharedClaim(claimed.runId, token).catch(async (err) => {
+      const said = await admitSharedClaim(claimed, token).catch(async (err) => {
         // Not known: the claim goes back, nothing of it runs now; the next pass looks again.
         opsError("queue.shared_claim_check_failed", err, { runId: claimed.runId });
         await handBackDb(claimed.runId, token).catch(() => false);

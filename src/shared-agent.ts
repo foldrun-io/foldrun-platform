@@ -764,58 +764,83 @@ async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, 
 }
 
 /**
- * The worker just claimed a job (Codex r4): if its run is a shared turn that
- * holds the agent, its sender must still be an editor before anything of it
- * runs — the other end of the rule the finisher keeps while the job waits.
- * Checked in one transaction, in the start's order: the people lock
- * (shared; a role change takes it alone), the project's lock, the agent row,
- * the job (still this worker's claim), then the sender's role read on this
- * connection. Demoted: the job deleted, the record failed, the hold let go,
- * the turn failed and the agent freed, together; the next turn is kicked;
- * `refused`, and the worker drives nothing. Anything else: `go`.
+ * The worker just claimed a job (Codex r4; a Codex debate before merge): a
+ * job tagged `shared-agent` runs only on AFFIRMATIVE admission. In one
+ * transaction, in the start's order — the people lock (shared; a role change
+ * takes it alone), the project's lock, the agent row, the job (still this
+ * worker's claim) — every one of these must be read and must hold: the agent
+ * held by this run (busy_run), its turn running with this run, the run's
+ * record queued, and the turn's sender an editor now. Anything not confirmed
+ * is refused: the job deleted, the record failed if it exists, the hold let
+ * go, the turn failed and the agent freed if it still held them, the next
+ * turn kicked; the worker drives nothing.
+ *
+ * A record already past queued is a run admitted before and handed back (a
+ * worker's shutdown, a park): it resumes on the same confirmation of the
+ * agent, the turn and the sender, with its record running; refused, it is
+ * stopped as a person's stop does (its sandboxes destroyed, what it used
+ * settled). A job not tagged `shared-agent` is not this rule's: `go`.
  */
-export async function admitSharedClaim(runId: string, claimedBy: string): Promise<"go" | "refused"> {
+export async function admitSharedClaim(job: { tenant: string; workspace: string; runId: string; tags?: string[] | null }, claimedBy: string): Promise<"go" | "refused"> {
+  if (!job.tags?.includes("shared-agent")) return "go";
   const pool = db();
-  if (!pool) return "go";
-  const held = (await pool.query<{ tenant: string; workspace: string }>(`SELECT tenant, workspace FROM shared_agents WHERE busy_run=$1`, [runId])).rows[0];
-  if (!held) return "go";
-  const { tenant, workspace } = held;
-  const refused = await withClient(async (c) => {
+  if (!pool) return "refused";
+  const { tenant, workspace, runId } = job;
+  const out = await withClient(async (c): Promise<"go" | "refused" | "stop"> => {
     await c.query("BEGIN");
     try {
       const { PEOPLE_LOCK } = await import("./users-db.ts");
       await c.query(`SELECT pg_advisory_xact_lock_shared($1)`, [PEOPLE_LOCK]);
       await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(tenant, workspace)]);
-      const row = (await c.query<{ busy_run: string | null; busy_turn: string | null; author: string | null }>(
-        `SELECT a.busy_run, a.busy_turn, t.author FROM shared_agents a LEFT JOIN shared_turns t ON t.id = a.busy_turn
+      const row = (await c.query<{ busy_run: string | null; busy_turn: string | null; status: string | null; run_id: string | null; author: string | null }>(
+        `SELECT a.busy_run, a.busy_turn, t.status, t.run_id, t.author FROM shared_agents a LEFT JOIN shared_turns t ON t.id = a.busy_turn
           WHERE a.tenant=$1 AND a.workspace=$2 FOR UPDATE OF a`,
         [tenant, workspace],
       )).rows[0];
-      const job = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1 AND claimed_by=$2 FOR UPDATE`, [runId, claimedBy])).rows.length > 0;
-      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [tenant, workspace, runId])).rows[0];
-      if (!row || row.busy_run !== runId || !row.busy_turn || !job || rec?.status !== "queued") {
-        await c.query("COMMIT");
-        return false;
-      }
+      const mine = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1 AND claimed_by=$2 FOR UPDATE`, [runId, claimedBy])).rows.length > 0;
+      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
+      const held = row?.busy_run === runId && Boolean(row.busy_turn) && row.status === "running" && row.run_id === runId && Boolean(row.author);
       const { ormOn } = await import("./db.ts");
-      if (row.author && (await sharedMember(tenant, workspace, row.author, ormOn(c)))?.editor) {
+      const editor = held && mine ? (await sharedMember(tenant, workspace, row!.author!, ormOn(c)))?.editor === true : false;
+      const live = rec !== undefined && rec.status !== "completed" && rec.status !== "failed";
+      if (mine && held && editor && live) {
         await c.query("COMMIT");
-        return false;
+        return "go";
       }
-      await endUnstartedOn(c, tenant, workspace, runId, "not started: its sender is no longer an editor of the project", claimedBy);
-      await c.query(`UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3`, [
-        tenant, workspace, row.busy_turn, "its sender is no longer an editor of the project, so its run did not start: nothing ran or was charged",
-      ]);
-      await c.query(`UPDATE shared_agents SET busy_run=NULL, busy_turn=NULL, busy_since=NULL, updated_at=now() WHERE tenant=$1 AND workspace=$2 AND busy_run=$3`, [tenant, workspace, runId]);
+      const why = !mine ? null : !held ? "not started: the shared agent is no longer held by this run" : !editor ? "not started: its sender is no longer an editor of the project" : "not started: its record is gone";
+      const resumed = live && rec!.status !== "queued";
+      if (resumed) {
+        // Admitted before: its job goes here, the run itself is stopped after commit (sandboxes, settling).
+        await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_by=$2`, [runId, claimedBy]);
+      } else {
+        // Never ran: its job, a queued record and its hold, together.
+        await endUnstartedOn(c, tenant, workspace, runId, why ?? "not started", claimedBy);
+        if (row?.busy_run === runId && row.busy_turn) {
+          await c.query(`UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3 AND status='running'`, [
+            tenant, workspace, row.busy_turn,
+            editor || !held ? "its run could not be confirmed when a worker took it, so it did not start: nothing ran or was charged" : "its sender is no longer an editor of the project, so its run did not start: nothing ran or was charged",
+          ]);
+          await c.query(`UPDATE shared_agents SET busy_run=NULL, busy_turn=NULL, busy_since=NULL, updated_at=now() WHERE tenant=$1 AND workspace=$2 AND busy_run=$3`, [tenant, workspace, runId]);
+        }
+      }
       await c.query(`SELECT pg_notify($1, $2)`, [SHARED_CHANNEL, sharedNotifyKey(tenant, workspace)]);
       await c.query("COMMIT");
-      return true;
+      if (why) opsError("shared_agent.claim_refused", new Error(why), { tenant, workspace, runId });
+      return resumed ? "stop" : "refused";
     } catch (err) {
       await c.query("ROLLBACK").catch(() => {});
       throw err;
     }
   });
-  if (!refused) return "go";
+  if (out === "go") return "go";
+  if (out === "stop") {
+    try {
+      const { stopRun } = await import("./queue.ts");
+      stopRun(tenant, workspace, runId, { by: "the shared agent's admission" });
+    } catch (err) {
+      opsError("shared_agent.claim_stop_failed", err, { tenant, workspace, runId });
+    }
+  }
   await kickSharedAfterRun(tenant, workspace);
   return "refused";
 }
