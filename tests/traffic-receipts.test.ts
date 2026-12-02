@@ -1,0 +1,142 @@
+// Traffic receipts (traffic billing slice 2, shadow meter): what a step's
+// relays moved through the egress proxy, keyed by the step's meter id,
+// applied as cumulative checkpoints so a replay or a reorder adds nothing.
+//
+//   node --test tests/traffic-receipts.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+
+process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+process.env.FOLDRUN_SECRET_KEY ??= "traffic-receipts-test-key";
+process.env.FOLDRUN_TRAFFIC_CHECKPOINT_BYTES = "1000";
+delete process.env.FOLDRUN_REDIS_URL;
+
+const { checkpoint, readReceipt, receiptKeyOf, RelayMeter, resetReceiptsForTest } = await import("../src/traffic-receipts.ts");
+const { egressHooks, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
+import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
+
+const key = { tenant: "acme", runId: "run-1", meter: "0f6b3c1e-aaaa-bbbb-cccc-123456789abc" };
+
+test("a checkpoint adds only its advance: a replay, an older one and a smaller one add nothing", async () => {
+  resetReceiptsForTest();
+  assert.equal(await readReceipt(key), null, "nothing seen: no receipt");
+  assert.equal(await checkpoint(key, "w1", 1, 100, 10, "billable"), true);
+  assert.equal(await checkpoint(key, "w1", 1, 100, 10, "billable"), false, "the same checkpoint again (a lost acknowledgement)");
+  assert.equal(await checkpoint(key, "w1", 3, 300, 30, "billable"), true);
+  assert.equal(await checkpoint(key, "w1", 2, 200, 20, "billable"), false, "an older one arriving late");
+  assert.deepEqual(await readReceipt(key), { rxBytes: 300, txBytes: 30, exemptRxBytes: 0, exemptTxBytes: 0 });
+  assert.equal(await checkpoint(key, "w1", 4, 250, 40, "billable"), true);
+  assert.deepEqual(await readReceipt(key), { rxBytes: 300, txBytes: 40, exemptRxBytes: 0, exemptTxBytes: 0 }, "a counter never goes back");
+});
+
+test("writers add up, from any lease of the step; exempt bytes are kept apart", async () => {
+  resetReceiptsForTest();
+  await checkpoint(key, "tunnel-a", 1, 1_000, 100, "billable");
+  await checkpoint(key, "tunnel-b", 1, 2_000, 200, "billable"); // a second lease after a driver restart
+  await checkpoint(key, "browse", 1, 5_000, 50, "exempt");
+  assert.deepEqual(await readReceipt(key), { rxBytes: 3_000, txBytes: 300, exemptRxBytes: 5_000, exemptTxBytes: 50 });
+  assert.equal(await readReceipt({ ...key, meter: "another-step-0000" }), null, "another step's receipt is its own");
+});
+
+test("a relay meter checkpoints on bytes, and its close sends the rest once", async () => {
+  resetReceiptsForTest();
+  const m = new RelayMeter(key, "billable");
+  m.update({ rx: 400, tx: 0 });
+  assert.equal(await readReceipt(key), null, "under the byte threshold and the clock: not yet");
+  m.update({ rx: 1_200, tx: 10 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual((await readReceipt(key))?.rxBytes, 1_200, "past 1000 bytes: a checkpoint");
+  m.close({ rx: 1_500, tx: 20 });
+  m.close({ rx: 1_500, tx: 20 });
+  m.update({ rx: 9_999, tx: 9_999 });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(await readReceipt(key), { rxBytes: 1_500, txBytes: 20, exemptRxBytes: 0, exemptTxBytes: 0 });
+});
+
+test("only a lease with a well-formed meter id has a receipt", () => {
+  assert.deepEqual(receiptKeyOf({ tenant: "a", runId: "r", meter: key.meter }), { tenant: "a", runId: "r", meter: key.meter });
+  assert.equal(receiptKeyOf({ tenant: "a", runId: "r" }), null, "a purpose lease with no step");
+  assert.equal(receiptKeyOf({ tenant: "a", runId: "r", meter: "x:y" }), null, "no separators into the store key");
+});
+
+test("a tunnel through the forward door is counted on its step's receipt, wire bytes each way, every lease of the step together", async () => {
+  resetReceiptsForTest();
+  // The site: reads what it is sent, answers with 5000 bytes.
+  const site = net.createServer((s) => {
+    s.once("data", () => s.end(Buffer.alloc(5_000, 1)));
+  });
+  await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
+  const sitePort = (site.address() as net.AddressInfo).port;
+  const proxy = await startEgressProxy(0);
+  process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
+  const meter = "7d1c2b3a-1111-2222-3333-444455556666";
+  const tunnel = async (token: string, send: number) => {
+    const sock = await new Promise<net.Socket>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: proxy.port, method: "CONNECT", path: `localhost:${sitePort}`, headers: { "proxy-authorization": `Basic ${Buffer.from(`foldrun:${token}`).toString("base64")}` } });
+      req.on("connect", (_res, s) => resolve(s));
+      req.on("error", reject);
+      req.end();
+    });
+    let got = 0;
+    await new Promise<void>((resolve) => {
+      sock.on("data", (d) => (got += d.length));
+      sock.on("close", () => resolve());
+      sock.write(Buffer.alloc(send, 2));
+    });
+    return got;
+  };
+  try {
+    const grant = (): EgressGrant => ({ secrets: {}, network: { level: "trusted", hosts: ["localhost"] } });
+    const first = (await egressHooks.lease({ tenant: "acme", runId: "run-receipt", grant: grant(), step: 0, meter } as never))!;
+    assert.equal(await tunnel(new URL(first.proxy!).password, 300), 5_000);
+    // The step's next lease (a new driver after a restart): the same receipt.
+    const second = (await egressHooks.lease({ tenant: "acme", runId: "run-receipt", grant: grant(), step: 0, meter } as never))!;
+    assert.equal(await tunnel(new URL(second.proxy!).password, 200), 5_000);
+    await new Promise((r) => setTimeout(r, 50));
+    const r = await first.traffic!();
+    assert.deepEqual(r, { rxBytes: 10_000, txBytes: 500, exemptRxBytes: 0, exemptTxBytes: 0 });
+    await first.release();
+    await second.release();
+    assert.deepEqual(await second.traffic!(), r, "the receipt outlives its leases");
+    const other = (await egressHooks.lease({ tenant: "acme", runId: "run-receipt", grant: grant() }))!;
+    assert.equal(await other.traffic!(), null, "a lease with no meter id writes and reads no receipt");
+    await other.release();
+  } finally {
+    await stopEgressProxy();
+    delete process.env.FOLDRUN_EGRESS_URL;
+    site.close();
+  }
+});
+
+// The same rules through the Lua script, against a real Valkey/Redis when one
+// is given: FOLDRUN_TEST_REDIS_URL=redis://127.0.0.1:6379 node --test tests/traffic-receipts.test.ts
+const redisUrl = process.env.FOLDRUN_TEST_REDIS_URL;
+test("on Redis: advance only, writers add, exempt apart, kept with an expiry", { skip: !redisUrl && "no FOLDRUN_TEST_REDIS_URL" }, async () => {
+  const { spawnSync } = await import("node:child_process");
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    process.env.FOLDRUN_REDIS_URL = ${JSON.stringify(redisUrl)};
+    const { checkpoint, readReceipt } = await import(${JSON.stringify(new URL("../src/traffic-receipts.ts", import.meta.url).href)});
+    const { cache } = await import(${JSON.stringify(new URL("../src/cache.ts", import.meta.url).href)});
+    if (cache().status !== "ready") await new Promise((r) => cache().once("ready", r));
+    const key = { tenant: "acme", runId: "run-redis-" + Date.now(), meter: "0f6b3c1e-aaaa-bbbb-cccc-123456789abc" };
+    const out = [];
+    out.push(await checkpoint(key, "w1", 1, 100, 10, "billable"));
+    out.push(await checkpoint(key, "w1", 1, 100, 10, "billable"));
+    out.push(await checkpoint(key, "w1", 3, 3e12, 30, "billable"));
+    out.push(await checkpoint(key, "w1", 2, 200, 20, "billable"));
+    out.push(await checkpoint(key, "w2", 1, 50, 5, "billable"));
+    out.push(await checkpoint(key, "b", 1, 7, 1, "exempt"));
+    out.push(await readReceipt(key));
+    out.push(await cache().ttl("foldrun:traffic:" + key.tenant + ":" + key.runId + ":" + key.meter));
+    console.log(JSON.stringify(out));
+    await cache().quit();
+  `], { encoding: "utf8", env: { ...process.env } });
+  assert.equal(run.status, 0, run.stderr);
+  const out = JSON.parse(run.stdout.trim().split("\n").at(-1)!);
+  assert.deepEqual(out.slice(0, 6), [true, false, true, false, true, true]);
+  assert.deepEqual(out[6], { rxBytes: 3e12 + 50, txBytes: 35, exemptRxBytes: 7, exemptTxBytes: 1 }, "large counters survive the script's number handling");
+  assert.ok(out[7] > 13 * 86_400, `kept with an expiry: ${out[7]}`);
+});

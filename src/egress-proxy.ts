@@ -83,6 +83,7 @@ const GATEWAY_BODY_MAX = 32 * 1024 * 1024;
 import { leaseId, openForLease, sealForLease, signLeaseRecord, signRecoveryRecord, unwrapTokenForWorker, verifyLeaseRecord, verifyRecoveryRecord, wrapTokenForWorker } from "./egress-keys.ts";
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
+import { readReceipt, receiptKeyOf, RelayMeter } from "./traffic-receipts.ts";
 import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -167,6 +168,8 @@ interface Lease {
    *  the step's own inbox, so parallel steps of one group do not read each
    *  other's messages. Absent on a lease from a runner that does not say. */
   step?: number;
+  /** The step's traffic receipt id (traffic-receipts.ts); not secret. */
+  meter?: string;
   /** tools: [peers] — this step's agent, and the other steps of its
    *  parallel group: the roster `/peers/<lease>` serves, and the only
    *  inboxes a message through `/peers/<lease>/message` may land in. */
@@ -610,7 +613,7 @@ export const leaseV2 = () => process.env.FOLDRUN_EGRESS_LEASE_V2 === "1";
 const grantAad = (id: string, tenant: string, runId: string) => `${id}|${tenant}|${runId}`;
 
 /** The lease fields beside the grant, one spelling for both record shapes. */
-type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; secondModel?: SecondModelGrant; job?: HostJob };
+type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; meter?: string; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; secondModel?: SecondModelGrant; job?: HostJob };
 const recordOf = (l: Lease): LeaseRecord => ({
   tenant: l.tenant,
   runId: l.runId,
@@ -618,6 +621,7 @@ const recordOf = (l: Lease): LeaseRecord => ({
   renewedAt: l.renewedAt,
   test: l.test === true,
   ...(typeof l.step === "number" ? { step: l.step } : {}),
+  ...(l.meter ? { meter: l.meter } : {}),
   ...peerFields(l),
   ...delegateFields(l),
   ...(l.text === true ? { text: true } : {}),
@@ -636,6 +640,7 @@ const leaseOf = (token: string, key: string, rec: LeaseRecord, grant: EgressGran
   grant,
   test: rec.test === true,
   ...(typeof rec.step === "number" ? { step: rec.step } : {}),
+  ...(typeof rec.meter === "string" ? { meter: rec.meter } : {}),
   ...peerFields(rec),
   ...delegateFields(rec),
   ...(rec.text === true ? { text: true } : {}),
@@ -1369,7 +1374,7 @@ export const egressHooks: EgressHooks = {
     for (const id of all) await closeQuestion(tenant, runId, id);
   },
   delegations: serveDelegations,
-  async lease({ tenant, runId, grant, test, step, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number }) {
+  async lease({ tenant, runId, grant, test, step, meter, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number; meter?: string }) {
     const base = egressUrl();
     if (!base) return null;
     const token = newToken();
@@ -1396,6 +1401,8 @@ export const egressHooks: EgressHooks = {
       renewedAt: now,
       ...(test ? { test: true } : {}),
       ...(Number.isInteger(step) && step! >= 0 ? { step } : {}),
+      // The step's traffic receipt (traffic-receipts.ts): not secret.
+      ...(typeof meter === "string" && meter ? { meter } : {}),
       ...peerFields({ agent, peers }),
       ...delegateFields({ delegates }),
       ...(text === true ? { text: true } : {}),
@@ -1417,6 +1424,12 @@ export const egressHooks: EgressHooks = {
       // is a no-op; Redis needs the additions written.
       commit: () => store().put(lease),
       drainLog: async () => formatDrain(await store().drain(key)),
+      // What the step's relays moved through the proxy, every lease of the
+      // step together (traffic-receipts.ts). Kept after release.
+      traffic: async () => {
+        const k = receiptKeyOf(lease);
+        return k ? readReceipt(k) : null;
+      },
       release: async () => {
         reported.delete(token);
         await forgetSecond(lease.key);
@@ -4600,8 +4613,14 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   const upstream = net.connect({ host: target.host, port: target.port, ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}) });
   let opened = false;
   holdToDeadline(lease, socket, upstream);
+  // What it moves, as the NAT carries it: the upstream socket's bytes, TLS
+  // and all (traffic plan C1 — wire bytes). Received is what the site sent
+  // back, sent is what went to it. A shadow meter: nothing is priced from it.
+  const receipt = receiptKeyOf(lease);
+  let meter: RelayMeter | null = null;
   upstream.on("connect", () => {
     opened = true;
+    if (receipt) meter = new RelayMeter(receipt, "billable", () => ({ rx: upstream.bytesRead, tx: upstream.bytesWritten }));
     // Held under its lease: a tunnel is checked when it opens, and must not
     // outlive the step it was opened for (egress-tunnels.ts).
     trackTunnel(lease.token, socket);
@@ -4622,6 +4641,7 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   socket.on("close", () => upstream.destroy());
   upstream.on("close", () => {
     socket.destroy();
+    meter?.close({ rx: upstream.bytesRead, tx: upstream.bytesWritten });
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }
