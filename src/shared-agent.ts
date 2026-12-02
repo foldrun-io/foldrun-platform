@@ -20,18 +20,36 @@
 //   - the history: each turn and each revision published from a person's
 //     own copy, the same for every member.
 //
-// Finishing is done by whoever looks next (a read of the agent, a new turn):
-// no worker hook, so a worker restart cannot lose or repeat it. The worker's
-// only part is to save the tree a turn left as a snapshot (run-k8s.ts, via
-// recordSharedAfter) before the run is marked ended.
+// Finishing is done by whoever looks next (a read of the agent, the stream,
+// a new turn) and, best effort, by the worker right after a shared run ends
+// (queue.ts kickSharedAfterRun): the reads are the safety net, so a worker
+// restart cannot lose or repeat it. The worker also saves the tree a turn
+// left as a snapshot (run-k8s.ts, via recordSharedAfter) before the run is
+// marked ended.
+//
+// Waiting turns (FOL-690, slice 6): a turn sent while another runs waits
+// (`status: 'waiting'`, no run yet), at most SHARED_WAITING_MAX per project
+// and SHARED_WAITING_PER_PERSON per person. Whoever finishes a turn starts the
+// oldest waiting one, under the agent row's lock: the write that marks it
+// running is the write that sets busy_run, so however many finish at once it
+// starts once. Its run is made by startSharedRun, the one function a direct
+// start uses too, so a turn started from the queue is the same as one started
+// at once.
+//
+// Every write announces itself (pg_notify on shared-notify.ts's channel, in
+// the same transaction): the stream wakes on it instead of polling.
 //
 // It needs the database: without one every call throws SharedAgentUnavailable.
 
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
-import { db } from "./db.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { db, databaseEnabled } from "./db.ts";
 import { projectLockName } from "./session-messages.ts";
+import { SHARED_CHANNEL, sharedNotifyKey } from "./shared-notify.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { dataRoot } from "../../foldrun-core/src/paths.ts";
 
 /** The longest prompt one turn takes. */
 export const SHARED_PROMPT_MAX = 20_000;
@@ -41,6 +59,11 @@ export const SHARED_ANSWER_MAX = 60_000;
 export const SHARED_HISTORY_MAX = 100;
 /** A turn whose run was never made is let go after this long. */
 export const SHARED_ORPHAN_MS = 10 * 60_000;
+/** How many turns may wait in one project, and how many of them one person's. */
+export const SHARED_WAITING_MAX = 10;
+export const SHARED_WAITING_PER_PERSON = 3;
+/** The agent a shared turn runs: the project's coding agent, the one koder's cloud turns run. */
+export const SHARED_AGENT_NAME = "coder";
 
 export class SharedAgentUnavailable extends Error {
   constructor() {
@@ -48,12 +71,47 @@ export class SharedAgentUnavailable extends Error {
   }
 }
 
-/** Another turn holds the agent. */
+/** Another turn holds the agent (a publish is refused; a new turn waits instead). `waiting`: how many turns wait. */
 export class SharedAgentBusy extends Error {
   readonly busy: { turn: string; runId: string; author: string; since: string };
-  constructor(busy: { turn: string; runId: string; author: string; since: string }) {
+  readonly waiting: number;
+  constructor(busy: { turn: string; runId: string; author: string; since: string }, waiting = 0) {
     super("another turn of the shared agent is running");
     this.busy = busy;
+    this.waiting = waiting;
+  }
+}
+
+/** Too many turns wait already: in the project (`project`), or of this person (`person`). */
+export class SharedQueueFull extends Error {
+  readonly scope: "project" | "person";
+  readonly limit: number;
+  constructor(scope: "project" | "person", limit: number) {
+    super(
+      scope === "project"
+        ? `${limit} turns of the shared agent are waiting already — send again once one has run`
+        : `you have ${limit} turns waiting already — send again once one has run, or take one back`,
+    );
+    this.scope = scope;
+    this.limit = limit;
+  }
+}
+
+/** A waiting turn that is not there (or no longer waiting) was taken back. */
+export class SharedTurnNotWaiting extends Error {
+  readonly status: string | null;
+  constructor(status: string | null) {
+    super(status === null ? "no such turn of the shared agent" : `that turn is not waiting (it is ${status})`);
+    this.status = status;
+  }
+}
+
+/** Someone else's waiting turn was taken back by an editor who is not an admin. */
+export class SharedTurnNotYours extends Error {
+  readonly author: string;
+  constructor(author: string) {
+    super("this waiting turn was sent by someone else — only they or an admin of the project can take it back");
+    this.author = author;
   }
 }
 
@@ -81,7 +139,8 @@ export interface SharedTurn {
   /** users.id of the editor who started or published it. */
   author: string;
   prompt: string | null;
-  status: "running" | "done" | "failed" | "stopped";
+  /** waiting → running → done | failed | stopped (a waiting turn taken back is stopped, one whose sender lost the role failed). */
+  status: "waiting" | "running" | "done" | "failed" | "stopped";
   runId: string | null;
   answer: string | null;
   baseRevision: number;
@@ -97,7 +156,26 @@ export interface SharedAgentState {
   snapshot: string | null;
   busy: { turn: string; runId: string; author: string; since: string } | null;
   turns: SharedTurn[];
+  /** The turns waiting for the agent, oldest (next) first. */
+  waiting: SharedTurn[];
 }
+
+/** What starting a turn's run needs to know (startSharedRun). */
+export interface SharedStart {
+  turn: string;
+  runId: string;
+  /** users.id of its sender: the payer, as on a direct start. */
+  author: string;
+  /** How the run's trail and the instruction name its sender (their email, as `actor.name` on a direct start). */
+  authorName: string;
+  prompt: string;
+  /** The shared code it starts from, at the moment it starts (null: none published yet). */
+  snapshot: string | null;
+  revision: number;
+}
+
+/** A start that did not make a run: the turn has been failed and the agent let go (releaseSharedTurn). */
+export type SharedStartResult = { ok: true } | { ok: false; code: "code_gone" | "no_agent" | "not_started"; message: string };
 
 /** What finishing a turn needs from the caller's side of the platform. */
 export interface SharedFinisher {
@@ -107,6 +185,10 @@ export interface SharedFinisher {
   stillEditor(author: string): Promise<boolean>;
   /** Stop a running turn (its starter lost the role). */
   stop(runId: string): Promise<void>;
+  /** How a waiting turn's run names its sender when it starts (their email). */
+  name(author: string): Promise<string>;
+  /** Make the run of a turn taken from the queue: startSharedRun, unless a test says otherwise. */
+  start?(s: SharedStart): Promise<SharedStartResult>;
 }
 
 type AgentRow = {
@@ -163,15 +245,23 @@ async function withClient<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
   }
 }
 
-/** A transaction that holds the project's shared lock (a delete or rename of the project holds it alone) and the agent's row. */
-async function inProject<T>(tenant: string, workspace: string, fn: (c: PoolClient, row: AgentRow) => Promise<T>): Promise<T> {
+/**
+ * A transaction that holds the project's shared lock (a delete or rename of the project holds it alone) and the
+ * agent's row. A write calls `changed()`: the project's watchers are told when the transaction commits (pg_notify is
+ * delivered at commit, never for a rollback).
+ */
+async function inProject<T>(tenant: string, workspace: string, fn: (c: PoolClient, row: AgentRow, changed: () => void) => Promise<T>): Promise<T> {
   return withClient(async (c) => {
     await c.query("BEGIN");
     try {
       await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(tenant, workspace)]);
       await c.query(`INSERT INTO shared_agents (tenant, workspace) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [tenant, workspace]);
       const row = (await c.query<AgentRow>(`SELECT revision, snapshot, busy_run, busy_turn, busy_since FROM shared_agents WHERE tenant=$1 AND workspace=$2 FOR UPDATE`, [tenant, workspace])).rows[0]!;
-      const out = await fn(c, row);
+      let wrote = false;
+      const out = await fn(c, row, () => {
+        wrote = true;
+      });
+      if (wrote) await c.query(`SELECT pg_notify($1, $2)`, [SHARED_CHANNEL, sharedNotifyKey(tenant, workspace)]);
       await c.query("COMMIT");
       return out;
     } catch (err) {
@@ -188,31 +278,55 @@ export function sharedPromptProblem(prompt: unknown): string | null {
   return null;
 }
 
+/** The waiting turns of a project, oldest (next) first, read under the caller's lock or not. */
+async function waitingRows(c: PoolClient | NonNullable<ReturnType<typeof db>>, tenant: string, workspace: string): Promise<TurnRow[]> {
+  return (await c.query<TurnRow>(`SELECT * FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND status='waiting' ORDER BY created_at ASC, id ASC`, [tenant, workspace])).rows;
+}
+
 /**
  * Take the agent for a new turn: one turn at a time. Answers the turn and the
  * code it starts from; with a request id seen before, that same turn again
- * (`replay`), never a second one. Throws SharedAgentBusy when another turn
- * holds the agent. The run is made by the caller under `runId`; if it cannot
- * be, `releaseSharedTurn` lets the agent go.
+ * (`replay`), never a second one — a waiting turn still waiting (`queued`), or
+ * the one it became once it started. While another turn holds the agent, or
+ * turns wait already, the new turn waits (`queued`, with its place in line,
+ * 1 = next) and gets its run when the turns before it are done; past the caps
+ * it throws SharedQueueFull. The run of a turn that starts now is made by the
+ * caller under `runId` (startSharedRun); if it cannot be, the turn is failed
+ * and the agent let go (releaseSharedTurn).
  */
 export async function reserveSharedTurn(
   tenant: string,
   workspace: string,
   t: { author: string; prompt: string; runId: string; request?: string },
-): Promise<{ turn: SharedTurn; snapshot: string | null; revision: number; replay: boolean }> {
-  return inProject(tenant, workspace, async (c, row) => {
+): Promise<{ turn: SharedTurn; snapshot: string | null; revision: number; replay: boolean; queued: boolean; position: number | null }> {
+  return inProject(tenant, workspace, async (c, row, changed) => {
     if (t.request) {
       const seen = (await c.query<TurnRow>(`SELECT * FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND request=$3`, [tenant, workspace, t.request])).rows[0];
       if (seen) {
         if (seen.author !== t.author || seen.prompt !== t.prompt) throw new SharedRequestReused(seen.id);
-        return { turn: turnOf(seen), snapshot: row.snapshot, revision: seen.base_revision, replay: true };
+        if (seen.status === "waiting") {
+          const position = (await waitingRows(c, tenant, workspace)).findIndex((w) => w.id === seen.id) + 1;
+          return { turn: turnOf(seen), snapshot: null, revision: seen.base_revision, replay: true, queued: true, position: position || null };
+        }
+        return { turn: turnOf(seen), snapshot: row.snapshot, revision: seen.base_revision, replay: true, queued: false, position: null };
       }
     }
-    if (row.busy_run && row.busy_turn) {
-      const holder = (await c.query<{ author: string }>(`SELECT author FROM shared_turns WHERE id=$1`, [row.busy_turn])).rows[0];
-      throw new SharedAgentBusy({ ...busyOf(row)!, author: holder?.author ?? "" });
-    }
+    const waiting = await waitingRows(c, tenant, workspace);
     const id = `st-${crypto.randomUUID()}`;
+    if ((row.busy_run && row.busy_turn) || waiting.length > 0) {
+      if (waiting.length >= SHARED_WAITING_MAX) throw new SharedQueueFull("project", SHARED_WAITING_MAX);
+      if (waiting.filter((w) => w.author === t.author).length >= SHARED_WAITING_PER_PERSON) throw new SharedQueueFull("person", SHARED_WAITING_PER_PERSON);
+      // Waits with no run; base_revision is set again to the code as it is when it starts.
+      const made = (
+        await c.query<TurnRow>(
+          `INSERT INTO shared_turns (id, tenant, workspace, kind, author, prompt, status, run_id, base_revision, request)
+           VALUES ($1, $2, $3, 'turn', $4, $5, 'waiting', NULL, $6, $7) RETURNING *`,
+          [id, tenant, workspace, t.author, t.prompt, row.revision, t.request ?? null],
+        )
+      ).rows[0]!;
+      changed();
+      return { turn: turnOf(made), snapshot: null, revision: row.revision, replay: false, queued: true, position: waiting.length + 1 };
+    }
     const made = (
       await c.query<TurnRow>(
         `INSERT INTO shared_turns (id, tenant, workspace, kind, author, prompt, status, run_id, base_revision, request)
@@ -221,15 +335,147 @@ export async function reserveSharedTurn(
       )
     ).rows[0]!;
     await c.query(`UPDATE shared_agents SET busy_run=$3, busy_turn=$4, busy_since=now(), updated_at=now() WHERE tenant=$1 AND workspace=$2`, [tenant, workspace, t.runId, id]);
-    return { turn: turnOf(made), snapshot: row.snapshot, revision: row.revision, replay: false };
+    changed();
+    return { turn: turnOf(made), snapshot: row.snapshot, revision: row.revision, replay: false, queued: false, position: null };
   });
 }
 
 /** The turn's run could not be made: the turn failed, and the agent is free again (only if this turn still holds it). */
 export async function releaseSharedTurn(tenant: string, workspace: string, turn: string, runId: string, note: string): Promise<void> {
-  await inProject(tenant, workspace, async (c) => {
+  await inProject(tenant, workspace, async (c, _row, changed) => {
     await c.query(`UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3 AND status='running'`, [tenant, workspace, turn, note.slice(0, 500)]);
     await c.query(`UPDATE shared_agents SET busy_run=NULL, busy_turn=NULL, busy_since=NULL, updated_at=now() WHERE tenant=$1 AND workspace=$2 AND busy_run=$3`, [tenant, workspace, runId]);
+    changed();
+  });
+}
+
+/**
+ * Make a turn's run: the one way a shared turn starts, whether at once (the
+ * POST route) or from the queue (startNextShared). The code it works on is
+ * the shared revision as it is now (an empty folder before any), held again;
+ * the instruction names its sender; the project's account pays and the sender
+ * is the payer; the run is a turn of the shared conversation, so the agent
+ * reads the earlier turns. When the run cannot be made the turn is failed and
+ * the agent let go, and the answer says why (nothing was charged: no run);
+ * with `rethrow` a refusal from making the run is thrown as it came.
+ */
+export async function startSharedRun(tenant: string, workspace: string, s: SharedStart, opts: { rethrow?: boolean } = {}): Promise<SharedStartResult> {
+  const fail = async (code: "code_gone" | "no_agent" | "not_started", message: string, note: string): Promise<SharedStartResult> => {
+    await releaseSharedTurn(tenant, workspace, s.turn, s.runId, note).catch((err) => opsError("shared_agent.release_failed", err, { tenant, workspace, turn: s.turn }));
+    return { ok: false, code, message };
+  };
+  try {
+    const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+    if (!fs.existsSync(path.join(workspaceDir(tenant, workspace), "agents", SHARED_AGENT_NAME, "agent.md"))) {
+      const why = `the project has no ${SHARED_AGENT_NAME} agent any more`;
+      return fail("no_agent", why, why);
+    }
+    const { getSnapshot, saveSnapshot } = await import("./snapshots.ts");
+    let snapshot = s.snapshot;
+    if (!snapshot) {
+      const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");
+      snapshot = (await saveSnapshot(tenant, workspace, packSnapshot([]).archive)).snapshotId;
+    } else if (!(await getSnapshot(tenant, workspace, snapshot))) {
+      return fail("code_gone", `the shared code of revision ${s.revision} is no longer kept — publish it again (\`foldrun sessions shared publish\`)`, "the shared code is no longer kept");
+    }
+    // Held again at every turn: a hold that failed when the code moved is made good here.
+    else await holdSharedCode(tenant, workspace, snapshot);
+    const instruction =
+      `(A turn of this project's shared coding agent, sent by ${s.authorName || "an editor"}. Several editors take turns here: earlier turns may be other people's. ` +
+      `The shared code is in snapshot/ — what you leave there becomes the project's next shared revision.)\n\n${s.prompt}`;
+    const { enqueueFlowRun } = await import("./queue.ts");
+    const { sharedRunContext } = await import("../../foldrun-core/src/conversation.ts");
+    await enqueueFlowRun(
+      tenant,
+      workspace,
+      [{ agent: SHARED_AGENT_NAME, instruction, group: 1, optional: false }],
+      `adhoc:${SHARED_AGENT_NAME}`,
+      undefined,
+      ["shared-agent"],
+      s.authorName || null,
+      { id: s.runId, snapshot, conversation: { context: sharedRunContext(workspace), input: { text: s.prompt } }, payer: s.author },
+    );
+    return { ok: true };
+  } catch (err) {
+    const why = err instanceof Error ? err.message : "the run could not be started";
+    const out = await fail("not_started", why, why);
+    // A direct start answers the refusal as it was (a billing refusal carries its offer); the queue only notes it.
+    if (opts.rethrow) throw err;
+    return out;
+  }
+}
+
+/**
+ * The agent is free and turns wait: start the oldest, once. Under the agent
+ * row's lock the oldest waiting turn becomes the running one in the same
+ * write that gives it the agent (busy_run), so two finishers at once start
+ * one run. A turn whose sender is no longer an editor ends `failed` with a
+ * note and the next is tried; a run that cannot be made fails its turn, and
+ * the next is tried too.
+ */
+export async function startNextShared(tenant: string, workspace: string, f: SharedFinisher): Promise<void> {
+  const start = f.start ?? ((s: SharedStart) => startSharedRun(tenant, workspace, s));
+  const pool = db();
+  if (!pool) throw new SharedAgentUnavailable();
+  for (let tries = 0; tries <= SHARED_WAITING_MAX * 2; tries++) {
+    // Whether its sender may still send is read before the lock, never while holding it: the people are read on
+    // another connection, and a transaction waiting for a second connection of a small pool can starve it.
+    const peek = (await waitingRows(pool, tenant, workspace))[0];
+    if (!peek) return;
+    const editor = await f.stillEditor(peek.author);
+    const picked = await inProject(tenant, workspace, async (c, row, changed): Promise<SharedStart | "again" | null> => {
+      if (row.busy_run) return null;
+      const next = (await c.query<TurnRow>(
+        `SELECT * FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND status='waiting' ORDER BY created_at ASC, id ASC LIMIT 1 FOR UPDATE`,
+        [tenant, workspace],
+      )).rows[0];
+      if (!next) return null;
+      // Another finisher moved the line meanwhile: look again.
+      if (next.id !== peek.id) return "again";
+      if (!editor) {
+        await c.query(
+          `UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3 AND status='waiting'`,
+          [tenant, workspace, next.id, "its sender is no longer an editor of the project, so it did not start"],
+        );
+        changed();
+        return "again";
+      }
+      const { newRunId } = await import("../../foldrun-core/src/runner.ts");
+      const runId = newRunId();
+      await c.query(
+        `UPDATE shared_turns SET status='running', run_id=$4, base_revision=$5 WHERE tenant=$1 AND workspace=$2 AND id=$3 AND status='waiting'`,
+        [tenant, workspace, next.id, runId, row.revision],
+      );
+      await c.query(`UPDATE shared_agents SET busy_run=$3, busy_turn=$4, busy_since=now(), updated_at=now() WHERE tenant=$1 AND workspace=$2`, [tenant, workspace, runId, next.id]);
+      changed();
+      return { turn: next.id, runId, author: next.author, authorName: "", prompt: next.prompt ?? "", snapshot: row.snapshot, revision: row.revision };
+    });
+    if (picked === null) return;
+    if (picked === "again") continue;
+    // The run is made outside the lock (it writes the run's record and queue row). A crash before it is made
+    // leaves a turn holding the agent with no run: the orphan rule lets it go (SHARED_ORPHAN_MS).
+    const authorName = await f.name(picked.author).catch(() => "");
+    const out = await start({ ...picked, authorName });
+    if (out.ok) return;
+  }
+}
+
+/**
+ * Take back a waiting turn: its sender, or an admin of the project (`admin`).
+ * It ends `stopped`; it never had a run, so nothing was charged.
+ */
+export async function cancelWaitingTurn(tenant: string, workspace: string, turn: string, by: { author: string; admin: boolean }): Promise<SharedTurn> {
+  return inProject(tenant, workspace, async (c, _row, changed) => {
+    const t = (await c.query<TurnRow>(`SELECT * FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND id=$3 FOR UPDATE`, [tenant, workspace, turn])).rows[0];
+    if (!t) throw new SharedTurnNotWaiting(null);
+    if (t.status !== "waiting") throw new SharedTurnNotWaiting(t.status);
+    if (t.author !== by.author && !by.admin) throw new SharedTurnNotYours(t.author);
+    const done = (await c.query<TurnRow>(
+      `UPDATE shared_turns SET status='stopped', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3 RETURNING *`,
+      [tenant, workspace, turn, t.author === by.author ? "taken back before it started" : "taken back by an admin before it started"],
+    )).rows[0]!;
+    changed();
+    return turnOf(done);
   });
 }
 
@@ -258,13 +504,18 @@ export async function recordSharedAfter(tenant: string, workspace: string, runId
 export async function finishSharedTurns(tenant: string, workspace: string, f: SharedFinisher, now = Date.now()): Promise<void> {
   const pool = db();
   if (!pool) throw new SharedAgentUnavailable();
-  const row = (await pool.query<AgentRow & { author: string | null; after_snapshot: string | null; turn_note: string | null }>(
-    `SELECT a.revision, a.snapshot, a.busy_run, a.busy_turn, a.busy_since, t.author, t.after_snapshot, t.note AS turn_note
+  const row = (await pool.query<AgentRow & { author: string | null; after_snapshot: string | null; turn_note: string | null; waits: boolean }>(
+    `SELECT a.revision, a.snapshot, a.busy_run, a.busy_turn, a.busy_since, t.author, t.after_snapshot, t.note AS turn_note,
+            EXISTS (SELECT 1 FROM shared_turns w WHERE w.tenant = a.tenant AND w.workspace = a.workspace AND w.status = 'waiting') AS waits
        FROM shared_agents a LEFT JOIN shared_turns t ON t.id = a.busy_turn
       WHERE a.tenant=$1 AND a.workspace=$2`,
     [tenant, workspace],
   )).rows[0];
-  if (!row?.busy_run || !row.busy_turn) return;
+  if (!row?.busy_run || !row.busy_turn) {
+    // Free, yet turns wait (a start that failed, a turn taken back, a stop): the oldest goes now.
+    if (row?.waits) await startNextShared(tenant, workspace, f);
+    return;
+  }
   const runId = row.busy_run;
   const run = f.run(runId);
   // What the run says, read outside the lock (it may call out); what the turn left is read again under it below.
@@ -286,8 +537,9 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
     if (row.author && !(await f.stillEditor(row.author))) await f.stop(runId);
     return;
   }
-  const moved = await inProject(tenant, workspace, async (c, locked): Promise<{ from: string | null; to: string } | null> => {
+  const moved = await inProject(tenant, workspace, async (c, locked, wrote): Promise<{ from: string | null; to: string } | null> => {
     if (locked.busy_run !== runId) return null; // finished by another reader already
+    wrote();
     // The tree the worker kept, read under the lock: it may have been recorded since the read above (review).
     const turn = (await c.query<{ after_snapshot: string | null; note: string | null }>(
       `SELECT after_snapshot, note FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND id=$3`,
@@ -321,6 +573,8 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
     return advance ? { from: locked.snapshot, to: advance } : null;
   });
   if (moved) await holdMoved(tenant, workspace, moved);
+  // The next waiting turn starts on the code as it is now (startNextShared: once, however many finish).
+  await startNextShared(tenant, workspace, f);
 }
 
 /** The shared code moved: hold the new snapshot while it is current, let the old one expire on the usual term. */
@@ -348,10 +602,16 @@ export async function publishSharedRevision(
   workspace: string,
   p: { author: string; snapshot: string; base: number; note?: string },
 ): Promise<{ revision: number; turn: SharedTurn | null }> {
-  const out = await inProject(tenant, workspace, async (c, row) => {
+  const out = await inProject(tenant, workspace, async (c, row, changed) => {
+    const waiting = await waitingRows(c, tenant, workspace);
     if (row.busy_run && row.busy_turn) {
       const holder = (await c.query<{ author: string }>(`SELECT author FROM shared_turns WHERE id=$1`, [row.busy_turn])).rows[0];
-      throw new SharedAgentBusy({ ...busyOf(row)!, author: holder?.author ?? "" });
+      throw new SharedAgentBusy({ ...busyOf(row)!, author: holder?.author ?? "" }, waiting.length);
+    }
+    // Turns waiting are as good as running: they start on the code as it is, so nothing is published under them.
+    if (waiting.length > 0) {
+      const next = waiting[0]!;
+      throw new SharedAgentBusy({ turn: next.id, runId: "", author: next.author, since: new Date(next.created_at).toISOString() }, waiting.length);
     }
     if (p.base !== row.revision) throw new SharedRevisionStale(row.revision);
     if (p.snapshot === row.snapshot) return { revision: row.revision, turn: null, from: null };
@@ -364,13 +624,14 @@ export async function publishSharedRevision(
       )
     ).rows[0]!;
     await c.query(`UPDATE shared_agents SET revision=$3, snapshot=$4, updated_at=now() WHERE tenant=$1 AND workspace=$2`, [tenant, workspace, next, p.snapshot]);
+    changed();
     return { revision: next, turn: turnOf(made) as SharedTurn | null, from: row.snapshot };
   });
   if (out.turn) await holdMoved(tenant, workspace, { from: out.from, to: p.snapshot });
   return { revision: out.revision, turn: out.turn };
 }
 
-/** The agent as every member sees it: revision, the turn running, the history (newest last). */
+/** The agent as every member sees it: revision, the turn running, the history (newest last), the turns waiting (next first). */
 export async function readSharedAgent(tenant: string, workspace: string, limit = SHARED_HISTORY_MAX): Promise<SharedAgentState> {
   const pool = db();
   if (!pool) throw new SharedAgentUnavailable();
@@ -381,10 +642,11 @@ export async function readSharedAgent(tenant: string, workspace: string, limit =
       [tenant, workspace, Math.max(1, Math.min(limit, SHARED_HISTORY_MAX))],
     )
   ).rows.map(turnOf);
-  if (!row) return { revision: 0, snapshot: null, busy: null, turns };
+  const waiting = (await waitingRows(pool, tenant, workspace)).map(turnOf);
+  if (!row) return { revision: 0, snapshot: null, busy: null, turns, waiting };
   const busy = busyOf(row);
   if (busy) busy.author = turns.find((t) => t.id === busy.turn)?.author ?? (await pool.query<{ author: string }>(`SELECT author FROM shared_turns WHERE id=$1`, [busy.turn])).rows[0]?.author ?? "";
-  return { revision: row.revision, snapshot: row.snapshot, busy, turns };
+  return { revision: row.revision, snapshot: row.snapshot, busy, turns, waiting };
 }
 
 /** The turn a run belongs to, if it is a shared-agent turn of this project. */
@@ -421,5 +683,74 @@ export async function keepSharedTree(tenant: string, workspace: string, runId: s
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
     await recordSharedAfter(tenant, workspace, runId, { note: `the code the turn left could not be kept: ${why.slice(0, 300)} — the shared code did not move` }).catch(() => {});
+  }
+}
+
+/**
+ * A member as the shared agent needs them, read from the platform's people
+ * (the same records and rules as the web's roleOfUser / allowedWorkspaces):
+ * an editor (or above) whose project scope includes this project, and the
+ * email a run's trail names them by. Null for a non-member.
+ */
+export async function sharedMember(tenant: string, workspace: string, userId: string): Promise<{ editor: boolean; email: string } | null> {
+  const { expandPeople } = await import("./people.ts");
+  const { roleOf, can } = await import("./permissions.ts");
+  const { ownerOf } = await import("./ownership.ts");
+  type Person = { id: string; tenant: string; createdAt: string; email: string; owner?: boolean; role?: string; workspaces?: string[] | null };
+  let stored: unknown[];
+  if (databaseEnabled()) {
+    const { allUsersDb } = await import("./users-db.ts");
+    stored = await allUsersDb();
+  } else {
+    const file = path.join(dataRoot(), "users.json");
+    stored = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as unknown[]) : [];
+  }
+  const people = expandPeople(stored as Parameters<typeof expandPeople<Person>>[0]);
+  const me = people.find((u) => u.tenant === tenant && u.id === userId);
+  if (!me) return null;
+  const role = roleOf(people as Parameters<typeof roleOf>[0], tenant, userId);
+  const scope = ownerOf(people, tenant)?.id === userId ? null : (me.workspaces ?? null);
+  const editor = Boolean(role && can(role, "run:start")) && (scope === null || scope.includes(workspace));
+  return { editor, email: me.email };
+}
+
+/**
+ * The finisher every caller uses (the web's routes and stream, the worker):
+ * runs read from the store, members from the platform's people, a demoted
+ * starter's run stopped through the queue, a waiting turn started by
+ * startSharedRun.
+ */
+export async function platformSharedFinisher(tenant: string, workspace: string): Promise<SharedFinisher> {
+  const { readRun } = await import("../../foldrun-core/src/store.ts");
+  const { runResult } = await import("../../foldrun-core/src/runner.ts");
+  const { stopRun } = await import("./queue.ts");
+  return {
+    run: (runId) => {
+      const run = readRun(tenant, workspace, runId);
+      return run ? { status: run.status, answer: runResult(run), stopped: run.status === "failed" && run.stopRequested === true } : null;
+    },
+    stillEditor: async (author) => (await sharedMember(tenant, workspace, author))?.editor === true,
+    stop: async (runId) => {
+      try {
+        stopRun(tenant, workspace, runId);
+      } catch (err) {
+        opsError("shared_agent.stop_failed", err, { tenant, workspace, runId });
+      }
+    },
+    name: async (author) => (await sharedMember(tenant, workspace, author))?.email ?? "",
+  };
+}
+
+/**
+ * The worker, right after a shared turn's run ended: finish it and start the
+ * next waiting turn now rather than at the next read. Best effort, never
+ * throws: every read does the same, so a miss here only waits for one.
+ */
+export async function kickSharedAfterRun(tenant: string, workspace: string): Promise<void> {
+  if (!db()) return;
+  try {
+    await finishSharedTurns(tenant, workspace, await platformSharedFinisher(tenant, workspace));
+  } catch (err) {
+    opsError("shared_agent.kick_failed", err, { tenant, workspace });
   }
 }

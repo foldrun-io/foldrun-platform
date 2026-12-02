@@ -2144,7 +2144,7 @@ export const sharedTurns = pgTable(
     kind: text("kind").notNull(),
     author: text("author").notNull(),
     prompt: text("prompt"),
-    /** running → done | failed | stopped. */
+    /** waiting → running → done | failed | stopped (FOL-690: a turn sent while another runs waits, with no run_id). */
     status: text("status").notNull(),
     runId: text("run_id"),
     answer: text("answer"),

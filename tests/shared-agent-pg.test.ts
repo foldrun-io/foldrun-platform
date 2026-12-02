@@ -33,8 +33,15 @@ if (!url) {
   });
   const sa = () => import("../src/shared-agent.ts");
 
-  /** A finisher over runs held in a map, with editors in a set. */
-  const finisher = (runs: Map<string, { status: string; answer: string | null; stopped?: boolean }>, editors: Set<string>, stopped: string[] = []) => ({
+  type Start = import("../src/shared-agent.ts").SharedStart;
+  /** A finisher over runs held in a map, with editors in a set; waiting turns "start" into `started` (no real run). */
+  const finisher = (
+    runs: Map<string, { status: string; answer: string | null; stopped?: boolean }>,
+    editors: Set<string>,
+    stopped: string[] = [],
+    started: Start[] = [],
+    start?: (s: Start) => Promise<{ ok: true } | { ok: false; code: "not_started"; message: string }>,
+  ) => ({
     run: (id: string) => {
       const r = runs.get(id);
       return r ? { status: r.status, answer: r.answer, stopped: r.stopped === true } : null;
@@ -43,29 +50,246 @@ if (!url) {
     stop: async (id: string) => {
       stopped.push(id);
     },
+    name: async (a: string) => `${a}@example.com`,
+    start: async (s: Start) => {
+      started.push(s);
+      if (start) return start(s);
+      runs.set(s.runId, { status: "running", answer: null });
+      return { ok: true as const };
+    },
   });
 
-  test("two starts at once: one turn holds the agent, the other is told who; a retry answers the same turn", async () => {
-    const { reserveSharedTurn, SharedAgentBusy, readSharedAgent } = await sa();
+  test("two starts at once: one turn holds the agent, the other waits; a retry answers the same turn, waiting or started", async () => {
+    const { reserveSharedTurn, readSharedAgent, finishSharedTurns } = await sa();
     const W = "busy";
-    const results = await Promise.allSettled([
+    const results = await Promise.all([
       reserveSharedTurn(T, W, { author: "ana", prompt: "add a test", runId: "run-a", request: "req-a" }),
       reserveSharedTurn(T, W, { author: "ben", prompt: "fix the bug", runId: "run-b", request: "req-b" }),
     ]);
-    const won = results.filter((r) => r.status === "fulfilled");
-    const lost = results.filter((r) => r.status === "rejected") as PromiseRejectedResult[];
-    assert.equal(won.length, 1);
-    assert.equal(lost.length, 1);
-    assert.ok(lost[0]!.reason instanceof SharedAgentBusy);
-    const winner = (won[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof reserveSharedTurn>>>).value;
-    assert.equal((lost[0]!.reason as InstanceType<typeof SharedAgentBusy>).busy.author, winner.turn.author);
+    const running = results.filter((r) => !r.queued);
+    const waiting = results.filter((r) => r.queued);
+    assert.equal(running.length, 1);
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0]!.position, 1);
+    assert.equal(waiting[0]!.turn.status, "waiting");
+    assert.equal(waiting[0]!.turn.runId, null);
+    const winner = running[0]!;
+    const req = (t: { author: string }) => (t.author === "ana" ? "req-a" : "req-b");
     // The winner's retry, same request id: the same turn, no second one.
-    const again = await reserveSharedTurn(T, W, { author: winner.turn.author, prompt: winner.turn.prompt!, runId: "run-z", request: winner.turn.author === "ana" ? "req-a" : "req-b" });
+    const again = await reserveSharedTurn(T, W, { author: winner.turn.author, prompt: winner.turn.prompt!, runId: "run-z", request: req(winner.turn) });
     assert.equal(again.replay, true);
+    assert.equal(again.queued, false);
     assert.equal(again.turn.id, winner.turn.id);
-    const state = await readSharedAgent(T, W);
-    assert.equal(state.turns.length, 1);
+    // The waiting one's retry: the same waiting turn, still waiting.
+    const w = waiting[0]!.turn;
+    const wAgain = await reserveSharedTurn(T, W, { author: w.author, prompt: w.prompt!, runId: "run-y", request: req(w) });
+    assert.deepEqual([wAgain.replay, wAgain.queued, wAgain.position, wAgain.turn.id], [true, true, 1, w.id]);
+    let state = await readSharedAgent(T, W);
+    assert.equal(state.turns.length, 2);
     assert.equal(state.busy?.runId, winner.turn.runId);
+    assert.deepEqual(state.waiting.map((t) => t.id), [w.id]);
+    // The winner ends; the waiting turn starts. Its retry now answers it running.
+    const runs = new Map([[winner.turn.runId!, { status: "completed", answer: "ok" }]]);
+    await finishSharedTurns(T, W, finisher(runs, new Set(["ana", "ben"])));
+    const after = await reserveSharedTurn(T, W, { author: w.author, prompt: w.prompt!, runId: "run-x", request: req(w) });
+    assert.deepEqual([after.replay, after.queued, after.turn.status], [true, false, "running"]);
+    state = await readSharedAgent(T, W);
+    assert.equal(state.waiting.length, 0);
+    assert.equal(state.busy?.turn, w.id);
+  });
+
+  test("a finished turn starts the oldest waiting one exactly once, on the code as it is then, however many finish at once", async () => {
+    const { reserveSharedTurn, recordSharedAfter, finishSharedTurns, readSharedAgent } = await sa();
+    const W = "queue-once";
+    const runs = new Map<string, { status: string; answer: string | null }>();
+    const editors = new Set(["ana", "ben", "cy"]);
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "first", runId: "q-1" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "second", runId: "unused-b" });
+    const c = await reserveSharedTurn(T, W, { author: "cy", prompt: "third", runId: "unused-c" });
+    assert.deepEqual([b.queued, b.position, c.queued, c.position], [true, 1, true, 2]);
+    // Still running: nothing starts.
+    runs.set("q-1", { status: "running", answer: null });
+    const started: Start[] = [];
+    await finishSharedTurns(T, W, finisher(runs, editors, [], started));
+    assert.equal(started.length, 0);
+    await recordSharedAfter(T, W, "q-1", { snapshot: SHA(40) });
+    runs.set("q-1", { status: "completed", answer: "done" });
+    // Four finishers at once (a worker, the stream, two reads): Ben's turn starts once, Cy's still waits.
+    await Promise.all([1, 2, 3, 4].map(() => finishSharedTurns(T, W, finisher(runs, editors, [], started))));
+    assert.equal(started.length, 1, "one run made");
+    assert.equal(started[0]!.turn, b.turn.id);
+    assert.equal(started[0]!.author, "ben");
+    assert.equal(started[0]!.authorName, "ben@example.com");
+    assert.equal(started[0]!.prompt, "second");
+    assert.equal(started[0]!.snapshot, SHA(40), "on the code Ana's turn left");
+    assert.equal(started[0]!.revision, 1);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, b.turn.id);
+    assert.equal(s.busy?.runId, started[0]!.runId);
+    const ben = s.turns.find((t) => t.id === b.turn.id)!;
+    assert.deepEqual([ben.status, ben.runId, ben.baseRevision], ["running", started[0]!.runId, 1]);
+    assert.deepEqual(s.waiting.map((t) => t.id), [c.turn.id]);
+  });
+
+  test("waiting turns are capped: 10 in a project, 3 of one person", async () => {
+    const { reserveSharedTurn, SharedQueueFull, SHARED_WAITING_MAX, SHARED_WAITING_PER_PERSON } = await sa();
+    const W = "caps";
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "c-0" });
+    for (let i = 0; i < SHARED_WAITING_PER_PERSON; i++) assert.equal((await reserveSharedTurn(T, W, { author: "ben", prompt: `b${i}`, runId: `x${i}` })).queued, true);
+    await assert.rejects(reserveSharedTurn(T, W, { author: "ben", prompt: "one too many", runId: "x9" }), (e: unknown) => e instanceof SharedQueueFull && e.scope === "person" && e.limit === 3);
+    const people = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+    for (const p of people) await reserveSharedTurn(T, W, { author: p, prompt: "wait", runId: `y-${p}` });
+    await assert.rejects(reserveSharedTurn(T, W, { author: "zed", prompt: "eleventh", runId: "z" }), (e: unknown) => e instanceof SharedQueueFull && e.scope === "project" && e.limit === SHARED_WAITING_MAX);
+  });
+
+  test("a waiting turn is taken back by its sender or an admin, never by another editor; nothing else is", async () => {
+    const { reserveSharedTurn, cancelWaitingTurn, readSharedAgent, SharedTurnNotYours, SharedTurnNotWaiting } = await sa();
+    const W = "cancel";
+    const run = await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "k-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    const c = await reserveSharedTurn(T, W, { author: "cy", prompt: "cy's", runId: "_" });
+    await assert.rejects(cancelWaitingTurn(T, W, b.turn.id, { author: "cy", admin: false }), SharedTurnNotYours);
+    const mine = await cancelWaitingTurn(T, W, b.turn.id, { author: "ben", admin: false });
+    assert.equal(mine.status, "stopped");
+    await assert.rejects(cancelWaitingTurn(T, W, b.turn.id, { author: "ben", admin: false }), (e: unknown) => e instanceof SharedTurnNotWaiting && e.status === "stopped");
+    await assert.rejects(cancelWaitingTurn(T, W, run.turn.id, { author: "ana", admin: true }), (e: unknown) => e instanceof SharedTurnNotWaiting && e.status === "running");
+    await assert.rejects(cancelWaitingTurn(T, W, "st-nope", { author: "ana", admin: true }), (e: unknown) => e instanceof SharedTurnNotWaiting && e.status === null);
+    assert.equal((await cancelWaitingTurn(T, W, c.turn.id, { author: "ana", admin: true })).status, "stopped");
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.waiting.length, 0);
+    assert.equal(s.busy?.turn, run.turn.id);
+  });
+
+  test("a waiting turn whose sender lost the role ends failed with a note, and the next one starts instead", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent } = await sa();
+    const W = "demoted";
+    const runs = new Map<string, { status: string; answer: string | null }>();
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "d-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    const c = await reserveSharedTurn(T, W, { author: "cy", prompt: "cy's", runId: "_" });
+    runs.set("d-0", { status: "completed", answer: "ok" });
+    const started: Start[] = [];
+    await finishSharedTurns(T, W, finisher(runs, new Set(["ana", "cy"]), [], started));
+    assert.deepEqual(started.map((s) => s.turn), [c.turn.id]);
+    const s = await readSharedAgent(T, W);
+    const ben = s.turns.find((t) => t.id === b.turn.id)!;
+    assert.equal(ben.status, "failed");
+    assert.equal(ben.runId, null, "no run, so nothing was charged");
+    assert.match(ben.note ?? "", /no longer an editor/);
+    assert.equal(s.busy?.turn, c.turn.id);
+  });
+
+  test("a waiting turn whose run cannot be made fails, the agent is let go, and the next is tried", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, releaseSharedTurn } = await sa();
+    const W = "startfail";
+    const runs = new Map<string, { status: string; answer: string | null }>();
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "s-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    const c = await reserveSharedTurn(T, W, { author: "cy", prompt: "cy's", runId: "_" });
+    runs.set("s-0", { status: "completed", answer: "ok" });
+    const started: Start[] = [];
+    // Ben's start fails as startSharedRun fails one: the turn released (failed), so the loop goes on to Cy's.
+    const f = finisher(runs, new Set(["ana", "ben", "cy"]), [], started, async (s) => {
+      if (s.author === "ben") {
+        await releaseSharedTurn(T, W, s.turn, s.runId, "the wallet is empty");
+        return { ok: false, code: "not_started", message: "the wallet is empty" };
+      }
+      runs.set(s.runId, { status: "running", answer: null });
+      return { ok: true };
+    });
+    await finishSharedTurns(T, W, f);
+    assert.deepEqual(started.map((s) => s.turn), [b.turn.id, c.turn.id]);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.turns.find((t) => t.id === b.turn.id)!.status, "failed");
+    assert.equal(s.busy?.turn, c.turn.id);
+  });
+
+  test("a publish is refused while turns wait, even with none running", async () => {
+    const { reserveSharedTurn, publishSharedRevision, cancelWaitingTurn, releaseSharedTurn, SharedAgentBusy } = await sa();
+    const W = "pub-wait";
+    const run = await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "pw-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    // Free the agent without starting the next (a released start), so only the waiting turn is left.
+    await releaseSharedTurn(T, W, run.turn.id, "pw-0", "test");
+    await assert.rejects(publishSharedRevision(T, W, { author: "cy", snapshot: SHA(50), base: 0 }), (e: unknown) => e instanceof SharedAgentBusy && e.waiting === 1 && e.busy.runId === "");
+    await cancelWaitingTurn(T, W, b.turn.id, { author: "ben", admin: false });
+    assert.equal((await publishSharedRevision(T, W, { author: "cy", snapshot: SHA(50), base: 0 })).revision, 1);
+  });
+
+  test("every write tells the project's watchers (pg_notify at commit), and only that project's", async () => {
+    const { reserveSharedTurn } = await sa();
+    const { watchShared, sharedNotifyLive } = await import("../src/shared-notify.ts");
+    const W = "notify";
+    let woken = 0;
+    let other = 0;
+    const stop = watchShared(T, W, () => woken++);
+    const stop2 = watchShared(T, "elsewhere", () => other++);
+    for (let i = 0; i < 100 && !sharedNotifyLive(); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(sharedNotifyLive(), true);
+    woken = 0;
+    other = 0;
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "hi", runId: "n-0" });
+    for (let i = 0; i < 100 && woken === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(woken >= 1, "the watcher was woken");
+    assert.equal(other, 0);
+    stop();
+    stop2();
+    const { stopListening } = await import("../src/pg-listen.ts");
+    await stopListening();
+  });
+
+  test("waiting turns go with a deleted project, and none starts in it afterwards", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent } = await sa();
+    const { deleteWorkspaceSessionMessages } = await import("../src/session-messages.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "del-wait";
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "dw-0" });
+    await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    await deleteWorkspaceSessionMessages(T, W);
+    const left = await db()!.query(`SELECT count(*)::int AS n FROM shared_turns WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    assert.equal(left.rows[0].n, 0);
+    const started: Start[] = [];
+    await finishSharedTurns(T, W, finisher(new Map([["dw-0", { status: "completed", answer: "ok" }]]), new Set(["ana", "ben"]), [], started));
+    assert.equal(started.length, 0);
+    const s = await readSharedAgent(T, W);
+    assert.deepEqual([s.busy, s.waiting.length, s.turns.length], [null, 0, 0]);
+  });
+
+  test("a turn from the queue gets its run from startSharedRun, as a direct one: the sender named and paying, the shared conversation, the code as it is", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, SHARED_AGENT_NAME } = await sa();
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { workspaceDir, readRun } = await import("../../foldrun-core/src/store.ts");
+    const W = "real-start";
+    fs.mkdirSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir(T, W), "agents", SHARED_AGENT_NAME, "agent.md"), "---\nname: coder\n---\nYou code.\n");
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "rs-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben-id", prompt: "add a README", runId: "_" });
+    const f = { ...finisher(new Map([["rs-0", { status: "completed", answer: "ok" }]]), new Set(["ana", "ben-id"])), start: undefined };
+    await finishSharedTurns(T, W, f);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, b.turn.id);
+    const run = readRun(T, W, s.busy!.runId)!;
+    assert.ok(run, "the run was made under the id the turn holds");
+    assert.equal(run.context?.shared, true);
+    assert.equal(run.payer, "ben-id");
+    assert.equal(run.startedBy, "ben-id@example.com");
+    assert.match(run.steps[0]!.instruction ?? "", /sent by ben-id@example\.com/);
+    assert.match(run.steps[0]!.instruction ?? "", /add a README$/);
+    assert.ok(run.snapshot, "it runs on a snapshot (an empty one before any code)");
+  });
+
+  test("a queued turn in a project whose coder agent is gone fails with a note, never a run", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent } = await sa();
+    const W = "no-coder";
+    await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "nc-0" });
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "p", runId: "_" });
+    await finishSharedTurns(T, W, { ...finisher(new Map([["nc-0", { status: "completed", answer: "ok" }]]), new Set(["ana", "ben"])), start: undefined });
+    const s = await readSharedAgent(T, W);
+    const t = s.turns.find((x) => x.id === b.turn.id)!;
+    assert.equal(t.status, "failed");
+    assert.match(t.note ?? "", /no coder agent/);
+    assert.equal(s.busy, null);
   });
 
   test("a completed turn that changed the code makes the next revision, once, however many finish it", async () => {
@@ -166,6 +390,7 @@ if (!url) {
         return true;
       },
       stop: async () => {},
+      name: async () => "",
     };
     await finishSharedTurns(T, W, f);
     const s = await readSharedAgent(T, W);

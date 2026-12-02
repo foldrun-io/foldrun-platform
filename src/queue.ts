@@ -705,6 +705,16 @@ async function settleStopped(tenant: string, workspace: string, runId: string, d
   }
 }
 
+/** A shared-agent turn ended (FOL-690): shared-agent.ts kickSharedAfterRun, imported when needed (it imports this file). */
+async function kickSharedAfter(tenant: string, workspace: string): Promise<void> {
+  try {
+    const { kickSharedAfterRun } = await import("./shared-agent.ts");
+    await kickSharedAfterRun(tenant, workspace);
+  } catch (err) {
+    opsError("shared_agent.kick_failed", err, { tenant, workspace });
+  }
+}
+
 /**
  * What the worker does when a run it drove ends, for a run that ended
  * without it — closed by reconcile after its process died, or resumed by
@@ -718,6 +728,7 @@ export async function afterReconciled(tenant: string, workspace: string, runId: 
   await settleRun(tenant, workspace, runId);
   await noteNewHosts(tenant, workspace, run);
   await recordRunEnded(tenant, workspace, run);
+  if (run.context?.shared === true) await kickSharedAfter(tenant, workspace);
   void exportRunTrace(tenant, workspace, run);
   await sendRunNotification(tenant, workspace, run);
   await fireChainedFlows(tenant, workspace, run);
@@ -1907,6 +1918,9 @@ export function startWorker() {
               // The run's wide event (run-events.ts): its funnel and how it
               // ended, and its ops trace when one is asked for. Never throws.
               await recordRunEnded(tenant, workspace, settled);
+              // A turn of the project's shared agent (FOL-690): finish it and start the next waiting turn now, not
+              // at the next read (reads stay the safety net). Never throws.
+              if (settled.context?.shared === true) await kickSharedAfter(tenant, workspace);
               // telemetry: — the run as an OpenTelemetry trace, to the account's
               // collector. Not awaited: a slow collector must not hold the
               // chained flows below (it never throws, and times out at 10s).
