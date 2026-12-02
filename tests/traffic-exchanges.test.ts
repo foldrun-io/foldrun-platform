@@ -331,10 +331,11 @@ test("a release while a response still streams: its tail is counted before the m
       const done = viaProxy(port, `http://localhost:${sp}/slow`, auth("foldrun", tokenOf(lease.proxy!)));
       await new Promise((r) => setTimeout(r, 100));
       await lease.release();
+      // Read at once, as the runner does: the read waits for the exchange
+      // the release left in flight.
+      const r = (await lease.traffic!())!;
       const got = await done;
       assert.equal(got.body.length, 50_000);
-      await new Promise((r) => setTimeout(r, 100));
-      const r = (await lease.traffic!())!;
       assert.ok(r.rxBytes >= 50_000, `received ${r.rxBytes}: the whole answer, not what had come by the release`);
     });
   } finally {
@@ -404,4 +405,42 @@ test("a WebSocket upload just before a reset is counted; under the browse servic
     delete process.env.FOLDRUN_NETWORK_ENFORCE;
     s.close();
   }
+});
+
+test("the relay opens only for the call's own login and a proxy's request forms; an https proxy address is refused", async () => {
+  const { startBrowseRelay } = await import("../src/browse-service.mjs");
+  await assert.rejects(startBrowseRelay("https://egress:8443", `browse.${"a".repeat(43)}`, "x".repeat(20)), /not http/);
+  await withProxy(async (port) => {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-x10", grant: open(), step: 0, meter: meterId() } as never))!;
+    const token = tokenOf(lease.proxy!);
+    const relay = await startBrowseRelay(`http://127.0.0.1:${port}`, browseProxyUser(token)!, token);
+    const rp = Number(new URL(relay.url).port);
+    try {
+      assert.equal((await viaProxy(rp, "http://localhost:1/a", "")).status, 407, "no login");
+      assert.equal((await viaProxy(rp, "http://localhost:1/a", auth("foldrun", "y".repeat(20)))).status, 407, "another lease's login");
+      const origin = await new Promise<number>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: rp, path: "/v1/healthz", headers: { "proxy-authorization": auth("foldrun", token) } }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(origin, 400, "an origin-form path never reaches the proxy's own routes");
+      const tunnel = await new Promise<number>((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: rp, method: "CONNECT", path: "localhost:9", headers: { "proxy-authorization": auth("foldrun", "y".repeat(20)) } });
+        req.on("connect", (res, c) => {
+          c.destroy();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("response", (res) => resolve(res.statusCode ?? 0));
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(tunnel, 407, "a tunnel with another login");
+    } finally {
+      relay.close();
+      await lease.release();
+    }
+  });
 });

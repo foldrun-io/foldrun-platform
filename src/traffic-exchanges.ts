@@ -34,10 +34,14 @@ export class ExchangeMeter {
   private releasing: NodeJS.Timeout | null = null;
   private readonly meter: RelayMeter;
   private readonly forget: () => void;
+  /** Resolves when it closes. */
+  readonly closedNow: Promise<void>;
+  private onClosed!: () => void;
 
   constructor(meter: RelayMeter, forget: () => void) {
     this.meter = meter;
     this.forget = forget;
+    this.closedNow = new Promise<void>((r) => (this.onClosed = r));
   }
 
   /** Bytes one exchange moved: received from the site, sent to it. */
@@ -96,6 +100,10 @@ export class ExchangeMeter {
     this.releasing = null;
     this.forget();
     this.meter.close(this.counts());
+    // Listed until its last checkpoint lands, so a drain waits for it (Codex).
+    closing.add(this);
+    void this.landed().finally(() => closing.delete(this));
+    this.onClosed();
   }
 }
 
@@ -109,6 +117,10 @@ function idleMs(): number {
 
 /** By lease token, then leg. In memory only: the token never leaves here. */
 const meters = new Map<string, Map<Leg, ExchangeMeter>>();
+/** Closed, their last checkpoint not landed yet. */
+const closing = new Set<ExchangeMeter>();
+/** Released, waiting for exchanges in flight; by lease token. */
+const released = new Map<string, Set<ExchangeMeter>>();
 
 /** The meter for a lease's exchanges on a leg; null when the lease has no
  *  receipt (an older runner sends no meter id, a browse job has no run). */
@@ -135,7 +147,31 @@ export function exchangeMeter(lease: { token: string; tenant: string; runId: str
  *  exchanges in flight have ended (Codex: a release must not drop a
  *  response still streaming). */
 export function closeExchangesOf(token: string): void {
-  for (const m of [...(meters.get(token)?.values() ?? [])]) m.release();
+  for (const m of [...(meters.get(token)?.values() ?? [])]) {
+    m.release();
+    if (m.isClosed) continue;
+    let set = released.get(token);
+    if (!set) released.set(token, (set = new Set()));
+    set.add(m);
+    void m.closedNow.then(() => {
+      set!.delete(m);
+      if (!set!.size && released.get(token) === set) released.delete(token);
+    });
+  }
+}
+
+/** A read after the release: waits, at most `ms`, for the lease's released
+ *  exchanges to end and their last checkpoints to land, so the receipt the
+ *  runner reads is whole (Codex). Nothing released here: at once. */
+export async function exchangesSettled(token: string, ms: number): Promise<void> {
+  const set = released.get(token);
+  if (!set?.size) return;
+  let t: NodeJS.Timeout | undefined;
+  await Promise.race([
+    Promise.all([...set].map((m) => m.closedNow.then(() => m.landed()))),
+    new Promise<void>((r) => (t = setTimeout(r, ms))),
+  ]);
+  clearTimeout(t);
 }
 
 /** The proxy stopping: every meter sends what it has. */
@@ -146,8 +182,9 @@ export function closeAllExchanges(): void {
 /** The proxy exiting: every meter closes, and this resolves once their last
  *  checkpoints landed, or after `ms` (Codex: an exit must not drop them). */
 export async function flushAllExchanges(ms: number): Promise<void> {
-  const all = [...meters.values()].flatMap((byLeg) => [...byLeg.values()]);
-  for (const m of all) m.close();
+  const open = [...meters.values()].flatMap((byLeg) => [...byLeg.values()]);
+  for (const m of open) m.close();
+  const all = [...new Set([...open, ...closing])];
   let t: NodeJS.Timeout | undefined;
   await Promise.race([Promise.all(all.map((m) => m.landed())), new Promise<void>((r) => (t = setTimeout(r, ms)))]);
   clearTimeout(t);

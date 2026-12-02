@@ -84,7 +84,7 @@ import { egressCaPrk, hkdfExpand, leaseId, openForLease, sealForLease, signLease
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
 import { readReceipt, receiptKeyOf, RelayMeter, type Leg } from "./traffic-receipts.ts";
-import { closeAllExchanges, closeExchangesOf, exchangeMeter, flushAllExchanges } from "./traffic-exchanges.ts";
+import { closeAllExchanges, closeExchangesOf, exchangeMeter, exchangesSettled, flushAllExchanges } from "./traffic-exchanges.ts";
 import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -1429,7 +1429,11 @@ export const egressHooks: EgressHooks = {
       // step together (traffic-receipts.ts). Kept after release.
       traffic: async () => {
         const k = receiptKeyOf(lease);
-        return k ? readReceipt(k) : null;
+        if (!k) return null;
+        // After the release: the exchanges it left in flight here end first
+        // (a sandbox that is gone closes them at once), at most 10 s.
+        await exchangesSettled(token, 10_000);
+        return readReceipt(k);
       },
       release: async () => {
         reported.delete(token);
@@ -3849,12 +3853,17 @@ async function forward(
   const leg: Leg = browse || supplyUsed.length > 0 || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable";
   const exchange = exchangeMeter(lease, leg);
   const wire = exchange ? { rx: (n: number) => exchange.add(n, 0), tx: (n: number) => exchange.add(0, n) } : undefined;
+  // The client gone while the request was prepared: nothing is sent, and a
+  // model call already admitted is closed free (Codex).
+  if (res.destroyed || (res as unknown as { closed?: boolean }).closed || req.socket.destroyed) {
+    clearTimeout(idle);
+    if (metered) await metered.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+    return;
+  }
   if (exchange) {
     exchange.begin();
-    // The response's close is every way this exchange ends; one that closed
-    // while the request was prepared has ended already (Codex).
-    if (res.destroyed || (res as unknown as { closed?: boolean }).closed || req.socket.destroyed) exchange.end();
-    else res.once("close", () => exchange.end());
+    // The response's close is every way this exchange ends.
+    res.once("close", () => exchange.end());
   }
   let upstream: Response;
   try {
@@ -4226,11 +4235,14 @@ export async function forwardUpgrade(
   // an answer that refused it, and every frame after a 101 — the HTTP bytes
   // above TLS, as forward() counts them. Browsing is exempt (C4).
   const exchange = exchangeMeter(lease, browse || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable");
+  // The client gone while the handshake was prepared: nothing is opened.
+  if (socket.destroyed) return;
   if (exchange) {
     exchange.begin();
-    if (socket.destroyed) exchange.end();
-    else socket.once("close", () => exchange.end());
+    socket.once("close", () => exchange.end());
   }
+  // The attempt's sampler, for the pipe to call once it is attached.
+  let sampleNow: (() => void) | null = null;
   const meterSocket = (s: net.Socket) => {
     if (!exchange) return;
     let last = { rx: 0, tx: 0 };
@@ -4249,14 +4261,9 @@ export async function forwardUpgrade(
     s.on("drain", sample);
     s.once("end", sample);
     s.once("finish", sample);
-    // What the client sends is written upstream by the pipe after its data
-    // event: sampled on the next turn, so a frame sent just before a reset
-    // is counted while the socket still lives (Codex).
-    const onClient = () => setImmediate(sample);
-    socket.on("data", onClient);
+    sampleNow = sample;
     s.once("close", () => {
       clearInterval(clock);
-      socket.off("data", onClient);
       sample();
     });
   };
@@ -4328,6 +4335,18 @@ export async function forwardUpgrade(
       socket.write(`${lines.join("\r\n")}\r\n\r\n`);
       if (upHead.length) socket.write(upHead);
       if (head.length) upstream.write(head);
+      // What the client sends is written upstream by the pipe after its data
+      // event: sampled on the next turn, so a frame sent just before a reset
+      // counts while the socket still lives. Listened to only now, with the
+      // pipe attached: earlier it would put the client socket in flowing
+      // mode and lose bytes before the 101 (Codex).
+      const sample = sampleNow;
+      if (sample) {
+        setImmediate(sample);
+        const onClient = () => setImmediate(sample);
+        socket.on("data", onClient);
+        upstream.once("close", () => socket.off("data", onClient));
+      }
       upstream.on("error", () => socket.destroy());
       socket.on("close", () => upstream.destroy());
       upstream.on("close", () => socket.destroy());

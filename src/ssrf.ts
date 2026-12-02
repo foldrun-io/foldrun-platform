@@ -18,7 +18,7 @@ import dns from "node:dns";
 import https from "node:https";
 import net from "node:net";
 import os from "node:os";
-import type http from "node:http";
+import http from "node:http";
 import { Agent, buildConnector, fetch as undiciFetch, type Dispatcher } from "undici";
 import { capBody, MAX_BYTES } from "../../foldrun-core/src/untrusted-fetch.ts";
 
@@ -325,9 +325,12 @@ export interface WireCount {
  *  line, and the blank line. Headers come as undici hands them: an object
  *  (a value may be a list) or a flat [name, value, …] list. */
 export function headBytes(first: string, headers: unknown): number {
-  let n = Buffer.byteLength(first) + 2 + 2;
+  // Octets, as HTTP carries a header: one per character (latin1), whatever
+  // the characters are (Codex).
+  const octets = (v: unknown) => (Buffer.isBuffer(v) ? v.length : Buffer.byteLength(String(v), "latin1"));
+  let n = octets(first) + 2 + 2;
   const line = (k: unknown, v: unknown) => {
-    for (const one of Array.isArray(v) ? v : [v]) n += Buffer.byteLength(String(k)) + 2 + Buffer.byteLength(String(one)) + 2;
+    for (const one of Array.isArray(v) ? v : [v]) n += octets(k) + 2 + octets(one) + 2;
   };
   if (Array.isArray(headers)) for (let i = 0; i + 1 < headers.length; i += 2) line(headers[i], headers[i + 1]);
   else if (headers && typeof headers === "object") for (const [k, v] of Object.entries(headers)) if (v !== undefined) line(k, v);
@@ -348,6 +351,12 @@ async function* countedBody(body: AsyncIterable<unknown> | Iterable<unknown>, c:
   }
 }
 
+/** A status line by its code alone: the reason phrase a site sends (or an
+ *  HTTP/2 answer's none) does not change the count (Codex). */
+function statusLine(code: number): string {
+  return `HTTP/1.1 ${code} ${http.STATUS_CODES[code] ?? ""}`;
+}
+
 /** The handler fetch gave, with the response's head and body counted as
  *  they arrive (raw: before fetch decodes them). Both of undici's handler
  *  shapes are counted; it calls one or the other, never both. `started`
@@ -361,7 +370,7 @@ function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler, star
       if (prop === "onResponseStart") {
         return (controller: unknown, statusCode: number, headers: unknown, statusMessage?: string) => {
           started();
-          c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusMessage ?? ""}`, headers));
+          c.rx(headBytes(statusLine(statusCode), headers));
           return call("onResponseStart", [controller, statusCode, headers, statusMessage]);
         };
       }
@@ -374,7 +383,7 @@ function countingHandler(c: WireCount, handler: Dispatcher.DispatchHandler, star
       if (prop === "onHeaders" && typeof h.onHeaders === "function") {
         return (statusCode: number, rawHeaders: unknown, resume: unknown, statusText?: string) => {
           started();
-          c.rx(headBytes(`HTTP/1.1 ${statusCode} ${statusText ?? ""}`, rawHeaders));
+          c.rx(headBytes(statusLine(statusCode), rawHeaders));
           return call("onHeaders", [statusCode, rawHeaders, resume, statusText]);
         };
       }

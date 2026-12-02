@@ -249,7 +249,7 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     // by the call's relay: never in the call's environment, where a secret
     // name the step picks could read it (Codex).
     const user = typeof req.headers["x-foldrun-browse-user"] === "string" && /^browse\.[A-Za-z0-9_-]{43}$/.test(req.headers["x-foldrun-browse-user"]) ? req.headers["x-foldrun-browse-user"] : null;
-    if (user) relay = await startBrowseRelay(EGRESS, user, token);
+    if (user) relay = await startBrowseRelay(EGRESS, user, token).catch(() => null);
     const { env, dropped } = callEnv(body.env, token, { tmp, ca, ...(relay ? { relay: relay.url } : {}) });
     if (gone.yes || res.destroyed) return;
     res.writeHead(200, { "content-type": "application/x-ndjson" });
@@ -328,11 +328,26 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
  */
 export function startBrowseRelay(egress, user, token) {
   const up = new URL(egress);
+  // The proxy's own address in the cluster is plain http; any other scheme
+  // is refused here, never sent the login in the clear (Codex). The call
+  // then browses through the proxy directly, its pages billable.
+  if (up.protocol !== "http:") return Promise.reject(new Error(`browse relay: the egress proxy is ${up.protocol}, not http:`));
   const upPort = Number(up.port) || 80;
   const auth = `Basic ${Buffer.from(`${user}:${token}`).toString("base64")}`;
+  // Only the call's own login opens the relay: what the browser holds in
+  // HTTPS_PROXY. Anything else on this loopback is refused (Codex).
+  const expected = `Basic ${Buffer.from(`foldrun:${token}`).toString("base64")}`;
+  const own = (req) => {
+    const got = Buffer.from(String(req.headers["proxy-authorization"] ?? ""));
+    const want = Buffer.from(expected);
+    return got.length === want.length && crypto.timingSafeEqual(got, want);
+  };
   const sockets = new Set();
   const server = http.createServer((req, res) => {
-    // Plain HTTP, in the absolute form a proxy is sent.
+    if (!own(req)) return void res.writeHead(407, { "proxy-authenticate": 'Basic realm="foldrun"' }).end();
+    // Plain HTTP, in the absolute form a proxy is sent — nothing else: an
+    // origin-form path would reach the proxy's own routes.
+    if (!/^http:\/\//i.test(req.url ?? "")) return void res.writeHead(400).end("browse relay: a proxy request names an absolute http:// URL");
     // As they came, a flat list (repeats kept), the login swapped.
     const headers = [];
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
@@ -350,6 +365,10 @@ export function startBrowseRelay(egress, user, token) {
   });
   // A tunnel (CONNECT) or an upgrade: the head rewritten, then bytes both ways.
   const raw = (req, client, head) => {
+    if (!own(req)) return void client.end('HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic realm="foldrun"\r\ncontent-length: 0\r\n\r\n');
+    // A tunnel names host:port; an upgrade an absolute http:// URL.
+    const ok = req.method === "CONNECT" ? /^[^\s/]+:\d{1,5}$/.test(req.url ?? "") : /^http:\/\//i.test(req.url ?? "");
+    if (!ok) return void client.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
       if (req.rawHeaders[i].toLowerCase() !== "proxy-authorization") lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
