@@ -25,6 +25,9 @@ export interface OpenQuestion {
   runId: string;
   /** The asking step's index in run.steps, when its lease said. */
   step?: number;
+  /** The sandbox's attempt id (FOLDRUN_STEP_ATTEMPT_ID) that asked, when it
+   *  said: what closeAttempt closes it by (FOL-655). */
+  attempt?: string;
   question: string;
   options?: string[];
   askedAt: string;
@@ -44,6 +47,12 @@ export interface InboxMessage {
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
 const qKey = (t: string, r: string, id: string) => `op:q:${safe(t)}:${safe(r)}:${safe(id)}`;
 const openKey = (t: string) => `op:open:${safe(t)}`;
+/** The questions one sandbox attempt asked, and whether that attempt is over
+ *  (FOL-655): the worker closes an ended attempt by its id, so a question is
+ *  found without the pod's log or the account's list, and one that lands
+ *  after the close is refused. */
+const attemptKey = (t: string, r: string, a: string) => `op:aq:${safe(t)}:${safe(r)}:${safe(a)}`;
+const attemptClosedKey = (t: string, r: string, a: string) => `op:aqx:${safe(t)}:${safe(r)}:${safe(a)}`;
 /** One inbox per step (`step` = its index in run.steps), so parallel steps
  *  of one group never read each other's messages. Without a step: the
  *  run-level inbox, which any step of the run reads — the shape from before
@@ -90,31 +99,57 @@ export function resetOperatorMemory(): void {
   mem.clear();
 }
 
-export async function postQuestion(tenant: string, runId: string, q: { question: string; options?: string[]; step?: number }): Promise<OpenQuestion> {
+export async function postQuestion(tenant: string, runId: string, q: { question: string; options?: string[]; step?: number; attempt?: string }): Promise<OpenQuestion> {
   const rec: OpenQuestion = {
     id: `q_${crypto.randomBytes(6).toString("hex")}`,
     tenant,
     runId,
     ...(typeof q.step === "number" ? { step: q.step } : {}),
+    ...(q.attempt ? { attempt: q.attempt } : {}),
     question: q.question.slice(0, QUESTION_MAX),
     ...(q.options?.length ? { options: q.options } : {}),
     askedAt: new Date().toISOString(),
   };
   const r = await cacheClient();
   if (r) {
-    await r
+    const m = r
       .multi()
       .set(qKey(tenant, runId, rec.id), JSON.stringify(rec), "EX", OPERATOR_TTL_SEC)
       .hset(openKey(tenant), `${runId}|${rec.id}`, rec.askedAt)
-      .expire(openKey(tenant), OPERATOR_TTL_SEC)
-      .exec();
+      .expire(openKey(tenant), OPERATOR_TTL_SEC);
+    if (q.attempt) m.sadd(attemptKey(tenant, runId, q.attempt), rec.id).expire(attemptKey(tenant, runId, q.attempt), OPERATOR_TTL_SEC);
+    await m.exec();
   } else {
     memSet(qKey(tenant, runId, rec.id), rec);
     const open = memGet<Record<string, string>>(openKey(tenant)) ?? {};
     open[`${runId}|${rec.id}`] = rec.askedAt;
     memSet(openKey(tenant), open);
+    if (q.attempt) memSet(attemptKey(tenant, runId, q.attempt), [...(memGet<string[]>(attemptKey(tenant, runId, q.attempt)) ?? []), rec.id]);
   }
   return rec;
+}
+
+/** That sandbox attempt is over (FOL-655): marked so, then every question it
+ *  asked is closed. Marked first, so a question stored meanwhile is either
+ *  in the set read here or sees the mark (attemptClosed) and is closed by
+ *  its own request. */
+export async function closeAttempt(tenant: string, runId: string, attempt: string): Promise<void> {
+  const r = await cacheClient();
+  let ids: string[];
+  if (r) {
+    await r.set(attemptClosedKey(tenant, runId, attempt), "1", "EX", OPERATOR_TTL_SEC);
+    ids = await r.smembers(attemptKey(tenant, runId, attempt));
+  } else {
+    memSet(attemptClosedKey(tenant, runId, attempt), true);
+    ids = memGet<string[]>(attemptKey(tenant, runId, attempt)) ?? [];
+  }
+  for (const id of ids) await closeQuestion(tenant, runId, id);
+}
+
+/** Is that sandbox attempt over? */
+export async function attemptClosed(tenant: string, runId: string, attempt: string): Promise<boolean> {
+  const r = await cacheClient();
+  return r ? (await r.get(attemptClosedKey(tenant, runId, attempt))) !== null : memGet(attemptClosedKey(tenant, runId, attempt)) !== null;
 }
 
 export async function getQuestion(tenant: string, runId: string, id: string): Promise<OpenQuestion | null> {

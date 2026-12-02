@@ -189,3 +189,41 @@ test("session_send — a cloud job reaches only the session that started it; any
     await notAJob.release();
   });
 });
+
+test("closeQuestions: an ended attempt's questions leave the open list, and a late answer is refused (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion } = await import("../src/operator-store.ts");
+  const a = await postQuestion("t655", "run-655", { question: "Ship it?", step: 4 });
+  const b = await postQuestion("t655", "run-655", { question: "Which domain?", step: 5 });
+  assert.equal((await openQuestions("t655")).length, 2);
+  await egressHooks.closeQuestions!({ tenant: "t655", runId: "run-655", ids: [a.id] });
+  assert.deepEqual((await openQuestions("t655")).map((q) => q.id), [b.id], "only the other step's question stays open");
+  const late = await answerQuestion("t655", "run-655", a.id, "yes", "dev@example.com");
+  assert.equal(late?.closed, true, "a late answer to a closed question is refused");
+  assert.equal((await getQuestion("t655", "run-655", a.id))?.answer, undefined);
+});
+
+test("closeQuestions with the step's index also closes one whose reply never reached the pod (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion } = await import("../src/operator-store.ts");
+  const lost = await postQuestion("t655b", "run-655b", { question: "Ship it?", step: 2 });
+  const other = await postQuestion("t655b", "run-655b", { question: "Which domain?", step: 3 });
+  const elsewhere = await postQuestion("t655b", "run-other", { question: "Same step, other run?", step: 2 });
+  await egressHooks.closeQuestions!({ tenant: "t655b", runId: "run-655b", ids: [], step: 2 });
+  assert.deepEqual((await openQuestions("t655b")).map((q) => q.id).sort(), [other.id, elsewhere.id].sort());
+  assert.equal((await answerQuestion("t655b", "run-655b", lost.id, "yes", "dev@example.com"))?.closed, true);
+});
+
+test("closeAttempt: an ended sandbox attempt's questions close by its id, and it reads as over (FOL-655)", async () => {
+  resetOperatorMemory();
+  const { postQuestion, closeAttempt, attemptClosed } = await import("../src/operator-store.ts");
+  const a = await postQuestion("t655c", "run-c", { question: "Ship it?", step: 1, attempt: "go-1" });
+  const b = await postQuestion("t655c", "run-c", { question: "Retry's own?", step: 1, attempt: "go-2" });
+  assert.equal(await attemptClosed("t655c", "run-c", "go-1"), false);
+  await egressHooks.closeQuestions!({ tenant: "t655c", runId: "run-c", ids: [], attempt: "go-1" });
+  assert.equal(await attemptClosed("t655c", "run-c", "go-1"), true, "a question posted after this sees the mark");
+  assert.deepEqual((await openQuestions("t655c")).map((q) => q.id), [b.id], "the replacement attempt's question stays open");
+  assert.equal((await answerQuestion("t655c", "run-c", a.id, "yes", "dev@example.com"))?.closed, true);
+  await closeAttempt("t655c", "run-c", "go-unknown");
+  assert.equal(await attemptClosed("t655c", "run-c", "go-unknown"), true);
+});

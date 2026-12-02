@@ -23,6 +23,8 @@ import { startTicker } from "./start-ticker.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { askAllowanceSec } from "../../foldrun-core/src/operator.ts";
+import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
 import { refusedLine, keptLine, type RefusedPath } from "../../foldrun-core/src/copy-back.ts";
 import fs from "node:fs";
@@ -70,6 +72,17 @@ import { NETWORK_LABEL, runnerRuntime } from "./account-pod.ts";
 import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAliases, resumedDnsLine, walledDnsSpec, type HostAlias } from "./run-dns.ts";
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
+
+/** A deadline outside the step (the pod's activeDeadlineSeconds, the
+ *  worker's backstop): its `timeout:`, room for the paid waiting for
+ *  people's answers the step has left (FOL-654: those waits stop the step's
+ *  own clock, and share one allowance per step, retries included),
+ *  and `marginSec`. Whole seconds, rounded up: activeDeadlineSeconds takes an
+ *  integer, and `ask: {timeout: 30.5}` is a valid duration. No `timeout:`,
+ *  no deadline. */
+export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number; waitLeftSec?: number } | null }, marginSec: number): number | undefined {
+  return input.timeoutSec ? Math.ceil(input.timeoutSec + askAllowanceSec(input.ask) + marginSec) : undefined;
+}
 
 /** On a test run's pod; the label the run namespace's deny-world policy selects on. */
 export const TEST_LABEL = "foldrun.io/test";
@@ -1942,7 +1955,7 @@ async function runStepInK8sOnce(
       ensureSearch: hooks.ensureSearch,
       ensureBrowser: hooks.ensureBrowser,
       ...(hooks.ensureBrowse ? { ensureBrowse: hooks.ensureBrowse } : {}),
-      ...(args.input.timeoutSec ? { deadlineSec: args.input.timeoutSec + 180 } : {}),
+      ...(args.input.timeoutSec ? { deadlineSec: stepDeadlineSec(args.input, 180)! } : {}),
     });
     if (services.env[BROWSE_SERVICE_ENV] && args.tenant) browseLease = { token: leaseTokenOf(services.env.FOLDRUN_EGRESS)!, tenant: args.tenant };
     if (services.failed) {
@@ -2055,7 +2068,9 @@ async function runStepInK8sOnce(
     // The pod's own deadline mirrors the in-process backstop (below), plus a
     // small margin so the watch loop is normally the one to act — the pod
     // deadline is the fallback for when the platform is not there to.
-    const deadlineSec = args.input.timeoutSec ? args.input.timeoutSec + 180 : undefined;
+    // A wait for a person's answer does not count against timeout: (FOL-654),
+    // so both deadlines also leave room for every question the step may ask.
+    const deadlineSec = stepDeadlineSec(args.input, 180);
     if (chosen.pod) args.emit("info", "image: slim — browses through the account's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
     else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
     else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
@@ -2267,11 +2282,12 @@ async function runStepInK8sOnce(
       // No `timeout:` on the step means no backstop: the step runs until it
       // finishes. There used to be a silent 15-minute default here, and it
       // killed an enricher that was doing exactly what it was asked.
-      const backstopMs = args.input.timeoutSec ? (args.input.timeoutSec + 120) * 1000 : null;
+      const backstopSec = stepDeadlineSec(args.input, 120);
+      const backstopMs = backstopSec ? backstopSec * 1000 : null;
       const finish = (value: ContainerStepOutcome) => {
         if (settled) return;
         settled = true;
-        if (backstop) clearTimeout(backstop);
+        backstop?.clear();
         if (exitWatch) clearInterval(exitWatch);
         child?.kill();
         resolve(value);
@@ -2283,7 +2299,7 @@ async function runStepInK8sOnce(
       // pod's own activeDeadlineSeconds sits 60s past this backstop, which
       // is the window the copy-out gets.
       const backstop = backstopMs
-        ? setTimeout(() => {
+        ? setLongTimeout(() => {
             args.emit("error", `pod exceeded its ${Math.round(backstopMs / 1000)}s backstop — stopping; copying its files out first`);
             finish({ status: "failed", result: null, costUsd: null });
           }, backstopMs)

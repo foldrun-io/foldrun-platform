@@ -115,12 +115,15 @@ import {
   JOB_MAX as DELEGATE_JOB_MAX,
   cancelDelegation,
   claimDelegation,
+  attemptClosed,
+  closeAttempt,
   closeQuestion,
   drainInbox,
   endedSteps,
   getDelegation,
   getQuestion,
   markStepEnded,
+  openQuestions,
   postDelegation,
   postMessage,
   postQuestion,
@@ -1348,6 +1351,18 @@ export const egressHooks: EgressHooks = {
   async stepEnded({ tenant, runId, step }) {
     await markStepEnded(tenant, runId, step);
   },
+  // FOL-655: the attempt that asked these is over; off the open list, and a
+  // late answer is refused (closeQuestion keeps one that was answered). With
+  // the step's index, every question still open under it goes too: one the
+  // store took whose reply never reached the pod is in no trace.
+  async closeQuestions({ tenant, runId, ids, step, attempt }) {
+    if (attempt) await closeAttempt(tenant, runId, attempt);
+    const all = new Set(ids);
+    if (typeof step === "number") {
+      for (const q of await openQuestions(tenant)) if (q.runId === runId && q.step === step) all.add(q.id);
+    }
+    for (const id of all) await closeQuestion(tenant, runId, id);
+  },
   delegations: serveDelegations,
   async lease({ tenant, runId, grant, test, step, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number }) {
     const base = egressUrl();
@@ -2361,7 +2376,33 @@ async function handleOperator(
     const options = Array.isArray(body.options)
       ? body.options.map((o) => String(o).trim().slice(0, 200)).filter(Boolean).slice(0, 10)
       : undefined;
-    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step });
+    // The sandbox attempt that asks (its FOLDRUN_STEP_ATTEMPT_ID), when it
+    // says: the worker closes an ended attempt by it (FOL-655). Untrusted,
+    // but a pod can only name attempts under its own lease's run.
+    const rawAttempt = req.headers["x-foldrun-attempt"];
+    const attempt = typeof rawAttempt === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(rawAttempt) ? rawAttempt : undefined;
+    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}) });
+    // The attempt, or the whole step, may have ended while the body was read:
+    // the worker marks the attempt closed (and releases the lease) before it
+    // sweeps, so either mark seen now means the sweep may have missed this
+    // one. Close it; nobody will read it. A store that cannot say either way
+    // is told apart: the question is handed back, so a live sandbox polls it
+    // (refusing it would leave it answerable with no one reading), and an
+    // ended attempt's answer is refused by the answer route, which takes none
+    // for a step that is not running.
+    const over = async () => {
+      if (attempt && (await attemptClosed(lease.tenant, lease.runId, attempt))) return true;
+      return !(await openLease(op.token, "operator"));
+    };
+    let ended: boolean | null = null;
+    for (let i = 0; i < 3 && ended === null; i++) {
+      ended = await over().catch(() => null);
+      if (ended === null && i < 2) await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+    }
+    if (ended === true) {
+      await closeQuestion(lease.tenant, lease.runId, q.id).catch(() => undefined);
+      return deny(409, "operator: the attempt that asked is over");
+    }
     return send({ id: q.id });
   }
   if (op.kind === "answer" && req.method === "DELETE") {
