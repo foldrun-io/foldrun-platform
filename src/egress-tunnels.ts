@@ -13,9 +13,55 @@
 import type net from "node:net";
 
 const open = new Map<string, Set<net.Socket>>();
+/** Leases released on this process, for a while: a CONNECT that passed its
+ *  lease check before the release but registers after it is closed at once,
+ *  not left to the next sweep (Codex). */
+const released = new Map<string, number>();
+const RELEASED_MS = 10 * 60_000;
+/** Connections past their lease check and not yet registered, by token: a
+ *  released token is remembered while any is still opening, however long
+ *  it takes (Codex). */
+const opening = new Map<string, number>();
+
+/** A connection under `token` has passed its lease check and is opening;
+ *  call the result once it is registered or has failed. */
+export function connectOpening(token: string): () => void {
+  opening.set(token, (opening.get(token) ?? 0) + 1);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const n = (opening.get(token) ?? 1) - 1;
+    if (n > 0) opening.set(token, n);
+    else opening.delete(token);
+  };
+}
+
+/** What a connection does before it is closed by its lease's release: its
+ *  traffic meter sends its last checkpoint now, not ticks later. */
+const finishers = new WeakMap<net.Socket, () => void>();
 
 /** Hold `socket` under the lease `token` until it closes. */
-export function trackTunnel(token: string, socket: net.Socket): void {
+export function trackTunnel(token: string, socket: net.Socket, finish?: () => void): boolean {
+  if (finish) finishers.set(socket, finish);
+  // Already closed: its close event has fired, so it would never leave the books.
+  if (socket.destroyed) {
+    try {
+      finish?.();
+    } catch {
+      // gone anyway
+    }
+    return false;
+  }
+  if (released.has(token)) {
+    try {
+      finish?.();
+    } catch {
+      // closed anyway
+    }
+    socket.destroy();
+    return false;
+  }
   let set = open.get(token);
   if (!set) open.set(token, (set = new Set()));
   set.add(socket);
@@ -25,6 +71,7 @@ export function trackTunnel(token: string, socket: net.Socket): void {
     s.delete(socket);
     if (!s.size) open.delete(token);
   });
+  return true;
 }
 
 /** How many connections are open under `token` (tests, and the sweep's count). */
@@ -57,6 +104,31 @@ export async function closeEndedTunnels(alive: (token: string) => Promise<boolea
     open.delete(token);
   }
   return closed;
+}
+
+/** Close this replica's connections under `token` now: its lease was
+ *  released here, so their last bytes reach the receipt before the runner
+ *  reads it (traffic-receipts.ts), not at the next sweep. */
+export function closeTunnelsOf(token: string): number {
+  const now = Date.now();
+  released.delete(token); // to the end, so the map stays in time order
+  released.set(token, now);
+  for (const [t, at] of released) {
+    if (now - at <= RELEASED_MS) break; // inserted in time order; deleting the current entry is safe
+    if (!opening.has(t)) released.delete(t);
+  }
+  const set = open.get(token);
+  if (!set) return 0;
+  for (const s of [...set]) {
+    try {
+      finishers.get(s)?.();
+    } catch {
+      // a meter that cannot finish does not keep the connection open
+    }
+    s.destroy();
+  }
+  open.delete(token);
+  return set.size;
 }
 
 /** Close every tracked connection: the proxy is stopping, or its drain ran

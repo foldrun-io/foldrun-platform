@@ -1048,6 +1048,8 @@ export async function rerunFrom(
         carriedFrom: runId,
         // Its bytes are the source run's; any it moves again here, its own.
         traffic: null,
+        proxyTraffic: null,
+        meterId: undefined,
         costUsd: null,
         computeSecs: null,
         startupSecs: null,
@@ -1098,6 +1100,9 @@ export async function rerunFrom(
       // (Codex, 3 Dec 2026 — copied, a re-run billed the source's again).
       traffic: undefined,
       actual: undefined,
+      // The proxy's receipt was that run's: this run's step gets its own.
+      proxyTraffic: undefined,
+      meterId: undefined,
       // Its jobs were that run's; this run's are its own.
       delegations: undefined,
       // What that run's store would not keep is that run's (FOL-496).

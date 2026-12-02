@@ -83,6 +83,7 @@ const GATEWAY_BODY_MAX = 32 * 1024 * 1024;
 import { leaseId, openForLease, sealForLease, signLeaseRecord, signRecoveryRecord, unwrapTokenForWorker, verifyLeaseRecord, verifyRecoveryRecord, wrapTokenForWorker } from "./egress-keys.ts";
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
+import { readReceipt, receiptKeyOf, RelayMeter } from "./traffic-receipts.ts";
 import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
@@ -104,7 +105,7 @@ import {
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
 import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
-import { closeAllTunnels, closeEndedTunnels, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
+import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
@@ -167,6 +168,8 @@ interface Lease {
    *  the step's own inbox, so parallel steps of one group do not read each
    *  other's messages. Absent on a lease from a runner that does not say. */
   step?: number;
+  /** The step's traffic receipt id (traffic-receipts.ts); not secret. */
+  meter?: string;
   /** tools: [peers] — this step's agent, and the other steps of its
    *  parallel group: the roster `/peers/<lease>` serves, and the only
    *  inboxes a message through `/peers/<lease>/message` may land in. */
@@ -610,7 +613,7 @@ export const leaseV2 = () => process.env.FOLDRUN_EGRESS_LEASE_V2 === "1";
 const grantAad = (id: string, tenant: string, runId: string) => `${id}|${tenant}|${runId}`;
 
 /** The lease fields beside the grant, one spelling for both record shapes. */
-type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; secondModel?: SecondModelGrant; job?: HostJob };
+type LeaseRecord = { tenant: string; runId: string; createdAt: number; renewedAt?: number; test?: boolean; step?: number; meter?: string; agent?: string; peers?: PeerInfo[]; who?: LeaseWho; delegates?: string[]; text?: boolean; secondModel?: SecondModelGrant; job?: HostJob };
 const recordOf = (l: Lease): LeaseRecord => ({
   tenant: l.tenant,
   runId: l.runId,
@@ -618,6 +621,7 @@ const recordOf = (l: Lease): LeaseRecord => ({
   renewedAt: l.renewedAt,
   test: l.test === true,
   ...(typeof l.step === "number" ? { step: l.step } : {}),
+  ...(l.meter ? { meter: l.meter } : {}),
   ...peerFields(l),
   ...delegateFields(l),
   ...(l.text === true ? { text: true } : {}),
@@ -636,6 +640,7 @@ const leaseOf = (token: string, key: string, rec: LeaseRecord, grant: EgressGran
   grant,
   test: rec.test === true,
   ...(typeof rec.step === "number" ? { step: rec.step } : {}),
+  ...(typeof rec.meter === "string" ? { meter: rec.meter } : {}),
   ...peerFields(rec),
   ...delegateFields(rec),
   ...(rec.text === true ? { text: true } : {}),
@@ -1369,7 +1374,7 @@ export const egressHooks: EgressHooks = {
     for (const id of all) await closeQuestion(tenant, runId, id);
   },
   delegations: serveDelegations,
-  async lease({ tenant, runId, grant, test, step, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number }) {
+  async lease({ tenant, runId, grant, test, step, meter, agent, peers, who, delegates, text, secondModel, job }: Parameters<EgressHooks["lease"]>[0] & { step?: number; meter?: string }) {
     const base = egressUrl();
     if (!base) return null;
     const token = newToken();
@@ -1396,6 +1401,8 @@ export const egressHooks: EgressHooks = {
       renewedAt: now,
       ...(test ? { test: true } : {}),
       ...(Number.isInteger(step) && step! >= 0 ? { step } : {}),
+      // The step's traffic receipt (traffic-receipts.ts): not secret.
+      ...(typeof meter === "string" && meter ? { meter } : {}),
       ...peerFields({ agent, peers }),
       ...delegateFields({ delegates }),
       ...(text === true ? { text: true } : {}),
@@ -1417,8 +1424,19 @@ export const egressHooks: EgressHooks = {
       // is a no-op; Redis needs the additions written.
       commit: () => store().put(lease),
       drainLog: async () => formatDrain(await store().drain(key)),
+      // What the step's relays moved through the proxy, every lease of the
+      // step together (traffic-receipts.ts). Kept after release.
+      traffic: async () => {
+        const k = receiptKeyOf(lease);
+        return k ? readReceipt(k) : null;
+      },
       release: async () => {
         reported.delete(token);
+        // Tunnels this process holds under the lease close now, so their last
+        // checkpoints are sent before the runner reads the receipt. A proxy
+        // replica elsewhere closes its own at its next sweep: settlement
+        // (traffic plan, step 2) covers that.
+        closeTunnelsOf(token);
         await forgetSecond(lease.key);
         // FOL-145: the step is over, so is every vendor door credential minted
         // under it — the door closes their tunnels within a second.
@@ -4542,7 +4560,24 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   const got = await leaseFor(req.headers["proxy-authorization"]);
   if ("status" in got) return refuseConnect(socket, got.status, got.message);
   const { lease } = got;
+  // Past its lease check and opening: a release meanwhile is remembered
+  // until this connection is registered or gone (egress-tunnels.ts).
+  const opened_ = connectOpening(lease.token);
+  socket.once("close", opened_);
+  // Gone already while its lease was looked up — closed, or a clean FIN that
+  // leaves it half-open (destroyed stays false): nothing more is done for it
+  // (Codex).
+  const gone = () => socket.destroyed || (socket as unknown as { _readableState?: { ended?: boolean } })._readableState?.ended === true;
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   const verdict = await siteVerdict(lease, target.host, target.port);
+  // The client may have gone during the check.
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   if (!verdict.ok) return refuseConnect(socket, 403, verdict.message);
   // FOL-145, a held vendor browser's step (Codex review): a vendor's API is
   // reached only where the proxy opens the connection (its key is bound
@@ -4582,7 +4617,9 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     secure.on("error", () => undefined);
     (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port };
     // Closed when the lease ends, as a tunnel is (egress-tunnels.ts).
-    trackTunnel(lease.token, socket);
+    const keptHere = trackTunnel(lease.token, socket);
+    opened_();
+    if (!keptHere) return;
     holdToDeadline(lease, socket);
     intercepted.emit("connection", secure);
     return;
@@ -4597,16 +4634,58 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     await store().append(lease.key, { kind: "line", text: `egress: CONNECT ${target.host}:${target.port} refused — a private or internal address` });
     return refuseConnect(socket, 403, `egress: ${target.host} is a private or internal address`);
   }
+  if (gone()) {
+    socket.destroy();
+    return opened_();
+  }
   const upstream = net.connect({ host: target.host, port: target.port, ...(guarded ? { lookup: guardedLookup as unknown as net.LookupFunction } : {}) });
+  upstream.once("close", opened_);
   let opened = false;
   holdToDeadline(lease, socket, upstream);
+  // What it moves, as the NAT carries it: the upstream socket's bytes, TLS
+  // and all (traffic plan C1 — wire bytes). Received is what the site sent
+  // back, sent is what went to it. A shadow meter: nothing is priced from it.
+  const receipt = receiptKeyOf(lease);
+  let meter: RelayMeter | null = null;
+  let sent = { rx: 0, tx: 0 };
+  let counts = () => sent;
   upstream.on("connect", () => {
     opened = true;
+    // Sent: what left for the site, not what waits in the socket's buffer
+    // (Codex: a tunnel reset before it drains would count bytes never sent).
+    // Sampled only while the socket lives: once it is destroyed Node drops
+    // its buffer and writableLength reads 0, so a reset would count a write
+    // that never left (Codex). The close takes the last live sample then.
+    counts = () => (upstream.destroyed ? sent : (sent = { rx: upstream.bytesRead, tx: Math.max(sent.tx, upstream.bytesWritten - upstream.writableLength) }));
+    if (receipt) {
+      const m = (meter = new RelayMeter(receipt, "billable", counts));
+      // On bytes too, not only the clock: a fast transfer checkpoints every
+      // CHECKPOINT_BYTES, so a proxy that dies loses at most that (Codex).
+      // An upload's chunk is written upstream by the pipe after this
+      // listener runs: sample on the next turn, and when the buffer drains.
+      upstream.on("data", () => m.update(counts()));
+      socket.on("data", () => setImmediate(() => m.update(counts())));
+      upstream.on("drain", () => m.update(counts()));
+      // Everything written has left (our end finished) or the site ended:
+      // the live counters are whole here.
+      upstream.on("finish", () => m.update(counts()));
+      upstream.on("end", () => m.update(counts()));
+    }
     // Held under its lease: a tunnel is checked when it opens, and must not
     // outlive the step it was opened for (egress-tunnels.ts).
-    trackTunnel(lease.token, socket);
+    const kept = trackTunnel(lease.token, socket, () => meter?.close(counts()));
+    opened_();
+    if (!kept) {
+      upstream.destroy();
+      return;
+    }
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-    if (head.length) upstream.write(head);
+    if (head.length) {
+      upstream.write(head);
+      // The head bypasses the client's data listener (Codex).
+      const m = meter;
+      if (m) setImmediate(() => m.update(counts()));
+    }
     upstream.pipe(socket);
     socket.pipe(upstream);
   });
@@ -4619,9 +4698,56 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     void store().append(lease.key, { kind: "line", text: `egress: CONNECT ${target.host}:${target.port} ${inward ? "refused" : "unreachable"} — ${err.message}` });
     refuseConnect(socket, inward ? 403 : 502, `egress: ${inward ? "" : "could not reach "}${target.host}:${target.port} — ${err.message}`);
   });
-  socket.on("close", () => upstream.destroy());
+  socket.on("close", () => {
+    // What had left before we cut it: sampled while the socket still lives.
+    counts();
+    upstream.destroy();
+  });
+  // The client sent its FIN: the site gets a short while to answer, then
+  // both sides close — a site that keeps its half open must not hold the
+  // tunnel (and its meter) until the lease ends (Codex).
+  socket.once("end", () => {
+    // Idle time, not a fixed deadline: a site still sending finishes its
+    // answer; one gone quiet is closed (Codex).
+    const ms = Number(process.env.FOLDRUN_EGRESS_HALF_OPEN_MS) || 30_000;
+    let t: NodeJS.Timeout;
+    // Bytes that have reached the client: progress, unlike a buffer that
+    // only waits on a client that stopped reading (Codex).
+    const delivered = () => socket.bytesWritten - socket.writableLength;
+    let seen = delivered();
+    const arm = () => {
+      clearTimeout(t);
+      seen = delivered();
+      t = setTimeout(() => {
+        // Still handing bytes to a slow client that is taking them (the
+        // pipe has paused the site meanwhile): not idle. Stalled: closed.
+        // Known limit (Codex round 15, accepted): Node shows no progress
+        // inside one pending write, so a client that after its FIN needs
+        // longer than the grace (30 s) to drain one pipe chunk (≤ 64 KB,
+        // i.e. under ~2 KB/s) is cut. Raise FOLDRUN_EGRESS_HALF_OPEN_MS if
+        // that ever matters.
+        if (socket.writableLength > 0 && delivered() > seen) return arm();
+        counts();
+        upstream.destroy();
+        socket.destroy();
+      }, ms);
+      t.unref?.();
+    };
+    arm();
+    upstream.on("data", arm);
+    socket.on("drain", arm);
+    socket.once("close", () => {
+      clearTimeout(t);
+      upstream.off("data", arm);
+      socket.off("drain", arm);
+    });
+  });
   upstream.on("close", () => {
     socket.destroy();
+    // Sent: only what a live sample saw leave (a destroy, by either side or
+    // the deadline, drops the buffer and its bytes were never sent; a clean
+    // end was sampled on finish). Received is counted either way (Codex).
+    meter?.close({ rx: upstream.bytesRead, tx: sent.tx });
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }
@@ -4673,7 +4799,7 @@ export function startEgressProxy(listenPort = port()): Promise<{ port: number; c
         if (!g) return answerSocket(socket, 403, "egress: a WebSocket through this door is for a held vendor browser's own vendor only");
         if ("refuse" in g) return answerSocket(socket, 403, `egress: ${g.refuse}`);
         // Closed when the lease ends, as every tunnel is (egress-tunnels.ts).
-        trackTunnel(lease.token, socket);
+        if (!trackTunnel(lease.token, socket)) return;
         return forwardUpgrade(req, socket, head, lease, g.target, host, Date.now());
       })().catch((err) => answerSocket(socket, 502, `egress: ${err instanceof Error ? err.message : err}`));
     });
