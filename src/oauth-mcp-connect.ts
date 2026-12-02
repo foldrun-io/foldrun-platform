@@ -9,7 +9,7 @@
 import { discoverMcpSignIn, registerMcpClient, type McpSignIn } from "../../foldrun-core/src/oauth-mcp.ts";
 import { pickTokenAuth, isSecureUrl } from "../../foldrun-core/src/oauth-discovery.ts";
 import { fetchPublic } from "./ssrf.ts";
-import { saveOAuthClient, getOAuthClient } from "./oauth-clients.ts";
+import { saveOAuthClient, getOAuthClient, savedAppConflict } from "./oauth-clients.ts";
 import type { OAuthProviderConfig } from "./oauth-connect.ts";
 
 const fetcher = (url: string, init?: RequestInit) => fetchPublic(url, init, { maxBytes: 256 * 1024 });
@@ -65,9 +65,7 @@ export async function saveMcpClient(
   // A saved app for another server is never replaced by this one: the
   // account's other connections reconnect through it.
   const existing = await getOAuthClient(tenant, name);
-  if (existing && existing.resource !== found.resource) {
-    throw new Error(`a saved app named ${name} is ${existing.resource ? `for ${existing.resource}` : "for another provider"} — give this one another name`);
-  }
+  if (existing && existing.resource !== found.resource) throw savedAppConflict(name, existing.resource);
   // One set of scopes, asked for at registration and at consent alike; an
   // empty one given on purpose stays empty.
   const scopes = opts.scopes !== undefined ? opts.scopes.trim() : found.scopes;
@@ -108,7 +106,7 @@ export async function saveMcpClient(
     // A secret the server's registration insisted on is sent the way it takes one.
     ...(clientSecret ? pickTokenAuth(found.client.metadata.token_endpoint_auth_methods_supported, { hasSecret: true }) : {}),
   };
-  await saveOAuthClient(tenant, name, config, { sameResource: true });
+  await saveOAuthClient(tenant, name, config, { only: "resource" });
   return {
     name,
     resource: found.resource,

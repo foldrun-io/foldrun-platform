@@ -269,9 +269,49 @@ test("two connects racing for one name: the second is refused inside the write, 
     const { saveOAuthClient } = await import("../src/oauth-clients.ts");
     const app = { authorize_url: "https://auth.example.com/authorize", token_url: "https://auth.example.com/token", client_id: "c", client_secret: "", scopes: "" };
     const results = await Promise.allSettled([
-      saveOAuthClient("acme", "same", { ...app, resource: "https://a.example.com/mcp" }, { sameResource: true }),
-      saveOAuthClient("acme", "same", { ...app, resource: "https://b.example.com/mcp" }, { sameResource: true }),
+      saveOAuthClient("acme", "same", { ...app, resource: "https://a.example.com/mcp" }, { only: "resource" }),
+      saveOAuthClient("acme", "same", { ...app, resource: "https://b.example.com/mcp" }, { only: "resource" }),
     ]);
     assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
     await assert.rejects(saveOAuthClient("acme", "same", { ...app, resource: "https://*.example.com/mcp" }), /one domain name/);
+  }));
+
+test("a reconnect goes through the app the connection record names, and that app keeps the resource — loopback resources included (Codex r3)", () =>
+  withVault(async () => {
+    const s = await servers({ dcr: true });
+    try {
+      const { clientForSecret } = await import("../src/oauth-connections.ts");
+      await saveMcpClient("acme", `${s.base}/mcp`, { name: "tracker", redirectUri: REDIRECT });
+      let app = (await getOAuthClient("acme", "tracker"))!;
+      for (const round of [1, 2, 3]) {
+        const { url, nonce } = await startOAuthConnect("acme", "TRACKER", app, REDIRECT, "desk");
+        assert.equal(new URL(url).searchParams.get("resource"), `${s.base}/mcp`, `round ${round}: authorize`);
+        await completeOAuthConnect(nonce, "good-code", REDIRECT, { iss: `${s.base}/auth` });
+        assert.equal(s.seen.token!.get("resource"), `${s.base}/mcp`, `round ${round}: token`);
+        // The next round starts where a person's Reconnect does: the app the
+        // connection record links to.
+        const linked = await clientForSecret("acme", "TRACKER", "desk");
+        assert.equal(linked, "tracker", `round ${round}: linked to the MCP app, not an unscoped copy`);
+        app = (await getOAuthClient("acme", linked!))!;
+        assert.equal(app.resource, `${s.base}/mcp`);
+      }
+    } finally {
+      s.close();
+    }
+  }));
+
+test("generated names: every taken one is skipped, none is written over", () =>
+  withVault(async () => {
+    const { rememberConnection } = await import("../src/oauth-connections.ts");
+    const { saveOAuthClient } = await import("../src/oauth-clients.ts");
+    const other = { authorize_url: "https://other.example.com/a", token_url: "https://other.example.com/t", client_id: "zzz", client_secret: "", scopes: "" };
+    // Occupy the base and the client-id names with unrelated apps.
+    await saveOAuthClient("acme", "example", other);
+    await saveOAuthClient("acme", "example-shared", other);
+    const recipe = { token_url: "https://auth.example.com/token", client_id: "shared", refresh_token: "r", authorize_url: "https://auth.example.com/authorize", extra: { resource: "https://c.example.com/mcp" } } as never;
+    const n = (await rememberConnection("acme", "C", "desk", recipe))!;
+    assert.ok(n !== "example" && n !== "example-shared", n);
+    assert.equal((await getOAuthClient("acme", "example"))!.token_url, other.token_url, "the base name's app is untouched");
+    assert.equal((await getOAuthClient("acme", "example-shared"))!.token_url, other.token_url);
+    assert.equal((await getOAuthClient("acme", n))!.resource, "https://c.example.com/mcp");
   }));

@@ -14,7 +14,7 @@
 
 import path from "node:path";
 import crypto from "node:crypto";
-import { exactHost } from "../../foldrun-core/src/oauth-mcp.ts";
+import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
 import { accountDir, listWorkspaces } from "../../foldrun-core/src/store.ts";
 import { listSecrets, getSecret, isOAuth2Value, type OAuth2Config } from "../../foldrun-core/src/secrets.ts";
 import type { TokenAuth } from "../../foldrun-core/src/oauth-token.ts";
@@ -24,6 +24,7 @@ import { oauthConnections } from "./schema.ts";
 import { OAUTH_PRESETS } from "../../foldrun-core/src/oauth-presets.ts";
 import { sendPlainNotification } from "../../foldrun-core/src/notify.ts";
 import { saveOAuthClient, listOAuthClients, getOAuthClient } from "./oauth-clients.ts";
+import type { OAuthProviderConfig } from "./oauth-connect.ts";
 
 export interface ConnectionRecord {
   name: string;
@@ -105,7 +106,8 @@ export interface ConnectInput {
   tls_client_key?: string;
   tls_client_passphrase?: string;
   /** The resource the app's tokens are for (RFC 8707, an MCP server): part
-   *  of which saved app this is, and kept on it (FOL-677). */
+   *  of which saved app this is, and kept on it (FOL-677); valid per
+   *  mcpResourceProblem, else ignored. */
   resource?: string;
 }
 
@@ -114,13 +116,9 @@ export interface ConnectInput {
  *  audience (a URN a provider wants) is a refresh extra, not an app. */
 function mcpResourceOf(input: ConnectInput & { extra?: Record<string, string> }): string | undefined {
   const r = input.resource ?? input.extra?.resource;
-  if (typeof r !== "string") return undefined;
-  try {
-    const u = new URL(r);
-    return u.protocol === "https:" && !u.hash && exactHost(u.hostname) ? r : undefined;
-  } catch {
-    return undefined;
-  }
+  // The same rule a saved app's resource is held to, so an inferred one can
+  // always be saved (a URN, user info or a bare "#" stays a refresh extra).
+  return typeof r === "string" && mcpResourceProblem(r) === null ? r : undefined;
 }
 
 /**
@@ -166,8 +164,7 @@ export async function rememberConnection(
     // different resources sharing both) a hash of the resource.
     const byId = `${base}-${input.client_id.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "app"}`;
     const byResource = `${byId}-${crypto.createHash("sha256").update(input.resource ?? "").digest("hex").slice(0, 6)}`;
-    client = same?.name ?? [base, byId, byResource].find((n) => !saved.some((c) => c.name === n)) ?? byResource;
-    await saveOAuthClient(tenant, client, {
+    const app: OAuthProviderConfig = {
       authorize_url: authorize,
       token_url: input.token_url,
       client_id: input.client_id,
@@ -200,7 +197,23 @@ export async function rememberConnection(
         ...(input.client_assertion_alg ? { client_assertion_alg: input.client_assertion_alg } : {}),
         ...(input.client_assertion_cert ? { client_assertion_cert: input.client_assertion_cert } : {}),
       } : {}),
-    });
+    };
+    // A generated name is claimed in the write (only: "identity"): one held
+    // by another app — taken since the list above, by a racing connect — is
+    // never written over; the next name is tried.
+    const names = same ? [same.name] : [base, byId, byResource, ...Array.from({ length: 5 }, (_, i) => `${byResource}-${i + 2}`)].filter((n) => !saved.some((c) => c.name === n));
+    const candidates = names.length ? names : [`${byResource}-${crypto.randomBytes(3).toString("hex")}`];
+    client = null;
+    for (const name of candidates) {
+      try {
+        await saveOAuthClient(tenant, name, app, { only: "identity" });
+        client = name;
+        break;
+      } catch (err) {
+        if ((err as { status?: number }).status !== 409) throw err;
+      }
+    }
+    if (!client) throw new Error(`no free name for the saved app of ${name} — remove an unused saved app and connect again`);
   }
 
   const now = opts.connectedAt ?? new Date().toISOString();

@@ -7,7 +7,7 @@
 //
 //   data/<tenant>/oauth-clients.json    client_secret encrypted, 0600
 
-import { exactHost } from "../../foldrun-core/src/oauth-mcp.ts";
+import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
 import path from "node:path";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
@@ -79,10 +79,11 @@ export async function saveOAuthClient(
    *  registers. */
   opts: {
     generateKey?: boolean;
-    /** Only replace a saved app for this same resource (or none): checked
-     *  inside the write, so two connects racing for one name cannot both
-     *  win (FOL-677). */
-    sameResource?: boolean;
+    /** Only replace a saved app this one may stand in for: checked inside
+     *  the write, against the stored record, so two connects racing for one
+     *  name cannot both win (FOL-677). `resource`: the same resource;
+     *  `identity`: the same token URL, client id and resource. */
+    only?: "resource" | "identity";
   } = {},
 ): Promise<{ publicJwk?: Record<string, unknown> }> {
   if (typeof name !== "string" || !CLIENT_NAME.test(name)) throw new Error(`client name "${String(name)}" — kebab-case only`);
@@ -117,11 +118,11 @@ export async function saveOAuthClient(
     if (config[k] !== undefined && (typeof config[k] !== "string" || !isSecureUrl(config[k]!))) throw new Error(`${k} must be https`);
   }
   if (config.iss_parameter !== undefined && typeof config.iss_parameter !== "boolean") throw new Error("iss_parameter is true or false");
-  // https (or loopback), no fragment: a resource indicator is an absolute URI (RFC 8707 §2).
-  if (config.resource !== undefined && (typeof config.resource !== "string" || !isSecureUrl(config.resource) || config.resource.includes("#"))) throw new Error("resource must be an https URL with no fragment");
-  // A connection made from the app is bound to the resource's host, and a
-  // site is a domain name: an address that could never be bound is refused here.
-  if (config.resource !== undefined && !exactHost(new URL(config.resource).hostname)) throw new Error("resource must be on one domain name (not an IPv6 address or a wildcard)");
+  // One rule for a resource, here and wherever one is inferred (oauth-mcp.ts).
+  if (config.resource !== undefined) {
+    const problem = typeof config.resource === "string" ? mcpResourceProblem(config.resource) : "resource must be a URL";
+    if (problem) throw new Error(problem);
+  }
   // The public half of a signing key, shown wherever the app is listed.
   const publicJwk = config.token_auth === "private_key_jwt" && config.client_assertion_key
     ? publicJwkOf(config.client_assertion_key, { ...(config.client_assertion_kid ? { kid: config.client_assertion_kid } : {}), ...(config.client_assertion_alg ? { alg: config.client_assertion_alg } : {}) }) as Record<string, unknown>
@@ -157,20 +158,32 @@ export async function saveOAuthClient(
     } : {}),
     createdAt: new Date().toISOString(),
   };
-  if (opts.sameResource) {
-    let held: string | undefined;
-    await store.update(tenant, name, (current) => {
-      if (current && (current.resource ?? "") !== (config.resource ?? "")) {
-        held = current.resource ?? "";
-        return null;
-      }
-      return record;
-    });
-    if (held !== undefined) throw Object.assign(new Error(`a saved app named ${name} is ${held ? `for ${held}` : "for another provider"} — give this one another name`), { status: 409 });
+  if (opts.only) {
+    const fits = (current: OAuthClientRecord) =>
+      (current.resource ?? "") === (config.resource ?? "") &&
+      (opts.only === "resource" || (current.token_url === config.token_url && current.client_id === config.client_id));
+    // A name nobody holds: one insert-if-absent, which of two racing callers
+    // exactly one wins (a row that is not there cannot be locked).
+    if (!(await store.claim(tenant, name, record))) {
+      let held: OAuthClientRecord | undefined;
+      await store.update(tenant, name, (current) => {
+        if (current && !fits(current)) {
+          held = current;
+          return null;
+        }
+        return record;
+      });
+      if (held) throw savedAppConflict(name, held.resource);
+    }
   } else {
     await store.put(tenant, name, record);
   }
   return publicJwk ? { publicJwk } : {};
+}
+
+/** A saved app by this name stands for something else (409). */
+export function savedAppConflict(name: string, resource: string | undefined): Error {
+  return Object.assign(new Error(`a saved app named ${name} is ${resource ? `for ${resource}` : "for another provider"} — give this one another name`), { status: 409 });
 }
 
 /** Metadata only — the client_secret never comes back out through a list. */
