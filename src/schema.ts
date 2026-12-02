@@ -784,6 +784,66 @@ export const webhookEndpoints = pgTable(
   (t) => [primaryKey({ columns: [t.tenant, t.workspace] })],
 );
 
+/** An account's webhook subscriptions (FOL-683, POST /v1/webhooks): where
+ *  foldrun sends the events it names, for every workspace or the ones in
+ *  `workspaces`. The signing secret is sealed with the account's key
+ *  (core encryptValue), shown once when made or rotated; `secretHint` is its
+ *  first characters, to tell two apart. The endpoint's health (failing,
+ *  switched off) is kept in webhook_endpoints under `@sub/<id>`, as a
+ *  workspace's notify: url is under the workspace's name. */
+export const webhookSubscriptions = pgTable(
+  "webhook_subscriptions",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    url: text("url").notNull(),
+    /** Event names (core webhook-events.ts), `asking`, or `*`. */
+    events: jsonb("events").notNull(),
+    /** Workspace names; null: every workspace. */
+    workspaces: jsonb("workspaces"),
+    description: text("description"),
+    /** core encryptValue's envelope, as JSON. */
+    secret: jsonb("secret").notNull(),
+    secretHint: text("secret_hint").notNull(),
+    /** false: switched off by a person (PATCH enabled: false). */
+    enabled: boolean("enabled").notNull().default(true),
+    createdBy: text("created_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [index("webhook_subscriptions_tenant_idx").on(t.tenant, t.createdAt)],
+);
+
+/** One delivery to an account subscription: the same row as
+ *  webhook_deliveries, in a table of its own, so a release from before
+ *  subscriptions (a rollback) never retries one through a workspace's
+ *  notify: url, nor lists it in a workspace's log. */
+export const webhookSubscriptionDeliveries = pgTable(
+  "webhook_subscription_deliveries",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    /** The workspace the event came from; '' for a test send. */
+    workspace: text("workspace").notNull(),
+    subscription: text("subscription").notNull(),
+    event: text("event").notNull(),
+    status: text("status").notNull(),
+    body: text("body").notNull(),
+    destination: text("destination"),
+    attempts: integer("attempts").notNull().default(0),
+    attemptLog: jsonb("attempt_log").notNull().default(sql`'[]'::jsonb`),
+    lastStatusCode: integer("last_status_code"),
+    lastError: text("last_error"),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [
+    index("webhook_sub_deliveries_sub_idx").on(t.tenant, t.subscription, t.createdAt.desc()),
+    index("webhook_sub_deliveries_due_idx").on(t.nextAttemptAt),
+  ],
+);
+
 /** What mail one address takes. A row is a choice someone made — in
  *  Profile → Notifications or by an unsubscribe link; no row is the
  *  default, which is on. `workspace` is '' for the whole account; a row for

@@ -47,7 +47,7 @@ import { runMeter } from "../../foldrun-core/src/store.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
 import { fetchPublic, refuseInternalUrl } from "./ssrf.ts";
-import { deliverWebhook } from "./webhook-deliveries.ts";
+import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
 import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
 import { modelSupplyFor, ownModelKeysOn } from "./model-choice.ts";
@@ -279,6 +279,8 @@ export function installPlatform(): void {
     // notify: webhooks as recorded deliveries, retried on a backoff from
     // the scheduler's tick, each attempt in the log.
     deliverWebhook: (tenant, workspace, d) => deliverWebhook(tenant, workspace, d),
+    // The account's webhook subscriptions hear every event notify: would (FOL-683).
+    publishEvent: (tenant, workspace, e) => publishSubscriptionEvent(tenant, workspace, e),
     // Profile → Notifications and the unsubscribe links, asked at send time.
     mailPreference: mailAllowed,
   });

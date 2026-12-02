@@ -401,13 +401,16 @@ export async function noteOAuthRefresh(
     return next;
   }))!;
   if (dead && !alreadyTold) {
-    const notifyIn = scope ?? ctx.workspace ?? listWorkspaces(ctx.tenant)[0]?.name;
-    if (notifyIn) {
+    // With no project at all, "" reaches the account's subscriptions alone (FOL-683).
+    const notifyIn = scope ?? ctx.workspace ?? listWorkspaces(ctx.tenant)[0]?.name ?? "";
+    {
       await sendPlainNotification(ctx.tenant, notifyIn, {
         event: "failed",
         headline: `${name} needs reconnecting`,
         detail: `The provider refused to refresh ${name}: ${rec.lastError}. Every step that uses it fails until it is reconnected. Reconnect in one click (no client id needed): ${link}`,
-      }).catch(() => false);
+      // The connection's owner decides, not the project that used it: an
+      // account's connection is account-wide news (Codex review).
+      }, { accountWide: !scope }).catch(() => false);
     }
   }
   return dead ? link : undefined;
@@ -425,11 +428,10 @@ async function warnIfExpiring(tenant: string, rec: ConnectionRecord, workspace?:
     return { ...r, notifiedAt: new Date().toISOString() };
   });
   if (!claimed) return;
-  const notifyIn = rec.workspace ?? workspace ?? listWorkspaces(tenant)[0]?.name;
-  if (!notifyIn) return;
+  const notifyIn = rec.workspace ?? workspace ?? listWorkspaces(tenant)[0]?.name ?? "";
   await sendPlainNotification(tenant, notifyIn, {
     event: "failed",
     headline: `${rec.name} expires in ${Math.max(0, d)} days`,
     detail: `Its refresh token runs out on ${rec.refreshExpiresAt?.slice(0, 10)}. Reconnect before then in one click: ${reconnectUrl(rec.name, rec.workspace)}`,
-  }).catch(() => false);
+  }, { accountWide: !rec.workspace }).catch(() => false);
 }
