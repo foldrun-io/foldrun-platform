@@ -201,6 +201,8 @@ export interface SharedFinisher {
   run(runId: string): { status: string; answer: string | null; stopped: boolean } | null;
   /** Is this person still an editor (or above) of the project? */
   stillEditor(author: string): Promise<boolean>;
+  /** The same, read in the caller's transaction (on its connection, after its locks); without it, stillEditor. */
+  editorOn?(author: string, on: Db): Promise<boolean>;
   /** Stop a running turn (its starter lost the role). */
   stop(runId: string): Promise<void>;
   /** How a waiting turn's run names its sender when it starts (their email). */
@@ -332,8 +334,17 @@ export async function reserveSharedTurn(
     const waiting = await waitingRows(c, tenant, workspace);
     const id = `st-${crypto.randomUUID()}`;
     if ((row.busy_run && row.busy_turn) || waiting.length > 0) {
-      if (waiting.length >= SHARED_WAITING_MAX) throw new SharedQueueFull("project", SHARED_WAITING_MAX);
-      if (waiting.filter((w) => w.author === t.author).length >= SHARED_WAITING_PER_PERSON) throw new SharedQueueFull("person", SHARED_WAITING_PER_PERSON);
+      // A turn still being admitted (it holds the agent, its run not yet made) may be refused for now and go back to
+      // waiting in its place: it counts here as waiting, so its return never takes the line past either cap (Codex r3).
+      const admitting = row.busy_run && row.busy_turn
+        ? (await c.query<{ author: string }>(
+            `SELECT t.author FROM shared_turns t WHERE t.tenant=$1 AND t.workspace=$2 AND t.id=$3 AND t.status='running'
+                AND NOT EXISTS (SELECT 1 FROM run_records r WHERE r.tenant=$1 AND r.workspace=$2 AND r.run_id=$4)`,
+            [tenant, workspace, row.busy_turn, row.busy_run],
+          )).rows[0]
+        : undefined;
+      if (waiting.length + (admitting ? 1 : 0) >= SHARED_WAITING_MAX) throw new SharedQueueFull("project", SHARED_WAITING_MAX);
+      if (waiting.filter((w) => w.author === t.author).length + (admitting?.author === t.author ? 1 : 0) >= SHARED_WAITING_PER_PERSON) throw new SharedQueueFull("person", SHARED_WAITING_PER_PERSON);
       // Waits with no run; base_revision is set again to the code as it is when it starts.
       const made = (
         await c.query<TurnRow>(
@@ -358,11 +369,12 @@ export async function reserveSharedTurn(
   });
 }
 
-/** The turn's run could not be made: the turn failed, and the agent is free again (only if this turn still holds it). */
 /**
  * A turn whose start was refused for now goes back to waiting, in its place
- * (its created_at is kept), and the agent is let go — only if this start
- * still holds it. Nothing of its run was made.
+ * (its created_at is kept: it was there first), and the agent is let go —
+ * only if this start still holds it. Nothing of its run was made. While it
+ * was being admitted it counted against both caps (reserveSharedTurn), so
+ * its return never takes the line past them.
  */
 export async function holdBackSharedTurn(tenant: string, workspace: string, turn: string, runId: string): Promise<void> {
   await inProject(tenant, workspace, async (c, row, changed) => {
@@ -373,6 +385,7 @@ export async function holdBackSharedTurn(tenant: string, workspace: string, turn
   });
 }
 
+/** The turn's run could not be made: the turn failed, and the agent is free again (only if this turn still holds it). */
 export async function releaseSharedTurn(tenant: string, workspace: string, turn: string, runId: string, note: string): Promise<void> {
   await inProject(tenant, workspace, async (c, _row, changed) => {
     await c.query(`UPDATE shared_turns SET status='failed', note=$4, ended_at=now() WHERE tenant=$1 AND workspace=$2 AND id=$3 AND status='running'`, [tenant, workspace, turn, note.slice(0, 500)]);
@@ -612,15 +625,16 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
   const runId = row.busy_run;
   const run = f.run(runId);
   // What the run says, read outside the lock (it may call out); what the turn left is read again under it below.
-  let ended: { status: SharedTurn["status"]; answer: string | null; completed: boolean; still: boolean; orphan: boolean; stranded?: boolean };
+  let ended: { status: SharedTurn["status"]; answer: string | null; completed: boolean; still: boolean; orphan: boolean; queued?: boolean };
   if (!run) {
     // Reserved but never made (a crash between the two): let go once it is clearly not coming.
     if (now - (row.busy_since?.getTime() ?? now) < SHARED_ORPHAN_MS) return;
     ended = { status: "failed", answer: null, completed: false, still: false, orphan: true };
-  } else if (run.status === "queued" && now - (row.busy_since?.getTime() ?? now) >= SHARED_ORPHAN_MS) {
-    // Queued past the orphan time: a hint that it has no job (recovery never lines a shared run up); decided under
-    // the lock below, by its record and the queue (review r3). Otherwise it waits for a worker as any run does.
-    ended = { status: "failed", answer: null, completed: false, still: false, orphan: false, stranded: true };
+  } else if (run.status === "queued") {
+    // Not started yet: decided under the lock below, by its job and record (Codex r3). While its job is unclaimed
+    // its sender must still be an editor, at every finish however long it waits; with no job past the orphan time
+    // no worker will ever take it.
+    ended = { status: "failed", answer: null, completed: false, still: false, orphan: false, queued: true };
   } else if (run.status === "completed" || run.status === "failed") {
     ended = {
       status: run.status === "completed" ? "done" : run.stopped ? "stopped" : "failed",
@@ -634,15 +648,30 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
     if (row.author && !(await f.stillEditor(row.author))) await f.stop(runId);
     return;
   }
-  let stranded = false;
+  let unstarted: "demoted" | "stranded" | null = null;
+  let claimed = false;
   const moved = await inProject(tenant, workspace, async (c, locked, wrote): Promise<{ from: string | null; to: string } | null> => {
     if (locked.busy_run !== runId) return null; // finished by another reader already
-    if (ended.stranded) {
-      // Its record still queued and no job for it, read here: no worker will ever take it. Failed, held money let go.
-      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [tenant, workspace, runId])).rows[0];
-      const job = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1`, [runId])).rows.length > 0;
-      if (rec?.status !== "queued" || job) return null;
-      stranded = true;
+    if (ended.queued) {
+      // The job locked first (a worker's claim skips a locked job), then the record, then the sender's role read on
+      // this connection, after the locks: what is decided here holds until commit.
+      const job = (await c.query<{ claimed_at: Date | null }>(`SELECT claimed_at FROM queue WHERE run_id=$1 FOR UPDATE`, [runId])).rows[0];
+      if (job?.claimed_at) {
+        claimed = true; // a worker has it: a running run, stopped the usual way below
+        return null;
+      }
+      const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
+      if (rec?.status !== "queued") return null;
+      if (job) {
+        const author = (await c.query<{ author: string }>(`SELECT author FROM shared_turns WHERE tenant=$1 AND workspace=$2 AND id=$3`, [tenant, workspace, locked.busy_turn])).rows[0]?.author;
+        if (author && (await editorUnderLock(c, f, author))) return null;
+        unstarted = "demoted";
+      } else {
+        if (now - (locked.busy_since?.getTime() ?? now) < SHARED_ORPHAN_MS) return null;
+        unstarted = "stranded";
+      }
+      // Its job gone, its record failed and its hold let go in this transaction, with the turn (Codex r3).
+      await endUnstartedOn(c, tenant, workspace, runId, unstarted === "demoted" ? "not started: its sender is no longer an editor of the project" : "not started: queued with no job");
     }
     if (ended.orphan) {
       // "No run" read outside the lock is only a hint (Codex r2): a start holds this same row lock while it writes the
@@ -663,7 +692,9 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
     const advance = ended.completed && ended.still && changed ? after : null;
     const note = ended.orphan
       ? "the turn's run was never started"
-      : ended.stranded
+      : unstarted === "demoted"
+        ? "its sender is no longer an editor of the project, so its run did not start: nothing ran or was charged"
+      : unstarted === "stranded"
         ? "the turn's run was queued with no job, so it never started"
       : !ended.completed
         ? null
@@ -687,30 +718,66 @@ export async function finishSharedTurns(tenant: string, workspace: string, f: Sh
     );
     return advance ? { from: locked.snapshot, to: advance } : null;
   });
-  if (stranded) await endStrandedRun(tenant, workspace, runId);
+  // Claimed by a worker since it was read as queued: a running run, whose starter must still be an editor.
+  if (claimed) {
+    if (row.author && !(await f.stillEditor(row.author))) await f.stop(runId);
+    return;
+  }
   if (moved) await holdMoved(tenant, workspace, moved);
   // The next waiting turn starts on the code as it is now (startNextShared: once, however many finish).
   await startNextShared(tenant, workspace, f);
 }
 
-/** A shared run left queued with no job (review r3): its record failed, saying why, and its admission hold let go. */
-async function endStrandedRun(tenant: string, workspace: string, runId: string): Promise<void> {
-  try {
-    const { readRun, writeRunAsync } = await import("../../foldrun-core/src/store.ts");
-    const run = readRun(tenant, workspace, runId);
-    if (run && run.status === "queued") {
-      const at = new Date().toISOString();
-      run.status = "failed";
-      run.finishedAt = at;
-      for (const st of run.steps) if (st.status === "pending") st.status = "skipped";
-      run.steps[0]?.events.push({ t: at, type: "info", text: "not started: queued with no job" });
-      await writeRunAsync(tenant, workspace, run);
-    }
-    const { releaseReservation } = await import("./reservations.ts");
-    await releaseReservation(tenant, runId);
-  } catch (err) {
-    opsError("shared_agent.end_stranded_failed", err, { tenant, workspace, runId });
+/** Is the sender still an editor, read on the caller's connection after its locks (the platform's people), or as the caller's finisher says. */
+async function editorUnderLock(c: PoolClient, f: SharedFinisher, author: string): Promise<boolean> {
+  if (f.editorOn) {
+    const { ormOn } = await import("./db.ts");
+    return f.editorOn(author, ormOn(c));
   }
+  return f.stillEditor(author);
+}
+
+/**
+ * A shared run that never ran, settled in the caller's transaction (its
+ * connection, under the agent row lock): its job deleted (the caller locked it
+ * and saw it unclaimed), its record failed saying why if still queued, its
+ * admission hold let go — all with the turn, or none (Codex r3).
+ */
+async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, runId: string, why: string): Promise<void> {
+  await c.query(`DELETE FROM queue WHERE run_id=$1 AND claimed_at IS NULL`, [runId]);
+  const rec = (await c.query<{ record: unknown }>(`SELECT record FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3 FOR UPDATE`, [tenant, workspace, runId])).rows[0];
+  const { summarizeRun } = await import("../../foldrun-core/src/store.ts");
+  type Run = Parameters<typeof summarizeRun>[0];
+  const run = (rec ? (typeof rec.record === "string" ? JSON.parse(rec.record) : rec.record) : null) as Run | null;
+  if (run && run.status === "queued") {
+    const at = new Date().toISOString();
+    run.status = "failed";
+    run.finishedAt = at;
+    for (const st of run.steps) if (st.status === "pending") st.status = "skipped";
+    run.steps[0]?.events.push({ t: at, type: "info", text: why });
+    const { runRewriteOn } = await import("./records-pg.ts");
+    await runRewriteOn(c, tenant, workspace, run, summarizeRun(run), false);
+  }
+  await c.query(`DELETE FROM reservations WHERE run_id=$1`, [runId]);
+}
+
+/**
+ * Recovery found a shared run's record queued with no job (Codex r3): if no
+ * turn holds the agent with it — its turn already settled, say by a finisher
+ * that died before cleaning it — it is failed and its hold let go here, under
+ * the agent row lock; a run still held by its turn is the finisher's.
+ */
+export async function settleLoneSharedRun(tenant: string, workspace: string, runId: string): Promise<boolean> {
+  if (!db()) return false;
+  return inProject(tenant, workspace, async (c, row) => {
+    if (row.busy_run === runId) return false;
+    const job = (await c.query(`SELECT 1 FROM queue WHERE run_id=$1 FOR UPDATE`, [runId])).rows.length > 0;
+    if (job) return false;
+    const rec = (await c.query<{ status: string }>(`SELECT status FROM run_records WHERE tenant=$1 AND workspace=$2 AND run_id=$3`, [tenant, workspace, runId])).rows[0];
+    if (rec?.status !== "queued") return false;
+    await endUnstartedOn(c, tenant, workspace, runId, "not started: queued with no job, and no turn holds it");
+    return true;
+  });
 }
 
 /**
@@ -892,6 +959,7 @@ export async function platformSharedFinisher(tenant: string, workspace: string):
       return run ? { status: run.status, answer: runResult(run), stopped: run.status === "failed" && run.stopRequested === true } : null;
     },
     stillEditor: async (author) => (await sharedMember(tenant, workspace, author))?.editor === true,
+    editorOn: async (author, on) => (await sharedMember(tenant, workspace, author, on))?.editor === true,
     stop: async (runId) => {
       try {
         stopRun(tenant, workspace, runId);
@@ -914,6 +982,35 @@ export async function kickSharedAfterRun(tenant: string, workspace: string): Pro
     await finishSharedTurns(tenant, workspace, await platformSharedFinisher(tenant, workspace));
   } catch (err) {
     opsError("shared_agent.kick_failed", err, { tenant, workspace });
+  }
+}
+
+/**
+ * Projects whose turns wait with nothing to start them (Codex r3): a turn
+ * refused for now (runs paused, the wallet empty, a plan's limit) waits with
+ * no run, so no run's end will kick it, and resuming, a top-up or a plan
+ * change happens in many places. The worker's periodic pass and a resume call
+ * this: each such project is finished and its next turn tried, at most
+ * `limit` projects a pass, the least recently touched first (a project
+ * refused again moves to the back). Never throws; how many were tried.
+ */
+export async function kickWaitingShared(opts: { tenant?: string; limit?: number } = {}): Promise<number> {
+  const pool = db();
+  if (!pool) return 0;
+  try {
+    const rows = (await pool.query<{ tenant: string; workspace: string }>(
+      `SELECT a.tenant, a.workspace FROM shared_agents a
+        WHERE ($1::text IS NULL OR a.tenant = $1)
+          AND EXISTS (SELECT 1 FROM shared_turns w WHERE w.tenant = a.tenant AND w.workspace = a.workspace AND w.status = 'waiting')
+          AND (a.busy_run IS NULL OR a.busy_since < now() - make_interval(secs => $3))
+        ORDER BY a.updated_at ASC LIMIT $2`,
+      [opts.tenant ?? null, opts.limit ?? 50, SHARED_ORPHAN_MS / 1000],
+    )).rows;
+    for (const r of rows) await kickSharedAfterRun(r.tenant, r.workspace);
+    return rows.length;
+  } catch (err) {
+    opsError("shared_agent.kick_waiting_failed", err, { tenant: opts.tenant ?? null });
+    return 0;
   }
 }
 

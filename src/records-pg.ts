@@ -266,6 +266,15 @@ export async function runInsertOn(t: Db, tenant: string, workspace: string, run:
   if (r.rows.length !== 1) throw new Error(`a run ${run.id} is already recorded in ${workspace}`);
 }
 
+/**
+ * A run's record written again on a connection the caller holds, in its
+ * transaction (FOL-690: a shared run that never ran is failed with its turn,
+ * its job and its hold under the agent row lock). Announced at commit.
+ */
+export async function runRewriteOn(c: { query: (text: string, values: unknown[]) => Promise<unknown> }, tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean): Promise<void> {
+  await c.query(RUN_UPSERT, runValues(tenant, workspace, run, summary, live));
+}
+
 const DOC_UPSERT = `INSERT INTO workspace_docs (tenant, workspace, kind, key, data) VALUES ($1, $2, $3, $4, $5::jsonb)
   ON CONFLICT (tenant, workspace, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`;
 

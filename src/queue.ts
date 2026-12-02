@@ -1366,8 +1366,16 @@ export async function recoverQueue(): Promise<QueueRecovery> {
             if (summary.status !== "queued" || lined.has(summary.id)) continue;
             // A shared-agent turn's record is written with its job, in one transaction (FOL-690): one without a job
             // was never started under the agent's claim, so it is never lined up here (the finisher settles it).
+            // One whose turn no longer holds the agent (a finisher died between settling the turn and the run) is failed
+            // and its hold let go there, under the agent row lock (Codex r3).
             if (summary.context?.shared === true) {
-              opsLog("warn", "queue.recovery_skipped_shared", { tenant, workspace: workspace.name, runId: summary.id });
+              const { settleLoneSharedRun } = await import("./shared-agent.ts");
+              const settled = await settleLoneSharedRun(tenant, workspace.name, summary.id).catch((err) => {
+                opsError("queue.recovery_shared_failed", err, { tenant, workspace: workspace.name, runId: summary.id });
+                return false;
+              });
+              if (settled) dropped.push(summary.id);
+              else opsLog("warn", "queue.recovery_skipped_shared", { tenant, workspace: workspace.name, runId: summary.id });
               continue;
             }
             const touched = runUpdatedMs(tenant, workspace.name, summary.id);
@@ -1506,6 +1514,8 @@ async function accountCapFor(tenant: string): Promise<number | null> {
 }
 
 const POLL_MS = 1000;
+/** How often the worker tries shared-agent turns that wait with nothing to start them (kickWaitingShared). */
+const SHARED_KICK_MS = Number(process.env.FOLDRUN_SHARED_KICK_MS) || 30_000;
 
 /**
  * The worker's hourly pass over every account.
@@ -2080,10 +2090,17 @@ export function startWorker() {
     WORKER_LEASE_STALE_MS,
   );
   undertaker.unref?.();
+  // Shared-agent turns refused for now (paused, wallet, plan) wait with no run whose end would start them; a top-up
+  // or a plan change happens in many places, so every pass tries a bounded few (Codex r3). Idempotent across workers.
+  const sharedKicker = setInterval(() => {
+    void import("./shared-agent.ts").then((m) => m.kickWaitingShared()).catch((err) => opsError("worker.shared_kick_failed", err));
+  }, SHARED_KICK_MS);
+  sharedKicker.unref?.();
   ticker.unref();
   stopTimers = () => {
     clearInterval(ticker);
     clearInterval(undertaker);
+    clearInterval(sharedKicker);
   };
   void tick().catch((err) => opsError("worker.tick_failed", err));
 

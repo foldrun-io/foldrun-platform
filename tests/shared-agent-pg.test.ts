@@ -90,6 +90,14 @@ if (!url) {
     const { db } = await import("../src/db.ts");
     return (await db()!.query(`SELECT run_id FROM queue WHERE run_id=$1`, [runId])).rows.length > 0;
   };
+  /** A shared run's record, queued, as a start writes it (no job). */
+  const queuedRecord = async (W: string, runId: string) => {
+    const { writeRun } = await import("../../foldrun-core/src/store.ts");
+    writeRun(T, W, {
+      id: runId, flow: "adhoc:coder", status: "queued", startedAt: new Date().toISOString(), finishedAt: null, context: { id: "shared", key: "k", shared: true },
+      steps: [{ agent: "coder", instruction: "x", group: 1, optional: false, status: "pending", events: [], result: null, costUsd: null }],
+    } as never);
+  };
   /** Holds the project's agent row locked on its own connection until `release` (as a finisher mid-write would). */
   const holdAgentRow = async (W: string) => {
     const { db } = await import("../src/db.ts");
@@ -191,6 +199,8 @@ if (!url) {
     const { reserveSharedTurn, SharedQueueFull, SHARED_WAITING_MAX, SHARED_WAITING_PER_PERSON } = await sa();
     const W = "caps";
     await reserveSharedTurn(T, W, { author: "ana", prompt: "running", runId: "c-0" });
+    // Its run made: a turn past admission no longer counts against the caps (one being admitted does, Codex r3).
+    await queuedRecord(W, "c-0");
     for (let i = 0; i < SHARED_WAITING_PER_PERSON; i++) assert.equal((await reserveSharedTurn(T, W, { author: "ben", prompt: `b${i}`, runId: `x${i}` })).queued, true);
     await assert.rejects(reserveSharedTurn(T, W, { author: "ben", prompt: "one too many", runId: "x9" }), (e: unknown) => e instanceof SharedQueueFull && e.scope === "person" && e.limit === 3);
     const people = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
@@ -718,11 +728,162 @@ if (!url) {
       assert.equal(held.busy, null, "nothing holds the agent");
       assert.deepEqual(held.waiting.map((w) => w.id), [b.turn.id], "Ben's turn still waits, first");
     } finally {
+      // Resuming tries the waiting turns itself: no run's end or read is needed (Codex r3).
       await setPaused(T, W, { resume: { by: "test" } });
     }
-    await finishSharedTurns(T, W, f);
     const s = await readSharedAgent(T, W);
-    assert.equal(s.busy?.turn, b.turn.id, "it starts once there is room");
+    assert.equal(s.busy?.turn, b.turn.id, "it starts once there is room, with no finish called by hand");
+    assert.ok(await jobOf(s.busy!.runId));
+  });
+
+  test("a sender demoted while the run's job waits for a worker, past the orphan time: the next finish deletes the job, fails the record and turn, lets the hold go; no worker can take it (Codex r3)", async () => {
+    const { reserveSharedTurn, startSharedRun, kickSharedAfterRun, readSharedAgent } = await sa();
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const { claimNextDb, releaseDb } = await import("../src/queue-db.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "demoted-backlog";
+    await people("ana", "ben");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "ana's", runId: `db-${T}` });
+    const out = await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "ana's", snapshot: null, revision: 0 });
+    assert.deepEqual(out, { ok: true });
+    assert.ok(await jobOf(a.turn.runId!), "its job waits for a worker");
+    await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${a.turn.runId}`, T, W, a.turn.runId]);
+    const b = await reserveSharedTurn(T, W, { author: "ben", prompt: "ben's", runId: "_" });
+    // Backed up past the orphan time, and Ana demoted meanwhile.
+    await db()!.query(`UPDATE shared_agents SET busy_since = now() - interval '11 minutes' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    await db()!.query(`UPDATE users SET role='viewer' WHERE id='ana'`);
+    try {
+      await kickSharedAfterRun(T, W);
+      assert.equal(await jobOf(a.turn.runId!), false, "her job is gone");
+      assert.equal(readRun(T, W, a.turn.runId!)?.status, "failed", "her run's record failed");
+      assert.equal(await holdOf(a.turn.runId!), 0, "nothing held for it");
+      const s = await readSharedAgent(T, W);
+      const t = s.turns.find((x) => x.id === a.turn.id)!;
+      assert.equal(t.status, "failed");
+      assert.match(t.note ?? "", /no longer an editor/);
+      assert.equal(s.busy?.turn, b.turn.id, "Ben's turn starts next");
+      // Capacity comes back: a worker takes every job there is, and hers is not one of them.
+      const took: string[] = [];
+      for (let job = await claimNextDb("test-worker"); job; job = await claimNextDb("test-worker")) {
+        took.push(job.runId);
+        await releaseDb(job.runId, "test-worker");
+      }
+      assert.ok(!took.includes(a.turn.runId!), "no worker runs it");
+    } finally {
+      await db()!.query(`UPDATE users SET role='editor' WHERE id='ana'`);
+    }
+  });
+
+  test("a stranded run's clean-up is one transaction: when part of it fails, the turn still holds the agent and nothing is half done (Codex r3)", async () => {
+    const { reserveSharedTurn, finishSharedTurns, readSharedAgent, SHARED_ORPHAN_MS } = await sa();
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "stranded-atomic";
+    const runId = `sa1-${T}`;
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId });
+    await queuedRecord(W, runId);
+    await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${runId}`, T, W, runId]);
+    await db()!.query(`UPDATE shared_agents SET busy_since = now() - interval '11 minutes' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    const real = (id: string) => { const r = readRun(T, W, id); return r ? { status: r.status, answer: null, stopped: false } : null; };
+    const f = { ...finisher(new Map(), new Set(["ana"])), run: real };
+    // The hold's release fails (as a process dying there would): nothing of the clean-up may stand.
+    await db()!.query(`CREATE OR REPLACE FUNCTION fol690_block() RETURNS trigger AS $$ BEGIN IF OLD.run_id = '${runId}' THEN RAISE EXCEPTION 'blocked'; END IF; RETURN OLD; END $$ LANGUAGE plpgsql`);
+    await db()!.query(`CREATE TRIGGER fol690_block BEFORE DELETE ON reservations FOR EACH ROW EXECUTE FUNCTION fol690_block()`);
+    try {
+      await finishSharedTurns(T, W, f, Date.now() + SHARED_ORPHAN_MS).catch(() => {});
+      const s = await readSharedAgent(T, W);
+      assert.equal(s.turns.find((x) => x.id === a.turn.id)!.status, "running", "the turn was not settled alone");
+      assert.equal(s.busy?.runId, runId, "it still holds the agent, so the next finish tries again");
+      assert.equal(readRun(T, W, runId)?.status, "queued");
+      assert.equal(await holdOf(runId), 1);
+    } finally {
+      await db()!.query(`DROP TRIGGER IF EXISTS fol690_block ON reservations`);
+    }
+    await finishSharedTurns(T, W, f, Date.now() + SHARED_ORPHAN_MS);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.turns.find((x) => x.id === a.turn.id)!.status, "failed");
+    assert.equal(readRun(T, W, runId)?.status, "failed");
+    assert.equal(await holdOf(runId), 0);
+  });
+
+  test("recovery settles a shared record left queued with no job and no turn holding it; one its turn still holds is left to the finisher (Codex r3)", async () => {
+    const { reserveSharedTurn } = await sa();
+    const { recoverQueue } = await import("../src/queue.ts");
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    const { db } = await import("../src/db.ts");
+    const W = "lone-record";
+    await coderProject(W);
+    const lone = `lone-${T}`;
+    await queuedRecord(W, lone);
+    await db()!.query(`INSERT INTO reservations (id, tenant, workspace, flow, run_id, usd) VALUES ($1, $2, $3, 'adhoc:coder', $4, 1)`, [`rsv-${lone}`, T, W, lone]);
+    const held = await reserveSharedTurn(T, W, { author: "ana", prompt: "p", runId: `held-${T}` });
+    await queuedRecord(W, held.turn.runId!);
+    // Recovery waits for a record to sit still; make both old enough.
+    await db()!.query(`UPDATE run_records SET updated_at = now() - interval '1 hour' WHERE tenant=$1 AND workspace=$2`, [T, W]);
+    await recoverQueue();
+    assert.equal(readRun(T, W, lone)?.status, "failed", "the lone record failed");
+    assert.equal(await holdOf(lone), 0, "its hold let go");
+    assert.equal(await jobOf(lone), false, "never lined up");
+    assert.equal(readRun(T, W, held.turn.runId!)?.status, "queued", "the held one is the finisher's");
+    assert.equal(await jobOf(held.turn.runId!), false);
+  });
+
+  test("a turn being admitted counts against both caps, so its return after a refusal never takes the line past them (Codex r3)", async () => {
+    const { reserveSharedTurn, startSharedRun, readSharedAgent, SharedQueueFull, SHARED_WAITING_MAX, SHARED_WAITING_PER_PERSON } = await sa();
+    const { setPaused } = await import("../src/admin.ts");
+    const W = "caps-admit";
+    await people("ana", "ben");
+    await coderProject(W);
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "first", runId: `ca-${T}` });
+    // While Ana's turn is being admitted, others fill the line: her place is kept for her.
+    let ana = 0;
+    for (let i = 0; i < SHARED_WAITING_PER_PERSON; i++) {
+      try {
+        await reserveSharedTurn(T, W, { author: "ana", prompt: `a${i}`, runId: "_" });
+        ana++;
+      } catch (e) {
+        assert.ok(e instanceof SharedQueueFull && e.scope === "person");
+      }
+    }
+    assert.equal(ana, SHARED_WAITING_PER_PERSON - 1, "her running turn counts as one of her three");
+    let all = ana;
+    for (let i = 0; all < SHARED_WAITING_MAX + 2; i++) {
+      try {
+        await reserveSharedTurn(T, W, { author: `p${i}`, prompt: "w", runId: "_" });
+        all++;
+      } catch (e) {
+        assert.ok(e instanceof SharedQueueFull && e.scope === "project");
+        break;
+      }
+    }
+    assert.equal(all, SHARED_WAITING_MAX - 1, "the turn being admitted holds the tenth place");
+    await setPaused(T, W, { pause: { by: "test" } });
+    try {
+      const out = await startSharedRun(T, W, { turn: a.turn.id, runId: a.turn.runId!, author: "ana", authorName: "ana@example.com", prompt: "first", snapshot: null, revision: 0 });
+      assert.equal(out.ok ? "ok" : out.code, "deferred");
+      const s = await readSharedAgent(T, W);
+      assert.equal(s.waiting.length, SHARED_WAITING_MAX, "back in line, and the line within its cap");
+      assert.equal(s.waiting.filter((w) => w.author === "ana").length, SHARED_WAITING_PER_PERSON);
+      assert.equal(s.waiting[0]!.id, a.turn.id, "first: it was there first");
+    } finally {
+      await setPaused(T, W, { resume: { by: "test" } });
+    }
+  });
+
+  test("a turn refused for now starts from the worker's periodic pass once admission reopens, with no finish called by hand (Codex r3)", async () => {
+    const { reserveSharedTurn, holdBackSharedTurn, kickWaitingShared, readSharedAgent } = await sa();
+    const W = "kick-waiting";
+    await people("ana");
+    await coderProject(W);
+    // A turn put back to waiting by a refusal: no run, nothing holds the agent.
+    const a = await reserveSharedTurn(T, W, { author: "ana", prompt: "later", runId: `kw-${T}` });
+    await holdBackSharedTurn(T, W, a.turn.id, a.turn.runId!);
+    assert.equal((await readSharedAgent(T, W)).busy, null);
+    // A top-up or a plan change touches nothing here; the worker's pass finds the project and starts it.
+    assert.ok((await kickWaitingShared({ tenant: T })) >= 1);
+    const s = await readSharedAgent(T, W);
+    assert.equal(s.busy?.turn, a.turn.id);
     assert.ok(await jobOf(s.busy!.runId));
   });
 
