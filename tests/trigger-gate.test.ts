@@ -739,3 +739,38 @@ test("an older delivery folded in late never shortens the burst's deadline or re
     w.done();
   }
 });
+
+// Codex on FOL-686: triggers.json read as {} on any error, so a passing EIO
+// under the burst's lock read as "not ours any more" and the burst was let go.
+test("a triggers.json that could not be read keeps the burst for the next tick, never drops it (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  const real = fs.readFileSync;
+  try {
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    const { sealBurst } = await import("../src/flow-state.ts");
+    const [live] = await dueDebounced(t0 + 2 * 60_000);
+    assert.ok(await sealBurst("acme", "desk", "orders", live.pending, t0 + 2 * 60_000));
+    const [b] = await dueDebounced(t0 + 2 * 60_000);
+    assert.equal(b.firing, true);
+    // The next read of triggers.json fails once, as a disk that hiccups does.
+    let failed = 0;
+    (fs as { readFileSync: unknown }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (!failed && typeof p === "string" && p.endsWith("triggers.json")) {
+        failed++;
+        throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      }
+      return (real as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    await assert.rejects(fireBurst(b, async () => assert.fail("nothing is made on a read that failed"), t0 + 2 * 60_000));
+    assert.equal(failed, 1);
+    (fs as { readFileSync: unknown }).readFileSync = real;
+    assert.equal((await dueDebounced(t0 + 2 * 60_000)).length, 1, "still held");
+    assert.deepEqual(await fireDue(t0 + 2 * 60_000), ["made"]);
+    assert.equal(runsOf(f), 1);
+  } finally {
+    (fs as { readFileSync: unknown }).readFileSync = real;
+    w.done();
+  }
+});

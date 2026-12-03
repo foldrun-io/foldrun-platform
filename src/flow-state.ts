@@ -168,12 +168,19 @@ export interface TriggerFile {
 
 const triggerFile = () => path.join(dataRoot(), "triggers.json");
 
+/** The file as stored; none yet is empty. Any other failure (an EIO, a file
+ *  that does not parse) throws: read as empty, a passing error let a burst
+ *  go as "not there any more", and the next write would have stored the
+ *  empty read over everything (FOL-729). */
 export function readTriggerFile(): TriggerFile {
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(triggerFile(), "utf8")) as TriggerFile;
-  } catch {
-    return {};
+    text = fs.readFileSync(triggerFile(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return {};
+    throw err;
   }
+  return JSON.parse(text) as TriggerFile;
 }
 
 export function writeTriggerFile(state: TriggerFile): void {
