@@ -76,6 +76,12 @@ export interface H2Deps<L extends H2Lease> {
  *  forbids (RFC 9113 §8.2.2). `te` is re-added as gRPC needs it. */
 const H2_HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host", "http2-settings", "proxy-authorization"]);
 
+/** A grpc-status as gRPC reads it: decimal digits only. */
+function statusOf(raw: unknown): number | null {
+  const t = String(raw ?? "").trim();
+  return /^\d{1,2}$/.test(t) ? Number(t) : null;
+}
+
 /** gRPC's status codes this door answers with itself. */
 const GRPC = { UNAVAILABLE: 14, PERMISSION_DENIED: 7, UNAUTHENTICATED: 16, INTERNAL: 13, FAILED_PRECONDITION: 9, UNIMPLEMENTED: 12 } as const;
 
@@ -253,6 +259,10 @@ export async function relayH2Stream<L extends H2Lease>(
   session.off("error", onSetupError);
   let httpStatus = 0;
   let grpcStatus: number | null = null;
+  // The status in the first headers: the call's only when no data follows
+  // (a trailers-only answer, as the client reads it).
+  let headerStatus: { code: number | null; message: unknown } | null = null;
+  let sawData = false;
   let trailers: http2.OutgoingHttpHeaders | null = null;
   let finished = false;
   let idle: NodeJS.Timeout | undefined;
@@ -293,19 +303,28 @@ export async function relayH2Stream<L extends H2Lease>(
   up.on("response", (h, flags) => {
     quiet();
     httpStatus = Number(h[":status"] ?? 0);
-    if (h["grpc-status"] !== undefined) grpcStatus = Number(h["grpc-status"]);
     const endsHere = (flags & http2.constants.NGHTTP2_FLAG_END_STREAM) !== 0;
+    if (h["grpc-status"] !== undefined) {
+      headerStatus = { code: statusOf(h["grpc-status"]), message: h["grpc-message"] };
+      if (endsHere) grpcStatus = headerStatus.code;
+    }
     if (stream.destroyed || stream.closed) return;
     stream.respond({ ":status": httpStatus || 502, ...relayable(h) }, endsHere ? { endStream: true } : { waitForTrailers: true });
     if (endsHere) done();
   });
   up.on("trailers", (h) => {
-    if (h["grpc-status"] !== undefined) grpcStatus = Number(h["grpc-status"]);
+    if (h["grpc-status"] !== undefined) grpcStatus = statusOf(h["grpc-status"]);
     trailers = relayable(h);
   });
   stream.on("wantTrailers", () => {
+    // No trailers: a header status with no data after it stands (as the
+    // client reads it); otherwise the server ended without a status.
+    if (!trailers && !sawData && headerStatus?.code != null) grpcStatus = headerStatus.code;
+    const last = trailers ?? (!sawData && headerStatus?.code != null
+      ? { "grpc-status": String(headerStatus.code), ...(headerStatus.message !== undefined ? { "grpc-message": String(headerStatus.message) } : {}) }
+      : { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
     try {
-      stream.sendTrailers(trailers ?? { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
+      stream.sendTrailers(last);
     } catch {
       stream.destroy();
     }
@@ -313,6 +332,7 @@ export async function relayH2Stream<L extends H2Lease>(
   // Both ways with back-pressure: neither side's bytes pile up here.
   up.on("data", (chunk: Buffer) => {
     quiet();
+    if (chunk.length) sawData = true;
     if (!stream.write(chunk)) {
       up.pause();
       stream.once("drain", () => up.resume());
@@ -381,6 +401,33 @@ export function offeredAlpn(buf: Buffer): string[] | null {
 export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 10_000): Promise<string[] | null> {
   return new Promise((resolve) => {
     let buf = Buffer.alloc(0);
+    // A ClientHello may span several handshake records: their fragments are
+    // joined (bounded) and read as one record.
+    const MAX_HELLO = 64 * 1024;
+    const whole = (): Buffer | null | "more" => {
+      const frags: Buffer[] = [];
+      let i = 0;
+      let need = -1;
+      let have = 0;
+      while (i + 5 <= buf.length) {
+        if (buf[i] !== 0x16) return null;
+        const len = buf.readUInt16BE(i + 3);
+        if (i + 5 + len > buf.length) return "more";
+        const frag = buf.subarray(i + 5, i + 5 + len);
+        frags.push(frag);
+        have += frag.length;
+        i += 5 + len;
+        if (need < 0 && have >= 4) need = 4 + Buffer.concat(frags).readUIntBE(1, 3);
+        if (need >= 0 && have >= need) {
+          const body = Buffer.concat(frags).subarray(0, need);
+          if (body.length > 0xffff) return null;
+          const head = Buffer.from([0x16, buf[1]!, buf[2]!, 0, 0]);
+          head.writeUInt16BE(body.length, 3);
+          return Buffer.concat([head, body]);
+        }
+      }
+      return "more";
+    };
     const finish = (v: string[] | null) => {
       clearTimeout(timer);
       socket.off("data", onData);
@@ -391,12 +438,12 @@ export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 1
     };
     const onData = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
-      if (buf.length >= 5 && buf[0] === 0x16) {
-        const need = 5 + buf.readUInt16BE(3);
-        if (buf.length >= need) return finish(offeredAlpn(buf));
-        if (need > 16 * 1024 + 5) return finish(null);
-      } else if (buf[0] !== 0x16) return finish(null);
-      // A TLS record whose five-byte header has not all come yet: wait for it.
+      if (buf[0] !== 0x16) return finish(null);
+      if (buf.length > MAX_HELLO) return finish(null);
+      // Wait for every record of the ClientHello (a split header too).
+      const got = whole();
+      if (got === "more") return;
+      return finish(got ? offeredAlpn(got) : null);
     };
     const onEnd = () => finish(null);
     const timer = setTimeout(() => finish(null), timeoutMs);

@@ -325,3 +325,20 @@ test("a ClientHello whose record header arrives split is still read (Codex r2)",
   c.destroy();
   srv.close();
 });
+
+test("a ClientHello spread over two TLS records is read whole (Codex r3)", async () => {
+  const hello = await clientHello(["h2"]);
+  const body = hello.subarray(5, 5 + hello.readUInt16BE(3));
+  const rec = (b: Buffer) => Buffer.concat([Buffer.from([0x16, hello[1]!, hello[2]!, b.length >> 8, b.length & 0xff]), b]);
+  const two = Buffer.concat([rec(body.subarray(0, 20)), rec(body.subarray(20))]);
+  const srv = net.createServer();
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const peeked = new Promise<string[] | null>((resolve) => srv.once("connection", (s) => void peekClientHello(s, 2000).then((v) => { resolve(v); s.destroy(); })));
+  const c = net.connect((srv.address() as net.AddressInfo).port, "127.0.0.1");
+  c.on("error", () => undefined);
+  await new Promise<void>((r) => c.once("connect", () => r()));
+  c.write(two);
+  assert.deepEqual(await peeked, ["h2"]);
+  c.destroy();
+  srv.close();
+});
