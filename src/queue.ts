@@ -589,7 +589,7 @@ export async function enqueueFlowRun(
     try {
       landed = databaseEnabled() ? await jobExistsDb(run.id) : fileJobExists(run.id);
     } catch {
-      throw err;
+      throw leftRun(err, run.id);
     }
     // No job is not enough: a worker that took the job and finished (or
     // parked) the run has let its row go too. Only a run no worker has
@@ -601,7 +601,7 @@ export async function enqueueFlowRun(
       await undoAdmitted(tenant, workspace, run.id);
       throw err;
     }
-    if (!landed) throw err;
+    if (!landed) throw leftRun(err, run.id);
   }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
@@ -609,6 +609,28 @@ export async function enqueueFlowRun(
   // and a lost note only lets the next trigger come sooner.
   await noteRunStarted(tenant, workspace, flowName).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
   return run;
+}
+
+/**
+ * A failed start that left its run record (FOL-729): the boot reconciler lines
+ * it up, so whoever holds the start's Idempotency-Key binds it to this run
+ * instead of handing it back — a retry would start a second run.
+ */
+function leftRun(err: unknown, runId: string): unknown {
+  if (err && typeof err === "object") {
+    try {
+      Object.defineProperty(err, "runLeft", { value: runId, configurable: true, enumerable: false });
+    } catch {
+      /* a frozen error: the key is handed back as before */
+    }
+  }
+  return err;
+}
+
+/** The run a failed start left behind for the reconciler, if any (FOL-729). */
+export function runLeftBy(err: unknown): string | undefined {
+  const v = err && typeof err === "object" ? (err as { runLeft?: unknown }).runLeft : undefined;
+  return typeof v === "string" && v ? v : undefined;
 }
 
 /**
