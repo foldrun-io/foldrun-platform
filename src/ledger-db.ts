@@ -21,6 +21,7 @@ import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { orm, tx, type Db } from "./db.ts";
+import { billing } from "./billing.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
@@ -109,7 +110,10 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
   // A line from history goes in as it was written: a grant from before the
   // two pots carries no bucket, and that absence is what makes the charges
   // under it replay by the old rule (foldrun-admin credits.ts creditBuckets).
-  if (!asWritten) stampBucket(entry);
+  if (!asWritten) {
+    stampBucket(entry);
+    billing().landing?.(tenant, entry);
+  }
   const rows = await q
     .insert(ledger)
     .values({

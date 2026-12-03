@@ -508,6 +508,10 @@ export interface Billing {
    *  `tail.pots` is the snapshot after the last line, or null when the book
    *  must be replayed (`tail.book()`). Absent: lines carry no pots. */
   drawLines?(tenant: string, lines: import("./ledger.ts").LedgerEntry[], tail: import("./ledger.ts").LedgerTail): Promise<void> | void;
+  /** Called for every line as it goes into the database, under the
+   *  account's ledger lock, whatever path wrote it: the hosted build dates
+   *  money coming into the wallet at the moment it lands (FOL-713). */
+  landing?(tenant: string, entry: import("./ledger.ts").LedgerEntry): void;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
