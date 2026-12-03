@@ -664,6 +664,13 @@ export interface Billing {
    *  a plan's renewal. What was done, for the record; throws when it could
    *  not be done (the close itself still stands). */
   accountClosing(tenant: string, by: string): Promise<{ subscription?: string; outcome: string }>;
+  /** The account is about to be deleted, before anything of it is
+   *  destroyed: whatever would bill it again stops — its plan ends now, no
+   *  renewal, no card charge, nothing new written to its wallet (FOL-582).
+   *  Returns what was done, for the record; throws when it could not be
+   *  done, and the delete stops there (it can be run again). Absent:
+   *  nothing bills an account here. */
+  accountDeleting?(tenant: string): Promise<string | null>;
   /** The account is being deleted: erase what billing keeps that names a
    *  person. The ledger stays (tenant-delete.ts says why). */
   accountDeleted(tenant: string): Promise<void>;
