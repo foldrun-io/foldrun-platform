@@ -995,7 +995,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
   });
 }
 
-export function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
+export function kc(args: string[], input?: string, timeoutMs?: number, opts: { stdoutOnly?: boolean } = {}): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -1006,7 +1006,9 @@ export function kc(args: string[], input?: string, timeoutMs?: number): Promise<
         }, timeoutMs)
       : null;
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
-    child.stderr.on("data", (c: Buffer) => (out += c.toString()));
+    // A log read counts lines as the stream does, stdout alone: a kubectl warning on stderr would shift them (Codex r1).
+    if (!opts.stdoutOnly) child.stderr.on("data", (c: Buffer) => (out += c.toString()));
+    else child.stderr.resume(); // drained, never read: a full pipe must not block kubectl (Codex r2)
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       resolve({ status: null, out: String(err) });
@@ -2331,21 +2333,30 @@ async function runStepInK8sOnce(
        *  loses one. */
       // What the step declared: a tool line's display names one of these or is dropped (FOL-608).
       const displayDeclared = displayDeclaredOf(args.input);
+      // The last log line applied (1-based), across the stream, its re-attaches and every re-read.
+      let handled = resuming ? resuming.consumed : 0;
       const handle = (raw: string, index: number): boolean => {
         if (detaching) return true;
+        // Each line once, by its place in the log: the stream, a recovery re-read and the exit watcher's re-read
+        // can each reach the same line (FOL-708).
+        // A line at or before the checkpoint is not applied again, except the terminal one: a driver that died
+        // after checkpointing the done line but before settling must still settle on it here (Codex r1).
+        const replay = index <= handled;
+        if (!replay) handled = index;
         // A start-up mark from the shim or the driver: on the record's
         // phases, never the step's output (and not its first output).
         const marked = parseDriverMark(raw);
         if (marked) {
-          if (!resuming) phases[marked.name] ??= Math.max(0, marked.at - begin);
+          if (!resuming && !replay) phases[marked.name] ??= Math.max(0, marked.at - begin);
           return false;
         }
         const parsed = parseDriverLine(raw, displayDeclared);
         // kubectl logs carries stderr too: lines that are not the protocol's
         // JSON. A crash's reason is read from the whole log (checkExited).
         if (!parsed) return false;
+        if (replay && parsed.e === "event") return false;
         firstOutputAt ??= Date.now();
-        args.checkpoint?.(name, index);
+        if (!replay) args.checkpoint?.(name, index);
         if (parsed.e === "event") {
           // The pairing fields and a person-in-the-loop event (operator.ts)
           // ride along, as they do on the container path.
@@ -2357,14 +2368,15 @@ async function runStepInK8sOnce(
         return true;
       };
 
-      // `skip` is how many lines an earlier attach already handled: a re-read
-      // starts at the beginning of the log, and replaying events would print
-      // a step's output twice.
-      const attach = (skip: number) => {
+      // A re-attach starts at the beginning of the log; handle() keeps the lines
+      // already applied from printing a step's output twice (FOL-708). `_skip`
+      // stays for the callers' sake and is no longer read.
+      const attach = (_skip: number) => {
         let buffer = "";
         let seen = 0;
+        // stderr is kubectl's own talk, never the log: discarded, so a full pipe can never stall the stream (Codex r3).
         const c = spawn(kubectl(), ["logs", "-f", name, "-n", ns], {
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: ["ignore", "pipe", "ignore"],
         });
         child = c;
         streams.add(c);
@@ -2377,7 +2389,8 @@ async function runStepInK8sOnce(
             const raw = buffer.slice(0, nl);
             buffer = buffer.slice(nl + 1);
             seen += 1;
-            if (seen <= skip) continue;
+            // Every line goes to handle(), which applies each one once: a line before `skip` is a replay, and a
+            // replayed done line must still settle a resumed step whose pod has already ended (Codex r2).
             if (handle(raw, seen)) return;
           }
         });
@@ -2398,7 +2411,7 @@ async function runStepInK8sOnce(
       const recover = async (consumed: number) => {
         if (settled || detaching) return;
         let seen = consumed;
-        const full = await kc(["logs", name, "-n", ns]);
+        const full = await kc(["logs", name, "-n", ns], undefined, undefined, { stdoutOnly: true });
         if (settled) return;
         if (full.status === 0) {
           const lines = full.out.split("\n");
@@ -2409,7 +2422,8 @@ async function runStepInK8sOnce(
           // `done` line. The step then hung until the shim gave up, was
           // marked failed, and its copy-out hit a terminated pod.
           if (lines.length && lines[lines.length - 1] === "") lines.pop();
-          for (let i = seen; i < lines.length; i += 1) {
+          // From the start: handle() skips what was applied, and a done line already checkpointed still settles.
+          for (let i = 0; i < lines.length; i += 1) {
             if (handle(lines[i], i + 1)) return;
           }
           seen = Math.max(seen, lines.length);
@@ -2480,16 +2494,20 @@ async function runStepInK8sOnce(
         if (settled || code.status !== 0 || !/^\d+/.test(code.out.trim())) return;
         exitSeenAt ??= Date.now();
         if (!now && Date.now() - exitSeenAt < exitGraceMs()) return;
-        const full = await kc(["logs", name, "-n", ns], undefined, 120_000);
+        const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
         if (settled) return;
         // The re-read failing (an API server blip) is not the driver saying
         // nothing: try again next tick. The stream's own recovery, the
         // backstop and the shim's hold still bound how long that can go on.
         if (full.status !== 0) return;
-        const found = doneInLog(full.out);
-        if (found) {
+        if (doneInLog(full.out)) {
           args.emit("info", "the done line arrived only in a full re-read of the log — the stream had missed it");
-          finish(found);
+          // Every line the stream missed, in order, up to the done line: a command step's exit line among them,
+          // which is what says the command passed (FOL-708). Lines already applied are skipped by their place.
+          const lines = full.out.split("\n");
+          if (lines.length && lines[lines.length - 1] === "") lines.pop();
+          for (let i = 0; i < lines.length; i += 1) if (handle(lines[i]!, i + 1) || settled) return;
+          // Not reached: the done line is in the log, so handle() finished on it.
           return;
         }
         // The driver keeps its outcome in the job folder too (FOL-374): a done
@@ -2498,6 +2516,11 @@ async function runStepInK8sOnce(
         // file alone, with no done line started, is not taken as an outcome.
         let keptWhy: string | undefined;
         if (doneLineStarted(full.out)) {
+          // The lines the stream missed, before the kept outcome is taken: a command step's exit line among them
+          // says whether the command passed (FOL-708, Codex final review). The cut done line itself parses as nothing.
+          const lines = full.out.split("\n");
+          if (lines.length && lines[lines.length - 1] === "") lines.pop();
+          for (let i = 0; i < lines.length; i += 1) if (handle(lines[i]!, i + 1) || settled) return;
           let kept = await readKeptOutcome(ns, name);
           if (settled) return;
           // A forced check (recovery's last word) has no next tick: it spends
