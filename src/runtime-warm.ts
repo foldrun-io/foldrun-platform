@@ -418,7 +418,10 @@ export function warmLimits(disk?: string) {
 async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promise<{ log: string[]; error: string | null }> {
   // A warm pod is billed to the account and no door admitted it: an account
   // whose doors are held (FOL-713 B3, a switched account) builds nothing.
-  if ((await entitlementOf(tenant)).kind === "held") return { log: [], error: "not warmed: new paid work waits on this account" };
+  // Unreadable too: a billing read that failed never starts a billed pod
+  // (Codex on B3a, round 2); warming is best-effort and tries again later.
+  const ent = (await entitlementOf(tenant)).kind;
+  if (ent === "held" || ent === "unreadable") return { log: [], error: "not warmed: new paid work waits on this account" };
   // Slim when there is one: warming never browses, and it is the image most
   // steps that use this runtime will run on anyway.
   const { image } = runnerImageFor([], {});

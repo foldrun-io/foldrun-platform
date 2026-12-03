@@ -251,6 +251,17 @@ export interface FundsHold {
  *  charges nothing). `unreadable` is not `none`: the billing state could not
  *  be read just now, and the work waits rather than being refused as
  *  unsubscribed or let through as paid. */
+/** One hold's funding as a door sees it (FOL-713 B3). */
+export interface HoldFunding {
+  hold: string;
+  gen: number;
+  planPart: number;
+  boughtPart: number;
+  boughtOnly: boolean;
+  state: "open" | "closed" | "landed" | "void";
+  billableUsd: number | null;
+}
+
 export type Entitlement =
   | { kind: "exempt"; reason: "self-hosted" | "platform" | "operator" }
   | {
@@ -511,6 +522,20 @@ export interface Billing {
    *  `tail.pots` is the snapshot after the last line, or null when the book
    *  must be replayed (`tail.book()`). Absent: lines carry no pots. */
   drawLines?(tenant: string, lines: import("./ledger.ts").LedgerEntry[], tail: import("./ledger.ts").LedgerTail): Promise<void> | void;
+  /** FOL-713 B3: how a switched account's hold is funded, each on the
+   *  door's own transaction `t` under the account's ledger lock (lock
+   *  order: the account's admission locks, then the ledger). `fundHold`
+   *  admits (plan first while live; bought only when `boughtMayPay` and up
+   *  to what is free) or refuses; `resizeHold` puts a metered cost in place
+   *  of the estimate; `closeHold` freezes what the customer is charged and
+   *  its split; `voidHold` ends a hold that charged nothing; `landHolds`
+   *  writes their one keyed line with exactly that split. Absent: the
+   *  edition keeps no pot. */
+  fundHold?(t: Db, tenant: string, hold: string, amount: number, o: { boughtOnly?: boolean; boughtMayPay: boolean }): Promise<{ funding: HoldFunding } | { refused: "plan" | "bought" }>;
+  resizeHold?(t: Db, tenant: string, hold: string, amount: number): Promise<HoldFunding | null>;
+  closeHold?(t: Db, tenant: string, hold: string, billableUsd: number): Promise<HoldFunding | null>;
+  voidHold?(t: Db, tenant: string, hold: string): Promise<HoldFunding | null>;
+  landHolds?(t: Db, tenant: string, holds: readonly string[], line: import("./ledger.ts").LedgerEntry): Promise<import("./ledger.ts").LedgerEntry[] | null>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
