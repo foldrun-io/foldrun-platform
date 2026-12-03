@@ -15,7 +15,7 @@
 // behind a script an operator runs on purpose, with the account named twice.
 
 import { deleteTenantMediaReads } from "./media-reads.ts";
-import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -124,6 +124,13 @@ export async function deleteTenant(
     const seg = accountSegment(tenant);
     if (seg) await deleteAccountCodePods(seg).catch((err) => opsError("tenant_delete.code_pods_failed", err, { tenant }));
   }
+
+  // Its plan ends before anything else goes (FOL-582): no renewal, no card
+  // charge, no accrual for an account being deleted. No catch: if billing
+  // cannot do it (or a card charge for it still waits for Stripe's answer),
+  // the delete stops here before any of its data goes, and is run again.
+  const plan = await billing().accountDeleting?.(tenant);
+  if (plan) opsLog("info", "tenant_delete.plan_ended", { tenant });
 
   // The folders it sent for agents to work on (snapshots.ts): outside its
   // `t/` prefix and not sealed with its key, so removed by name — and FIRST,
@@ -315,6 +322,13 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     await dropTenantRevisions(tenant);
   } catch (err) {
     opsError("tenant_delete.journal_failed", err, { tenant });
+  }
+  // And its plan once more (FOL-582): a grant that checked the account while
+  // its folder still existed may have written a live plan since the first.
+  try {
+    if (await billing().accountDeleting?.(tenant)) opsLog("info", "tenant_delete.plan_ended", { tenant });
+  } catch (err) {
+    opsError("tenant_delete.billing_failed", err, { tenant });
   }
   // Without a database, last: its keys, people and OAuth codes and tokens (see above).
   if (!databaseEnabled()) Object.assign(report, sweepPeopleFiles(tenant));
