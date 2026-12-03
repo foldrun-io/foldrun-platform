@@ -4810,7 +4810,11 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   // ends here, so each request inside goes upstream to this tunnel's host
   // alone, whatever name the client put in its Host header or SNI (a shared
   // ingress routes by those: a sibling's preview stays out of reach).
-  if (grantedHost(lease.grant, target.host) || lease.grant.runAllow) {
+  // A test run's tunnel too (Codex, 3 Dec 2026): piped unread, a POST inside
+  // it would reach the site with no test rule seen. Read, each request meets
+  // testModeVerdict in forward(); a client that cannot speak TLS to the
+  // proxy (no egress CA, a pinned certificate, not TLS at all) fails closed.
+  if (grantedHost(lease.grant, target.host) || lease.grant.runAllow || lease.test === true) {
     // A bound site: TLS ends here, so its requests can be filled.
     let leaf: { cert: string; key: string };
     try {

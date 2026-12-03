@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import tls from "node:tls";
+import crypto from "node:crypto";
 import { egressHooks, interceptedTarget, leaseOpensAt, runHostsRefusal, startEgressProxy, stopEgressProxy } from "../src/egress-proxy.ts";
 import { leafFor } from "../src/egress-ca.ts";
 import { mediaUrlIn } from "../src/model-gateway.ts";
@@ -276,6 +277,60 @@ test("a held run's model call on its own key hands the provider no URL either (C
       const inline = await send(JSON.stringify({ messages: [{ role: "user", content: "hi" }] }));
       assert.match(inline, /^HTTP\/1\.1 200/);
       assert.equal(seen.length, 1);
+      await lease.release();
+    });
+  } finally {
+    upstream.close();
+  }
+});
+
+// A test run's tunnel (Codex, 3 Dec 2026): piped unread, a write inside it
+// reached the site with no test rule seen. It is read now, like a bound site.
+test("a test lease's tunnel is read: a POST inside is refused before the site hears it, a GET passes", async () => {
+  const seen: { method?: string; url?: string }[] = [];
+  const own = leafFor("localhost");
+  const upstream = (await import("node:https")).createServer({ cert: own.cert, key: own.key }, (req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as net.AddressInfo).port;
+  try {
+    await withProxy(async (port) => {
+      // No secret, open network: before, an unread tunnel.
+      const grant: EgressGrant = { secrets: {}, network: { level: "open", hosts: [] } };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-test-tunnel", grant, test: true }))!;
+      const post = await connect(port, `localhost:${upPort}`, tokenOf(lease.proxy!));
+      assert.equal(post.status, 200);
+      const refused = await inside(post.socket, lease.ca!, "localhost", "POST /send HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"to\":\"a@b\"}\n");
+      assert.match(refused, /^HTTP\/1\.1 403/);
+      assert.equal(seen.length, 0, "the site never heard the write");
+      const get = await connect(port, `localhost:${upPort}`, tokenOf(lease.proxy!));
+      const read = await inside(get.socket, lease.ca!, "localhost", "GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      assert.match(read, /^HTTP\/1\.1 200/);
+      assert.deepEqual(seen, [{ method: "GET", url: "/page" }]);
+      await lease.release();
+    });
+  } finally {
+    upstream.close();
+  }
+});
+
+test("a live lease's tunnel to an unbound host stays unread", async () => {
+  const own = leafFor("localhost");
+  const upstream = (await import("node:https")).createServer({ cert: own.cert, key: own.key }, (_req, res) => res.writeHead(200).end("ok"));
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as net.AddressInfo).port;
+  try {
+    await withProxy(async (port) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-live-tunnel", grant: { secrets: {}, network: { level: "open", hosts: [] } } }))!;
+      const t = await connect(port, `localhost:${upPort}`, tokenOf(lease.proxy!));
+      assert.equal(t.status, 200);
+      // The site's own certificate comes through, not the proxy's leaf.
+      const secure = tls.connect({ socket: t.socket, servername: "localhost", rejectUnauthorized: false });
+      await new Promise<void>((r, j) => { secure.once("secureConnect", () => r()); secure.once("error", j); });
+      assert.equal(secure.getPeerCertificate().fingerprint256, new crypto.X509Certificate(own.cert).fingerprint256);
+      secure.destroy();
       await lease.release();
     });
   } finally {
