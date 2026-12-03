@@ -151,7 +151,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
       key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
-      draw: ledger.draw, pots: ledger.pots, id: ledger.id,
+      draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt,
     })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))
