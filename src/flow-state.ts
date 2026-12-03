@@ -336,3 +336,102 @@ export async function deleteFlowState(tenant: string): Promise<number> {
   if (!databaseEnabled()) return 0;
   return (await ormRequired().delete(flowState).where(eq(flowState.tenant, tenant)).returning({ flow: flowState.flow })).length;
 }
+
+/** The most delivery ids one burst carries (Pending.keys). */
+export const BURST_KEYS_MAX = 1000;
+
+/**
+ * Fold one event into a flow's burst, in one atomic step (FOL-686, Codex r9):
+ * the count goes up from what is stored now, not from a read taken earlier,
+ * so two events at once are both counted and neither key is lost. Answers
+ * whether `key` is held in the burst (false: the burst was full).
+ */
+export async function mergeBurst(
+  tenant: string,
+  workspace: string,
+  flow: string,
+  next: { firesAt: number; body: string; tag: string; key?: string },
+): Promise<{ held: boolean; pending: Pending }> {
+  if (!databaseEnabled()) {
+    // One process, synchronous: nothing else runs between the read and the write.
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    const prev = f.pending?.[k];
+    const keys = [...(prev?.keys ?? [])];
+    const held = !next.key || keys.includes(next.key) || (keys.length < BURST_KEYS_MAX && keys.push(next.key) > 0);
+    const pending: Pending = { firesAt: next.firesAt, body: next.body, tag: next.tag, count: (prev?.count ?? 0) + 1, ...(keys.length ? { keys } : {}) };
+    f.pending ??= {};
+    f.pending[k] = pending;
+    writeTriggerFile(f);
+    return { held, pending };
+  }
+  const key = next.key ?? null;
+  const r = await ormRequired().execute<{ pending: Pending }>(sql`
+    INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
+    VALUES (${tenant}, ${workspace}, ${flow},
+      jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1,
+        'keys', CASE WHEN ${key}::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(${key}::text) END),
+      now())
+    ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
+      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+        'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1,
+        'keys', CASE
+          WHEN ${key}::text IS NULL
+            OR COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text
+            OR jsonb_array_length(COALESCE(flow_state.pending->'keys', '[]'::jsonb)) >= ${BURST_KEYS_MAX}
+          THEN COALESCE(flow_state.pending->'keys', '[]'::jsonb)
+          ELSE COALESCE(flow_state.pending->'keys', '[]'::jsonb) || jsonb_build_array(${key}::text) END),
+      updated_at = now()
+    RETURNING pending`);
+  const pending = r.rows[0].pending;
+  return { held: !key || (pending.keys ?? []).includes(key), pending };
+}
+
+/**
+ * Take exactly this burst, if it is still the one stored: cleared and the
+ * throttle's window started, in one compare-and-set. A burst that grew since
+ * it was read is left for a later tick, its new deadline and body intact.
+ */
+export async function takeBurst(tenant: string, workspace: string, flow: string, expected: Pending, now: number): Promise<boolean> {
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    if (JSON.stringify(f.pending?.[k]) !== JSON.stringify(expected)) return false;
+    delete f.pending![k];
+    f.lastRun ??= {};
+    f.lastRun[k] = now;
+    writeTriggerFile(f);
+    return true;
+  }
+  const r = await ormRequired().execute(sql`
+    UPDATE flow_state SET pending = NULL, last_run_at = ${new Date(now)}, updated_at = now()
+    WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} AND pending = ${JSON.stringify(expected)}::jsonb
+    RETURNING flow`);
+  return r.rows.length > 0;
+}
+
+/** Set only these of a flow's gate fields (null clears one), leaving its
+ *  burst as stored: a write of the whole cursor from an earlier read would
+ *  put back a burst as it was before an event folded in (FOL-686, Codex r9). */
+export async function patchCursor(tenant: string, workspace: string, flow: string, p: { lastRunAt?: number | null; quarantinedAt?: number | null }): Promise<void> {
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    if (p.lastRunAt !== undefined) {
+      f.lastRun ??= {};
+      if (p.lastRunAt) f.lastRun[k] = p.lastRunAt;
+      else delete f.lastRun[k];
+    }
+    if (p.quarantinedAt !== undefined) {
+      f.quarantined ??= {};
+      if (p.quarantinedAt) f.quarantined[k] = p.quarantinedAt;
+      else delete f.quarantined[k];
+    }
+    writeTriggerFile(f);
+    return;
+  }
+  const patch: Patch = {};
+  if (p.lastRunAt !== undefined) patch.lastRunAt = p.lastRunAt ? new Date(p.lastRunAt) : null;
+  if (p.quarantinedAt !== undefined) patch.quarantinedAt = p.quarantinedAt ? new Date(p.quarantinedAt) : null;
+  if (Object.keys(patch).length) await upsertFlowRow({ tenant, workspace, flow }, patch);
+}

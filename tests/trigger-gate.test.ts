@@ -72,7 +72,7 @@ test("the same delivery id is one run; a different one is another", async () => 
     const f = flow("idempotency: x-delivery");
     assert.ok("made" in (await start(f, "d-1")));
     const second = await start(f, "d-1");
-    assert.equal("admit" in second && second.admit === false && second.reason, "duplicate");
+    assert.ok("replayed" in second, "the same run, found under the delivery's request id");
     assert.ok("made" in (await start(f, "d-2")));
     assert.equal(runsOf(f), 2);
   } finally {
@@ -104,7 +104,8 @@ test("a start that failed made nothing, so the redelivery starts; one that succe
     await rollbackTrigger("acme", "desk", f, { deliveryKey: "d-3", reason: "queue down" });
     assert.ok("made" in (await start(f, "d-3", t0 + 1_000)), "nothing was made: the retry starts");
     const again = await start(f, "d-3", t0 + 2_000);
-    assert.equal("admit" in again && again.admit === false && again.reason, "duplicate");
+    assert.ok(!("made" in again), "no second run (inside the window it is throttled; after it, replayed)");
+    assert.ok("replayed" in (await start(f, "d-3", t0 + 11 * 60_000)));
     assert.equal(runsOf(f), 1);
   } finally {
     w.done();
@@ -140,6 +141,42 @@ test("a debounced delivery is held once: its redelivery, before or after the bur
     assert.equal(due[0].count, 1);
     const late = await admitTrigger("acme", "desk", f, { deliveryKey: "e-1", body: "x", now: t0 + 4 * 60_000 });
     assert.equal(late.admit === false && late.reason, "duplicate", "folded into a burst that fired");
+  } finally {
+    w.done();
+  }
+});
+
+test("two keyed deliveries at once under a throttle: one run, the other told it is throttled", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery\nthrottle: 10m");
+    const all = await Promise.allSettled([start(f, "t-1"), start(f, "t-2")]);
+    assert.equal(all.filter((r) => r.status === "fulfilled" && "made" in r.value).length, 1);
+    const refused = all.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    assert.equal(refused?.reason?.reason, "throttled");
+    assert.equal(runsOf(f), 1);
+  } finally {
+    w.done();
+  }
+});
+
+test("a burst's events at once are all counted; a burst that grew after it was read is not taken", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery\ndebounce: 2m");
+    const t0 = Date.now();
+    await Promise.all(["k1", "k2", "k3", "k4"].map((k, i) => admitTrigger("acme", "desk", f, { deliveryKey: k, body: k, now: t0 + i })));
+    const { heldBursts, takeBurst } = await import("../src/flow-state.ts");
+    const [b] = await heldBursts();
+    assert.equal(b.pending.count, 4);
+    assert.deepEqual([...b.pending.keys!].sort(), ["k1", "k2", "k3", "k4"].map((k) => deliveryRequest("orders", k)).sort());
+    // Read, then another event folds in before the take: the take refuses.
+    await admitTrigger("acme", "desk", f, { deliveryKey: "k5", body: "k5", now: t0 + 10 });
+    assert.equal(await takeBurst("acme", "desk", "orders", b.pending, t0 + 10 * 60_000), false);
+    const due = await dueDebounced(t0 + 10 * 60_000);
+    assert.equal(due.length, 1);
+    assert.equal(due[0].count, 5);
+    assert.equal(due[0].body, "k5", "the last event's body");
   } finally {
     w.done();
   }

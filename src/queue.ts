@@ -96,6 +96,7 @@ import {
   removeDb,
   statsDb,
   takeJobDb,
+  jobExistsDb,
 } from "./queue-db.ts";
 import { setting, settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
@@ -242,6 +243,25 @@ async function undoAdmitted(tenant: string, workspace: string, runId: string, re
   } catch (err) {
     opsLog("error", "queue.undo_failed", { tenant, workspace, runId, error: err instanceof Error ? err.message : String(err) });
   }
+}
+
+/** Is a job for this run in the file queue? A queue folder that is not a
+ *  folder holds no job; any other read error throws. */
+function fileJobExists(runId: string): boolean {
+  try {
+    return Boolean(pendingFileFor(runId) || claimedFileFor(runId));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOTDIR" || (err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** A claimed job for this run, if one exists (file queue). */
+function claimedFileFor(runId: string): string | null {
+  const dir = queueDir("claimed");
+  if (!fs.existsSync(dir)) return null;
+  const hit = fs.readdirSync(dir).find((f) => f.endsWith(`-${runId}.json`));
+  return hit ? path.join(dir, hit) : null;
 }
 
 /** A pending job for this run, if one exists. Claimed jobs don't count — the
@@ -530,11 +550,23 @@ export async function enqueueFlowRun(
   try {
     await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
   } catch (err) {
-    // Not queued: the record is taken back with its money, as a lost input
-    // or snapshot does above. A queued run with no job was lined up only by
-    // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
-    await undoAdmitted(tenant, workspace, run.id);
-    throw err;
+    // Did it land? A commit whose answer was lost is queued all the same: the
+    // run goes ahead, never undone under a worker that has it (Codex r9). A
+    // question that cannot be answered leaves the record as it is (the boot
+    // reconciler lines it up) and fails the start.
+    let landed: boolean;
+    try {
+      landed = databaseEnabled() ? await jobExistsDb(run.id) : fileJobExists(run.id);
+    } catch {
+      throw err;
+    }
+    if (!landed) {
+      // Not queued: the record is taken back with its money, as a lost input
+      // or snapshot does above. A queued run with no job was lined up only by
+      // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
+      await undoAdmitted(tenant, workspace, run.id);
+      throw err;
+    }
   }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the

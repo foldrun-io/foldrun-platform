@@ -836,3 +836,27 @@ test("SSE cursor without Redis: a replaced owner's late write never puts back an
   assert.deepEqual(await readSocketCursorForTest(tenant, "desk", "feed"), { stream: "s", id: "9" });
   assert.ok(dir && sched.schedulerFileLeaseEpoch !== undefined);
 });
+
+test("a keyed event-stream message whose start failed in passing is read again, and made once", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk", "flows"), { recursive: true });
+  const sse = flowOf("trigger: websocket\nprotocol: sse\nurl: https://x.example/events\nidempotency: last-event-id");
+  const pending = path.join(process.env.FOLDRUN_DATA!, "queue", "pending");
+  const had = fs.existsSync(pending);
+  const moved = `${pending}.moved-${crypto.randomBytes(3).toString("hex")}`;
+  if (had) fs.renameSync(pending, moved);
+  fs.mkdirSync(path.dirname(pending), { recursive: true });
+  fs.writeFileSync(pending, "not a folder");
+  try {
+    assert.equal(await deliverSocketMessage(tenant, "desk", sse, { text: "{}", id: "5", sse: true }, "conn"), "lost");
+  } finally {
+    fs.rmSync(pending, { force: true });
+    if (had) fs.renameSync(moved, pending);
+  }
+  assert.equal(listRunSummaries(tenant, "desk").length, 0);
+  assert.equal(await deliverSocketMessage(tenant, "desk", sse, { text: "{}", id: "5", sse: true }, "conn"), "started", "read again: made once");
+  assert.equal(await deliverSocketMessage(tenant, "desk", sse, { text: "{}", id: "5", sse: true }, "conn"), "dropped");
+  assert.equal(listRunSummaries(tenant, "desk").length, 1);
+});

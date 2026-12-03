@@ -441,3 +441,11 @@ export async function hasJobDb(runId: string): Promise<boolean> {
   return rows.length > 0;
 }
 
+
+/** Is a job for this run in the table (lined up or claimed)? Asked when a
+ *  first enqueue answered with an error: a commit whose answer was lost may
+ *  still have landed (FOL-686, Codex r9). A failed read throws. */
+export async function jobExistsDb(runId: string): Promise<boolean> {
+  const rows = await ormRequired().select({ id: queue.id }).from(queue).where(eq(queue.runId, runId)).limit(1);
+  return rows.length > 0;
+}

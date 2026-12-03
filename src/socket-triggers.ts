@@ -350,7 +350,7 @@ export const SOCKET_TAG = "socket_message";
  * disable_after:), then a run whose first step is handed the message.
  */
 export async function deliverSocketMessage(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld: () => boolean = () => true): Promise<"started" | "dropped" | "lost"> {
-  const { admitTrigger, rollbackTrigger, startDelivery } = await import("./trigger-gate.ts");
+  const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused } = await import("./trigger-gate.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
     recordTriggerEvent(tenant, workspace, { t: new Date().toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "overlap-skipped", detail: "overlap: skip — a run of this flow is still live, so this message started nothing" });
@@ -359,13 +359,29 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     return "dropped";
   }
   const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" ? (msg.id ?? null) : null), msg.text);
-  const gate = await admitTrigger(tenant, workspace, flow, {
-    deliveryKey: key,
-    body: msg.text,
-    tag: SOCKET_TAG,
-    fence: stillHeld,
-    ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
-  });
+  // A keyed event-stream message can be read again safely: its run is made
+  // at most once under its request id. So a failure that may pass (a store
+  // that did not answer, the account's waiting line full) reads it again
+  // from the last handled event rather than moving past it (Codex r9). A
+  // refusal with a status (no funds, a paused project) is final.
+  const replayable = Boolean(key && flow.idempotency && msg.sse);
+  const passing = (err: unknown) => {
+    const status = (err as { status?: unknown } | null)?.status;
+    return typeof status !== "number" || refusalCode(err) === "waiting_cap";
+  };
+  let gate: Awaited<ReturnType<typeof admitTrigger>>;
+  try {
+    gate = await admitTrigger(tenant, workspace, flow, {
+      deliveryKey: key,
+      body: msg.text,
+      tag: SOCKET_TAG,
+      fence: stillHeld,
+      ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
+    });
+  } catch (err) {
+    opsLog("warn", "socket_trigger.gate_failed", { tenant, workspace, flow: flow.name, detail: conn, error: err instanceof Error ? err.message : String(err) });
+    return replayable ? "lost" : "dropped";
+  }
   if (!gate.admit) {
     // This holder let go before writing a burst: not handled here, so the
     // next holder reads it again (FOL-686).
@@ -387,6 +403,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       if (!("made" in r)) return "dropped";
     } else await start();
   } catch (err) {
+    if (err instanceof TriggerRefused) return "dropped"; // throttled at the start: written down, nothing made
     await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
     // Not handled here: the next holder (an event stream) sees it again —
     // the holder let go, or something failed that was not a refusal.
@@ -395,6 +412,10 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // as it is for a webhook delivery — replaying it could make a second
     // run beside one half-made (Codex r5).
     if ((err instanceof AdmissionRefused && err.code === "fenced") || refusalCode(err) === "fenced") return "lost";
+    if (replayable && passing(err)) {
+      opsLog("warn", "socket_trigger.start_failed", { tenant, workspace, flow: flow.name, detail: conn, error: err instanceof Error ? err.message : String(err) });
+      return "lost";
+    }
     if (err instanceof AdmissionRefused && err.code === "overlap") overlapSkipped();
     else opsLog("info", "socket_trigger.not_started", { tenant, workspace, flow: flow.name, outcome: failedOutcome(refusalCode(err)), detail: conn });
     return "dropped";
