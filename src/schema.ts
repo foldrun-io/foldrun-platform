@@ -1158,6 +1158,12 @@ export const modelUsage = pgTable(
      *  unattributed (automation, a key not minted for a person, rows from
      *  before). Not `payer_reason`, which says plan or wallet. */
     payer: text("payer"),
+    /** FOL-660: the run step's own meter id (StepRecord.meterId), from the
+     *  lease the call came through: which step of the run made it, stable
+     *  across its leases and retries, where `step` is only the index it had
+     *  then (records spliced in later move it). NULL: not a run step's call,
+     *  or a row from before. */
+    meter: text("meter"),
   },
   (t) => [
     index("model_usage_tenant_day_idx").on(t.tenant, t.day),

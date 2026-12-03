@@ -76,6 +76,24 @@ const base = () => process.env.FOLDRUN_EGRESS_URL!;
 const ask = (tok: string, body: Json) => fetch(`${base()}/second/${tok}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 const anthropicKey = () => ({ FOLDRUN_MODEL_KEY: { value: "marker", hosts: ["api.foldrun.internal"], supply: { provider: "anthropic" } } });
 
+// FOL-660: a call names the step that made it by the step's meter id, which
+// a splice cannot move the way it moves the index.
+test("a call through the door carries its lease's step meter id onto its row", async () => {
+  await withUpstream(reply("Fine."), async () => {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "r-meter", step: 1, meter: "meter-of-step", grant: { secrets: anthropicKey() }, secondModel: { tools: ["debate"], model: "deepseek/deep-y" } } as never))!;
+    const res = await ask(tokenOf(lease.url), { tool: "debate", input: { topic: "t", position: "p" } });
+    assert.equal(res.status, 200);
+    const [row] = await usage.callsOfRun("acme", "r-meter");
+    assert.equal(row?.meter, "meter-of-step");
+    assert.equal(row?.step, 1);
+    const plain = (await egressHooks.lease({ tenant: "acme", runId: "r-nometer", step: 0, grant: { secrets: anthropicKey() }, secondModel: { tools: ["debate"], model: "deepseek/deep-y" } }))!;
+    assert.equal((await ask(tokenOf(plain.url), { tool: "debate", input: { topic: "t", position: "p" } })).status, 200);
+    assert.equal((await usage.callsOfRun("acme", "r-nometer"))[0]?.meter ?? null, null, "a lease with no meter names none");
+    await lease.release();
+    await plain.release();
+  });
+});
+
 test("a debate through the door: on the platform's key, nothing of the run sent, metered to the run's step, its cost said", async () => {
   await withUpstream(reply("It does not stand."), async (seen) => {
     const lease = (await egressHooks.lease({ tenant: "acme", runId: "r1", step: 2, grant: { secrets: anthropicKey() }, secondModel: { tools: ["debate"], model: "deepseek/deep-y" } }))!;

@@ -76,6 +76,8 @@ export interface ModelUsageRow {
   /** FOL-595: the member who pays for the call (a user id); absent or
    *  null: unattributed. Not payerReason (plan or wallet). */
   payer?: string | null;
+  /** FOL-660: the run step that made it (its meterId, schema.ts meter). */
+  meter?: string | null;
 }
 
 export interface OpenCall {
@@ -116,6 +118,9 @@ export interface OpenCall {
    *  person behind a `foldrun login` key; null: unattributed. Recorded on
    *  the row; it changes nothing about what is held or refused. */
   payer?: string | null;
+  /** FOL-660: the run step's meter id, from its lease (schema.ts meter):
+   *  which step made the call. Recorded only; nothing is held by it. */
+  meter?: string | null;
 }
 
 export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
@@ -153,6 +158,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ...(call.payerReason ? { payerReason: call.payerReason } : {}),
     ...(billingEstimate !== null ? { estimateUsd: billingEstimate } : {}),
     ...(call.payer ? { payer: call.payer } : {}),
+    ...(call.meter ? { meter: call.meter } : {}),
   };
   // What this call is held at, charged.
   const heldCharge = row.costUsd * (call.margin ?? 1);
@@ -246,6 +252,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(call.payerReason ? { payerReason: call.payerReason } : {}),
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
           ...(call.payer ? { payer: call.payer } : {}),
+          ...(call.meter ? { meter: call.meter } : {}),
         }),
       );
       if (got === "ok") return { ok: true as const, id };
@@ -720,6 +727,45 @@ export async function callsOfRun(tenant: string, runId: string): Promise<ModelUs
   return readFile().filter((x) => x.tenant === tenant && x.runId === runId);
 }
 
+/** One finished call of a run, as much as its money needs (FOL-660). */
+export interface RunCallMoney {
+  runId: string;
+  /** The step that made it (its meterId), null when the row does not say. */
+  meter: string | null;
+  /** The settlement key that claimed it (its ledger line's `key`), or null. */
+  settledKey: string | null;
+  covered: boolean;
+  costUsd: number;
+  /** The margin it was held at; null on rows from before 10 Nov 2026. */
+  margin: number | null;
+}
+
+/** The finished calls (closed, or closed at the estimate) of one or more
+ *  runs, for what they cost and which step made them (FOL-660). A call
+ *  still open is left out: what a person is shown counts what has ended,
+ *  and an open row holds its worst case (FOL-588). One query. A store that
+ *  cannot be read throws: the caller falls back to the steps' own figures. */
+export async function runCallRows(tenant: string, runIds: readonly string[]): Promise<RunCallMoney[]> {
+  if (!runIds.length) return [];
+  const pick = (x: { runId: string | null; meter?: string | null; settledKey: string | null; covered?: boolean | null; costUsd: number; margin?: number | null }): RunCallMoney => ({
+    runId: x.runId as string,
+    meter: x.meter ?? null,
+    settledKey: x.settledKey,
+    covered: x.covered === true,
+    costUsd: x.costUsd,
+    margin: x.margin ?? null,
+  });
+  if (databaseEnabled()) {
+    const rows = await ormRequired()
+      .select({ runId: modelUsage.runId, meter: modelUsage.meter, settledKey: modelUsage.settledKey, covered: modelUsage.covered, costUsd: modelUsage.costUsd, margin: modelUsage.margin })
+      .from(modelUsage)
+      .where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.runId, [...runIds]), sql`${modelUsage.status} <> 'open'`));
+    return rows.map((r) => pick({ ...r, costUsd: Number(r.costUsd), margin: r.margin === null || r.margin === undefined ? null : Number(r.margin) }));
+  }
+  const want = new Set(runIds);
+  return readFileStrict().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
+}
+
 /** Every call an account made on the platform's keys on the UTC days
  *  `fromDay` to `toDay` inclusive (YYYY-MM-DD): the Usage page's tokens. */
 export async function callsInDays(tenant: string, fromDay: string, toDay: string): Promise<ModelUsageRow[]> {
@@ -1031,6 +1077,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     ...(r.covered ? { covered: true } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
+    ...(r.meter ? { meter: r.meter } : {}),
   };
 }
 
@@ -1044,6 +1091,20 @@ function readFile(): ModelUsageRow[] {
   } catch {
     return [];
   }
+}
+
+/** The file store for a reader whose answer is money (FOL-660): no file is
+ *  no calls, but a file that cannot be read or parsed throws, so the caller
+ *  falls back instead of reading "no calls" as the truth (Codex r3). */
+function readFileStrict(): ModelUsageRow[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return JSON.parse(raw) as ModelUsageRow[];
 }
 
 function writeFile(rows: ModelUsageRow[]): void {
