@@ -352,9 +352,10 @@ export function countsOf(v: unknown): ExtractCounts | null {
   return { pages, scannedPages: scanned, seconds };
 }
 
-/** USD to the micro-dollar, rounded half up — a binary fraction a hair under a half (42.4999… for 42.5) counts as
- *  the half it is (Codex review) — never a ceiling: no hidden least charge. */
-const microUsd = (n: number) => Math.round(n * 1e6 + 1e-9) / 1e6;
+/** USD to the micro-dollar, rounded half up — the float's noise cut at 12 significant digits first, so a binary
+ *  fraction a hair under a half (42.4999… for 42.5) counts as the half it is and one truly under it does not
+ *  (Codex review) — never a ceiling: no hidden least charge. */
+const microUsd = (n: number) => Math.round(Number((n * 1e6).toPrecision(12))) / 1e6;
 
 /**
  * What counts cost at these prices (FOL-569): each page not scanned at the
