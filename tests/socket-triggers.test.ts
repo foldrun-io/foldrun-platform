@@ -802,6 +802,18 @@ test("a holder that let go starts nothing and leaves the message for its success
   assert.equal(listRunSummaries(tenant, "desk").length, 1);
 });
 
+test("an event id is a key only within its stream: the same id from a new stream starts again (Codex cut review)", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk", "flows"), { recursive: true });
+  const flow = flowOf("trigger: websocket\nprotocol: sse\nurl: https://x.example/events\nidempotency: last-event-id");
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "{}", id: "1", sse: true, stream: "a" }, "conn"), "started");
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "{}", id: "1", sse: true, stream: "a" }, "conn"), "dropped", "same stream: a duplicate");
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "{}", id: "1", sse: true, stream: "b" }, "conn"), "started", "another stream's 1 is another event");
+  assert.equal(listRunSummaries(tenant, "desk").length, 2);
+});
+
 test("a start that could not be queued leaves no run behind, so its retry starts", async () => {
   const { enqueueFlowRun } = await import("../src/queue.ts");
   const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");

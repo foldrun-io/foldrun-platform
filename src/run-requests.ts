@@ -150,23 +150,6 @@ const asRow = (r: Record<string, unknown>): RunRequestRow => ({
   createdAt: new Date(r.created_at as string).toISOString(),
 });
 
-/** Deliveries folded into a burst (FOL-686): each request id is answered,
- *  from now on, by the burst's run, as made (its redelivery is a duplicate).
- *  A made row is left as it is; an unmade one (a start that died before its
- *  record, which the fold found no run for) now names the burst's run (Codex r12). */
-export async function markRequestsHeard(tenant: string, workspace: string, requests: readonly string[], runId: string, flow: string): Promise<void> {
-  if (!requests.length) return;
-  await withClient((c) =>
-    c.query(
-      `INSERT INTO run_requests (tenant, workspace, request, run_id, flow, made)
-       SELECT $1, $2, r, $3, $4, true FROM unnest($5::text[]) AS r
-       ON CONFLICT (tenant, workspace, request) DO UPDATE SET run_id = EXCLUDED.run_id, flow = EXCLUDED.flow, made = true, left_ids = NULL
-       WHERE run_requests.made = false`,
-      [tenant, workspace, runId, flow, requests],
-    ),
-  );
-}
-
 /** The row for this request id, or null when no start used it. */
 export async function requestRow(tenant: string, workspace: string, request: string): Promise<RunRequestRow | null> {
   const r = await withClient((c) => c.query(`SELECT * FROM run_requests WHERE tenant=$1 AND workspace=$2 AND request=$3`, [tenant, workspace, request]));
@@ -299,7 +282,7 @@ export async function startOnce(
   who: RunRequestIdentity,
   create: (id: string) => Promise<RunRecord>,
   /** Asked first, under the lock: an answer other than null is the start's
-   *  (a delivery already held in a debounce burst, FOL-686 Codex r12). */
+   *  (a delivery a pod on the version before FOL-686 claimed, Codex r13). */
   before?: () => Promise<StartOnce | null>,
 ): Promise<StartOnce> {
   const mark = async (runId: string) => {
@@ -340,8 +323,7 @@ export async function startOnce(
     if (what) throw new Error(`request ${request} already started ${row.runId}, ${what}`);
     const run = readRun(tenant, workspace, row.runId);
     if (run) {
-      // A delivery folded into a burst is answered by the burst's run, which carries the burst's request.
-      if (run.request !== request && !(row.made && run.request?.startsWith("brst."))) throw new Error(`run ${row.runId} does not carry request ${request}`);
+      if (run.request !== request) throw new Error(`run ${row.runId} does not carry request ${request}`);
       if (!row.made) {
         // Its record is there but its start may have stopped before the queue
         // (a crash, a lost answer): lined up now, under the lock, before it is

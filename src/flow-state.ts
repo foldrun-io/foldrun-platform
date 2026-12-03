@@ -121,9 +121,6 @@ export interface Pending {
   tag: string;
   /** How many events collapsed into this one. */
   count: number;
-  /** The request ids of the deliveries folded in (an `idempotency:` key's,
-   *  FOL-686): written with the burst, so a redelivery is known held. */
-  keys?: string[];
   /** This burst's own id, given when its first event is folded in: the run
    *  it becomes is started under it (request `brst.<id>`), so a tick that
    *  stopped part way starts it again at most once (FOL-686, Codex r10). */
@@ -353,91 +350,51 @@ export async function deleteFlowState(tenant: string): Promise<number> {
   return (await ormRequired().delete(flowState).where(eq(flowState.tenant, tenant)).returning({ flow: flowState.flow })).length;
 }
 
-/** The most delivery ids one burst carries (Pending.keys). */
-export const BURST_KEYS_MAX = 1000;
-
-/** A fenced lock's token, checked in the write's own transaction. */
-export interface WriteFence {
-  name: string;
-  token: number;
-}
-
 /**
  * Fold one event into a flow's burst, in one atomic step (FOL-686, Codex r9):
  * the count goes up from what is stored now, not from a read taken earlier,
- * so two events at once are both counted and neither key is lost. A burst
- * being started (`firing`) is carried as it is. A keyed event whose burst
- * already holds its most ids changes nothing and answers held: false (the
- * caller asks the sender to try again later, Codex r11). With `fence`, the
- * write is refused (StaleFence) if the lock it was decided under was lost.
+ * so two events at once are both counted. A burst being started (`firing`)
+ * is carried as it is.
  */
 export async function mergeBurst(
   tenant: string,
   workspace: string,
   flow: string,
-  next: { firesAt: number; body: string; tag: string; key?: string },
-  fence?: WriteFence,
-): Promise<{ held: boolean; pending: Pending }> {
+  next: { firesAt: number; body: string; tag: string },
+): Promise<{ pending: Pending }> {
   if (!databaseEnabled()) {
     // One process, synchronous: nothing else runs between the read and the write.
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
-    const keys = [...(live?.keys ?? [])];
-    if (next.key && !keys.includes(next.key) && keys.length >= BURST_KEYS_MAX) return { held: false, pending: prev! };
-    if (next.key && !keys.includes(next.key)) keys.push(next.key);
     const pending: Pending = {
       firesAt: next.firesAt,
       body: next.body,
       tag: next.tag,
       count: (live?.count ?? 0) + 1,
-      ...(keys.length ? { keys } : {}),
       id: live?.id ?? newBurstId(),
       ...(prev?.firing ? { firing: prev.firing } : {}),
     };
     f.pending ??= {};
     f.pending[k] = pending;
     writeTriggerFile(f);
-    return { held: true, pending };
+    return { pending };
   }
-  const key = next.key ?? null;
   const id = newBurstId();
-  const upsert = sql`
+  const r = await ormRequired().execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
-      jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1,
-        'keys', CASE WHEN ${key}::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(${key}::text) END, 'id', ${id}::text),
+      jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
-      pending = CASE
-        WHEN ${key}::text IS NOT NULL
-          AND NOT (COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text)
-          AND jsonb_array_length(COALESCE(flow_state.pending->'keys', '[]'::jsonb)) >= ${BURST_KEYS_MAX}
-        THEN flow_state.pending
-        ELSE jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),
-          'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1,
-          'keys', CASE
-            WHEN ${key}::text IS NULL OR COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text
-            THEN COALESCE(flow_state.pending->'keys', '[]'::jsonb)
-            ELSE COALESCE(flow_state.pending->'keys', '[]'::jsonb) || jsonb_build_array(${key}::text) END)
-          || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing'))
-        END,
+          'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1)
+        || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing')),
       updated_at = now()
-    RETURNING pending`;
-  const r = fence
-    ? await ormRequired().transaction(async (t) => {
-        const f = await t.execute<{ token: string }>(sql`SELECT token FROM lock_fences WHERE name = ${fence.name} FOR SHARE`);
-        if (!f.rows[0] || Number(f.rows[0].token) !== fence.token) {
-          const { StaleFence } = await import("./pg-sync.ts");
-          throw new StaleFence(fence.name);
-        }
-        return t.execute<{ pending: Pending }>(upsert);
-      })
-    : await ormRequired().execute<{ pending: Pending }>(upsert);
-  const pending = r.rows[0].pending;
-  return { held: !key || (pending.keys ?? []).includes(key), pending };
+    RETURNING pending`);
+  return { pending: r.rows[0].pending };
 }
 
 /**

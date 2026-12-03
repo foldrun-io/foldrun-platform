@@ -195,8 +195,11 @@ async function writeCursor(tenant: string, workspace: string, flow: string, cur:
     fs.renameSync(tmp, file);
     // Older owners' files only: a newer one is never touched.
     for (const f of fs.readdirSync(dir)) if (EPOCH_FILE.test(f) && f < mine) fs.rmSync(path.join(dir, f), { force: true });
-  } catch {
-    // best effort: a lost cursor resumes from the stream's start
+  } catch (err) {
+    // Thrown: the holder asks again (Held.checkpoint), so the stored cursor
+    // never stays behind an event already handled (Codex r14).
+    opsLog("warn", "socket_trigger.cursor_write_failed", { tenant, workspace, flow, error: err instanceof Error ? err.message : String(err) });
+    throw err;
   }
 }
 
@@ -254,6 +257,9 @@ export interface SocketMessage {
   event?: string;
   /** From an event stream: filter: sees {event, id, data}. */
   sse?: boolean;
+  /** From an event stream: which stream (its URL and query), so an event id
+   *  is a delivery key only within the stream that numbered it. */
+  stream?: string;
 }
 
 /** One open connection, whatever its protocol. */
@@ -365,11 +371,14 @@ export const SOCKET_TAG = "socket_message";
  * disable_after:), then a run whose first step is handed the message.
  */
 export async function deliverSocketMessage(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld: () => boolean = () => true): Promise<"started" | "dropped" | "lost"> {
-  const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused } = await import("./trigger-gate.ts");
+  const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused, unwrittenFailure } = await import("./trigger-gate.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
     recordTriggerEvent(tenant, workspace, { t: new Date().toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "overlap-skipped", detail: "overlap: skip — a run of this flow is still live, so this message started nothing" });
-  const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" ? (msg.id ?? null) : null), msg.text);
+  // An event id is numbered by its stream: the same id from another stream
+  // (the flow moved to a new URL) is another event, so the key carries the
+  // stream it came from (Codex cut review).
+  const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? (msg.stream ? `${msg.stream}:${msg.id}` : msg.id) : null), msg.text);
   // A keyed event-stream message can be read again safely: its run is made
   // at most once under its request id. So a failure that may pass (a store
   // that did not answer, the account's waiting line full) reads it again
@@ -382,6 +391,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     return typeof status !== "number" || status >= 500 || status === 429 || refusalCode(err) === "waiting_cap";
   };
   let gate: Awaited<ReturnType<typeof admitTrigger>>;
+  let gating = false;
   try {
     // Read inside the retry boundary: a runs store that did not answer is a
     // failure that may pass, never a message moved past (Codex r10).
@@ -389,6 +399,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       overlapSkipped();
       return "dropped";
     }
+    gating = true;
     gate = await admitTrigger(tenant, workspace, flow, {
       deliveryKey: key,
       body: msg.text,
@@ -398,7 +409,10 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     });
   } catch (err) {
     opsLog("warn", "socket_trigger.gate_failed", { tenant, workspace, flow: flow.name, detail: conn, error: err instanceof Error ? err.message : String(err) });
-    return replayable ? "lost" : "dropped";
+    // A gate that failed before it wrote anything (its first reads) left
+    // nothing to fold twice: an event stream reads the event again rather
+    // than moving past it, keyed or not (Codex cut review).
+    return replayable || (msg.sse && (!gating || unwrittenFailure(err))) ? "lost" : "dropped";
   }
   if (!gate.admit) {
     // This holder let go before writing a burst: not handled here, so the
@@ -938,7 +952,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
@@ -1067,7 +1081,7 @@ class Held {
         // from, and a stream that starts new readers at its live edge would
         // skip this one. Kept in hand and tried again shortly, while the
         // flow is still ours (Codex r13).
-        if (this.spec.protocol === "sse" && this.handledId === undefined && !this.stopped && this.leaseOk()) {
+        if (this.spec.protocol === "sse" && !this.handledId && !this.stopped && this.leaseOk()) {
           next.window!.starts++;
           this.pending.unshift(next);
           const t = setTimeout(() => {
@@ -1113,7 +1127,18 @@ class Held {
           // Only while this holder owns the flow: a retired one never
           // writes over its successor's progress.
           if (this.released || this.stopped || !this.leaseOk()) break;
-          await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want }).catch(() => {});
+          try {
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want });
+          } catch {
+            // Not written: asked again shortly, unless a later id is waiting
+            // already (Codex r14). A cursor left behind replays events after it.
+            this.cursorWant ??= want;
+            const t = setTimeout(() => {
+              if (this.cursorWant !== undefined && !this.cursorWriting) this.checkpoint(this.cursorWant);
+            }, LOST_RETRY_MS);
+            t.unref?.();
+            break;
+          }
         }
       } finally {
         this.cursorWriting = false;
