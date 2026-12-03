@@ -771,11 +771,18 @@ function specPrint(spec: SocketTriggerSpec, secretsPrint: string): string {
   return crypto.createHash("sha256").update(JSON.stringify([spec, secretsPrint])).digest("hex");
 }
 
-/** Which stream an SSE cursor belongs to: the address and its query as
- *  written (secrets as their names), so a rotation keeps the cursor and a
- *  new destination drops it. */
+/** Which stream an SSE cursor belongs to: the address, its query and its
+ *  headers as written (secrets as their names), so a rotated secret keeps
+ *  the cursor and a new destination drops it. A header can pick the stream
+ *  (an account, a channel), so a changed one is another stream (FOL-729);
+ *  header names are compared without case or order. A flow with no headers
+ *  keeps the identity it had, so its stored cursor still matches. */
 function streamOf(spec: SocketTriggerSpec): string {
-  return crypto.createHash("sha256").update(JSON.stringify([spec.url, spec.query])).digest("hex").slice(0, 32);
+  const headers = Object.entries(spec.headers ?? {})
+    .map(([k, v]) => [k.toLowerCase(), v] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const parts: unknown[] = headers.length ? [spec.url, spec.query, headers] : [spec.url, spec.query];
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 }
 
 /** An event id that can go back as a Last-Event-ID header: printable ASCII,

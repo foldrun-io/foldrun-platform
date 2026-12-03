@@ -547,7 +547,7 @@ test("a failed ledger write is tried again from the same start; a price change s
   }
 });
 
-test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the first wait; the cursor survives a new holder", async () => {
+test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the first wait; the cursor survives a new holder of the same stream, not a header that picks another (FOL-729)", async () => {
   let n = 0;
   const asks: http.IncomingHttpHeaders[] = [];
   const server = http.createServer((req, res) => {
@@ -570,10 +570,18 @@ test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the f
     assert.ok(wait >= 95, `retry: 0 did not make it spin (${wait} ms)`);
     await until("second event", () => f.delivered.length === 2, 3_000);
     assert.equal(f.cursors.get("desk/feed")?.id, "9");
-    // A new holder for the same stream (a header changed) resumes from the cursor.
+    // A header that is now sent can pick another stream (an account, a
+    // channel): that stream starts afresh, never from this one's id (FOL-729).
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: two}`))]);
     await until("the third ask", () => asks.length >= 3, 3_000);
-    assert.equal(asks.at(-1)!["last-event-id"], "9");
+    assert.equal(asks.at(-1)!["last-event-id"], undefined, "another stream: no Last-Event-ID from the old one");
+    await until("the new stream's first event", () => f.delivered.length === 3, 3_000);
+    assert.equal(f.cursors.get("desk/feed")?.id, "10");
+    // The same headers written differently (name case, order) are the same
+    // stream: a new holder resumes from the cursor.
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {X-Client: two}`))]);
+    await until("the fourth ask", () => asks.length >= 4, 3_000);
+    assert.equal(asks.at(-1)!["last-event-id"], "10", "same stream: resumed");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
