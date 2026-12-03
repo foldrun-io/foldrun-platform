@@ -190,22 +190,53 @@ export function egressCaPem(): string {
 let leafKey: { key: crypto.KeyObject; spki: Buffer } | null = null;
 const leaves = new Map<string, { cert: string; key: string; expires: number }>();
 const LEAF_LIFE_MS = 7 * 24 * 60 * 60 * 1000;
+/** The most leaves kept: a test lease's tunnels are read for any host
+ *  (Codex, 3 Dec 2026), so the cache is bounded, least recently used out. */
+export const LEAF_CACHE_MAX = 2048;
+/** For a test: how many leaves are kept. */
+export const leafCacheSize = () => leaves.size;
+
+/** An IPv6 address as its 16 bytes (an IP SAN), or null. */
+function ipv6Bytes(a: string): Buffer | null {
+  let s = a;
+  const v4 = s.match(/:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const o = v4[1].split(".").map(Number);
+    s = `${s.slice(0, -v4[1].length)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, tail, extra] = s.split("::");
+  if (extra !== undefined) return null;
+  const hs = head ? head.split(":") : [];
+  const ts = tail !== undefined ? (tail ? tail.split(":") : []) : null;
+  const groups = ts ? [...hs, ...Array(8 - hs.length - ts.length).fill("0"), ...ts] : hs;
+  if (groups.length !== 8) return null;
+  const out = Buffer.alloc(16);
+  groups.forEach((g, i) => out.writeUInt16BE(parseInt(g || "0", 16), i * 2));
+  return out;
+}
 
 /** A certificate for `host`, signed by the egress CA, with its key, both PEM.
  *  Cached per host until a day before it expires. */
 export function leafFor(host: string, now = Date.now()): { cert: string; key: string } {
-  const h = host.toLowerCase();
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
   const hit = leaves.get(h);
-  if (hit && hit.expires - now > 24 * 60 * 60 * 1000) return hit;
+  if (hit && hit.expires - now > 24 * 60 * 60 * 1000) {
+    leaves.delete(h);
+    leaves.set(h, hit);
+    return hit;
+  }
   if (!leafKey) {
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     leafKey = { key: privateKey, spki: publicKey.export({ type: "spki", format: "der" }) };
   }
   const ca = egressCa();
   const ip = net.isIP(h);
+  const v6 = ip === 6 ? ipv6Bytes(h) : null;
   const san = ip === 4
     ? tlv(0x87, Buffer.from(h.split(".").map(Number)))
-    : tlv(0x82, Buffer.from(h, "ascii"));
+    : v6
+      ? tlv(0x87, v6)
+      : tlv(0x82, Buffer.from(h, "ascii"));
   const serial = crypto.randomBytes(16);
   serial[0] &= 0x7f;
   const notBefore = new Date(now - 60 * 60 * 1000); // an hour of clock skew
@@ -227,6 +258,8 @@ export function leafFor(host: string, now = Date.now()): { cert: string; key: st
     ],
   });
   const entry = { cert, key: leafKey.key.export({ type: "pkcs8", format: "pem" }).toString(), expires: notAfter.getTime() };
+  leaves.delete(h);
+  while (leaves.size >= LEAF_CACHE_MAX) leaves.delete(leaves.keys().next().value!);
   leaves.set(h, entry);
   return entry;
 }
