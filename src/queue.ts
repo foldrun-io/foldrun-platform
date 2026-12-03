@@ -455,6 +455,9 @@ export async function enqueueFlowRun(
     /** FOL-669: the start's own budget, USD, over the flow's; null: none
      *  for this run (RunRecord.budgetUsd, budgetAsked). */
     budget?: number | null;
+    /** FOL-686: asked at the last moment, just before the record is written:
+     *  false and no run is made (a held trigger connection's holder let go). */
+    fence?: () => boolean;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -471,8 +474,9 @@ export async function enqueueFlowRun(
   const sm = opts.sessionMessages?.messages.length && opts.conversation?.context ? opts.sessionMessages : undefined;
   const chosenId = opts.id ?? (sm ? newRunId() : undefined);
   if (sm && chosenId) await bindSessionMessages(tenant, sm.claim, chosenId, sm.messages.length);
-  const run = await admit(tenant, workspace, flowName, () =>
-    createFlowRun(
+  const run = await admit(tenant, workspace, flowName, () => {
+    if (opts.fence && !opts.fence()) throw Object.assign(new Error(`${flowName}: the connection that asked is no longer held here — nothing started`), { status: 409, code: "fenced" });
+    return createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
       { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) },
       // An A2A task's correlation (flow-admission.ts): on the record from
@@ -497,7 +501,8 @@ export async function enqueueFlowRun(
       opts.allowedHosts,
       // Its own budget (FOL-669), likewise.
       opts.budget,
-    ),
+    );
+  },
     opts.customer,
     opts.payer ?? null,
   );

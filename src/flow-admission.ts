@@ -157,6 +157,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.payer ? { payer: start.payer } : {}),
       ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}),
       ...(start.budget !== undefined ? { budget: start.budget } : {}),
+      ...(start.fence ? { fence: start.fence } : {}),
     });
   };
   // An overlap: skip flow and an A2A start need the read and the write

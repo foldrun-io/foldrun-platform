@@ -712,3 +712,27 @@ test("the holder's fence is asked under the flow's admission lock: let go, and n
     (e: unknown) => e instanceof AdmissionRefused && e.code === "fenced",
   );
 });
+
+// ---- Codex round 4 (FOL-686)
+
+test("the fence is asked again at the last moment, just before the run is written", async () => {
+  const { enqueueFlowRun } = await import("../src/queue.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk", "flows"), { recursive: true });
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/");
+  await assert.rejects(enqueueFlowRun(tenant, "desk", flow.steps, flow.name, null, ["websocket"], null, { fence: () => false }), (e: { code?: string }) => e.code === "fenced");
+});
+
+test("a deeply nested message is masked without a stack overflow; a too-short secret is refused", async () => {
+  const mask = masker({ T: "abcd-secret" });
+  const deep = "[".repeat(20_000) + '"abcd-secret"' + "]".repeat(20_000);
+  const out = maskJson(deep, mask);
+  assert.ok(out.includes("[T]") && !out.includes("abcd-secret"));
+  assert.equal(maskJson(deep, masker({})), deep, "nothing to mask: the text as it came, unparsed");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
+  setSecret(tenant, "PIN", "123");
+  const spec = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\nheaders: {x-pin: '${PIN}'}").socket!;
+  const r = await socketSecrets(tenant, "desk", spec);
+  assert.match("refuse" in r ? r.refuse : "", /shorter than 4/);
+});
