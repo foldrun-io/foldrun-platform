@@ -17,6 +17,7 @@ export const PRIVATE = new Set([
   "wallet-db",
   "support-views",
   "credits",
+  "plan-pot",
   "operator-levers",
   "wallet",
   "pricing",

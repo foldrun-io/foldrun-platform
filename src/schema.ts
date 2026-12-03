@@ -81,6 +81,12 @@ export const ledger = pgTable(
     id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
     tenant: text("tenant").notNull(),
     at: timestamp("at", { withTimezone: true }).notNull(),
+    /** When the row was written, by the database's own clock at the insert
+     *  (clock_timestamp(), not the transaction's start): a line's statement
+     *  date (`at`) may be set before it waited for the ledger lock, this is
+     *  when it landed (FOL-713: a renewal's deadline counts what had landed
+     *  by then). Read-only; rows from before the column carry its addition. */
+    landedAt: timestamp("landed_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
     kind: text("kind").notNull(),
     /** numeric, never float: a balance is the one number nobody accepts
      *  "close enough" on. Comes back as a string; Number() happens once, in
