@@ -263,7 +263,18 @@ export async function relayH2Stream<L extends H2Lease>(
   // (a trailers-only answer, as the client reads it).
   let headerStatus: { code: number | null; message: unknown } | null = null;
   let sawData = false;
+  let grpcAnswer = false;
   let trailers: http2.OutgoingHttpHeaders | null = null;
+  // The call's status as the client reads it (grpc-wire.ts): only from an
+  // HTTP 200 application/grpc answer — the trailers', or the first headers'
+  // when no data came — so the trace and credential health say what the
+  // sandbox was told.
+  const effective = (): number | null => {
+    if (!grpcAnswer) return null;
+    if (grpcStatus !== null) return grpcStatus;
+    if (!sawData && headerStatus?.code != null) return headerStatus.code;
+    return null;
+  };
   let finished = false;
   let idle: NodeJS.Timeout | undefined;
   const done = (why?: string) => {
@@ -276,13 +287,14 @@ export async function relayH2Stream<L extends H2Lease>(
     }
     session.close();
     setTimeout(() => session.destroy(), 1000).unref();
-    const status = grpcStatus === null ? `HTTP ${httpStatus || "—"}` : `grpc ${grpcStatus}`;
+    const code = effective();
+    const status = code === null ? `HTTP ${httpStatus || "—"}` : `grpc ${code}`;
     // The path as the sandbox sent it, never the filled one: a placeholder
     // in it would put its value in the trace (Codex r1).
     void deps.append(lease!.key, { kind: "call", key: `gRPC ${host}${sentPath} → ${status}`, ms: Date.now() - started, secrets: [...used] }).catch(() => undefined);
     for (const name of used) {
       const key = lease!.grant.healthKeys?.[name];
-      if (key && httpStatus) noteSecretUse(lease!.tenant, key, { host, status: healthStatus(httpStatus, grpcStatus) });
+      if (key && httpStatus) noteSecretUse(lease!.tenant, key, { host, status: healthStatus(httpStatus, code) });
     }
   };
   const quiet = () => {
@@ -304,10 +316,8 @@ export async function relayH2Stream<L extends H2Lease>(
     quiet();
     httpStatus = Number(h[":status"] ?? 0);
     const endsHere = (flags & http2.constants.NGHTTP2_FLAG_END_STREAM) !== 0;
-    if (h["grpc-status"] !== undefined) {
-      headerStatus = { code: statusOf(h["grpc-status"]), message: h["grpc-message"] };
-      if (endsHere) grpcStatus = headerStatus.code;
-    }
+    grpcAnswer = httpStatus === 200 && /^application\/grpc(\+[a-z0-9.-]+)?\s*(;|$)/i.test(String(h["content-type"] ?? ""));
+    if (h["grpc-status"] !== undefined) headerStatus = { code: statusOf(h["grpc-status"]), message: h["grpc-message"] };
     if (stream.destroyed || stream.closed) return;
     stream.respond({ ":status": httpStatus || 502, ...relayable(h) }, endsHere ? { endStream: true } : { waitForTrailers: true });
     if (endsHere) done();
@@ -319,7 +329,6 @@ export async function relayH2Stream<L extends H2Lease>(
   stream.on("wantTrailers", () => {
     // No trailers: a header status with no data after it stands (as the
     // client reads it); otherwise the server ended without a status.
-    if (!trailers && !sawData && headerStatus?.code != null) grpcStatus = headerStatus.code;
     const last = trailers ?? (!sawData && headerStatus?.code != null
       ? { "grpc-status": String(headerStatus.code), ...(headerStatus.message !== undefined ? { "grpc-message": String(headerStatus.message) } : {}) }
       : { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
