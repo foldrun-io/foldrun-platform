@@ -269,11 +269,14 @@ export async function relayH2Stream<L extends H2Lease>(
   // HTTP 200 application/grpc answer — the trailers', or the first headers'
   // when no data came — so the trace and credential health say what the
   // sandbox was told.
+  // It is the status sent downstream: the trailers' (a missing or
+  // malformed one reads as INTERNAL), else the first headers' when no data
+  // came, else the INTERNAL this door sends for "no trailers" (Codex r5).
   const effective = (): number | null => {
     if (!grpcAnswer) return null;
-    if (grpcStatus !== null) return grpcStatus;
-    if (!sawData && headerStatus?.code != null) return headerStatus.code;
-    return null;
+    if (trailers) return grpcStatus ?? GRPC.INTERNAL;
+    if (!sawData && headerStatus) return headerStatus.code ?? GRPC.INTERNAL;
+    return GRPC.INTERNAL;
   };
   let finished = false;
   let idle: NodeJS.Timeout | undefined;
@@ -287,7 +290,7 @@ export async function relayH2Stream<L extends H2Lease>(
     }
     session.close();
     setTimeout(() => session.destroy(), 1000).unref();
-    const code = effective();
+    const code = why ? GRPC.UNAVAILABLE : effective();
     const status = code === null ? `HTTP ${httpStatus || "—"}` : `grpc ${code}`;
     // The path as the sandbox sent it, never the filled one: a placeholder
     // in it would put its value in the trace (Codex r1).
@@ -329,7 +332,7 @@ export async function relayH2Stream<L extends H2Lease>(
   stream.on("wantTrailers", () => {
     // No trailers: a header status with no data after it stands (as the
     // client reads it); otherwise the server ended without a status.
-    const last = trailers ?? (!sawData && headerStatus?.code != null
+    const last = trailers ?? (!sawData && headerStatus && headerStatus.code !== null
       ? { "grpc-status": String(headerStatus.code), ...(headerStatus.message !== undefined ? { "grpc-message": String(headerStatus.message) } : {}) }
       : { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
     try {
