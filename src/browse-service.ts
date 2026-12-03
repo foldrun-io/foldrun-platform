@@ -109,6 +109,8 @@ export interface BrowsePodSpec {
   deadlineSec?: number;
   /** The run pod's uid: the cluster deletes this pod when that one goes. */
   runPodUid?: string;
+  /** A browse job's call time, ms: the pod's own cap on the one call. */
+  callMs?: number;
 }
 
 export function browsePodManifest(o: BrowsePodSpec, now = new Date()): object {
@@ -158,6 +160,9 @@ export function browsePodManifest(o: BrowsePodSpec, now = new Date()): object {
             // A browse job's pod answers one call, ever (Codex: a retry must
             // never reach the same browser twice).
             ...(o.job ? [{ name: "FOLDRUN_BROWSE_SINGLE_USE", value: "1" }] : []),
+            // The call's own time as the pod's backstop (FOL-718, Codex): a
+            // worker that froze after sending cannot let the browser act past it.
+            ...(o.job && o.callMs ? [{ name: "FOLDRUN_BROWSE_CALL_MS", value: String(Math.ceil(o.callMs)) }] : []),
             { name: "FOLDRUN_BROWSE_EGRESS", value: process.env.FOLDRUN_EGRESS_URL ?? "" },
             { name: "FOLDRUN_BROWSE_PROGRAM", value: `${PROGRAM_DIR}/browse.mjs` },
             { name: "FOLDRUN_BROWSE_PORT", value: String(BROWSE_PORT) },
@@ -243,11 +248,15 @@ export async function ensureBrowsePod(o: { token: string; tenant: string; runPod
  * deadline, and never billed to the account — its time is foldrun's cost,
  * the call is priced per call. The pod's name, or why not.
  */
-export async function ensureBrowseJobPod(o: { token: string; tenant: string; job: string; deadlineSec: number; signal?: AbortSignal }): Promise<{ pod: string; ip?: string } | { error: string; reason: string }> {
-  // Every cluster call bounded by what is left of the deadline (Codex): a
-  // stalled API server must not hold a worker slot past the job.
-  const until = Date.now() + o.deadlineSec * 1000;
+export async function ensureBrowseJobPod(o: { token: string; tenant: string; job: string; deadlineSec: number; untilMs?: number; callMs?: number; signal?: AbortSignal }): Promise<{ pod: string; ip?: string } | { error: string; reason: string }> {
+  // Every cluster call bounded by what is left of the start deadline (Codex):
+  // a stalled API server must not hold a worker slot past the job. The pod
+  // itself lives to the job's deadline (FOL-718): made ready by `untilMs`,
+  // it still has the call's whole time after.
+  const lifeUntil = Date.now() + o.deadlineSec * 1000;
+  const until = Math.min(lifeUntil, o.untilMs ?? lifeUntil);
   const left = () => Math.max(1, Math.floor((until - Date.now()) / 1000));
+  const life = () => Math.max(1, Math.floor((lifeUntil - Date.now()) / 1000));
   const kc = (args: string[], input?: string) => kcRaw([`--request-timeout=${left()}s`, ...args], input);
   const seg = accountSegment(o.tenant);
   if (!seg || !browserImage()) return { error: "no account label or runner image", reason: "no_image_or_label" };
@@ -262,7 +271,7 @@ export async function ensureBrowseJobPod(o: { token: string; tenant: string; job
   if (o.signal?.aborted || Date.now() >= until - 1000) return { error: "cancelled or past its deadline before its pod was made", reason: "deadline_before_pod" };
   const name = browsePodName(o.token);
   // activeDeadlineSeconds is a whole number (Codex): what is left, floored.
-  const pod = browsePodManifest({ token: o.token, seg, job: o.job, configMap: cm.metadata.name, deadlineSec: left() });
+  const pod = browsePodManifest({ token: o.token, seg, job: o.job, configMap: cm.metadata.name, deadlineSec: life(), ...(o.callMs ? { callMs: o.callMs } : {}) });
   const applied = await kc(["apply", "-f", "-"], [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n"));
   if (applied.status !== 0) return { reason: "create_failed", error: `could not create ${name}: ${(applied.err || applied.out).trim().split("\n").pop()}` };
   if (o.signal?.aborted || Date.now() >= until) {

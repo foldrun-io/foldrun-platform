@@ -55,6 +55,14 @@ export interface BrowseResult {
 
 export type BrowseErrorCode = "invalid_tool_input" | "url_not_accessible" | "too_many_requests" | "unavailable" | "timeout" | "outcome_unknown" | "screenshot_too_large" | "duplicate";
 
+/** FOLDRUN_BROWSE_START_S as milliseconds: a whole number of seconds, 10 to
+ *  600, else the default (Codex: Infinity passed a "> 0" check and broke the
+ *  insert; under 10 s no pod can be made before its own deadline check). */
+export function startSetting(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 10 && n <= 600 ? n * 1000 : fallback;
+}
+
 export const LIMITS = {
   /** Live jobs across every account at once (Codex: the shared queue is capped). */
   liveJobsTotal: Number(process.env.FOLDRUN_BROWSE_JOBS_MAX) > 0 ? Number(process.env.FOLDRUN_BROWSE_JOBS_MAX) : 20,
@@ -63,8 +71,20 @@ export const LIMITS = {
   urlChars: 2048,
   screenshotBytes: 1024 * 1024,
   textChars: 200_000,
-  /** One deadline, admission to answer. */
+  /** The call itself, from the moment it is sent to its answer. What a call is
+   *  priced on (pricing.ts BROWSE_MINUTES): the wait for a browser is not. */
   deadlineMs: 45_000,
+  /** The most a job waits for its browser before the call is sent: the queue,
+   *  a runner node the cluster may have to start (~80 s cold, FOL-405/407),
+   *  the pod coming up (FOL-718, owner 3 Dec 2026: "wait for the machine").
+   *  foldrun's own cost, never charged. A job's deadline is this plus the call. */
+  startMs: startSetting(process.env.FOLDRUN_BROWSE_START_S, 120_000),
+  /** The start allowance for a caller whose connection carries no byte while it
+   *  waits (a non-streaming /v1/messages, POST /v1/browse): none. Its job keeps
+   *  the one 45 s deadline of before FOL-718, start and call together, since
+   *  Cloudflare closes a connection quiet for 100 s and that reply's model
+   *  rounds wait in the same silence (Codex). */
+  quietStartMs: 0,
   liveJobsPerKey: 1,
   liveJobsPerAccount: 2,
 };
@@ -243,6 +263,11 @@ export function resetBrowseJobsForTests(): void {
   mem.clear();
   memWaiters.clear();
 }
+/** A queued job as a worker would hold it (no database): for the slot tests. */
+export function markRunningForTests(id: string): void {
+  const j = mem.get(id);
+  if (j) Object.assign(j, { state: "running", worker: "test" });
+}
 
 const newJobId = () => `bj-${Date.now().toString(36)}${crypto.randomBytes(8).toString("hex")}`;
 
@@ -279,13 +304,15 @@ export class BrowseRefusal extends Error {
 }
 
 /** Queue one job, inside the per-key and per-account limits. */
-export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string }, now = Date.now()): Promise<BrowseJob> {
-  const job: BrowseJob = { id: o.id ?? newJobId(), tenant: o.tenant, keyId: o.keyId, invocation: o.invocation ?? null, input: o.input, state: "queued", cancelRequested: false, worker: null, podName: null, result: null, error: null, deadline: now + LIMITS.deadlineMs, createdAt: now };
+export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string; startMs?: number }, now = Date.now()): Promise<BrowseJob> {
+  const job: BrowseJob = { id: o.id ?? newJobId(), tenant: o.tenant, keyId: o.keyId, invocation: o.invocation ?? null, input: o.input, state: "queued", cancelRequested: false, worker: null, podName: null, result: null, error: null, deadline: now + Math.max(0, Math.min(o.startMs ?? LIMITS.startMs, LIMITS.startMs)) + LIMITS.deadlineMs, createdAt: now };
   const tooMany = (account: number, key: number, total: number) =>
     total >= LIMITS.liveJobsTotal || account >= LIMITS.liveJobsPerAccount || (o.keyId !== null && key >= LIMITS.liveJobsPerKey);
   const dup = () => new BrowseRefusal("duplicate", "this Idempotency-Key already made a browser call");
   if (!databaseEnabled()) {
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
+    // A queued job that can no longer start ends before its slot is reused (Codex).
+    for (const j of mem.values()) if (j.state === "queued" && sendBy(j) <= now) Object.assign(j, { state: "failed", error: "timeout: its browser was not started in time" });
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state) && j.deadline > now);
     const live = all.filter((j) => j.tenant === o.tenant);
     if (tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or account — wait for it");
@@ -303,6 +330,14 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
       const had = await t.execute(sql`SELECT 1 FROM browse_jobs WHERE tenant = ${o.tenant} AND invocation = ${job.invocation}`);
       if (had.rows.length) throw dup();
     }
+    // A queued job that can no longer start is ended first, under the row lock
+    // a claim takes (Codex): no worker, of any version, sends it once its slot
+    // is someone else's. Then every live row counts until its deadline.
+    await t.execute(sql`
+      WITH up AS (
+        UPDATE browse_jobs SET state = 'failed', error = 'timeout: its browser was not started in time', finished_at = now()
+        WHERE state = 'queued' AND ${sendBySql()} <= now() RETURNING id)
+      SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
     const c = await t.execute(sql`
       SELECT count(*)::int AS total,
         count(*) FILTER (WHERE tenant = ${o.tenant})::int AS account,
@@ -394,7 +429,7 @@ export async function waitBrowseJob(id: string, signal?: AbortSignal, opts: { de
  *  invocation (the caller's idempotency key, bound to its key and customer
  *  by the caller), a retry gets the first call's answer, marked replayed —
  *  never a second browser, and never charged twice. */
-export async function runBrowse(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; signal?: AbortSignal }): Promise<JobAnswer> {
+export async function runBrowse(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; signal?: AbortSignal; startMs?: number }): Promise<JobAnswer> {
   if (o.signal?.aborted) return { ok: false, error: "unavailable", message: "the caller went away" };
   // The id is chosen here, so a commit whose answer was lost can be looked
   // up rather than guessed at (Codex).
@@ -450,7 +485,9 @@ export async function replayBrowse(tenant: string, invocation: string, input: Br
 export interface BrowseJobDeps {
   /** A browse-job lease: its token, and how to end it. */
   lease(o: { tenant: string; jobId: string; expiresAt: number; input: BrowseInput }): Promise<{ token: string; release: () => Promise<void> } | null>;
-  ensurePod(o: { token: string; tenant: string; job: string; deadlineSec: number; signal?: AbortSignal }): Promise<{ pod: string; ip?: string } | { error: string; reason?: string }>;
+  /** deadlineSec: how long the pod may live (the whole job); untilMs: by when
+   *  it must be ready (the start deadline), every cluster call held to it. */
+  ensurePod(o: { token: string; tenant: string; job: string; deadlineSec: number; untilMs?: number; callMs?: number; signal?: AbortSignal }): Promise<{ pod: string; ip?: string } | { error: string; reason?: string }>;
   deletePod(pod: string): Promise<number>;
   /** The one POST /call; its NDJSON lines. Aborting it kills the call. */
   call(o: { token: string; body: unknown; signal: AbortSignal; ip?: string }): Promise<string[]>;
@@ -464,7 +501,7 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
   if (!databaseEnabled()) {
     const j = [...mem.values()].filter((x) => x.state === "queued").sort((a, b) => a.createdAt - b.createdAt)[0];
     if (!j) return null;
-    if (j.deadline <= now || j.cancelRequested) {
+    if (sendBy(j) <= now || j.cancelRequested) {
       j.state = j.cancelRequested ? "cancelled" : "failed";
       j.error = "timeout: it waited past its deadline";
       memWake();
@@ -477,7 +514,7 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
   const r = await ormRequired().execute(sql`
     UPDATE browse_jobs SET state = 'running', worker = ${WORKER}, started_at = now()
     WHERE id = (
-      SELECT id FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND deadline > now()
+      SELECT id FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND ${sendBySql()} > now()
       ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
     RETURNING *`);
   const row = (r.rows as Row[])[0];
@@ -489,14 +526,14 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
 async function markSent(job: BrowseJob, pod: string): Promise<boolean> {
   if (!databaseEnabled()) {
     const j = mem.get(job.id);
-    if (!j || j.state !== "running" || j.worker !== WORKER || j.cancelRequested || j.deadline <= Date.now()) return false;
+    if (!j || j.state !== "running" || j.worker !== WORKER || j.cancelRequested || sendBy(j) <= Date.now()) return false;
     j.state = "sent";
     j.podName = pod;
     return true;
   }
   const r = await ormRequired().execute(sql`
     UPDATE browse_jobs SET state = 'sent', pod_name = ${pod}
-    WHERE id = ${job.id} AND state = 'running' AND worker = ${WORKER} AND NOT cancel_requested AND deadline > now()`);
+    WHERE id = ${job.id} AND state = 'running' AND worker = ${WORKER} AND NOT cancel_requested AND ${sendBySql()} > now()`);
   return (r.rowCount ?? 0) === 1;
 }
 
@@ -531,9 +568,25 @@ export async function runBrowseJob(job: BrowseJob, deps: BrowseJobDeps): Promise
   }
 }
 
+/** The last moment a job's call may be sent: its deadline less the call's own
+ *  time, so a call sent at the last moment still has all of it. A row queued
+ *  with the one 45 s deadline of before FOL-718 (an older gateway during a
+ *  rollout) keeps that deadline whole, as it was worked then. */
+export function sendBy(job: Pick<BrowseJob, "deadline" | "createdAt">): number {
+  return job.deadline - job.createdAt > LIMITS.deadlineMs ? job.deadline - LIMITS.deadlineMs : job.deadline;
+}
+
+/** sendBy() in SQL, for the claim, the conditional send, the counts and the
+ *  sweep: one rule in both places. */
+const sendBySql = () => {
+  const call = Math.floor(LIMITS.deadlineMs);
+  return sql.raw(`(CASE WHEN deadline - created_at > interval '${call} milliseconds' THEN deadline - interval '${call} milliseconds' ELSE deadline END)`);
+};
+
 async function runBrowseJobInner(job: BrowseJob, deps: BrowseJobDeps): Promise<void> {
   const left = () => job.deadline - Date.now();
-  if (left() <= 0) return finish(job, "failed", { error: "timeout: it waited past its deadline" });
+  const startBy = sendBy(job);
+  if (left() <= 0 || startBy <= Date.now()) return finish(job, "failed", { error: "timeout: it waited past its deadline" });
   const lease = await deps.lease({ tenant: job.tenant, jobId: job.id, expiresAt: job.deadline, input: job.input }).catch(() => null);
   if (!lease) return finish(job, "failed", { error: "unavailable: no browser network for this call" });
   let pod: string | null = null;
@@ -541,14 +594,17 @@ async function runBrowseJobInner(job: BrowseJob, deps: BrowseJobDeps): Promise<v
   // Watched from the claim, not from the call (Codex): a caller gone while
   // the pod starts ends the job at the next step.
   const abort = new AbortController();
-  const deadline = setTimeout(() => abort.abort(), Math.max(0, left()));
+  // Until the call is sent: its start deadline (the browser's machine and pod).
+  // From the send: the call's own time, never more than what is left (FOL-718).
+  let deadline = setTimeout(() => abort.abort(), Math.max(0, startBy - Date.now()));
   const watch = setInterval(() => {
     void cancelled(job.id).then((c) => c && abort.abort(), () => undefined);
   }, 2000);
   deadline.unref?.();
   watch.unref?.();
   try {
-    const made = await deps.ensurePod({ token: lease.token, tenant: job.tenant, job: job.id, deadlineSec: Math.max(0, left() / 1000), signal: abort.signal });
+    // The pod lives to the job's deadline; it must be ready by the start deadline.
+    const made = await deps.ensurePod({ token: lease.token, tenant: job.tenant, job: job.id, deadlineSec: Math.max(0, left() / 1000), untilMs: startBy, callMs: LIMITS.deadlineMs + 5_000, signal: abort.signal });
     if ("error" in made) {
       // The reason as a short code: the sentence never fit the ops log and was dropped (dev, 25 Nov 2026).
       opsLog("warn", "browse_job.pod_failed", { tenant: job.tenant, reason: made.reason ?? "unknown" });
@@ -557,7 +613,13 @@ async function runBrowseJobInner(job: BrowseJob, deps: BrowseJobDeps): Promise<v
     pod = made.pod;
     if (abort.signal.aborted || (await cancelled(job.id))) return await finish(job, (await cancelled(job.id)) ? "cancelled" : "failed", { error: "timeout: the browser started too late" });
     if (!(await markSent(job, pod))) return await finish(job, (await cancelled(job.id)) ? "cancelled" : "failed", { error: "timeout: the browser started too late" });
+    clearTimeout(deadline);
+    // The start deadline or a cancel landed while the row was being marked
+    // (Codex): nothing has gone to the pod, so it ended, not unknown.
+    if (abort.signal.aborted || Date.now() >= startBy) return await finish(job, (await cancelled(job.id)) ? "cancelled" : "failed", { error: "timeout: the browser started too late" });
     sent = true;
+    deadline = setTimeout(() => abort.abort(), Math.max(0, Math.min(left(), LIMITS.deadlineMs)));
+    deadline.unref?.();
     const { argv, env } = programCall(job.input);
     let lines: string[];
     try {
@@ -596,7 +658,11 @@ export async function sweepBrowseJobs(now = Date.now()): Promise<number> {
   if (!databaseEnabled()) {
     let n = 0;
     for (const j of mem.values()) {
-      if (!isFinal(j.state) && j.deadline + 10_000 < now) {
+      if ((j.state === "queued" || j.state === "running") && sendBy(j) + 10_000 < now) {
+        j.state = "failed";
+        j.error = "timeout: its browser was not started in time";
+        n++;
+      } else if (!isFinal(j.state) && j.deadline + 10_000 < now) {
         j.state = j.state === "sent" ? "unknown" : "failed";
         j.error = j.state === "unknown" ? "outcome_unknown: its worker was lost after the call was sent" : "timeout: its worker was lost";
         n++;
@@ -612,7 +678,8 @@ export async function sweepBrowseJobs(now = Date.now()): Promise<number> {
         state = CASE WHEN state = 'sent' THEN 'unknown' ELSE 'failed' END,
         error = CASE WHEN state = 'sent' THEN 'outcome_unknown: its worker was lost after the call was sent' ELSE 'timeout: its worker was lost' END,
         finished_at = now()
-      WHERE state IN ('queued', 'running', 'sent') AND deadline < now() - interval '10 seconds' RETURNING id)
+      WHERE (state IN ('queued', 'running', 'sent') AND deadline < now() - interval '10 seconds')
+        OR (state IN ('queued', 'running') AND ${sendBySql()} < now() - interval '10 seconds') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   await ormRequired().execute(sql`DELETE FROM browse_jobs WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'running', 'sent')`);
   return r.rowCount ?? 0;

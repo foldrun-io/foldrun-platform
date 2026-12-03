@@ -27,7 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { checkBrowseInput, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
+import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
 import { startCodeCall } from "./code-run.ts";
@@ -639,7 +639,9 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   if (!held.ok) return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
   let ok = false;
   try {
-    const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal });
+    // A JSON reply sends nothing until the end: no start allowance, the one
+    // 45 s deadline as before FOL-718, under Cloudflare's 100 s quiet cut.
+    const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal, startMs: BROWSE_LIMITS.quietStartMs });
     if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
     // A replay was charged when it first ran.
     ok = !answer.replayed;
@@ -1429,6 +1431,16 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
 /** The most a second model's reply may weigh as it comes back (16,000 tokens of text is far under it). */
 const SECOND_REPLY_MAX = 1024 * 1024;
 
+/** A non-streaming reply carries no byte until the end and Cloudflare closes
+ *  a connection quiet for 100 s: its browses keep the one 45 s deadline
+ *  (FOL-718, quietStartMs). A stream has its pings (sseKeepAlive) and the
+ *  whole start allowance for a cold machine. */
+export function quietBrowsing(runners: ToolRunners, streaming: boolean): ToolRunners {
+  const browse = runners.browse;
+  if (streaming || !browse) return runners;
+  return { ...runners, browse: (input, ctx) => browse(input, { ...ctx, startMs: BROWSE_LIMITS.quietStartMs }) };
+}
+
 let serverToolRunnersFn: (tenant: string, keyId: string | null) => ToolRunners = platformRunners;
 export function setServerToolRunnersForTests(fn: ((tenant: string, keyId: string | null) => ToolRunners) | null): void {
   serverToolRunnersFn = fn ?? platformRunners;
@@ -1829,7 +1841,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // foldrun_extract: a step reads files with its own extract tool (the
   // egress proxy's /text door, its lease's place and network: list). Nor
   // docs_read: a step has the gallery docs tool, under its network: list.
-  const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
+  const base = quietBrowsing(serverToolRunnersFn(who.tenant, who.keyId ?? null), json.stream === true);
   // FOL-695: a run held to its hosts — its model's web_search and
   // web_fetch would reach the web from here, past the list: unavailable.
   const leaseRunners: ToolRunners = opts.fromLease?.runHeld
