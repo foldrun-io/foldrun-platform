@@ -52,6 +52,12 @@ const freePort = () =>
     });
   });
 
+/** How long a booting gateway may take to listen, in 100 ms polls: 30 s.
+ *  It boots in about 4.5 s on an idle laptop; under the full parallel suite
+ *  that passed 10 s (3 Dec 2026), failing a healthy boot. A healthy run
+ *  still answers on its first polls. */
+const BOOT_POLLS = 300;
+
 test("the process boots as the gateway, serves the door and its health, and exits on SIGTERM", async () => {
   const [doorPort, healthPort] = [await freePort(), await freePort()];
   const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "src/gateway.ts"], {
@@ -72,7 +78,7 @@ test("the process boots as the gateway, serves the door and its health, and exit
   child.stderr.on("data", (d) => (out += d));
   try {
     let door: Response | null = null;
-    for (let i = 0; i < 100 && !door; i++) {
+    for (let i = 0; i < BOOT_POLLS && !door; i++) {
       door = await fetch(`http://127.0.0.1:${doorPort}/healthz`).catch(() => null);
       if (!door) await new Promise((r) => setTimeout(r, 100));
     }
@@ -80,7 +86,7 @@ test("the process boots as the gateway, serves the door and its health, and exit
     assert.equal(door!.status, 200);
     // The health server may start a moment after the door: wait for it the same way.
     let h: Response | null = null;
-    for (let i = 0; i < 100 && !h; i++) {
+    for (let i = 0; i < BOOT_POLLS && !h; i++) {
       h = await fetch(`http://127.0.0.1:${healthPort}/healthz`).catch(() => null);
       if (!h) await new Promise((r) => setTimeout(r, 100));
     }
