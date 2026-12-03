@@ -20,7 +20,7 @@
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { asc, desc, eq, sql } from "drizzle-orm";
-import { orm, ormRequired, tx, type Db } from "./db.ts";
+import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
