@@ -80,11 +80,12 @@ import { admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyO
 /** The largest model request the gateway reads (it must read the whole body
  *  to know the model and hold the call's estimate). */
 const GATEWAY_BODY_MAX = 32 * 1024 * 1024;
-import { leaseId, openForLease, sealForLease, signLeaseRecord, signRecoveryRecord, unwrapTokenForWorker, verifyLeaseRecord, verifyRecoveryRecord, wrapTokenForWorker } from "./egress-keys.ts";
+import { egressCaPrk, hkdfExpand, leaseId, openForLease, sealForLease, signLeaseRecord, signRecoveryRecord, unwrapTokenForWorker, verifyLeaseRecord, verifyRecoveryRecord, wrapTokenForWorker } from "./egress-keys.ts";
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
-import { readReceipt, receiptKeyOf, RelayMeter } from "./traffic-receipts.ts";
-import { fetchPublic, guardedLookup, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
+import { readReceipt, receiptKeyOf, RelayMeter, type Leg } from "./traffic-receipts.ts";
+import { closeAllExchanges, closeExchangesOf, exchangeMeter, exchangePending, exchangesSettled, flushAllExchanges } from "./traffic-exchanges.ts";
+import { fetchPublic, guardedLookup, headBytes, statusLine, isPrivateAddress, privateAllowed, PrivateAddressError, upgradePublic, type ClientCert } from "./ssrf.ts";
 import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.ts";
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
 import { mintIdentityToken } from "./oidc-issuer.ts";
@@ -1414,6 +1415,7 @@ export const egressHooks: EgressHooks = {
     const mine: Issued = { lease, merged: {} };
     issued.set(key, mine);
     const door = forwardDoorUrl(base, token);
+    let releasedHere = false;
     const self: EgressLease = {
       url: `${base}/e/${token}`,
       // The search door (search-door.ts): only a grant with `search` is
@@ -1428,15 +1430,24 @@ export const egressHooks: EgressHooks = {
       // step together (traffic-receipts.ts). Kept after release.
       traffic: async () => {
         const k = receiptKeyOf(lease);
-        return k ? readReceipt(k) : null;
+        if (!k) return null;
+        // After the release: the exchanges it left in flight here end first
+        // (a sandbox that is gone closes them at once), at most 10 s. Before
+        // it, a read is a reading of what has landed so far, and changes
+        // nothing about the meters (Codex: a read must not start a release).
+        if (releasedHere) await exchangesSettled(token, 10_000);
+        return readReceipt(k);
       },
       release: async () => {
+        releasedHere = true;
         reported.delete(token);
         // Tunnels this process holds under the lease close now, so their last
         // checkpoints are sent before the runner reads the receipt. A proxy
         // replica elsewhere closes its own at its next sweep: settlement
         // (traffic plan, step 2) covers that.
         closeTunnelsOf(token);
+        // Its exchanges' meters too (traffic-exchanges.ts).
+        closeExchangesOf(token);
         await forgetSecond(lease.key);
         // FOL-145: the step is over, so is every vendor door credential minted
         // under it — the door closes their tunnels within a second.
@@ -2644,6 +2655,11 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
   if (lease.job) return deny(403, "browse: not a step's lease");
   if (browseHeld(lease)) return deny(403, "browse: this step is held to its network: list — its browser runs inside its own walled sandbox");
   if (lease.grant.runAllow) return deny(403, "browse: this run was started with its own hosts — its browser runs inside its own walled sandbox");
+  // Its browser's signed login (C4) or no call: without it the service would
+  // browse with the plain one and the pages would be billed (Codex). 502, so
+  // the step's tool neither repeats it nor browses in its own sandbox.
+  const browseUser = browseProxyUser(token);
+  if (!browseUser) return deny(502, "browse: this proxy has no key to sign the browse service's login — the call did not run");
   const n = browseInFlight.get(lease.key) ?? 0;
   if (n >= BROWSE_PER_LEASE) return deny(429, "browse: this step already has calls in flight");
   browseInFlight.set(lease.key, n + 1);
@@ -2657,11 +2673,17 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
         host: target.host,
         port: target.port,
         method: "POST",
-        path: "/call",
+        // The signed call's own path: a pod still on an older service (it
+        // keeps the program it started with) answers 404 here instead of
+        // browsing with the plain login, billable (Codex). See below.
+        path: "/call/signed",
         headers: {
           "content-type": "application/json",
           "x-foldrun-lease": token,
           ...(ca ? { "x-foldrun-egress-ca": ca } : {}),
+          // Its browser's proxy login (C4): its pages are inside the browse
+          // price. Only this pod gets it, never the step.
+          "x-foldrun-browse-user": browseUser,
         },
       });
       let size = 0;
@@ -2674,6 +2696,13 @@ async function handleBrowse(req: http.IncomingMessage, res: http.ServerResponse,
       up.on("socket", (s) => (s.connecting ? s.once("connect", () => { connected = true; }) : (connected = true)));
       up.on("response", (r) => {
         answered = true;
+        if (r.statusCode === 404) {
+          // An older browse service, mid-rollout: nothing ran. 502, which the
+          // step's tool neither repeats nor browses itself after.
+          r.resume();
+          deny(502, "browse: this step's browse service is an older version that cannot take a signed call — the call did not run; try it again");
+          return done();
+        }
         res.writeHead(r.statusCode ?? 502, { "content-type": String(r.headers["content-type"] ?? "application/json") });
         r.pipe(res);
         r.on("end", () => done());
@@ -3196,6 +3225,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     throw err;
   }
   if (!lease) return deny(401, "egress: no such lease — the step it belonged to is over");
+  heldForRelease(lease.token, res);
   const host = hostOf(parsed.target);
   if (!host) return deny(400, "egress: target is not a URL");
   // This door is for credentials: only a host a secret was granted to.
@@ -3537,7 +3567,28 @@ export function boundSecretRefusal(target: string, bound: string[]): string | nu
   return null;
 }
 
-async function forward(
+/** A request under a lease, known to the lease's release from the moment
+ *  its lease was accepted until its response or socket closes: a read
+ *  after the release waits for it, whatever it was still waiting on (a
+ *  vendor gate reading its body, a site check) (Codex). */
+function heldForRelease(token: string, closer: { once(event: "close", fn: () => void): unknown; destroyed?: boolean }): void {
+  const done = exchangePending(token);
+  if (closer.destroyed) return done();
+  closer.once("close", done);
+}
+
+/** forward(), its exchange known to the lease's release from the start: a
+ *  read after the release waits for a request still being prepared (Codex). */
+async function forward(...args: Parameters<typeof forwardExchange>): Promise<void> {
+  const done = exchangePending(args[2].token);
+  try {
+    return await forwardExchange(...args);
+  } finally {
+    done();
+  }
+}
+
+async function forwardExchange(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   lease: Lease,
@@ -3549,6 +3600,8 @@ async function forward(
    *  call that starts a session, what to do with the vendor's answer BEFORE
    *  the sandbox sees it (the answer is then read whole, ≤1 MiB). */
   override?: { target?: string; body?: Buffer; onAnswer?: (status: number, body: Buffer) => Promise<void> },
+  /** The request came from the lease's browse service (C4). */
+  browse = false,
 ): Promise<void> {
   const deny = denier(res);
   if (override?.target) target = override.target;
@@ -3831,6 +3884,25 @@ async function forward(
       body = admitted.body;
     } else if (gatewayBody) body = gatewayBody;
   }
+  // The client gone while the request was prepared: nothing is sent, and a
+  // model call already admitted is closed free (Codex).
+  if (res.destroyed || (res as unknown as { closed?: boolean }).closed || req.socket.destroyed) {
+    clearTimeout(idle);
+    if (metered) await metered.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+    return;
+  }
+  // What this exchange moves upstream, for the step's traffic receipt
+  // (traffic-exchanges.ts). Exempt: foldrun's model calls (C3 — the
+  // platform's key only; a customer's own key is traffic), and browsing (C4:
+  // the lease's browse service, and a held vendor browser's own vendor).
+  const leg: Leg = browse || supplyUsed.length > 0 || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable";
+  const exchange = exchangeMeter(lease, leg);
+  const wire = exchange ? { rx: (n: number) => exchange.add(n, 0), tx: (n: number) => exchange.add(0, n) } : undefined;
+  if (exchange) {
+    exchange.begin();
+    // The response's close is every way this exchange ends.
+    res.once("close", () => exchange.end());
+  }
   let upstream: Response;
   try {
     // Never inward: the worker can reach what a sandbox cannot, and a host
@@ -3843,7 +3915,7 @@ async function forward(
       signal: abort.signal,
       // A step's own traffic — a page, a download — streamed straight back to
       // the sandbox, never held here, so no read limit on the platform's side.
-    } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0 });
+    } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0, ...(wire ? { count: wire } : {}) });
     if (bound.dpop) {
       noteDpopNonce(url.text, upstream, bound.dpop.key);
       // The resource wants its nonce in the proof (RFC 9449 §9): once more, at
@@ -3851,7 +3923,7 @@ async function forward(
       if (body === undefined && wantsDpopNonce(upstream)) {
         await upstream.body?.cancel().catch(() => {});
         headers.DPoP = dpopProof(bound.dpop.key, { htm: method, htu: url.text, ath: dpopAth(bound.dpop.token), nonce: dpopNonceFor(url.text, bound.dpop.key)! });
-        upstream = await fetchPublic(url.text, { method, headers, redirect: "manual", signal: abort.signal } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0 });
+        upstream = await fetchPublic(url.text, { method, headers, redirect: "manual", signal: abort.signal } as RequestInit, { ...(clientCert ? { clientCert } : {}), maxBytes: Infinity, bound: boundUsed.length > 0, ...(wire ? { count: wire } : {}) });
         noteDpopNonce(url.text, upstream, bound.dpop.key);
       }
     }
@@ -4132,7 +4204,17 @@ function headersOf(h: http.IncomingHttpHeaders): Headers {
  * run, a host test mode does not hold read-safe — the frames go both ways
  * and are not read, so a write they carry could not be refused.
  */
-export async function forwardUpgrade(
+/** forwardUpgrade(), known to the lease's release while it prepares. */
+export async function forwardUpgrade(...args: Parameters<typeof upgradeExchange>): Promise<void> {
+  const done = exchangePending(args[3].token);
+  try {
+    return await upgradeExchange(...args);
+  } finally {
+    done();
+  }
+}
+
+async function upgradeExchange(
   req: http.IncomingMessage,
   socket: net.Socket,
   head: Buffer,
@@ -4140,6 +4222,8 @@ export async function forwardUpgrade(
   target: string,
   host: string,
   started: number,
+  /** The upgrade came from the lease's browse service (C4). */
+  browse = false,
 ): Promise<void> {
   const refuse = async (status: number, message: string) => {
     await store().append(lease.key, { kind: "line", text: `egress: WebSocket ${host} — refused: ${message}` }).catch(() => {});
@@ -4194,6 +4278,54 @@ export async function forwardUpgrade(
     return answerSocket(socket, 403, `egress: ${wsHeld}`);
   }
 
+  // What the upgrade moves upstream, for the step's traffic receipt: each
+  // attempt's own connection (upgradePublic pools nothing), its handshake,
+  // an answer that refused it, and every frame after a 101 — the HTTP bytes
+  // above TLS, as forward() counts them. Browsing is exempt (C4).
+  // The client gone while the handshake was prepared — closed, or a clean
+  // FIN that leaves it half-open: nothing is opened, nothing metered (Codex).
+  if (socket.destroyed || (socket as unknown as { _readableState?: { ended?: boolean } })._readableState?.ended === true) {
+    socket.destroy();
+    return;
+  }
+  const exchange = exchangeMeter(lease, browse || (lease.grant.vendorDoor && vendorForHost(host)) ? "exempt" : "billable");
+  if (exchange) {
+    exchange.begin();
+    socket.once("close", () => exchange.end());
+  }
+  // The handshake and an answer that refused it count by the normalised
+  // rules forward() uses (traffic-exchanges.ts): the request head as sent,
+  // once the site answers; the status line by its code; the answer's body
+  // as it came. Only the frames after a 101 count from the socket.
+  const handshakeBytes = (sent: http.OutgoingHttpHeaders) => headBytes(`GET ${u.pathname}${u.search} HTTP/1.1`, sent);
+  const answerHead = (status: number, rawHeaders: string[]) => headBytes(statusLine(status), rawHeaders);
+  /** Frames after a 101, from the upgraded socket's own counters. */
+  const meterFrames = (s: net.Socket, upHead: Buffer): (() => void) => {
+    if (!exchange) return () => undefined;
+    // From here: what the socket moved before (the handshake) is counted
+    // already; the bytes that came with the 101 are the first frames.
+    let last = { rx: s.bytesRead - upHead.length, tx: s.bytesWritten - s.writableLength };
+    // Sent: what left, not what waits in the buffer; sampled only while the
+    // socket lives (a destroyed one reads its buffer as empty). Received
+    // stays true after the close.
+    const sample = () => {
+      const rx = s.bytesRead;
+      const tx = s.destroyed ? last.tx : Math.max(last.tx, s.bytesWritten - s.writableLength);
+      exchange.add(Math.max(0, rx - last.rx), Math.max(0, tx - last.tx));
+      last = { rx: Math.max(rx, last.rx), tx: Math.max(tx, last.tx) };
+    };
+    const clock = setInterval(sample, 5_000);
+    clock.unref?.();
+    s.on("data", sample);
+    s.on("drain", sample);
+    s.once("end", sample);
+    s.once("finish", sample);
+    s.once("close", () => {
+      clearInterval(clock);
+      sample();
+    });
+    return sample;
+  };
   const record = async (status: number) => {
     await store().append(lease.key, { kind: "call", key: `GET ${host}${shown} → ${status}${status === 101 ? " (WebSocket)" : ""}`, ms: Date.now() - started, secrets: [...used] }).catch(() => {});
     for (const name of used) {
@@ -4224,6 +4356,7 @@ export async function forwardUpgrade(
       void refuse(err instanceof PrivateAddressError ? 403 : 400, err instanceof Error ? err.message : String(err));
       return;
     }
+    const sentHeaders = out.getHeaders();
     let settled = false;
     // An attempt given up for a retry: what it does as it closes is not the
     // client's business.
@@ -4260,7 +4393,20 @@ export async function forwardUpgrade(
       for (let k = 0; k + 1 < res.rawHeaders.length; k += 2) lines.push(`${res.rawHeaders[k]}: ${res.rawHeaders[k + 1]}`);
       socket.write(`${lines.join("\r\n")}\r\n\r\n`);
       if (upHead.length) socket.write(upHead);
+      exchange?.add(answerHead(101, res.rawHeaders), handshakeBytes(sentHeaders));
+      const sample = meterFrames(upstream, upHead);
       if (head.length) upstream.write(head);
+      // What the client sends is written upstream by the pipe after its data
+      // event: sampled on the next turn, so a frame sent just before a reset
+      // counts while the socket still lives. Listened to only now, with the
+      // pipe attached: earlier it would put the client socket in flowing
+      // mode and lose bytes before the 101 (Codex).
+      if (exchange) {
+        setImmediate(sample);
+        const onClient = () => setImmediate(sample);
+        socket.on("data", onClient);
+        upstream.once("close", () => socket.off("data", onClient));
+      }
       upstream.on("error", () => socket.destroy());
       socket.on("close", () => upstream.destroy());
       upstream.on("close", () => socket.destroy());
@@ -4270,6 +4416,9 @@ export async function forwardUpgrade(
     });
     out.on("response", (res) => {
       const status = res.statusCode ?? 502;
+      // An answer that is not a 101: counted as forward() counts one.
+      exchange?.add(answerHead(status, res.rawHeaders), handshakeBytes(sentHeaders));
+      res.on("data", (d: Buffer) => exchange?.add(d.length, 0));
       if (bound.dpop) {
         const seen = headersOf(res.headers);
         noteDpopNonce(url.text, { headers: seen }, bound.dpop.key);
@@ -4345,6 +4494,57 @@ export async function forwardUpgrade(
 // Private addresses are refused whatever the list says (ssrf.ts): the
 // worker can reach what a sandbox must not.
 
+// The browse service's own proxy login (traffic plan C4: browsing is inside
+// the browse price, on every leg). The proxy's /browse door hands the
+// step's browse service a user name signed for the lease, beside the lease
+// token it already holds; the browser it starts sends that name to the
+// forward door, and its bytes are counted as exempt. The step never sees
+// the name (the door's answer does not carry it), and without the proxy's
+// key it cannot make one: a name that does not verify is simply the step's
+// own traffic. The key is derived from the egress CA key, which every proxy
+// holds and no sandbox does.
+const BROWSE_USER_INFO = "foldrun browse proxy user v1";
+let browseKeyMemo: { prk: Buffer; key: Buffer } | null = null;
+function browseUserKey(): Buffer | null {
+  try {
+    const prk = egressCaPrk();
+    if (!browseKeyMemo || !browseKeyMemo.prk.equals(prk)) browseKeyMemo = { prk, key: hkdfExpand(prk, BROWSE_USER_INFO, 32) };
+    return browseKeyMemo.key;
+  } catch {
+    return null;
+  }
+}
+
+/** The proxy user name the browse service's browser sends for a lease;
+ *  null when this proxy has no key to sign with. */
+export function browseProxyUser(token: string): string | null {
+  const key = browseUserKey();
+  if (!key) return null;
+  return `browse.${crypto.createHmac("sha256", key).update(`browse\0${token}`).digest("base64url")}`;
+}
+
+/** The signed forward credential's password, `<token>.<signature>`: a
+ *  proxy older than C4 refuses it (its token rule has no dot), so a
+ *  mixed-version rollout can never count the service's pages as the
+ *  step's (Codex). The signature is browseProxyUser's, without its prefix. */
+const SIGNED_PASSWORD = /^([A-Za-z0-9_-]{16,})\.([A-Za-z0-9_-]{43})$/;
+
+/** Did this Proxy-Authorization come from the lease's browse service? */
+export function isBrowseCredential(header: string | string[] | undefined, token: string): boolean {
+  const v = Array.isArray(header) ? header[0] : header;
+  const m = v?.match(/^Basic\s+([A-Za-z0-9+/=]+)\s*$/i);
+  if (!m) return false;
+  const decoded = Buffer.from(m[1], "base64").toString("utf8");
+  const i = decoded.indexOf(":");
+  const signed = i >= 0 ? decoded.slice(i + 1).match(SIGNED_PASSWORD) : null;
+  if (!signed || signed[1] !== token) return false;
+  const want = browseProxyUser(token);
+  if (!want) return false;
+  const got = Buffer.from(signed[2]);
+  const exp = Buffer.from(want.slice("browse.".length));
+  return got.length === exp.length && crypto.timingSafeEqual(got, exp);
+}
+
 /** The lease token a forward-door request carries: the password of
  *  Proxy-Authorization's Basic credential. */
 export function proxyToken(header: string | string[] | undefined): string | null {
@@ -4354,6 +4554,12 @@ export function proxyToken(header: string | string[] | undefined): string | null
   const decoded = Buffer.from(m[1], "base64").toString("utf8");
   const i = decoded.indexOf(":");
   const token = i >= 0 ? decoded.slice(i + 1) : decoded;
+  // The browse service's signed form carries the token before its dot, and
+  // counts only with a signature this proxy can check: a replica that cannot
+  // (no key, another key mid-rotation) refuses it, never takes it as the
+  // step's own billable traffic (Codex).
+  const signed = token.match(SIGNED_PASSWORD);
+  if (signed) return isBrowseCredential(Array.isArray(header) ? header[0] : header, signed[1]) ? signed[1] : null;
   return /^[A-Za-z0-9_-]{16,}$/.test(token) ? token : null;
 }
 
@@ -4447,6 +4653,7 @@ async function handleForwardHttp(req: http.IncomingMessage, res: http.ServerResp
     if (got.status === 407) res.setHeader("proxy-authenticate", 'Basic realm="foldrun"');
     return deny(got.status, got.message);
   }
+  heldForRelease(got.lease.token, res);
   const target = req.url ?? "";
   const host = hostOf(target);
   if (!host) return deny(400, "egress: not an absolute http:// URL");
@@ -4462,7 +4669,7 @@ async function handleForwardHttp(req: http.IncomingMessage, res: http.ServerResp
   // is destroyed (forward() cancels the upstream on its close). Scoped to
   // the request, not the socket, which keep-alive reuses for the next one.
   if (!requestDeadline(got.lease, res)) return deny(407, "egress: no such lease — the step it belonged to is over");
-  return forward(req, res, got.lease, target, host, started);
+  return forward(req, res, got.lease, target, host, started, undefined, isBrowseCredential(req.headers["proxy-authorization"], got.lease.token));
 }
 
 /** The URL an intercepted request goes to: the tunnel's own host and port,
@@ -4485,7 +4692,7 @@ export function interceptedTarget(t: { host: string; port: number }, raw: string
 
 /** The socket property an intercepted connection carries its lease on. */
 const TUNNEL = Symbol("foldrun.tunnel");
-type Tunneled = { token: string; host: string; port: number };
+type Tunneled = { token: string; host: string; port: number; browse?: boolean };
 
 /** Requests inside an intercepted TLS connection: never listening, fed one
  *  socket per bound-site CONNECT. */
@@ -4503,12 +4710,13 @@ const intercepted = http.createServer((req, res) => {
       throw err;
     }
     if (!lease) return deny(401, "egress: no such lease — the step it belonged to is over");
+    heldForRelease(lease.token, res);
     const target = interceptedTarget(t, req.url);
     if (!target) return deny(400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
     const gate = await vendorGate(req, lease, target, t.host);
     if (gate && "refuse" in gate) return deny(gate.status, `egress: ${gate.refuse}`);
-    return forward(req, res, lease, target, t.host, started, gate?.override);
+    return forward(req, res, lease, target, t.host, started, gate?.override, t.browse === true);
   })().catch((err) => {
     if (!res.headersSent) deny(500, String(err));
     else res.end();
@@ -4536,12 +4744,13 @@ intercepted.on("upgrade", (req: http.IncomingMessage, socket: net.Socket, head: 
       throw err;
     }
     if (!lease) return answerSocket(socket, 401, "egress: no such lease — the step it belonged to is over");
+    heldForRelease(lease.token, socket);
     const target = interceptedTarget(t, req.url);
     if (!target) return answerSocket(socket, 400, "egress: a request inside a tunnel names a path on its own host only");
     // FOL-145: the vendor rules hold on this door too (Codex review).
     const g = await vendorUpgradeGate(lease, target, t.host);
     if (g && "refuse" in g) return answerSocket(socket, 403, `egress: ${g.refuse}`);
-    return forwardUpgrade(req, socket, head, lease, g?.target ?? target, t.host, started);
+    return forwardUpgrade(req, socket, head, lease, g?.target ?? target, t.host, started, t.browse === true);
   })().catch((err) => {
     if (!socket.destroyed) answerSocket(socket, 500, `egress: ${err instanceof Error ? err.message : String(err)}`);
   });
@@ -4560,6 +4769,8 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
   const got = await leaseFor(req.headers["proxy-authorization"]);
   if ("status" in got) return refuseConnect(socket, got.status, got.message);
   const { lease } = got;
+  // The lease's browse service (C4): what it moves is inside the browse price.
+  const browse = isBrowseCredential(req.headers["proxy-authorization"], lease.token);
   // Past its lease check and opening: a release meanwhile is remembered
   // until this connection is registered or gone (egress-tunnels.ts).
   const opened_ = connectOpening(lease.token);
@@ -4615,7 +4826,7 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     // matches a key in the chain it is sent — never the leaf's own.
     const secure = new tls.TLSSocket(socket, { isServer: true, cert: `${leaf.cert.trimEnd()}\n${egressCaPem().trimEnd()}\n`, key: leaf.key, ALPNProtocols: ["http/1.1"] });
     secure.on("error", () => undefined);
-    (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port };
+    (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port, browse };
     // Closed when the lease ends, as a tunnel is (egress-tunnels.ts).
     const keptHere = trackTunnel(lease.token, socket);
     opened_();
@@ -4658,7 +4869,7 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     // that never left (Codex). The close takes the last live sample then.
     counts = () => (upstream.destroyed ? sent : (sent = { rx: upstream.bytesRead, tx: Math.max(sent.tx, upstream.bytesWritten - upstream.writableLength) }));
     if (receipt) {
-      const m = (meter = new RelayMeter(receipt, "billable", counts));
+      const m = (meter = new RelayMeter(receipt, browse ? "exempt" : "billable", counts));
       // On bytes too, not only the clock: a fast transfer checkpoints every
       // CHECKPOINT_BYTES, so a proxy that dies loses at most that (Codex).
       // An upload's chunk is written upstream by the pipe after this
@@ -4793,6 +5004,7 @@ export function startEgressProxy(listenPort = port()): Promise<{ port: number; c
           return answerSocket(socket, 503, err instanceof Error ? err.message : "egress: the lease store did not answer");
         }
         if (!lease) return answerSocket(socket, 401, "egress: no such lease — the step it belonged to is over");
+        heldForRelease(lease.token, socket);
         const host = hostOf(parsed.target);
         if (!host || !grantedHost(lease.grant, host)) return answerSocket(socket, 403, "egress: a WebSocket through this door is for a held vendor browser's own vendor only");
         const g = await vendorUpgradeGate(lease, parsed.target, host);
@@ -4848,7 +5060,8 @@ export function drainEgressProxy(graceMs: number): Promise<boolean> {
       // …and the tunnels, which closeAllConnections does not reach.
       closeAllTunnels();
       stopSweep();
-      resolve(false);
+      // The exchanges' last checkpoints land before the process exits (Codex).
+      void flushAllExchanges(5_000).then(() => resolve(false));
     }, graceMs);
     timer.unref();
     s.close(() => {
@@ -4856,7 +5069,7 @@ export function drainEgressProxy(graceMs: number): Promise<boolean> {
       done = true;
       clearTimeout(timer);
       stopSweep();
-      resolve(true);
+      void flushAllExchanges(5_000).then(() => resolve(true));
     });
     // Keep-alive sockets with nothing in flight would hold close() open.
     s.closeIdleConnections?.();
@@ -4872,6 +5085,7 @@ export function stopEgressProxy(): Promise<void> {
     if (!s) return resolve();
     s.closeAllConnections?.();
     closeAllTunnels();
+    closeAllExchanges();
     s.close(() => resolve());
   });
 }
