@@ -294,6 +294,8 @@ export const OPEN_SETTINGS: SettingDef[] = [
 
   // Admission — read by the open reservation gate
   { key: "billing.max_run_exposure", env: "FOLDRUN_MAX_RUN_EXPOSURE", type: "number", min: 0, max: 10000, default: null, group: "billing", label: "Balance held per run", help: "What admission holds of the balance for each unsettled run. 0: the flow's own history decides.", unit: "USD", owner: true },
+  // Credits display (owner, 3 Dec 2026; foldrun-infra docs/pricing-credits-plan.md)
+  { key: "billing.credits_per_usd", env: "FOLDRUN_CREDITS_PER_USD", type: "number", min: 0, max: 100000, default: null, group: "billing", label: "Credits per US dollar", help: "How many credits one US dollar shows as, wherever an amount is shown (100: 1 credit is $0.01). Amounts are still kept in dollars; only what people see converts. Unset: amounts show in dollars.", owner: true },
 ];
 
 /** Checks across keys. Each names the keys it reads; the hosted build adds

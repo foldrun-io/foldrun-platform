@@ -17,6 +17,7 @@
 // Without billing (an install that bills nothing) the quantities are still
 // reported; rates and credits are null/0.
 
+import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
 import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
@@ -142,7 +143,11 @@ export async function usageBreakdowns(
   const period = usagePeriod(opts.from, opts.to);
   const b = billing();
   const rates = b.meterRates?.() ?? null;
-  const creditUsd = rates?.creditUsd ?? 0.01;
+  // One rate with every other figure (FOL-669): the meter rates' (hosted:
+  // the console's billing.credits_per_usd, else its credit), else the
+  // console's rate alone; 0.01 only where neither exists.
+  const perUsd = creditsRate();
+  const creditUsd = rates?.creditUsd ?? (perUsd ? 1 / perUsd : 0.01);
   const accountWide = (opts.workspaces ?? null) === null;
 
   // ---- the runs of the period, in the caller's workspaces

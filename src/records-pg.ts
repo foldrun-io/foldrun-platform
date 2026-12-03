@@ -405,6 +405,36 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
           [tenant, workspace, runId, kind, ref, JSON.stringify(data)],
         );
       },
+      // FOL-669: a run with the stamp it was read at (microseconds of its
+      // last write, as runStamp), and a write only while it is still there.
+      async runGetStamped(tenant, workspace, id) {
+        const r = await ask("SELECT record, (extract(epoch from updated_at) * 1000000)::bigint AS us FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
+        return r.rows[0] ? { run: asRun(r.rows[0].record), stamp: String(r.rows[0].us) } : null;
+      },
+      async runPutIf(tenant, workspace, run, summary, live, stamp) {
+        const r = await ask(
+          `WITH up AS (
+             UPDATE run_records SET flow = $4, status = $5, live = $6, started_at = $7, finished_at = $8,
+               summary = $9::jsonb, record = $10::jsonb, updated_at = clock_timestamp()
+             WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND (extract(epoch from updated_at) * 1000000)::bigint = $11::bigint
+             RETURNING tenant, workspace, run_id)
+           SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`,
+          [...runValues(tenant, workspace, run, summary, live), stamp],
+        );
+        return r.rows.length === 1;
+      },
+      // FOL-669: one winner per key across every process — a budget gate's
+      // one answer. Inserted only when absent; what is stored after is returned.
+      async stepClaim(tenant, workspace, runId, kind, ref, data) {
+        const ins = await ask(
+          `INSERT INTO run_step_state (tenant, workspace, run_id, kind, ref, data) VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+           ON CONFLICT (tenant, workspace, run_id, kind, ref) DO NOTHING RETURNING data`,
+          [tenant, workspace, runId, kind, ref, JSON.stringify(data)],
+        );
+        if (ins.rows[0]) return ins.rows[0].data;
+        const r = await ask("SELECT data FROM run_step_state WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND kind = $4 AND ref = $5", [tenant, workspace, runId, kind, ref]);
+        return r.rows[0] ? r.rows[0].data : undefined;
+      },
       async stepRuns(tenant, workspace, kind) {
         const r = await ask("SELECT DISTINCT run_id FROM run_step_state WHERE tenant = $1 AND workspace = $2 AND kind = $3", [tenant, workspace, kind]);
         return r.rows.map((x) => String(x.run_id));
