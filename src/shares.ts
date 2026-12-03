@@ -47,6 +47,8 @@ import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
 import { fileStoreEnabled, getFile, readFileBytes, openFile, storedSize } from "../../foldrun-core/src/storage.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
+import { accountNameRetired } from "./retired-names.ts";
 
 /**
  * The folder file a share names, or null: a regular file whose real path is
@@ -175,12 +177,10 @@ function readAll(): Share[] {
   }
 }
 
+/** Whole, through a temporary file renamed over (a reader never sees half a manifest), 0600 (it holds the
+ *  tokens). Only under withDataLock: the account delete rewrites this file from another process (FOL-574). */
 function writeAll(shares: Share[]) {
-  const file = sharesFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(shares, null, 2));
-  fs.renameSync(tmp, file); // atomic, so a concurrent reader never sees half a manifest
+  writeFileWhole(sharesFile(), JSON.stringify(shares, null, 2));
 }
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
@@ -253,7 +253,15 @@ export async function createShare(
   // one: the previous link may already be somewhere it cannot be recalled
   // from, and its expiry is its own.
   if (databaseEnabled()) await ormRequired().insert(sharesTable).values(shareToRow(share));
-  else writeAll([...readAll(), share]);
+  // Without a database, looked at again under the lock the account delete takes (FOL-574): a link asked for
+  // while the account was being deleted finds its file gone and is refused, not left to serve a later
+  // account given the same name.
+  else
+    await withDataLock(() => {
+      // A file put back after its account was deleted (an upload that finished late) is not shared either.
+      if (accountNameRetired(tenant) || (folderFile(tenant, workspace, norm) === null && !storedPath(tenant, workspace, norm))) throw new Error(`file not found: ${rel}`);
+      writeAll([...readAll(), share]);
+    });
   return share;
 }
 
@@ -379,12 +387,14 @@ export async function listShares(tenant: string, workspace?: string): Promise<Sh
  *  route is `/workspaces/<ws>/shares`, and the name in the URL means it. */
 export async function revokeShare(tenant: string, token: string, workspace?: string): Promise<boolean> {
   if (!databaseEnabled()) {
-    const shares = readAll();
-    const hit = shares.find((s) => s.token === token && s.tenant === tenant && (!workspace || s.workspace === workspace));
-    if (!hit || hit.revokedAt) return false;
-    hit.revokedAt = new Date().toISOString();
-    writeAll(shares);
-    return true;
+    return withDataLock(() => {
+      const shares = readAll();
+      const hit = shares.find((s) => s.token === token && s.tenant === tenant && (!workspace || s.workspace === workspace));
+      if (!hit || hit.revokedAt) return false;
+      hit.revokedAt = new Date().toISOString();
+      writeAll(shares);
+      return true;
+    });
   }
   const got = await ormRequired()
     .update(sharesTable)
@@ -401,13 +411,15 @@ export async function revokeShare(tenant: string, token: string, workspace?: str
 export async function pruneShares(olderThanDays = 30): Promise<number> {
   const cutoff = Date.now() - olderThanDays * 86_400_000;
   if (!databaseEnabled()) {
-    const shares = readAll();
-    const keep = shares.filter((s) => {
-      const dead = s.revokedAt ?? s.expiresAt;
-      return !dead || Date.parse(dead) > cutoff;
+    return withDataLock(() => {
+      const shares = readAll();
+      const keep = shares.filter((s) => {
+        const dead = s.revokedAt ?? s.expiresAt;
+        return !dead || Date.parse(dead) > cutoff;
+      });
+      if (keep.length !== shares.length) writeAll(keep);
+      return shares.length - keep.length;
     });
-    if (keep.length !== shares.length) writeAll(keep);
-    return shares.length - keep.length;
   }
   const at = new Date(cutoff);
   // The file rule, as SQL: dead is revokedAt if set, else expiresAt.
@@ -440,17 +452,19 @@ export async function importSharesFile(): Promise<number> {
  */
 export async function revokeWorkspaceShares(tenant: string, workspace: string): Promise<number> {
   if (!databaseEnabled()) {
-    const shares = readAll();
-    const now = new Date().toISOString();
-    let n = 0;
-    for (const s of shares) {
-      if (s.tenant === tenant && s.workspace === workspace && !s.revokedAt) {
-        s.revokedAt = now;
-        n++;
+    return withDataLock(() => {
+      const shares = readAll();
+      const now = new Date().toISOString();
+      let n = 0;
+      for (const s of shares) {
+        if (s.tenant === tenant && s.workspace === workspace && !s.revokedAt) {
+          s.revokedAt = now;
+          n++;
+        }
       }
-    }
-    if (n) writeAll(shares);
-    return n;
+      if (n) writeAll(shares);
+      return n;
+    });
   }
   const got = await ormRequired()
     .update(sharesTable)
@@ -470,16 +484,18 @@ export async function moveWorkspaceShares(tenant: string, from: string, to: stri
   if (from === to) return 0;
   await revokeWorkspaceShares(tenant, to);
   if (!databaseEnabled()) {
-    const shares = readAll();
-    let n = 0;
-    for (const s of shares) {
-      if (s.tenant === tenant && s.workspace === from) {
-        s.workspace = to;
-        n++;
+    return withDataLock(() => {
+      const shares = readAll();
+      let n = 0;
+      for (const s of shares) {
+        if (s.tenant === tenant && s.workspace === from) {
+          s.workspace = to;
+          n++;
+        }
       }
-    }
-    if (n) writeAll(shares);
-    return n;
+      if (n) writeAll(shares);
+      return n;
+    });
   }
   const got = await ormRequired()
     .update(sharesTable)
@@ -491,7 +507,16 @@ export async function moveWorkspaceShares(tenant: string, from: string, to: stri
 
 /** Every link an account ever minted — with the account. */
 export async function deleteShares(tenant: string): Promise<number> {
-  if (!databaseEnabled()) return 0;
+  // Without a database too (FOL-574): its links left in shares.json would serve a later account given its name.
+  if (!databaseEnabled()) {
+    return withDataLock(() => {
+      // Read strictly: a file that cannot be read is an error here, never "no links" (the delete stops).
+      const shares = fs.existsSync(sharesFile()) ? (JSON.parse(fs.readFileSync(sharesFile(), "utf8")) as Share[]) : [];
+      const keep = shares.filter((s) => s.tenant !== tenant);
+      if (keep.length !== shares.length) writeAll(keep);
+      return shares.length - keep.length;
+    });
+  }
   return (await ormRequired().delete(sharesTable).where(eq(sharesTable.tenant, tenant)).returning({ token: sharesTable.token })).length;
 }
 

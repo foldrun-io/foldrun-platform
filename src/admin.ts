@@ -25,6 +25,7 @@
 // console every read of an absent row is "an ordinary account".
 
 import fs from "node:fs";
+import { ownedLike } from "./data-lock.ts";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
@@ -298,9 +299,14 @@ export async function assertNotPaused(tenant: string, workspace: string): Promis
 export async function appendAudit(entry: AuditEntry): Promise<void> {
   if (!databaseEnabled()) {
     const file = auditFile();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const fresh = !fs.existsSync(file);
+    if (!fs.existsSync(path.dirname(file))) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      ownedLike(path.dirname(file), dataRoot()); // root running a delete first: the server still writes here
+    }
     // O_APPEND: a whole line lands whole even if two admins act at once.
     fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+    if (fresh) ownedLike(file, dataRoot());
     return;
   }
   await ormRequired().insert(auditLog).values({
@@ -350,7 +356,13 @@ export async function importOperatorFiles(): Promise<{ accounts: number; audit: 
 
 /** The operator's state about a deleted account goes; its audit stays. */
 export async function deleteAdminState(tenant: string): Promise<boolean> {
-  if (!databaseEnabled()) return false;
+  if (!databaseEnabled()) {
+    // Its file too (FOL-574): a new account given its name must not inherit its plan or model-key lever.
+    const file = stateFile(tenant);
+    if (!fs.existsSync(file)) return false;
+    fs.rmSync(file, { force: true });
+    return true;
+  }
   return tx(async (t) => {
     const gone = (await t.delete(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).returning({ tenant: operatorAccounts.tenant })).length === 1;
     if (gone) await announceSettings(t, "grants");

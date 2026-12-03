@@ -17,6 +17,7 @@
 import { deleteTenantMediaReads } from "./media-reads.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
@@ -25,7 +26,7 @@ import { deleteModelChoice } from "./model-choice.ts";
 import { deleteFlowState } from "./flow-state.ts";
 import { deleteNotices } from "./notices.ts";
 import { deleteShares } from "./shares.ts";
-import { deleteAdminState } from "./admin.ts";
+import { appendAudit, deleteAdminState } from "./admin.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { destroyTenantKey } from "./tenant-keys.ts";
 import { deleteTenantPeopleDb, PEOPLE_LOCK } from "./users-db.ts";
@@ -53,6 +54,9 @@ import { deleteTenantRecords } from "./records-pg.ts";
 import { deleteTenantMarks } from "./marks.ts";
 import { deleteTenantRuntimeArchives } from "./runtime-archives.ts";
 import { deleteTenantExtracts } from "./extract.ts";
+import { ownedLike, withDataLock, writeFileWhole } from "./data-lock.ts";
+import { accountNameRetired, INSTALL_DIRS, retireAccountName } from "./retired-names.ts";
+import { collapsePeople, expandPeople, snapshotPeople, type PersonLike, type Stored } from "./people.ts";
 
 export interface DeletionReport {
   tenant: string;
@@ -69,6 +73,9 @@ export interface DeletionReport {
    *  (they are in another account, which became their first). */
   peopleRemoved?: number;
   peopleMoved?: number;
+  /** FOL-574: its public links, and the OAuth codes and tokens the install's file held for it. */
+  sharesRemoved?: number;
+  oauthRemoved?: number;
 }
 
 /**
@@ -90,6 +97,21 @@ export async function deleteTenant(
     // a runbook; the account's own name has to be typed while looking at it.
     throw new Error(`refusing to delete: confirm must be exactly "${tenant}"`);
   }
+  // Folders at the data root that are the install's own, not an account's (FOL-574, Codex): deleting one by
+  // name would take the operator's audit and every account's settings with it.
+  if (INSTALL_DIRS.has(tenant)) throw new Error(`refusing to delete: "${tenant}" is the install's own folder, not an account`);
+  // Without a database, audited before anything is destroyed (with one, the row below, as before).
+  // And its name retired (retired-names.ts), under the lock a sign-up takes, so no new account is given it
+  // while this runs, after it stops halfway, or later, when a request authorized for this one lands.
+  if (!databaseEnabled()) {
+    // Only a name this install has: retiring one it never had would shut a fresh install's setup door
+    // (retired-names.ts anyAccountRetired; Codex). A rerun of a delete finds the name retired already.
+    await withDataLock(() => {
+      if (!accountOnRecord(tenant)) throw Object.assign(new Error(`no account "${tenant}" on this install`), { status: 404 });
+    });
+    await appendAudit({ t: new Date().toISOString(), by: opts.by, tenant, action: "tenant.deleted" });
+    await withDataLock(() => retireAccountName(tenant, opts.by));
+  }
 
   // The account's search and browser pods, if it has them right now. Best
   // effort and first: they hold nothing of theirs, but they are running
@@ -110,6 +132,31 @@ export async function deleteTenant(
   // (the folder removed below holds the file-mode index; Codex).
   await deleteTenantSnapshots(tenant);
 
+  // Without a database everything from here runs holding the install's people-files lock (FOL-574): the
+  // web server writes keys.json, users.json, shares and OAuth codes from its own process, and a sign-up or a
+  // key for this name must not land between one cleanup by name and the next (it would find the name free
+  // and lose its files to the rest of this delete). Calls inside that take the lock themselves run straight
+  // through. A sign-up meanwhile waits, or is told to retry.
+  if (databaseEnabled()) return deleteTenantRest(tenant, opts);
+  const report = await withDataLock(() => deleteTenantRest(tenant, opts));
+  // Its folder, moved aside under the lock, is removed outside it: a large one must not keep every other
+  // account's sign-ups and keys waiting (Codex). Aside under its own name, so a delete stopped here is
+  // finished by running it again.
+  for (const aside of asideFolders(tenant)) {
+    fs.rmSync(aside, { recursive: true, force: true });
+    report.filesRemoved = true;
+  }
+  return report;
+}
+
+const deletingDir = () => path.join(dataRoot(), ".deleting");
+/** Folders of `tenant` moved aside by a delete (this one or one that stopped before removing them). */
+function asideFolders(tenant: string): string[] {
+  const mine = path.join(deletingDir(), tenant);
+  return fs.existsSync(mine) ? [mine] : [];
+}
+
+async function deleteTenantRest(tenant: string, opts: { confirm: string; by: string }): Promise<DeletionReport> {
   const report: DeletionReport = {
     tenant,
     keyDestroyed: false,
@@ -186,6 +233,15 @@ export async function deleteTenant(
     // The shred, last of the database work: once this is gone, anything of
     // theirs that survives anywhere is noise.
     report.keyDestroyed = await destroyTenantKey(tenant);
+  } else {
+    // Without a database (FOL-574) the same records are files at the data root, outside its folder: its
+    // links, invites and unfinished OAuth connections, and what the operator set for it. Its keys and people
+    // go last (below), so a delete stopped halfway leaves the account's own people able to see it, never an
+    // empty install whose first-sign-up door opens onto its files.
+    report.sharesRemoved = await deleteShares(tenant);
+    report.invitesRemoved = await deleteTenantInvites(tenant);
+    sweepOAuthPendingFiles(tenant);
+    await deleteAdminState(tenant);
   }
 
   // Its outbound webhook log, the mail choices made in it and the feature
@@ -216,7 +272,7 @@ export async function deleteTenant(
   if (databaseEnabled()) await deleteTenantRuntimeArchives(tenant);
   // Its team invites: an address each was sent to, and a pending one must
   // not outlive the account it would join.
-  report.invitesRemoved = await deleteTenantInvites(tenant).catch((err) => {
+  report.invitesRemoved += await deleteTenantInvites(tenant).catch((err) => {
     opsError("tenant_delete.invites_failed", err, { tenant });
     return 0;
   });
@@ -235,9 +291,24 @@ export async function deleteTenant(
 
   const dir = path.join(dataRoot(), tenant);
   if (fs.existsSync(dir)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (databaseEnabled()) fs.rmSync(dir, { recursive: true, force: true });
+    else {
+      // Without a database, moved aside (one rename, under the lock) and removed after it (deleteTenant).
+      // `.deleting/<tenant>/<n>`: no name grows longer than the account's own (Codex).
+      if (!fs.existsSync(deletingDir())) {
+        fs.mkdirSync(deletingDir(), { recursive: true });
+        ownedLike(deletingDir(), dataRoot()); // a later delete run as the data's owner can still use it (Codex)
+      }
+      const aside = path.join(deletingDir(), tenant);
+      if (!fs.existsSync(aside)) {
+        fs.mkdirSync(aside);
+        ownedLike(aside, dataRoot()); // the data's owner can finish a delete root began (Codex)
+      }
+      fs.renameSync(dir, path.join(aside, crypto.randomBytes(6).toString("hex")));
+    }
     report.filesRemoved = true;
   }
+
   // Again, now that the folder is gone: a commit from another pod that passed
   // its guard while the account's folder still existed has left rows behind.
   try {
@@ -245,5 +316,107 @@ export async function deleteTenant(
   } catch (err) {
     opsError("tenant_delete.journal_failed", err, { tenant });
   }
+  // Without a database, last: its keys, people and OAuth codes and tokens (see above).
+  if (!databaseEnabled()) Object.assign(report, sweepPeopleFiles(tenant));
   return report;
+}
+
+/** The install's people files, read whole and written back only when they changed. Absent is empty. */
+function readRoot<T>(name: string, empty: T): T {
+  const file = path.join(dataRoot(), name);
+  if (!fs.existsSync(file)) return empty;
+  return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+}
+const writeRoot = (name: string, value: unknown) => writeFileWhole(path.join(dataRoot(), name), JSON.stringify(value, null, 2));
+
+/**
+ * An account's people, API keys and OAuth codes and tokens, out of the install's files (FOL-574), as the
+ * database branch does with rows. Run under withDataLock.
+ *
+ * - keys.json: its keys go (web's file-mode delete drops a record too); nothing of them stays for a later
+ *   account given the same name.
+ * - users.json: its memberships end as deleteTenantPeopleDb ends them — a person who joined another account
+ *   moves to the one joined earliest, one in no other account goes (people.ts collapsePeople).
+ * - .mcp-oauth-tokens.json: its codes (with the grant one would have become), access and refresh tokens;
+ *   .mcp-oauth-clients.json: machine clients registered for it.
+ */
+export function sweepPeopleFiles(tenant: string): { keysRevoked: number; peopleRemoved: number; peopleMoved: number; oauthRemoved: number } {
+  const keys = readRoot<Array<{ tenant: string; revokedAt?: string | null }>>("keys.json", []);
+  const keptKeys = keys.filter((k) => k.tenant !== tenant);
+  if (keptKeys.length !== keys.length) writeRoot("keys.json", keptKeys);
+
+  const tokens = readRoot<Record<string, { tenant?: string }>>(".mcp-oauth-tokens.json", {});
+  let oauthRemoved = 0;
+  for (const [k, r] of Object.entries(tokens)) {
+    if (r && r.tenant === tenant) {
+      delete tokens[k];
+      oauthRemoved++;
+    }
+  }
+  if (oauthRemoved) writeRoot(".mcp-oauth-tokens.json", tokens);
+  // Machine clients registered for it (an install-wide registration has no account and stays).
+  const clients = readRoot<Record<string, { tenant?: string }>>(".mcp-oauth-clients.json", {});
+  let clientsRemoved = 0;
+  for (const [k, c] of Object.entries(clients)) {
+    if (c && c.tenant === tenant) {
+      delete clients[k];
+      clientsRemoved++;
+    }
+  }
+  if (clientsRemoved) writeRoot(".mcp-oauth-clients.json", clients);
+  oauthRemoved += clientsRemoved;
+
+  const stored = readRoot<Stored<PersonLike>[]>("users.json", []);
+  const views = expandPeople(stored);
+  const handed = snapshotPeople(views);
+  const members = new Set(views.filter((v) => v.tenant === tenant).map((v) => v.id));
+  const after = collapsePeople(views.filter((v) => v.tenant !== tenant), handed);
+  const left = new Set(after.map((p) => p.id));
+  let peopleRemoved = 0;
+  for (const id of members) if (!left.has(id)) peopleRemoved++;
+  const peopleMoved = stored.filter((p) => p.tenant === tenant && left.has(p.id)).length;
+  // People last: the one write that frees the name for a sign-up is the last that can fail.
+  if (members.size) writeRoot("users.json", after);
+
+  return { keysRevoked: keys.filter((k) => k.tenant === tenant && !k.revokedAt).length, peopleRemoved, peopleMoved, oauthRemoved };
+}
+
+/** Outbound OAuth connections it had started and not finished (oauth-connect.ts parks each in a file). */
+function sweepOAuthPendingFiles(tenant: string): void {
+  const dir = path.join(dataRoot(), ".oauth-pending");
+  if (!fs.existsSync(dir)) return;
+  for (const f of fs.readdirSync(dir)) {
+    const file = path.join(dir, f);
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // consumed meanwhile
+      throw err; // one this process cannot read could be its own: the delete stops (Codex)
+    }
+    let owner: string | undefined;
+    try {
+      owner = (JSON.parse(text) as { tenant?: string }).tenant;
+    } catch {
+      continue; // not a record: oauth-connect's own sweep removes it
+    }
+    if (owner === tenant) fs.rmSync(file, { force: true }); // a failure to remove one is the delete's failure
+  }
+}
+
+/** Without a database: is there anything of `tenant` on this install (its folder, a delete of it under way,
+ *  its name retired, a person or a key of it)? */
+function accountOnRecord(tenant: string): boolean {
+  if (fs.existsSync(path.join(dataRoot(), tenant)) || fs.existsSync(path.join(deletingDir(), tenant)) || accountNameRetired(tenant)) return true;
+  const rows = (file: string): Array<{ tenant?: unknown }> => {
+    try {
+      const v = JSON.parse(fs.readFileSync(path.join(dataRoot(), file), "utf8"));
+      return Array.isArray(v) ? v : [];
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+  };
+  const named = (r: { tenant?: unknown }) => r.tenant === tenant;
+  return rows("keys.json").some(named) || expandPeople(readRoot<Stored<PersonLike>[]>("users.json", [])).some((v) => v.tenant === tenant);
 }
