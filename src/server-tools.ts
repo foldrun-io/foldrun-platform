@@ -147,7 +147,7 @@ export type { DocsRefusal, DocsToolError, DocsToolInput, DocsToolResult };
 export interface ToolRunners {
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
-   *  connection carries no byte meanwhile (browse-jobs.ts quietStartMs). */
+   *  connection carries no byte meanwhile (browse-jobs.ts quietStartMs, POST /v1/browse without a kept-alive reply). */
   browse?(input: BrowseInput, ctx: { signal?: AbortSignal; startMs?: number }): Promise<{ result: BrowseResult; via: string; replayed?: true } | { error: BrowseErrorCode }>;
   search(q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json }, ctx: { signal?: AbortSignal }): Promise<{ results: SearchResult[]; via: string } | { error: SearchError }>;
   /** `allow` is the tool's domain rule, checked on the first URL and every redirect hop. */

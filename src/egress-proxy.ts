@@ -140,7 +140,7 @@ import {
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
-import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
+import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import { entitlementOf } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
@@ -4195,7 +4195,7 @@ async function forwardToDoor(
   }
   const label = via === "login" ? "Claude subscription" : via === "operator" ? "the operator's credential" : "foldrun's models";
   await store()
-    .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${res.statusCode} (${label})`, ms: Date.now() - started, secrets: [name] })
+    .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${label})`, ms: Date.now() - started, secrets: [name] })
     .catch(() => {});
 }
 

@@ -80,10 +80,11 @@ export const LIMITS = {
    *  foldrun's own cost, never charged. A job's deadline is this plus the call. */
   startMs: startSetting(process.env.FOLDRUN_BROWSE_START_S, 120_000),
   /** The start allowance for a caller whose connection carries no byte while it
-   *  waits (a non-streaming /v1/messages, POST /v1/browse): none. Its job keeps
-   *  the one 45 s deadline of before FOL-718, start and call together, since
-   *  Cloudflare closes a connection quiet for 100 s and that reply's model
-   *  rounds wait in the same silence (Codex). */
+   *  waits: POST /v1/browse from a client that has not asked for a kept-alive
+   *  reply (gateway-door wantsKeepAlive). None: its job keeps the one 45 s
+   *  deadline of before FOL-718, start and call together, since Cloudflare
+   *  closes a connection quiet for 100 s. A non-streaming /v1/messages is kept
+   *  alive (jsonKeepAlive, FOL-719) and has the whole allowance. */
   quietStartMs: 0,
   liveJobsPerKey: 1,
   liveJobsPerAccount: 2,
@@ -252,7 +253,8 @@ export interface BrowseJob {
 }
 
 /** What a finished job answers: its result, or an error code and message. */
-export type JobAnswer = { ok: true; result: BrowseResult; replayed?: true } | { ok: false; error: BrowseErrorCode; message: string };
+/** interrupted: the wait was cut off by its signal before the job ended (FOL-719): the job's own outcome is not this. */
+export type JobAnswer = { ok: true; result: BrowseResult; replayed?: true } | { ok: false; error: BrowseErrorCode; message: string; interrupted?: true };
 
 const mem = new Map<string, BrowseJob>();
 const memWaiters = new Set<() => void>();
@@ -406,7 +408,9 @@ export async function waitBrowseJob(id: string, signal?: AbortSignal, opts: { de
       const j = await getBrowseJob(id);
       if (j && isFinal(j.state)) return answerOf(j);
       // A caller gone after the call was sent is told what it is: unknown.
-      if (signal?.aborted) return j?.state === "sent" ? { ok: false, error: "outcome_unknown", message: "the caller went away while the browser was working" } : { ok: false, error: "unavailable", message: "the caller went away" };
+      // A replay's waiter does not own the job: cut off, it is still running there (FOL-719).
+      if (signal?.aborted && opts.detach) return { ok: false, error: "timeout", message: "the first call with this idempotency key is still running", interrupted: true };
+      if (signal?.aborted) return j?.state === "sent" ? { ok: false, error: "outcome_unknown", message: "the caller went away while the browser was working", interrupted: true } : { ok: false, error: "unavailable", message: "the caller went away", interrupted: true };
       if (Date.now() > until) {
         if (!opts.detach) void cancelBrowseJob(id).catch(() => undefined);
         return j?.state === "sent" ? { ok: false, error: "outcome_unknown", message: "the browser call ran past its deadline after it was sent; what it did is not known" } : { ok: false, error: "timeout", message: "the browser call ran past its deadline" };

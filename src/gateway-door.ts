@@ -113,6 +113,75 @@ export function sseKeepAlive(res: http.ServerResponse, everyMs: number = Number(
   };
 }
 
+/** A JSON reply still unsent this long is answered 200 at once and kept
+ *  alive with whitespace (FOL-719): Cloudflare closes a connection that
+ *  carries no byte for 100 s, and a browse may wait two minutes for a new
+ *  machine. JSON allows whitespace before the value, so every client reads
+ *  the body as before. Once committed the status is 200 whatever happens: a
+ *  failure is the error object in the body (`type: "error"`). */
+export const JSON_COMMIT_MS = 60_000;
+
+/** Replies already committed to 200 by jsonKeepAlive: fail() writes its
+ *  error object into their body instead of a status. */
+const committedJson = new WeakSet<http.ServerResponse>();
+
+/** A committed reply's real outcome, for the call's log and metrics: its wire status is 200 whatever happened. */
+const keptStatus = new WeakMap<http.ServerResponse, number>();
+
+/** What a call's log records as its status: a committed reply's real one. */
+export function loggedStatus(res: http.ServerResponse): number {
+  return keptStatus.get(res) ?? res.statusCode;
+}
+
+/** A failure written into a committed 200: Anthropic's error object, whatever
+ *  the provider sent (an HTML 502 or an empty 503 would not parse). */
+function keptErrorBody(status: number, body: string | Buffer): string | Buffer {
+  try {
+    const j = JSON.parse(body.toString()) as { type?: unknown; error?: { type?: unknown; message?: unknown } };
+    if (j && !Array.isArray(j) && j.type === "error" && j.error && typeof j.error === "object" && typeof j.error.type === "string" && typeof j.error.message === "string") return body;
+  } catch {
+    /* not JSON */
+  }
+  return JSON.stringify({ type: "error", error: { type: ERR_TYPES[status] ?? "api_error", message: `the model provider answered ${status}` } });
+}
+
+export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
+  const afterMs = o.afterMs ?? (Number(process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS) || JSON_COMMIT_MS);
+  const everyMs = o.everyMs ?? (Number(process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS) || KEEPALIVE_MS);
+  const start = Date.now();
+  let last = start;
+  let committed = false;
+  const timer = setInterval(() => {
+    if (res.destroyed || res.writableEnded) return;
+    const now = Date.now();
+    if (!committed) {
+      // Someone else answered already: not ours to keep.
+      if (res.headersSent || now - start < afterMs) return;
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      committed = true;
+      committedJson.add(res);
+    } else if (res.writableNeedDrain || now - last < everyMs) return;
+    last = now;
+    res.write(" ");
+  }, Math.max(10, Math.floor(Math.min(afterMs, everyMs) / 3)));
+  timer.unref();
+  return {
+    committed: () => committed,
+    reply(status, headers, body) {
+      clearInterval(timer);
+      if (res.destroyed || res.writableEnded) return;
+      if (!committed) {
+        res.writeHead(status, headers);
+        return void res.end(body);
+      }
+      // Only a 200 is a message: any other status, a 204 included, is a refusal (server-tools runServerToolLoop).
+      keptStatus.set(res, status === 200 ? 200 : status < 400 ? 502 : status);
+      res.end(status === 200 ? body : keptErrorBody(status, body));
+    },
+    stop: () => clearInterval(timer),
+  };
+}
+
 /** What it does not hand back: hop-by-hop, and what names the platform's own
  *  Anthropic organisation and rate state. */
 // x-foldrun-notice*: the operator's notice is the gateway's own (FOL-402); an upstream never sets or replaces it.
@@ -150,13 +219,19 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model });
   }
-  if (res.headersSent) return void res.end();
+  const body = () => JSON.stringify({ type: "error", error: catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status) });
+  // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
+  if (res.headersSent) {
+    if (!committedJson.has(res) || res.writableEnded) return void res.end();
+    keptStatus.set(res, status);
+    return void res.end(body());
+  }
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
   // The reason a program can branch on rides beside Anthropic's own fields
   // (23 Nov 2026): subscription_required, model_not_in_plan, no_supply_key…
   // and, from the catalog (FOL-402), the message leads with what to do and
   // error.foldrun says it again for a program (error-catalog.ts).
-  res.end(JSON.stringify({ type: "error", error: catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status) }));
+  res.end(body());
 }
 
 /** A refusal about what was asked, not about money: said alone, never
@@ -605,22 +680,35 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     }
     customer = v as string;
   }
+  let keep: ReturnType<typeof jsonKeepAlive> | null = null;
   try {
     // Bound to the key and the customer: another key's or customer's call
     // with the same Idempotency-Key is its own, never this one's answer.
     const bound = invocation ? `laptop|${who.keyId}|${customer ?? ""}|${invocation}` : undefined;
     // A retry is answered from the first call before any hold (Codex): an
     // answer already paid for is never refused for budget, nor charged again.
+    // FOL-719: kept alive from here, so a retry that waits for the first
+    // call's cold start is not silent either.
+    keep = wantsKeepAlive(req) ? jsonKeepAlive(res) : null;
+    // A caller without a kept-alive reply waits at most LEGACY_WAIT_MS in
+    // all, the replay lookup and its own call together: either may join a
+    // kept-alive call's long start.
+    const short = keep ? null : AbortSignal.timeout(LEGACY_WAIT_MS);
     if (bound) {
-      const answer = await replayBrowse(who.tenant, bound, checked.input, cancel.signal);
+      const answer = await replayBrowse(who.tenant, bound, checked.input, short ? AbortSignal.any([cancel.signal, short]) : cancel.signal);
       if (answer) {
+        // Only a wait the bound cut off is "still running"; an answer that ended as it fired is the answer (Codex).
+        if (!answer.ok && answer.interrupted && short?.aborted && !cancel.signal.aborted) return fail(res, 504, "the first call with this Idempotency-Key is still running — ask again in a minute", {}, "timeout");
         if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "idempotent-replayed": "true" });
+        const headers = { "content-type": "application/json", "cache-control": "no-store", "idempotent-replayed": "true" };
+        if (keep) return keep.reply(200, headers, JSON.stringify(answer.result));
+        res.writeHead(200, headers);
         return void res.end(JSON.stringify(answer.result));
       }
     }
-    await browseCall(res, who, checked.input, customer, bound, cancel.signal);
+    await browseCall(res, who, checked.input, customer, bound, cancel.signal, keep, short);
   } finally {
+    keep?.stop();
     await customerHeld?.release();
   }
 }
@@ -631,7 +719,22 @@ function toolPayerOf(who: Extract<Awaited<ReturnType<typeof authenticate>>, { wh
   return keyPayerOf(who, customer);
 }
 
-async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], input: BrowseInput, customer: string | undefined, invocation: string | undefined, signal: AbortSignal): Promise<void> {
+/** The caller of POST /v1/browse reads a 200 whose body may be an error
+ *  object (FOL-719): `Foldrun-Keepalive: json`. Then its browse may wait the
+ *  whole start allowance for a cold machine, the reply kept alive with
+ *  whitespace; without it, the one 45 s deadline, so an older client never
+ *  reads an error as a page. */
+/** The longest a POST /v1/browse without a kept-alive reply waits: its own
+ *  job's whole life (45 s, plus the waiter's 5 s grace), under Cloudflare's
+ *  100 s quiet cut; never a kept-alive call's two-minute start it joined. */
+const LEGACY_WAIT_MS = BROWSE_LIMITS.deadlineMs + 10_000;
+
+export function wantsKeepAlive(req: http.IncomingMessage): boolean {
+  const v = req.headers["foldrun-keepalive"];
+  return (Array.isArray(v) ? v : [v ?? ""]).some((x) => x.trim().toLowerCase() === "json");
+}
+
+async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], input: BrowseInput, customer: string | undefined, invocation: string | undefined, signal: AbortSignal, keep: ReturnType<typeof jsonKeepAlive> | null = null, short: AbortSignal | null = keep ? null : AbortSignal.timeout(LEGACY_WAIT_MS)): Promise<void> {
   const rate = await rateLimit(`gwb:${who.keyId}`, 30, 60);
   if (!rate.allowed) return fail(res, 429, "this key may open 30 pages a minute in the cloud browser — wait a moment", { "retry-after": String(rate.retryAfter) });
   if (signal.aborted) return;
@@ -639,15 +742,24 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   if (!held.ok) return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
   let ok = false;
   try {
-    // A JSON reply sends nothing until the end: no start allowance, the one
-    // 45 s deadline as before FOL-718, under Cloudflare's 100 s quiet cut.
-    const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal, startMs: BROWSE_LIMITS.quietStartMs });
+    // A JSON reply sends nothing until the end: unless the caller reads a
+    // kept-alive reply (wantsKeepAlive), no start allowance, the one 45 s
+    // deadline as before FOL-718, under Cloudflare's 100 s quiet cut.
+    // Without one, the wait is bounded (short): a duplicate that lost the
+    // queue insert waits on the winner, which may be a kept-alive call's start.
+    const answer = await runBrowse({ tenant: who.tenant, keyId: who.keyId, input, ...(invocation ? { invocation } : {}), signal: short ? AbortSignal.any([signal, short]) : signal, ...(keep ? {} : { startMs: BROWSE_LIMITS.quietStartMs }) });
+    // A call that may have run stays unknown, never a "try again" (Codex).
+    if (!answer.ok && answer.interrupted && answer.error !== "outcome_unknown" && short?.aborted && !signal.aborted) return fail(res, 504, "the browser call did not answer in time — if it had an Idempotency-Key, the same key answers it once it is done", {}, "timeout");
     if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
     // A replay was charged when it first ran.
     ok = !answer.replayed;
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "browse", count: 1, provider: "foldrun-browser", streaming: false });
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(answer.replayed ? { "idempotent-replayed": "true" } : {}) });
-    res.end(JSON.stringify(answer.result));
+    const headers = { "content-type": "application/json", "cache-control": "no-store", ...(answer.replayed ? { "idempotent-replayed": "true" } : {}) };
+    if (keep) keep.reply(200, headers, JSON.stringify(answer.result));
+    else {
+      res.writeHead(200, headers);
+      res.end(JSON.stringify(answer.result));
+    }
   } finally {
     await held.close(ok).catch((err) => opsError("gateway.tool_charge_failed", err, { tenant: who.tenant, kind: "web_browse" }));
   }
@@ -1431,16 +1543,6 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
 /** The most a second model's reply may weigh as it comes back (16,000 tokens of text is far under it). */
 const SECOND_REPLY_MAX = 1024 * 1024;
 
-/** A non-streaming reply carries no byte until the end and Cloudflare closes
- *  a connection quiet for 100 s: its browses keep the one 45 s deadline
- *  (FOL-718, quietStartMs). A stream has its pings (sseKeepAlive) and the
- *  whole start allowance for a cold machine. */
-export function quietBrowsing(runners: ToolRunners, streaming: boolean): ToolRunners {
-  const browse = runners.browse;
-  if (streaming || !browse) return runners;
-  return { ...runners, browse: (input, ctx) => browse(input, { ...ctx, startMs: BROWSE_LIMITS.quietStartMs }) };
-}
-
 let serverToolRunnersFn: (tenant: string, keyId: string | null) => ToolRunners = platformRunners;
 export function setServerToolRunnersForTests(fn: ((tenant: string, keyId: string | null) => ToolRunners) | null): void {
   serverToolRunnersFn = fn ?? platformRunners;
@@ -1578,18 +1680,18 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
   const out0 = sock?.bytesWritten ?? 0;
   const declared = /^\d{1,12}$/.test(String(req.headers["content-length"] ?? "")) ? Number(req.headers["content-length"]) : undefined;
   res.once("close", () => {
-    const { outcome, phase } = callEnd({ finished: res.writableFinished, status: res.statusCode, note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
+    const { outcome, phase } = callEnd({ finished: res.writableFinished, status: loggedStatus(res), note: endNotes.get(res), requestIn: req.complete, headersSent: res.headersSent });
     const seen = observed.get(res);
     const shape = seen?.request !== undefined ? callShape(seen.request, seen.tap?.result()) : null;
     const totalInput = shape ? shape.inputTokens + shape.cachedInputTokens : 0;
     if (seen?.request !== undefined) {
       const ms = Date.now() - t0;
-      recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? res.statusCode : 0, ms, shape });
+      recordGatewayCall({ provider: seen.provider ?? "other", model: seen.model ?? "other", client: clientOf(req.headers["user-agent"]).client, status: res.headersSent ? loggedStatus(res) : 0, ms, shape });
       const who2 = clientOf(req.headers["user-agent"]);
       const callId = crypto.randomUUID();
-      recordGatewayCallRow({ id: callId, tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? res.statusCode : 0, ms, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
+      recordGatewayCallRow({ id: callId, tenant: who.tenant, key: who.keyId, client: who2.client, clientVersion: who2.clientVersion ?? null, provider: seen.provider ?? "other", model: seen.model ?? "other", status: res.headersSent ? loggedStatus(res) : 0, ms, inputTokens: shape?.inputTokens ?? 0, outputTokens: shape?.outputTokens ?? 0, tools: shape?.toolsOffered ?? 0, toolCalls: shape?.toolCalls ?? 0, parallelCalls: shape?.parallelCalls ?? 0, repeatedCalls: shape?.repeatedCalls ?? 0, toolErrors: shape?.toolErrors ?? 0, stopReason: shape?.stopReason ?? null, families: (shape?.families as Record<string, number>) ?? null });
       if (seen.tap) { const st = seen.tap.toolInputs(); if (st.length) void recordTraceSteps(who.tenant, callId, who2.client, st); }
-      opsLog("info", "gateway.call", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? res.statusCode : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
+      opsLog("info", "gateway.call", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), model: seen.model, provider: seen.provider, status: res.headersSent ? loggedStatus(res) : undefined, ms, tools: shape?.toolsOffered, toolCalls: shape?.toolCalls, parallelCalls: shape?.parallelCalls, toolErrors: shape?.toolErrors, stopReason: shape?.stopReason, inputTokens: shape?.inputTokens, outputTokens: shape?.outputTokens, outcome });
     }
     opsLog(outcome === "complete" || outcome === "refused" ? "info" : "warn", "gateway.call_end", {
       tenant: who.tenant,
@@ -1597,7 +1699,7 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
       country: countryOf(req.headers),
       outcome,
       phase,
-      status: res.headersSent ? res.statusCode : undefined,
+      status: res.headersSent ? loggedStatus(res) : undefined,
       ms: Date.now() - t0,
       reqBytes: declared,
       bytes: sock ? sock.bytesWritten - out0 : undefined,
@@ -1841,7 +1943,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // foldrun_extract: a step reads files with its own extract tool (the
   // egress proxy's /text door, its lease's place and network: list). Nor
   // docs_read: a step has the gallery docs tool, under its network: list.
-  const base = quietBrowsing(serverToolRunnersFn(who.tenant, who.keyId ?? null), json.stream === true);
+  const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
   // FOL-695: a run held to its hosts — its model's web_search and
   // web_fetch would reach the web from here, past the list: unavailable.
   const leaseRunners: ToolRunners = opts.fromLease?.runHeld
@@ -1917,15 +2019,25 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
   };
-  const done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+  // FOL-719: past JSON_COMMIT_MS the reply is 200 and kept alive, so a
+  // browse waiting for a cold machine outlasts Cloudflare's quiet cut.
+  const keep = jsonKeepAlive(res);
+  let done: Awaited<ReturnType<typeof runServerToolLoop>>;
+  try {
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+  } catch (err) {
+    // Already 200: the error object goes in the body here, whoever called
+    // (the egress proxy's catch would end it with spaces only).
+    if (!keep.committed()) throw err;
+    opsError("gateway.server_tools_failed", err, { tenant: who.tenant });
+    return fail(res, 502, "the request failed after its answer had started");
+  } finally {
+    keep.stop();
+  }
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
-  if (Buffer.isBuffer(done.body)) {
-    res.writeHead(done.status, { "content-type": done.headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(done.headers) });
-    return void res.end(done.body);
-  }
-  res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...passBack(done.headers) });
-  res.end(JSON.stringify(done.body));
+  if (Buffer.isBuffer(done.body)) return keep.reply(done.status, { "content-type": done.headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(done.headers) }, done.body);
+  keep.reply(200, { "content-type": "application/json", "cache-control": "no-store", ...passBack(done.headers) }, JSON.stringify(done.body));
 }
 
 /**
