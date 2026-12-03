@@ -127,7 +127,8 @@ export function usagePeriod(from?: string, to?: string, now = new Date()): { fro
 
 function providerOf(s: RunRecord["steps"][number]): string {
   if (s.supplyProvider) return s.supplyProvider;
-  const m = /^provider:\s*([a-z0-9_.-]+)/i.exec(s.credential ?? "");
+  // A provider's name, never a URL's scheme (an unnamed block's credential line is its base_url).
+  const m = /^provider:\s*([a-z0-9_.-]+)(?![a-z0-9_.-]|:)/i.exec(s.credential ?? "");
   return m ? m[1]!.toLowerCase() : "unknown";
 }
 
@@ -231,16 +232,32 @@ export async function usageBreakdowns(
       // Tokens on foldrun's models — and the operator's through foldrun's
       // door (meteredAtDoor) — are in model_usage (above); the account's own
       // key and the operator's sent directly are read off the step.
-      if (s.supply === "foldrun" || s.meteredAtDoor || !s.tokens) continue;
-      const supply = s.supply === "operator" ? "operator" : "own";
-      const r = row(supply, providerOf(s), s.model ?? "unknown");
-      r.calls += 1;
-      r.inputTokens += s.tokens.input;
-      r.outputTokens += s.tokens.output;
-      r.cacheReadTokens += s.tokens.cacheRead ?? 0;
-      r.cacheWriteTokens += s.tokens.cacheWrite ?? 0;
-      if (supply === "own") byokTokens += s.tokens.input + s.tokens.output;
-      else r.billedCredits += b.listPrice({ tokenCostUsd: billedTokenCost(s), cpuSecs: 0, gibSecs: 0, computeSecs: 0 }).modelUsd / creditUsd;
+      // `model: [a, b]` (FOL-661): each attempt on its own model — and its own supply — so each attempt is its own
+      // part, read off its row in tries; otherwise the step is one part, as before.
+      const listed = !!s.models?.length && !!s.tries?.length;
+      const parts = listed
+        ? s.tries!.map((t) => ({ model: t.model ?? s.models![Math.min(t.attempt ?? t.n, s.models!.length) - 1], provider: t.provider, supply: t.supply ?? s.supply, door: t.meteredAtDoor ?? false, tokens: t.tokens ?? null, cost: t.costUsd ?? 0 }))
+        : [{ model: s.model ?? "unknown", provider: undefined as string | undefined, supply: s.supply, door: s.meteredAtDoor ?? false, tokens: s.tokens ?? null, cost: s.costUsd ?? 0 }];
+      // What reached the account's own key or the operator's sent directly; foldrun's door is in model_usage (above).
+      const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (listed && p.cost > 0)));
+      if (!here.length) continue;
+      // The operator's: billed from what the attempts here cost, each attempt its share.
+      const billedOf = (p: (typeof parts)[number]) =>
+        b.listPrice({ tokenCostUsd: listed ? billedTokenCost({ credential: s.credential, supply: p.supply, meteredAtDoor: p.door, costUsd: p.cost }) : billedTokenCost(s), cpuSecs: 0, gibSecs: 0, computeSecs: 0 }).modelUsd / creditUsd;
+      for (const p of here) {
+        const supply = p.supply === "operator" ? "operator" : "own";
+        // A listed attempt's provider: what its row recorded — every listed row is written with it when known, so
+        // none is "unknown", never the step's (a later attempt's) nor a model's openai/… prefix (a gateway may serve it).
+        const provider = p.provider ?? (listed ? "unknown" : providerOf(s));
+        const r = row(supply, provider, p.model);
+        r.calls += 1;
+        r.inputTokens += p.tokens?.input ?? 0;
+        r.outputTokens += p.tokens?.output ?? 0;
+        r.cacheReadTokens += p.tokens?.cacheRead ?? 0;
+        r.cacheWriteTokens += p.tokens?.cacheWrite ?? 0;
+        if (supply === "own") byokTokens += (p.tokens?.input ?? 0) + (p.tokens?.output ?? 0);
+        else r.billedCredits += billedOf(p);
+      }
     }
   }
   const byModel = [...rows.values()]
