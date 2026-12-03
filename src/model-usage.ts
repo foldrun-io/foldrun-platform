@@ -305,14 +305,23 @@ export async function touchCall(id: string, now = new Date()): Promise<void> {
 
 type Outcome = { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number };
 const closing = new Set<string>();
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 /** Close a call, and if the write fails keep trying until it lands. A
  *  failed close left the row open, and an open row is charged at its
  *  worst-case estimate once the sweep reaches it: a call the provider
  *  refused (free) paid for. The first attempt is awaited; a failure is
  *  retried in the background, backing off to `maxDelayMs`, until it lands or
  *  `giveUpMs` has passed (kept under the sweep's age, so a row is never
- *  both retried and swept). Resolves once the first attempt is made. */
-export async function closeUntilLanded(id: string, outcome: Outcome, opts: { firstDelayMs?: number; maxDelayMs?: number; giveUpMs?: number; close?: typeof closeCall } = {}): Promise<{ landed: boolean }> {
+ *  both retried and swept). Resolves once the first attempt is made;
+ *  `retrying` (when a background loop was started) resolves to whether it
+ *  landed. `now` and `sleep` are injected by tests (FOL-721): a test on the
+ *  real clock counted retries inside a 60 ms window and failed on a loaded
+ *  laptop whose timers fired late. */
+export async function closeUntilLanded(
+  id: string,
+  outcome: Outcome,
+  opts: { firstDelayMs?: number; maxDelayMs?: number; giveUpMs?: number; close?: typeof closeCall; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ landed: boolean; retrying?: Promise<boolean> }> {
   const close = opts.close ?? closeCall;
   try {
     await close(id, outcome);
@@ -321,27 +330,30 @@ export async function closeUntilLanded(id: string, outcome: Outcome, opts: { fir
     opsError("gateway.close_retrying", err);
   }
   if (closing.has(id)) return { landed: false };
+  const { firstDelayMs = 2_000, maxDelayMs = 60_000, giveUpMs = 10 * 60_000, now = Date.now, sleep = realSleep } = opts;
+  const until = now() + giveUpMs;
   closing.add(id);
-  const { firstDelayMs = 2_000, maxDelayMs = 60_000, giveUpMs = 10 * 60_000 } = opts;
-  const until = Date.now() + giveUpMs;
-  void (async () => {
+  const retrying = (async () => {
     let delay = firstDelayMs;
     try {
-      while (Date.now() < until) {
-        await new Promise<void>((r) => setTimeout(r, delay).unref());
+      while (now() < until) {
+        await sleep(delay);
         try {
           await close(id, outcome);
-          return;
+          return true;
         } catch {
           delay = Math.min(delay * 2, maxDelayMs);
         }
       }
       opsError("gateway.close_gave_up", new Error("close never landed; the sweep settles the call at its estimate"));
+      return false;
+    } catch {
+      return false;
     } finally {
       closing.delete(id);
     }
   })();
-  return { landed: false };
+  return { landed: false, retrying };
 }
 
 /** Close a call with what it cost. `estimated` when no usage came back:
