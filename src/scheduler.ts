@@ -738,16 +738,18 @@ function holdsLease(now: number): boolean {
   return true;
 }
 
-/** Without Redis: does this process hold the scheduler's file lease right
- *  now? Read only, no renewal — what a held trigger connection's lease is on
- *  a single-node install, so a scheduler that stalled past the lease and was
- *  replaced lets go of its connections (FOL-686). */
-export function holdsSchedulerFileLease(now = Date.now()): boolean {
+/** Without Redis: when this process's hold on the scheduler's file lease
+ *  runs out, or null if it does not hold it. Read only, no renewal — what a
+ *  held trigger connection's lease is on a single-node install, so a
+ *  scheduler that stalled past the lease and was replaced lets go of its
+ *  connections, at the lease's own end (FOL-686). */
+export function schedulerFileLeaseUntil(now = Date.now()): number | null {
   try {
     const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number };
-    return current.owner === OWNER && now - current.renewedAt < LEASE_STALE_MS;
+    const until = current.renewedAt + LEASE_STALE_MS;
+    return current.owner === OWNER && now < until ? until : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -1073,7 +1075,7 @@ export function startScheduler() {
   }, TICK_MS).unref?.();
   // A clean stop puts each held connection's last open time on the ledger
   // and hands its lease back, so the next scheduler opens it at once.
-  process.once("SIGTERM", () => void closeAllSocketTriggers("the platform is shutting down").catch(() => {}));
+  process.once("SIGTERM", () => void closeAllSocketTriggers("the platform is shutting down", { forGood: true }).catch(() => {}));
   console.log("[scheduler] started (30s tick)");
 }
 

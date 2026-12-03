@@ -28,6 +28,10 @@ import {
   setSocketDepsForTest,
   socketSecrets,
   sseFilterPayload,
+  masker,
+  byteMasker,
+  maskJson,
+  resetSocketTriggersForTest,
   type SocketDeps,
   type SocketMessage,
   type SocketState,
@@ -626,4 +630,85 @@ test("SSE: a stream that ends at once is not left connected — it tries again; 
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
   }
+});
+
+// ---- Codex round 3 (FOL-686)
+
+test("an echoed secret is masked however it is spelled: plain, URL-encoded, JSON-escaped, as UTF-8 bytes", () => {
+  const values = { TOKEN: "s3crét-\"value\"" };
+  const mask = masker(values);
+  assert.equal(mask(`x ${values.TOKEN} y`), "x [TOKEN] y");
+  assert.equal(mask(encodeURIComponent(values.TOKEN)), "[TOKEN]");
+  const escaped = JSON.stringify({ echo: values.TOKEN });
+  assert.equal(JSON.parse(maskJson(mask(escaped), mask)).echo, "[TOKEN]");
+  const unicode = '{"echo":"s3cr\\u00e9t-\\"value\\""}'; // another spelling of the same string
+  assert.equal(JSON.parse(maskJson(mask(unicode), mask)).echo, "[TOKEN]");
+  const bytes = Buffer.from(`<${values.TOKEN}>`, "utf8").toString("latin1");
+  assert.equal(Buffer.from(byteMasker(values)(bytes), "latin1").toString("utf8"), "<[TOKEN]>");
+  assert.equal(maskJson('{"a": 1}', mask), '{"a": 1}', "untouched JSON keeps its own spelling");
+});
+
+test("slices a stopped holder could not bill are tried again later, unchanged", async () => {
+  const srv = await wsServer();
+  let fail = true;
+  const got: string[] = [];
+  const f = fake({ meter: async (_t, sl) => { if (fail) throw new Error("ledger away"); got.push(`${sl.from}/${sl.secs}`); } });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    await new Promise((r) => setTimeout(r, 40));
+    await reconcileSocketTriggers([]); // stopped; the ledger refuses its last slice
+    assert.equal(got.length, 0);
+    fail = false;
+    await reconcileSocketTriggers([]); // a later pass settles it
+    await until("the orphan settled", () => got.length === 1);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("SSE: an id with no data moves the stored cursor, in order; an empty id is never sent back", async () => {
+  const seen: (string | undefined)[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers["last-event-id"] as string | undefined);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (seen.length === 1) res.end('id: 5\ndata: {"n":5}\n\nid:\n\n');
+    else res.write(": hold\n\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("asked again", () => seen.length >= 2, 3_000);
+    assert.equal(f.cursors.get("desk/feed")?.id, "", "the reset is the stored cursor");
+    assert.equal(seen[1], undefined, "an empty id is not sent as Last-Event-ID");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("after a shutdown for good, a reconcile opens nothing", async () => {
+  const srv = await wsServer();
+  fake();
+  try {
+    await closeAllSocketTriggers("the platform is shutting down", { forGood: true });
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(srv.peers.length, 0);
+  } finally {
+    resetSocketTriggersForTest();
+    await srv.close();
+  }
+});
+
+test("the holder's fence is asked under the flow's admission lock: let go, and nothing is started", async () => {
+  const { admitFlowRun, AdmissionRefused } = await import("../src/flow-admission.ts");
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\noverlap: skip");
+  await assert.rejects(
+    admitFlowRun({ tenant: "acme", workspace: "desk", flow, tags: ["websocket"], fence: () => false }),
+    (e: unknown) => e instanceof AdmissionRefused && e.code === "fenced",
+  );
 });

@@ -2279,7 +2279,7 @@ export function startWorker() {
       // ledger and their leases back before the process goes — bounded, so
       // a slow ledger cannot hold a rollout.
       await Promise.race([
-        import("./socket-triggers.ts").then((m) => m.closeAllSocketTriggers("the platform is shutting down")),
+        import("./socket-triggers.ts").then((m) => m.closeAllSocketTriggers("the platform is shutting down", { forGood: true })),
         new Promise((r) => setTimeout(r, 5_000).unref()),
       ]).catch(() => {});
       process.exit(0);
