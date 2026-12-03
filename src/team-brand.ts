@@ -1,0 +1,164 @@
+// Each team's home brand (CloudAgent plan, owner LOCK 4 Dec 2026;
+// foldrun-infra docs/cloudagent-koder-plan.md, "Teams carry a home brand").
+//
+// One platform, two faces: foldrun (foldrun.io, English) and CloudAgent
+// (cloudagent.ir, Persian and English). A team belongs to the site it signed
+// up on, and that decides the brand of what is sent to it when nobody is
+// looking at a page: its mail, and where the links in that mail go. A
+// CloudAgent team never gets a foldrun email.
+//
+// Only a team that is not foldrun's is recorded (team_brands, or a file
+// without a database): no record is foldrun, which is every team made before
+// this, so an install that never names a CloudAgent host keeps no record and
+// reads the same answer it always had. The brand is set when the team is
+// made, and never moved by a later request.
+
+import fs from "node:fs";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { platform } from "../../foldrun-core/src/platform.ts";
+import { databaseEnabled, ormRequired } from "./db.ts";
+import { teamBrands } from "./schema.ts";
+import { writeFileWhole } from "./data-lock.ts";
+
+export const BRANDS = ["foldrun", "cloudagent"] as const;
+export type Brand = (typeof BRANDS)[number];
+
+export const isBrand = (v: unknown): v is Brand => typeof v === "string" && (BRANDS as readonly string[]).includes(v);
+
+/** The name a person reads, in every language (the brand's own spelling). */
+export const BRAND_NAMES: Record<Brand, string> = { foldrun: "foldrun", cloudagent: "CloudAgent" };
+
+/** The install's own From for a brand. foldrun: mail.from, as always.
+ *  CloudAgent: mail.from_cloudagent (FOLDRUN_CLOUDAGENT_EMAIL_FROM), else
+ *  foldrun's address under the name CloudAgent: cloudagent.ir has no mail
+ *  domain yet, and a sender the provider has not verified is refused. */
+export function senderFor(brand: Brand): string {
+  const foldrun = platform.setting("FOLDRUN_EMAIL_FROM") || "foldrun <hello@foldrun.io>";
+  if (brand !== "cloudagent") return foldrun;
+  const own = platform.setting("FOLDRUN_CLOUDAGENT_EMAIL_FROM")?.trim();
+  if (own) return own;
+  const address = /<([^<>]+)>\s*$/.exec(foldrun)?.[1]?.trim() ?? foldrun.trim();
+  return `${BRAND_NAMES.cloudagent} <${address}>`;
+}
+
+/** A sender core picked (platformMail: the account's own, else the
+ *  install's), speaking for a brand: the install's own From becomes the
+ *  brand's; an account's own sender is the account's and stays as it is. */
+export function brandedMail<M extends { key: string; from: string }>(mail: M | null, brand: Brand): M | null {
+  if (!mail || brand === "foldrun") return mail;
+  return mail.from === senderFor("foldrun") ? { ...mail, from: senderFor(brand) } : mail;
+}
+
+/** CloudAgent's public address (FOLDRUN_CLOUDAGENT_PUBLIC_URL) as an origin,
+ *  for links made outside a request; only when its host is one of
+ *  CloudAgent's (FOLDRUN_CLOUDAGENT_HOSTS), as foldrun-web's cloudagentOrigin
+ *  reads it. Null otherwise. */
+export function cloudagentPublicUrl(): string | null {
+  const v = process.env.FOLDRUN_CLOUDAGENT_PUBLIC_URL?.trim();
+  if (!v) return null;
+  try {
+    const u = new URL(v);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    const listed = (process.env.FOLDRUN_CLOUDAGENT_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "")).filter(Boolean);
+    return listed.includes(u.hostname.toLowerCase().replace(/\.$/, "")) ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+const file = () => path.join(dataRoot(), ".team-brands.json");
+
+function readFile(): Record<string, string> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
+  }
+  // A file that cannot be read as a map is an error, never "no team is
+  // CloudAgent's": that would send a CloudAgent team foldrun mail.
+  const all = JSON.parse(raw) as unknown;
+  if (!all || typeof all !== "object" || Array.isArray(all)) throw new Error(`${file()} is not a map of teams to brands`);
+  return all as Record<string, string>;
+}
+
+function writeFile(all: Record<string, string>): void {
+  // Whole, and owned like the data folder: a delete run by another user (an
+  // operator's shell) must not leave a file the web process cannot read (Codex).
+  writeFileWhole(file(), JSON.stringify(all));
+}
+
+/** The team's home brand. No record: foldrun. Throws when the record cannot
+ *  be read, so a caller never guesses foldrun for a CloudAgent team. */
+export async function teamBrand(tenant: string): Promise<Brand> {
+  if (!databaseEnabled()) {
+    const all = readFile();
+    const b = Object.hasOwn(all, tenant) ? all[tenant] : undefined;
+    return isBrand(b) ? b : "foldrun";
+  }
+  const [row] = await ormRequired().select({ brand: teamBrands.brand }).from(teamBrands).where(eq(teamBrands.tenant, tenant)).limit(1);
+  return isBrand(row?.brand) ? row.brand : "foldrun";
+}
+
+type Db = Pick<ReturnType<typeof ormRequired>, "insert" | "delete">;
+
+/**
+ * A NEW team's home brand, written where the team is made: inside the
+ * people write that makes its owner (the users transaction, `db`, or the
+ * people-files lock without a database), so the team never exists without
+ * it. The team is new, so whatever is there for its name is a leftover (a
+ * deleted team whose record outlived it) and is replaced: foldrun clears
+ * it (no record is foldrun), CloudAgent writes its own. Nothing else calls
+ * this; a later request never moves a team's brand.
+ */
+export async function setNewTeamBrand(tenant: string, brand: Brand, db?: Db): Promise<void> {
+  if (!isBrand(brand)) throw new Error(`not a brand: ${String(brand)}`);
+  if (!databaseEnabled()) {
+    const all = readFile();
+    const had = Object.hasOwn(all, tenant);
+    if (brand === "foldrun") {
+      if (!had) return;
+      delete all[tenant];
+    } else {
+      if (had && all[tenant] === brand) return;
+      all[tenant] = brand;
+    }
+    writeFile(all);
+    return;
+  }
+  const q = db ?? ormRequired();
+  if (brand === "foldrun") {
+    await q.delete(teamBrands).where(eq(teamBrands.tenant, tenant));
+    return;
+  }
+  await q.insert(teamBrands).values({ tenant, brand }).onConflictDoUpdate({ target: teamBrands.tenant, set: { brand, createdAt: new Date() } });
+}
+
+/** A deleted team's record goes with it, so a name given again starts as
+ *  the site its new owner signed up on. */
+export async function deleteTeamBrand(tenant: string): Promise<void> {
+  if (!databaseEnabled()) {
+    const all = readFile();
+    if (!Object.hasOwn(all, tenant)) return;
+    delete all[tenant];
+    writeFile(all);
+    return;
+  }
+  await ormRequired().delete(teamBrands).where(eq(teamBrands.tenant, tenant));
+}
+
+/** Without a database the records are a file; a move to Postgres takes them
+ *  along inside the people's own import (users-db.ts importUsersToDatabase):
+ *  the same transaction and marker, so it is all or nothing with the people
+ *  and runs once. The file is left as it is. An unreadable file fails that
+ *  import as an unreadable users.json does: the two are written under the
+ *  same lock. Returns the rows offered. */
+export async function importTeamBrandsFile(db: Pick<ReturnType<typeof ormRequired>, "insert">): Promise<number> {
+  const all = readFile();
+  const rows = Object.entries(all).filter(([, b]) => isBrand(b) && b !== "foldrun").map(([tenant, brand]) => ({ tenant, brand }));
+  if (rows.length) await db.insert(teamBrands).values(rows).onConflictDoNothing({ target: teamBrands.tenant });
+  return rows.length;
+}

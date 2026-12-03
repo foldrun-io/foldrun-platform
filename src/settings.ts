@@ -213,6 +213,8 @@ export const OPEN_SETTINGS: SettingDef[] = [
 
   // Mail
   { key: "mail.from", env: "FOLDRUN_EMAIL_FROM", type: "string", pattern: /^[^\r\n<>]{0,80}<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>$|^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/, maxLength: 200, default: "foldrun <hello@foldrun.io>", group: "mail", label: "Sender", help: "The From of the platform's own mail. Its domain must be verified at the mail provider, or every send is refused.", confirm: "always", owner: true },
+  // CloudAgent (owner LOCK 4 Dec 2026): a CloudAgent team's mail says CloudAgent. Empty: the sender above's address under the name CloudAgent.
+  { key: "mail.from_cloudagent", env: "FOLDRUN_CLOUDAGENT_EMAIL_FROM", type: "string", pattern: /^$|^[^\r\n<>]{0,80}<[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>$|^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/, maxLength: 200, default: null, group: "mail", label: "Sender for CloudAgent teams", help: "The From of the platform's own mail to a team that signed up on a CloudAgent site. Empty: the sender above's address, named CloudAgent. Its domain must be verified at the mail provider, or every send is refused.", confirm: "always", owner: true },
   { key: "mail.invites_per_day", env: "FOLDRUN_PLATFORM_INVITES_PER_DAY", type: "integer", min: 1, max: 100000, default: 25, group: "mail", label: "Invites per account per day", help: "Recipients one account may invite per day on the platform's mail key.", unit: "recipients" },
   { key: "mail.per_day", env: "FOLDRUN_PLATFORM_MAIL_PER_DAY", type: "integer", min: 1, max: 1000000, default: 200, group: "mail", label: "Other mail per account per day", help: "Recipients of notify:, approvals and the like, per account per day, on the platform's mail key.", unit: "recipients" },
 

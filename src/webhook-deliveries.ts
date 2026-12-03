@@ -46,6 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
+import { teamBrand, brandedMail, cloudagentPublicUrl, BRAND_NAMES } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -586,12 +587,15 @@ export async function ownerLoginEmail(tenant: string): Promise<string | null> {
 
 async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): Promise<void> {
   const to = await ownerEmail(tenant);
-  const mail = platformMail(tenant);
+  // The team's home brand (CloudAgent plan, 4 Dec 2026): its sender, name and address.
+  const brand = await teamBrand(tenant);
+  const name = BRAND_NAMES[brand];
+  const mail = brandedMail(platformMail(tenant), brand);
   if (!to || !mail) {
     opsLog("error", "webhooks.switched_off_untold", { tenant, workspace, reason: to ? "no_mail_credential" : "no_owner_address" });
     return;
   }
-  const base = (process.env.FOLDRUN_PUBLIC_URL ?? "").replace(/\/+$/, "");
+  const base = ((brand === "cloudagent" ? cloudagentPublicUrl() : "") || process.env.FOLDRUN_PUBLIC_URL || "").replace(/\/+$/, "");
   const subId = subOfKey(workspace);
   if (subId) {
     const sub = await getSubscription(tenant, subId);
@@ -600,7 +604,7 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
       mail,
       to,
       category: "account",
-      subject: `foldrun switched off a webhook subscription (${subId})`,
+      subject: `${name} switched off a webhook subscription (${subId})`,
       text:
         `The account's webhook subscription ${subId}${sub?.description ? ` ("${sub.description}")` : ""} to ${originOf(sub?.url ?? "")} has been switched off: ${e.disabledReason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
@@ -618,7 +622,7 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
     to,
     category: "account",
     workspace,
-    subject: `foldrun switched off ${workspace}'s notification webhook`,
+    subject: `${name} switched off ${workspace}'s notification webhook`,
     text:
       `The notify: webhook for the workspace "${workspace}" (${shown}) has been switched off: ${e.disabledReason}.\n\n` +
       `Until it is back on, run failures and approval requests from ${workspace} are recorded but not sent there.\n\n` +
