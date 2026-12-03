@@ -229,7 +229,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -286,9 +286,13 @@ export async function admitTrigger(
   // the request's fenced lock (run-requests.ts, FOL-482). Here only a quick
   // look, so a redelivery is told so before it counts toward any window;
   // the lock is what decides.
-  const request = flow.idempotency && opts.deliveryKey ? deliveryRequest(flow.name, opts.deliveryKey) : undefined;
-  if (request) {
-    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, request);
+  const keyed = flow.idempotency && opts.deliveryKey ? deliveryRequest(flow.name, opts.deliveryKey) : undefined;
+  // A throttled flow whose caller starts it through startDelivery gets a
+  // request of its own: its window is started under the flow's throttle
+  // lock with the run, never at admission before the run exists (FOL-729).
+  const request = keyed ?? (flow.throttle && !flow.debounce && opts.startsThroughGate ? `thr.${crypto.randomBytes(12).toString("hex")}` : undefined);
+  if (keyed) {
+    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed);
     if (handled) {
       const detail = `already handled this ${flow.idempotency}${handled !== true ? ` (run ${handled})` : ""} — no run started`;
       note("duplicate", detail);
@@ -351,17 +355,33 @@ export async function admitTrigger(
     dirty = true;
   }
 
-  // ---- throttle: a floor between two runs.
+  // ---- throttle: a floor between two runs. Read under the flow's throttle
+  // lock, which a start made through the gate holds until its run is made or
+  // refused (withinThrottle): a delivery that arrives meanwhile waits for
+  // that answer, never reading a window whose run may not come (FOL-729).
+  // A caller that starts the run itself has its window started here, under
+  // the same lock, so two admissions at once cannot both pass.
+  let claimed = false;
   if (flow.throttle) {
-    const last = cursor.lastRunAt ?? 0;
-    const wait = last + flow.throttle * 1000 - now;
-    if (wait > 0) {
+    const claims = !request && !flow.debounce;
+    const last = await underThrottleLock(tenant, workspace, flow.name, async () => {
+      const last = (await getCursor(tenant, workspace, flow.name)).lastRunAt ?? 0;
+      if (last + flow.throttle! * 1000 - now > 0) return last;
+      if (claims) {
+        await patchCursor(tenant, workspace, flow.name, { lastRunAt: now });
+        windowClaims.set(keyOf(tenant, workspace, flow.name), { wrote: now, prev: last || null });
+        claimed = true;
+      }
+      return null;
+    });
+    if (last !== null) {
       if (dirty) await patchCursor(tenant, workspace, flow.name, { quarantinedAt: null });
       const detail = `throttle: ${flow.throttle}s — the last run of this flow started ${Math.round((now - last) / 1000)}s ago`;
       note("throttled", detail);
       return { admit: false, reason: "throttled", detail };
     }
   }
+  if (request) windowClaims.delete(keyOf(tenant, workspace, flow.name));
 
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
@@ -386,7 +406,9 @@ export async function admitTrigger(
   // A keyed delivery's window starts when its run is made (noteRunStarted),
   // not here: a start that died after admission would otherwise throttle
   // its own retry and drop it (FOL-686, Codex r8).
-  if (!request || dirty) await patchCursor(tenant, workspace, flow.name, { ...(request ? {} : { lastRunAt: now }), ...(dirty ? { quarantinedAt: null } : {}) });
+  const opens = !request && !claimed;
+  if (opens) windowClaims.set(keyOf(tenant, workspace, flow.name), { wrote: now, prev: cursor.lastRunAt ?? null });
+  if (opens || dirty) await patchCursor(tenant, workspace, flow.name, { ...(opens ? { lastRunAt: now } : {}), ...(dirty ? { quarantinedAt: null } : {}) });
   note("started", "");
   return request ? { admit: true, request } : { admit: true };
 }
@@ -496,8 +518,7 @@ export class TriggerRefused extends Error {
  *  flow, across pods, so two deliveries with different keys cannot both start
  *  inside one window (FOL-686, Codex r9). */
 async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo, make: () => Promise<RunRecord>): Promise<RunRecord> {
-  const { withAdmissionLock } = await import("./flow-admission.ts");
-  return withAdmissionLock(JSON.stringify(["throttle", tenant, workspace, flow.name]), async () => {
+  return underThrottleLock(tenant, workspace, flow.name, async () => {
     const last = (await getCursor(tenant, workspace, flow.name)).lastRunAt ?? 0;
     const now = Date.now();
     if (last + flow.throttle! * 1000 > now) {
@@ -517,6 +538,18 @@ async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo,
     }
   });
 }
+
+/** One flow's throttle decisions, one at a time across pods (flow-admission.ts). */
+async function underThrottleLock<T>(tenant: string, workspace: string, flow: string, fn: () => Promise<T>): Promise<T> {
+  const { withAdmissionLock } = await import("./flow-admission.ts");
+  return withAdmissionLock(JSON.stringify(["throttle", tenant, workspace, flow]), fn);
+}
+
+/** The window an admission in this process started for a caller that starts
+ *  the run itself: what it wrote and what was there before, so a failed
+ *  start (rollbackTrigger, same process) puts back exactly that, and only
+ *  while it is still the value it wrote (FOL-729). */
+const windowClaims = new Map<string, { wrote: number; prev: number | null }>();
 
 /**
  * Has this exact request already been handled?
@@ -621,11 +654,18 @@ export async function rollbackTrigger(
   opts: { deliveryKey?: string | null; reason?: string; code?: string } = {},
 ): Promise<void> {
   try {
-    // Nothing to release for a keyed delivery: its run is the claim, a start
-    // that failed left no run (queue.ts undoes one it could not queue), and
-    // its admission started no window (noteRunStarted does, once made).
-    if (!(flow.idempotency && opts.deliveryKey)) {
-      await patchCursor(tenant, workspace, flow.name, { lastRunAt: null });
+    // Nothing to release for a start made through the gate (a keyed
+    // delivery, a throttled one): its run is the claim, a start that failed
+    // left no run (queue.ts undoes one it could not queue), and its window
+    // was given back under the throttle lock (withinThrottle). Otherwise the
+    // window this process's admission started is put back as it was, and
+    // only while it is still the one it wrote: a newer run's floor stays
+    // (FOL-729; it was cleared outright).
+    const k = keyOf(tenant, workspace, flow.name);
+    const claim = windowClaims.get(k);
+    if (claim && !(flow.idempotency && opts.deliveryKey)) {
+      windowClaims.delete(k);
+      await restoreLastRun(tenant, workspace, flow.name, claim.wrote, claim.prev);
     }
     recordTriggerEvent(tenant, workspace, {
       t: new Date().toISOString(),
@@ -892,5 +932,6 @@ export async function noteRunStarted(tenant: string, workspace: string, flow: st
 /** For tests: nothing remembered about any flow. */
 export async function resetTriggerState(): Promise<void> {
   memorySeen = [];
+  windowClaims.clear();
   await resetFlowState();
 }

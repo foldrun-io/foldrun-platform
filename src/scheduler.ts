@@ -68,7 +68,7 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
@@ -865,7 +865,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   await saveScheduleState(before, state);
   for (const d of due) {
     try {
-      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule" });
+      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule", startsThroughGate: true });
       if (!gate.admit) {
         opsLog("info", "scheduler.due_not_started", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, reason: gate.reason });
         continue;
@@ -875,10 +875,17 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // Through the queue, not straight to driveRun — the scheduler shares a
       // process with the worker, and firing five flows at one minute past
       // midnight should respect the same concurrency cap as everything else.
+      const make = (id?: string) =>
+        enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null, {
+          ...(spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {}),
+          ...(id && gate.request ? { id, request: gate.request } : {}),
+        });
       try {
-        await enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null,
-          spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {});
+        // A throttled flow: its window starts with its run (FOL-729).
+        if (gate.request) await startDelivery(d.tenant, d.workspace, d.flow, gate.request, (id) => make(id));
+        else await make();
       } catch (err) {
+        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
         await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
         throw err;
       }
@@ -903,14 +910,19 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const body = w.body.slice(0, 20_000);
       // A page that flaps between two versions is a burst; `debounce:` is
       // what turns it back into one run.
-      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content" });
+      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true });
       if (!gate.admit) {
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, reason: gate.reason });
         continue;
       }
+      const make = (id?: string) =>
+        enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"], null, id && gate.request ? { id, request: gate.request } : {});
       try {
-        await enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"]);
+        // A throttled flow: its window starts with its run (FOL-729).
+        if (gate.request) await startDelivery(w.tenant, w.workspace, w.flow, gate.request, (id) => make(id));
+        else await make();
       } catch (err) {
+        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
         await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
         throw err;
       }

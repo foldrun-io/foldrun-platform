@@ -812,3 +812,83 @@ test("a run the queue took back (undone) frees its request id on a file install 
     w.done();
   }
 });
+
+// Codex on FOL-686 (r12 #7): a plain trigger's failed start cleared the
+// throttle floor whatever wrote it last.
+test("a plain trigger's failed start gives back only its own window, never a newer run's (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const { getCursor } = await import("../src/flow-state.ts");
+    const old = Date.now() - 60 * 60_000;
+    await noteRunStarted("acme", "desk", "orders", old); // an hour ago: outside the window
+    const t0 = Date.now();
+    assert.equal((await admitTrigger("acme", "desk", f, { body: "a", now: t0 })).admit, true);
+    // A person's run is queued while this start is still being made, then the start fails.
+    const manual = t0 + 5;
+    await noteRunStarted("acme", "desk", "orders", manual);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down" });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, manual, "the person's run's window stays");
+    // And alone, a failed start puts back the floor that was there before it.
+    await noteRunStarted("acme", "desk", "orders", old);
+    const t1 = Date.now() + 10;
+    assert.equal((await admitTrigger("acme", "desk", f, { body: "b", now: t1 })).admit, true);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down" });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, old, "the earlier floor, not none");
+  } finally {
+    w.done();
+  }
+});
+
+test("two plain triggers at once under a throttle: one admitted, the other throttled (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const gates = await Promise.all(["a", "b", "c"].map((body) => admitTrigger("acme", "desk", f, { body })));
+    assert.deepEqual(gates.map((g) => (g.admit ? "admit" : g.reason)).sort(), ["admit", "throttled", "throttled"]);
+  } finally {
+    w.done();
+  }
+});
+
+// Codex on FOL-686 (H2): the window started at admission, before the run
+// existed, so a delivery arriving while that start was in flight was told
+// "throttled" — and lost, when the start then failed.
+test("a delivery that arrives while a throttled start is in flight waits for it: admitted when it fails, throttled when it made its run (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const deliver = async (body: string, make: (id: string, request: string) => Promise<RunRecord>) => {
+      const g = await admitTrigger("acme", "desk", f, { body, startsThroughGate: true });
+      if (!g.admit) return g.reason;
+      assert.ok(g.request, "a throttled start is made through the gate");
+      const r = await startDelivery("acme", "desk", f, g.request!, (id) => make(id, g.request!));
+      return "made" in r ? "made" : "other";
+    };
+    const makeRun = async (id: string, request: string) => {
+      const run = { ...ranAt(id, "running", 0), flow: "orders", request } as RunRecord;
+      writeRun("acme", "desk", run);
+      await noteRunStarted("acme", "desk", "orders"); // as enqueueFlowRun does once queued
+      return run;
+    };
+    let release!: () => void;
+    let started!: () => void;
+    const inFlight = new Promise<void>((r) => (started = r));
+    const a = deliver("a", async () => {
+      started();
+      await new Promise<void>((r) => (release = r));
+      throw new Error("the queue did not answer");
+    });
+    await inFlight;
+    const b = deliver("b", makeRun);
+    await new Promise((r) => setTimeout(r, 30));
+    release();
+    await assert.rejects(a);
+    assert.equal(await b, "made", "b was not lost to a's window");
+    assert.equal(runsOf(f), 1);
+    // Now a run exists inside the window: the next is throttled.
+    assert.equal(await deliver("c", async () => assert.fail("inside the window")), "throttled");
+  } finally {
+    w.done();
+  }
+});

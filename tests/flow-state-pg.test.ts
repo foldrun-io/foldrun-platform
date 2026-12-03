@@ -60,4 +60,17 @@ if (!url) {
     assert.equal(again.pending.count, 3);
     assert.equal(again.pending.id, pending.id, "one burst");
   });
+
+  test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {
+    const t = tenant();
+    const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+    const { admitTrigger, rollbackTrigger, noteRunStarted } = await import("../src/trigger-gate.ts");
+    const f = parseFlow("orders.md", "---\nname: orders\ntrigger: webhook\nthrottle: 10m\n---\n\n1. [[a]] — go\n");
+    const gates = await Promise.all(["a", "b", "c"].map((body) => admitTrigger(t, "desk", f, { body })));
+    assert.deepEqual(gates.map((g) => (g.admit ? "admit" : g.reason)).sort(), ["admit", "throttled", "throttled"]);
+    const manual = Date.now() + 5;
+    await noteRunStarted(t, "desk", "orders", manual);
+    await rollbackTrigger(t, "desk", f, { reason: "queue down" });
+    assert.equal((await fsx.getCursor(t, "desk", "orders")).lastRunAt, manual, "a newer run's window stays");
+  });
 }

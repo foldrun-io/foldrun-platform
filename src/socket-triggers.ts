@@ -405,6 +405,8 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       body: msg.text,
       tag: SOCKET_TAG,
       fence: stillHeld,
+      // A throttled flow's window starts with its run (FOL-729).
+      startsThroughGate: true,
       ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
     });
   } catch (err) {
