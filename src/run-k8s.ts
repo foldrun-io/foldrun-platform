@@ -1008,6 +1008,7 @@ export function kc(args: string[], input?: string, timeoutMs?: number, opts: { s
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
     // A log read counts lines as the stream does, stdout alone: a kubectl warning on stderr would shift them (Codex r1).
     if (!opts.stdoutOnly) child.stderr.on("data", (c: Buffer) => (out += c.toString()));
+    else child.stderr.resume(); // drained, never read: a full pipe must not block kubectl (Codex r2)
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       resolve({ status: null, out: String(err) });
@@ -2367,10 +2368,10 @@ async function runStepInK8sOnce(
         return true;
       };
 
-      // `skip` is how many lines an earlier attach already handled: a re-read
-      // starts at the beginning of the log, and replaying events would print
-      // a step's output twice.
-      const attach = (skip: number) => {
+      // A re-attach starts at the beginning of the log; handle() keeps the lines
+      // already applied from printing a step's output twice (FOL-708). `_skip`
+      // stays for the callers' sake and is no longer read.
+      const attach = (_skip: number) => {
         let buffer = "";
         let seen = 0;
         const c = spawn(kubectl(), ["logs", "-f", name, "-n", ns], {
@@ -2387,7 +2388,8 @@ async function runStepInK8sOnce(
             const raw = buffer.slice(0, nl);
             buffer = buffer.slice(nl + 1);
             seen += 1;
-            if (seen <= skip) continue;
+            // Every line goes to handle(), which applies each one once: a line before `skip` is a replay, and a
+            // replayed done line must still settle a resumed step whose pod has already ended (Codex r2).
             if (handle(raw, seen)) return;
           }
         });
@@ -2419,7 +2421,8 @@ async function runStepInK8sOnce(
           // `done` line. The step then hung until the shim gave up, was
           // marked failed, and its copy-out hit a terminated pod.
           if (lines.length && lines[lines.length - 1] === "") lines.pop();
-          for (let i = seen; i < lines.length; i += 1) {
+          // From the start: handle() skips what was applied, and a done line already checkpointed still settles.
+          for (let i = 0; i < lines.length; i += 1) {
             if (handle(lines[i], i + 1)) return;
           }
           seen = Math.max(seen, lines.length);

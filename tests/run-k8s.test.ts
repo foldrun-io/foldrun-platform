@@ -762,7 +762,7 @@ esac
 // the pod log (the driver ended at once after the write), and the platform
 // marked a completed job failed. The driver now keeps the outcome in
 // /opt/runner/job/done.json as well; the host reads it when the line is cut.
-async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number }) {
+async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean }) {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-donefile-"));
   fs.writeFileSync(path.join(dir, "log"), opts.log);
@@ -771,8 +771,8 @@ async function exitWatchRun(opts: { log: string; doneFile: string | null; readFa
   const fake = path.join(dir, "kubectl");
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
-  get) case "$*" in *jsonpath*) printf Running ;; *) echo '{"status":{"phase":"Running"}}' ;; esac ;;
-  exec) case "$*" in
+  get) case "$*" in *jsonpath*) printf ${opts.ended ? "Succeeded" : "Running"} ;; *) echo '{"status":{"phase":"${opts.ended ? "Succeeded" : "Running"}"}}' ;; esac ;;
+  exec) ${opts.ended ? 'echo "error: container not found" >&2; exit 1;' : ""} case "$*" in
     *"cat /opt/runner/job/exit"*) echo 0 ;;
     *"tar -cf -"*) echo "error: unable to upgrade connection" >&2; exit 1 ;;
     *"runuser -u agent -- node -e"*"/opt/runner/job/done.json"*)
@@ -780,7 +780,7 @@ case "$1" in
       ${opts.notRegular ? "exit 4" : `[ -f "${dir}/done.json" ] || exit 3; cat "${dir}/done.json"`} ;;
   esac ;;
   logs)
-    case "$2" in -f) ${opts.streamDrops ? "exit 0" : "exec sleep 30"} ;; esac
+    case "$2" in -f) ${opts.ended ? `cat "${dir}/log"; exit 0` : opts.streamDrops ? "exit 0" : "exec sleep 30"} ;; esac
     cat "${dir}/log" ;;
 esac
 `, { mode: 0o755 });
@@ -2112,5 +2112,16 @@ test("FOL-708: a resume whose checkpoint already passed the done line still sett
   ].join("\n");
   const { out, events, errors } = await exitWatchRun({ log, doneFile: null, consumed: 2 });
   assert.equal(out.status, "completed", errors.join(" | "));
+  assert.equal(events.filter((e) => e.text === "run: npm test").length, 0, "an applied event is not applied again");
+});
+
+test("FOL-708: a resume to a pod that already ended settles on the done line it had checkpointed (Codex r2)", async () => {
+  const log = [
+    '{"e":"event","type":"info","text":"run: npm test","commandStarted":true}',
+    JSON.stringify({ e: "done", status: "completed", result: "ok", costUsd: 0 }),
+    "",
+  ].join("\n");
+  const { out, events, errors } = await exitWatchRun({ log, doneFile: null, consumed: 2, ended: true });
+  assert.equal(out.status, "completed", JSON.stringify(events.map((e) => e.type + ": " + e.text)));
   assert.equal(events.filter((e) => e.text === "run: npm test").length, 0, "an applied event is not applied again");
 });

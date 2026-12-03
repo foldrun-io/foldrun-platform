@@ -1033,6 +1033,8 @@ export async function rerunFrom(
     maxTurns: f.maxTurns, limits: f.limits,
     // FOL-668: what the step is handed and whether it may reuse, as the flow says now.
     context: f.context, inputs: f.inputs, reuse: f.reuse,
+    // FOL-708: the command as the flow says now, never the source run's (a fixed run: must run fixed).
+    run: f.run,
     // The step's own output limit, else the flow's — as createFlowRun
     // snapshots it on a fresh run.
     maxOutputTokens: f.maxOutputTokens ?? f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
@@ -1108,6 +1110,8 @@ export async function rerunFrom(
       attempts: 0,
       skipReason: undefined,
       approvedAt: undefined,
+      // The source run's answer is not this run's (Codex r2): the new approval says its own, or nothing.
+      approvalNote: undefined,
       item: undefined,
       // A fresh loop budget, not none: the runner reads an unset
       // loopRemaining as zero, so `undefined` here exhausted every critic

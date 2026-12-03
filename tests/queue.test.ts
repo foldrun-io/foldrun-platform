@@ -386,6 +386,27 @@ test("a re-run takes the step's options from the flow too, not just its words", 
     assert.equal(rerun.steps[0].retry, undefined);
   }));
 
+test("FOL-708: a re-run runs the flow's command as it reads now, and asks for its approval afresh (Codex r2)", async () =>
+  await withWorkspace(async () => {
+    const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "flows/ship.md"), "---\nname: ship\n---\n\n1. [[builder]] — build it\n   run: npm run build:fixed\n   approve: true\n");
+    const source = {
+      id: "run-cmd", flow: "ship", status: "failed",
+      startedAt: "2026-08-26T00:00:00.000Z", finishedAt: "2026-08-26T00:10:00.000Z",
+      steps: [
+        { agent: "builder", instruction: "build it", group: 1, optional: false, run: "npm run build:broken", approve: true,
+          approvedAt: "2026-08-26T00:01:00.000Z", approvalNote: "use staging",
+          status: "failed", events: [], result: null, costUsd: 0 },
+      ],
+    } as unknown as RunRecord;
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", "run-cmd", { step: 1 });
+    assert.equal(rerun.steps[0].run, "npm run build:fixed");
+    assert.equal(rerun.steps[0].approvedAt, undefined);
+    assert.equal((rerun.steps[0] as { approvalNote?: string }).approvalNote, undefined, "the old answer is not this run's");
+  }));
+
 test("a reshaped flow falls back to the recorded instructions", async () =>
   await withWorkspace(async () => {
     const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
