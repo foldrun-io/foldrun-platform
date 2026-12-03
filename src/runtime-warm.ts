@@ -32,6 +32,7 @@ import { anyMemoryMi } from "../../foldrun-core/src/resources.ts";
 import { kc, namespace, netOf, podNetIO } from "./account-pod.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
+import { entitlementOf } from "./entitlement.ts";
 import type { PodSize } from "./pod-sizes.ts";
 import { runPodManifest, runnerImageFor, scheduledAt, sharedLayerEnabled, SHARED_SUBPATH, unschedulable } from "./run-k8s.ts";
 import { expireRuntimeArchives, runtimeStoreOn, saveRuntime, SHARED_SCOPE, variantOf } from "./runtime-archives.ts";
@@ -415,6 +416,9 @@ export function warmLimits(disk?: string) {
 }
 
 async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promise<{ log: string[]; error: string | null }> {
+  // A warm pod is billed to the account and no door admitted it: an account
+  // whose doors are held (FOL-713 B3, a switched account) builds nothing.
+  if ((await entitlementOf(tenant)).kind === "held") return { log: [], error: "not warmed: new paid work waits on this account" };
   // Slim when there is one: warming never browses, and it is the image most
   // steps that use this runtime will run on anyway.
   const { image } = runnerImageFor([], {});

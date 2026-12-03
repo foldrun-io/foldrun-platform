@@ -132,11 +132,12 @@ export interface LedgerEntry {
   /** FOL-713 (rollover B): what this line drew from each pot, worked out by
    *  the billing edition under the account's ledger lock when it was
    *  written (billing().drawLines). Absent on lines from before, and in an
-   *  edition that keeps no pots. For a bought usage draw (B3a) also the
-   *  plan period it counts in (`periodEnd`, the subscription's cap reads
-   *  it), when the work was used (`usedAt`) and a run's bought part per UTC
-   *  month (`boughtByMonth`), which the wallet's monthly cap reads. */
-  draw?: { plan: number; bought: number; periodEnd?: string; usedAt?: string; boughtByMonth?: Record<string, number> };
+   *  edition that keeps no pots. For a usage draw (B3a) also the plan
+   *  period it counts in (`period`, that period's start; the subscription's
+   *  cap reads it), when the work was used (`usedAt`) and its bought part
+   *  per UTC month where it spans more than one (`boughtByMonth`), which
+   *  the wallet's monthly cap reads. */
+  draw?: { plan: number; bought: number; period?: string; usedAt?: string; boughtByMonth?: Record<string, number> };
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
@@ -531,7 +532,13 @@ export async function appendLockedOn(t: Db, tenant: string, build: (tail: Ledger
   // not released with the savepoint.
   await lockLedgerDb(tenant, t);
   try {
-    return await t.transaction((sp) => lockedOn(sp, tenant, build, all));
+    // A refused line rolls its savepoint back, the builder's own writes with
+    // it, whether or not `all` (Codex on B3a, round 1).
+    return await t.transaction(async (sp) => {
+      const r = await lockedOn(sp, tenant, build, all);
+      if (r === null) throw new AppendRefused();
+      return r;
+    });
   } catch (err) {
     if (err instanceof AppendRefused) return null;
     throw err;
