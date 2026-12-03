@@ -1158,10 +1158,28 @@ test("a run held to its hosts (FOL-695): on the record from its first write, [] 
     writeRun("acme", "desk", stored);
     const again = await rerunFrom("acme", "desk", run.id, { step: 1 });
     assert.deepEqual(again.allowedHosts, ["preview-42.example.com"], "a re-run never runs wider");
+    assert.deepEqual(stored.needs, ["run-hosts"], "FOL-703: a worker that does not know held runs refuses it");
+    assert.deepEqual(again.needs, ["run-hosts"], "FOL-703: and so does its re-run");
     const none = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, { allowedHosts: [] });
     assert.deepEqual(readRun("acme", "desk", none.id)!.allowedHosts, [], "[] is a list: no host");
     const open = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, {});
     assert.equal(readRun("acme", "desk", open.id)!.allowedHosts, undefined, "absent: as network: allows");
+  });
+});
+
+test("a run that needs a feature this release does not hold is not re-run (FOL-703, Codex r1)", async () => {
+  await withWorkspace(async () => {
+    const steps = [{ agent: "writer", instruction: "go", group: 1, optional: false }];
+    const run = await enqueueFlowRun("acme", "desk", steps, "chat", null, [], null, {});
+    const stored = readRun("acme", "desk", run.id)!;
+    stored.status = "failed";
+    stored.finishedAt = new Date().toISOString();
+    stored.needs = ["hosts-v2"];
+    stored.steps = stored.steps.map((st) => ({ ...st, status: "failed" as const }));
+    writeRun("acme", "desk", stored);
+    const before = listRunSummariesAll();
+    await assert.rejects(rerunFrom("acme", "desk", run.id, { step: 1 }), (e: unknown) => (e as { status?: number }).status === 409 && /needs hosts-v2/.test(String(e)));
+    assert.equal(listRunSummariesAll(), before, "no run was made");
   });
 });
 
