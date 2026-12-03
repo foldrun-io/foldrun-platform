@@ -129,6 +129,15 @@ export const ledger = pgTable(
      *  email). NULL: unattributed (automation, a key not minted for a
      *  person, a line with no member such as a top-up, rows from before). */
     payer: text("payer"),
+    /** FOL-713 (rollover B): what this line drew from each pot, `{plan,
+     *  bought}` in dollars, worked out under the account's ledger lock by
+     *  the billing edition. NULL on rows from before, and where no edition
+     *  works pots out (the public edition). */
+    draw: jsonb("draw"),
+    /** The pots after this line (`{plan, bought, legacy?}`): the snapshot
+     *  the next line is drawn from, so a write reads one row, not the book.
+     *  NULL where `draw` is. */
+    pots: jsonb("pots"),
   },
   (t) => [
     check("ledger_kind_check", sql`${t.kind} IN ('topup','run','adjustment','grant','expire')`),
