@@ -23,7 +23,7 @@ import { orm, ormRequired, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
+type Cols = { id?: number } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -50,6 +50,7 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.draw ? { draw: r.draw as LedgerEntry["draw"] } : {}),
     ...(r.pots ? { pots: r.pots as LedgerEntry["pots"] } : {}),
+    ...(typeof r.id === "number" ? { seq: r.id } : {}),
   };
 }
 
@@ -119,7 +120,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
       key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
-      draw: ledger.draw, pots: ledger.pots,
+      draw: ledger.draw, pots: ledger.pots, id: ledger.id,
     })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))

@@ -137,6 +137,11 @@ export interface LedgerEntry {
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
+  /** Read from the database only, never written: the row's id, the order
+   *  lines were written in (FOL-713). A replay of pots starts from the
+   *  newest stored snapshot and applies what was written after it in this
+   *  order, which a late-dated line cannot disturb. */
+  seq?: number;
 }
 
 export type LedgerBucket = "plan" | "bought";
@@ -476,8 +481,15 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   const run = prev.then(async () => {
     const book = readLedgerFile(tenant);
     const tail: LedgerTail = { pots: null, book: async () => book, on: null };
-    const lines = await build(tail);
-    if (!lines.length) return [];
+    const built = await build(tail);
+    if (!built.length) return [];
+    // The file store's once-only for keyed lines (the database's is its
+    // unique index): a key already in the book refuses the set (`all`) or
+    // that line.
+    const have = new Set(book.map((e) => e.key).filter((k): k is string => typeof k === "string"));
+    const lines = built.filter((e) => !(e.key && have.has(e.key)));
+    if (lines.length < built.length && (all || built.length > 1)) return null;
+    if (!lines.length) return null;
     for (const e of lines) stampBucket(e);
     await billing().drawLines?.(tenant, lines, tail);
     appendLedgerFile(tenant, lines);
