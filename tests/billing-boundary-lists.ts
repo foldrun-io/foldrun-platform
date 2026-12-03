@@ -75,6 +75,7 @@ export const BILLING_TESTS = new Set([
   "postgres-live-billing.test.ts",
   "reservations-billing.test.ts",
   "settle-billing.test.ts",
+  "socket-session-billing.test.ts",
   "stripe-events.test.ts",
   "stripe-sync.test.ts",
   "subscription-billing.test.ts",

@@ -302,6 +302,13 @@ export function installPlatform(): void {
     // provider: is refused. Self-hosted then runs on the install's own
     // credential (platformKeyAllowed above), hosted on foldrun's models.
     ownModelKeys: () => ownModelKeysOn(),
+    // trigger: websocket (FOL-686): for sale only once the operator priced a
+    // held connection (console pricing.trigger_socket_hour); an install that
+    // bills nothing holds it free.
+    socketTriggerPriced: () => {
+      const price = billing().socketHourPrice;
+      return !price || price() !== null;
+    },
     // Operator settings core reads (mail sender and caps, step sizes): the
     // operator's row over the environment variable (settings.ts).
     setting: (env) => settingText(env),
