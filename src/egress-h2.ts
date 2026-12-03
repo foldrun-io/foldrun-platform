@@ -280,24 +280,37 @@ export async function relayH2Stream<L extends H2Lease>(
   };
   let finished = false;
   let idle: NodeJS.Timeout | undefined;
-  const done = (why?: string) => {
+  const done = (why?: string, cancelled = false) => {
     if (finished) return;
     finished = true;
     clearTimeout(idle);
     if (why) {
       up.close(http2.constants.NGHTTP2_CANCEL);
-      grpcRefuse(stream, GRPC.UNAVAILABLE, `egress: ${why}`);
+      if (stream.headersSent && !stream.destroyed && !stream.closed) {
+        // Headers are out: end the call with UNAVAILABLE in its trailers
+        // (wantTrailers sends them), not a reset a client reads as
+        // CANCELLED (Codex r6).
+        trailers = { "grpc-status": String(GRPC.UNAVAILABLE), "grpc-message": encodeURIComponent(`egress: ${why}`).slice(0, 2000) };
+        grpcStatus = GRPC.UNAVAILABLE;
+        try {
+          stream.end();
+        } catch {
+          stream.destroy();
+        }
+      } else grpcRefuse(stream, GRPC.UNAVAILABLE, `egress: ${why}`);
     }
     session.close();
     setTimeout(() => session.destroy(), 1000).unref();
-    const code = why ? GRPC.UNAVAILABLE : effective();
-    const status = code === null ? `HTTP ${httpStatus || "—"}` : `grpc ${code}`;
+    // The sandbox's own hang-up (a stream stopped at max_messages) is its
+    // own outcome: neither side sent a status (Codex r6).
+    const code = cancelled ? null : why ? GRPC.UNAVAILABLE : effective();
+    const status = cancelled ? "cancelled by the sandbox" : code === null ? `HTTP ${httpStatus || "—"}` : `grpc ${code}`;
     // The path as the sandbox sent it, never the filled one: a placeholder
     // in it would put its value in the trace (Codex r1).
     void deps.append(lease!.key, { kind: "call", key: `gRPC ${host}${sentPath} → ${status}`, ms: Date.now() - started, secrets: [...used] }).catch(() => undefined);
     for (const name of used) {
       const key = lease!.grant.healthKeys?.[name];
-      if (key && httpStatus) noteSecretUse(lease!.tenant, key, { host, status: healthStatus(httpStatus, code) });
+      if (key && httpStatus && !cancelled) noteSecretUse(lease!.tenant, key, { host, status: healthStatus(httpStatus, code) });
     }
   };
   const quiet = () => {
@@ -310,7 +323,7 @@ export async function relayH2Stream<L extends H2Lease>(
   onGone = () => {
     if (!finished) {
       up.close(http2.constants.NGHTTP2_CANCEL);
-      done();
+      done(undefined, true);
     }
   };
   session.on("error", (err) => done(`the connection to ${host} failed: ${err.message}`));
@@ -332,6 +345,12 @@ export async function relayH2Stream<L extends H2Lease>(
   stream.on("wantTrailers", () => {
     // No trailers: a header status with no data after it stands (as the
     // client reads it); otherwise the server ended without a status.
+    // Trailers with no status, or one that is not a number, end as INTERNAL:
+    // a client must not fall back to the first headers' status (Codex r6).
+    if (trailers && statusOf(trailers["grpc-status"]) === null) {
+      trailers = { ...trailers, "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server's trailers carried no status" };
+      grpcStatus = GRPC.INTERNAL;
+    }
     const last = trailers ?? (!sawData && headerStatus && headerStatus.code !== null
       ? { "grpc-status": String(headerStatus.code), ...(headerStatus.message !== undefined ? { "grpc-message": String(headerStatus.message) } : {}) }
       : { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
