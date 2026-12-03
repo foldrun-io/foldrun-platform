@@ -138,21 +138,26 @@ test("a builder's own rows commit with its lines, or not at all", opts, async ()
   assert.deepEqual(rows.rows.map((r) => r.tenant), [tenant], "the refused set took its side row with it");
 });
 
-test("the backfill keeps a file's snapshots in an empty book, and reports a line it could not copy", opts, async () => {
+test("the backfill copies all of a file or none of it", opts, async () => {
   const D = await import("../src/ledger-db.ts");
   const L = await import("../src/ledger.ts");
-  const tenant = `bf${Date.now()}`;
   const at = new Date(Date.now() - 3_600_000).toISOString();
-  const file = [
-    { t: "2026-12-01T12:00:00.000Z", kind: "grant" as const, usd: 100, key: "bf:g", bucket: "plan" as const },
-    { t: "2026-12-01T11:59:00.000Z", kind: "run" as const, usd: -30, runId: "bf-r", key: "bf:r", pots: { plan: 70, bought: 0 } },
-    // Two keyless lines with one handle and other money: the second cannot land.
-    { t: at, kind: "topup" as const, usd: 10 },
-    { t: at, kind: "topup" as const, usd: 20 },
-  ];
-  const r = await D.backfillLedger(tenant, file);
-  assert.equal(r.inserted, 3);
-  assert.equal(r.missing, 1, "the $20 line is reported, not lost");
-  const book = await L.readLedger(tenant);
-  assert.deepEqual(book.find((e) => e.key === "bf:r")?.pots, { plan: 70, bought: 0 }, "the file's snapshot is kept into an empty book");
+  // Two keyless top-ups with one handle: they cannot both land, so nothing is copied.
+  const t1 = `bf${Date.now()}`;
+  const r1 = await D.backfillLedger(t1, [
+    { t: at, kind: "topup", usd: 10 },
+    { t: at, kind: "topup", usd: 10 },
+    { t: at, kind: "topup", usd: 1, key: "bf:1" },
+  ]);
+  assert.deepEqual(r1, { inserted: 0, missing: 1 });
+  assert.equal((await L.readLedger(t1)).length, 0);
+  // A file with pot snapshots is not this code's history.
+  const t2 = `bf2${Date.now()}`;
+  const r2 = await D.backfillLedger(t2, [{ t: at, kind: "topup", usd: 1, key: "bf:2", pots: { plan: 0, bought: 1 } }]);
+  assert.equal(r2.inserted, 0);
+  assert.ok(r2.missing);
+  // A negative half-micro is stored and checked the same way.
+  const t3 = `bf3${Date.now()}`;
+  assert.deepEqual(await D.backfillLedger(t3, [{ t: at, kind: "adjustment", usd: -0.0000005, key: "bf:3" }]), { inserted: 1 });
+  assert.equal(D.microDb(-1000000.000001), -1000000.000001);
 });
