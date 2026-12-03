@@ -616,6 +616,42 @@ test("SSE handover: the stored cursor never passes an event still waiting to bec
   }
 });
 
+test("SSE graceful handover: an event handled while the holder stops moves the stored cursor before the lease goes, so the next holder does not run it again (FOL-729)", async () => {
+  const server = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 1\ndata: {"n":1}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  // The cursor store answers slowly: the write is still on its way when the stop would hand the lease on.
+  const released: string[] = [];
+  const g = fake({
+    deliver: async (_t, _w, _f, msg) => (g.delivered.push(msg), await held, "started"),
+    writeCursor: async (_t, w, flow, c) => {
+      await new Promise((r) => setTimeout(r, 100));
+      if (c) g.cursors.set(`${w}/${flow}`, c);
+    },
+    releaseLease: async (k) => {
+      released.push(`${k}@${g.cursors.get("desk/feed")?.id ?? "none"}`);
+      g.leases.delete(k);
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the event in hand", () => g.delivered.length === 1);
+    setTimeout(release, 50);
+    await closeAllSocketTriggers("handover"); // a deploy: this pod lets go while event 1 becomes a run
+    assert.equal(g.cursors.get("desk/feed")?.id, "1", "the run it made is past the cursor");
+    assert.ok(released.length && released.every((r) => r.endsWith("@1")), `the lease went only once the cursor was written: ${released.join(", ")}`);
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
 test("SSE: a stream that ends at once is not left connected — it tries again; an id that cannot be a header is not kept", async () => {
   let asks = 0;
   const seen: (string | undefined)[] = [];

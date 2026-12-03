@@ -1167,26 +1167,32 @@ class Held {
     }
   }
 
+  /** The cursor write in progress, for a stop to wait on. */
+  private cursorFlush: Promise<void> | null = null;
+
   private checkpoint(id: string): void {
     if (this.spec.protocol !== "sse" || !resumable(id)) return;
     this.handledId = id;
     this.cursorWant = id;
     if (this.cursorWriting) return;
     this.cursorWriting = true;
-    void (async () => {
+    this.cursorFlush = (async () => {
       try {
         while (this.cursorWant !== undefined) {
           const want = this.cursorWant;
           this.cursorWant = undefined;
           // Only while this holder owns the flow: a retired one never
-          // writes over its successor's progress.
-          if (this.released || this.stopped || !this.leaseOk()) break;
+          // writes over its successor's progress. A stopping one still
+          // holds the lease and writes what it handled, or its successor
+          // runs that event again (FOL-729).
+          if (this.released || !this.leaseOk()) break;
           try {
             await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
             this.cursorWant ??= want;
+            if (this.stopped) break;
             const t = setTimeout(() => {
               if (this.cursorWant !== undefined && !this.cursorWriting) this.checkpoint(this.cursorWant);
             }, LOST_RETRY_MS);
@@ -1307,6 +1313,15 @@ class Held {
     // The ledger gets a moment, not a veto: what it has not taken by then
     // goes on without this holder, the same slices under the same keys.
     await Promise.all([bound(this.openingDone, deps.limits.openTimeoutMs), bound(this.draining, 5_000), bound(settled, 2_000)]);
+    // The last event handled goes into the stored cursor while the lease is
+    // still ours: the next holder resumes after it rather than running it
+    // again (FOL-729). Bounded too; one write still on its way is given its
+    // moment, then the one the drain asked for last.
+    await bound(this.cursorFlush, 2_000);
+    if (this.cursorWant !== undefined && !this.cursorWriting) {
+      this.checkpoint(this.cursorWant);
+      await bound(this.cursorFlush, 2_000);
+    }
     this.released = true;
     if (this.slices.length) orphanSlices(this, this.slices.splice(0));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
