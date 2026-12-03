@@ -1635,13 +1635,23 @@ test("the meter reads a 16 MiB stream line in time linear in its size", () => {
   const big = (n: number) => {
     const r = new gw.UsageReader("responses", "text/event-stream");
     const buf = Buffer.from(`data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: "x".repeat(n) }] }], usage: { input_tokens: 7, output_tokens: 9 } } })}\n\n`);
-    const t = performance.now();
+    // CPU time this process spent, not the wall clock: time waiting for
+    // other processes (the full parallel suite) does not count, so neither
+    // the bound nor the baseline moves with the machine's load (it failed
+    // under load on the wall clock, 3 Dec 2026).
+    const t = process.cpuUsage();
     for (let i = 0; i < buf.length; i += 4096) r.feed(buf.subarray(i, i + 4096));
     const out = r.result()?.output;
-    return { out, ms: performance.now() - t };
+    const d = process.cpuUsage(t);
+    return { out, ms: (d.user + d.system) / 1000 };
   };
-  const small = big(1_000_000);
-  const large = big(8_000_000);
+  // The fastest of three, so a garbage collection in one read does not decide it.
+  const best = (n: number) => {
+    const runs = [big(n), big(n), big(n)];
+    return runs.reduce((a, b) => (b.ms < a.ms ? b : a));
+  };
+  const small = best(1_000_000);
+  const large = best(8_000_000);
   assert.equal(large.out, 9);
   assert.ok(large.ms < Math.max(200, small.ms * 30), `8 MB took ${large.ms.toFixed(0)} ms, 1 MB ${small.ms.toFixed(0)} ms`);
   // A reply just under the JSON bound reads the same however it is cut.
