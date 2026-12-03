@@ -2516,6 +2516,11 @@ async function runStepInK8sOnce(
         // file alone, with no done line started, is not taken as an outcome.
         let keptWhy: string | undefined;
         if (doneLineStarted(full.out)) {
+          // The lines the stream missed, before the kept outcome is taken: a command step's exit line among them
+          // says whether the command passed (FOL-708, Codex final review). The cut done line itself parses as nothing.
+          const lines = full.out.split("\n");
+          if (lines.length && lines[lines.length - 1] === "") lines.pop();
+          for (let i = 0; i < lines.length; i += 1) if (handle(lines[i]!, i + 1) || settled) return;
           let kept = await readKeptOutcome(ns, name);
           if (settled) return;
           // A forced check (recovery's last word) has no next tick: it spends

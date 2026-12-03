@@ -820,6 +820,14 @@ test("FOL-374: a done line cut in the log is read from the sandbox's done.json, 
   assert.ok(infos.some((i) => /cut in the log — the outcome was read from the sandbox's done.json/.test(i)), infos.join(" | "));
 });
 
+test("FOL-708: a cut done line still replays the lines the stream missed first — a command's exit line among them (Codex final review)", async () => {
+  const exitLine = JSON.stringify({ e: "event", type: "info", text: "run: the command exited 0", exitCode: 0 });
+  const log = ['{"e":"mark","name":"model","at":1795667729275}', exitLine, FULL_DONE.slice(0, 300), ""].join("\n");
+  const { out, errors, events } = await exitWatchRun({ log, doneFile: FULL_DONE });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.equal(events.filter((e) => e.extra?.exitCode === 0).length, 1, JSON.stringify(events.map((e) => e.text)));
+});
+
 test("FOL-374: a cut done line and no done.json fails, saying the line was cut — not 'without reporting a result'", async () => {
   const { out, errors } = await exitWatchRun({ log: CUT_LOG, doneFile: null });
   assert.equal(out.status, "failed");
