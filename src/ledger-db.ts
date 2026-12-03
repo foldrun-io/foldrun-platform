@@ -192,11 +192,6 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
   return Number(row?.sum ?? 0);
 }
 
-async function countDb(tenant: string): Promise<number> {
-  const [row] = await ormRequired().select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-  return Number(row?.c ?? 0);
-}
-
 /**
  * Copy a tenant's JSONL history in, once.
  *
@@ -206,19 +201,27 @@ async function countDb(tenant: string): Promise<number> {
  * of appearing to start from zero — which, for a ledger, would read as every
  * customer's balance being wrong.
  */
-export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number }> {
+export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number; missing?: number }> {
   if (!orm() || fromFile.length === 0) return { inserted: 0 };
-  const before = await countDb(tenant);
-  // Once the account's book carries pot snapshots (FOL-713), history is no
-  // longer copied in behind them: a line inserted now would sit after lines
-  // it predates, and the pots are worked out in the order lines were
-  // written. Such a gap is for a person to reconcile (Codex on B2a, round 4).
-  const [stamped] = await ormRequired().select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
-  if (stamped) {
-    if (fromFile.length > before) console.error(`[foldrun] ledger backfill ${tenant}: skipped, the book already carries pot snapshots (file ${fromFile.length} lines, database ${before})`);
-    return { inserted: 0 };
-  }
-  for (const e of fromFile) await appendDb(tenant, e, undefined, true);
-  const after = await countDb(tenant);
-  return { inserted: after - before };
+  // One transaction under the account's ledger lock (FOL-713): no live
+  // writer can put the first pot snapshot in between the check and the copy.
+  return tx(async (t) => {
+    await lockLedgerDb(tenant, t);
+    // Once the book carries pot snapshots, history is no longer copied in
+    // behind them: a line inserted now would sit after lines it predates,
+    // and the pots are worked out in write order from the newest snapshot.
+    // Lines the file has and the book does not are a gap for a person: the
+    // caller keeps the file (Codex on B2a, rounds 4 and 5).
+    const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
+    if (stamped) {
+      const have = new Set((await t.select({ key: ledger.key }).from(ledger).where(eq(ledger.tenant, tenant))).map((r) => r.key));
+      const missing = fromFile.filter((e) => !e.key || !have.has(e.key)).length;
+      if (missing) console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) not in a book that already carries pot snapshots — kept for reconciling`);
+      return { inserted: 0, ...(missing ? { missing } : {}) };
+    }
+    const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+    for (const e of fromFile) await appendDb(tenant, e, t, true);
+    const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+    return { inserted: Number(after) - Number(before) };
+  });
 }
