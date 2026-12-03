@@ -119,3 +119,22 @@ test("a refused key refuses the whole set; a single refused line is false", opts
   const book = await L.readLedger(tenant);
   assert.deepEqual(book.map((e) => e.key), ["lr:1"]);
 });
+
+test("a builder's own rows commit with its lines, or not at all", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const { sql } = await import("drizzle-orm");
+  const tenant = `lt${Date.now()}`;
+  await L.appendLocked(tenant, async (tail) => {
+    await tail.on!.execute(sql`CREATE TABLE IF NOT EXISTS b1_side (tenant text primary key)`);
+    await tail.on!.execute(sql`INSERT INTO b1_side VALUES (${tenant})`);
+    return [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: "lt:1" }];
+  });
+  const bad = `${tenant}x`;
+  assert.equal(await L.appendLocked(bad, async (tail) => {
+    await tail.on!.execute(sql`INSERT INTO b1_side VALUES (${bad})`);
+    return [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: "lt:1" }, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "lt:1" }];
+  }), null);
+  const { orm } = await import("../src/db.ts");
+  const rows = (await orm()!.execute(sql`SELECT tenant FROM b1_side WHERE tenant IN (${tenant}, ${bad})`)) as unknown as { rows: { tenant: string }[] };
+  assert.deepEqual(rows.rows.map((r) => r.tenant), [tenant], "the refused set took its side row with it");
+});

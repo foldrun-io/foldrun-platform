@@ -14,7 +14,7 @@
 
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { databaseEnabled, tx } from "./db.ts";
+import { databaseEnabled, tx, type Db } from "./db.ts";
 import { appendDb, readLedgerDb, backfillLedger, runChargedDb, lastLineDb, lockLedgerDb } from "./ledger-db.ts";
 import path from "node:path";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -424,6 +424,11 @@ export async function appendAll(tenant: string, entries: LedgerEntry[]): Promise
 export interface LedgerTail {
   pots: Record<string, unknown> | null;
   book: () => Promise<LedgerEntry[]>;
+  /** The transaction the lines land in, holding the account's ledger lock:
+   *  a writer whose own rows must commit with its lines (a plan row's
+   *  lifecycle, a hold's funding stamp, an order's receipt) writes them on
+   *  it. Null on the file store. */
+  on: Db | null;
 }
 
 /**
@@ -449,11 +454,12 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
     return tx(async (t) => {
       await lockLedgerDb(tenant, t);
       const last = await lastLineDb(tenant, t);
-      const lines = await build({ pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t) });
+      const tail: LedgerTail = { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t), on: t };
+      const lines = await build(tail);
       if (!lines.length) return [];
       for (const e of lines) stampBucket(e);
       orderAfter(lines, last?.at ?? null);
-      await billing().drawLines?.(tenant, lines, { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t) });
+      await billing().drawLines?.(tenant, lines, tail);
       const written: LedgerEntry[] = [];
       for (const e of lines) {
         if (await appendDb(tenant, e, t)) written.push(e);
@@ -468,7 +474,7 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   const prev = fileQueue.get(tenant) ?? Promise.resolve();
   const run = prev.then(async () => {
     const book = readLedgerFile(tenant);
-    const tail: LedgerTail = { pots: null, book: async () => book };
+    const tail: LedgerTail = { pots: null, book: async () => book, on: null };
     const lines = await build(tail);
     if (!lines.length) return [];
     for (const e of lines) stampBucket(e);
