@@ -2777,14 +2777,18 @@ test("sseKeepAlive: a quiet stream gets a ping between events, never inside one,
   assert.ok(written.length >= 1);
 
   // A stream that keeps talking is not pinged, and a stopped one is silent.
+  // Its own wide window: 15 ms gaps under a 60 ms one slipped past it on a
+  // loaded machine (FOL-719 full run, 4 Dec 2026).
+  beat.stop();
+  const talking = door.sseKeepAlive(res, 1_000);
   written.length = 0;
   for (let i = 0; i < 6; i++) {
-    beat.wrote(Buffer.from("event: x\ndata: {}\n\n"));
+    talking.wrote(Buffer.from("event: x\ndata: {}\n\n"));
     await wait(15);
   }
   assert.deepEqual(written, []);
-  beat.stop();
-  await wait(150);
+  talking.stop();
+  await wait(1_200);
   assert.deepEqual(written, []);
 });
 

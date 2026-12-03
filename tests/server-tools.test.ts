@@ -2686,3 +2686,175 @@ test("docs_read library foldrun is free at both doors: no hold, no ledger row, t
     await d.close();
   }
 });
+
+// ------------------------------------------------------------ FOL-719: a JSON reply kept alive
+
+test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept alive with whitespace, and its body still parses; its browse gets the whole start allowance", async () => {
+  let rounds = 0;
+  let upFails: false | "json" | "html" | "empty204" | "hollow" = false;
+  const up = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c: Buffer) => (b += c));
+    req.on("end", () => {
+      const first = rounds++ % 2 === 0;
+      if (!first && upFails === "empty204") {
+        res.writeHead(204);
+        return void res.end();
+      }
+      if (!first && upFails === "hollow") {
+        res.writeHead(400, { "content-type": "application/json" });
+        return void res.end(JSON.stringify({ type: "error", error: {} }));
+      }
+      if (!first && upFails === "html") {
+        // 400, not a 5xx the gateway would retry on its own.
+        res.writeHead(400, { "content-type": "text/html" });
+        return void res.end("<html>refused</html>");
+      }
+      if (!first && upFails) {
+        res.writeHead(400, { "content-type": "application/json" });
+        return void res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "the second round was refused" } }));
+      }
+      res.writeHead(200, { "content-type": "application/json", "request-id": "req_up" });
+      res.end(JSON.stringify(first
+        ? { id: "m1", type: "message", role: "assistant", model: "claude-x", content: [{ type: "tool_use", id: "toolu_b", name: "web_browse", input: { url: "https://shop.example/list" } }], stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 10 } }
+        : { id: "m2", type: "message", role: "assistant", model: "claude-x", content: [{ type: "text", text: "boots" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 10 } }));
+    });
+  });
+  await new Promise<void>((r) => up.listen(0, "127.0.0.1", () => r()));
+  const host = `127.0.0.1:${(up.address() as { port: number }).port}`;
+  const d = await door.startGatewayDoor(0);
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  const savedCommit = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
+  const savedKeep = process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS;
+  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "60";
+  process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS = "40";
+  gw.setGatewayDepsForTests({ price: (p, m) => (p === "anthropic" && m === "claude-x" ? PRICE : null), balance: async () => 10, key: () => "real-anthropic-key-0000", host: () => host, plainHttp: () => true });
+  door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? row : null));
+  door.setGatewayTouchForTests(async () => {});
+  const asked: (number | undefined)[] = [];
+  let browseMs = 400;
+  door.setServerToolRunnersForTests(() => ({ ...fakeRunners(), async browse(i: import("../src/browse-jobs.ts").BrowseInput, ctx: { startMs?: number }) {
+    asked.push(ctx.startMs);
+    await new Promise((r) => setTimeout(r, browseMs));
+    return { result: { url: i.url, text: "# boots" }, via: "fake-browser" };
+  } }) as never);
+  try {
+    const post = () => fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [BROWSE], messages: [{ role: "user", content: "what is on https://shop.example/list ?" }] }) });
+    const slow = await post();
+    assert.equal(slow.status, 200);
+    assert.equal(slow.headers.get("request-id"), null, "committed before the provider's headers were known");
+    const raw = await slow.text();
+    assert.match(raw, /^ {3,}\{/, "whitespace went out while the browse waited");
+    assert.deepEqual((JSON.parse(raw) as { content: Json[] }).content.map((b) => b.type), ["server_tool_use", "foldrun_web_browse_tool_result", "text"]);
+    assert.deepEqual(asked, [undefined], "a non-streaming reply's browse is no longer held to the 45 s deadline");
+
+    // Fast: no early commit, the provider's headers come back as before.
+    browseMs = 0;
+    const fast = await post();
+    assert.equal(fast.headers.get("request-id"), "req_up");
+    assert.match(await fast.text(), /^\{/);
+
+    // A failure after the commit (the provider refuses the second round) is the error object in a 200 body.
+    browseMs = 300;
+    upFails = "json";
+    const broke = await post();
+    assert.equal(broke.status, 200);
+    const err = JSON.parse(await broke.text()) as { type: string; error: { type: string; message: string } };
+    assert.equal(err.type, "error");
+    assert.match(err.error.message, /second round was refused/);
+
+    // A provider answer that is not JSON still reaches the caller as an error object it can parse.
+    upFails = "html";
+    const html = await post();
+    assert.equal(html.status, 200);
+    const e2 = JSON.parse(await html.text()) as { type: string; error: { type: string; message: string } };
+    assert.equal(e2.type, "error");
+    assert.equal(e2.error.type, "invalid_request_error");
+
+    // An empty 204 and an error object without its type and message are made whole too.
+    for (const kind of ["empty204", "hollow"] as const) {
+      upFails = kind;
+      const r = await post();
+      const e = JSON.parse(await r.text()) as { type: string; error: { type: string; message: string } };
+      assert.equal(e.type, "error", kind);
+      assert.equal(typeof e.error.type, "string", kind);
+      assert.equal(typeof e.error.message, "string", kind);
+    }
+  } finally {
+    if (savedCommit === undefined) delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS; else process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = savedCommit;
+    if (savedKeep === undefined) delete process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS; else process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS = savedKeep;
+    door.setServerToolRunnersForTests(null);
+    door.setGatewayTouchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+    await d.close();
+    up.close();
+  }
+});
+
+test("FOL-719: POST /v1/browse with Foldrun-Keepalive: json waits the whole start, kept alive, a failure in a 200 body; without it, the 45 s deadline and real statuses", async () => {
+  const bj = await import("../src/browse-jobs.ts");
+  bj.resetBrowseJobsForTests();
+  let fail = false;
+  const deadlines: number[] = [];
+  bj.startBrowseJobs({
+    lease: async (l) => ({ token: `t-${l.jobId}`, release: async () => {} }),
+    ensurePod: async (p) => (deadlines.push(p.deadlineSec), { pod: `pod-${p.job}` }),
+    deletePod: async () => 1,
+    call: async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      return fail ? [JSON.stringify({ t: "start" }), JSON.stringify({ t: "exit", code: 1 })] : [JSON.stringify({ t: "start" }), JSON.stringify({ t: "out", d: Buffer.from("# Hi").toString("base64") }), JSON.stringify({ t: "exit", code: 0 })];
+    },
+    programSha: () => "sha",
+  });
+  const d = await door.startGatewayDoor(0);
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  const savedCommit = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
+  const savedKeep = process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS;
+  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "60";
+  process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS = "40";
+  gw.setGatewayDepsForTests({ balance: async () => 10, key: () => "real-anthropic-key-0000" });
+  door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? row : null));
+  door.setGatewayTouchForTests(async () => {});
+  try {
+    const post = (keep: boolean) => fetch(`http://127.0.0.1:${d.port}/v1/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good", ...(keep ? { "foldrun-keepalive": "json" } : {}) }, body: JSON.stringify({ url: "https://example.com/" }) });
+    const kept = await post(true);
+    assert.equal(kept.status, 200);
+    const raw = await kept.text();
+    assert.match(raw, /^ +\{/);
+    assert.deepEqual(JSON.parse(raw), { url: "https://example.com/", text: "# Hi" });
+    const plain = await post(false);
+    assert.equal(plain.status, 200);
+    assert.match(await plain.text(), /^\{/);
+    // A retry while the first kept-alive call still runs is kept alive too, and answered from it.
+    const once = (k: string) => fetch(`http://127.0.0.1:${d.port}/v1/browse`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_good", "foldrun-keepalive": "json", "idempotency-key": k }, body: JSON.stringify({ url: "https://example.com/" }) });
+    const firstCall = once("idem-719");
+    await new Promise((r) => setTimeout(r, 30));
+    const retry = await once("idem-719");
+    assert.equal(retry.status, 200);
+    const retryRaw = await retry.text();
+    assert.match(retryRaw, /^ +\{/, "the waiting retry was kept alive");
+    assert.deepEqual(JSON.parse(retryRaw), { url: "https://example.com/", text: "# Hi" });
+    await (await firstCall).text();
+    assert.ok(deadlines[0]! > deadlines[1]!, `the kept-alive browse has the start allowance (${deadlines.join(", ")} s)`);
+    fail = true;
+    const failedKept = await post(true);
+    assert.equal(failedKept.status, 200);
+    const body = JSON.parse(await failedKept.text()) as { type: string; error: { code?: string } };
+    assert.equal(body.type, "error");
+    const failedPlain = await post(false);
+    assert.equal(failedPlain.status, 502, "an older client still reads the failure as a status");
+  } finally {
+    if (savedCommit === undefined) delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS; else process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = savedCommit;
+    if (savedKeep === undefined) delete process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS; else process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS = savedKeep;
+    bj.stopBrowseJobsForTests();
+    door.setGatewayTouchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+    await d.close();
+  }
+});

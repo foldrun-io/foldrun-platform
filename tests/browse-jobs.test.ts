@@ -430,11 +430,12 @@ test("a browse job's pod carries the call's time as its own cap", async () => {
   assert.equal(env(step).find((e) => e.name === "FOLDRUN_BROWSE_CALL_MS"), undefined, "a step's browse pod keeps its own timer");
 });
 
-test("quietBrowsing: a non-streaming reply's browses get the short start; a stream's do not", async () => {
-  const { quietBrowsing } = await import("../src/gateway-door.ts");
-  const asked: (number | undefined)[] = [];
-  const runners = { browse: async (_i: unknown, ctx: { startMs?: number }) => (asked.push(ctx.startMs), { error: "unavailable" as const }) } as unknown as import("../src/server-tools.ts").ToolRunners;
-  await quietBrowsing(runners, false).browse!(input(), {});
-  await quietBrowsing(runners, true).browse!(input(), {});
-  assert.deepEqual(asked, [bj.LIMITS.quietStartMs, undefined]);
+test("wantsKeepAlive: only Foldrun-Keepalive: json asks for a kept-alive JSON reply (FOL-719)", async () => {
+  const { wantsKeepAlive } = await import("../src/gateway-door.ts");
+  const req = (h: Record<string, string | string[]>) => ({ headers: h }) as unknown as import("node:http").IncomingMessage;
+  assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": "json" })), true);
+  assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": " JSON " })), true);
+  assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": ["x", "json"] })), true);
+  assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": "1" })), false);
+  assert.equal(wantsKeepAlive(req({})), false);
 });
