@@ -315,7 +315,9 @@ export async function relayH2Stream<L extends H2Lease>(
   };
   const quiet = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => done(`no reply from ${host} for ${Math.round(deps.upstreamIdleMs() / 1000)}s`), deps.upstreamIdleMs());
+    // Held under Node's timer limit (2^31-1 ms), said as it is (Codex r8).
+    const idleMs = Math.min(Math.max(1, deps.upstreamIdleMs()), 2_147_483_647);
+    idle = setTimeout(() => done(`no reply from ${host} for ${idleMs < 1000 ? `${idleMs} ms` : `${Math.round(idleMs / 1000)}s`}`), idleMs);
     idle.unref();
   };
   quiet();
@@ -335,7 +337,11 @@ export async function relayH2Stream<L extends H2Lease>(
     grpcAnswer = httpStatus === 200 && /^application\/grpc(\+[a-z0-9.-]+)?\s*(;|$)/i.test(String(h["content-type"] ?? ""));
     if (h["grpc-status"] !== undefined) headerStatus = { code: statusOf(h["grpc-status"]), message: h["grpc-message"] };
     if (stream.destroyed || stream.closed) return;
-    stream.respond({ ":status": httpStatus || 502, ...relayable(h) }, endsHere ? { endStream: true } : { waitForTrailers: true });
+    // No content-length downstream: the relay may end the body early with
+    // UNAVAILABLE trailers, which a length would turn into a protocol
+    // error that loses them (Codex r8).
+    const { "content-length": _len, ...answer } = relayable(h);
+    stream.respond({ ":status": httpStatus || 502, ...answer }, endsHere ? { endStream: true } : { waitForTrailers: true });
     if (endsHere) done();
   });
   up.on("trailers", (h) => {
@@ -373,6 +379,9 @@ export async function relayH2Stream<L extends H2Lease>(
     // A reset (RST_STREAM) can end the stream with no error event: it is a
     // failed upstream, not a finished call (Codex r7).
     if (up.rstCode) return done(`${host} reset the call (HTTP/2 code ${up.rstCode})`);
+    // Ended before any answer (a NO_ERROR reset among them): a failed
+    // upstream too, said now rather than at the caller's deadline (Codex r8).
+    if (!httpStatus) return done(`${host} ended the call before it answered`);
     if (!stream.destroyed && !stream.closed && stream.headersSent) stream.end();
     done();
   });

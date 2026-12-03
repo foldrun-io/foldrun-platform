@@ -548,8 +548,9 @@ export function connectPublic(host: string, port: number, opts: { timeoutMs: num
     const socket = net.connect({ host: bare, port, ...(guard.lookup ? { lookup: guard.lookup as unknown as net.LookupFunction } : {}) });
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new Error(`could not connect to ${host}:${port} within ${Math.round(opts.timeoutMs / 1000)}s`));
-    }, opts.timeoutMs);
+      reject(new Error(`could not connect to ${host}:${port} within ${opts.timeoutMs < 1000 ? `${Math.round(opts.timeoutMs)} ms` : `${Math.round(opts.timeoutMs / 1000)}s`}`));
+      // Held under Node's timer limit, which fires a longer one at once.
+    }, Math.min(Math.max(0, opts.timeoutMs), 2_147_483_647));
     socket.once("connect", () => {
       clearTimeout(timer);
       resolve(socket);
