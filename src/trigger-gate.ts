@@ -26,7 +26,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { records } from "../../foldrun-core/src/records.ts";
-import { markerPresent, workspaceDir, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { markerPresent, readRun, workspaceDir, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { newRunId } from "../../foldrun-core/src/runner.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
@@ -99,42 +100,158 @@ function cacheMissed(op: string, err: unknown): void {
   opsLog("warn", "trigger_gate.cache_unavailable", { op, error: err instanceof Error ? err.message : String(err) });
 }
 
-async function seenBefore(h: string, now: number, runId?: string): Promise<{ dup: boolean; runId?: string }> {
+/** How long a claim stays "in progress" with no run known: past it, the one
+ *  that claimed is taken to have died before making a run, and the next
+ *  delivery takes the claim over (FOL-686). A start that made a run marks
+ *  the claim done (settleTrigger) long before this. */
+export const IDEMPOTENCY_PENDING_MS = 2 * 60_000;
+const PENDING = "pending:";
+
+/** A claim is a value: `pending:<token>:<until>` while the delivery is being
+ *  admitted — the token is the id its run will have, chosen first — then the
+ *  run id it made ("refused", "debounced", or "" for a claim from before
+ *  FOL-686: handled, no run). */
+type Claim = { dup: false } | { dup: true; inProgress: boolean; runId?: string };
+
+const pendingValue = (token: string, until: number) => `${PENDING}${token}:${until}`;
+function readClaim(v: string | null | undefined, now: number): { inProgress: boolean; expired: boolean; token?: string; runId?: string } {
+  if (v != null && v.startsWith(PENDING)) {
+    const rest = v.slice(PENDING.length);
+    const at = rest.lastIndexOf(":");
+    const until = Number(at >= 0 ? rest.slice(at + 1) : rest);
+    return { inProgress: true, expired: !(until > now), ...(at > 0 ? { token: rest.slice(0, at) } : {}) };
+  }
+  return { inProgress: false, expired: false, ...(v ? { runId: v } : {}) };
+}
+
+/** Did the start that holds this claim make its run? Its token is the run's
+ *  id, so the record answers — a holder that died between writing the run
+ *  and settling the claim is not taken over into a second run (Codex r7). */
+function madeItsRun(tenant: string, workspace: string, token: string | undefined): boolean {
+  if (!token) return false;
+  try {
+    return readRun(tenant, workspace, token) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Replace a claim only while it is still the one named (by its token): a
+ *  holder that lost its claim to a successor never settles or releases the
+ *  successor's (Codex r7). Without a token, unconditionally. */
+const CLAIM_CAS = `local v = redis.call("get", KEYS[1])
+if ARGV[1] ~= "" and v and string.sub(v, 1, string.len(ARGV[1])) ~= ARGV[1] then return 0 end
+if ARGV[2] == "" then redis.call("del", KEYS[1]) else redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3]) end
+return 1`;
+const tokenPrefix = (token?: string) => (token ? `${PENDING}${token}:` : "");
+const holdsToken = (s: Seen, token?: string) => !token || s.token === token;
+
+async function seenBefore(
+  h: string,
+  now: number,
+  who: { tenant: string; workspace: string; runId?: string; token?: string },
+): Promise<Claim> {
+  // A request key is claimed with the run id it will start (claimRequestKey);
+  // a delivery, before any run exists, as in progress under its token.
+  const mine = who.runId ?? pendingValue(who.token ?? "", now + IDEMPOTENCY_PENDING_MS);
   // cacheClient, not cache(): the client queues nothing while it connects, so
   // the first claim on a pod that has just started fell to the file (17 Nov 2026).
   const c = await cacheClient();
   if (c) {
     const k = `idem:${h}`;
     try {
-      const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
-      if (taken === "OK") return { dup: false };
-      return { dup: true, runId: (await c.get(k)) ?? "" };
+      // A claim released between the SET NX and the GET reads as nothing:
+      // asked again, never taken for done (Codex r7).
+      for (let i = 0; i < 3; i++) {
+        const taken = await c.set(k, mine, "PX", IDEMPOTENCY_TTL_MS, "NX");
+        if (taken === "OK") {
+          rememberSeen({ h, at: now, t: who.tenant, ...(who.runId ? { runId: who.runId } : { pending: now + IDEMPOTENCY_PENDING_MS, ...(who.token ? { token: who.token } : {}) }) });
+          return { dup: false };
+        }
+        const v = await c.get(k);
+        if (v === null) continue;
+        const r = readClaim(v, now);
+        if (r.inProgress && madeItsRun(who.tenant, who.workspace, r.token)) {
+          await c.eval(CLAIM_CAS, 1, k, tokenPrefix(r.token), r.token!, String(IDEMPOTENCY_TTL_MS));
+          return { dup: true, inProgress: false, runId: r.token! };
+        }
+        if (r.inProgress && r.expired) {
+          // The one that claimed it died before making a run: take it over,
+          // only if it still reads the same (a compare-and-set).
+          const won = await c.eval(
+            `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3]) else return 0 end`,
+            1, k, v, mine, String(IDEMPOTENCY_TTL_MS),
+          );
+          if (won === "OK") return { dup: false };
+          return { dup: true, inProgress: true };
+        }
+        return { dup: true, inProgress: r.inProgress, ...(r.runId ? { runId: r.runId } : {}) };
+      }
+      return { dup: true, inProgress: true };
     } catch (err) {
       // Redis unreachable: fall through to the file rather than admit
       // everything or refuse everything.
       cacheMissed("claim", err);
     }
   }
+  // Check and claim in one synchronous step: no other start in this process
+  // runs between them (Codex r7).
   const seen = pruneSeen(loadSeen(), now);
   const hit = seen.find((s) => s.h === h);
-  if (hit) return { dup: true, runId: hit.runId ?? "" };
-  return { dup: false };
+  const claim = (): Claim => {
+    storeSeen([...seen.filter((s) => s !== hit), { h, at: now, t: who.tenant, ...(who.runId ? { runId: who.runId } : { pending: now + IDEMPOTENCY_PENDING_MS, ...(who.token ? { token: who.token } : {}) }) }]);
+    return { dup: false };
+  };
+  if (!hit) return claim();
+  if (hit.pending !== undefined && hit.runId === undefined) {
+    if (madeItsRun(who.tenant, who.workspace, hit.token)) {
+      hit.runId = hit.token!;
+      delete hit.pending;
+      storeSeen(seen);
+      return { dup: true, inProgress: false, runId: hit.runId };
+    }
+    if (hit.pending > now) return { dup: true, inProgress: true };
+    return claim(); // lapsed: taken over
+  }
+  return { dup: true, inProgress: false, ...(hit.runId ? { runId: hit.runId } : {}) };
+}
+
+/** Mark a claim done (with the run it made, or why none): it no longer
+ *  lapses. Only while the claim is still this start's (its token). */
+async function settleSeen(h: string, value: string, token?: string): Promise<void> {
+  const c = await cacheClient();
+  if (c) {
+    try {
+      await c.eval(CLAIM_CAS, 1, `idem:${h}`, tokenPrefix(token), value, String(IDEMPOTENCY_TTL_MS));
+    } catch (err) {
+      cacheMissed("settle", err);
+    }
+  }
+  const seen = loadSeen();
+  const hit = seen.find((s) => s.h === h);
+  if (hit && (hit.runId === undefined ? holdsToken(hit, token) : !token)) {
+    hit.runId = value;
+    delete hit.pending;
+    storeSeen(seen);
+  }
 }
 
 function rememberSeen(entry: Seen): void {
   storeSeen([...pruneSeen(loadSeen(), entry.at), entry]);
 }
 
-async function forgetSeen(h: string): Promise<void> {
+/** Release a claim, only while it is still this start's (its token): a
+ *  start that lost its claim never frees a successor's (Codex r7). */
+async function forgetSeen(h: string, token?: string): Promise<void> {
   const c = await cacheClient();
   if (c) {
     try {
-      await c.del(`idem:${h}`);
+      await c.eval(CLAIM_CAS, 1, `idem:${h}`, tokenPrefix(token), "", String(IDEMPOTENCY_TTL_MS));
     } catch {
       // best effort
     }
   }
-  storeSeen(loadSeen().filter((s) => s.h !== h));
+  storeSeen(loadSeen().filter((s) => s.h !== h || !(s.runId === undefined ? holdsToken(s, token) : !token)));
 }
 
 /** Drop what has expired, then bound each tenant to its own newest
@@ -157,10 +274,12 @@ function pruneSeen(seen: Seen[] | undefined, now: number): Seen[] {
 const hash = (s: string) => crypto.createHash("sha256").update(s).digest("hex").slice(0, 32);
 
 export type Admission =
-  | { admit: true }
+  /** `claim`: with an idempotency key, the claim's token — the id to give
+   *  the run, and to hand back to settleTrigger / rollbackTrigger. */
+  | { admit: true; claim?: string }
   /** Dropped. `reason` is what the caller tells the sender, and what goes in
    *  the log — a hook that answers 200 with no explanation looks broken. */
-  | { admit: false; reason: "duplicate" | "throttled" | "quarantined" | "paused" | "halted" | "filtered"; detail: string }
+  | { admit: false; reason: "duplicate" | "throttled" | "quarantined" | "paused" | "halted" | "filtered" | "in-progress" | "fenced"; detail: string }
   /** Held. It will fire from the scheduler's tick when the burst stops. */
   | { admit: false; reason: "debounced"; detail: string; firesAt: number };
 
@@ -182,7 +301,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const key = keyOf(tenant, workspace, flow.name);
@@ -226,16 +345,33 @@ export async function admitTrigger(
 
   // ---- idempotency: the same delivery is one event, however many times
   // the sender says it.
+  // The claim's token: the id the run will have, so whoever finds this claim
+  // later can tell from the record whether its start made the run.
+  const token = flow.idempotency && opts.deliveryKey ? newRunId() : undefined;
   if (flow.idempotency && opts.deliveryKey) {
     const h = hash(`${key}/${opts.deliveryKey}`);
-    const seen = await seenBefore(h, now);
+    const seen = await seenBefore(h, now, { tenant, workspace, token });
+    if (seen.dup && seen.inProgress) {
+      // Another start of this same delivery is still being admitted: not
+      // handled yet, and not this one's to start. A webhook sender's retry
+      // hears it as a duplicate, as before; a held connection reads it
+      // again later (FOL-686).
+      const detail = `this ${flow.idempotency} is being handled by another start — no run started from this one`;
+      note("duplicate", detail);
+      return { admit: false, reason: "in-progress", detail };
+    }
     if (seen.dup) {
-      const detail = `already handled this ${flow.idempotency} — no run started`;
+      const detail = `already handled this ${flow.idempotency}${seen.runId && !["refused", "debounced"].includes(seen.runId) ? ` (run ${seen.runId})` : ""} — no run started`;
       note("duplicate", detail);
       return { admit: false, reason: "duplicate", detail };
     }
-    rememberSeen({ h, at: now, t: tenant });
   }
+
+  // A delivery the gate refuses after claiming it is handled (refused), not
+  // in progress: its claim is marked so, as before FOL-686 it was simply "seen".
+  const settleRefused = async () => {
+    if (flow.idempotency && opts.deliveryKey) await settleSeen(hash(`${key}/${opts.deliveryKey}`), "refused", token);
+  };
 
   // ---- disable_after: a flow that only fails stops being fired.
   const quarantine = quarantineReason(tenant, workspace, flow);
@@ -245,6 +381,7 @@ export async function admitTrigger(
     // the cron loop.
     const announce = !cursor.quarantinedAt;
     if (announce) await setCursor(tenant, workspace, flow.name, { ...cursor, quarantinedAt: now });
+    await settleRefused();
     note("quarantined", quarantine);
     if (announce) {
       void import("../../foldrun-core/src/notify.ts")
@@ -263,6 +400,7 @@ export async function admitTrigger(
   // ---- pause_when: a flow whose work is finished stops being fired.
   const pause = pauseReason(tenant, workspace, flow);
   if (pause) {
+    await settleRefused();
     note("paused", pause.detail);
     // Told once per finish: keyed by the run that said so, so the same
     // pause is not re-announced on every tick, and a later finish is.
@@ -298,6 +436,7 @@ export async function admitTrigger(
     const wait = last + flow.throttle * 1000 - now;
     if (wait > 0) {
       if (dirty) await setCursor(tenant, workspace, flow.name, cursor);
+      await settleRefused();
       const detail = `throttle: ${flow.throttle}s — the last run of this flow started ${Math.round((now - last) / 1000)}s ago`;
       note("throttled", detail);
       return { admit: false, reason: "throttled", detail };
@@ -306,6 +445,13 @@ export async function admitTrigger(
 
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
+    // A held connection's holder that let go writes no burst (FOL-686).
+    if (opts.fence && !opts.fence()) {
+      // Nothing was done with this delivery: its claim is released for the
+      // holder that reads it next.
+      if (flow.idempotency && opts.deliveryKey) await forgetSeen(hash(`${key}/${opts.deliveryKey}`), token);
+      return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
+    }
     const prev = cursor.pending;
     // FOL-595: a burst merges events from any number of causes, so the run
     // it becomes is unattributed — never one member's by a race.
@@ -316,6 +462,8 @@ export async function admitTrigger(
       count: (prev?.count ?? 0) + 1,
     };
     await setCursor(tenant, workspace, flow.name, cursor);
+    // Handled: held in the burst. Not left "in progress" to lapse into a free key.
+    if (flow.idempotency && opts.deliveryKey) await settleSeen(hash(`${key}/${opts.deliveryKey}`), "debounced", token);
     const detail = `debounce: ${flow.debounce}s — held, and fires once the events stop`;
     note("debounced", detail);
     return { admit: false, reason: "debounced", detail, firesAt: cursor.pending.firesAt };
@@ -324,7 +472,7 @@ export async function admitTrigger(
   cursor.lastRunAt = now;
   await setCursor(tenant, workspace, flow.name, cursor);
   note("started", "");
-  return { admit: true };
+  return token ? { admit: true, claim: token } : { admit: true };
 }
 
 /**
@@ -348,9 +496,8 @@ export async function claimRequestKey(
   now = Date.now(),
 ): Promise<string | null> {
   const h = hash(`${tenant}/${workspace}/${scope}/${key}`);
-  const seen = await seenBefore(h, now, runId);
+  const seen = await seenBefore(h, now, { tenant, workspace, runId });
   if (seen.dup) return seen.runId ?? "";
-  rememberSeen({ h, at: now, t: tenant, runId });
   return null;
 }
 
@@ -428,15 +575,19 @@ export async function rollbackTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; reason?: string; code?: string } = {},
+  opts: { deliveryKey?: string | null; reason?: string; code?: string; runId?: string; claim?: string } = {},
 ): Promise<void> {
   try {
     const key = keyOf(tenant, workspace, flow.name);
     if (flow.idempotency && opts.deliveryKey) {
-      await forgetSeen(hash(`${key}/${opts.deliveryKey}`));
+      // A run was made before the start failed: the delivery stays handled,
+      // marked with that run, so a redelivery cannot start a second one.
+      // Released only when nothing was made (FOL-686, Codex r6).
+      if (opts.runId) await settleSeen(hash(`${key}/${opts.deliveryKey}`), opts.runId, opts.claim);
+      else await forgetSeen(hash(`${key}/${opts.deliveryKey}`), opts.claim);
     }
     const cursor = await getCursor(tenant, workspace, flow.name);
-    if (cursor.lastRunAt) {
+    if (cursor.lastRunAt && !opts.runId) {
       delete cursor.lastRunAt;
       await setCursor(tenant, workspace, flow.name, cursor);
     }
@@ -451,6 +602,16 @@ export async function rollbackTrigger(
     });
   } catch {
     // best effort
+  }
+}
+
+/** An admitted delivery made its run: the claim is marked done with it. */
+export async function settleTrigger(tenant: string, workspace: string, flow: FlowInfo, opts: { deliveryKey?: string | null; runId: string; claim?: string }): Promise<void> {
+  if (!flow.idempotency || !opts.deliveryKey) return;
+  try {
+    await settleSeen(hash(`${keyOf(tenant, workspace, flow.name)}/${opts.deliveryKey}`), opts.runId, opts.claim);
+  } catch {
+    // best effort: the pending claim still holds for IDEMPOTENCY_PENDING_MS
   }
 }
 

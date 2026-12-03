@@ -47,7 +47,7 @@ import { egressHooks } from "./egress-proxy.ts";
 import { markScheduleDirty } from "./scheduler.ts";
 import { runComputeMeter, runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { budgetTokenSpend } from "../../foldrun-core/src/run-budget.ts";
-import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, settleTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
 import { connectPublic as connectTcpPublic, fetchPublic, refuseInternalUrl } from "./ssrf.ts";
 import { connectPublic } from "./ws-connect.ts";
@@ -228,6 +228,7 @@ export function installPlatform(): void {
     // state that outlives one delivery, which is a platform thing to hold.
     admitTrigger: (tenant, workspace, flow, opts) => admitTrigger(tenant, workspace, flow, opts),
     rollbackTrigger: (tenant, workspace, flow, opts) => rollbackTrigger(tenant, workspace, flow, opts),
+    settleTrigger: (tenant, workspace, flow, opts) => settleTrigger(tenant, workspace, flow, opts),
     isolation: { k8s: runStepInK8s },
     // k8s can hold a snapshot step (Part B3: staging, patch, outputs-only copy-back).
     holdsSnapshot: (isolation) => isolation === "k8s",

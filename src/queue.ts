@@ -217,11 +217,17 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // in force at admission — an operator's price change reaches the next
   // run, never one already going.
   const snapshot = billing().priceSnapshot?.() ?? null;
-  if (snapshot) {
-    run.pricing = snapshot;
-    await writeRunAsync(tenant, workspace, run);
+  try {
+    if (snapshot) {
+      run.pricing = snapshot;
+      await writeRunAsync(tenant, workspace, run);
+    }
+    await bindReservation(tenant, hold, run.id);
+  } catch (err) {
+    // The record is written and kept (the reconciler lines up a queued run
+    // with no job): the failure names it, so a trigger's claim is kept (FOL-686).
+    throw madeRun(err, run.id);
   }
-  await bindReservation(tenant, hold, run.id);
   return run;
 }
 
@@ -506,14 +512,37 @@ export async function enqueueFlowRun(
     opts.customer,
     opts.payer ?? null,
   );
+  // A failed hold or pin undoes the run (its record deleted): nothing made.
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
-  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
-  // `throttle:` measures from the last run of this flow however it started.
-  // A person's run resets the window too: the window is about how often the
-  // work happens, not about who asked for it.
-  await noteRunStarted(tenant, workspace, flowName);
+  try {
+    await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
+    // `throttle:` measures from the last run of this flow however it started.
+    // A person's run resets the window too: the window is about how often the
+    // work happens, not about who asked for it.
+    await noteRunStarted(tenant, workspace, flowName);
+  } catch (err) {
+    // The record stays (a queued run with no job is lined up again by the
+    // reconciler): a failure from here on says which run it made, so
+    // a trigger's gate keeps the delivery as handled (rollbackTrigger) and a
+    // redelivery cannot start a second one (FOL-686, Codex r6).
+    throw madeRun(err, run.id);
+  }
   return run;
+}
+
+/** A start that failed after its run record was written and kept:
+ *  `madeRunId` on the error (not `runId`, which AdmissionRefused uses for the
+ *  live run an overlap refusal names). */
+export function madeRun(err: unknown, runId: string): Error & { madeRunId: string } {
+  const e = err instanceof Error ? err : new Error(String(err));
+  return Object.assign(e, { madeRunId: runId });
+}
+
+/** The run a failed start had already made, if any (madeRun). */
+export function runOfFailedStart(err: unknown): string | undefined {
+  const id = (err as { madeRunId?: unknown } | null)?.madeRunId;
+  return typeof id === "string" && id ? id : undefined;
 }
 
 /**

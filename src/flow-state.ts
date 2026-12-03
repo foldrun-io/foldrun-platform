@@ -140,6 +140,11 @@ export interface Seen {
   at: number;
   t?: string;
   runId?: string;
+  /** In progress until then (ms): the delivery is being admitted and no run
+   *  is known yet. Past it with no run, the claim may be taken over. */
+  pending?: number;
+  /** The id its run will have (chosen first): a successor checks the record. */
+  token?: string;
 }
 
 /** The file's shape, kept so an install without a database changes nothing. */

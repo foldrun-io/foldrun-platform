@@ -82,12 +82,28 @@ const STATE_KEY = (tenant: string) => `socket-trigger:state:${tenant}`;
 const stateField = (workspace: string, flow: string) => `${workspace}\t${flow}`;
 const stateFile = (tenant: string) => path.join(dataRoot(), "socket-triggers", `${encodeURIComponent(tenant)}.json`);
 
-async function writeState(tenant: string, workspace: string, flow: string, s: SocketState | null): Promise<void> {
+/** A holder's write to a shared hash, only while the flow's lease is still
+ *  this process's: the compare and the write one script, so a holder whose
+ *  lease lapsed (and was taken) never writes over its successor (FOL-686, r6). */
+const FENCED_HSET = `if redis.call("get", KEYS[2]) ~= ARGV[1] then return 0 end
+if ARGV[3] == "" then redis.call("hdel", KEYS[1], ARGV[2]) else redis.call("hset", KEYS[1], ARGV[2], ARGV[3]); redis.call("pexpire", KEYS[1], ARGV[4]) end
+return 1`;
+const leaseKeyOf = (tenant: string, workspace: string, flow: string) => `lease:socket-trigger:${tenant}/${workspace}/${flow}`;
+/** Without Redis there is one holder: the process with the scheduler's file
+ *  lease, read fresh. */
+async function fileLeaseHeld(): Promise<boolean> {
+  const until = (await import("./scheduler.ts")).schedulerFileLeaseUntil();
+  return typeof until === "number" && until > Date.now();
+}
+
+async function writeState(tenant: string, workspace: string, flow: string, s: SocketState | null, fenced = false): Promise<void> {
   const field = stateField(workspace, flow);
   const c = cacheEnabled() ? cache() : null;
   if (c) {
     try {
-      if (s) {
+      if (fenced) {
+        await c.eval(FENCED_HSET, 2, STATE_KEY(tenant), leaseKeyOf(tenant, workspace, flow), OWNER, field, s ? JSON.stringify(s) : "", String(24 * 3600_000));
+      } else if (s) {
         await c.hset(STATE_KEY(tenant), field, JSON.stringify(s));
         await c.pexpire(STATE_KEY(tenant), 24 * 3600_000);
       } else await c.hdel(STATE_KEY(tenant), field);
@@ -97,6 +113,7 @@ async function writeState(tenant: string, workspace: string, flow: string, s: So
       return;
     }
   }
+  if (fenced && !(await fileLeaseHeld())) return;
   try {
     const file = stateFile(tenant);
     let all: Record<string, SocketState> = {};
@@ -131,17 +148,16 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
   }
 }
 
+/** Only the flow's holder moves its cursor: fenced on the lease in the store. */
 async function writeCursor(tenant: string, workspace: string, flow: string, cur: { stream: string; id: string } | null): Promise<void> {
   const field = stateField(workspace, flow);
   try {
     const c = cacheEnabled() ? cache() : null;
     if (c) {
-      if (cur) {
-        await c.hset(CURSOR_KEY(tenant), field, JSON.stringify(cur));
-        await c.pexpire(CURSOR_KEY(tenant), 7 * 24 * 3600_000);
-      } else await c.hdel(CURSOR_KEY(tenant), field);
+      await c.eval(FENCED_HSET, 2, CURSOR_KEY(tenant), leaseKeyOf(tenant, workspace, flow), OWNER, field, cur ? JSON.stringify(cur) : "", String(7 * 24 * 3600_000));
       return;
     }
+    if (!(await fileLeaseHeld())) return;
     const file = cursorFile(tenant);
     let all: Record<string, unknown> = {};
     try {
@@ -247,7 +263,8 @@ export interface SocketDeps {
   /** fetch for an event stream: SSRF-guarded on the platform. */
   fetch: (url: string, init: RequestInit, opts: { bound: boolean }) => Promise<Response>;
   /** Persist the state the pages read. */
-  writeState(tenant: string, workspace: string, flow: string, s: SocketState | null): Promise<void>;
+  /** fenced: a holder's write, made only while its lease is still its own. */
+  writeState(tenant: string, workspace: string, flow: string, s: SocketState | null, fenced?: boolean): Promise<void>;
   /** An event stream's resume point, kept apart from the state the pages
    *  show, so a new holder (a handover, a rotation) resumes where the last
    *  one stopped — for the same stream only. */
@@ -320,7 +337,8 @@ export const SOCKET_TAG = "socket_message";
  * disable_after:), then a run whose first step is handed the message.
  */
 export async function deliverSocketMessage(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld: () => boolean = () => true): Promise<"started" | "dropped" | "lost"> {
-  const { admitTrigger, rollbackTrigger } = await import("./trigger-gate.ts");
+  const { admitTrigger, rollbackTrigger, settleTrigger } = await import("./trigger-gate.ts");
+  const { runOfFailedStart } = await import("./queue.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
     recordTriggerEvent(tenant, workspace, { t: new Date().toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "overlap-skipped", detail: "overlap: skip — a run of this flow is still live, so this message started nothing" });
@@ -333,17 +351,31 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     deliveryKey: key,
     body: msg.text,
     tag: SOCKET_TAG,
+    fence: stillHeld,
     ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
   });
-  if (!gate.admit) return "dropped";
+  if (!gate.admit) {
+    // Another start of this message is still being admitted (a holder that
+    // let go mid-start), or this holder let go before writing a burst: not
+    // handled here, so the next holder reads it again (FOL-686, Codex r6).
+    // An event stream reads it again from the last handled event; a WebSocket
+    // message cannot be read again, so only a lost lease gives the line up —
+    // another start already has this message (Codex r7).
+    if (gate.reason === "fenced" || (gate.reason === "in-progress" && msg.sse)) return "lost";
+    return "dropped";
+  }
   try {
     // Through the same admission as a manual or A2A start: overlap: skip is
     // read and the run written under one lock, so no other start races it;
     // and the holder's ownership is asked under that lock, just before the
     // run is written, so a holder that let go while it waited starts nothing.
-    await admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld });
+    const run = await admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, ...(gate.claim ? { id: gate.claim } : {}) });
+    await settleTrigger(tenant, workspace, flow, { deliveryKey: key, runId: run.id, ...(gate.claim ? { claim: gate.claim } : {}) });
   } catch (err) {
-    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+    // A run made before the failure keeps the message handled (its claim
+    // marked with that run); only a start that made nothing releases it.
+    const madeRunId = runOfFailedStart(err);
+    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(madeRunId ? { runId: madeRunId } : {}), ...(gate.claim ? { claim: gate.claim } : {}) });
     // Not handled here: the next holder (an event stream) sees it again —
     // the holder let go, or something failed that was not a refusal.
     // Only a fence is: it is asked before the run is written, so nothing
@@ -717,7 +749,7 @@ class Held {
     const moved = patch.state && patch.state !== this.state.state;
     this.state = { ...this.state, ...patch, ...(moved ? { since: now } : {}), updatedAt: now };
     if (patch.state && patch.state !== "reconnecting") delete this.state.nextTryAt;
-    void deps.writeState(this.tenant, this.workspace, this.flow.name, this.state).catch(() => {});
+    void deps.writeState(this.tenant, this.workspace, this.flow.name, this.state, true).catch(() => {});
   }
 
   /** Written again each tick, so a page can tell a live holder from one that stopped. */
@@ -1306,7 +1338,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     gone.push(track((async () => {
       await h.stop("the flow no longer asks for a connection", null);
       if (Date.now() < h.leaseUntil) await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
-      if (Date.now() < h.leaseUntil) await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+      if (Date.now() < h.leaseUntil) await deps.writeState(h.tenant, h.workspace, h.flow.name, null, true).catch(() => {});
       await deps.releaseLease(LEASE_PREFIX + k);
     })()));
   }

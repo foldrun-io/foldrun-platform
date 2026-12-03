@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseFlow, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { admitTrigger, dueDebounced, pauseReason, quarantineReason, resetTriggerState } from "../src/trigger-gate.ts";
+import { admitTrigger, dueDebounced, pauseReason, quarantineReason, resetTriggerState, rollbackTrigger, settleTrigger, IDEMPOTENCY_PENDING_MS } from "../src/trigger-gate.ts";
+import { getCursor } from "../src/flow-state.ts";
 import { findDueFlows, parseCron, lastFireIn } from "../src/scheduler.ts";
 import { setPaused } from "../src/admin.ts";
 
@@ -54,10 +55,130 @@ test("the same delivery id is one run; a different one is another", async () => 
   try {
     const f = flow("idempotency: x-delivery");
     assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-1" })).admit, true);
+    await settleTrigger("acme", "desk", f, { deliveryKey: "d-1", runId: "run-1" });
     const second = await admitTrigger("acme", "desk", f, { deliveryKey: "d-1" });
     assert.equal(second.admit, false);
     assert.equal(second.admit === false && second.reason, "duplicate");
+    assert.match(second.admit === false ? second.detail : "", /run-1/);
     assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-2" })).admit, true);
+  } finally {
+    w.done();
+  }
+});
+
+// FOL-686 (Codex r6): a claim is "in progress" until its start says which
+// run it made; one in progress is neither done nor free, and one whose
+// start died lapses and is taken over.
+test("a claim still being started is in progress, not done; once lapsed it is taken over", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const t0 = Date.now();
+    assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-1", now: t0 })).admit, true);
+    // The first start has not said what it made: a redelivery is not told "done".
+    const meanwhile = await admitTrigger("acme", "desk", f, { deliveryKey: "d-1", now: t0 + 1_000 });
+    assert.equal(meanwhile.admit === false && meanwhile.reason, "in-progress");
+    // That start died before making a run: past the pending window, the next takes it over.
+    const after = await admitTrigger("acme", "desk", f, { deliveryKey: "d-1", now: t0 + IDEMPOTENCY_PENDING_MS + 1_000 });
+    assert.equal(after.admit, true, "a start that died does not lose the delivery for good");
+    // And the one that took it over, once settled, makes it done.
+    await settleTrigger("acme", "desk", f, { deliveryKey: "d-1", runId: "run-2" });
+    const later = await admitTrigger("acme", "desk", f, { deliveryKey: "d-1", now: t0 + 3 * IDEMPOTENCY_PENDING_MS });
+    assert.equal(later.admit === false && later.reason, "duplicate");
+  } finally {
+    w.done();
+  }
+});
+
+// Codex r7: the claim's token is the run's id, chosen first.
+test("a lapsed claim whose start did make its run is not taken over into a second run", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const t0 = Date.now();
+    const first = await admitTrigger("acme", "desk", f, { deliveryKey: "k-1", now: t0 });
+    assert.ok(first.admit && first.claim, "a keyed admission names the run's id");
+    // The run was written under that id, then the holder died before settling.
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/runs", `${first.claim}.json`), JSON.stringify(ranAt(first.claim!, "running", 0)));
+    const later = await admitTrigger("acme", "desk", f, { deliveryKey: "k-1", now: t0 + IDEMPOTENCY_PENDING_MS + 1_000 });
+    assert.equal(later.admit === false && later.reason, "duplicate");
+    assert.match(later.admit === false ? later.detail : "", new RegExp(first.claim!));
+  } finally {
+    w.done();
+  }
+});
+
+test("a start that lost its claim to a successor cannot release or settle the successor's", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const t0 = Date.now();
+    const a = await admitTrigger("acme", "desk", f, { deliveryKey: "k-2", now: t0 });
+    const b = await admitTrigger("acme", "desk", f, { deliveryKey: "k-2", now: t0 + IDEMPOTENCY_PENDING_MS + 1_000 });
+    assert.ok(a.admit && b.admit && a.claim !== b.claim, "the successor took the lapsed claim over");
+    // A wakes up late and fails before making anything: B's claim stays.
+    await rollbackTrigger("acme", "desk", f, { deliveryKey: "k-2", reason: "late", claim: a.admit ? a.claim : undefined });
+    const third = await admitTrigger("acme", "desk", f, { deliveryKey: "k-2", now: t0 + IDEMPOTENCY_PENDING_MS + 2_000 });
+    assert.equal(third.admit === false && third.reason, "in-progress", "still B's");
+    // Nor can A settle it as its own.
+    await settleTrigger("acme", "desk", f, { deliveryKey: "k-2", runId: "run-a", claim: a.admit ? a.claim : undefined });
+    await settleTrigger("acme", "desk", f, { deliveryKey: "k-2", runId: "run-b", claim: b.admit ? b.claim : undefined });
+    const done = await admitTrigger("acme", "desk", f, { deliveryKey: "k-2", now: t0 + IDEMPOTENCY_PENDING_MS + 3_000 });
+    assert.match(done.admit === false ? done.detail : "", /run-b/);
+  } finally {
+    w.done();
+  }
+});
+
+// Webhook behaviour pinned (FOL-686, Codex r6): a start that failed after
+// its run was queued keeps the delivery handled, so the sender's retry
+// cannot start a second run; one that made nothing releases it.
+test("a redelivery after a late failure is a duplicate: the run made keeps the claim", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery\nthrottle: 10m");
+    const t0 = Date.now();
+    assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-9", now: t0 })).admit, true);
+    // The run was queued, then something after it failed: the route rolls back with that run.
+    await rollbackTrigger("acme", "desk", f, { deliveryKey: "d-9", reason: "pin failed", runId: "run-9" });
+    const retry = await admitTrigger("acme", "desk", f, { deliveryKey: "d-9", now: t0 + 5_000 });
+    assert.equal(retry.admit === false && retry.reason, "duplicate", "never a second run");
+    assert.match(retry.admit === false ? retry.detail : "", /run-9/);
+    // Long after the pending window it is still done, not lapsed.
+    const much = await admitTrigger("acme", "desk", f, { deliveryKey: "d-9", now: t0 + 2 * IDEMPOTENCY_PENDING_MS });
+    assert.equal(much.admit === false && much.reason, "duplicate");
+    // The run exists, so its throttle window stays too.
+    assert.ok((await getCursor("acme", "desk", "orders")).lastRunAt, "lastRunAt kept: a run started");
+  } finally {
+    w.done();
+  }
+});
+
+test("a start that made nothing releases the delivery: the retry is a fresh event", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const t0 = Date.now();
+    assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-3", now: t0 })).admit, true);
+    await rollbackTrigger("acme", "desk", f, { deliveryKey: "d-3", reason: "queue full" });
+    assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-3", now: t0 + 1_000 })).admit, true);
+  } finally {
+    w.done();
+  }
+});
+
+test("a holder that let go writes no debounced burst, and leaves the delivery for its successor", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery\ndebounce: 2m");
+    const t0 = Date.now();
+    const gone = await admitTrigger("acme", "desk", f, { deliveryKey: "e-1", body: "x", now: t0, fence: () => false });
+    assert.equal(gone.admit === false && gone.reason, "fenced");
+    assert.equal((await getCursor("acme", "desk", "orders")).pending, undefined, "nothing written");
+    const next = await admitTrigger("acme", "desk", f, { deliveryKey: "e-1", body: "x", now: t0 + 1_000, fence: () => true });
+    assert.equal(next.admit === false && next.reason, "debounced", "the successor handles it");
+    const again = await admitTrigger("acme", "desk", f, { deliveryKey: "e-1", body: "x", now: t0 + 2 * IDEMPOTENCY_PENDING_MS });
+    assert.equal(again.admit === false && again.reason, "duplicate", "a held burst is handled, not left to lapse");
   } finally {
     w.done();
   }

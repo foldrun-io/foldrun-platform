@@ -76,6 +76,9 @@ export interface FlowStart {
    *  in the browser or with their own `foldrun login` key. Unset for
    *  automation and other keys: unattributed. */
   payer?: string | null;
+  /** FOL-686: the run's id, chosen first: a trigger's idempotency claim
+   *  names it, so a successor can tell whether the start it took over made it. */
+  id?: string;
 }
 
 const LIVE = new Set<RunRecord["status"]>(["running", "queued", "awaiting-approval"]);
@@ -158,6 +161,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}),
       ...(start.budget !== undefined ? { budget: start.budget } : {}),
       ...(start.fence ? { fence: start.fence } : {}),
+      ...(start.id ? { id: start.id } : {}),
     });
   };
   // An overlap: skip flow and an A2A start need the read and the write

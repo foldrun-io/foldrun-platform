@@ -19,7 +19,7 @@ import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow
 import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
-import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
+import { enqueueFlowRun, liveClaimedRuns, afterReconciled, runOfFailedStart } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
@@ -861,7 +861,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         await enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null,
           spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {});
       } catch (err) {
-        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(runOfFailedStart(err) ? { runId: runOfFailedStart(err) } : {}) });
         throw err;
       }
       opsLog("info", "scheduler.queued", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule", secs: spread ? Math.round(spread / 1000) : 0 });
@@ -893,7 +893,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       try {
         await enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"]);
       } catch (err) {
-        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(runOfFailedStart(err) ? { runId: runOfFailedStart(err) } : {}) });
         throw err;
       }
       // Never the watched URL: its query can be a credential.

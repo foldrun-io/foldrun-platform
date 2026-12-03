@@ -770,3 +770,57 @@ test("SSE: a fenced delivery is read again from the last handled event; a failur
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+// ---- Codex round 6 (FOL-686)
+
+test("a successor finds the old holder's start still in progress: it reads the event again, never takes it as done", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { admitTrigger, settleTrigger, IDEMPOTENCY_PENDING_MS } = await import("../src/trigger-gate.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk", "flows"), { recursive: true });
+  const flow = flowOf("trigger: websocket\nprotocol: sse\nurl: https://x.example/events\nidempotency: last-event-id");
+  // The old holder claimed event 7, then lost its lease before making a run.
+  assert.equal((await admitTrigger(tenant, "desk", flow, { deliveryKey: "7" })).admit, true);
+  const msg: SocketMessage = { text: '{"n":7}', id: "7", sse: true };
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, msg, "conn"), "lost", "not handled: read again later");
+  // Past the pending window the claim is taken over and the run starts.
+  const later = await admitTrigger(tenant, "desk", flow, { deliveryKey: "7", now: Date.now() + IDEMPOTENCY_PENDING_MS + 1_000 });
+  assert.equal(later.admit, true);
+  await settleTrigger(tenant, "desk", flow, { deliveryKey: "7", runId: "run-x" });
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, msg, "conn"), "dropped", "settled: a duplicate");
+
+  // A WebSocket message cannot be read again: one still being started elsewhere is not
+  // a lost lease, so the line behind it is kept (Codex r7).
+  const ws = flowOf("trigger: websocket\nurl: wss://x.example/\nidempotency: body:id", "wsfeed");
+  assert.equal((await admitTrigger(tenant, "desk", ws, { deliveryKey: "m-1" })).admit, true);
+  assert.equal(await deliverSocketMessage(tenant, "desk", ws, { text: '{"id":"m-1"}' }, "conn"), "dropped");
+});
+
+test("a run made before a late failure is named on the error; a start undone before queueing names none", async () => {
+  const { enqueueFlowRun, runOfFailedStart } = await import("../src/queue.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk", "flows"), { recursive: true });
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/");
+  // A snapshot that is not there: the hold fails and the run is undone.
+  const undone = await enqueueFlowRun(tenant, "desk", flow.steps, flow.name, null, ["websocket"], null, { snapshot: "no-such-snapshot" }).then(() => null, (e: unknown) => e);
+  assert.ok(undone, "the start failed");
+  assert.equal(runOfFailedStart(undone), undefined, "nothing made: the claim is released");
+  // The queue cannot be written (its folder is a file): the run record stays, named.
+  const pending = path.join(process.env.FOLDRUN_DATA!, "queue", "pending");
+  const had = fs.existsSync(pending);
+  const moved = `${pending}.moved-${crypto.randomBytes(3).toString("hex")}`;
+  if (had) fs.renameSync(pending, moved);
+  fs.mkdirSync(path.dirname(pending), { recursive: true });
+  fs.writeFileSync(pending, "not a folder");
+  try {
+    const late = await enqueueFlowRun(tenant, "desk", flow.steps, flow.name, null, ["websocket"], null, {}).then(() => null, (e: unknown) => e);
+    assert.ok(late, "the queue write failed");
+    assert.match(runOfFailedStart(late) ?? "", /./, "the run it made is named, so the claim is kept");
+    // An overlap refusal's runId (the live run) is not a run this start made.
+    const { AdmissionRefused } = await import("../src/flow-admission.ts");
+    assert.equal(runOfFailedStart(new AdmissionRefused("busy", 409, "overlap", "run-live")), undefined);
+  } finally {
+    fs.rmSync(pending, { force: true });
+    if (had) fs.renameSync(moved, pending);
+  }
+});
