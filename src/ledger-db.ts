@@ -209,6 +209,15 @@ async function countDb(tenant: string): Promise<number> {
 export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number }> {
   if (!orm() || fromFile.length === 0) return { inserted: 0 };
   const before = await countDb(tenant);
+  // Once the account's book carries pot snapshots (FOL-713), history is no
+  // longer copied in behind them: a line inserted now would sit after lines
+  // it predates, and the pots are worked out in the order lines were
+  // written. Such a gap is for a person to reconcile (Codex on B2a, round 4).
+  const [stamped] = await ormRequired().select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
+  if (stamped) {
+    if (fromFile.length > before) console.error(`[foldrun] ledger backfill ${tenant}: skipped, the book already carries pot snapshots (file ${fromFile.length} lines, database ${before})`);
+    return { inserted: 0 };
+  }
   for (const e of fromFile) await appendDb(tenant, e, undefined, true);
   const after = await countDb(tenant);
   return { inserted: after - before };
