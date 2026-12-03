@@ -128,7 +128,16 @@ export interface Pending {
    *  it becomes is started under it (request `brst.<id>`), so a tick that
    *  stopped part way starts it again at most once (FOL-686, Codex r10). */
   id?: string;
+  /** A burst taken to be started, exactly as it was taken (FOL-686, Codex
+   *  r11): its run is made from this and from nothing else, under its id, so
+   *  a tick that stopped after making it credits only these events. Events
+   *  that arrive meanwhile start the next burst beside it. While only this is
+   *  stored, the other fields are absent. */
+  firing?: Pending;
 }
+
+/** A stored burst that is gathering events (not only one being started). */
+export const liveBurst = (p: Pending | null | undefined): p is Pending => typeof p?.count === "number" && p.count > 0;
 
 /** A new burst's id. */
 export const newBurstId = () => crypto.randomBytes(12).toString("hex");
@@ -347,95 +356,185 @@ export async function deleteFlowState(tenant: string): Promise<number> {
 /** The most delivery ids one burst carries (Pending.keys). */
 export const BURST_KEYS_MAX = 1000;
 
+/** A fenced lock's token, checked in the write's own transaction. */
+export interface WriteFence {
+  name: string;
+  token: number;
+}
+
 /**
  * Fold one event into a flow's burst, in one atomic step (FOL-686, Codex r9):
  * the count goes up from what is stored now, not from a read taken earlier,
- * so two events at once are both counted and neither key is lost. Answers
- * whether `key` is held in the burst (false: the burst was full).
+ * so two events at once are both counted and neither key is lost. A burst
+ * being started (`firing`) is carried as it is. A keyed event whose burst
+ * already holds its most ids changes nothing and answers held: false (the
+ * caller asks the sender to try again later, Codex r11). With `fence`, the
+ * write is refused (StaleFence) if the lock it was decided under was lost.
  */
 export async function mergeBurst(
   tenant: string,
   workspace: string,
   flow: string,
   next: { firesAt: number; body: string; tag: string; key?: string },
+  fence?: WriteFence,
 ): Promise<{ held: boolean; pending: Pending }> {
   if (!databaseEnabled()) {
     // One process, synchronous: nothing else runs between the read and the write.
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
-    const keys = [...(prev?.keys ?? [])];
-    const held = !next.key || keys.includes(next.key) || (keys.length < BURST_KEYS_MAX && keys.push(next.key) > 0);
-    const pending: Pending = { firesAt: next.firesAt, body: next.body, tag: next.tag, count: (prev?.count ?? 0) + 1, ...(keys.length ? { keys } : {}), id: prev?.id ?? newBurstId() };
+    const live = liveBurst(prev) ? prev : undefined;
+    const keys = [...(live?.keys ?? [])];
+    if (next.key && !keys.includes(next.key) && keys.length >= BURST_KEYS_MAX) return { held: false, pending: prev! };
+    if (next.key && !keys.includes(next.key)) keys.push(next.key);
+    const pending: Pending = {
+      firesAt: next.firesAt,
+      body: next.body,
+      tag: next.tag,
+      count: (live?.count ?? 0) + 1,
+      ...(keys.length ? { keys } : {}),
+      id: live?.id ?? newBurstId(),
+      ...(prev?.firing ? { firing: prev.firing } : {}),
+    };
     f.pending ??= {};
     f.pending[k] = pending;
     writeTriggerFile(f);
-    return { held, pending };
+    return { held: true, pending };
   }
   const key = next.key ?? null;
   const id = newBurstId();
-  const r = await ormRequired().execute<{ pending: Pending }>(sql`
+  const upsert = sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
       jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1,
         'keys', CASE WHEN ${key}::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(${key}::text) END, 'id', ${id}::text),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
-      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
-        'id', COALESCE(flow_state.pending->>'id', ${id}::text),
-        'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1,
-        'keys', CASE
-          WHEN ${key}::text IS NULL
-            OR COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text
-            OR jsonb_array_length(COALESCE(flow_state.pending->'keys', '[]'::jsonb)) >= ${BURST_KEYS_MAX}
-          THEN COALESCE(flow_state.pending->'keys', '[]'::jsonb)
-          ELSE COALESCE(flow_state.pending->'keys', '[]'::jsonb) || jsonb_build_array(${key}::text) END),
+      pending = CASE
+        WHEN ${key}::text IS NOT NULL
+          AND NOT (COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text)
+          AND jsonb_array_length(COALESCE(flow_state.pending->'keys', '[]'::jsonb)) >= ${BURST_KEYS_MAX}
+        THEN flow_state.pending
+        ELSE jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+          'id', COALESCE(flow_state.pending->>'id', ${id}::text),
+          'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1,
+          'keys', CASE
+            WHEN ${key}::text IS NULL OR COALESCE(flow_state.pending->'keys', '[]'::jsonb) ? ${key}::text
+            THEN COALESCE(flow_state.pending->'keys', '[]'::jsonb)
+            ELSE COALESCE(flow_state.pending->'keys', '[]'::jsonb) || jsonb_build_array(${key}::text) END)
+          || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing'))
+        END,
       updated_at = now()
-    RETURNING pending`);
+    RETURNING pending`;
+  const r = fence
+    ? await ormRequired().transaction(async (t) => {
+        const f = await t.execute<{ token: string }>(sql`SELECT token FROM lock_fences WHERE name = ${fence.name} FOR SHARE`);
+        if (!f.rows[0] || Number(f.rows[0].token) !== fence.token) {
+          const { StaleFence } = await import("./pg-sync.ts");
+          throw new StaleFence(fence.name);
+        }
+        return t.execute<{ pending: Pending }>(upsert);
+      })
+    : await ormRequired().execute<{ pending: Pending }>(upsert);
   const pending = r.rows[0].pending;
   return { held: !key || (pending.keys ?? []).includes(key), pending };
 }
 
 /**
- * Take this burst once its run is made: cleared, and the throttle's window
- * started. One that grew since it was read (same id, more events) keeps what
- * came after: its other keys and count, under a new id, to fire as its own
- * burst at its own deadline (FOL-686, Codex r10). False when the burst is no
- * longer stored (taken already). A burst written before ids is taken only if
- * it is exactly as read.
+ * Take a due burst to be started: the burst as stored NOW (every event folded
+ * in so far, not only those the tick read) moves to `firing` under an id of
+ * its own, and the flow gathers its next burst afresh.
+ * Answers what was taken, or null when it is not stored any more, or another
+ * is still being started. The run is made from the answer alone.
  */
-export async function takeBurst(tenant: string, workspace: string, flow: string, expected: Pending, now: number): Promise<boolean> {
-  const rest = (cur: Pending): Pending | null => {
-    if (JSON.stringify(cur) === JSON.stringify(expected)) return null;
-    const keys = (cur.keys ?? []).filter((k) => !(expected.keys ?? []).includes(k));
-    return { ...cur, count: Math.max(1, cur.count - expected.count), ...(keys.length ? { keys } : { keys: [] }), id: newBurstId() };
+export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending): Promise<Pending | null> {
+  const same = (cur: Pending | null | undefined): cur is Pending =>
+    liveBurst(cur) && !cur.firing && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
+  // (A burst being started is let go before the next is taken: one at a time.)
+  const seal = (cur: Pending): { firing: Pending } => {
+    const { firing: _f, ...taken } = cur;
+    // A fresh id: a run is only ever made under a taken burst's id, never a
+    // gathering one's, so nothing made before the take can be credited with
+    // events it did not hold.
+    return { firing: { ...taken, id: newBurstId() } };
   };
-  const same = (cur: Pending | undefined | null): cur is Pending =>
-    Boolean(cur) && (expected.id ? cur!.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
   if (!databaseEnabled()) {
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
     const cur = f.pending?.[k];
-    if (!same(cur)) return false;
-    const left = rest(cur);
-    if (left) f.pending![k] = left;
+    if (!same(cur)) return null;
+    f.pending![k] = seal(cur) as Pending;
+    writeTriggerFile(f);
+    return f.pending![k].firing!;
+  }
+  return ormRequired().transaction(async (t) => {
+    const r = await t.execute<{ pending: Pending | null }>(sql`
+      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const cur = r.rows[0]?.pending ?? null;
+    if (!same(cur)) return null;
+    const next = seal(cur);
+    await t.execute(sql`
+      UPDATE flow_state SET pending = ${JSON.stringify(next)}::jsonb, updated_at = now()
+      WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
+    return next.firing;
+  });
+}
+
+/**
+ * Let go of a burst: the one being started (`firing`, matched by id) once its
+ * run is made or it was refused, or a gathering one (matched by id, or as
+ * read when written before ids) whose flow is gone. What else is stored is
+ * kept. False when it was not there.
+ */
+export async function takeBurst(tenant: string, workspace: string, flow: string, expected: Pending, _now?: number): Promise<boolean> {
+  const drop = (cur: Pending | null | undefined): Pending | null | false => {
+    if (!cur) return false;
+    if (cur.firing && expected.id && cur.firing.id === expected.id) {
+      const { firing: _f, ...rest } = cur;
+      return liveBurst(rest) ? rest : null;
+    }
+    if (liveBurst(cur) && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected))) {
+      return cur.firing ? ({ firing: cur.firing } as Pending) : null;
+    }
+    return false;
+  };
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    const next = drop(f.pending?.[k]);
+    if (next === false) return false;
+    if (next) f.pending![k] = next;
     else delete f.pending![k];
-    f.lastRun ??= {};
-    f.lastRun[k] = now;
     writeTriggerFile(f);
     return true;
   }
   return ormRequired().transaction(async (t) => {
     const r = await t.execute<{ pending: Pending | null }>(sql`
       SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
-    const cur = r.rows[0]?.pending ?? null;
-    if (!same(cur)) return false;
-    const left = rest(cur);
+    const next = drop(r.rows[0]?.pending ?? null);
+    if (next === false) return false;
     await t.execute(sql`
-      UPDATE flow_state SET pending = ${left ? JSON.stringify(left) : null}::jsonb, last_run_at = ${new Date(now)}, updated_at = now()
+      UPDATE flow_state SET pending = ${next ? JSON.stringify(next) : null}::jsonb, updated_at = now()
       WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
     return true;
   });
+}
+
+/** Put back the throttle's floor a failed start moved, only if it is still
+ *  the one that start wrote: a newer start's floor is never undone (Codex r11). */
+export async function restoreLastRun(tenant: string, workspace: string, flow: string, wrote: number, prev: number | null): Promise<void> {
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    if (f.lastRun?.[k] !== wrote) return;
+    if (prev) f.lastRun[k] = prev;
+    else delete f.lastRun[k];
+    writeTriggerFile(f);
+    return;
+  }
+  await ormRequired().execute(sql`
+    UPDATE flow_state SET last_run_at = ${prev ? new Date(prev) : null}, updated_at = now()
+    WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} AND last_run_at = ${new Date(wrote)}`);
 }
 
 /** Set only these of a flow's gate fields (null clears one), leaving its

@@ -48,6 +48,10 @@ import {
   type Seen,
   type FlowCursor,
   type Pending,
+  sealBurst,
+  restoreLastRun,
+  liveBurst,
+  BURST_KEYS_MAX,
 } from "./flow-state.ts";
 export { quarantinedFlows } from "./flow-state.ts";
 export type { Pending } from "./flow-state.ts";
@@ -117,8 +121,15 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
     try {
       const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
       if (taken === "OK") {
-        const seen = pruneSeen(loadSeen(), now);
-        if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
+        try {
+          const seen = pruneSeen(loadSeen(), now);
+          if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
+        } catch (err) {
+          // The mirror could not be written: the claim is given back, so the
+          // caller's failure leaves nothing that answers its retry (Codex r11).
+          await c.del(k).catch(() => {});
+          throw err;
+        }
         return { dup: false };
       }
       return { dup: true, runId: (await c.get(k)) ?? "" };
@@ -356,13 +367,13 @@ export async function admitTrigger(
     // it becomes is unattributed — never one member's by a race. Folded in
     // atomically, with a keyed delivery's request id in the same write: held
     // is handled, so a redelivery is a duplicate (FOL-686, Codex r9).
-    const merge = () =>
+    const merge = (fence?: { name: string; token: number }) =>
       mergeBurst(tenant, workspace, flow.name, {
         firesAt: now + flow.debounce! * 1000,
         body: (opts.body ?? "").slice(0, 20_000),
         tag: opts.tag ?? "event",
         ...(request ? { key: request } : {}),
-      });
+      }, fence);
     let merged: Awaited<ReturnType<typeof mergeBurst>>;
     if (request) {
       // A keyed delivery is looked up and folded in under its request's lock:
@@ -374,9 +385,14 @@ export async function admitTrigger(
       const out = await withRequestLock(tenant, workspace, request, async () => {
         const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, request, await getCursor(tenant, workspace, flow.name), true);
         if (handled) return { handled };
-        const m = await merge();
-        // A burst already carrying its most ids: this one is answered as heard by the burst instead.
-        if (!m.held) await recordHeard(tenant, workspace, flow.name, [request], `brst.${m.pending.id ?? "full"}`, now);
+        // Written under the lock's fence: a holder that lost the lock while
+        // it waited writes nothing (Codex r11).
+        const { heldFence } = await import("./records-pg.ts");
+        const fence = heldFence();
+        const m = await merge(fence ? { name: fence.name, token: fence.token } : undefined);
+        // A burst already carrying its most ids folds in nothing more: the
+        // sender is asked to try again once it has fired (Codex r11).
+        if (!m.held) throw Object.assign(new Error(`debounce: ${flow.name}'s burst holds its most ${BURST_KEYS_MAX} deliveries — try again once it has fired`), { status: 503, code: "burst_full", retryAfter: flow.debounce });
         return { merged: m };
       });
       if ("handled" in out) {
@@ -412,7 +428,7 @@ export function deliveryRequest(flow: string, deliveryKey: string): string {
  *  made (the run id, when known). A read error is not "absent": it throws,
  *  and the delivery fails rather than starting a second run. */
 async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string, cursor: FlowCursor, locked = false): Promise<string | true | null> {
-  if (cursor.pending?.keys?.includes(request)) return true;
+  if (cursor.pending?.keys?.includes(request) || cursor.pending?.firing?.keys?.includes(request)) return true;
   if (await heardBefore(tenant, workspace, request)) return true;
   // Claimed by the gate as it was before FOL-686, inside its 24 hours.
   if (await claimedBefore(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now())) return true;
@@ -429,8 +445,13 @@ async function deliveryHandled(tenant: string, workspace: string, flow: string, 
   const row = await requestRow(tenant, workspace, request);
   // Reserved and not made is a start in progress (or one that died): the
   // start's own lock decides, so it is not answered here — unless this is
-  // that lock, where any row is a start of this delivery.
-  if (locked && row) return row.runId;
+  // that lock, where a row whose run exists is a start of this delivery.
+  // An unmade row counts only if its run's record exists: a reservation
+  // whose start died before the record answers nothing (Codex r11).
+  if (locked && row && !row.made) {
+    const { readRun } = await import("../../foldrun-core/src/store.ts");
+    return readRun(tenant, workspace, row.runId) ? row.runId : null;
+  }
   return row?.made ? row.runId : null;
 }
 
@@ -484,7 +505,7 @@ async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo,
     try {
       return await make();
     } catch (err) {
-      await patchCursor(tenant, workspace, flow.name, { lastRunAt: last || null }).catch((e) => cacheMissed("throttle-restore", e));
+      await restoreLastRun(tenant, workspace, flow.name, now, last || null).catch((e) => cacheMissed("throttle-restore", e));
       throw err;
     }
   });
@@ -622,36 +643,72 @@ export interface DueBurst {
   tag: string;
   count: number;
   pending: Pending;
+  /** Taken already, by a tick that stopped before letting it go. */
+  firing?: boolean;
 }
 
 /**
- * Bursts whose quiet window has passed. Read only: the scheduler starts each
- * with fireBurst(), which takes it once its run is made, so a tick that stops
- * part way leaves it to the next (FOL-686, Codex r10).
+ * Bursts to start: every burst taken but not yet started (a tick that
+ * stopped part way), then those whose quiet window has passed. Read only:
+ * the scheduler starts each with fireBurst().
  */
 export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
-  return (await heldBursts())
-    .filter(({ pending: p }) => p.firesAt <= now)
-    .map(({ tenant, workspace, flow, pending: p }) => ({ tenant, workspace, flow, body: p.body, tag: p.tag, count: p.count, pending: p }));
+  const out: DueBurst[] = [];
+  for (const { tenant, workspace, flow, pending: p } of await heldBursts()) {
+    if (p.firing) out.push({ tenant, workspace, flow, body: p.firing.body, tag: p.firing.tag, count: p.firing.count, pending: p.firing, firing: true });
+    if (liveBurst(p) && p.firesAt <= now) {
+      const { firing: _f, ...live } = p;
+      out.push({ tenant, workspace, flow, body: p.body, tag: p.tag, count: p.count, pending: live });
+    }
+  }
+  return out;
 }
 
 /**
- * Start a due burst's run at most once, then take the burst. The run is made
- * under the burst's own request id (`brst.<id>`, run-requests.ts startOnce):
- * a tick that stopped after making it finds it again and only takes the
- * burst. Its deliveries are answered by that run before the burst is taken,
- * so a redelivery is a duplicate at every point in between. "pending": the
- * project's records are still files mid-import, ask again next tick.
+ * Start a burst's run at most once (FOL-686, Codex r10/r11). A gathering
+ * burst is first taken whole (sealBurst: what is stored now, moved aside as
+ * `firing`), and the run is made from exactly that, under its id
+ * (`brst.<id>`, run-requests.ts startOnce). Then its deliveries are answered
+ * by the run, and it is let go. A tick that stops at any point leaves the
+ * taken burst to the next, which makes nothing twice and credits only what
+ * the run was made from; events folded in meanwhile are the next burst.
+ * "skipped": another tick took it, or another is still being started.
+ * "pending": the project's records are still files mid-import.
  */
-export async function fireBurst(b: DueBurst, create: (id: string, request: string) => Promise<RunRecord>, now = Date.now()): Promise<"made" | "replayed" | "gone" | "pending"> {
+export async function fireBurst(
+  b: DueBurst,
+  create: (id: string, request: string, burst: { body: string; tag: string; count: number }) => Promise<RunRecord>,
+  now = Date.now(),
+): Promise<"made" | "replayed" | "gone" | "pending" | "skipped"> {
+  const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending);
+  if (!taken?.id) return "skipped";
   const { startOnce } = await import("./run-requests.ts");
-  const request = `brst.${b.pending.id ?? hash(JSON.stringify(b.pending))}`;
-  const r = await startOnce(b.tenant, b.workspace, request, { flow: b.flow, contextId: null, test: false, customer: null }, (id) => create(id, request));
+  const request = `brst.${taken.id}`;
+  let r: Awaited<ReturnType<typeof startOnce>>;
+  try {
+    r = await startOnce(b.tenant, b.workspace, request, { flow: b.flow, contextId: null, test: false, customer: null }, (id) =>
+      create(id, request, { body: taken.body, tag: taken.tag, count: taken.count }),
+    );
+  } catch (err) {
+    // What was taken, for a caller that drops it on a final refusal (dropBurst).
+    if (err && typeof err === "object") (err as { burst?: Pending }).burst = taken;
+    throw err;
+  }
   if ("pending" in r) return "pending";
   const runId = "made" in r ? r.made.id : "replayed" in r ? r.replayed.id : r.gone;
-  await recordHeard(b.tenant, b.workspace, b.flow, b.pending.keys ?? [], runId, now);
-  await takeBurst(b.tenant, b.workspace, b.flow, b.pending, now);
+  await recordHeard(b.tenant, b.workspace, b.flow, taken.keys ?? [], runId, now);
+  await takeBurst(b.tenant, b.workspace, b.flow, taken);
   return "made" in r ? "made" : "replayed" in r ? "replayed" : "gone";
+}
+
+/** Let go of a burst that will not be started (its flow is gone, or its
+ *  start was refused): taken first, so what it held is said in one place. */
+export async function dropBurst(b: DueBurst, taken?: Pending): Promise<void> {
+  // Taken by this tick's fireBurst (the refusal carries it) or an earlier one: let go by its id.
+  if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return;
+  if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return;
+  const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending);
+  if (sealed) await takeBurst(b.tenant, b.workspace, b.flow, sealed);
 }
 
 /**

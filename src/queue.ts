@@ -256,14 +256,21 @@ function untouched(run: RunRecord | null): boolean {
  * has no job, its snapshot and inputs held again first (FOL-686, Codex r10).
  * Called under the run's request lock (run-requests.ts startOnce), so no
  * other start of it is in flight. A run with a job, or begun, is left alone.
+ * False: it could not be lined up now and is still queued with no job.
  */
-export async function lineUpStranded(tenant: string, workspace: string, runId: string): Promise<void> {
+export async function lineUpStranded(tenant: string, workspace: string, runId: string): Promise<boolean> {
   const run = readRun(tenant, workspace, runId);
-  if (!untouched(run)) return;
-  if (databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId)) return;
-  if (!(await snapshotKeptOrFailed(tenant, workspace, runId))) return;
+  if (!untouched(run)) return true;
+  if (databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId)) return true;
+  if (!(await snapshotKeptOrFailed(tenant, workspace, runId))) {
+    // Failed for good (its snapshot or inputs are gone): settled, as it says.
+    // Not lined up for a reason that may pass: the caller must not answer it
+    // as made, so the next copy tries again (Codex r11).
+    return readRun(tenant, workspace, runId)?.status !== "queued";
+  }
   await enqueue({ tenant, workspace, runId, tags: run!.tags ?? [] }, { first: true });
   opsLog("warn", "queue.stranded_lined_up", { tenant, workspace, runId });
+  return true;
 }
 
 /** Is a job for this run in the file queue? A queue folder that is not a

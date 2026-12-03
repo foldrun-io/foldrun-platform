@@ -260,6 +260,16 @@ export async function pruneRunRequests(cutoffMs: number, runExists: (tenant: str
   return gone;
 }
 
+/** A replayed run lined up if its start stopped before the queue; one that
+ *  could not be lined up now fails this start (a 503), so it is not answered
+ *  as made and the next copy tries again (Codex r11). */
+async function linedUp(tenant: string, workspace: string, runId: string): Promise<void> {
+  const { lineUpStranded } = await import("./queue.ts");
+  if (!(await lineUpStranded(tenant, workspace, runId))) {
+    throw Object.assign(new Error(`run ${runId} could not be lined up yet — try again`), { status: 503, code: "not_lined_up" });
+  }
+}
+
 /** What one start under a request id came to (startOnce). */
 export type StartOnce =
   /** Made now: a new start, or the recovery of one that stopped before its record. */
@@ -307,8 +317,7 @@ export async function startOnce(
       // A single machine without the database: the run records answer.
       const existing = runOfRequest(tenant, workspace, request);
       if (existing) {
-        const { lineUpStranded } = await import("./queue.ts");
-        await lineUpStranded(tenant, workspace, existing.id);
+        await linedUp(tenant, workspace, existing.id);
         return { replayed: existing };
       }
       return { made: await create(newRunId()) };
@@ -329,8 +338,7 @@ export async function startOnce(
         // Its record is there but its start may have stopped before the queue
         // (a crash, a lost answer): lined up now, under the lock, before it is
         // answered as made (Codex r10). A no-op for a run already lined up.
-        const { lineUpStranded } = await import("./queue.ts");
-        await lineUpStranded(tenant, workspace, run.id);
+        await linedUp(tenant, workspace, run.id);
         await mark(row.runId);
       }
       return { replayed: run };
