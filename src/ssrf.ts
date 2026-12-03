@@ -580,6 +580,9 @@ export async function http2Public(
     const s = tls.connect({
       socket: raw,
       ALPNProtocols: ["h2"],
+      // Checked against the target, never the socket's own host; no SNI
+      // for an address.
+      host: hostname,
       ...(net.isIP(hostname) ? {} : { servername: hostname }),
       ...(c ? { cert: c.cert, key: c.key, ...(c.passphrase ? { passphrase: c.passphrase } : {}) } : {}),
     });

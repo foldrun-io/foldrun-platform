@@ -19,7 +19,7 @@ import net from "node:net";
 import tls from "node:tls";
 import http from "node:http";
 import { egressHooks, startEgressProxy, stopEgressProxy } from "../src/egress-proxy.ts";
-import { offeredAlpn } from "../src/egress-h2.ts";
+import { offeredAlpn, peekClientHello } from "../src/egress-h2.ts";
 import { leafFor } from "../src/egress-ca.ts";
 import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
 import { grpcCall, frame } from "../../foldrun-core/src/grpc-wire.ts";
@@ -308,4 +308,20 @@ test("a test run's gRPC call is refused in gRPC's words; a held run reaches only
   } finally {
     await up.close();
   }
+});
+
+test("a ClientHello whose record header arrives split is still read (Codex r2)", async () => {
+  const hello = await clientHello(["h2"]);
+  const srv = net.createServer();
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const peeked = new Promise<string[] | null>((resolve) => srv.once("connection", (s) => void peekClientHello(s, 2000).then((v) => { resolve(v); s.destroy(); })));
+  const c = net.connect((srv.address() as net.AddressInfo).port, "127.0.0.1");
+  c.on("error", () => undefined);
+  await new Promise<void>((r) => c.once("connect", () => r()));
+  c.write(hello.subarray(0, 3));
+  await new Promise((r) => setTimeout(r, 50));
+  c.write(hello.subarray(3));
+  assert.deepEqual(await peeked, ["h2"]);
+  c.destroy();
+  srv.close();
 });

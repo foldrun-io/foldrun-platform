@@ -38,6 +38,7 @@ import type http from "node:http";
 import { http2Public, PrivateAddressError, type ClientCert } from "./ssrf.ts";
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
+import { isRecipeValue } from "../../foldrun-core/src/secrets.ts";
 
 /** What a relayed call needs of the lease (egress-proxy.ts's Lease). */
 export interface H2Lease {
@@ -136,6 +137,14 @@ export async function relayH2Stream<L extends H2Lease>(
 ): Promise<void> {
   const started = Date.now();
   stream.on("error", () => undefined);
+  // The sandbox may hang up while the lease is read or the upstream opened:
+  // known from the start, so no call is opened for a caller that has gone.
+  let gone = stream.closed || stream.destroyed;
+  let onGone: (() => void) | null = null;
+  stream.once("close", () => {
+    gone = true;
+    onGone?.();
+  });
   const method = String(headers[":method"] ?? "");
   const path = typeof headers[":path"] === "string" ? headers[":path"] : undefined;
   const type = String(headers["content-type"] ?? "");
@@ -168,6 +177,10 @@ export async function relayH2Stream<L extends H2Lease>(
   const prepared = await deps.prepareRequest({ method: "POST", headers: requestHeaders(headers) }, lease, target, host);
   if ("status" in prepared) return refuse(prepared.status === 503 ? GRPC.UNAVAILABLE : GRPC.PERMISSION_DENIED, prepared.message);
   const { raw, live, url, used } = prepared;
+  // A stored recipe (a client certificate with its key, a token config) is
+  // never text in a request: it is presented, or made live, by the door.
+  const recipe = [...used].find((n) => typeof live[n] === "string" && isRecipeValue(live[n]!));
+  if (recipe) return refuse(GRPC.FAILED_PRECONDITION, `${recipe} is a stored recipe (a client certificate or token config), not a value to send in metadata`);
   if ([...used].some((n) => lease!.grant.secrets[n]?.supply)) return refuse(GRPC.PERMISSION_DENIED, "the platform's model keys are not sent over gRPC");
   const held = deps.boundSecretRefusal(target, [...used].filter((n) => lease!.grant.secrets[n]?.https));
   if (held) return refuse(GRPC.PERMISSION_DENIED, held);
@@ -206,6 +219,7 @@ export async function relayH2Stream<L extends H2Lease>(
   for (const [k, v] of Object.entries(prepared.headers)) if (!H2_HOP.has(k.toLowerCase())) out[k.toLowerCase()] = v;
   out.te = "trailers";
 
+  if (gone) return;
   let session: http2.ClientHttp2Session;
   try {
     session = await http2Public(`${u.protocol}//${u.host}`, { timeoutMs: 30_000, ...(clientCert ? { clientCert } : {}), bound: boundUsed.length > 0 });
@@ -215,9 +229,28 @@ export async function relayH2Stream<L extends H2Lease>(
     await deps.append(lease.key, { kind: "line", text: `egress: gRPC ${host} ${inward ? "refused" : "→ unreachable"}: ${message}` }).catch(() => undefined);
     return grpcRefuse(stream, inward ? GRPC.PERMISSION_DENIED : GRPC.UNAVAILABLE, `egress: ${inward ? "" : `could not reach ${host}: `}${message}`);
   }
+  // From here the session is ours to close on every way out: an error while
+  // the trace is written below must not reach the process as unhandled.
+  let setupError: Error | null = null;
+  const onSetupError = (err: Error) => {
+    setupError = err;
+  };
+  session.on("error", onSetupError);
   if (picked.cert) await deps.append(lease.key, { kind: "line", text: `egress: ${host} — client certificate ${picked.name} presented` }).catch(() => undefined);
+  if (gone || setupError || session.destroyed) {
+    session.destroy();
+    if (!gone) grpcRefuse(stream, GRPC.UNAVAILABLE, `egress: the connection to ${host} failed: ${(setupError as Error | null)?.message ?? "closed"}`);
+    return;
+  }
 
-  const up = session.request(out, { endStream: false });
+  let up: http2.ClientHttp2Stream;
+  try {
+    up = session.request(out, { endStream: false });
+  } catch (err) {
+    session.destroy();
+    return grpcRefuse(stream, GRPC.INTERNAL, `egress: the call could not be made: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  session.off("error", onSetupError);
   let httpStatus = 0;
   let grpcStatus: number | null = null;
   let trailers: http2.OutgoingHttpHeaders | null = null;
@@ -249,12 +282,12 @@ export async function relayH2Stream<L extends H2Lease>(
   };
   quiet();
   // The sandbox hung up (or its step ended): the call stops upstream too.
-  stream.on("close", () => {
+  onGone = () => {
     if (!finished) {
       up.close(http2.constants.NGHTTP2_CANCEL);
       done();
     }
-  });
+  };
   session.on("error", (err) => done(`the connection to ${host} failed: ${err.message}`));
   up.on("error", (err) => done(`the call to ${host} failed: ${err.message}`));
   up.on("response", (h, flags) => {
@@ -362,7 +395,8 @@ export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 1
         const need = 5 + buf.readUInt16BE(3);
         if (buf.length >= need) return finish(offeredAlpn(buf));
         if (need > 16 * 1024 + 5) return finish(null);
-      } else if (buf.length >= 1) return finish(null);
+      } else if (buf[0] !== 0x16) return finish(null);
+      // A TLS record whose five-byte header has not all come yet: wait for it.
     };
     const onEnd = () => finish(null);
     const timer = setTimeout(() => finish(null), timeoutMs);
