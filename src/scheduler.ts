@@ -69,6 +69,7 @@ import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst } from "./trigger-gate.ts";
+import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
 import { sweepGatesAndSlas } from "./watchdog.ts";
@@ -944,6 +945,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const fired = await fireBurst(b, (id, request, burst) => {
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
+        // overlap: skip is held here too, under the flow's admission lock, as
+        // every other start of it is (Codex r13): a refusal drops the burst.
+        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request });
         return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request });
       }, now.getTime());
       if (fired !== "made") continue; // made on an earlier tick (said then), another's, or ask again

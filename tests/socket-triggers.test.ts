@@ -871,3 +871,14 @@ test("an event-stream cursor that cannot be read is not a first connection (Code
   await assert.rejects(readSocketCursorForTest(tenant, "desk", "feed"));
   fs.rmSync(dir, { force: true });
 });
+
+test("a stored cursor this platform did not write is not a first connection (Codex r13)", async () => {
+  const { readSocketCursorForTest, cursorDirForTest } = await import("../src/socket-triggers.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const dir = cursorDirForTest(tenant, "desk", "feed");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${String(1).padStart(16, "0")}.json`), JSON.stringify({ stream: 3 }));
+  await assert.rejects(readSocketCursorForTest(tenant, "desk", "feed"));
+  fs.writeFileSync(path.join(dir, `${String(2).padStart(16, "0")}.json`), "null");
+  assert.equal(await readSocketCursorForTest(tenant, "desk", "feed"), null, "removed on purpose");
+});

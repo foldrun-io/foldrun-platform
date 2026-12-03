@@ -414,6 +414,23 @@ test("a delivery whose run was deleted is still a duplicate for its 24 hours wit
   }
 });
 
+test("a copy admitted before the flow debounced, resuming after the burst fired, starts nothing (Codex r13)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const plain = flow("idempotency: x-delivery");
+    const g = await admitTrigger("acme", "desk", plain, { deliveryKey: "z-2" });
+    assert.ok(g.admit);
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", flow("idempotency: x-delivery\ndebounce: 2m"), { deliveryKey: "z-2", body: "x", now: t0 });
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["made"]);
+    const r = await startDelivery("acme", "desk", plain, (g as { request: string }).request, async () => assert.fail("a second run"), "z-2");
+    assert.ok("gone" in r);
+    assert.equal(runsOf(plain), 1);
+  } finally {
+    w.done();
+  }
+});
+
 // Codex r11 (M4), proved by the verifier.
 test("a failed keyed start under a throttle never undoes a newer run's window", async () => {
   const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });

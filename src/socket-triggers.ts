@@ -103,6 +103,9 @@ async function writeState(tenant: string, workspace: string, flow: string, s: So
     try {
       if (fenced) {
         await c.eval(FENCED_HSET, 2, STATE_KEY(tenant), leaseKeyOf(tenant, workspace, flow), OWNER, field, s ? JSON.stringify(s) : "", String(24 * 3600_000));
+        // A held stream's cursor lives as long as it is held, however quiet
+        // the stream: the holder's state writes keep it (Codex r13).
+        if (s) await c.pexpire(CURSOR_KEY(tenant), 7 * 24 * 3600_000).catch(() => 0);
       } else if (s) {
         await c.hset(STATE_KEY(tenant), field, JSON.stringify(s));
         await c.pexpire(STATE_KEY(tenant), 24 * 3600_000);
@@ -150,20 +153,23 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
     let v: unknown;
     if (c) {
       const raw = await c.hget(CURSOR_KEY(tenant), stateField(workspace, flow));
-      v = typeof raw === "string" ? JSON.parse(raw) : null;
+      v = typeof raw === "string" && raw !== "" ? JSON.parse(raw) : null;
     } else {
       const dir = cursorDir(tenant, workspace, flow);
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
     const o = v as { stream?: unknown; id?: unknown } | null;
-    return o && typeof o.stream === "string" && typeof o.id === "string" ? { stream: o.stream, id: o.id } : null;
+    if (o === null) return null; // removed on purpose (written null), or none yet
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id };
+    throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
-    // No cursor yet (no folder, or a torn file read as nothing) is a first
-    // connection; a store that did not answer is not: the caller waits for
-    // the next tick rather than opening at the stream's live edge and
-    // skipping what came during a handover (Codex r12).
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT" || err instanceof SyntaxError) return null;
+    // No cursor yet (no folder) is a first connection; a store that did not
+    // answer, or a cursor it cannot read, is not: the caller waits for the
+    // next tick rather than opening at the stream's live edge and skipping
+    // what came during a handover (Codex r12, r13). Written whole (a rename,
+    // or one hash field), a cursor is never torn.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw err;
   }
 }
@@ -344,6 +350,10 @@ export function setSocketDepsForTest(d: Partial<SocketDeps> | null): void {
 }
 
 // ---------------------------------------------------------------- delivery
+
+/** How long a message that could not be handled waits before it is tried
+ *  again, when there is no earlier event to reopen the stream from. */
+const LOST_RETRY_MS = 5_000;
 
 /** The tag a socket message is handed to the first step in. */
 export const SOCKET_TAG = "socket_message";
@@ -1053,6 +1063,19 @@ class Held {
         this.active = null;
       }
       if (!handled) {
+        // No event handled yet on this stream: there is no id to reopen
+        // from, and a stream that starts new readers at its live edge would
+        // skip this one. Kept in hand and tried again shortly, while the
+        // flow is still ours (Codex r13).
+        if (this.spec.protocol === "sse" && this.handledId === undefined && !this.stopped && this.leaseOk()) {
+          next.window!.starts++;
+          this.pending.unshift(next);
+          const t = setTimeout(() => {
+            if (!this.stopped) this.kick();
+          }, LOST_RETRY_MS);
+          t.unref?.();
+          break;
+        }
         this.giveUp();
         break;
       }

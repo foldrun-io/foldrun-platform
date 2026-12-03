@@ -110,3 +110,17 @@ test("a debounced burst is nobody's to pay for: files a member's run wrote, held
     w.done();
   }
 });
+
+test("a debounced burst of an overlap: skip flow does not start beside a live run (Codex r13)", async () => {
+  const body = "---\nname: lone\ntrigger: webhook\ndebounce: 1\noverlap: skip\n---\n1. [[a]] — go\n";
+  const w = workspace({ lone: body });
+  try {
+    writeRun("acme", "desk", { ...ran("run-live-1", "lone"), status: "running" } as RunRecord);
+    await admitTrigger("acme", "desk", parseFlow("lone.md", body), { body: "c", tag: "webhook_payload" });
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("lone").length, 1, JSON.stringify(runsOf("lone").map((r) => [r.id, r.status, r.tags])));
+    assert.deepEqual(await dueDebounced(Date.now() + 120_000), [], "the burst is dropped, as an immediate start would be");
+  } finally {
+    w.done();
+  }
+});

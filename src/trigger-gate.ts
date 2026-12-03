@@ -489,7 +489,16 @@ export async function startDelivery(
     // into a burst since: the burst has it, under this same lock (Codex r12).
     async () => {
       const p = (await getCursor(tenant, workspace, flow.name)).pending;
-      return p?.keys?.includes(request) || p?.firing?.keys?.includes(request) ? { gone: "" } : null;
+      if (p?.keys?.includes(request) || p?.firing?.keys?.includes(request)) return { gone: "" };
+      // A burst that already fired with it (its run carries the burst's
+      // request, not this one, so the run lookup cannot find it), or a pod
+      // still on the version before FOL-686 that claimed it first (Codex r13).
+      if (await heardBefore(tenant, workspace, request)) return { gone: "" };
+      if (deliveryKey) {
+        const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow.name)}/${deliveryKey}`), Date.now());
+        if (legacy !== null) return { gone: legacy };
+      }
+      return null;
     },
   );
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
@@ -508,7 +517,9 @@ async function markLegacy(tenant: string, workspace: string, flow: string, deliv
     if (c) {
       try {
         await c.set(`idem:${h}`, runId, "PX", IDEMPOTENCY_TTL_MS);
-        return;
+        // With a database the run_requests row outlives this; without one the
+        // file is the record a Redis outage still reads (Codex r13).
+        if (databaseEnabled()) return;
       } catch (err) {
         cacheMissed("legacy-mark", err);
       }
