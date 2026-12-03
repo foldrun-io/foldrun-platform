@@ -612,17 +612,19 @@ export function attributeToAgents(
     for (const p of parts) out[p.agent] = p.m / 1e6;
     return out;
   }
+  // In whole micro-dollars, each share its floor, the leftover ones handed
+  // out by largest remainder: the shares sum to the charge exactly and none
+  // is negative, however small the charge (Codex, 3 Dec 2026 — the old
+  // "difference to the largest share" gave -1, 1, 1, 1 on a 2-micro charge).
   const out: Record<string, number> = {};
-  for (const [agent, w] of weights) out[agent] = micro((charge * w) / total);
-  // Rounding each share on its own can leave the column a few micro-dollars
-  // off the charge. The difference goes to the largest share, so the shares
-  // sum to the charge exactly — which is the property the comment promises
-  // and the Usage page adds up.
-  const largest = [...weights.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-  if (largest) {
-    const sum = Object.values(out).reduce((n, v) => n + v, 0);
-    out[largest] = micro(out[largest] + (micro(charge) - micro(sum)));
-  }
+  const microTotal = Math.round(charge * 1e6);
+  const parts = [...weights.entries()].map(([agent, w]) => {
+    const exact = (microTotal * w) / total;
+    return { agent, m: Math.floor(exact), frac: exact - Math.floor(exact) };
+  });
+  let left = microTotal - parts.reduce((x, p) => x + p.m, 0);
+  for (const p of [...parts].sort((a, b) => b.frac - a.frac)) { if (left <= 0) break; p.m += 1; left -= 1; }
+  for (const p of parts) out[p.agent] = p.m / 1e6;
   return out;
 }
 

@@ -349,6 +349,13 @@ test("FOL-54: an unsettled run's estimate is split across its agents and sums to
     const shares = o.agents.reduce((n, a) => n + a.chargedUsd, 0);
     assert.ok(o.chargedUsd > 0);
     assert.ok(Math.abs(shares - o.chargedUsd) < 1e-6, `agents ${shares} vs run ${o.chargedUsd}`);
+    // Each agent its own part, in whole micro-dollars: the writer ran two of
+    // the three like steps, the editor one (sub-cent splits:
+    // health-and-spend.test.ts).
+    const of = (name: string) => Math.round((o.agents.find((a) => a.agent === name)?.chargedUsd ?? 0) * 1e6);
+    const run = Math.round(o.chargedUsd * 1e6);
+    assert.equal(of("writer") + of("editor"), run);
+    assert.ok(Math.abs(of("writer") - 2 * of("editor")) <= 1, `writer ${of("writer")} editor ${of("editor")}`);
   }));
 
 test("FOL-608: a customer's script and a built-in with the same name are two rows, each with its own qualified tool", () =>
