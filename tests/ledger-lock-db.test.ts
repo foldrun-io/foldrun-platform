@@ -172,3 +172,39 @@ test("the backfill copies all of a file or none of it", opts, async () => {
   assert.deepEqual(await D.backfillLedger(t3, [{ t: at, kind: "adjustment", usd: -0.0000005, key: "bf:3" }]), { inserted: 1 });
   assert.equal(D.microDb(-1000000.000001), -1000000.000001);
 });
+
+test("appendLockedOn writes on the caller's transaction: it commits and rolls back with the caller's own row, a refused set leaves the caller's transaction going, and the lock is held to the caller's commit (FOL-713 B3a)", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const { tx } = await import("../src/db.ts");
+  const tenant = `lo2${Date.now()}`;
+  // Rolled back with the caller.
+  await assert.rejects(
+    tx(async (t) => {
+      assert.ok(await L.appendLockedOn(t, tenant, () => [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: "on:1" }]));
+      throw new Error("the caller fails");
+    }),
+    /the caller fails/,
+  );
+  assert.equal((await L.readLedger(tenant)).length, 0, "nothing landed");
+  // A refused set (its key is there) answers null; the caller's next write lands.
+  assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 2, key: "on:2" }));
+  await tx(async (t) => {
+    assert.equal(await L.appendLockedOn(t, tenant, () => [{ t: new Date().toISOString(), kind: "topup", usd: 2, key: "on:2" }]), null);
+    assert.ok(await L.appendLockedOn(t, tenant, () => [{ t: new Date().toISOString(), kind: "topup", usd: 3, key: "on:3" }]));
+  });
+  assert.deepEqual((await L.readLedger(tenant)).map((e) => e.key), ["on:2", "on:3"]);
+  // Held to the commit: a writer outside waits for it.
+  const order: string[] = [];
+  const inside = tx(async (t) => {
+    await L.appendLockedOn(t, tenant, () => [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: "on:4" }]);
+    await sleep(300);
+    order.push("caller commits");
+  });
+  await sleep(50);
+  const outside = L.appendLocked(tenant, async () => {
+    order.push("outside writes");
+    return [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: "on:5" }];
+  });
+  await Promise.all([inside, outside]);
+  assert.deepEqual(order, ["caller commits", "outside writes"]);
+});
