@@ -60,6 +60,27 @@ if (!url) {
     pgSyncOne("DELETE FROM run_step_state WHERE tenant = 'claim'");
   });
 
+  test("[postgres] runPutIf writes only over the copy it read: a write in between wins (FOL-669)", async () => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { pgSyncOne } = await import("../src/pg-sync.ts");
+    const { summarizeRun } = await import("../../foldrun-core/src/store.ts");
+    pgSyncOne("DELETE FROM run_records WHERE tenant = 'cas'");
+    const port = pgRecords({ routed: false });
+    const at = "2026-12-03T00:00:00.000Z";
+    const rec = { id: "run-cas", flow: "f", status: "awaiting-approval", startedAt: at, finishedAt: null, steps: [{ agent: "a", instruction: "x", group: 1, optional: false, status: "awaiting-approval", events: [], costUsd: null }] } as never;
+    port.runPut("cas", "desk", rec, summarizeRun(rec), true);
+    const read = (await port.async!.runGetStamped!("cas", "desk", "run-cas"))!;
+    // A stop lands between the read and the write.
+    const stopped = { ...(read.run as object), status: "failed", stopRequested: true } as never;
+    port.runPut("cas", "desk", stopped, summarizeRun(stopped), false);
+    const answered = { ...(read.run as object), status: "running" } as never;
+    assert.equal(await port.async!.runPutIf!("cas", "desk", answered, summarizeRun(answered), true, read.stamp), false, "the stale copy is refused");
+    assert.equal((await port.async!.runGet("cas", "desk", "run-cas"))!.stopRequested, true, "the stop stands");
+    const again = (await port.async!.runGetStamped!("cas", "desk", "run-cas"))!;
+    assert.equal(await port.async!.runPutIf!("cas", "desk", again.run, summarizeRun(again.run), false, again.stamp), true, "over the current copy it writes");
+    pgSyncOne("DELETE FROM run_records WHERE tenant = 'cas'");
+  });
+
   test("[postgres] the conversation list past its window (Codex round 10): an older conversation still comes when the newest runs are all one", async () => {
     const { pgRecords } = await import("../src/records-pg.ts");
     const { pgSyncOne } = await import("../src/pg-sync.ts");
