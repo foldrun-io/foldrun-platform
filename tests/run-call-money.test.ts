@@ -38,6 +38,18 @@ test("runCallRows: a run's finished calls with their step meter, margin and sett
   assert.deepEqual(await usage.runCallRows("other", ["r1"]), [], "another account's rows are never read");
 });
 
+test("runCallRows: a call store that cannot be read throws, so the estimate falls back rather than read it as no calls (Codex r3)", async () => {
+  usage.resetModelUsageForTests();
+  const held = await usage.reserveCall({ ...base, runId: "r9", step: 0, meter: "m", estimateUsd: 1, margin: 1 }, 0);
+  assert.ok(held.ok);
+  const f = fs.readdirSync(process.env.FOLDRUN_DATA!, { recursive: true }).map(String).find((p) => /model-usage.*\.json$/.test(p));
+  assert.ok(f, "the file store's file");
+  fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, f), "{not json");
+  await assert.rejects(() => usage.runCallRows("acme", ["r9"]));
+  usage.resetModelUsageForTests();
+  assert.deepEqual(await usage.runCallRows("acme", ["r9"]), [], "no file at all is no calls");
+});
+
 test("splitMicro sums to the amount in whole micro-dollars and never goes negative", () => {
   // Four equal weights sharing two micro-dollars: rounding each then taking
   // the difference from the largest would give one of them -1 (Codex).

@@ -763,7 +763,7 @@ export async function runCallRows(tenant: string, runIds: readonly string[]): Pr
     return rows.map((r) => pick({ ...r, costUsd: Number(r.costUsd), margin: r.margin === null || r.margin === undefined ? null : Number(r.margin) }));
   }
   const want = new Set(runIds);
-  return readFile().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
+  return readFileStrict().filter((x) => x.tenant === tenant && x.runId !== null && want.has(x.runId) && x.status !== "open").map(pick);
 }
 
 /** Every call an account made on the platform's keys on the UTC days
@@ -1091,6 +1091,20 @@ function readFile(): ModelUsageRow[] {
   } catch {
     return [];
   }
+}
+
+/** The file store for a reader whose answer is money (FOL-660): no file is
+ *  no calls, but a file that cannot be read or parsed throws, so the caller
+ *  falls back instead of reading "no calls" as the truth (Codex r3). */
+function readFileStrict(): ModelUsageRow[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return JSON.parse(raw) as ModelUsageRow[];
 }
 
 function writeFile(rows: ModelUsageRow[]): void {
