@@ -2229,3 +2229,29 @@ export const sharedTurns = pgTable(
     check("shared_turns_kind", sql`${t.kind} in ('turn','publish')`),
   ],
 );
+
+/**
+ * Kept answers of reuse: steps (FOL-668): one row per key in a project. The key is a SHA-256 over everything the
+ * answer depends on (core step-reuse.ts); the row names the run, step and attempt it came from, and a hit checks
+ * that run still says the same. Rows older than 7 days are never used and are swept.
+ */
+export const stepReuse = pgTable(
+  "step_reuse",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    key: text("key").notNull(),
+    runId: text("run_id").notNull(),
+    step: integer("step").notNull(),
+    attempt: text("attempt").notNull(),
+    result: text("result").notNull(),
+    resultDigest: text("result_digest").notNull(),
+    conclusion: text("conclusion"),
+    data: jsonb("data"),
+    keptAt: timestamp("kept_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenant, t.workspace, t.key] }),
+    index("step_reuse_kept_idx").on(t.keptAt),
+  ],
+);

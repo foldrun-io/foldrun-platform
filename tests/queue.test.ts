@@ -259,6 +259,8 @@ test("a re-run carries the finished steps and resets the rest", async () =>
           approvedAt: "2026-08-26T00:05:00.000Z",
           loop: 3, until: "SENT", loopRemaining: 0,
           sandbox: { kind: "k8s", ref: "foldrun-run-src-abcd", consumed: 12, since: "2026-08-26T00:04:00.000Z" },
+          tries: [{ attempt: 1, costUsd: 0.02 }], attemptId: "att-1", sideCostUsd: 0.4, data: { old: true },
+          reusedFrom: { run: "run-old", step: 1 }, reuseEvidence: { key: "k", attempt: "att-1", digest: "d" }, reuseSpoiled: "x", reuseTried: true, pinnedRun: true,
         },
       ],
     } as unknown as RunRecord;
@@ -292,6 +294,13 @@ test("a re-run carries the finished steps and resets the rest", async () =>
     // And never the source run's sandbox — that pod is gone, and a carried
     // ref makes the runner try to resume it instead of starting one.
     assert.equal(fresh.sandbox, null);
+    // FOL-668 (Codex): nothing summed or kept in the source run comes along — its attempt rows were billed again,
+    // its side spend counted against this run's budget, its data sat beside a new no-data answer.
+    for (const k of ["tries", "attemptId", "sideCostUsd", "data", "reusedFrom", "reuseEvidence", "reuseSpoiled", "reuseTried", "pinnedRun"] as const) {
+      assert.equal((fresh as unknown as Record<string, unknown>)[k], undefined, k);
+    }
+    // And the steps it names run: no reuse: step is answered from a kept answer.
+    assert.equal(rerun.fresh, true);
 
     // The original record is history, untouched.
     const untouched = readRun("acme", "desk", "run-src")!;
@@ -1180,3 +1189,49 @@ test("an end customer's open runs (FOL-168 phase 2): counted from the records, r
     }
   });
 });
+
+test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps those of a carried one, and zeroes carried side spend", async () =>
+  await withWorkspace(async () => {
+    const done = { status: "completed", events: [], costUsd: 0.1 };
+    const source = {
+      id: "run-pk", flow: "pick-flow", status: "completed", startedAt: "2026-12-01T00:00:00.000Z", finishedAt: "2026-12-01T00:10:00.000Z",
+      steps: [
+        { agent: "lead", instruction: "choose", group: 1, optional: false, delegate: ["a", "b"], delegated: true, result: "a: do a", sideCostUsd: 0.7, ...done },
+        { agent: "a", instruction: "do a", group: 1, optional: false, pickOf: "lead", result: "a done", ...done },
+        { agent: "lead", instruction: "choose again", group: 2, optional: false, delegate: ["a", "b"], delegated: true, result: "a: again", ...done },
+        { agent: "a", instruction: "again", group: 2, optional: false, pickOf: "lead", result: "ok", ...done },
+      ],
+    } as unknown as RunRecord;
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", "run-pk", { step: 3 });
+    assert.deepEqual(rerun.steps.map((s) => `${s.agent}:${s.instruction}:${s.status}`), [
+      "lead:choose:completed", "a:do a:completed", "lead:choose again:pending",
+    ]);
+    assert.equal(rerun.steps[0]!.sideCostUsd, undefined, "carried side spend is not this run's");
+    assert.equal(rerun.steps[2]!.delegated, undefined, "the chooser expands its new picks");
+    // A run from before picks were marked: the pick is copied and the chooser stays expanded, so nothing runs twice.
+    const old = { ...source, id: "run-pk-old", steps: source.steps.map((st) => { const { pickOf: _p, ...rest } = st as unknown as Record<string, unknown>; return rest; }) } as unknown as RunRecord;
+    writeRun("acme", "desk", old);
+    const r2 = await rerunFrom("acme", "desk", "run-pk-old", { step: 3 });
+    assert.equal(r2.steps.length, 4);
+    assert.equal(r2.steps[2]!.delegated, true);
+    // A chooser that picked nobody chooses again.
+    const none = { ...source, id: "run-pk-none", steps: [source.steps[0], source.steps[1], { ...source.steps[2], events: [{ t: "x", type: "info", text: "delegate: chose nobody (could have called on a, b)" }] }] } as unknown as RunRecord;
+    writeRun("acme", "desk", none);
+    const r3 = await rerunFrom("acme", "desk", "run-pk-none", { step: 3 });
+    assert.equal(r3.steps[2]!.delegated, undefined);
+    // Carried once (its events replaced), the record still says it picked nobody.
+    const carriedNone = { ...source, id: "run-pk-c", steps: [source.steps[0], source.steps[1], { ...source.steps[2], events: [], pickedNone: true, carriedFrom: "run-x" }] } as unknown as RunRecord;
+    writeRun("acme", "desk", carriedNone);
+    const r4 = await rerunFrom("acme", "desk", "run-pk-c", { step: 3 });
+    assert.equal(r4.steps[2]!.delegated, undefined);
+    // Two reruns from a run before pickedNone: carried with its event, then re-run from the chooser.
+    const legacy = { ...source, id: "run-pk-l", steps: [{ ...source.steps[0], events: [{ t: "x", type: "info", text: "delegate: chose nobody (could have called on a, b)" }] }, { ...source.steps[2], group: 2 }] } as unknown as RunRecord;
+    const legacySteps = legacy.steps.map((st) => { const { pickOf: _p, ...rest } = st as unknown as Record<string, unknown>; return rest; });
+    writeRun("acme", "desk", { ...legacy, steps: legacySteps } as unknown as RunRecord);
+    const b = await rerunFrom("acme", "desk", "run-pk-l", { step: 2 });
+    assert.equal(b.steps[0]!.pickedNone, true, "carrying moves the empty choice onto the record");
+    writeRun("acme", "desk", { ...b, status: "completed", steps: b.steps.map((st) => ({ ...st, status: "completed" })) } as unknown as RunRecord);
+    const c = await rerunFrom("acme", "desk", b.id, { step: 1 });
+    assert.equal(c.steps[0]!.delegated, undefined);
+  }));

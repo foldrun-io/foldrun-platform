@@ -422,6 +422,8 @@ export async function enqueueFlowRun(
   startedBy: string | null = null,
   opts: {
     test?: boolean;
+    /** FOL-668: every reuse: step runs fresh; its answers are still kept. */
+    fresh?: boolean;
     notBefore?: string;
     a2a?: { task: string; key: string };
     snapshot?: string;
@@ -469,7 +471,7 @@ export async function enqueueFlowRun(
   const run = await admit(tenant, workspace, flowName, () =>
     createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
-      { test: isTestRun(tenant, workspace, flowName, opts) },
+      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) },
       // An A2A task's correlation (flow-admission.ts): on the record from
       // its first write, so no worker can see the run without it.
       opts.a2a,
@@ -881,7 +883,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[] } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[] } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer);
@@ -897,7 +899,7 @@ export async function startFlowFromStep(
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts);
+    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts);
     for (const step of r.steps) {
       if (step.group < fromStep) {
         step.status = "skipped";
@@ -1008,7 +1010,7 @@ export async function rerunFrom(
   const currentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
   const freshStep = (runIdx: number) => {
     if (!currentFlow) return null;
-    const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st));
+    const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
     if (templates.length !== currentFlow.steps.length) return null;
     const tIdx = templates.indexOf(source.steps[runIdx]);
     const now_ = currentFlow.steps[tIdx];
@@ -1029,6 +1031,8 @@ export async function rerunFrom(
     preview: f.preview, delegate: f.delegate, output: f.output,
     schema: f.schema, schemaPath: f.schemaPath, parallel: f.parallel,
     maxTurns: f.maxTurns, limits: f.limits,
+    // FOL-668: what the step is handed and whether it may reuse, as the flow says now.
+    context: f.context, inputs: f.inputs, reuse: f.reuse,
     // The step's own output limit, else the flow's — as createFlowRun
     // snapshots it on a fresh run.
     maxOutputTokens: f.maxOutputTokens ?? f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
@@ -1039,18 +1043,35 @@ export async function rerunFrom(
   const steps: RunRecord["steps"] = [];
   // sandbox: own jobs sit at the end of the record, whatever step asked for
   // them: those of a carried step are carried with it.
+  // FOL-668: the chooser a delegate pick (pickOf) came from — same agent, a delegate: list, same group, nearest before.
+  const chooserOf = (i: number) => {
+    let j = i - 1;
+    while (j >= 0 && !(source.steps[j]!.agent === source.steps[i]!.pickOf && source.steps[j]!.delegate?.length && source.steps[j]!.group === source.steps[i]!.group)) j--;
+    return j;
+  };
+  // Choosers that run again and whose picks are marked: those picks are dropped and the chooser picks afresh. A run
+  // from before picks were marked keeps its picks and its chooser stays expanded, as before (Codex r4).
+  const rePickers = new Set(source.steps.flatMap((st, i) => (st.pickOf && chooserOf(i) >= idx ? [chooserOf(i)] : [])));
+  // A chooser that picked nobody has no picks to drop: it chooses again too (its own event says so) (Codex r5).
+  source.steps.forEach((st, i) => {
+    if (i >= idx && st.delegated && (st.pickedNone || st.events?.some((e) => e.text?.startsWith("delegate: chose nobody")))) rePickers.add(i);
+  });
   const carriedJobs = new Set(source.steps.slice(0, idx).flatMap((st) => (st.delegations ?? []).map((d) => d.id)));
   for (let i = 0; i < source.steps.length; i++) {
     const s = source.steps[i];
     if (i < idx || (s.subagentOf && s.delegation && carriedJobs.has(s.delegation))) {
       steps.push({
         ...s,
+        // Its events are replaced below: an empty choice recorded only as an event (before pickedNone) moves onto the record.
+        ...(s.delegated && !s.pickedNone && s.events?.some((e) => e.text?.startsWith("delegate: chose nobody")) ? { pickedNone: true } : {}),
         carriedFrom: runId,
         // Its bytes are the source run's; any it moves again here, its own.
         traffic: null,
         proxyTraffic: null,
         meterId: undefined,
         costUsd: null,
+        // Its side-model spend too: kept, it counted against this run's budget for that agent (Codex FOL-668 r3).
+        sideCostUsd: undefined,
         computeSecs: null,
         startupSecs: null,
         // Ran there: its model calls are on that run, like its events.
@@ -1062,6 +1083,9 @@ export async function rerunFrom(
       continue;
     }
     if (s.item) continue; // an instance of a fan-out that will re-expand
+    // A delegate pick whose chooser runs again: the chooser picks afresh (Codex FOL-668 r3). A pick whose chooser is
+    // carried stays, and runs again as asked.
+    if (s.pickOf && rePickers.has(chooserOf(i))) continue;
     // An on-fail rescue in the reset range is not work of the flow: its step
     // is reset to pending and will be rescued afresh if it fails again. Copied,
     // it ran as an ordinary step (21 Oct 2026: blog-desk rerun
@@ -1108,6 +1132,23 @@ export async function rerunFrom(
       // What that run's store would not keep is that run's (FOL-496).
       outputsRefused: undefined,
       outputsRefusedCount: undefined,
+      // So are its attempt rows: recordAttempt sums them into the step's cost and compute, and copied they billed
+      // the source run's attempts again in this one (Codex, FOL-668 review, 3 Dec 2026).
+      tries: undefined,
+      attemptId: undefined,
+      // FOL-668: a reused answer, its evidence and why it was not kept were that run's.
+      reusedFrom: undefined,
+      reuseEvidence: undefined,
+      reuseSpoiled: undefined,
+      reuseTried: undefined,
+      pinnedRun: undefined,
+      // A chooser running again expands its new picks (its old ones were dropped above).
+      delegated: rePickers.has(i) ? undefined : s.delegated,
+      pickedNone: rePickers.has(i) ? undefined : s.pickedNone,
+      // Side-model spend and data were that run's too: inherited, side spend counted against this run's budget, and a
+      // no-data answer here would sit beside the old data (Codex FOL-668 r2).
+      sideCostUsd: undefined,
+      data: undefined,
       // FOL-162: a re-run of a conversation turn reads the conversation at
       // the first step it runs — from step 1 that is the step the task
       // reaches; from a later one, the history would otherwise reach no
@@ -1137,6 +1178,9 @@ export async function rerunFrom(
       // from a run that sent nothing, and the fresh steps must not be the
       // first to act on them for real.
       ...(source.test ? { test: true } : {}),
+      // FOL-668: "re-run from here" runs the steps it names: a reuse: step among them is not answered from a kept
+      // answer (it is still kept, for later runs).
+      fresh: true,
       // A snapshot run's re-run works on the same folder (Part B3).
       ...(source.snapshot ? { snapshot: { id: source.snapshot.id } } : {}),
       // A turn of a conversation is re-run as a turn of the same one (FOL-162):

@@ -409,6 +409,8 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // The shared agent goes with the project: a project made again under the name starts with none (FOL-550).
       await lock.query(`DELETE FROM shared_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      // Kept answers of reuse: steps (FOL-668) are the project's: a project made again starts with none.
+      await lock.query(`DELETE FROM step_reuse WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // Its code is no longer held for years: the snapshot ends now, and the sweep takes it (as any unused one).
       await lock.query(
         `UPDATE snapshots s SET expires_at = LEAST(s.expires_at, now()) FROM shared_agents a
@@ -429,6 +431,7 @@ export async function deleteTenantSessionMessages(tenant: string): Promise<void>
   await withClient(async (c) => {
     await c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_turns WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM step_reuse WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_agents WHERE tenant=$1`, [tenant]);
   });
 }

@@ -53,6 +53,8 @@ import {
   agentStartSh,
   aptSnapshotKey,
   SHARED_RUNTIMES,
+  stagePinned,
+  pinnedTreeChanged,
   type ContainerStepOutcome,
   type RunInContainerArgs,
   type StepLimits,
@@ -1072,7 +1074,7 @@ export function copyOutOfPod(
   packArgv: string[],
   dest: string,
   timeoutMs = 300_000,
-): Promise<{ status: number | null; out: string }> {
+): Promise<{ status: number | null; out: string; droppedLinks?: number }> {
   return new Promise((resolve) => {
     const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
     const sink = spawn(tarBin(), ["x", "--no-same-owner", "-C", dest], { stdio: ["pipe", "pipe", "pipe"] });
@@ -1090,8 +1092,8 @@ export function copyOutOfPod(
       streams.delete(src);
       streams.delete(sink);
       const status = srcStatus !== 0 ? srcStatus : sinkStatus;
-      if (status === 0) dropEscapingLinks(dest);
-      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : "") });
+      const droppedLinks = status === 0 ? dropEscapingLinks(dest) : 0;
+      resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : ""), ...(droppedLinks ? { droppedLinks } : {}) });
     };
     const timer = setTimeout(() => {
       srcErr += `\ncopy-out gave no answer in ${Math.round(timeoutMs / 1000)}s`;
@@ -1129,18 +1131,24 @@ export function copyOutOfPod(
 }
 
 /** kubectl cp's symlink rule: a link resolving outside the copy-back folder is not kept. */
-function dropEscapingLinks(root: string): void {
+/** Removes links that point outside `root`; returns how many (FOL-668: a pinned step that made one changed its tree). */
+function dropEscapingLinks(root: string): number {
   const base = path.resolve(root);
+  let dropped = 0;
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
         const target = path.resolve(dir, fs.readlinkSync(abs));
-        if (target !== base && !target.startsWith(base + path.sep)) fs.rmSync(abs, { force: true });
+        if (target !== base && !target.startsWith(base + path.sep)) {
+          fs.rmSync(abs, { force: true });
+          dropped++;
+        }
       } else if (entry.isDirectory()) walk(abs);
     }
   };
   walk(base);
+  return dropped;
 }
 
 /**
@@ -1868,7 +1876,9 @@ async function runStepInK8sOnce(
     // give every blob; otherwise the folder (stage-from-head.ts).
     // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
     const skipStaged = args.snapshot ? (rel: string) => isPlatformPath(rel) || sharedOutputsPath(rel) : isPlatformPath;
-    const fromHead = args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
+    // FOL-668: a reuse: step is given exactly the files its key was made from, and nothing else.
+    if (args.pinned) stagePinned(args.pinned, wsIn, libIn);
+    const fromHead = args.pinned ? true : args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
     if (!fromHead) {
       fs.cpSync(args.workspaceRoot, wsIn, {
         recursive: true,
@@ -1927,9 +1937,11 @@ async function runStepInK8sOnce(
     // unpackIntoPod. Outside wsIn: it is the job's, not the workspace's.
     fs.writeFileSync(path.join(jobIn, "mtimes.json"), JSON.stringify(mtimeManifest(wsIn)));
     baseline = wsIn;
-    if (args.galleryRoot && fs.existsSync(args.galleryRoot)) fs.cpSync(args.galleryRoot, libIn, { recursive: true });
-    if (fs.existsSync(args.libraryRoot)) fs.cpSync(args.libraryRoot, libIn, { recursive: true });
-    else fs.mkdirSync(libIn, { recursive: true });
+    if (!args.pinned) {
+      if (args.galleryRoot && fs.existsSync(args.galleryRoot)) fs.cpSync(args.galleryRoot, libIn, { recursive: true });
+      if (fs.existsSync(args.libraryRoot)) fs.cpSync(args.libraryRoot, libIn, { recursive: true });
+      else fs.mkdirSync(libIn, { recursive: true });
+    }
     fs.writeFileSync(path.join(jobIn, "input.json"), JSON.stringify(args.input, null, 2));
     // The account's key for its runtime: system: snapshots, for the pod's
     // root start-up alone: rootStartSh moves it out of the job folder, where
@@ -2576,7 +2588,13 @@ async function runStepInK8sOnce(
     let applied: string[] = [];
     const refused: RefusedPath[] = [];
     const kept: RefusedPath[] = [];
-    if (ownKey && back.status === 0) {
+    // FOL-668: a pinned step writes nothing back; a change (or a failed copy-out) only stops its answer being kept.
+    let pinnedChanged: boolean | undefined;
+    if (args.pinned) {
+      // A link copy-out removed (it pointed out of the tree) is a change the comparison can no longer see (Codex r3).
+      pinnedChanged = back.status !== 0 || !!back.droppedLinks || typeof baseline !== "string" || pinnedTreeChanged(baseline, wsOut);
+      if (pinnedChanged) args.emit("info", "reuse: the step changed its files or they could not be read back — nothing was applied, and its answer is not kept");
+    } else if (ownKey && back.status === 0) {
       // What the pod was handed is forgotten after the ack, below: a driver
       // that dies before it re-attaches with it, and keeps the outputs again
       // whole (not only the patch, as for a pod it knows nothing about).
@@ -2634,7 +2652,7 @@ async function runStepInK8sOnce(
     // A snapshot step whose patch was lost did not do its job, whatever the agent said.
     if (outputsLost) args.emit("error", outputsLost);
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
-    return { ...settledOutcome, timing, applied, ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
+    return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once

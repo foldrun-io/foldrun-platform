@@ -203,7 +203,7 @@ export async function usageBreakdowns(
         comp.netOutBytes += s.traffic.txBytes;
       }
       if (s.status !== "completed" && s.status !== "failed") continue;
-      if (s.carriedFrom) continue;
+      if (s.carriedFrom || s.reusedFrom) continue;
       const secs = s.computeSecs ?? 0;
       if (s.reserved && secs > 0) {
         comp.coreSecs += secs * s.reserved.cpus;

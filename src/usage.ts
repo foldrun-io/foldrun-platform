@@ -128,7 +128,7 @@ function addRun(b: UsageBucket, run: RunRecord, fallback: { cpus: number; memory
   b.runs += 1;
   for (const s of run.steps) {
     if (s.status !== "completed" && s.status !== "failed") continue;
-    if (s.carriedFrom) continue; // ran — and was counted — in another run
+    if (s.carriedFrom || s.reusedFrom) continue; // ran — and was counted — in another run (or a kept answer stood in, FOL-668)
     b.steps += 1;
     // Only tokens the platform bills: a step on the account's own key was
     // paid at its provider, and the page says "zero" for it (runMeter).
@@ -226,7 +226,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
       const seen = new Set<string>();
       for (const s of run.steps) {
         if (s.status !== "completed" && s.status !== "failed") continue;
-        if (s.carriedFrom) continue;
+        if (s.carriedFrom || s.reusedFrom) continue;
         const a = (byAgent[s.agent] ??= bucket());
         if (!seen.has(s.agent)) { a.runs += 1; seen.add(s.agent); }
         a.steps += 1;
