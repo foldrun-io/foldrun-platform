@@ -223,6 +223,10 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
  * of appearing to start from zero — which, for a ledger, would read as every
  * customer's balance being wrong.
  */
+/** Two stored draws say the same (jsonb need not keep member order). */
+const sameDraw = (a: LedgerEntry["draw"] | null | undefined, b: LedgerEntry["draw"] | null | undefined) =>
+  !a || !b ? !a === !b : microDb(a.plan) === microDb(b.plan) && microDb(a.bought) === microDb(b.bought);
+
 export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number; missing?: number }> {
   if (!orm() || fromFile.length === 0) return { inserted: 0 };
   // Pots are a database book's alone (the pot rule needs one): a file that
@@ -253,7 +257,7 @@ export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): P
       for (const e of fromFile) {
         const k = entryKey(e);
         const r = byKey.get(k);
-        const same = r && !used.has(k) && r.kind === e.kind && microDb(Number(r.usd)) === microDb(e.usd) && (r.runId ?? null) === (e.runId ?? null) && (r.bucket ?? null) === (e.bucket ?? null) && JSON.stringify(r.draw ?? null) === JSON.stringify(e.draw ?? null);
+        const same = r && !used.has(k) && r.kind === e.kind && microDb(Number(r.usd)) === microDb(e.usd) && (r.runId ?? null) === (e.runId ?? null) && (r.bucket ?? null) === (e.bucket ?? null) && sameDraw(r.draw as LedgerEntry["draw"] | null, e.draw);
         if (same) used.add(k);
         else missing += 1;
       }
