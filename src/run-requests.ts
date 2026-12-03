@@ -4,7 +4,7 @@
 // billed twice. The answer is the platform's own record, not a cache: with the
 // database, a run_requests row written BEFORE the run exists, under the
 // request's admission lock, naming the run id chosen for it; without one (a
-// self-hosted single machine), the run records themselves (run-lookup.ts).
+// self-hosted single machine), the run records themselves (run-lookup.ts) and the note core deleteRun leaves.
 //
 //   no row                 → a new start: reserve(), make the run, made()
 //   row, made, run there   → the same start again: answer with that run
@@ -26,8 +26,8 @@
 // before its record cannot be claimed by its recovery (claimed_run is set): the
 // recovery is refused 409 and nothing is made, as before FOL-482. A workspace
 // whose records are still files (its import pending) writes them unfenced.
-// File mode (no database) reads the run records, so a deleted run's id is
-// unused again there.
+// File mode (no database) reads the run records and the note of deleted
+// ones (30 days); past that a deleted run's id is unused again there.
 
 import type { PoolClient } from "pg";
 import { db, databaseEnabled } from "./db.ts";
@@ -36,7 +36,7 @@ import { requestLockName, runOfRequest } from "./run-lookup.ts";
 import { withAdmissionLock } from "./flow-admission.ts";
 import { heldFence } from "./records-pg.ts";
 import { StaleFence } from "./pg-sync.ts";
-import { readRun, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { readRun, deletedRequestRun, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { newRunId } from "../../foldrun-core/src/runner.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 
@@ -311,6 +311,9 @@ export async function startOnce(
         await linedUp(tenant, workspace, existing.id);
         return { replayed: existing };
       }
+      // Made once and deleted since: gone, never made again (FOL-729).
+      const deleted = deletedRequestRun(tenant, workspace, request);
+      if (deleted) return { gone: deleted };
       return { made: await create(newRunId()) };
     }
     let row = (await requestRow(tenant, workspace, request)) ?? (await adoptFilesRun(tenant, workspace, request));

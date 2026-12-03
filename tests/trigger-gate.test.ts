@@ -774,3 +774,41 @@ test("a triggers.json that could not be read keeps the burst for the next tick, 
     w.done();
   }
 });
+
+// Codex on FOL-686: on a file install the run records are the only answer to
+// "was this burst's run made?", so one a person deleted was made again.
+test("a file install never makes a burst's run again after it was made and deleted (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    await tickThatDiesAfterMake(t0 + 2 * 60_000);
+    const [made] = listRunSummaries("acme", "desk").filter((r) => r.flow === "orders");
+    assert.ok(made);
+    assert.equal(deleteRun("acme", "desk", made.id), true, "finished, then deleted by a person");
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["gone"]);
+    assert.equal(runsOf(f), 0, "not made a second time");
+    assert.deepEqual(await dueDebounced(t0 + 99 * 60_000), [], "let go");
+  } finally {
+    w.done();
+  }
+});
+
+test("a run the queue took back (undone) frees its request id on a file install (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    await tickThatDiesAfterMake(t0 + 2 * 60_000);
+    const [made] = listRunSummaries("acme", "desk").filter((r) => r.flow === "orders");
+    deleteRun("acme", "desk", made.id, { pruned: true, undone: true });
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["made"], "never started, so started now");
+    assert.equal(runsOf(f), 1);
+  } finally {
+    w.done();
+  }
+});
