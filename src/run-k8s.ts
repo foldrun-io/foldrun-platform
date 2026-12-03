@@ -995,7 +995,7 @@ function kcBytes(args: string[], timeoutMs: number, maxBytes: number): Promise<{
   });
 }
 
-export function kc(args: string[], input?: string, timeoutMs?: number): Promise<{ status: number | null; out: string }> {
+export function kc(args: string[], input?: string, timeoutMs?: number, opts: { stdoutOnly?: boolean } = {}): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -1006,7 +1006,8 @@ export function kc(args: string[], input?: string, timeoutMs?: number): Promise<
         }, timeoutMs)
       : null;
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
-    child.stderr.on("data", (c: Buffer) => (out += c.toString()));
+    // A log read counts lines as the stream does, stdout alone: a kubectl warning on stderr would shift them (Codex r1).
+    if (!opts.stdoutOnly) child.stderr.on("data", (c: Buffer) => (out += c.toString()));
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       resolve({ status: null, out: String(err) });
@@ -2337,21 +2338,24 @@ async function runStepInK8sOnce(
         if (detaching) return true;
         // Each line once, by its place in the log: the stream, a recovery re-read and the exit watcher's re-read
         // can each reach the same line (FOL-708).
-        if (index <= handled) return false;
-        handled = index;
+        // A line at or before the checkpoint is not applied again, except the terminal one: a driver that died
+        // after checkpointing the done line but before settling must still settle on it here (Codex r1).
+        const replay = index <= handled;
+        if (!replay) handled = index;
         // A start-up mark from the shim or the driver: on the record's
         // phases, never the step's output (and not its first output).
         const marked = parseDriverMark(raw);
         if (marked) {
-          if (!resuming) phases[marked.name] ??= Math.max(0, marked.at - begin);
+          if (!resuming && !replay) phases[marked.name] ??= Math.max(0, marked.at - begin);
           return false;
         }
         const parsed = parseDriverLine(raw, displayDeclared);
         // kubectl logs carries stderr too: lines that are not the protocol's
         // JSON. A crash's reason is read from the whole log (checkExited).
         if (!parsed) return false;
+        if (replay && parsed.e === "event") return false;
         firstOutputAt ??= Date.now();
-        args.checkpoint?.(name, index);
+        if (!replay) args.checkpoint?.(name, index);
         if (parsed.e === "event") {
           // The pairing fields and a person-in-the-loop event (operator.ts)
           // ride along, as they do on the container path.
@@ -2404,7 +2408,7 @@ async function runStepInK8sOnce(
       const recover = async (consumed: number) => {
         if (settled || detaching) return;
         let seen = consumed;
-        const full = await kc(["logs", name, "-n", ns]);
+        const full = await kc(["logs", name, "-n", ns], undefined, undefined, { stdoutOnly: true });
         if (settled) return;
         if (full.status === 0) {
           const lines = full.out.split("\n");
@@ -2486,7 +2490,7 @@ async function runStepInK8sOnce(
         if (settled || code.status !== 0 || !/^\d+/.test(code.out.trim())) return;
         exitSeenAt ??= Date.now();
         if (!now && Date.now() - exitSeenAt < exitGraceMs()) return;
-        const full = await kc(["logs", name, "-n", ns], undefined, 120_000);
+        const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
         if (settled) return;
         // The re-read failing (an API server blip) is not the driver saying
         // nothing: try again next tick. The stream's own recovery, the

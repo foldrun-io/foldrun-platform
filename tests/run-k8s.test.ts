@@ -762,7 +762,7 @@ esac
 // the pod log (the driver ended at once after the write), and the platform
 // marked a completed job failed. The driver now keeps the outcome in
 // /opt/runner/job/done.json as well; the host reads it when the line is cut.
-async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number }) {
+async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number }) {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-donefile-"));
   fs.writeFileSync(path.join(dir, "log"), opts.log);
@@ -800,7 +800,7 @@ esac
         events.push({ type, text, extra: extra as Record<string, unknown> | undefined });
         void (type === "error" ? errors.push(text) : type === "info" && infos.push(text));
       },
-      resume: { ref: "foldrun-run-held", consumed: 0 },
+      resume: { ref: "foldrun-run-held", consumed: opts.consumed ?? 0 },
     });
     return { out, errors, infos, events };
   } finally {
@@ -2102,4 +2102,15 @@ test("FOL-708: a done line found only in a re-read brings the lines the stream m
   const exit = events.findIndex((e) => e.extra?.exitCode === 0);
   assert.ok(start >= 0 && exit > start, JSON.stringify(events));
   assert.equal(events.filter((e) => e.text === "run: npm test").length, 1, "each line once");
+});
+
+test("FOL-708: a resume whose checkpoint already passed the done line still settles on it, and replays no event (Codex r1)", async () => {
+  const log = [
+    '{"e":"event","type":"info","text":"run: npm test","commandStarted":true}',
+    JSON.stringify({ e: "done", status: "completed", result: "ok", costUsd: 0 }),
+    "",
+  ].join("\n");
+  const { out, events, errors } = await exitWatchRun({ log, doneFile: null, consumed: 2 });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.equal(events.filter((e) => e.text === "run: npm test").length, 0, "an applied event is not applied again");
 });
