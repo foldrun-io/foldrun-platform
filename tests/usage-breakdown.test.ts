@@ -194,3 +194,36 @@ test("code_run's calls are compute: a code meter of the seconds charged and thei
   assert.ok(code.credits > 0);
   assert.match(code.note!, /1 call,/);
 });
+
+test("FOL-661: a step on model: [a, b] puts each attempt's tokens on the model that attempt ran on", async () => {
+  fs.mkdirSync(path.join(root, "beta/workspaces/desk/runs"), { recursive: true });
+  writeRun("beta", "desk", run("run-two", {
+    supply: "own", credential: "provider: anthropic (your key)", model: "claude-big", models: ["claude-small", "claude-big"], attempts: 2,
+    tokens: { input: 110, output: 22 },
+    tries: [
+      { n: 1, status: "failed", costUsd: 0.1, tokens: { input: 100, output: 20 }, computeSecs: 1, startedAt: TODAY, finishedAt: TODAY },
+      { n: 2, status: "completed", costUsd: 0.4, tokens: { input: 10, output: 2 }, computeSecs: 1, startedAt: TODAY, finishedAt: TODAY },
+    ],
+  }) as never);
+  const u = await accountUsage("beta");
+  const small = u.tokens.byModel.find((r) => r.model === "claude-small")!;
+  const big = u.tokens.byModel.find((r) => r.model === "claude-big")!;
+  assert.deepEqual([small.calls, small.inputTokens, small.outputTokens], [1, 100, 20]);
+  assert.deepEqual([big.calls, big.inputTokens, big.outputTokens], [1, 10, 2]);
+});
+
+test("FOL-661: each attempt's own supply decides where its tokens show; one through foldrun's door is not counted again", async () => {
+  fs.mkdirSync(path.join(root, "gamma/workspaces/desk/runs"), { recursive: true });
+  writeRun("gamma", "desk", run("run-mixed", {
+    supply: "foldrun", meteredAtDoor: true, credential: "provider: anthropic (your key)", model: "claude-big", models: ["claude-small", "claude-big"], attempts: 2,
+    tokens: { input: 110, output: 22 },
+    tries: [
+      { n: 1, status: "failed", supply: "own", costUsd: 0.1, tokens: { input: 100, output: 20 }, computeSecs: 1, startedAt: TODAY, finishedAt: TODAY },
+      { n: 2, status: "completed", supply: "foldrun", meteredAtDoor: true, costUsd: 0.4, tokens: { input: 10, output: 2 }, computeSecs: 1, startedAt: TODAY, finishedAt: TODAY },
+    ],
+  }) as never);
+  const u = await accountUsage("gamma");
+  const small = u.tokens.byModel.find((r) => r.model === "claude-small")!;
+  assert.deepEqual([small.supply, small.inputTokens], ["own", 100], "the own-key attempt is listed though the step ended on foldrun's door");
+  assert.equal(u.tokens.byModel.find((r) => r.model === "claude-big" && r.supply === "own"), undefined, "the door's attempt is not counted as own-key");
+});

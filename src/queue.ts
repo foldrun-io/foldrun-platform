@@ -1035,7 +1035,7 @@ export async function rerunFrom(
   const freshOptions = (f: NonNullable<ReturnType<typeof freshStep>>) => ({
     instruction: f.instruction,
     optional: f.optional ?? false,
-    model: f.model, effort: f.effort, approve: f.approve,
+    model: f.model, models: f.models, effort: f.effort, approve: f.approve,
     when: f.when, case: f.case, else: f.else,
     retry: f.retry, timeout: f.timeout, verify: f.verify,
     loop: f.loop, until: f.until,
