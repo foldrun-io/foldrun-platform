@@ -1054,7 +1054,7 @@ export async function rerunFrom(
   const rePickers = new Set(source.steps.flatMap((st, i) => (st.pickOf && chooserOf(i) >= idx ? [chooserOf(i)] : [])));
   // A chooser that picked nobody has no picks to drop: it chooses again too (its own event says so) (Codex r5).
   source.steps.forEach((st, i) => {
-    if (i >= idx && st.delegated && st.events?.some((e) => e.text?.startsWith("delegate: chose nobody"))) rePickers.add(i);
+    if (i >= idx && st.delegated && (st.pickedNone || st.events?.some((e) => e.text?.startsWith("delegate: chose nobody")))) rePickers.add(i);
   });
   const carriedJobs = new Set(source.steps.slice(0, idx).flatMap((st) => (st.delegations ?? []).map((d) => d.id)));
   for (let i = 0; i < source.steps.length; i++) {
@@ -1137,6 +1137,7 @@ export async function rerunFrom(
       pinnedRun: undefined,
       // A chooser running again expands its new picks (its old ones were dropped above).
       delegated: rePickers.has(i) ? undefined : s.delegated,
+      pickedNone: rePickers.has(i) ? undefined : s.pickedNone,
       // Side-model spend and data were that run's too: inherited, side spend counted against this run's budget, and a
       // no-data answer here would sit beside the old data (Codex FOL-668 r2).
       sideCostUsd: undefined,

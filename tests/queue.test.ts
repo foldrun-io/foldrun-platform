@@ -1220,4 +1220,9 @@ test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps
     writeRun("acme", "desk", none);
     const r3 = await rerunFrom("acme", "desk", "run-pk-none", { step: 3 });
     assert.equal(r3.steps[2]!.delegated, undefined);
+    // Carried once (its events replaced), the record still says it picked nobody.
+    const carriedNone = { ...source, id: "run-pk-c", steps: [source.steps[0], source.steps[1], { ...source.steps[2], events: [], pickedNone: true, carriedFrom: "run-x" }] } as unknown as RunRecord;
+    writeRun("acme", "desk", carriedNone);
+    const r4 = await rerunFrom("acme", "desk", "run-pk-c", { step: 3 });
+    assert.equal(r4.steps[2]!.delegated, undefined);
   }));
