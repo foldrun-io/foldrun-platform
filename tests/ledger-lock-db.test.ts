@@ -156,6 +156,15 @@ test("the backfill copies all of a file or none of it", opts, async () => {
   const r2 = await D.backfillLedger(t2, [{ t: at, kind: "topup", usd: 1, key: "bf:2", pots: { plan: 0, bought: 1 } }]);
   assert.equal(r2.inserted, 0);
   assert.ok(r2.missing);
+  // A line that clashes with a row already there rolls back the whole copy:
+  // the file's other lines are not spendable meanwhile.
+  const t4 = `bf4${Date.now()}`;
+  assert.ok(await D.appendDb(t4, { t: at, kind: "topup", usd: 10, key: "bf:A" }));
+  assert.deepEqual(await D.backfillLedger(t4, [{ t: at, kind: "topup", usd: 20, key: "bf:A" }, { t: at, kind: "topup", usd: 30, key: "bf:B" }]), { inserted: 0, missing: 1 });
+  assert.deepEqual((await L.readLedger(t4)).map((e) => e.key), ["bf:A"]);
+  // Two runs under one explicit key: only one can land, so nothing does.
+  const t5 = `bf5${Date.now()}`;
+  assert.deepEqual(await D.backfillLedger(t5, [{ t: at, kind: "run", usd: -5, runId: "r1", key: "K" }, { t: at, kind: "run", usd: -5, runId: "r2", key: "K" }]), { inserted: 0, missing: 1 });
   // A negative half-micro is stored and checked the same way.
   const t3 = `bf3${Date.now()}`;
   assert.deepEqual(await D.backfillLedger(t3, [{ t: at, kind: "adjustment", usd: -0.0000005, key: "bf:3" }]), { inserted: 1 });

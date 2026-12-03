@@ -62,11 +62,25 @@ function toEntry(r: Cols): LedgerEntry {
  * what makes importing the file history a no-op on every boot after the
  * first, instead of a second copy of every old line.
  */
-/** A dollar amount as numeric(…, 6) stores it: six places, halves away
- *  from zero. */
+/** A dollar amount as numeric(…, 6) stores it: the decimal the line is
+ *  sent as (the number's shortest form), rounded at six places, halves away
+ *  from zero, in decimal arithmetic so float noise cannot move a half. */
 export function microDb(n: number): number {
-  const r = Math.round(Number((Math.abs(n) * 1e6).toPrecision(15))) / 1e6;
-  return n < 0 ? -r : r || 0;
+  if (!Number.isFinite(n)) return n;
+  let s = Math.abs(n).toString();
+  if (s.includes("e")) {
+    const [m, e] = s.split("e");
+    const [i, f = ""] = m.split(".");
+    const digits = i + f;
+    const point = i.length + Number(e);
+    s = point <= 0 ? `0.${"0".repeat(-point)}${digits}` : point >= digits.length ? digits + "0".repeat(point - digits.length) : `${digits.slice(0, point)}.${digits.slice(point)}`;
+  }
+  const [ip, fp = ""] = s.split(".");
+  const f7 = (fp + "0000000").slice(0, 7);
+  let units = BigInt(ip + f7.slice(0, 6));
+  if (Number(f7[6]) >= 5) units += 1n;
+  const r = Number(units) / 1e6;
+  return n < 0 && r !== 0 ? -r : r;
 }
 
 export function entryKey(entry: LedgerEntry): string {
@@ -210,65 +224,47 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
  */
 export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number; missing?: number }> {
   if (!orm() || fromFile.length === 0) return { inserted: 0 };
-  // One transaction under the account's ledger lock (FOL-713): no live
-  // writer can put the first pot snapshot in between the check and the copy.
-  return tx(async (t) => {
-    await lockLedgerDb(tenant, t);
-    // Once the book carries pot snapshots, history is no longer copied in
-    // behind them: a line inserted now would sit after lines it predates,
-    // and the pots are worked out in write order from the newest snapshot.
-    // Lines the file has and the book does not are a gap for a person: the
-    // caller keeps the file (Codex on B2a, rounds 4 and 5).
-    const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
-    // What the book holds, by each line's once-only handle, with its amount:
-    // a file line counts as there only when a row under its handle says the
-    // same money (Codex on B2a, round 6: two keyless lines can share one).
-    // A run's charge is one row per run, whatever its key.
-    const held = async () => {
+  // Pots are a database book's alone (the pot rule needs one): a file that
+  // carries snapshots is not history this code wrote — a person looks.
+  if (fromFile.some((e) => e.pots)) {
+    console.error(`[foldrun] ledger backfill ${tenant}: the file carries pot snapshots — not copied, kept for reconciling`);
+    return { inserted: 0, missing: fromFile.length };
+  }
+  const gap = new Error("ledger backfill gap");
+  try {
+    // One transaction under the account's ledger lock (FOL-713): no live
+    // writer can put the first pot snapshot in between the check and the
+    // copy, and a copy with any line missing is rolled back whole.
+    return await tx(async (t) => {
+      await lockLedgerDb(tenant, t);
+      const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
+      const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+      // Once the book carries pot snapshots, history is no longer copied in
+      // behind them (the pots are worked out in write order from the newest
+      // snapshot): the file is only checked against the book.
+      if (!stamped) for (const e of fromFile) await appendDb(tenant, e, t, true);
+      // Every file line must be a row of its own: the same handle, the same
+      // money as numeric stores it, the same run (Codex on B2a, rounds 6–8).
       const rows = await t.select({ key: ledger.key, usd: ledger.usd, kind: ledger.kind, runId: ledger.runId }).from(ledger).where(eq(ledger.tenant, tenant));
-      return {
-        keys: new Map(rows.map((r) => [r.key, Number(r.usd)])),
-        runs: new Set(rows.filter((r) => r.kind === "run" && r.runId).map((r) => r.runId)),
-      };
-    };
-    // Several file lines under one handle are one row at most: every one
-    // past the first is missing, whatever its money (Codex, round 7).
-    const missingOf = (book: Awaited<ReturnType<typeof held>>) => {
-      const seen = new Set<string>();
-      return fromFile.filter((e) => {
-        if (e.kind === "run" && e.runId && book.runs.has(e.runId)) return false;
+      const byKey = new Map(rows.map((r) => [r.key, r]));
+      const used = new Set<string>();
+      let missing = 0;
+      for (const e of fromFile) {
         const k = entryKey(e);
-        if (seen.has(k)) return true;
-        seen.add(k);
-        return book.keys.get(k) !== microDb(e.usd);
-      }).length;
-    };
-    if (stamped) {
-      const missing = missingOf(await held());
-      if (missing) console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) not in a book that already carries pot snapshots — kept for reconciling`);
-      return { inserted: 0, ...(missing ? { missing } : {}) };
-    }
-    const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-    // The pots are a database book's alone (the pot rule needs one): a file
-    // that carries snapshots is not history this code wrote — a person looks.
-    if (fromFile.some((e) => e.pots)) {
-      console.error(`[foldrun] ledger backfill ${tenant}: the file carries pot snapshots — not copied, kept for reconciling`);
-      return { inserted: 0, missing: fromFile.length };
-    }
-    const handles = fromFile.map((e) => (e.kind === "run" && e.runId ? `run:${e.runId}` : entryKey(e)));
-    const gap = handles.length - new Set(handles).size;
-    if (gap) {
-      // Lines that cannot all land are not copied in part (Codex, round 7):
-      // nothing is written, the file stays.
-      console.error(`[foldrun] ledger backfill ${tenant}: ${gap} file line(s) share a handle with another — not copied, kept for reconciling`);
-      return { inserted: 0, missing: gap };
-    }
-    for (const e of fromFile) await appendDb(tenant, e, t, true);
-    const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-    // A line refused under a handle another line already holds, with other
-    // money, never landed: the file stays for a person.
-    const missing = missingOf(await held());
-    if (missing) console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) could not be copied (a handle held by other money) — kept for reconciling`);
-    return { inserted: Number(after) - Number(before), ...(missing ? { missing } : {}) };
-  });
+        const r = byKey.get(k);
+        if (!r || used.has(k) || microDb(Number(r.usd)) !== microDb(e.usd) || (e.kind === "run" && (r.kind !== "run" || r.runId !== (e.runId ?? null)))) missing += 1;
+        else used.add(k);
+      }
+      if (missing) {
+        console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) are not rows of the book — nothing copied, kept for reconciling`);
+        Object.assign(gap, { missing });
+        throw gap;
+      }
+      const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+      return { inserted: Number(after) - Number(before) };
+    });
+  } catch (err) {
+    if (err === gap) return { inserted: 0, missing: (gap as Error & { missing: number }).missing };
+    throw err;
+  }
 }
