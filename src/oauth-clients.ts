@@ -11,6 +11,7 @@ import { mcpResourceProblem } from "../../foldrun-core/src/oauth-mcp.ts";
 import path from "node:path";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
+import { whileAccountLive } from "./retired-names.ts";
 import { keyedStore } from "./keyed-store.ts";
 import { oauthClients } from "./schema.ts";
 import type { OAuthProviderConfig } from "./oauth-connect.ts";
@@ -158,6 +159,13 @@ export async function saveOAuthClient(
     } : {}),
     createdAt: new Date().toISOString(),
   };
+  // Without a database, only while the account is there (FOL-574, Codex): a registration that answered after
+  // its account was deleted does not make the account's folder again with the app's secret in it.
+  await whileAccountLive(tenant, () => writeClient(tenant, name, record, config, opts));
+  return publicJwk ? { publicJwk } : {};
+}
+
+async function writeClient(tenant: string, name: string, record: OAuthClientRecord, config: OAuthProviderConfig, opts: { only?: "resource" | "identity" }): Promise<void> {
   if (opts.only) {
     const fits = (current: OAuthClientRecord) =>
       (current.resource ?? "") === (config.resource ?? "") &&
@@ -188,7 +196,6 @@ export async function saveOAuthClient(
   } else {
     await store.put(tenant, name, record);
   }
-  return publicJwk ? { publicJwk } : {};
 }
 
 /** A saved app by this name stands for something else (409). */

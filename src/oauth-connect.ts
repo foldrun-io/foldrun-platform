@@ -100,6 +100,7 @@ function certOf(config: OAuthProviderConfig) {
 
 export { RESERVED_PARAMS, clientConfigProblem } from "./oauth-params.ts";
 import { RESERVED_PARAMS, clientConfigProblem } from "./oauth-params.ts";
+import { whileAccountLive } from "./retired-names.ts";
 
 // Presets live in core so the CLI's `foldrun connect` and this callback read
 // one list; re-exported here for the routes that already import it from us.
@@ -171,8 +172,11 @@ async function park(nonce: string, tenant: string, payload: Record<string, unkno
     await putOAuthPendingDb(nonce, tenant, payload, new Date(createdAt + TTL_MS));
     return;
   }
-  writeParked(nonce, payload);
+  // Without a database, under the lock the account delete holds (FOL-574): a connection started before its
+  // account was deleted (a device flow waits on the provider first) finds the account gone and is refused.
+  await whileAccountLive(tenant, () => writeParked(nonce, payload));
 }
+
 
 /** Park a record only if none has its id: false when one already does. */
 async function parkOnce(nonce: string, tenant: string, payload: Record<string, unknown>, createdAt: number): Promise<boolean> {
@@ -525,41 +529,47 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   }
   // What this replaces, read before the write: its tokens are revoked once
   // the new grant is stored, so a reconnect leaves no live grant behind.
-  const before = oauthBefore(pending.tenant, pending.name, pending.workspace);
+  // Read inside the same hold as the write below (Codex): two callbacks for one secret must not both read
+  // the same grant across a wait for the lock, or the one stored first is never revoked.
+  let before!: ReturnType<typeof oauthBefore>;
 
   if (payload.refresh_token) {
-    setOAuth2Secret(
-      pending.tenant,
-      pending.name,
-      {
-        token_url: pending.config.token_url,
-        client_id: pending.config.client_id,
-        ...(pending.config.client_secret ? { client_secret: pending.config.client_secret } : {}),
-        refresh_token: payload.refresh_token,
-        ...(pending.config.token_auth ? { token_auth: pending.config.token_auth } : {}),
-        ...(pending.config.revocation_url ? { revocation_url: pending.config.revocation_url } : {}),
-        ...(pending.config.client_assertion_key ? {
-          client_assertion_key: pending.config.client_assertion_key,
-          ...(pending.config.client_assertion_kid ? { client_assertion_kid: pending.config.client_assertion_kid } : {}),
-          ...(pending.config.client_assertion_alg ? { client_assertion_alg: pending.config.client_assertion_alg } : {}),
-          ...(pending.config.client_assertion_cert ? { client_assertion_cert: pending.config.client_assertion_cert } : {}),
-        } : {}),
-        ...(dpopKey ? { dpop_key: dpopKey } : {}),
-        ...(pending.config.tls_client_cert && pending.config.tls_client_key ? {
-          tls_client_cert: pending.config.tls_client_cert,
-          tls_client_key: pending.config.tls_client_key,
-          ...(pending.config.tls_client_passphrase ? { tls_client_passphrase: pending.config.tls_client_passphrase } : {}),
-        } : {}),
-        ...(Object.keys(payload.fields).length ? { fields: payload.fields } : {}),
-        // Every refresh asks for the same resource (RFC 8707 §2.2).
-        ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
-      },
-      pending.workspace,
-      resourceSites(pending.config),
-    );
-    // Keep the client beside the secret, so the next reconnect is one click.
-    await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
-      refreshExpiresIn: payload.refresh_token_expires_in,
+    // The secret and the app beside it in one hold (Codex): a delete lands before both or after both.
+    await whileAccountLive(pending.tenant, async () => {
+      before = oauthBefore(pending.tenant, pending.name, pending.workspace);
+      setOAuth2Secret(
+        pending.tenant,
+        pending.name,
+        {
+          token_url: pending.config.token_url,
+          client_id: pending.config.client_id,
+          ...(pending.config.client_secret ? { client_secret: pending.config.client_secret } : {}),
+          refresh_token: payload.refresh_token,
+          ...(pending.config.token_auth ? { token_auth: pending.config.token_auth } : {}),
+          ...(pending.config.revocation_url ? { revocation_url: pending.config.revocation_url } : {}),
+          ...(pending.config.client_assertion_key ? {
+            client_assertion_key: pending.config.client_assertion_key,
+            ...(pending.config.client_assertion_kid ? { client_assertion_kid: pending.config.client_assertion_kid } : {}),
+            ...(pending.config.client_assertion_alg ? { client_assertion_alg: pending.config.client_assertion_alg } : {}),
+            ...(pending.config.client_assertion_cert ? { client_assertion_cert: pending.config.client_assertion_cert } : {}),
+          } : {}),
+          ...(dpopKey ? { dpop_key: dpopKey } : {}),
+          ...(pending.config.tls_client_cert && pending.config.tls_client_key ? {
+            tls_client_cert: pending.config.tls_client_cert,
+            tls_client_key: pending.config.tls_client_key,
+            ...(pending.config.tls_client_passphrase ? { tls_client_passphrase: pending.config.tls_client_passphrase } : {}),
+          } : {}),
+          ...(Object.keys(payload.fields).length ? { fields: payload.fields } : {}),
+          // Every refresh asks for the same resource (RFC 8707 §2.2).
+          ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
+        },
+        pending.workspace,
+        resourceSites(pending.config),
+      );
+      // Keep the client beside the secret, so the next reconnect is one click.
+      await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
+        refreshExpiresIn: payload.refresh_token_expires_in,
+      });
     });
     const revoked = await revokeReplaced(pending.tenant, pending.name, pending.workspace, before, pending.config);
     return { tenant: pending.tenant, name: pending.name, workspace: pending.workspace, stored: "oauth2", ...(revoked ? { revoked } : {}) };
@@ -573,9 +583,12 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   if (isRecipeValue(payload.access_token!)) {
     throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
   }
-  setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, resourceSites(pending.config));
-  // Which app made it, and at what scopes: Reconnect needs both.
-  await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
+  await whileAccountLive(pending.tenant, async () => {
+    before = oauthBefore(pending.tenant, pending.name, pending.workspace);
+    setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, resourceSites(pending.config));
+    // Which app made it, and at what scopes: Reconnect needs both.
+    await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
+  });
   const revoked = await revokeReplaced(pending.tenant, pending.name, pending.workspace, before, pending.config);
   return { tenant: pending.tenant, name: pending.name, workspace: pending.workspace, stored: "static", ...(revoked ? { revoked } : {}) };
 }

@@ -5,14 +5,14 @@
 // Both files were read whole, changed and written whole, with no lock, from
 // request handlers and from the refresh hook that runs on every OAuth call;
 // two changes at once kept one. Here a change to one record is atomic: a
-// transaction on its locked row, or, without a database, a per-account chain
-// and a tmp-then-rename write.
+// transaction on its locked row, or, without a database, the install's
+// people-files lock (data-lock.ts) and a tmp-then-rename write.
 
 import fs from "node:fs";
-import path from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
 import type { KeyedRecordsTable } from "./schema.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
 
 export interface KeyedStore<R> {
   all(tenant: string): Promise<Record<string, R>>;
@@ -35,19 +35,10 @@ function fileStore<R>(fileOf: (tenant: string) => string): KeyedStore<R> {
       return {};
     }
   };
-  const write = (tenant: string, all: Record<string, R>) => {
-    const file = fileOf(tenant);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  };
-  const locks = new Map<string, Promise<unknown>>();
-  const locked = <T>(tenant: string, fn: () => T): Promise<T> => {
-    const run = (locks.get(tenant) ?? Promise.resolve()).then(fn);
-    locks.set(tenant, run.catch(() => undefined));
-    return run;
-  };
+  const write = (tenant: string, all: Record<string, R>) => writeFileWhole(fileOf(tenant), JSON.stringify(all, null, 2));
+  // One lock for every process on the data folder (FOL-574), not a chain per account in this one: the
+  // account delete removes an account's OAuth codes from the install's file from a process of its own.
+  const locked = <T>(_tenant: string, fn: () => T): Promise<T> => withDataLock(fn);
   return {
     async all(tenant) {
       return read(tenant);

@@ -15,11 +15,11 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { and, eq, gt, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, orm, type Db } from "./db.ts";
 import { invites, type InviteDbRow } from "./schema.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
 
 export interface InviteRow {
   id: string;
@@ -216,13 +216,9 @@ export function readInvitesFile(): InviteRow[] {
 }
 
 /** Whole-file write: a temp file beside it, renamed over, 0600 — a reader
- *  sees the old list or the new one, never half of either. */
+ *  sees the old list or the new one, never half of either. Only under withDataLock (FOL-574). */
 export function writeInvitesFile(rows: InviteRow[]): void {
-  const file = invitesFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(rows, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  writeFileWhole(invitesFile(), JSON.stringify(rows, null, 2));
 }
 
 // ------------------------------------------------------------------ account deletion
@@ -235,8 +231,11 @@ export async function deleteTenantInvites(tenant: string): Promise<number> {
     if (!q) return 0;
     return (await q.delete(invites).where(eq(invites.tenant, tenant)).returning({ id: invites.id })).length;
   }
-  const rows = readInvitesFile();
-  const kept = rows.filter((r) => r.tenant !== tenant);
-  if (kept.length !== rows.length) writeInvitesFile(kept);
-  return rows.length - kept.length;
+  // Under the people-files lock (FOL-574): the delete runs in a process of its own, beside the web server's writes.
+  return withDataLock(() => {
+    const rows = readInvitesFile();
+    const kept = rows.filter((r) => r.tenant !== tenant);
+    if (kept.length !== rows.length) writeInvitesFile(kept);
+    return rows.length - kept.length;
+  });
 }
