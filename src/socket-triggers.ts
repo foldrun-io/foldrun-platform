@@ -700,7 +700,52 @@ export function maskJson(text: string, mask: ((t: string) => string) & { none?: 
       }
     }
   }
-  return changed ? JSON.stringify(root.v) : text;
+  return changed ? jsonText(root.v) : text;
+}
+
+/** JSON.stringify for a parsed JSON value, without recursion: Node 22's
+ *  JSON.stringify recurses and threw "Maximum call stack size exceeded" on a
+ *  message 20,000 arrays deep (Linux CI, FOL-686); a message from an outside
+ *  socket must never crash masking. Same text as JSON.stringify gives for
+ *  what JSON.parse returns (same key order, same number and string forms). */
+export function jsonText(value: unknown): string {
+  type Frame = { a: unknown[]; i: number } | { o: Record<string, unknown>; keys: string[]; i: number };
+  const out: string[] = [];
+  const stack: Frame[] = [];
+  const put = (v: unknown) => {
+    if (v === null || typeof v !== "object") out.push(JSON.stringify(v) ?? "null");
+    else if (Array.isArray(v)) {
+      out.push("[");
+      stack.push({ a: v, i: 0 });
+    } else {
+      out.push("{");
+      stack.push({ o: v as Record<string, unknown>, keys: Object.keys(v), i: 0 });
+    }
+  };
+  put(value);
+  while (stack.length) {
+    const f = stack[stack.length - 1]!;
+    if ("a" in f) {
+      if (f.i >= f.a.length) {
+        out.push("]");
+        stack.pop();
+        continue;
+      }
+      if (f.i > 0) out.push(",");
+      put(f.a[f.i++]);
+    } else {
+      if (f.i >= f.keys.length) {
+        out.push("}");
+        stack.pop();
+        continue;
+      }
+      if (f.i > 0) out.push(",");
+      const k = f.keys[f.i++]!;
+      out.push(JSON.stringify(k), ":");
+      put(f.o[k]);
+    }
+  }
+  return out.join("");
 }
 
 /** The url: with query: added, each value filled, then encoded once. */
