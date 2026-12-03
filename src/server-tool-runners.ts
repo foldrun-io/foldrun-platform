@@ -26,7 +26,9 @@ import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
 import { readDocs } from "./docs-read.ts";
-import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, ratePerMinute, withExtractSlot, type ExtractResult } from "./extract.ts";
+import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
+import type { CallWho } from "./model-gateway.ts";
+import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { MediaReadFailed, MediaReadRefused, MediaReadTooLarge, MEDIA_READ_RAW_MAX, MEDIA_READ_TEXT_MAX, readsViaWorker, readViaWorker, type ReadOutcome } from "./media-reads.ts";
 import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
@@ -372,8 +374,10 @@ export interface ExtractDeps {
   viaWorker?: () => boolean;
   rate?: (key: string, limit: number, windowSec: number) => Promise<{ allowed: boolean }>;
   slot?: <T>(tenant: string, actor: string, fn: () => Promise<T>) => Promise<T>;
-  extract?: (tenant: string, bytes: Buffer, opts: { name: string; lang: string; ocr: "auto" | "always" | "never"; signal: AbortSignal }) => Promise<ExtractResult>;
-  workerRead?: (tenant: string, bytes: Buffer, opts: { name: string; signal: AbortSignal; actor: string; deadlineMs: number; lang: string; ocr: string; onQueued: (settled: Promise<void>) => void }) => Promise<ReadOutcome>;
+  extract?: (tenant: string, bytes: Buffer, opts: { name: string; lang: string; ocr: "auto" | "always" | "never"; signal: AbortSignal; charge: ExtractCharge }) => Promise<ExtractResult>;
+  workerRead?: (tenant: string, bytes: Buffer, opts: { name: string; signal: AbortSignal; actor: string; deadlineMs: number; lang: string; ocr: string; onQueued: (settled: Promise<void>) => void; charge?: { who: CallWho; provider: SupplyProviderName } }) => Promise<ReadOutcome>;
+  /** In place of extractPriced(): extraction is charged on this install. */
+  priced?: () => boolean;
   timeoutMs?: number;
   /** In place of extractInflightMaxBytes(). */
   inflightMaxBytes?: number;
@@ -399,9 +403,12 @@ export async function extractUrl(
   tenant: string,
   actor: string,
   input: ExtractToolInput,
-  opts: { allow: (url: string) => boolean; signal?: AbortSignal },
+  opts: { allow: (url: string) => boolean; signal?: AbortSignal; payer?: { who: CallWho; provider: SupplyProviderName } | null },
   deps: ExtractDeps = {},
 ): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }> {
+  // FOL-569: where extraction is charged, a call with nobody to charge is refused before anything is fetched,
+  // never read free (as code_run).
+  if (!opts.payer && (deps.priced ?? extractPriced)()) return { error: "unavailable" };
   const here = (deps.configured ?? extractConfiguredFor)(tenant);
   const viaWorker = !here && (deps.viaWorker ?? readsViaWorker)();
   if (!here && !viaWorker) return { error: "unavailable" };
@@ -424,7 +431,7 @@ async function reserved(
   tenant: string,
   actor: string,
   input: ExtractToolInput,
-  opts: { allow: (url: string) => boolean; signal?: AbortSignal },
+  opts: { allow: (url: string) => boolean; signal?: AbortSignal; payer?: { who: CallWho; provider: SupplyProviderName } | null },
   deps: ExtractDeps,
   here: boolean,
   maxBytes: number,
@@ -462,7 +469,8 @@ async function reserved(
     const slot = deps.slot ?? ((t, a, fn) => withExtractSlot(t, a, fn));
     const read = deps.extract ?? ((t, b, o) => extractFile(t, b, o));
     try {
-      const r = await slot(tenant, actor, () => read(tenant, bytes, { name, lang: input.lang, ocr: input.ocr, signal }));
+      const charge: ExtractCharge = opts.payer ? { who: opts.payer.who, provider: opts.payer.provider } : { free: "extraction is not charged on this install" };
+      const r = await slot(tenant, actor, () => read(tenant, bytes, { name, lang: input.lang, ocr: input.ocr, signal, charge }));
       return {
         result: { url, kind: r.kind, format: r.format, text: r.text, ...(r.pages !== undefined ? { pages: r.pages } : {}), ...(r.seconds !== undefined ? { seconds: r.seconds } : {}), truncated: r.truncated, ...(r.warnings.length ? { warnings: r.warnings } : {}) },
         via: "foldrun-extract",
@@ -473,7 +481,8 @@ async function reserved(
   }
   const workerRead = deps.workerRead ?? ((t, b, o) => readViaWorker(t, b, o));
   try {
-    const r = await workerRead(tenant, bytes, { name, signal, actor, deadlineMs: timeoutMs, lang: input.lang, ocr: input.ocr, onQueued });
+    // The payer travels in the row: the worker holds and charges the read where the parser is (FOL-569).
+    const r = await workerRead(tenant, bytes, { name, signal, actor, deadlineMs: timeoutMs, lang: input.lang, ocr: input.ocr, onQueued, ...(opts.payer ? { charge: opts.payer } : {}) });
     // The worker keeps a little over 200 KB of a file's text: at that, it was cut.
     const cut = Buffer.byteLength(r.text, "utf8") >= MEDIA_READ_TEXT_MAX - 64;
     const cutNote = cut ? ["the text was cut at 200 KB"] : [];
@@ -529,8 +538,7 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     async fetchPage(url, opts) {
       return directFetch(url, opts);
     },
-    // Not charged: /v1/extract is not either (the console's extract prices
-    // are charged: false); priced the day /v1/extract is.
+    // Charged on the round's payer (ctx.payer, from gateway-door.ts pricedRunners), inside the extraction (FOL-569).
     async extract(input, ctx) {
       return extractUrl(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },

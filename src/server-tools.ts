@@ -158,7 +158,7 @@ export interface ToolRunners {
   /** foldrun_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
-  extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }>;
+  extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }>;
   /** docs_read (FOL-303): a library's docs from Context7, the text at most
    *  `maxChars`. Absent: refused as unavailable. */
   docs?(input: DocsToolInput, ctx: { maxChars: number; signal?: AbortSignal }): Promise<{ result: DocsToolResult; via: string } | DocsRefusal>;

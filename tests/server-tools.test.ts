@@ -18,6 +18,8 @@ delete process.env.FOLDRUN_DATABASE_URL;
 
 const st = await import("../src/server-tools.ts");
 const runnersMod = await import("../src/server-tool-runners.ts");
+// Read as an install that does not charge extraction (FOL-569's charging: tests/extract-charge.test.ts), in either edition.
+(await import("../src/extract.ts")).setExtractPricesForTests(() => null);
 
 type Json = Record<string, unknown>;
 const SEARCH = { type: "web_search_20250305", name: "web_search" };

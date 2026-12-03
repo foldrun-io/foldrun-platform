@@ -170,11 +170,20 @@ export interface PricingCatalogue {
   contact: { label: string };
   meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "network_in" | "network_out"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
-   *  unit; `charged: false` is listed but not charged yet (extract);
-   *  a failed call is free. Absent from an older build. */
-  tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; /** What a person calls it, from core's tool-titles table (FOL-608); `tool` stays the key. Absent from an older build. */ title?: string; unit: string; usd: number; minimum?: string; charged?: false }[];
+   *  unit; a failed call is free. `forSale: false`: the operator has not
+   *  set this unit's price, so it is not sold (extract, FOL-569; `usd` is 0
+   *  there). `charged: false` was extract's before it was metered
+   *  (FOL-569); no build since writes it. Absent from an older build. */
+  tools?: { tool: "web_search" | "web_fetch" | "web_browse" | "extract" | "docs"; /** What a person calls it, from core's tool-titles table (FOL-608); `tool` stays the key. Absent from an older build. */ title?: string; unit: string; usd: number; minimum?: string; /** @deprecated extract before FOL-569; never written now. */ charged?: false; forSale?: false }[];
   example: { name: string; vcpu: number; memGiB: number; creditsPerHour: number };
   models: { margin: number; providers: string[]; soon: string[]; prices: CustomerModelPrice[] };
+}
+
+/** extract's prices (FOL-569), USD per unit; null: not set in the console, not for sale. */
+export interface ExtractPrices {
+  pageUsd: number | null;
+  scannedPageUsd: number | null;
+  mediaMinuteUsd: number | null;
 }
 
 export interface OperatorPlan {
@@ -496,6 +505,13 @@ export interface Billing {
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
   toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
+  /** extract (FOL-569): USD per page read, per scanned page (read by OCR)
+   *  and per minute of audio or video, the console's
+   *  pricing.tool_extract_page / _scanned_page / _media_minute. A unit the
+   *  operator has not set is null, and a file that needs it is not for sale
+   *  (no price in code, owner LOCK 27 Nov 2026). Absent (an install without
+   *  billing): extraction is not recorded or charged. */
+  extractPrices?(): ExtractPrices;
   /** trigger: websocket (FOL-686): USD per connection-hour a held connection
    *  costs the account, the console's pricing.trigger_socket_hour; null while
    *  the operator has not set it — then the trigger is not for sale and no

@@ -47,6 +47,9 @@ before(async () => {
 
 const t = await import("../src/transcribe.ts");
 const x = await import("../src/extract.ts");
+
+/** FOL-569: every extraction says who pays; these read free. */
+const extractFree = (tenant: string, bytes: Buffer, o: Omit<Parameters<typeof x.extractFile>[2], "charge"> = {}) => x.extractFile(tenant, bytes, { ...o, charge: { free: "test" } });
 const tp = await import("../src/tool-pod.ts");
 
 const GEN = `http://foldrun-stt-gen-${ACME}.foldrun-runs.svc.cluster.local:8080`;
@@ -172,7 +175,7 @@ test("a file's speech: the parser cuts it on the account's parser pod, Whisper i
     const body = { kind: "audio", format: "wav", text: "", engine: "ffmpeg", needs_speech: true, seconds: 3, truncated: false, warnings: [] };
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
-  const r = await x.extractFile(ACME, Buffer.from(`talk-${crypto.randomBytes(8).toString("hex")}`), { name: "note.wav" });
+  const r = await extractFree(ACME, Buffer.from(`talk-${crypto.randomBytes(8).toString("hex")}`), { name: "note.wav" });
   assert.match(r.text, /hello/);
   assert.ok(parserHosts.every((h) => h === `foldrun-extract-${ACME}.foldrun-runs.svc.cluster.local:8090`));
   assert.ok(asked.includes(GEN), "the account's Whisper pod");

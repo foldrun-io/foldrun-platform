@@ -19,6 +19,8 @@ process.env.FOLDRUN_EXTRACT_URL = "http://extract:8090";
 
 const { egressHooks, parseTextDoorPath, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
 const x = await import("../src/extract.ts");
+// Read as an install that does not charge extraction (FOL-569's charging: tests/extract-charge.test.ts), in either edition.
+x.setExtractPricesForTests(() => null);
 const { buildTextTools } = await import("../../foldrun-core/src/text-tool.ts");
 
 const T = "t".repeat(24);
@@ -276,5 +278,44 @@ test("a caller that stalls mid-upload is cut off at the upload deadline (408), a
   } finally {
     if (prev === undefined) delete process.env.FOLDRUN_EXTRACT_DOOR_UPLOAD_SECONDS;
     else process.env.FOLDRUN_EXTRACT_DOOR_UPLOAD_SECONDS = prev;
+  }
+});
+
+test("FOL-569: a step's file is charged to its run — the parser's bound held, settled at what it read — and a refusal of the meter comes back with its status", async () => {
+  x.setExtractPricesForTests(() => ({ pageUsd: 0.001, scannedPageUsd: 0.003, mediaMinuteUsd: 0.006 }));
+  const holds: { who: unknown; usd: number; settled: number[] }[] = [];
+  let refuse = false;
+  x.setExtractHoldForTests(async (who, _provider, usd) => {
+    if (refuse) return { ok: false, message: "out of credit" };
+    const h = { who, usd, settled: [] as number[] };
+    holds.push(h);
+    return { ok: true, holdId: "h", touch: async () => {}, settle: async (n) => void h.settled.push(n) };
+  });
+  const routes: string[] = [];
+  x.setExtractFetchForTests(async (input) => {
+    const url = new URL(String(input));
+    routes.push(url.pathname);
+    if (url.pathname === "/probe") return Response.json({ kind: "image", bound: { pages: 1, scanned_pages: 1, seconds: 0 } });
+    return Response.json({ kind: "image", format: "png", text: "hello", engine: "tesseract", ocr_pages: [1], needs_speech: false, truncated: false, warnings: [], billed: { pages: 1, scanned_pages: 1, seconds: 0 } });
+  });
+  try {
+    await withProxy(async (base) => {
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-paid", step: 2, grant: { secrets: {}, payer: "u-1" }, text: true }))!;
+      const ok = await post(base, token(lease.url), file("paid"));
+      assert.equal(ok.status, 200);
+      assert.deepEqual(routes, ["/probe", "/extract"]);
+      assert.deepEqual(holds[0]!.who, { tenant: "acme", kind: "run", runId: "run-paid", step: 2, payer: "u-1" });
+      assert.equal(holds[0]!.usd, 0.003);
+      assert.deepEqual(holds[0]!.settled, [0.003]);
+      assert.equal(((await ok.json()) as { charge: { usd: number } }).charge.usd, 0.003);
+      refuse = true;
+      const no = await post(base, token(lease.url), file("refused"));
+      assert.equal(no.status, 402);
+      assert.match(((await no.json()) as { error: string }).error, /out of credit/);
+      await lease.release();
+    });
+  } finally {
+    x.setExtractPricesForTests(() => null);
+    x.setExtractHoldForTests(null);
   }
 });

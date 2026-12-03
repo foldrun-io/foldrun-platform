@@ -2106,6 +2106,9 @@ export const mediaReads = pgTable(
     seconds: doublePrecision("seconds"),
     truncated: boolean("truncated"),
     warnings: jsonb("warnings"),
+    // FOL-569: who pays for a foldrun_extract read where extraction is charged ({who, provider}, the meter's
+    // CallWho); such a row waits as `queued_paid`, for a worker that holds and charges it. Null: read free.
+    charge: jsonb("charge"),
   },
   (t) => [index("media_reads_state_idx").on(t.state, t.createdAt), index("media_reads_tenant_idx").on(t.tenant, t.state)],
 );

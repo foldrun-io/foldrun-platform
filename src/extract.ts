@@ -28,10 +28,17 @@
 // moved on while it runs; a `running` row past its lease belongs to a
 // process that stopped, and is failed when it is next read (reapStale).
 //
-// Not metered yet: the owner sets the prices (per image/page, per audio or
-// video minute). TODO(billing): charge through billing() once the price list
-// in foldrun-admin has the extraction meters — reserve before the parser is
-// asked, settle once per artifact (a cached hit is not charged again).
+// Charged (FOL-569; owner LOCK 3 Dec 2026): per page read, per scanned page
+// (read by OCR) and per minute of audio or video, at the console's prices
+// (billing().extractPrices, pricing.tool_extract_*), from the plan's credit,
+// then the wallet. Only what the parser reports is charged, never a guess:
+// before the work it is asked for the most this file can come to (/probe
+// `bound`), that is held (model-gateway.ts holdExtractCall), and once the
+// text is made the hold is settled at what /extract says it read (`billed`).
+// A failure is free, and so is a cached hit (the parser is not asked). A
+// unit the console has no price for is not for sale: such a file is refused
+// (503 not_priced) before any work. Every caller says who pays, or that the
+// read is free and why (ExtractCharge): the type makes each one decide.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -45,6 +52,9 @@ import { extractArtifacts, extractJobs } from "./schema.ts";
 import { rateLimit } from "./cache.ts";
 import { SEGMENT_TIMEOUT_MS, speechConfiguredFor, TranscribeError, transcribeWav } from "./transcribe.ts";
 import { onDemandFor, TOOL_CHANNEL, ToolStartError, toolsOnDemand, waitForTool } from "./tool-pod.ts";
+import { billing, type ExtractPrices } from "./billing.ts";
+import type { CallWho, ExtractHold } from "./model-gateway.ts";
+import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 
 // ---------------------------------------------------------------- types
 
@@ -71,6 +81,20 @@ export interface ExtractOptions {
   maxSpeechSeconds?: number;
 }
 
+/** Who pays for one extraction (FOL-569): the payer as the meter takes it
+ *  (a run's step, a key's job, the account), or `free` with the reason it is
+ *  not charged. Required of every caller of extractFile. */
+export type ExtractCharge = { who: CallWho; provider?: SupplyProviderName } | { free: string };
+
+/** What one extraction read, as the parser counted it (FOL-569). */
+export interface ExtractCounts {
+  pages: number;
+  /** Of `pages`, those read by OCR. */
+  scannedPages: number;
+  /** The length of a recording or video read. */
+  seconds: number;
+}
+
 export interface ExtractResult {
   sha256: string;
   kind: ExtractKind;
@@ -90,6 +114,10 @@ export interface ExtractResult {
   /** True when this account had already extracted this file with these options. */
   cached: boolean;
   ms: number;
+  /** What this call was charged (FOL-569): the parser's counts and the USD
+   *  at the console's prices. Absent: nothing was charged (a cached hit, an
+   *  install without billing, a read that is free). */
+  charge?: ExtractCounts & { usd: number };
 }
 
 /** A refusal or a failure, with the HTTP status and a code a program can branch on. */
@@ -265,6 +293,8 @@ interface ParserOut {
   needsSpeech: boolean;
   truncated: boolean;
   warnings: string[];
+  /** What the parser says it read, to be charged (FOL-569); absent from a parser older than that. */
+  billed?: ExtractCounts;
 }
 
 const clean = (s: string, max: number) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").slice(0, max);
@@ -292,6 +322,8 @@ export function checkParserOut(j: unknown): ParserOut {
   const seconds = finite(o.seconds, 7 * 24 * 3600);
   const confidence = finite(o.confidence, 100);
   const ocrPages = Array.isArray(o.ocr_pages) ? o.ocr_pages.filter((p): p is number => Number.isInteger(p) && (p as number) > 0 && (p as number) <= 1_000_000).slice(0, 10_000) : undefined;
+  const billed = o.billed === undefined ? undefined : countsOf(o.billed);
+  if (o.billed !== undefined && !billed) throw bad("billed");
   return {
     kind: o.kind as ExtractKind,
     format: typeof o.format === "string" && /^[a-z0-9.+-]{1,32}$/i.test(o.format) ? o.format.toLowerCase() : "unknown",
@@ -304,7 +336,52 @@ export function checkParserOut(j: unknown): ParserOut {
     needsSpeech: o.needs_speech === true,
     truncated: o.truncated === true || capped.cut,
     warnings,
+    ...(billed ? { billed } : {}),
   };
+}
+
+/** The parser's `billed` or `bound` ({pages, scanned_pages, seconds}), checked: null when it is not that shape. */
+export function countsOf(v: unknown): ExtractCounts | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const whole = (x: unknown) => (typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 1_000_000 ? x : null);
+  const pages = whole(o.pages);
+  const scanned = whole(o.scanned_pages);
+  const seconds = typeof o.seconds === "number" && Number.isFinite(o.seconds) && o.seconds >= 0 && o.seconds <= 7 * 24 * 3600 ? o.seconds : null;
+  if (pages === null || scanned === null || seconds === null || scanned > pages) return null;
+  return { pages, scannedPages: scanned, seconds };
+}
+
+/** USD to the micro-dollar, rounded half up — a binary fraction a hair under a half (42.4999… for 42.5) counts as
+ *  the half it is (Codex review) — never a ceiling: no hidden least charge. */
+const microUsd = (n: number) => Math.round(n * 1e6 + 1e-9) / 1e6;
+
+/**
+ * What counts cost at these prices (FOL-569): each page not scanned at the
+ * page price, each scanned page at the scanned-page price, each second at a
+ * sixtieth of the minute price — exact, no rounding up. "unpriced" when a
+ * unit with a count has no price in the console (not for sale).
+ */
+export function extractCost(c: ExtractCounts, p: ExtractPrices): number | "unpriced" {
+  const plain = c.pages - c.scannedPages;
+  if ((plain > 0 && p.pageUsd === null) || (c.scannedPages > 0 && p.scannedPageUsd === null) || (c.seconds > 0 && p.mediaMinuteUsd === null)) return "unpriced";
+  return microUsd(plain * (p.pageUsd ?? 0) + c.scannedPages * (p.scannedPageUsd ?? 0) + (c.seconds / 60) * (p.mediaMinuteUsd ?? 0));
+}
+
+/**
+ * The most a read bounded by `b` can cost (FOL-569): what /extract reports
+ * is at most the bound in each count, but fewer scanned pages may leave more
+ * of them plain — so a bound's scanned pages are held at the dearer of the
+ * two page prices. "unpriced" as extractCost.
+ */
+export function extractHoldUsd(b: ExtractCounts, p: ExtractPrices): number | "unpriced" {
+  const cost = extractCost(b, p);
+  if (cost === "unpriced") return cost;
+  // A page held as scanned may come back read without OCR: the page price must be set as well.
+  if (b.scannedPages > 0 && p.pageUsd === null) return "unpriced";
+  const plain = b.pages - b.scannedPages;
+  const dearer = Math.max(p.pageUsd ?? 0, p.scannedPageUsd ?? 0);
+  return microUsd(plain * (p.pageUsd ?? 0) + b.scannedPages * dearer + (b.seconds / 60) * (p.mediaMinuteUsd ?? 0));
 }
 
 /** A body read to `max` bytes, no further. */
@@ -351,7 +428,7 @@ function parserRefusal(status: number, raw: Buffer): ExtractError {
 
 /** One request to the parser, with the file as the body. A 503 `busy` (every
  *  slot working) is tried again, three times, a second apart and growing. */
-async function parser(base: string, route: "extract" | "audio", query: Record<string, string>, bytes: Buffer, signal: AbortSignal, timeoutMs: number, max: number): Promise<{ body: Buffer; server: string }> {
+async function parser(base: string, route: "extract" | "audio" | "probe", query: Record<string, string>, bytes: Buffer, signal: AbortSignal, timeoutMs: number, max: number): Promise<{ body: Buffer; server: string }> {
   const url = `${base}/${route}?${new URLSearchParams(query).toString()}`;
   for (let attempt = 0; ; attempt++) {
     const abort = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
@@ -511,7 +588,7 @@ export function collapseRepeats(text: string): { text: string; removed: number }
  * the same options comes back from its artifact (`cached: true`) and the
  * parser is not asked.
  */
-export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOptions = {}): Promise<ExtractResult> {
+export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOptions & { charge: ExtractCharge }): Promise<ExtractResult> {
   const started = Date.now();
   assertSafeName(tenant, "tenant");
   const o = parseExtractOptions(opts);
@@ -536,6 +613,151 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
   const q: Record<string, string> = { lang: ocrLangFor(o.lang), ocr: o.ocr };
   if (o.name) q.name = o.name;
   if (o.engine) q.engine = o.engine;
+  // FOL-569: held at the most this file can cost before any work, settled at what was read.
+  const meter = await meterFor(tenant, base, bytes, o, opts.charge, signal);
+  let charged: (ExtractCounts & { usd: number }) | undefined;
+  let made: { result: ExtractResult & { billed?: ExtractCounts }; engineSpec: string };
+  try {
+    made = await readWithParser(tenant, base, bytes, o, q, signal, opts.maxSpeechSeconds, sha256, key, started, meter !== null);
+    if (meter) {
+      const billed = made.result.billed;
+      // A parser that did the work but did not say what it read: nothing is charged and nothing answered, as a
+      // failure (fail closed: a newer parser is what /probe said it was; the answer is not given away).
+      if (!billed) throw new ExtractError(502, "parser_bad_answer", "the text extraction service did not say what it read, so it cannot be charged");
+      charged = { ...billed, usd: settleUsd(billed, meter.prices, meter.holdUsd, tenant) };
+    }
+  } catch (err) {
+    if (meter) await meter.hold.settle(0).catch((e) => opsError("extract.release_failed", e, { tenant }));
+    throw err;
+  } finally {
+    meter?.stop();
+  }
+  if (meter && charged) await meter.hold.settle(charged.usd).catch((e) => opsError("extract.charge_failed", e, { tenant }));
+  const { billed: _billed, ...result } = made.result;
+  try {
+    await writeArtifact(tenant, sha256, key, made.engineSpec, result);
+  } catch (err) {
+    // The text is still the caller's; the next ask extracts it again.
+    opsError("extract.artifact_write_failed", err, { tenant });
+  }
+  opsLog("info", "extract.done", { tenant, kind: result.kind, op: result.engine.speech ? "speech" : "parse", ms: result.ms, secs: result.seconds, count: result.pages, bytes: Buffer.byteLength(result.text, "utf8"), ...(charged ? { usd: charged.usd } : {}) });
+  return { ...result, ...(charged ? { charge: charged } : {}) };
+}
+
+/** A held extraction (FOL-569): its hold, the prices it was held at, and its heartbeat to stop. */
+interface ExtractMeter {
+  hold: Extract<ExtractHold, { ok: true }>;
+  prices: ExtractPrices;
+  holdUsd: number;
+  stop: () => void;
+}
+
+/** How long /probe may take: it reads a file's length and pages, no OCR. */
+const PROBE_TIMEOUT_MS = 120_000;
+const MAX_PROBE_JSON = 64 * 1024;
+/** How often a long read's hold shows it is alive (the meter's sweep ages an open row from its last sign). */
+const HOLD_TOUCH_MS = 60_000;
+
+/** The hold maker (model-gateway.ts holdExtractCall), loaded when first needed; replaced by tests. */
+type HoldFn = (who: CallWho, provider: SupplyProviderName, usd: number) => Promise<ExtractHold>;
+let holdFn: HoldFn = async (who, provider, usd) => (await import("./model-gateway.ts")).holdExtractCall(who, provider, usd);
+/** Test seam: how an extraction is held. */
+export function setExtractHoldForTests(fn: HoldFn | null): void {
+  holdFn = fn ?? (async (who, provider, usd) => (await import("./model-gateway.ts")).holdExtractCall(who, provider, usd));
+}
+
+/**
+ * The hold for one extraction, or null when nothing is charged: a free read,
+ * or an install without billing. Refused (an ExtractError) when a unit the
+ * file needs has no price (503 not_priced), when the parser is too old to
+ * say what a file can come to (503), or when the meter will not hold it
+ * (its own status: 402 money, 429 a limit, 503 the meter unread).
+ */
+async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOptions, charge: ExtractCharge, signal: AbortSignal): Promise<ExtractMeter | null> {
+  if ("free" in charge) return null;
+  const prices = currentPrices();
+  // No billing, or every unit priced 0 (free): nothing to hold, the parser not asked twice.
+  if (!prices || isFree(prices)) return null;
+  if (prices.pageUsd === null && prices.scannedPageUsd === null && prices.mediaMinuteUsd === null) throw notPriced();
+  const q: Record<string, string> = { ocr: o.ocr };
+  if (o.name) q.name = o.name;
+  if (o.engine) q.engine = o.engine;
+  const { body } = await parser(base, "probe", q, bytes, signal, PROBE_TIMEOUT_MS, MAX_PROBE_JSON);
+  let bound: ExtractCounts | null = null;
+  try {
+    bound = countsOf((JSON.parse(body.toString("utf8")) as { bound?: unknown }).bound);
+  } catch {
+    // not JSON: refused below
+  }
+  // A parser older than FOL-569 says no bound: nothing is read that could not be charged (fail closed).
+  if (!bound) throw new ExtractError(503, "unavailable", "the text extraction service is older than this server and cannot say what a file will cost — try again once it is updated", 60);
+  const holdUsd = extractHoldUsd(bound, prices);
+  if (holdUsd === "unpriced") throw notPriced();
+  let held: ExtractHold;
+  try {
+    held = await holdFn(charge.who, charge.provider ?? "anthropic", holdUsd);
+  } catch {
+    throw new ExtractError(503, "unavailable", "foldrun's tools: the meter did not answer — try again in a moment", 5);
+  }
+  if (!held.ok) {
+    const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
+    throw new ExtractError(status, status === 402 ? "payment_required" : status === 429 ? "too_many_requests" : "tool_refused", `foldrun's tools: ${held.message}`, status === 429 || status === 503 ? 5 : undefined);
+  }
+  const hold = held;
+  const beat = setInterval(() => void hold.touch().catch(() => undefined), HOLD_TOUCH_MS);
+  beat.unref?.();
+  return { hold, prices, holdUsd, stop: () => clearInterval(beat) };
+}
+
+/** Whether extraction is charged on this install (FOL-569): billing reads its prices. A caller with nobody to
+ *  charge is refused there, never read free. */
+export function extractPriced(): boolean {
+  const p = currentPrices();
+  return p !== null && !isFree(p);
+}
+
+const isFree = (p: ExtractPrices) => p.pageUsd === 0 && p.scannedPageUsd === 0 && p.mediaMinuteUsd === 0;
+
+/** The console's prices for extract, or null where nothing is billed (an install without billing, or billing off),
+ *  as code_run's (code-jobs.ts codeRates). */
+const billedPrices = (): ExtractPrices | null => {
+  const b = billing();
+  if (!b.enabled()) return null;
+  // Billing on but its adapter knows no extract prices (an older hosted build laid over this one): not for sale,
+  // never free (Codex review).
+  return typeof b.extractPrices === "function" ? b.extractPrices() : { pageUsd: null, scannedPageUsd: null, mediaMinuteUsd: null };
+};
+let pricesFn: () => ExtractPrices | null = billedPrices;
+const currentPrices = () => pricesFn();
+/** Test seam: the prices extraction is charged at (null: an install without billing). */
+export function setExtractPricesForTests(fn: (() => ExtractPrices | null) | null): void {
+  pricesFn = fn ?? billedPrices;
+}
+
+const notPriced = () => new ExtractError(503, "not_priced", "extract is not priced on this platform yet");
+
+/** What a finished read is settled at: its counts at the prices it was held at, never more than the hold. */
+function settleUsd(billed: ExtractCounts, prices: ExtractPrices, holdUsd: number, tenant: string): number {
+  // A unit with no price can only come back where the bound said none would: that much is not charged.
+  const cost = extractCost(billed, { pageUsd: prices.pageUsd ?? 0, scannedPageUsd: prices.scannedPageUsd ?? 0, mediaMinuteUsd: prices.mediaMinuteUsd ?? 0 }) as number;
+  if (cost > holdUsd) opsLog("warn", "extract.over_bound", { tenant, usd: cost, held: holdUsd });
+  return Math.min(cost, holdUsd);
+}
+
+/** The parser's /extract, and speech where the file has it: the result not yet kept or charged. */
+async function readWithParser(
+  tenant: string,
+  base: string,
+  bytes: Buffer,
+  o: ParsedOptions,
+  q: Record<string, string>,
+  signal: AbortSignal,
+  maxSpeech: number | undefined,
+  sha256: string,
+  key: string,
+  started: number,
+  charged = false,
+): Promise<{ result: ExtractResult & { billed?: ExtractCounts }; engineSpec: string }> {
   const { body, server } = await parser(base, "extract", q, bytes, signal, PARSER_TIMEOUT_MS(), MAX_PARSER_JSON);
   let parsed: ParserOut;
   try {
@@ -544,6 +766,9 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
     if (err instanceof ExtractError) throw err;
     throw new ExtractError(502, "parser_bad_answer", "the text extraction service sent something that is not JSON");
   }
+  // A charged read whose /extract did not say what it read (an older parser behind the newer one that probed):
+  // refused now, before Whisper is asked for anything (Codex review).
+  if (charged && !parsed.billed) throw new ExtractError(502, "parser_bad_answer", "the text extraction service did not say what it read, so it cannot be charged");
 
   let text = parsed.text;
   const warnings = [...parsed.warnings];
@@ -557,7 +782,7 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
       throw new ExtractError(502, "parser_bad_answer", "the text extraction service said the file has speech but gave no length for it");
     }
     const seconds = parsed.seconds;
-    const heard = await speech(tenant, base, bytes, seconds, o.lang, signal, opts.maxSpeechSeconds);
+    const heard = await speech(tenant, base, bytes, seconds, o.lang, signal, maxSpeech);
     language = heard.language;
     speechModel = heard.model;
     warnings.push(...heard.warnings);
@@ -575,7 +800,7 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
     }
   }
 
-  const result: ExtractResult = {
+  const result: ExtractResult & { billed?: ExtractCounts } = {
     sha256,
     kind: parsed.kind,
     format: parsed.format,
@@ -590,16 +815,10 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
     warnings,
     cached: false,
     ms: Date.now() - started,
+    ...(parsed.billed ? { billed: parsed.billed } : {}),
   };
   const engineSpec = JSON.stringify({ service: server || "unknown", parser: parsed.engine, speech: speechModel ?? null, segmentSeconds: SEGMENT_SECONDS, options: key });
-  try {
-    await writeArtifact(tenant, sha256, key, engineSpec, result);
-  } catch (err) {
-    // The text is still the caller's; the next ask extracts it again.
-    opsError("extract.artifact_write_failed", err, { tenant });
-  }
-  opsLog("info", "extract.done", { tenant, kind: result.kind, op: speechModel ? "speech" : "parse", ms: result.ms, secs: result.seconds, count: result.pages, bytes: Buffer.byteLength(text, "utf8") });
-  return result;
+  return { result, engineSpec };
 }
 
 // ---------------------------------------------------------------- jobs
@@ -639,6 +858,8 @@ export interface StartExtractJob {
   /** Write the text to this storage path of `workspace` (it must end in .txt),
    *  as `by` (`user:<email>`, `key:<label>`), once it is done. */
   write?: { path: string; by: string };
+  /** Who pays (FOL-569). Kept in this process with the work, never in the job's record. */
+  charge: ExtractCharge;
 }
 
 /** Extractions one credential may start a minute (FOLDRUN_EXTRACT_RATE_PER_MIN, default 20). */
@@ -833,12 +1054,12 @@ function jobError(err: unknown): ExtractJobError {
   return { status: 500, code: "internal", message: "the extraction failed on our side" };
 }
 
-async function runJob(job: ExtractJob, bytes: Buffer, write: StartExtractJob["write"]): Promise<void> {
+async function runJob(job: ExtractJob, bytes: Buffer, write: StartExtractJob["write"], charge: ExtractCharge): Promise<void> {
   const signal = AbortSignal.timeout(jobTimeoutMs());
   const beat = setInterval(() => void renew(job).catch((err) => opsError("extract.renew_failed", err, { tenant: job.tenant })), RENEW_MS);
   beat.unref?.();
   try {
-    const result = await extractFile(job.tenant, bytes, { ...job.options, signal });
+    const result = await extractFile(job.tenant, bytes, { ...job.options, signal, charge });
     if (write && job.workspace) {
       try {
         await putFile(job.tenant, job.workspace, write.path, Buffer.from(result.text, "utf8"), write.by);
@@ -888,7 +1109,7 @@ export async function startExtractJob(input: StartExtractJob): Promise<ExtractJo
     finishedAt: null,
   };
   await admit(job);
-  const work = runJob(job, input.bytes, input.write)
+  const work = runJob(job, input.bytes, input.write, input.charge)
     .catch((err) => opsError("extract.job_lost", err, { tenant: job.tenant }))
     .finally(() => local.delete(job.id));
   local.set(job.id, work);
@@ -957,7 +1178,9 @@ export async function extractRunInput(ask: { tenant: string; workspace: string; 
         ask.tenant,
         `run:${ask.runId}`,
         async () => {
-          const r = await extractFile(ask.tenant, ask.bytes, { name: ask.name, signal: ask.signal, maxSpeechSeconds: INPUT_SPEECH_SECONDS });
+          // Charged to the run (FOL-569), as its steps' platform tools are: the plan's credit, then the wallet —
+          // under its end customer's limits, on its payer (Codex review).
+          const r = await extractFile(ask.tenant, ask.bytes, { name: ask.name, signal: ask.signal, maxSpeechSeconds: INPUT_SPEECH_SECONDS, charge: { who: await runInputPayer(ask) } });
           return { text: r.text, warnings: r.warnings };
         },
         { workspace: ask.workspace },
@@ -971,6 +1194,26 @@ export async function extractRunInput(ask: { tenant: string; workspace: string; 
       throw err;
     }
   }
+}
+
+/** Who pays for a run's input (FOL-569): the run, with its end customer and payer as its steps' calls carry them.
+ *  The run unreadable: refused (the input gets no `.txt`), never charged past its customer's limit. */
+let readRunFn = async (tenant: string, workspace: string, runId: string) => (await import("../../foldrun-core/src/store.ts")).readRunAsync(tenant, workspace, runId);
+/** Test seam: how a run input's run is read. */
+export function setExtractRunReaderForTests(fn: typeof readRunFn | null): void {
+  readRunFn = fn ?? (async (tenant, workspace, runId) => (await import("../../foldrun-core/src/store.ts")).readRunAsync(tenant, workspace, runId));
+}
+async function runInputPayer(ask: { tenant: string; workspace: string; runId: string }): Promise<CallWho> {
+  if (!extractPriced()) return { tenant: ask.tenant, kind: "run", runId: ask.runId };
+  let run: { customer?: string; payer?: string } | null;
+  try {
+    run = await readRunFn(ask.tenant, ask.workspace, ask.runId);
+  } catch {
+    throw new ExtractError(503, "unavailable", "the run could not be read to charge its input — try again");
+  }
+  // No such run: nothing to charge it to, so nothing is read (Codex review: never past its customer's limit).
+  if (!run) throw new ExtractError(404, "not_found", "the run this input belongs to was not found");
+  return { tenant: ask.tenant, kind: "run", runId: ask.runId, ...(run?.customer ? { customer: run.customer } : {}), ...(run?.payer ? { payer: run.payer } : {}) };
 }
 
 /** What index.ts registers with core: extractText for run inputs' `.txt`,

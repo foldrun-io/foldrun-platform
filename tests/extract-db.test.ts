@@ -50,12 +50,12 @@ test("Postgres artifacts: kept once per account, a hit is cached, another accoun
   });
   try {
     const bytes = unique("db");
-    assert.equal((await x.extractFile(T, bytes)).cached, false);
-    const hit = await x.extractFile(T, bytes);
+    assert.equal((await x.extractFile(T, bytes, { charge: { free: "test" } })).cached, false);
+    const hit = await x.extractFile(T, bytes, { charge: { free: "test" } });
     assert.equal(hit.cached, true);
     assert.equal(hit.text, "سلام");
     assert.equal(asked, 1);
-    assert.equal((await x.extractFile(`${T}b`, bytes)).cached, false, "never across accounts");
+    assert.equal((await x.extractFile(`${T}b`, bytes, { charge: { free: "test" } })).cached, false, "never across accounts");
     assert.equal(asked, 2);
     const { rows } = await orm()!.execute<{ engine_spec: string; n: number }>(sql`SELECT engine_spec, count(*) OVER ()::int AS n FROM extract_artifacts WHERE tenant = ${T}`);
     assert.equal(rows[0]?.n, 1);
@@ -77,9 +77,9 @@ test("Postgres jobs: done and read back, the account cap, a lapsed lease failed 
     return Response.json(image("done"));
   });
   try {
-    const job = await x.startExtractJob({ tenant: T, actor: "key:k1", bytes: unique("job") });
+    const job = await x.startExtractJob({ charge: { free: "test" }, tenant: T, actor: "key:k1", bytes: unique("job") });
     assert.equal((await x.getJob(T, job.id))?.status, "running");
-    await assert.rejects(x.startExtractJob({ tenant: T, actor: "key:k2", bytes: unique("job") }), (e: InstanceType<typeof x.ExtractError>) => e.status === 429 && e.code === "too_many_running");
+    await assert.rejects(x.startExtractJob({ charge: { free: "test" }, tenant: T, actor: "key:k2", bytes: unique("job") }), (e: InstanceType<typeof x.ExtractError>) => e.status === 429 && e.code === "too_many_running");
     release();
     const done = await x.waitForJob(T, job.id, 10);
     assert.equal(done?.status, "done");

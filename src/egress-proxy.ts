@@ -3065,6 +3065,18 @@ export const textDoorUploadMs = () => {
 /** The longest one call is given — the tool's own wait (core TEXT_TIMEOUT_MS). */
 export const TEXT_DOOR_TIMEOUT_MS = 15 * 60_000;
 
+/** Who pays a platform tool a step calls through its lease (extract, FOL-569): the run's step (or the host job), as
+ *  its model calls are metered; a step on the plan's Claude logins pays its tools as a login key does (loginTools:
+ *  the plan's credit, then the wallet by the account's pay-as-you-go switch). */
+export function leaseToolPayer(lease: Lease): CallWho {
+  const customer = lease.grant.customer ?? null;
+  const meterAs: CallWho = lease.job
+    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
+  const via = Object.values(lease.grant.secrets ?? {}).find((x) => x?.supply)?.supply?.via ?? null;
+  return via === "login" ? loginTools(meterAs) : meterAs;
+}
+
 const sizeText = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 /**
@@ -3176,6 +3188,7 @@ async function handleTextDoor(req: http.IncomingMessage, res: http.ServerRespons
           lang: door.query.get("lang") ?? undefined,
           ocr: (door.query.get("ocr") ?? undefined) as "auto" | "always" | "never" | undefined,
           signal,
+          charge: { who: leaseToolPayer(l) },
         }),
       );
       const ms = Date.now() - started;
