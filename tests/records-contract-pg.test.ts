@@ -44,6 +44,22 @@ if (!url) {
     return { port: pgRecords({ routed: false }), done() {} };
   });
 
+  test("[postgres] stepClaim: one winner per key, even when every claim is sent at once (FOL-669 budget answers)", async () => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { pgSyncOne } = await import("../src/pg-sync.ts");
+    pgSyncOne("DELETE FROM run_step_state WHERE tenant = 'claim'");
+    const port = pgRecords({ routed: false });
+    const claims = await Promise.all(
+      Array.from({ length: 8 }, (_, n) => port.async!.stepClaim!("claim", "desk", "run-1", "budget-answer", "bg-1", { id: `ba-${n}` })),
+    );
+    const ids = new Set(claims.map((c) => (c as { id: string }).id));
+    assert.equal(ids.size, 1, "every caller is told the same answer");
+    assert.deepEqual(await port.async!.stepGet!("claim", "desk", "run-1", "budget-answer", "bg-1"), claims[0]);
+    // Another gate is its own key.
+    assert.deepEqual(await port.async!.stepClaim!("claim", "desk", "run-1", "budget-answer", "bg-2", { id: "other" }), { id: "other" });
+    pgSyncOne("DELETE FROM run_step_state WHERE tenant = 'claim'");
+  });
+
   test("[postgres] the conversation list past its window (Codex round 10): an older conversation still comes when the newest runs are all one", async () => {
     const { pgRecords } = await import("../src/records-pg.ts");
     const { pgSyncOne } = await import("../src/pg-sync.ts");

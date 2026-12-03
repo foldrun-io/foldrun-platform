@@ -185,9 +185,14 @@ export function installPlatform(): void {
     // loop wound back to pending still spent its seconds.
     // The console's credits rate (billing.credits_per_usd), for every surface
     // that shows an amount; unset shows dollars.
+    // Unset, the hosted build's own credit (its meter rates' creditUsd), so
+    // the balance, the budget and the Usage page never show two rates
+    // (Codex FOL-669 r4); a build without billing shows dollars.
     creditsPerUsd: () => {
       const v = setting("billing.credits_per_usd");
-      return typeof v === "number" && v > 0 ? v : null;
+      if (typeof v === "number" && v > 0) return v;
+      const c = billing().meterRates?.()?.creditUsd;
+      return typeof c === "number" && c > 0 ? Math.round((1 / c) * 1e6) / 1e6 : null;
     },
     budgetSpend: (run) => {
       const ran = {
