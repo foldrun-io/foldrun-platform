@@ -16,7 +16,9 @@
 
 import dns from "node:dns";
 import https from "node:https";
+import http2 from "node:http2";
 import net from "node:net";
+import tls from "node:tls";
 import os from "node:os";
 import http from "node:http";
 import { Agent, buildConnector, fetch as undiciFetch, type Dispatcher } from "undici";
@@ -526,4 +528,114 @@ async function fetchOnce(url: string, init: RequestInit, clientCert?: ClientCert
   // undici's own fetch: a dispatcher from this package handed to Node's
   // bundled fetch is a cross-version pairing that breaks on upgrades.
   return (await undiciFetch(url, { ...init, dispatcher: via(publicOnlyDispatcher()) } as never)) as unknown as Response;
+}
+
+// ---- gRPC: a TCP connection and an HTTP/2 session (FOL-680) ----------------
+
+/** A TCP connection to a host and port a tenant chose, held to what
+ *  fetchPublic holds a request to: an internal name or IP literal refused
+ *  outright, every address a name resolves to checked at connect time (no
+ *  loopback when a site-bound secret rides it). Core's openTcpUntrusted
+ *  hook (a gRPC tool's Test button, on the web tier). */
+export function connectPublic(host: string, port: number, opts: { timeoutMs: number; bound?: boolean; signal?: AbortSignal }): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) return reject(new Error("the call was given up before it connected"));
+    const bare = host.replace(/^\[|\]$/g, "");
+    const why = refuseInternalUrl(`https://${net.isIPv6(bare) ? `[${bare}]` : bare}:${port}/`);
+    if (why) return reject(new PrivateAddressError(why));
+    const guard = connectGuard(opts.bound === true);
+    const inward = guard.refuses(bare);
+    if (inward) return reject(new PrivateAddressError(inward));
+    const socket = net.connect({ host: bare, port, ...(guard.lookup ? { lookup: guard.lookup as unknown as net.LookupFunction } : {}) });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`could not connect to ${host}:${port} within ${opts.timeoutMs < 1000 ? `${Math.round(opts.timeoutMs)} ms` : `${Math.round(opts.timeoutMs / 1000)}s`}`));
+      // Held under Node's timer limit, which fires a longer one at once.
+    }, Math.min(Math.max(0, opts.timeoutMs), 2_147_483_647));
+    // Given up (the caller hung up): the dial in progress is closed now,
+    // not left to its timeout (Codex r9).
+    const onAbort = () => {
+      clearTimeout(timer);
+      socket.destroy();
+      reject(new Error("the call was given up before it connected"));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      resolve(socket);
+    });
+    socket.once("error", (err) => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+  });
+}
+
+/** An HTTP/2 session over TLS to an https:// origin a tenant chose: the
+ *  guarded connection above, TLS with ALPN h2 and the server's certificate
+ *  verified, a client certificate presented if given. For the egress proxy's
+ *  HTTP/2 door (egress-h2.ts): one session per relayed call. Throws
+ *  PrivateAddressError for an inward origin. */
+export async function http2Public(
+  origin: string,
+  opts: { timeoutMs: number; clientCert?: Pick<ClientCert, "cert" | "key" | "passphrase">; bound?: boolean; signal?: AbortSignal },
+): Promise<http2.ClientHttp2Session> {
+  const u = new URL(origin);
+  if (u.protocol !== "https:") throw new Error(`HTTP/2 goes over https only here, not ${u.protocol}`);
+  const hostname = u.hostname.replace(/^\[|\]$/g, "");
+  const port = Number(u.port) || 443;
+  const raw = await connectPublic(hostname, port, { timeoutMs: opts.timeoutMs, bound: opts.bound, ...(opts.signal ? { signal: opts.signal } : {}) });
+  const c = opts.clientCert;
+  const secure = await new Promise<tls.TLSSocket>((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      raw.destroy();
+      return reject(new Error("the call was given up before TLS"));
+    }
+    // TLS setup can throw at once (a client certificate OpenSSL refuses):
+    // the connected socket is closed then, never left open (Codex r9).
+    let s: tls.TLSSocket;
+    try {
+      s = tls.connect({
+        socket: raw,
+        ALPNProtocols: ["h2"],
+        // Checked against the target, never the socket's own host; no SNI
+        // for an address.
+        host: hostname,
+        ...(net.isIP(hostname) ? {} : { servername: hostname }),
+        ...(c ? { cert: c.cert, key: c.key, ...(c.passphrase ? { passphrase: c.passphrase } : {}) } : {}),
+      });
+    } catch (err) {
+      raw.destroy();
+      return reject(err);
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      s.destroy();
+      raw.destroy();
+      reject(new Error("the call was given up during TLS"));
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error(`TLS with ${hostname}:${port} did not finish within ${Math.round(opts.timeoutMs / 1000)}s`));
+    }, opts.timeoutMs);
+    s.once("secureConnect", () => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (s.alpnProtocol !== "h2") {
+        s.destroy();
+        return reject(new Error(`${hostname}:${port} does not speak HTTP/2 (ALPN: ${s.alpnProtocol || "none"})`));
+      }
+      resolve(s);
+    });
+    s.once("error", (err) => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      raw.destroy();
+      reject(err);
+    });
+  });
+  return http2.connect(`https://${net.isIPv6(hostname) ? `[${hostname}]` : hostname}:${port}`, { createConnection: () => secure });
 }

@@ -271,7 +271,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
 const READABLE = /^(AGENTS\.md|(agents|flows|skills|tools|hooks|knowledge|evals|scripts)\/.+|\.(claude|agents)\/(agents|skills)\/.+)$/;
 /** The library's shelves, less memory: what agents wrote is not what they are told. */
 const LIBRARY_KINDS: string[] = SHELVES.filter((k) => k !== "memory");
-const TEXTY = /\.(md|py|mjs|cjs|js|ts|sh|rb|sql|txt|json|ya?ml|toml|csv|graphql|gql)$/i;
+const TEXTY = /\.(md|py|mjs|cjs|js|ts|sh|rb|sql|txt|json|ya?ml|toml|csv|graphql|gql|proto)$/i;
 
 function readableTree(tenant: string, workspace: string): { path: string; size: number }[] {
   // A file over the checks' cap is listed by its size, never read whole.

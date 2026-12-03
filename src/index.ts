@@ -48,7 +48,7 @@ import { markScheduleDirty } from "./scheduler.ts";
 import { runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
-import { fetchPublic, refuseInternalUrl } from "./ssrf.ts";
+import { connectPublic as connectTcpPublic, fetchPublic, refuseInternalUrl } from "./ssrf.ts";
 import { connectPublic } from "./ws-connect.ts";
 import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
@@ -285,6 +285,9 @@ export function installPlatform(): void {
     // URLs a tenant chose, fetched from a tier that can reach inward.
     fetchUntrusted: fetchPublic,
     connectUntrusted: connectPublic,
+    // A gRPC tool's target, called from this tier (its Test button): the
+    // same guard, as a TCP connection (FOL-680).
+    openTcpUntrusted: (host: string, port: number, opts: { timeoutMs: number; bound: boolean }) => connectTcpPublic(host, port, opts),
     // The early refusal for those URLs — a remotes: card, a provider base URL
     // — before anything is sent: an internal or private address named
     // outright, then core's https rule. fetchPublic still checks every hop.
