@@ -1,0 +1,121 @@
+// The ledger lock (FOL-713, rollover B): one writer at a time per account,
+// lines ordered as decided, the edition's draw worked out on the lines
+// before they land, and a pots snapshot trusted only when it is the newest.
+//
+//   FOLDRUN_TEST_DATABASE_URL=postgres://foldrun:test@localhost:55432/foldrun \
+//     node --test tests/ledger-lock-db.test.ts
+
+import { test, before } from "node:test";
+import assert from "node:assert/strict";
+import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
+
+const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+const opts = { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" };
+takeTurnsOnLiveDb(url);
+
+if (url) {
+  const u = new URL(url);
+  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  process.env.FOLDRUN_SECRET_KEY ??= "test-install-key";
+}
+
+before(async () => {
+  if (!url) return;
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("two writers on one account take turns: the second decides from the first's line", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const tenant = `lk${Date.now()}`;
+  const seen: number[] = [];
+  const write = (n: number, slow: number) =>
+    L.appendLocked(tenant, async (tail) => {
+      const book = await tail.book();
+      seen.push(book.length);
+      await sleep(slow);
+      return [{ t: new Date().toISOString(), kind: "topup", usd: 1, key: `lk:${n}` }];
+    });
+  const a = write(1, 300);
+  await sleep(50);
+  const b = write(2, 0);
+  const [ra, rb] = await Promise.all([a, b]);
+  assert.ok(ra && rb, "both landed");
+  assert.deepEqual(seen, [0, 1], "the second writer saw the first's line");
+});
+
+test("a line given an earlier instant is moved after the last line", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const tenant = `lo${Date.now()}`;
+  const late = new Date(Date.now() + 60_000).toISOString();
+  assert.ok(await L.append(tenant, { t: late, kind: "topup", usd: 5, key: "lo:1" }));
+  const early = new Date(Date.now() - 60_000).toISOString();
+  assert.ok(await L.append(tenant, { t: early, kind: "run", usd: -1, key: "lo:2" }));
+  const book = await L.readLedger(tenant);
+  assert.deepEqual(book.map((e) => e.key), ["lo:1", "lo:2"]);
+  assert.ok(Date.parse(book[1].t) > Date.parse(book[0].t));
+});
+
+test("the edition's draw is stored on the line, from the last line's pots", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const B = await import("../src/billing.ts");
+  const tenant = `ld${Date.now()}`;
+  const tails: (Record<string, unknown> | null)[] = [];
+  B.freeBilling.drawLines = async (_t, lines, tail) => {
+    tails.push(tail.pots);
+    let bought = Number((tail.pots as { bought?: number } | null)?.bought ?? 0);
+    for (const e of lines) {
+      bought += e.usd;
+      e.draw = { plan: 0, bought: e.usd < 0 ? -e.usd : 0 };
+      e.pots = { bought };
+    }
+  };
+  try {
+    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 10, key: "ld:1" }));
+    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "run", usd: -3, key: "ld:2" }));
+    assert.deepEqual(tails, [null, { bought: 10 }]);
+    const book = await L.readLedger(tenant);
+    assert.deepEqual(book[1].draw, { plan: 0, bought: 3 });
+    assert.deepEqual(book[1].pots, { bought: 7 });
+  } finally {
+    delete B.freeBilling.drawLines;
+  }
+});
+
+test("a snapshot behind a line imported later is not trusted", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const D = await import("../src/ledger-db.ts");
+  const B = await import("../src/billing.ts");
+  const tenant = `ls${Date.now()}`;
+  const tails: (Record<string, unknown> | null)[] = [];
+  B.freeBilling.drawLines = async (_t, lines, tail) => {
+    tails.push(tail.pots);
+    for (const e of lines) e.pots = { n: 1 };
+  };
+  try {
+    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:1" }));
+    // The boot backfill inserts an old line as written: it sorts first but
+    // has the higher id, so the snapshot on ls:1 did not include it.
+    assert.ok(await D.appendDb(tenant, { t: new Date(Date.now() - 86_400_000).toISOString(), kind: "topup", usd: 2, key: "ls:old" }, undefined, true));
+    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:2" }));
+    assert.deepEqual(tails, [null, null], "the second write replays");
+    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:3" }));
+    assert.deepEqual(tails[2], { n: 1 }, "then the snapshot is the newest again");
+  } finally {
+    delete B.freeBilling.drawLines;
+  }
+});
+
+test("a refused key refuses the whole set; a single refused line is false", opts, async () => {
+  const L = await import("../src/ledger.ts");
+  const tenant = `lr${Date.now()}`;
+  const t = () => new Date().toISOString();
+  assert.ok(await L.append(tenant, { t: t(), kind: "topup", usd: 1, key: "lr:1" }));
+  assert.equal(await L.append(tenant, { t: t(), kind: "topup", usd: 1, key: "lr:1" }), false);
+  assert.equal(await L.appendAll(tenant, [{ t: t(), kind: "topup", usd: 1, key: "lr:2" }, { t: t(), kind: "topup", usd: 1, key: "lr:1" }]), false);
+  const book = await L.readLedger(tenant);
+  assert.deepEqual(book.map((e) => e.key), ["lr:1"]);
+});

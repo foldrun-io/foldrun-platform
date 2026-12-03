@@ -501,6 +501,13 @@ export interface Billing {
    *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
    *  plan's credit pays its tokens too. Absent or false: no stamp. */
   oneWallet?(): boolean;
+  /** FOL-713 (rollover B): work out what each line about to be written
+   *  draws from the pots, and the pots after it, onto the lines
+   *  (`draw`, `pots`). Called under the account's ledger lock, after the
+   *  lines are ordered, before they are inserted (ledger.ts appendLocked):
+   *  `tail.pots` is the snapshot after the last line, or null when the book
+   *  must be replayed (`tail.book()`). Absent: lines carry no pots. */
+  drawLines?(tenant: string, lines: import("./ledger.ts").LedgerEntry[], tail: import("./ledger.ts").LedgerTail): Promise<void> | void;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;

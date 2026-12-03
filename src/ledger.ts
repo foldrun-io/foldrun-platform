@@ -15,7 +15,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { databaseEnabled, tx } from "./db.ts";
-import { appendDb, readLedgerDb, backfillLedger, runChargedDb } from "./ledger-db.ts";
+import { appendDb, readLedgerDb, backfillLedger, runChargedDb, lastLineDb, lockLedgerDb } from "./ledger-db.ts";
 import path from "node:path";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { setAside } from "./records-import.ts";
@@ -129,6 +129,14 @@ export interface LedgerEntry {
    *  is nobody's spend such as a top-up, lines from before). Recorded
    *  only: no balance, cap or report reads it yet. */
   payer?: string | null;
+  /** FOL-713 (rollover B): what this line drew from each pot, worked out by
+   *  the billing edition under the account's ledger lock when it was
+   *  written (billing().drawLines). Absent on lines from before, and in an
+   *  edition that keeps no pots. */
+  draw?: { plan: number; bought: number };
+  /** The pots after this line: the snapshot the next line is drawn from.
+   *  Opaque here; the billing edition reads and writes it. */
+  pots?: Record<string, unknown>;
 }
 
 export type LedgerBucket = "plan" | "bought";
@@ -385,16 +393,11 @@ export function readLedgerFile(tenant: string): LedgerEntry[] {
  * cannot restore but also cannot double — the safe side.
  */
 export async function append(tenant: string, entry: LedgerEntry): Promise<boolean> {
-  stampBucket(entry);
   // With a database the table is the ledger and ledger.jsonl is not written
   // (FOL-126 phase 2): it duplicated the table, on a volume the records are
   // leaving. The file is the ledger only where there is no database.
-  if (databaseEnabled()) return appendDb(tenant, entry);
-  const file = ledgerFile(tenant);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  // O_APPEND: single-line writes land whole even if two land at once.
-  fs.appendFileSync(file, JSON.stringify(entry) + "\n");
-  return true;
+  // Under the account's ledger lock either way (FOL-713).
+  return (await appendLocked(tenant, () => [entry], false)) !== null;
 }
 
 /** A keyed insert refused inside appendAll: undoes the whole set. */
@@ -413,19 +416,83 @@ class AppendRefused extends Error {}
  */
 export async function appendAll(tenant: string, entries: LedgerEntry[]): Promise<boolean> {
   if (!entries.length) return true;
-  for (const e of entries) stampBucket(e);
+  return (await appendLocked(tenant, () => entries, true)) !== null;
+}
+
+/** What a line is drawn from: the pots after the account's last line, or
+ *  null when they must be worked out by replaying the book (`book`). */
+export interface LedgerTail {
+  pots: Record<string, unknown> | null;
+  book: () => Promise<LedgerEntry[]>;
+}
+
+/**
+ * Write lines under the account's ledger lock (FOL-713, rollover B): one
+ * writer at a time per account, across every pod, so a line is always
+ * decided from the book exactly as it stands. In one transaction:
+ *   1. the lock (`pg_advisory_xact_lock`, released at commit);
+ *   2. `build(tail)` returns the lines, from the pots it is handed (a plan's
+ *      rollover is worked out from what the pot holds at this moment, and
+ *      nothing can land between that read and this write);
+ *   3. each line's instant is moved, if it must be, to just after the last
+ *      line's, so the book's order (at, id) is the order lines were decided;
+ *   4. the billing edition works out what each line drew and the pots after
+ *      it (billing().drawLines), stored on the line;
+ *   5. the lines are inserted. `all`: one refused (its key or run is there)
+ *      refuses the set; otherwise each lands on its own (a single line).
+ * Returns the lines written, or null when refused. Without a database the
+ * same happens in one process under a per-account queue, the file store's
+ * promise.
+ */
+export async function appendLocked(tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all = true): Promise<LedgerEntry[] | null> {
   if (databaseEnabled()) {
-    const landed = await tx(async (t) => {
-      for (const e of entries) if (!(await appendDb(tenant, e, t))) throw new AppendRefused();
-      return true;
+    return tx(async (t) => {
+      await lockLedgerDb(tenant, t);
+      const last = await lastLineDb(tenant, t);
+      const lines = await build({ pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t) });
+      if (!lines.length) return [];
+      for (const e of lines) stampBucket(e);
+      orderAfter(lines, last?.at ?? null);
+      await billing().drawLines?.(tenant, lines, { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t) });
+      const written: LedgerEntry[] = [];
+      for (const e of lines) {
+        if (await appendDb(tenant, e, t)) written.push(e);
+        else if (all || lines.length > 1) throw new AppendRefused();
+      }
+      return written.length ? written : null;
     }).catch((err) => {
-      if (err instanceof AppendRefused) return false;
+      if (err instanceof AppendRefused) return null;
       throw err;
     });
-    return landed;
   }
-  appendLedgerFile(tenant, entries);
-  return true;
+  const prev = fileQueue.get(tenant) ?? Promise.resolve();
+  const run = prev.then(async () => {
+    const book = readLedgerFile(tenant);
+    const tail: LedgerTail = { pots: null, book: async () => book };
+    const lines = await build(tail);
+    if (!lines.length) return [];
+    for (const e of lines) stampBucket(e);
+    const lastAt = book.length ? Date.parse(book[book.length - 1].t) : null;
+    orderAfter(lines, Number.isFinite(lastAt) ? lastAt : null);
+    await billing().drawLines?.(tenant, lines, tail);
+    appendLedgerFile(tenant, lines);
+    return lines;
+  });
+  fileQueue.set(tenant, run.catch(() => undefined));
+  return run;
+}
+const fileQueue = new Map<string, Promise<unknown>>();
+
+/** Move instants, where needed, so each line sorts after the one before it
+ *  (at millisecond grain, the file's and the JSON's). A line already later
+ *  keeps the instant its writer gave it. */
+function orderAfter(lines: LedgerEntry[], lastAt: number | null): void {
+  let prev = lastAt;
+  for (const e of lines) {
+    const at = Date.parse(e.t);
+    if (prev !== null && !(at > prev)) e.t = new Date(prev + 1).toISOString();
+    prev = Date.parse(e.t);
+  }
 }
 
 /**

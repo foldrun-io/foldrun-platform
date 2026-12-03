@@ -18,12 +18,12 @@
 // the thing the backfill reads once. Nothing here deletes it.
 
 import crypto from "node:crypto";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import { orm, ormRequired, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer">;
+type Cols = Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -48,6 +48,8 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.pricingVersion === null || r.pricingVersion === undefined ? {} : { pricingVersion: Number(r.pricingVersion) }),
     ...(r.bucket === "plan" || r.bucket === "bought" || r.bucket === "any" ? { bucket: r.bucket } : {}),
     ...(r.payer ? { payer: r.payer } : {}),
+    ...(r.draw ? { draw: r.draw as LedgerEntry["draw"] } : {}),
+    ...(r.pots ? { pots: r.pots as LedgerEntry["pots"] } : {}),
   };
 }
 
@@ -102,24 +104,54 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       pricingVersion: entry.pricingVersion ?? null,
       bucket: entry.bucket ?? null,
       payer: entry.payer ?? null,
+      draw: entry.draw ?? null,
+      pots: entry.pots ?? null,
     })
     .onConflictDoNothing()
     .returning({ id: ledger.id });
   return rows.length > 0;
 }
 
-export async function readLedgerDb(tenant: string): Promise<LedgerEntry[]> {
-  const q = orm();
+export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry[]> {
+  const q = on ?? orm();
   if (!q) return [];
   const rows = await q
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
       key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
+      draw: ledger.draw, pots: ledger.pots,
     })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))
     .orderBy(asc(ledger.at), asc(ledger.id));
   return rows.map(toEntry);
+}
+
+/**
+ * The account's last line in the book's order, for the next write under the
+ * ledger lock (FOL-713): its instant (a new line never sorts before it) and
+ * its pots snapshot. `pots` is trusted only when that line is also the one
+ * written last (the highest id): a line imported later with an older
+ * instant sorts before it and was not in its snapshot, so the caller must
+ * replay (null pots).
+ */
+export async function lastLineDb(tenant: string, on: Db): Promise<{ at: number; pots: unknown } | null> {
+  const [last] = await on
+    .select({ id: ledger.id, at: ledger.at, pots: ledger.pots })
+    .from(ledger)
+    .where(eq(ledger.tenant, tenant))
+    .orderBy(desc(ledger.at), desc(ledger.id))
+    .limit(1);
+  if (!last) return null;
+  const [top] = await on.select({ id: sql<string>`max(${ledger.id})::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+  const newest = Number(top?.id ?? 0) === last.id;
+  return { at: last.at.getTime(), pots: newest ? (last.pots ?? null) : null };
+}
+
+/** The account's ledger lock, held to the end of the transaction `on`: one
+ *  writer at a time per account (FOL-713), across every pod. */
+export async function lockLedgerDb(tenant: string, on: Db): Promise<void> {
+  await on.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`ledger:${tenant}`}))`);
 }
 
 /** Has this run been charged? The index is the authority; this is the
