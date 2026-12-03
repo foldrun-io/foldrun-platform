@@ -57,7 +57,7 @@ import {
   isSplicedRecord,
 } from "../../foldrun-core/src/store.ts";
 import {
-  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns } from "../../foldrun-core/src/runner.ts";
+  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
 import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { redriveUnsettled, settleRun } from "./settle.ts";
@@ -640,6 +640,10 @@ export async function queueCompactionAfter(tenant: string, workspace: string, ru
     // Not compacted automatically (a limit, for now).
     if (ctx.shared === true) return null;
     if (run.status !== "completed" && run.status !== "failed") return null;
+    // FOL-703: a run that needs a feature this release does not hold (it was
+    // refused for it) starts no compaction, which would carry only what this
+    // release knows to copy (Codex r2).
+    if (unknownRunNeeds(run).length) return null;
     // An agent run: the one top-level step of the agents route (flow `adhoc:<agent>`).
     const agent = run.flow.startsWith("adhoc:") ? run.flow.slice("adhoc:".length) : null;
     const top = run.steps.filter((s) => !s.subagentOf);
@@ -999,6 +1003,10 @@ export async function rerunFrom(
   if (source.customer) await admitCustomerStart(tenant, source.customer);
   // Nor a held one while held runs are off (FOL-695).
   assertHeldRunsOn(source.allowedHosts);
+  // FOL-703: nor one that needs a feature this release does not hold — the
+  // re-run would drop what it does not know to copy and run wider.
+  const unknownNeeds = unknownRunNeeds(source);
+  if (unknownNeeds.length) throw refusal(`run ${runId} needs ${unknownNeeds.join(", ")}, which this release does not hold — it cannot be re-run here; nothing was started`, 409);
 
   // Re-runs exist to iterate: fix the flow, re-run the step. So the reset
   // steps take their orders from the flow file as it reads *now*, not as it
@@ -1209,6 +1217,8 @@ export async function rerunFrom(
       ...(source.customer ? { customer: source.customer } : {}),
       // FOL-695: held to the same hosts — a re-run never runs wider.
       ...(source.allowedHosts ? { allowedHosts: source.allowedHosts } : {}),
+      // FOL-703: and needs what the source needed, and what it carries.
+      ...(runNeedsOf(source).length ? { needs: runNeedsOf(source) } : {}),
       // FOL-595: who asked for the re-run pays for it, as they started it.
       ...(opts.payer ? { payer: opts.payer } : {}),
       rerunOf: { run: runId, step: idx + 1, ...(edited ? { instruction: edited } : {}) },

@@ -116,6 +116,17 @@ test("the project's shared conversation is never compacted in the background: it
   });
 });
 
+test("a turn that needs a feature this release does not hold queues no compaction (FOL-703, Codex r2)", async () => {
+  await withData(async () => {
+    earlierTurns(25);
+    const turn = await finishedTurn({ omitted: 4 });
+    const refused = { ...turn, status: "failed" as const, needs: ["hosts-v2"] };
+    writeRun("acme", "desk", refused);
+    assert.equal(await queueCompactionAfter("acme", "desk", refused), null);
+    assert.equal(compactions().length, 0);
+  });
+});
+
 test("two triggers make one compaction, keyed by the newest checkpoint and the newest uncovered turn; one waiting blocks every other trigger", async () => {
   await withData(async () => {
     earlierTurns(25);
