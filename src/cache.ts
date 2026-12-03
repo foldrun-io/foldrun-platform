@@ -272,6 +272,26 @@ export async function takeLease(key: string, owner: string, ttlMs: number): Prom
   }
 }
 
+/** Extend a lease only if this owner still holds it — never take a free
+ *  one (FOL-686): a holder that has let go cannot win it back by renewing
+ *  late. False when it is someone else's, gone, or Redis does not answer. */
+export async function renewLease(key: string, owner: string, ttlMs: number): Promise<boolean> {
+  const c = cache();
+  if (!c) return false;
+  try {
+    const r = await c.eval(
+      `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`,
+      1,
+      `lease:${key}`,
+      owner,
+      String(ttlMs),
+    );
+    return Number(r) === 1;
+  } catch {
+    return false;
+  }
+}
+
 /** Who holds it, or null. For deciding whether a claim's owner is still
  *  alive — the value is the owner string takeLease stored. */
 export async function leaseOwner(key: string): Promise<string | null | undefined> {

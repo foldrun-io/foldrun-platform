@@ -2275,6 +2275,13 @@ export function startWorker() {
       }
       await releaseWorkerLease().catch(() => {});
       opsLog("info", "worker.lease_released");
+      // Held trigger connections (FOL-686): their last open time onto the
+      // ledger and their leases back before the process goes — bounded, so
+      // a slow ledger cannot hold a rollout.
+      await Promise.race([
+        import("./socket-triggers.ts").then((m) => m.closeAllSocketTriggers("the platform is shutting down")),
+        new Promise((r) => setTimeout(r, 5_000).unref()),
+      ]).catch(() => {});
       process.exit(0);
     }, 250);
     poll.unref();

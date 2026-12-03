@@ -103,6 +103,7 @@ function fake(over: Partial<SocketDeps> = {}): Fake {
     readCursor: async (_t, w, flow) => f.cursors.get(`${w}/${flow}`) ?? null,
     writeCursor: async (_t, w, flow, c) => void (c ? f.cursors.set(`${w}/${flow}`, c) : f.cursors.delete(`${w}/${flow}`)),
     takeLease: async (k) => (f.lease ? (f.leases.add(k), true) : false),
+    renewLease: async (k) => f.lease && f.leases.has(k),
     releaseLease: async (k) => void f.leases.delete(k),
     deliver: async (_t, _w, _f, msg) => (f.delivered.push(msg), "started"),
     writeState: async (_t, w, flow, s) => {
@@ -493,11 +494,13 @@ test("a failed ledger write is tried again from the same start; a price change s
   const srv = await wsServer();
   let fail = true;
   let price = 0.01;
+  const tried: string[] = [];
   const f = fake({ price: () => price, meterSliceMs: 50 });
   setSocketDepsForTest({
     price: () => price,
     funds: async () => null,
     takeLease: async () => true,
+    renewLease: async () => true,
     releaseLease: async () => {},
     deliver: async () => "started",
     writeState: async (_t, w, flow, st) => void f.states.set(`${w}/${flow}`, st),
@@ -506,7 +509,10 @@ test("a failed ledger write is tried again from the same start; a price change s
     meterSliceMs: 50,
     limits: { ...SOCKET_TRIGGER_LIMITS, backoffFirstMs: 30, backoffMaxMs: 120, stableAfterMs: 50, openTimeoutMs: 2_000 },
     meter: async (_t, sl) => {
-      if (fail) throw new Error("ledger away");
+      if (fail) {
+        tried.push(`${sl.from}/${sl.secs}`);
+        throw new Error("ledger away");
+      }
       f.meters.push({ secs: sl.secs, from: sl.from, id: sl.id, ...(sl.perHour !== undefined ? { perHour: sl.perHour } : {}) });
     },
   });
@@ -519,9 +525,11 @@ test("a failed ledger write is tried again from the same start; a price change s
     fail = false;
     await new Promise((r) => setTimeout(r, 80));
     await reconcileSocketTriggers([flow]); // tried again, whole
-    assert.equal(f.meters.length, 1);
+    assert.equal(tried.length, 1);
     const first = f.meters[0]!;
-    assert.ok(first.secs >= 0.14, `the failed slice was not lost (${first.secs}s)`);
+    assert.equal(`${first.from}/${first.secs}`, tried[0], "the failed slice went again exactly as it was cut");
+    const total = f.meters.reduce((n, m) => n + m.secs, 0);
+    assert.ok(total >= 0.14, `no open time was lost (${total}s)`);
     assert.equal(first.perHour, 0.01);
     price = 0.02;
     await reconcileSocketTriggers([flow]);
@@ -561,6 +569,58 @@ test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the f
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: two}`))]);
     await until("the third ask", () => asks.length >= 3, 3_000);
     assert.equal(asks.at(-1)!["last-event-id"], "9");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+// ---- Codex round 2 (FOL-686)
+
+test("SSE handover: the stored cursor never passes an event still waiting to become a run", async () => {
+  const server = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 1\ndata: {"n":1}\n\nid: 2\ndata: {"n":2}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const f = fake({ deliver: async (_t, _w, _f, msg) => (f.delivered.push(msg), await held, "started") });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the first delivery in hand", () => f.delivered.length === 1);
+    assert.equal(f.cursors.get("desk/feed"), undefined, "nothing handled yet: no cursor");
+    setTimeout(release, 50);
+    await reconcileSocketTriggers([]); // undeployed while event 1 is in admission and 2 waits
+    assert.equal(f.delivered.length, 1, "the waiting event was not delivered by a holder that let go");
+    assert.equal(f.cursors.get("desk/feed"), undefined, "removed with the flow");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("SSE: a stream that ends at once is not left connected — it tries again; an id that cannot be a header is not kept", async () => {
+  let asks = 0;
+  const seen: (string | undefined)[] = [];
+  const server = http.createServer((req, res) => {
+    asks++;
+    seen.push(req.headers["last-event-id"] as string | undefined);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end("id: café\ndata: x\n\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("asked again", () => asks >= 3, 3_000);
+    assert.ok(f.history.some((h) => h.state === "reconnecting"));
+    assert.deepEqual(seen.slice(0, 3), [undefined, undefined, undefined]);
+    assert.equal(f.cursors.get("desk/feed"), undefined);
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();

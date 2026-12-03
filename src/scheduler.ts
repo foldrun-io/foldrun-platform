@@ -738,6 +738,19 @@ function holdsLease(now: number): boolean {
   return true;
 }
 
+/** Without Redis: does this process hold the scheduler's file lease right
+ *  now? Read only, no renewal — what a held trigger connection's lease is on
+ *  a single-node install, so a scheduler that stalled past the lease and was
+ *  replaced lets go of its connections (FOL-686). */
+export function holdsSchedulerFileLease(now = Date.now()): boolean {
+  try {
+    const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number };
+    return current.owner === OWNER && now - current.renewedAt < LEASE_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
 /** Redis when the install has one — `SET NX PX` has no read-then-write
  *  window, so two pods can never both think they hold it; the file
  *  otherwise. Same shape as the worker's. */
