@@ -249,7 +249,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     if (kind === "tool") {
       const fallback = path.basename(f.path) === "tool.md" ? folder : path.basename(f.path, ".md");
       const def = parseToolDef(front, fallback, body);
-      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script, MCP and GraphQL shapes");
+      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script, MCP, GraphQL and WebSocket shapes");
       if (typeof front.run === "string") {
         const program = path.posix.join(path.posix.dirname(f.path), front.run);
         if (path.basename(f.path) !== "tool.md") add(f.path, "a tool with run: is a folder: write it as tools/<name>/tool.md with the program beside it");
