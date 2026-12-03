@@ -1032,6 +1032,9 @@ export interface CallWho {
    *  unattributed. Written on the model_usage row (tool calls too, through
    *  holdToolCall); it changes nothing about what is admitted. */
   payer?: string | null;
+  /** FOL-660: the run step's meter id, from its lease: written on the
+   *  model_usage row so the call is tied to the step that made it. */
+  meter?: string | null;
   /** False: never on the plan's allowance — a login key past its share
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
@@ -1436,7 +1439,7 @@ export async function admitCall(
   const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : chargeMargin(), legacyMargin: chargeMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),

@@ -2900,7 +2900,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   const meterAs: CallWho = lease.job
     ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
   // A plan's allowance pays a tool call first, as at the API door (loginTools).
   const payer = via === "login" ? loginTools(meterAs) : meterAs;
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
@@ -3888,7 +3888,7 @@ async function forwardExchange(
     const admitted = await admitCall(
       lease.job
         ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null }
-        : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.grant.customer ? { customer: lease.grant.customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) },
+        : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(lease.grant.customer ? { customer: lease.grant.customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) },
       supplyCall.provider,
       method,
       supplyCall.pathname,
@@ -4160,7 +4160,7 @@ async function forwardToDoor(
   // Metered as the run's own call (its row carries the run), or the job's.
   const meterAs: CallWho = lease.job
     ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
   // The same load limits as a gateway key, for the account's runs together
   // (Codex review): the pool reads usage before a call and records it after,
   // so many calls at once could all pass one allowance check. A 429 here is

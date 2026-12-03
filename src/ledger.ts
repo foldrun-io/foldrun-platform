@@ -640,6 +640,44 @@ export const recordSearchSession = (tenant: string, session: { podName: string; 
  * somebody has to own it, and pretending it was free would hide a desk that
  * runs forty times a day.
  */
+/** `amount` split by `weights` in whole micro-dollars (FOL-660): each part
+ *  floored, the leftover micro-dollars handed out one each by largest
+ *  remainder, so the parts sum to the amount exactly and none is negative.
+ *  All weights zero (or none positive): every part 0 — the caller decides
+ *  where such an amount goes. */
+export function splitMicro(amount: number, weights: readonly number[]): number[] {
+  const total = weights.reduce((n, w) => n + (w > 0 ? w : 0), 0);
+  const m = Math.round(amount * 1e6);
+  if (!(total > 0) || !(m > 0)) return weights.map(() => 0);
+  const parts = weights.map((w, i) => {
+    const exact = w > 0 ? (m * w) / total : 0;
+    return { i, m: Math.floor(exact), frac: exact - Math.floor(exact) };
+  });
+  let left = m - parts.reduce((n, p) => n + p.m, 0);
+  for (const p of [...parts].filter((p) => weights[p.i] > 0).sort((a, b) => b.frac - a.frac || a.i - b.i)) {
+    if (left <= 0) break;
+    p.m += 1;
+    left -= 1;
+  }
+  return parts.map((p) => p.m / 1e6);
+}
+
+/** A run line's charge split by step (FOL-660), by the same weights the
+ *  ledger splits it by agent: what each step's billed tokens and seconds
+ *  list at. A carried step was billed in the run it came from, and a step
+ *  that never ran held nothing: both weigh 0. Index-aligned with `steps`;
+ *  an amount no step weighs anything toward is all 0 (tied to no step). */
+export function attributeToSteps(
+  steps: { costUsd?: number | null; computeSecs?: number | null; status?: string; credential?: string; supply?: StepSupply; meteredAtDoor?: boolean; tries?: StepAttempt[]; carriedFrom?: string | null }[],
+  charge: number,
+  pricing?: PriceSnapshot | null,
+): number[] {
+  const weights = steps.map((s) =>
+    (s.status === "completed" || s.status === "failed") && !s.carriedFrom ? billing().stepWeight(billedTokenCost(s), s.computeSecs ?? 0, pricing) : 0,
+  );
+  return splitMicro(charge, weights);
+}
+
 export function attributeToAgents(
   steps: { agent: string; costUsd?: number | null; computeSecs?: number | null; status?: string; credential?: string; supply?: StepSupply; tries?: StepAttempt[] }[],
   charge: number,

@@ -16,7 +16,7 @@
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { accountDir, listTenants, readRun, writeRunAsync, runComputeMeter, runMeter, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { accountDir, listTenants, readRun, writeRunAsync, runListMeter, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
@@ -46,7 +46,8 @@ const chargeRun: Charge = (tenant, workspace, runId, run) =>
     tenant,
     workspace,
     runId,
-    { ...runMeter(run), compute: runComputeMeter(run) },
+    // The same meter the run's estimate prices (FOL-660).
+    runListMeter(run),
     // What this cost is only half the question; which desk and which agent
     // it cost it on is the half that decides anything. Stamped on the line,
     // so it survives the run record being pruned. At the prices the run

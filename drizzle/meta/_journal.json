@@ -645,6 +645,13 @@
       "when": 1796273318595,
       "tag": "0091_ledger_draw",
       "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "7",
+      "when": 1796290583342,
+      "tag": "0092_model_usage_meter",
+      "breakpoints": true
     }
   ]
 }
