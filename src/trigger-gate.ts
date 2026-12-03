@@ -20,7 +20,8 @@
 // State: one row per flow in the database (flow-state.ts) — the throttle's
 // floor, the burst a debounce holds, when disable_after switched it off —
 // or data/triggers.json on an install without one. Delivery ids live in
-// Redis where there is one, so every pod answers "seen it" the same way.
+// Redis where there is one, and in the database (or the file) beside it, so
+// every pod answers "seen it" the same way.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -64,43 +65,126 @@ const IDEMPOTENCY_TTL_MS = 24 * 3600_000;
  *  not a policy: without one, a busy hook grows the list forever. */
 const IDEMPOTENCY_MAX = 5000;
 
-// ---- delivery ids, without Redis.
+// ---- delivery ids, without Redis (or while it does not answer).
 //
-// The file when the install has no database (one process, one file); this
-// process's memory when it has a database but no Redis — dedup then holds
-// within a pod, which is the most a pod can promise without a shared
-// atomic store, and the boot log says so.
-let memorySeen: Seen[] = [];
-let warnedNoRedis = false;
+// The file when the install has no database (one process, one file); a row
+// per id in platform_marks when it has one (tenant "", kind "idem"), so every
+// pod answers "seen it" the same way: each pod kept its own list in memory,
+// and two pods could both admit one key (FOL-729).
 
-function loadSeen(): Seen[] {
-  if (!databaseEnabled()) return readTriggerFile().seen ?? [];
-  if (!warnedNoRedis) {
-    warnedNoRedis = true;
-    console.warn("[triggers] no Redis: delivery ids are remembered per pod, not across the fleet");
-  }
-  return memorySeen;
+/** Where an id is remembered when Redis is not the answer. */
+interface SeenStore {
+  /** The id's entry while it is live (its 24 hours), or undefined. */
+  get(h: string, now: number): Promise<Seen | undefined>;
+  /** Claim it unless it is live already: atomic across every pod. */
+  claim(h: string, now: number, tenant?: string, runId?: string): Promise<{ dup: false } | { dup: true; runId: string }>;
+  /** Remember it, whatever was there. */
+  put(h: string, now: number, tenant: string, runId: string): Promise<void>;
+  /** Name the run a claim started, if it has none yet. */
+  setRun(h: string, runId: string): Promise<void>;
+  /** Give back a claim that never got a run. */
+  release(h: string): Promise<void>;
 }
 
-function storeSeen(seen: Seen[]): void {
-  if (!databaseEnabled()) {
+const fileSeen: SeenStore = {
+  async get(h, now) {
+    return pruneSeen(readTriggerFile().seen, now).find((s) => s.h === h);
+  },
+  // Check and claim in one synchronous step: no other start in this process
+  // runs between them (Codex r9).
+  async claim(h, now, tenant, runId) {
     const f = readTriggerFile();
-    f.seen = seen;
+    const seen = pruneSeen(f.seen, now);
+    const hit = seen.find((s) => s.h === h);
+    if (hit) return { dup: true, runId: hit.runId ?? "" };
+    f.seen = [...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }];
     writeTriggerFile(f);
-    return;
-  }
-  memorySeen = seen;
-}
+    return { dup: false };
+  },
+  async put(h, now, tenant, runId) {
+    const f = readTriggerFile();
+    const seen = pruneSeen(f.seen, now);
+    if (seen.some((s) => s.h === h)) return;
+    f.seen = [...seen, { h, at: now, t: tenant, ...(runId ? { runId } : {}) }];
+    writeTriggerFile(f);
+  },
+  async setRun(h, runId) {
+    const f = readTriggerFile();
+    const hit = (f.seen ?? []).find((s) => s.h === h);
+    if (!hit || hit.runId) return;
+    hit.runId = runId;
+    writeTriggerFile(f);
+  },
+  async release(h) {
+    const f = readTriggerFile();
+    const seen = f.seen ?? [];
+    const i = seen.findIndex((s) => s.h === h && !s.runId);
+    if (i === -1) return;
+    seen.splice(i, 1);
+    writeTriggerFile(f);
+  },
+};
 
+/** The rows: the database's clock keeps the 24 hours, and the primary key decides a claim. */
+const LIVE = `updated_at > now() - interval '${IDEMPOTENCY_TTL_MS / 1000} seconds'`;
+let lastIdemPrune = 0;
+async function idemQuery(text: string, values: unknown[]): Promise<{ rows: Record<string, unknown>[] }> {
+  const { db } = await import("./db.ts");
+  const pool = db();
+  if (!pool) throw new Error("trigger gate: no database");
+  return pool.query(text, values);
+}
+const dbSeen: SeenStore = {
+  async get(h) {
+    const r = await idemQuery(`SELECT data FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND key = $1 AND ${LIVE}`, [h]);
+    if (!r.rows[0]) return undefined;
+    const d = r.rows[0].data as { runId?: string; t?: string };
+    return { h, at: 0, ...(d.t ? { t: d.t } : {}), ...(d.runId ? { runId: d.runId } : {}) };
+  },
+  async claim(h, now, tenant, runId) {
+    // An expired row is taken over as a new claim; a live one answers.
+    const r = await idemQuery(
+      `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ('', 'idem', $1, $2::jsonb)
+       ON CONFLICT (tenant, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+         WHERE NOT (platform_marks.${LIVE})
+       RETURNING 1 AS made`,
+      [h, JSON.stringify({ ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) })],
+    );
+    if (now - lastIdemPrune > 10 * 60_000) {
+      lastIdemPrune = now;
+      void idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND NOT (${LIVE})`, []).catch((err) => cacheMissed("idem-prune", err));
+    }
+    if (r.rows.length) return { dup: false };
+    return { dup: true, runId: (await dbSeen.get(h, now))?.runId ?? "" };
+  },
+  async put(h, _now, tenant, runId) {
+    await idemQuery(
+      `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ('', 'idem', $1, $2::jsonb)
+       ON CONFLICT (tenant, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+      [h, JSON.stringify({ t: tenant, ...(runId ? { runId } : {}) })],
+    );
+  },
+  async setRun(h, runId) {
+    await idemQuery(
+      `UPDATE platform_marks SET data = jsonb_set(data, '{runId}', to_jsonb($2::text)) WHERE tenant = '' AND kind = 'idem' AND key = $1 AND COALESCE(data->>'runId', '') = ''`,
+      [h, runId],
+    );
+  },
+  async release(h) {
+    await idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND key = $1 AND COALESCE(data->>'runId', '') = ''`, [h]);
+  },
+};
+
+const seenStore = (): SeenStore => (databaseEnabled() ? dbSeen : fileSeen);
 
 // "Have we seen this?" has to be answered atomically across pods, or two
 // web pods receiving the same retried delivery both look, both see nothing,
 // and both start a run — defeating idempotency exactly when it matters,
 // because senders retry in parallel on a timeout. Redis SET NX is that
-// answer when the install has Redis; the file is the fallback for one box,
-// where there is one process to race with and it is this one.
-/** Redis is configured but did not answer: the claim falls to the file, which
- *  another web pod may not share — logged, so a duplicate run has a trail. */
+// answer when the install has Redis; the database's primary key (or, on one
+// box, the file this one process writes) when it has not.
+/** Redis is configured but did not answer: the claim falls to the database
+ *  or the file — logged, so a duplicate run has a trail. */
 function cacheMissed(op: string, err: unknown): void {
   opsLog("warn", "trigger_gate.cache_unavailable", { op, error: err instanceof Error ? err.message : String(err) });
 }
@@ -109,10 +193,11 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
   // cacheClient, not cache(): the client queues nothing while it connects, so
   // the first claim on a pod that has just started fell to the file (17 Nov 2026).
   const c = await cacheClient();
+  const store = seenStore();
   // The fallback is read first and written too, whichever store claims: a
   // key claimed while Redis was away stays claimed when it is back, and one
   // claimed in Redis stays claimed if it goes (Codex r10).
-  const before = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  const before = await store.get(h, now);
   if (before) return { dup: true, runId: before.runId ?? "" };
   if (c) {
     const k = `idem:${h}`;
@@ -120,8 +205,7 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
       const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
       if (taken === "OK") {
         try {
-          const seen = pruneSeen(loadSeen(), now);
-          if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
+          await store.claim(h, now, tenant, runId);
         } catch (err) {
           // The mirror could not be written: the claim is given back, so the
           // caller's failure leaves nothing that answers its retry (Codex r11).
@@ -132,18 +216,12 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
       }
       return { dup: true, runId: (await c.get(k)) ?? "" };
     } catch (err) {
-      // Redis unreachable: fall through to the file rather than admit
-      // everything or refuse everything.
+      // Redis unreachable: fall through to the database or the file rather
+      // than admit everything or refuse everything.
       cacheMissed("claim", err);
     }
   }
-  // Check and claim in one synchronous step: no other start in this process
-  // runs between them (Codex r9).
-  const seen = pruneSeen(loadSeen(), now);
-  const hit = seen.find((s) => s.h === h);
-  if (hit) return { dup: true, runId: hit.runId ?? "" };
-  storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
-  return { dup: false };
+  return store.claim(h, now, tenant, runId);
 }
 
 /** The claim's value (the run id it names, or "" for none), or null if unclaimed. */
@@ -157,11 +235,9 @@ async function claimOf(h: string, now: number): Promise<string | null> {
       cacheMissed("legacy", err);
     }
   }
-  const hit = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  const hit = await seenStore().get(h, now);
   return hit ? (hit.runId ?? "") : null;
 }
-
-
 
 /** Drop what has expired, then bound each tenant to its own newest
  *  IDEMPOTENCY_MAX. A single ring across accounts let one busy hook push
@@ -494,9 +570,7 @@ async function markLegacy(tenant: string, workspace: string, flow: string, deliv
         cacheMissed("legacy-mark", err);
       }
     }
-    const now = Date.now();
-    const seen = pruneSeen(loadSeen(), now);
-    if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, t: tenant, ...(runId ? { runId } : {}) }]);
+    await seenStore().put(h, Date.now(), tenant, runId);
   } catch (err) {
     opsLog("warn", "trigger_gate.legacy_mark_failed", { tenant, workspace, flow, error: err instanceof Error ? err.message : String(err) });
   }
@@ -602,11 +676,7 @@ export async function noteRequestRun(
         cacheMissed("note-run", err);
       }
     }
-    const seen = loadSeen();
-    const hit = seen.find((s) => s.h === h);
-    if (!hit || hit.runId) return;
-    hit.runId = runId;
-    storeSeen(seen);
+    await seenStore().setRun(h, runId);
   } catch {
     // best effort: the claim already stopped the second run, which is the job
   }
@@ -630,11 +700,7 @@ export async function releaseRequestKey(tenant: string, workspace: string, scope
         cacheMissed("release", err);
       }
     }
-    const seen = loadSeen();
-    const i = seen.findIndex((s) => s.h === h && !s.runId);
-    if (i === -1) return;
-    seen.splice(i, 1);
-    storeSeen(seen);
+    await seenStore().release(h);
   } catch {
     // best effort
   }
@@ -932,7 +998,6 @@ export async function noteRunStarted(tenant: string, workspace: string, flow: st
 
 /** For tests: nothing remembered about any flow. */
 export async function resetTriggerState(): Promise<void> {
-  memorySeen = [];
   windowClaims.clear();
   await resetFlowState();
 }
