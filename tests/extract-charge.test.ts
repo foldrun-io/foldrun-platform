@@ -255,6 +255,7 @@ test("Codex review: an older parser behind the one that probed is refused before
   assert.equal(x.extractCost({ pages: 0, scannedPages: 0, seconds: 0.425 }, LOCKED), 0.000043, "42.5 micro-dollars is 43, not 42");
   assert.equal(x.extractCost({ pages: 1, scannedPages: 0, seconds: 0 }, { ...LOCKED, pageUsd: 0.0010004999995 }), 0.001, "just under a half stays down");
   assert.equal(x.extractCost({ pages: 0, scannedPages: 0, seconds: 480.155 }, { ...LOCKED, mediaMinuteUsd: 0.75 }), 6.001938, "an exact half at another price rounds up too");
+  assert.equal(x.extractCost({ pages: 0, scannedPages: 0, seconds: 1050.001 }, { ...LOCKED, mediaMinuteUsd: 0.599999 }), 10.499992, "…and a fraction under the half, however large the sum, stays down");
 });
 
 test("foldrun_extract: the round's payer reaches the read (pricedRunners); where extraction is charged a call with no payer is refused before anything is fetched", async () => {
