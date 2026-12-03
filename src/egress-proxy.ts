@@ -2186,6 +2186,21 @@ export function fillBasicAuth(value: string, host: string, secrets: Record<strin
  * pointed at the sink and marked; reads pass; a live lease passes
  * everything. Exported so the rule is a test and not a network call.
  */
+/** The most of a body a test run's held request is read for (Codex, 3 Dec
+ *  2026): past it the request is refused unread, never buffered whole. */
+export const TEST_BODY_MAX = 1024 * 1024;
+class TestBodyTooLarge extends Error {}
+async function readTestBody(req: AsyncIterable<Buffer>): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let n = 0;
+  for await (const c of req) {
+    n += c.length;
+    if (n > TEST_BODY_MAX) throw new TestBodyTooLarge();
+    parts.push(c);
+  }
+  return Buffer.concat(parts);
+}
+
 export async function testModeVerdict(
   test: boolean,
   method: string,
@@ -2207,7 +2222,14 @@ export async function testModeVerdict(
   })();
   const verdict = testPolicy(method, host, targetPath);
   if (verdict.action === "allow") return { kind: "pass" };
-  const raw = ["GET", "HEAD"].includes(method.toUpperCase()) ? "" : (await readBody()).toString("utf8");
+  let raw: string;
+  try {
+    raw = ["GET", "HEAD"].includes(method.toUpperCase()) ? "" : (await readBody()).toString("utf8");
+  } catch (err) {
+    if (!(err instanceof TestBodyTooLarge)) throw err;
+    const summary = `a body over ${TEST_BODY_MAX} bytes, not read`;
+    return { kind: "refuse", status: 413, body: refusalBody(method, host, targetPath, ""), text: `test: ${method} ${host}${targetPath} refused — ${summary}`, effect: { kind: "refused", host, method, path: targetPath, summary } };
+  }
   // Never a value: what the pod sent carried placeholders, and the summary
   // is cut before any substitution — so the trace can quote it.
   const summary = bodySummary(raw);
@@ -3743,7 +3765,7 @@ async function forwardExchange(
     for (const k of Object.keys(headers)) if (k.toLowerCase() === "content-length") delete headers[k];
   }
   let body: ReadableStream | Buffer | undefined = gatewayBody ?? (hasBody ? (Readable.toWeb(req) as unknown as ReadableStream) : undefined);
-  const verdict = await testModeVerdict(lease.test === true, method, host, parsed.target, async () => gatewayBody ?? Buffer.concat(await req.toArray()));
+  const verdict = await testModeVerdict(lease.test === true, method, host, parsed.target, async () => gatewayBody ?? (await readTestBody(req)));
   if (verdict.kind !== "pass") {
     await store().append(lease.key, { kind: "effect", text: verdict.text, effect: verdict.effect });
     if (verdict.kind === "refuse") {
@@ -4679,7 +4701,8 @@ async function handleForwardHttp(req: http.IncomingMessage, res: http.ServerResp
 export function interceptedTarget(t: { host: string; port: number }, raw: string | undefined): string | null {
   const p = raw ?? "/";
   if (!p.startsWith("/") || p.startsWith("//") || p.includes("\\")) return null;
-  const target = `https://${t.host}${t.port === 443 ? "" : `:${t.port}`}${p}`;
+  const bare = t.host.replace(/^\[|\]$/g, "");
+  const target = `https://${bare.includes(":") ? `[${bare}]` : bare}${t.port === 443 ? "" : `:${t.port}`}${p}`;
   try {
     const u = new URL(target);
     if (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() !== t.host.replace(/^\[|\]$/g, "").toLowerCase() || u.username || u.password) return null;
