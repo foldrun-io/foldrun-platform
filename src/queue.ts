@@ -245,6 +245,27 @@ async function undoAdmitted(tenant: string, workspace: string, runId: string, re
   }
 }
 
+/** Queued and never begun: nothing a worker did shows on it. */
+function untouched(run: RunRecord | null): boolean {
+  return Boolean(run && run.status === "queued" && run.steps.every((st) => st.status === "pending"));
+}
+
+/**
+ * A run whose start may have stopped between its record and its queue (a
+ * crash, a lost answer): lined up now if it is still queued, untouched and
+ * has no job, its snapshot and inputs held again first (FOL-686, Codex r10).
+ * Called under the run's request lock (run-requests.ts startOnce), so no
+ * other start of it is in flight. A run with a job, or begun, is left alone.
+ */
+export async function lineUpStranded(tenant: string, workspace: string, runId: string): Promise<void> {
+  const run = readRun(tenant, workspace, runId);
+  if (!untouched(run)) return;
+  if (databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId)) return;
+  if (!(await snapshotKeptOrFailed(tenant, workspace, runId))) return;
+  await enqueue({ tenant, workspace, runId, tags: run!.tags ?? [] }, { first: true });
+  opsLog("warn", "queue.stranded_lined_up", { tenant, workspace, runId });
+}
+
 /** Is a job for this run in the file queue? A queue folder that is not a
  *  folder holds no job; any other read error throws. */
 function fileJobExists(runId: string): boolean {
@@ -560,13 +581,17 @@ export async function enqueueFlowRun(
     } catch {
       throw err;
     }
-    if (!landed) {
+    // No job is not enough: a worker that took the job and finished (or
+    // parked) the run has let its row go too. Only a run no worker has
+    // touched — still queued, no step begun — is taken back (Codex r10).
+    if (!landed && untouched(readRun(tenant, workspace, run.id))) {
       // Not queued: the record is taken back with its money, as a lost input
       // or snapshot does above. A queued run with no job was lined up only by
       // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
       await undoAdmitted(tenant, workspace, run.id);
       throw err;
     }
+    if (!landed) throw err;
   }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the

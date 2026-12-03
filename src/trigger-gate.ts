@@ -47,6 +47,7 @@ import {
   takeBurst,
   type Seen,
   type FlowCursor,
+  type Pending,
 } from "./flow-state.ts";
 export { quarantinedFlows } from "./flow-state.ts";
 export type { Pending } from "./flow-state.ts";
@@ -106,11 +107,20 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
   // cacheClient, not cache(): the client queues nothing while it connects, so
   // the first claim on a pod that has just started fell to the file (17 Nov 2026).
   const c = await cacheClient();
+  // The fallback is read first and written too, whichever store claims: a
+  // key claimed while Redis was away stays claimed when it is back, and one
+  // claimed in Redis stays claimed if it goes (Codex r10).
+  const before = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  if (before) return { dup: true, runId: before.runId ?? "" };
   if (c) {
     const k = `idem:${h}`;
     try {
       const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
-      if (taken === "OK") return { dup: false };
+      if (taken === "OK") {
+        const seen = pruneSeen(loadSeen(), now);
+        if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
+        return { dup: false };
+      }
       return { dup: true, runId: (await c.get(k)) ?? "" };
     } catch (err) {
       // Redis unreachable: fall through to the file rather than admit
@@ -142,29 +152,26 @@ async function claimedBefore(h: string, now: number): Promise<boolean> {
   return pruneSeen(loadSeen(), now).some((s) => s.h === h);
 }
 
-/** A keyed delivery folded into a burst that fired: remembered 24 hours in
- *  the idempotency store, so its redelivery is a duplicate. */
-async function markHeard(tenant: string, workspace: string, request: string, now: number): Promise<void> {
-  const h = hash(`heard/${tenant}/${workspace}/${request}`);
-  const c = await cacheClient();
-  if (c) {
-    try {
-      await c.set(`idem:${h}`, "heard", "PX", IDEMPOTENCY_TTL_MS);
-      return;
-    } catch (err) {
-      cacheMissed("heard", err);
-    }
+/** Keyed deliveries folded into a burst: each answered from now on by the
+ *  burst's run. With the database, a made request row per delivery naming the
+ *  run (run-requests.ts; kept as long as the run is); without one, the file's
+ *  idempotency entries, for 24 hours (FOL-686, Codex r10). */
+async function recordHeard(tenant: string, workspace: string, flow: string, requests: readonly string[], runId: string, now: number): Promise<void> {
+  if (!requests.length) return;
+  const { requestRowsKept, markRequestsHeard } = await import("./run-requests.ts");
+  if (requestRowsKept()) {
+    await markRequestsHeard(tenant, workspace, requests, runId, flow);
+    return;
   }
-  if (!pruneSeen(loadSeen(), now).some((s) => s.h === h)) rememberSeen({ h, at: now, t: tenant });
+  const seen = pruneSeen(loadSeen(), now);
+  const have = new Set(seen.map((s) => s.h));
+  const add = requests.map((r) => hash(`heard/${tenant}/${workspace}/${r}`)).filter((h) => !have.has(h));
+  if (add.length) storeSeen([...seen, ...add.map((h) => ({ h, at: now, t: tenant, runId }))]);
 }
 
 async function heardBefore(tenant: string, workspace: string, request: string): Promise<boolean> {
   // Both stores: a mark that fell to the fallback while Redis was away still counts.
   return claimedBefore(hash(`heard/${tenant}/${workspace}/${request}`), Date.now());
-}
-
-function rememberSeen(entry: Seen): void {
-  storeSeen([...pruneSeen(loadSeen(), entry.at), entry]);
 }
 
 
@@ -349,14 +356,36 @@ export async function admitTrigger(
     // it becomes is unattributed — never one member's by a race. Folded in
     // atomically, with a keyed delivery's request id in the same write: held
     // is handled, so a redelivery is a duplicate (FOL-686, Codex r9).
-    const merged = await mergeBurst(tenant, workspace, flow.name, {
-      firesAt: now + flow.debounce * 1000,
-      body: (opts.body ?? "").slice(0, 20_000),
-      tag: opts.tag ?? "event",
-      ...(request ? { key: request } : {}),
-    });
-    // A burst already carrying its most ids: this one is remembered as heard instead.
-    if (request && !merged.held) await markHeard(tenant, workspace, request, now);
+    const merge = () =>
+      mergeBurst(tenant, workspace, flow.name, {
+        firesAt: now + flow.debounce! * 1000,
+        body: (opts.body ?? "").slice(0, 20_000),
+        tag: opts.tag ?? "event",
+        ...(request ? { key: request } : {}),
+      });
+    let merged: Awaited<ReturnType<typeof mergeBurst>>;
+    if (request) {
+      // A keyed delivery is looked up and folded in under its request's lock:
+      // two copies at once are one fold, and a copy whose burst already fired
+      // finds its key answered by the burst's run (fireBurst writes those
+      // answers before it takes the burst) — never a second count or burst
+      // (Codex r10).
+      const { withRequestLock } = await import("./run-requests.ts");
+      const out = await withRequestLock(tenant, workspace, request, async () => {
+        const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, request, await getCursor(tenant, workspace, flow.name), true);
+        if (handled) return { handled };
+        const m = await merge();
+        // A burst already carrying its most ids: this one is answered as heard by the burst instead.
+        if (!m.held) await recordHeard(tenant, workspace, flow.name, [request], `brst.${m.pending.id ?? "full"}`, now);
+        return { merged: m };
+      });
+      if ("handled" in out) {
+        const detail = `already handled this ${flow.idempotency}${out.handled !== true ? ` (run ${out.handled})` : ""} — no run started`;
+        note("duplicate", detail);
+        return { admit: false, reason: "duplicate", detail };
+      }
+      merged = out.merged!;
+    } else merged = await merge();
     cursor.pending = merged.pending;
     const detail = `debounce: ${flow.debounce}s — held, and fires once the events stop`;
     note("debounced", detail);
@@ -382,7 +411,7 @@ export function deliveryRequest(flow: string, deliveryKey: string): string {
 /** Already handled: held in a burst, folded into one that fired, or its run
  *  made (the run id, when known). A read error is not "absent": it throws,
  *  and the delivery fails rather than starting a second run. */
-async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string, cursor: FlowCursor): Promise<string | true | null> {
+async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string, cursor: FlowCursor, locked = false): Promise<string | true | null> {
   if (cursor.pending?.keys?.includes(request)) return true;
   if (await heardBefore(tenant, workspace, request)) return true;
   // Claimed by the gate as it was before FOL-686, inside its 24 hours.
@@ -391,10 +420,17 @@ async function deliveryHandled(tenant: string, workspace: string, flow: string, 
   // Without the database the run records are the only answer, and a record
   // is visible before its run is queued (and taken back if that fails): only
   // startOnce, under the request's lock, may read them (Codex r9).
-  if (!requestRowsKept()) return null;
+  // Under the request's lock (a debounced delivery's fold) they may.
+  if (!requestRowsKept()) {
+    if (!locked) return null;
+    const { runOfRequest } = await import("./run-lookup.ts");
+    return runOfRequest(tenant, workspace, request)?.id ?? null;
+  }
   const row = await requestRow(tenant, workspace, request);
   // Reserved and not made is a start in progress (or one that died): the
-  // start's own lock decides, so it is not answered here.
+  // start's own lock decides, so it is not answered here — unless this is
+  // that lock, where any row is a start of this delivery.
+  if (locked && row) return row.runId;
   return row?.made ? row.runId : null;
 }
 
@@ -427,8 +463,8 @@ export class TriggerRefused extends Error {
   }
 }
 
-/** A keyed delivery's start under its flow's throttle: the window is read and
- *  the run made (its window started by noteRunStarted) under one lock per
+/** A keyed delivery's start under its flow's throttle: the window is read,
+ *  started and the run made under one lock per
  *  flow, across pods, so two deliveries with different keys cannot both start
  *  inside one window (FOL-686, Codex r9). */
 async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo, make: () => Promise<RunRecord>): Promise<RunRecord> {
@@ -441,7 +477,16 @@ async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo,
       recordTriggerEvent(tenant, workspace, { t: new Date(now).toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "throttled", detail });
       throw new TriggerRefused("throttled", detail);
     }
-    return make();
+    // The window is started before the run is made, under the lock, and put
+    // back if the make fails: never a made run whose window a lost write left
+    // open (Codex r10).
+    await patchCursor(tenant, workspace, flow.name, { lastRunAt: now });
+    try {
+      return await make();
+    } catch (err) {
+      await patchCursor(tenant, workspace, flow.name, { lastRunAt: last || null }).catch((e) => cacheMissed("throttle-restore", e));
+      throw err;
+    }
   });
 }
 
@@ -568,35 +613,45 @@ export async function rollbackTrigger(
   }
 }
 
-/**
- * Bursts whose quiet window has passed. The scheduler calls this on its tick
- * and starts each one; taking them removes them, so a tick that crashes
- * after this point loses a run rather than firing it forever.
- */
-export async function dueDebounced(now = Date.now()): Promise<{
+/** A burst whose quiet window has passed, as read (dueDebounced). */
+export interface DueBurst {
   tenant: string;
   workspace: string;
   flow: string;
   body: string;
   tag: string;
   count: number;
-}[]> {
-  const out: Awaited<ReturnType<typeof dueDebounced>> = [];
-  for (const { tenant, workspace, flow, pending: p } of await heldBursts()) {
-    if (p.firesAt > now) continue;
-    // Taken as it is read: a tick that crashes after this point loses a
-    // run rather than firing it forever. Taking it starts the throttle
-    // window, as any start does.
-    // Its deliveries are remembered as heard BEFORE the burst is taken: a
-    // crash between the two leaves the burst to fire on the next tick, never
-    // a redelivery free to start a second burst (FOL-686, Codex r8). Taken
-    // only if it is still exactly this burst (Codex r9): one that grew
-    // meanwhile keeps its new deadline and fires later, with its last body.
-    for (const k of p.keys ?? []) await markHeard(tenant, workspace, k, now);
-    if (!(await takeBurst(tenant, workspace, flow, p, now))) continue;
-    out.push({ tenant, workspace, flow, body: p.body, tag: p.tag, count: p.count });
-  }
-  return out;
+  pending: Pending;
+}
+
+/**
+ * Bursts whose quiet window has passed. Read only: the scheduler starts each
+ * with fireBurst(), which takes it once its run is made, so a tick that stops
+ * part way leaves it to the next (FOL-686, Codex r10).
+ */
+export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
+  return (await heldBursts())
+    .filter(({ pending: p }) => p.firesAt <= now)
+    .map(({ tenant, workspace, flow, pending: p }) => ({ tenant, workspace, flow, body: p.body, tag: p.tag, count: p.count, pending: p }));
+}
+
+/**
+ * Start a due burst's run at most once, then take the burst. The run is made
+ * under the burst's own request id (`brst.<id>`, run-requests.ts startOnce):
+ * a tick that stopped after making it finds it again and only takes the
+ * burst. Its deliveries are answered by that run before the burst is taken,
+ * so a redelivery is a duplicate at every point in between. "pending": the
+ * project's records are still files mid-import, ask again next tick.
+ */
+export async function fireBurst(b: DueBurst, create: (id: string, request: string) => Promise<RunRecord>, now = Date.now()): Promise<"made" | "replayed" | "gone" | "pending"> {
+  const { startOnce } = await import("./run-requests.ts");
+  const request = `brst.${b.pending.id ?? hash(JSON.stringify(b.pending))}`;
+  const r = await startOnce(b.tenant, b.workspace, request, { flow: b.flow, contextId: null, test: false, customer: null }, (id) => create(id, request));
+  if ("pending" in r) return "pending";
+  const runId = "made" in r ? r.made.id : "replayed" in r ? r.replayed.id : r.gone;
+  await recordHeard(b.tenant, b.workspace, b.flow, b.pending.keys ?? [], runId, now);
+  await takeBurst(b.tenant, b.workspace, b.flow, b.pending, now);
+  return "made" in r ? "made" : "replayed" in r ? "replayed" : "gone";
 }
 
 /**

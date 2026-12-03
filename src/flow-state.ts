@@ -124,7 +124,14 @@ export interface Pending {
   /** The request ids of the deliveries folded in (an `idempotency:` key's,
    *  FOL-686): written with the burst, so a redelivery is known held. */
   keys?: string[];
+  /** This burst's own id, given when its first event is folded in: the run
+   *  it becomes is started under it (request `brst.<id>`), so a tick that
+   *  stopped part way starts it again at most once (FOL-686, Codex r10). */
+  id?: string;
 }
+
+/** A new burst's id. */
+export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 
 /** The gates' memory of one flow. `undefined` fields are "nothing recorded". */
 export interface FlowCursor {
@@ -359,21 +366,23 @@ export async function mergeBurst(
     const prev = f.pending?.[k];
     const keys = [...(prev?.keys ?? [])];
     const held = !next.key || keys.includes(next.key) || (keys.length < BURST_KEYS_MAX && keys.push(next.key) > 0);
-    const pending: Pending = { firesAt: next.firesAt, body: next.body, tag: next.tag, count: (prev?.count ?? 0) + 1, ...(keys.length ? { keys } : {}) };
+    const pending: Pending = { firesAt: next.firesAt, body: next.body, tag: next.tag, count: (prev?.count ?? 0) + 1, ...(keys.length ? { keys } : {}), id: prev?.id ?? newBurstId() };
     f.pending ??= {};
     f.pending[k] = pending;
     writeTriggerFile(f);
     return { held, pending };
   }
   const key = next.key ?? null;
+  const id = newBurstId();
   const r = await ormRequired().execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
       jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1,
-        'keys', CASE WHEN ${key}::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(${key}::text) END),
+        'keys', CASE WHEN ${key}::text IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(${key}::text) END, 'id', ${id}::text),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
       pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+        'id', COALESCE(flow_state.pending->>'id', ${id}::text),
         'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1,
         'keys', CASE
           WHEN ${key}::text IS NULL
@@ -388,26 +397,45 @@ export async function mergeBurst(
 }
 
 /**
- * Take exactly this burst, if it is still the one stored: cleared and the
- * throttle's window started, in one compare-and-set. A burst that grew since
- * it was read is left for a later tick, its new deadline and body intact.
+ * Take this burst once its run is made: cleared, and the throttle's window
+ * started. One that grew since it was read (same id, more events) keeps what
+ * came after: its other keys and count, under a new id, to fire as its own
+ * burst at its own deadline (FOL-686, Codex r10). False when the burst is no
+ * longer stored (taken already). A burst written before ids is taken only if
+ * it is exactly as read.
  */
 export async function takeBurst(tenant: string, workspace: string, flow: string, expected: Pending, now: number): Promise<boolean> {
+  const rest = (cur: Pending): Pending | null => {
+    if (JSON.stringify(cur) === JSON.stringify(expected)) return null;
+    const keys = (cur.keys ?? []).filter((k) => !(expected.keys ?? []).includes(k));
+    return { ...cur, count: Math.max(1, cur.count - expected.count), ...(keys.length ? { keys } : { keys: [] }), id: newBurstId() };
+  };
+  const same = (cur: Pending | undefined | null): cur is Pending =>
+    Boolean(cur) && (expected.id ? cur!.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
   if (!databaseEnabled()) {
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
-    if (JSON.stringify(f.pending?.[k]) !== JSON.stringify(expected)) return false;
-    delete f.pending![k];
+    const cur = f.pending?.[k];
+    if (!same(cur)) return false;
+    const left = rest(cur);
+    if (left) f.pending![k] = left;
+    else delete f.pending![k];
     f.lastRun ??= {};
     f.lastRun[k] = now;
     writeTriggerFile(f);
     return true;
   }
-  const r = await ormRequired().execute(sql`
-    UPDATE flow_state SET pending = NULL, last_run_at = ${new Date(now)}, updated_at = now()
-    WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} AND pending = ${JSON.stringify(expected)}::jsonb
-    RETURNING flow`);
-  return r.rows.length > 0;
+  return ormRequired().transaction(async (t) => {
+    const r = await t.execute<{ pending: Pending | null }>(sql`
+      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const cur = r.rows[0]?.pending ?? null;
+    if (!same(cur)) return false;
+    const left = rest(cur);
+    await t.execute(sql`
+      UPDATE flow_state SET pending = ${left ? JSON.stringify(left) : null}::jsonb, last_run_at = ${new Date(now)}, updated_at = now()
+      WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
+    return true;
+  });
 }
 
 /** Set only these of a flow's gate fields (null clears one), leaving its

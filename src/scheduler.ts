@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
-import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
+import { loadScheduleState, saveScheduleState, takeBurst, type ScheduleState } from "./flow-state.ts";
 import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
@@ -68,7 +68,7 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst } from "./trigger-gate.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
 import { sweepGatesAndSlas } from "./watchdog.ts";
@@ -921,8 +921,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   }
   // The rest is the install's — every account's bursts, and the chores.
   if (scoped) return due;
-  // Bursts whose quiet window has passed. Taken from the state as they are
-  // read, so a failure here loses a run rather than repeating it forever.
+  // Bursts whose quiet window has passed. Each is started under its own
+  // request id and taken only once its run is made (fireBurst): a failure
+  // here leaves it for the next tick, never a second run (FOL-686, Codex r10).
   for (const b of await dueDebounced(now.getTime())) {
     const flow = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
     const stamp = (outcome: TriggerOutcome, detail: string) =>
@@ -932,18 +933,28 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
       stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      await takeBurst(b.tenant, b.workspace, b.flow, b.pending, now.getTime()).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }
     try {
       const body = b.count > 1 ? `${b.body}\n\n(${b.count} events collapsed by debounce: ${flow.debounce}s)` : b.body;
       // FOL-595: unattributed — a burst merges events from any number of
       // causes, so it is nobody's to pay for (trigger-gate.ts).
-      await enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, b.tag, body), flow.name, flow.model, ["debounced"]);
+      const fired = await fireBurst(b, (id, request) => enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, b.tag, body), flow.name, flow.model, ["debounced"], null, { id, request }), now.getTime());
+      if (fired === "pending") continue;
+      if (fired !== "made") continue; // made on an earlier tick that stopped before taking it: taken now, said then
       stamp("started", b.count > 1 ? `${b.count} events collapsed by debounce:` : "");
       opsLog("info", "scheduler.queued", { tenant: b.tenant, workspace: b.workspace, flow: b.flow, kind: "debounced", count: b.count });
     } catch (err) {
       stamp(failedOutcome(refusalCode(err)), err instanceof Error ? err.message : String(err));
       opsError("scheduler.debounced_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+      // A refusal (a status: no funds, a paused project) is final for the
+      // burst, as it was; anything else (a store that did not answer, the
+      // account's waiting line full) is tried again on the next tick.
+      const status = (err as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status < 500 && status !== 429 && refusalCode(err) !== "waiting_cap") {
+        await takeBurst(b.tenant, b.workspace, b.flow, b.pending, now.getTime()).catch((e) => opsError("scheduler.debounced_drop_failed", e, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      }
     }
   }
   // The chores, on the reconcile's cadence and under the HOUSEKEEPING

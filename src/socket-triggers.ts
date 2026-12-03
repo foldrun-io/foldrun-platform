@@ -354,10 +354,6 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
     recordTriggerEvent(tenant, workspace, { t: new Date().toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "overlap-skipped", detail: "overlap: skip — a run of this flow is still live, so this message started nothing" });
-  if (flow.overlap === "skip" && flowHasLiveRun(tenant, workspace, flow.name)) {
-    overlapSkipped();
-    return "dropped";
-  }
   const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" ? (msg.id ?? null) : null), msg.text);
   // A keyed event-stream message can be read again safely: its run is made
   // at most once under its request id. So a failure that may pass (a store
@@ -367,10 +363,17 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
   const replayable = Boolean(key && flow.idempotency && msg.sse);
   const passing = (err: unknown) => {
     const status = (err as { status?: unknown } | null)?.status;
-    return typeof status !== "number" || refusalCode(err) === "waiting_cap";
+    // A store that did not answer (billing_unreadable is a 503) passes too (Codex r10).
+    return typeof status !== "number" || status >= 500 || status === 429 || refusalCode(err) === "waiting_cap";
   };
   let gate: Awaited<ReturnType<typeof admitTrigger>>;
   try {
+    // Read inside the retry boundary: a runs store that did not answer is a
+    // failure that may pass, never a message moved past (Codex r10).
+    if (flow.overlap === "skip" && flowHasLiveRun(tenant, workspace, flow.name)) {
+      overlapSkipped();
+      return "dropped";
+    }
     gate = await admitTrigger(tenant, workspace, flow, {
       deliveryKey: key,
       body: msg.text,

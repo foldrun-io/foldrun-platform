@@ -150,6 +150,20 @@ const asRow = (r: Record<string, unknown>): RunRequestRow => ({
   createdAt: new Date(r.created_at as string).toISOString(),
 });
 
+/** Deliveries folded into a burst (FOL-686): each request id is answered,
+ *  from now on, by the burst's run, as made (its redelivery is a duplicate).
+ *  Rows already there are left as they are. */
+export async function markRequestsHeard(tenant: string, workspace: string, requests: readonly string[], runId: string, flow: string): Promise<void> {
+  if (!requests.length) return;
+  await withClient((c) =>
+    c.query(
+      `INSERT INTO run_requests (tenant, workspace, request, run_id, flow, made)
+       SELECT $1, $2, r, $3, $4, true FROM unnest($5::text[]) AS r ON CONFLICT DO NOTHING`,
+      [tenant, workspace, runId, flow, requests],
+    ),
+  );
+}
+
 /** The row for this request id, or null when no start used it. */
 export async function requestRow(tenant: string, workspace: string, request: string): Promise<RunRequestRow | null> {
   const r = await withClient((c) => c.query(`SELECT * FROM run_requests WHERE tenant=$1 AND workspace=$2 AND request=$3`, [tenant, workspace, request]));
@@ -292,7 +306,11 @@ export async function startOnce(
     if (!requestRowsKept()) {
       // A single machine without the database: the run records answer.
       const existing = runOfRequest(tenant, workspace, request);
-      if (existing) return { replayed: existing };
+      if (existing) {
+        const { lineUpStranded } = await import("./queue.ts");
+        await lineUpStranded(tenant, workspace, existing.id);
+        return { replayed: existing };
+      }
       return { made: await create(newRunId()) };
     }
     let row = (await requestRow(tenant, workspace, request)) ?? (await adoptFilesRun(tenant, workspace, request));
@@ -305,8 +323,16 @@ export async function startOnce(
     if (what) throw new Error(`request ${request} already started ${row.runId}, ${what}`);
     const run = readRun(tenant, workspace, row.runId);
     if (run) {
-      if (run.request !== request) throw new Error(`run ${row.runId} does not carry request ${request}`);
-      if (!row.made) await mark(row.runId);
+      // A delivery folded into a burst is answered by the burst's run, which carries the burst's request.
+      if (run.request !== request && !(row.made && run.request?.startsWith("brst."))) throw new Error(`run ${row.runId} does not carry request ${request}`);
+      if (!row.made) {
+        // Its record is there but its start may have stopped before the queue
+        // (a crash, a lost answer): lined up now, under the lock, before it is
+        // answered as made (Codex r10). A no-op for a run already lined up.
+        const { lineUpStranded } = await import("./queue.ts");
+        await lineUpStranded(tenant, workspace, run.id);
+        await mark(row.runId);
+      }
       return { replayed: run };
     }
     // Read the row again: a run deleted after the first read is gone, never made again.
