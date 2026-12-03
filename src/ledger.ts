@@ -488,7 +488,10 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
     // that line.
     const have = new Set(book.map((e) => e.key).filter((k): k is string => typeof k === "string"));
     // Also within the set: two lines under one key are one too many.
-    const lines = built.filter((e) => !(e.key && (have.has(e.key) || !have.add(e.key))));
+    // A run's one line, as the database's (tenant, run_id) index holds it.
+    const runs = new Set(book.filter((e) => e.kind === "run" && e.runId).map((e) => e.runId!));
+    const twice = (e: LedgerEntry) => (e.key && (have.has(e.key) || !have.add(e.key))) || (e.kind === "run" && e.runId && (runs.has(e.runId) || !runs.add(e.runId)));
+    const lines = built.filter((e) => !twice(e));
     if (lines.length < built.length && (all || built.length > 1)) return null;
     if (!lines.length) return null;
     for (const e of lines) stampBucket(e);

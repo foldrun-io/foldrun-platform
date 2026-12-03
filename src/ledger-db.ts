@@ -112,7 +112,9 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       bucket: entry.bucket ?? null,
       payer: entry.payer ?? null,
       draw: entry.draw ?? null,
-      pots: entry.pots ?? null,
+      // A line from history keeps its draw but never its snapshot: the
+      // file's pots never saw the lines already here (Codex on B2a, round 3).
+      pots: asWritten ? null : (entry.pots ?? null),
     })
     .onConflictDoNothing()
     .returning({ id: ledger.id });
