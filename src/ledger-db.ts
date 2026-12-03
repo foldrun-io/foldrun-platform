@@ -19,7 +19,7 @@
 
 import crypto from "node:crypto";
 import { asc, desc, eq, sql } from "drizzle-orm";
-import { orm, ormRequired, type Db } from "./db.ts";
+import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
@@ -77,7 +77,13 @@ export function entryKey(entry: LedgerEntry): string {
  * disagree by exactly the double charge this exists to prevent.
  */
 export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWritten = false): Promise<boolean> {
-  const q = on ?? ormRequired();
+  // Every writer takes the account's ledger lock (FOL-713, Codex on B2a): a
+  // line written beside a locked writer (a partner top-up) would otherwise
+  // land under a snapshot that never saw it. The lock is re-entrant, so a
+  // writer that already holds it (appendLocked) passes straight through.
+  if (!on) return tx((t) => appendDb(tenant, entry, t, asWritten));
+  await lockLedgerDb(tenant, on);
+  const q = on;
   // A line from history goes in as it was written: a grant from before the
   // two pots carries no bucket, and that absence is what makes the charges
   // under it replay by the old rule (foldrun-admin credits.ts creditBuckets).
