@@ -19,6 +19,7 @@ import net from "node:net";
 import tls from "node:tls";
 import http from "node:http";
 import { egressHooks, startEgressProxy, stopEgressProxy } from "../src/egress-proxy.ts";
+import { http2Public } from "../src/ssrf.ts";
 import { offeredAlpn, peekClientHello } from "../src/egress-h2.ts";
 import { leafFor } from "../src/egress-ca.ts";
 import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
@@ -106,6 +107,13 @@ async function startUpstream(): Promise<Upstream> {
         const n = Number(req[1] ?? 0);
         for (let k = 1; k <= n; k++) stream.write(frame(str(1, `#${k}`)));
         stream.end();
+        return;
+      }
+      if (path === "/demo.v1.Greeter/Reset") {
+        // Headers and part of a message, then a reset: CANCEL raises no error.
+        stream.respond({ ":status": 200, "content-type": "application/grpc" });
+        stream.write(Buffer.from([0, 0, 0, 0, 9, 10]));
+        setTimeout(() => stream.close(http2.constants.NGHTTP2_CANCEL), 30);
         return;
       }
       stream.respond({ ":status": 200, "content-type": "application/grpc", "grpc-status": "12" }, { endStream: true });
@@ -341,4 +349,110 @@ test("a ClientHello spread over two TLS records is read whole (Codex r3)", async
   assert.deepEqual(await peeked, ["h2"]);
   c.destroy();
   srv.close();
+});
+
+// ---- Codex r9 (FOL-680): the proxy-side review -----------------------------
+
+test("a ClientHello in many small records is read; past 32 records it is not a hello (r9)", async () => {
+  const hello = await clientHello(["h2"]);
+  const body = hello.subarray(5, 5 + hello.readUInt16BE(3));
+  const rec = (b: Buffer) => Buffer.concat([Buffer.from([0x16, hello[1]!, hello[2]!, b.length >> 8, b.length & 0xff]), b]);
+  const split = (n: number) => {
+    const size = Math.ceil(body.length / n);
+    const out: Buffer[] = [];
+    for (let i = 0; i < body.length; i += size) out.push(rec(body.subarray(i, i + size)));
+    return Buffer.concat(out);
+  };
+  const peek = async (bytes: Buffer) => {
+    const srv = net.createServer();
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const got = new Promise<{ v: string[] | null; back: Buffer }>((resolve) =>
+      srv.once("connection", (s) =>
+        void peekClientHello(s, 2000).then((v) => {
+          // Every byte received is put back for TLS.
+          const back = s.read() as Buffer | null;
+          resolve({ v, back: back ?? Buffer.alloc(0) });
+          s.destroy();
+        }),
+      ),
+    );
+    const c = net.connect((srv.address() as net.AddressInfo).port, "127.0.0.1");
+    c.on("error", () => undefined);
+    await new Promise<void>((r) => c.once("connect", () => r()));
+    // A byte at a time: the old reader rescanned from byte zero on each.
+    for (const b of bytes) c.write(Buffer.from([b]));
+    const out = await got;
+    c.destroy();
+    srv.close();
+    return out;
+  };
+  const ten = split(10);
+  const a = await peek(ten);
+  assert.deepEqual(a.v, ["h2"]);
+  assert.equal(a.back.length, ten.length, "all of it put back");
+  assert.equal((await peek(split(40))).v, null);
+});
+
+test("an upstream dial is given up when the caller goes; TLS setup that throws closes its socket (r9)", async () => {
+  // A server that takes TCP and never speaks TLS: the dial waits in TLS.
+  const closed: Promise<void>[] = [];
+  const srv = net.createServer((s) => {
+    // Read (and drop) what comes, so the peer's close is seen.
+    s.resume();
+    s.on("error", () => undefined);
+    closed.push(new Promise<void>((r) => s.once("close", () => r())));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const port = (srv.address() as net.AddressInfo).port;
+  try {
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const pending = http2Public(`https://localhost:${port}`, { timeoutMs: 20_000, signal: ac.signal });
+    setTimeout(() => ac.abort(), 100);
+    await assert.rejects(pending, /given up/);
+    assert.ok(Date.now() - t0 < 5_000, "not left to its timeout");
+    await Promise.race([Promise.all(closed), new Promise((_, rej) => setTimeout(() => rej(new Error("socket left open")), 3_000))]);
+
+    closed.length = 0;
+    await assert.rejects(http2Public(`https://localhost:${port}`, { timeoutMs: 20_000, clientCert: { cert: "not a certificate", key: "not a key" } }));
+    await Promise.race([Promise.all(closed), new Promise((_, rej) => setTimeout(() => rej(new Error("socket left open after a TLS setup error")), 3_000))]);
+  } finally {
+    srv.close();
+  }
+});
+
+test("through the relay: an upstream reset ends the call at once, a refusal's trace has no query, the call is metered (r9)", async () => {
+  const up = await startUpstream();
+  try {
+    await withProxy(async () => {
+      const grant = (): EgressGrant => ({ secrets: { GREET_TOKEN: { value: "v", hosts: ["localhost"] } } });
+      const target = { host: "localhost", port: up.port, plaintext: false };
+      const req = Buffer.concat([Buffer.from([10, 1]), Buffer.from("x")]);
+      const call = (proxy: string, path: string) =>
+        grpcCall(target, { proxy }, { path, requests: [req], metadata: { authorization: "Bearer ${GREET_TOKEN}" }, timeoutMs: 15_000, maxMessages: 5 });
+
+      const live = (await egressHooks.lease({ tenant: "acme", runId: "run-grpc-r9", grant: grant(), step: 0, meter: "aa00bb00-1111-2222-3333-444455556666" } as never))!;
+      const t0 = Date.now();
+      const reset = await call(live.proxy!, "/demo.v1.Greeter/Reset");
+      assert.notEqual(reset.code, 0, reset.message);
+      assert.ok(Date.now() - t0 < 5_000, `ended in ${Date.now() - t0} ms, not at the idle timeout`);
+      const ok = await call(live.proxy!, "/demo.v1.Greeter/SayHello");
+      assert.equal(ok.code, 0, ok.message);
+      await live.release();
+      const receipt = await live.traffic();
+      assert.ok(receipt && receipt.rxBytes > 0 && receipt.txBytes > 0, JSON.stringify(receipt));
+
+      // A refusal inside the relay (the platform's model key over gRPC): its
+      // trace names the path, never the query.
+      const supply = (await egressHooks.lease({ tenant: "acme", runId: "run-grpc-r9-supply", grant: { secrets: { GREET_TOKEN: { value: "v", hosts: ["localhost"], supply: true } } } as never }))!;
+      const off = await call(supply.proxy!, "/demo.v1.Greeter/SayHello?sig=QUERYSECRET");
+      assert.notEqual(off.code, 0);
+      const log = JSON.stringify(await supply.drainLog());
+      assert.match(log, /gRPC localhost\/demo\.v1\.Greeter\/SayHello refused/, log);
+      assert.doesNotMatch(log, /QUERYSECRET/);
+      await supply.release();
+    });
+  } finally {
+    await up.close();
+  }
 });

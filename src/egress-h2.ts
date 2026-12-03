@@ -68,6 +68,12 @@ export interface H2Deps<L extends H2Lease> {
   testModeVerdict(test: boolean, method: string, host: string, target: string, readBody: () => Promise<Buffer>): Promise<{ kind: "pass" } | { kind: "refuse" | "forward"; text: string; effect: unknown }>;
   append(key: string, line: { kind: "call"; key: string; ms: number; secrets: string[] } | { kind: "line"; text: string } | { kind: "effect"; text: string; effect: unknown }): Promise<void>;
   upstreamIdleMs(): number;
+  /** The step's traffic meter for one relayed call (traffic-exchanges.ts),
+   *  or null when the lease keeps no receipt. */
+  exchange?(lease: L, browse: boolean): { add(rx: number, tx: number): void; begin(): void; end(): void } | null;
+  /** A call of the lease starts here: what it returns is called when the
+   *  call is over, so a read after the release waits for it. */
+  pending?(token: string): () => void;
   /** LeaseStoreUnavailable, to answer 503-like (UNAVAILABLE). */
   isStoreDown(err: unknown): boolean;
 }
@@ -138,11 +144,18 @@ function relayable(h: http2.IncomingHttpHeaders): http2.OutgoingHttpHeaders {
 export async function relayH2Stream<L extends H2Lease>(
   stream: http2.ServerHttp2Stream,
   headers: http2.IncomingHttpHeaders,
-  t: { token: string; host: string; port: number },
+  t: { token: string; host: string; port: number; browse?: boolean },
   deps: H2Deps<L>,
 ): Promise<void> {
   const started = Date.now();
   stream.on("error", () => undefined);
+  // Known to the lease's release from the start (as forward() is), until
+  // the sandbox's stream closes.
+  const settled = deps.pending?.(t.token);
+  if (settled) {
+    if (stream.closed || stream.destroyed) settled();
+    else stream.once("close", settled);
+  }
   // The sandbox may hang up while the lease is read or the upstream opened:
   // known from the start, so no call is opened for a caller that has gone.
   let gone = stream.closed || stream.destroyed;
@@ -153,6 +166,9 @@ export async function relayH2Stream<L extends H2Lease>(
   });
   const method = String(headers[":method"] ?? "");
   const path = typeof headers[":path"] === "string" ? headers[":path"] : undefined;
+  // What a trace may show of it: the path alone, never its query (a signed
+  // URL's or a token's), and a fixed word for one that is not a path (Codex r9).
+  const shownPath = path === undefined ? "" : /^\/[^?#\s]*/.exec(path)?.[0] ?? " (a path that is not one)";
   const type = String(headers["content-type"] ?? "");
   if (method !== "POST" || !/^application\/grpc(\+[a-z0-9.-]+)?(;|$)/i.test(type)) {
     if (!stream.headersSent && !stream.destroyed) {
@@ -171,7 +187,7 @@ export async function relayH2Stream<L extends H2Lease>(
   if (!lease) return grpcRefuse(stream, GRPC.UNAUTHENTICATED, "egress: no such lease — the step it belonged to is over");
   const host = t.host;
   const refuse = async (code: number, message: string) => {
-    await deps.append(lease!.key, { kind: "line", text: `egress: gRPC ${host}${path ?? ""} refused — ${message.replace(/^egress: /, "")}` }).catch(() => undefined);
+    await deps.append(lease!.key, { kind: "line", text: `egress: gRPC ${host}${shownPath} refused — ${message.replace(/^egress: /, "")}` }).catch(() => undefined);
     grpcRefuse(stream, code, message.startsWith("egress: ") ? message : `egress: ${message}`);
   };
   const target = deps.interceptedTarget(t, path);
@@ -226,10 +242,15 @@ export async function relayH2Stream<L extends H2Lease>(
   out.te = "trailers";
 
   if (gone) return;
+  // The sandbox hanging up while the upstream is dialled gives the dial up
+  // at once: no socket outlives the stream it was opened for (Codex r9).
+  const dial = new AbortController();
+  onGone = () => dial.abort();
   let session: http2.ClientHttp2Session;
   try {
-    session = await http2Public(`${u.protocol}//${u.host}`, { timeoutMs: 30_000, ...(clientCert ? { clientCert } : {}), bound: boundUsed.length > 0 });
+    session = await http2Public(`${u.protocol}//${u.host}`, { timeoutMs: 30_000, ...(clientCert ? { clientCert } : {}), bound: boundUsed.length > 0, signal: dial.signal });
   } catch (err) {
+    if (gone) return;
     const inward = err instanceof PrivateAddressError || (err as { cause?: unknown })?.cause instanceof PrivateAddressError;
     const message = err instanceof Error ? err.message : String(err);
     await deps.append(lease.key, { kind: "line", text: `egress: gRPC ${host} ${inward ? "refused" : "→ unreachable"}: ${message}` }).catch(() => undefined);
@@ -257,6 +278,22 @@ export async function relayH2Stream<L extends H2Lease>(
     return grpcRefuse(stream, GRPC.INTERNAL, `egress: the call could not be made: ${err instanceof Error ? err.message : String(err)}`);
   }
   session.off("error", onSetupError);
+  // The step's traffic receipt (traffic-exchanges.ts), counted as the
+  // HTTP/1.1 door counts an exchange: each head as HTTP/1.1 would write it,
+  // each body as it went, the request's bytes once the site starts its
+  // answer (Codex r9: the h2 relay counted nothing).
+  const meter = deps.exchange?.(lease, t.browse === true) ?? null;
+  meter?.begin();
+  const headBytes = (first: string, h: Record<string, unknown>) =>
+    Buffer.byteLength(first) + Object.entries(h).reduce((n, [k, v]) => (k.startsWith(":") || v === undefined ? n : n + Buffer.byteLength(`${k}: ${Array.isArray(v) ? v.join(", ") : String(v)}\r\n`)), 0) + 2;
+  let txWaiting = headBytes(`POST ${out[":path"]} HTTP/1.1\r\nhost: ${out[":authority"]}\r\n`, out);
+  let answered = false;
+  let metered = false;
+  const meterEnd = () => {
+    if (metered) return;
+    metered = true;
+    meter?.end();
+  };
   let httpStatus = 0;
   let grpcStatus: number | null = null;
   // The status in the first headers: the call's only when no data follows
@@ -284,6 +321,7 @@ export async function relayH2Stream<L extends H2Lease>(
     if (finished) return;
     finished = true;
     clearTimeout(idle);
+    meterEnd();
     if (why) {
       up.close(http2.constants.NGHTTP2_CANCEL);
       if (stream.headersSent && !stream.destroyed && !stream.closed) {
@@ -333,6 +371,11 @@ export async function relayH2Stream<L extends H2Lease>(
   up.on("response", (h, flags) => {
     quiet();
     httpStatus = Number(h[":status"] ?? 0);
+    if (!answered) {
+      answered = true;
+      meter?.add(headBytes(`HTTP/1.1 ${httpStatus}\r\n`, h), txWaiting);
+      txWaiting = 0;
+    }
     const endsHere = (flags & http2.constants.NGHTTP2_FLAG_END_STREAM) !== 0;
     grpcAnswer = httpStatus === 200 && /^application\/grpc(\+[a-z0-9.-]+)?\s*(;|$)/i.test(String(h["content-type"] ?? ""));
     if (h["grpc-status"] !== undefined) headerStatus = { code: statusOf(h["grpc-status"]), message: h["grpc-message"] };
@@ -347,6 +390,7 @@ export async function relayH2Stream<L extends H2Lease>(
   up.on("trailers", (h) => {
     if (h["grpc-status"] !== undefined) grpcStatus = statusOf(h["grpc-status"]);
     trailers = relayable(h);
+    meter?.add(headBytes("", h), 0);
   });
   stream.on("wantTrailers", () => {
     // No trailers: a header status with no data after it stands (as the
@@ -370,6 +414,7 @@ export async function relayH2Stream<L extends H2Lease>(
   up.on("data", (chunk: Buffer) => {
     quiet();
     if (chunk.length) sawData = true;
+    meter?.add(chunk.length, 0);
     if (!stream.write(chunk)) {
       up.pause();
       stream.once("drain", () => up.resume());
@@ -385,8 +430,15 @@ export async function relayH2Stream<L extends H2Lease>(
     if (!stream.destroyed && !stream.closed && stream.headersSent) stream.end();
     done();
   });
+  // A close with no end before it (a reset over unread data; CANCEL raises
+  // no error): the call failed, said now, not at the idle timeout (Codex r9).
+  up.on("close", () => {
+    if (!finished) done(`the call to ${host} closed before it finished${up.rstCode ? ` (HTTP/2 code ${up.rstCode})` : ""}`);
+  });
   stream.on("data", (chunk: Buffer) => {
     quiet();
+    if (answered) meter?.add(0, chunk.length);
+    else txWaiting += chunk.length;
     if (!up.write(chunk)) {
       stream.pause();
       up.once("drain", () => stream.resume());
@@ -443,28 +495,54 @@ export function offeredAlpn(buf: Buffer): string[] | null {
  *  client's ClientHello offers, or null when it did not come whole in time. */
 export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 10_000): Promise<string[] | null> {
   return new Promise((resolve) => {
-    let buf = Buffer.alloc(0);
-    // A ClientHello may span several handshake records: their fragments are
-    // joined (bounded) and read as one record.
+    // A ClientHello may span several handshake records: read record by
+    // record as bytes come, each byte copied a bounded number of times
+    // (Codex r9: rescanning from byte zero on every read was quadratic),
+    // and every byte received put back for TLS at the end.
     const MAX_HELLO = 64 * 1024;
-    const whole = (): Buffer | null | "more" => {
-      const frags: Buffer[] = [];
-      let i = 0;
-      let need = -1;
-      let have = 0;
-      while (i + 5 <= buf.length) {
-        if (buf[i] !== 0x16) return null;
-        const len = buf.readUInt16BE(i + 3);
-        if (i + 5 + len > buf.length) return "more";
-        const frag = buf.subarray(i + 5, i + 5 + len);
+    const MAX_RECORDS = 32;
+    const received: Buffer[] = [];
+    let total = 0;
+    // The bytes not yet read as a whole record.
+    let rest: Buffer[] = [];
+    let restLen = 0;
+    const frags: Buffer[] = [];
+    let have = 0;
+    let need = -1;
+    let records = 0;
+    let version: [number, number] | null = null;
+    const take = (n: number): Buffer => {
+      const all = rest.length === 1 ? rest[0]! : Buffer.concat(rest, restLen);
+      rest = all.length > n ? [all.subarray(n)] : [];
+      restLen = all.length - n;
+      return all.subarray(0, n);
+    };
+    const peekHead = (): Buffer => {
+      if (rest[0]!.length >= 5) return rest[0]!.subarray(0, 5);
+      const all = Buffer.concat(rest, restLen);
+      rest = [all];
+      return all.subarray(0, 5);
+    };
+    /** null: not a ClientHello; "more": wait; else the hello as one record. */
+    const step = (): Buffer | null | "more" => {
+      while (restLen >= 5) {
+        const h = peekHead();
+        if (h[0] !== 0x16) return null;
+        version ??= [h[1]!, h[2]!];
+        const len = h.readUInt16BE(3);
+        if (restLen < 5 + len) return "more";
+        if (++records > MAX_RECORDS) return null;
+        const frag = Buffer.from(take(5 + len).subarray(5));
         frags.push(frag);
         have += frag.length;
-        i += 5 + len;
-        if (need < 0 && have >= 4) need = 4 + Buffer.concat(frags).readUIntBE(1, 3);
+        if (need < 0 && have >= 4) {
+          const first = frags.length === 1 ? frags[0]! : Buffer.concat(frags, have);
+          need = 4 + first.readUIntBE(1, 3);
+        }
         if (need >= 0 && have >= need) {
-          const body = Buffer.concat(frags).subarray(0, need);
-          if (body.length > 0xffff) return null;
-          const head = Buffer.from([0x16, buf[1]!, buf[2]!, 0, 0]);
+          if (need > 0xffff) return null;
+          const body = Buffer.concat(frags, have).subarray(0, need);
+          const head = Buffer.from([0x16, version[0], version[1], 0, 0]);
           head.writeUInt16BE(body.length, 3);
           return Buffer.concat([head, body]);
         }
@@ -476,15 +554,18 @@ export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 1
       socket.off("data", onData);
       socket.off("end", onEnd);
       socket.pause();
-      if (buf.length) socket.unshift(buf);
+      if (total) socket.unshift(received.length === 1 ? received[0]! : Buffer.concat(received, total));
       resolve(v);
     };
     const onData = (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk]);
-      if (buf[0] !== 0x16) return finish(null);
-      if (buf.length > MAX_HELLO) return finish(null);
+      received.push(chunk);
+      total += chunk.length;
+      if (received[0]![0] !== 0x16) return finish(null);
+      if (total > MAX_HELLO) return finish(null);
+      rest.push(chunk);
+      restLen += chunk.length;
       // Wait for every record of the ClientHello (a split header too).
-      const got = whole();
+      const got = step();
       if (got === "more") return;
       return finish(got ? offeredAlpn(got) : null);
     };

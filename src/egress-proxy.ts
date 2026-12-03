@@ -4817,6 +4817,9 @@ const h2Deps: H2Deps<Lease> = {
   testModeVerdict: (test, method, host, target, readBody) => testModeVerdict(test, method, host, target, readBody),
   append: (key, line) => store().append(key, line as CallLine),
   upstreamIdleMs,
+  // A relayed gRPC call is metered as forward() meters an exchange (Codex r9).
+  exchange: (lease, browse) => exchangeMeter(lease, browse ? "exempt" : "billable"),
+  pending: (token) => exchangePending(token),
   isStoreDown: (err) => err instanceof LeaseStoreUnavailable,
 };
 
