@@ -4015,7 +4015,9 @@ export async function loginAllowedFor(tenant: string): Promise<boolean> {
  *  23 Nov 2026): a paying run told to subscribe during an outage is worse
  *  than a 503 it retries. */
 export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "unreadable"> {
-  if (loginAllowedFn(tenant)) return "yes";
+  // Held (FOL-713 B3) closes the operator's own grant too: a switched
+  // account's login calls wait for their door (Codex on B3a, round 3).
+  if (loginAllowedFn(tenant)) return (await entitlementOf(tenant)).kind === "held" ? "no" : "yes";
   if (!loginPoolFn()) return "no";
   const e = await entitlementOf(tenant);
   if (e.kind === "unreadable") {

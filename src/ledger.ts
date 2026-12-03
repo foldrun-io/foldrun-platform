@@ -136,8 +136,9 @@ export interface LedgerEntry {
    *  period it counts in (`period`, that period's start; the subscription's
    *  cap reads it), when the work was used (`usedAt`) and its bought part
    *  per UTC month where it spans more than one (`boughtByMonth`), which
-   *  the wallet's monthly cap reads. */
-  draw?: { plan: number; bought: number; period?: string; usedAt?: string; boughtByMonth?: Record<string, number> };
+   *  the wallet's monthly cap reads. The cutover's own line carries the
+   *  bought usage its period counted before it (`capSpentUsd`). */
+  draw?: { plan: number; bought: number; period?: string; usedAt?: string; boughtByMonth?: Record<string, number>; capSpentUsd?: number };
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
