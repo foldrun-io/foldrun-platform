@@ -76,12 +76,12 @@ export function entryKey(entry: LedgerEntry): string {
  * the caller must not write it to the file either, or the two stores
  * disagree by exactly the double charge this exists to prevent.
  */
-export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWritten = false): Promise<boolean> {
+export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWritten = false, keepPots = false): Promise<boolean> {
   // Every writer takes the account's ledger lock (FOL-713, Codex on B2a): a
   // line written beside a locked writer (a partner top-up) would otherwise
   // land under a snapshot that never saw it. The lock is re-entrant, so a
   // writer that already holds it (appendLocked) passes straight through.
-  if (!on) return tx((t) => appendDb(tenant, entry, t, asWritten));
+  if (!on) return tx((t) => appendDb(tenant, entry, t, asWritten, keepPots));
   await lockLedgerDb(tenant, on);
   const q = on;
   // A line from history goes in as it was written: a grant from before the
@@ -114,7 +114,9 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       draw: entry.draw ?? null,
       // A line from history keeps its draw but never its snapshot: the
       // file's pots never saw the lines already here (Codex on B2a, round 3).
-      pots: asWritten ? null : (entry.pots ?? null),
+      // (Into an empty book the file's lines go in its own order, so its
+      // snapshots stay true there: `keepPots`.)
+      pots: asWritten && !keepPots ? null : (entry.pots ?? null),
     })
     .onConflictDoNothing()
     .returning({ id: ledger.id });
@@ -213,15 +215,31 @@ export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): P
     // Lines the file has and the book does not are a gap for a person: the
     // caller keeps the file (Codex on B2a, rounds 4 and 5).
     const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
+    // What the book holds, by each line's once-only handle, with its amount:
+    // a file line counts as there only when a row under its handle says the
+    // same money (Codex on B2a, round 6: two keyless lines can share one).
+    // A run's charge is one row per run, whatever its key.
+    const held = async () => {
+      const rows = await t.select({ key: ledger.key, usd: ledger.usd, kind: ledger.kind, runId: ledger.runId }).from(ledger).where(eq(ledger.tenant, tenant));
+      return {
+        keys: new Map(rows.map((r) => [r.key, Number(r.usd)])),
+        runs: new Set(rows.filter((r) => r.kind === "run" && r.runId).map((r) => r.runId)),
+      };
+    };
+    const missingOf = (book: Awaited<ReturnType<typeof held>>) =>
+      fromFile.filter((e) => !(e.kind === "run" && e.runId && book.runs.has(e.runId)) && book.keys.get(entryKey(e)) !== Number(e.usd.toFixed(6))).length;
     if (stamped) {
-      const have = new Set((await t.select({ key: ledger.key }).from(ledger).where(eq(ledger.tenant, tenant))).map((r) => r.key));
-      const missing = fromFile.filter((e) => !e.key || !have.has(e.key)).length;
+      const missing = missingOf(await held());
       if (missing) console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) not in a book that already carries pot snapshots — kept for reconciling`);
       return { inserted: 0, ...(missing ? { missing } : {}) };
     }
     const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-    for (const e of fromFile) await appendDb(tenant, e, t, true);
+    for (const e of fromFile) await appendDb(tenant, e, t, true, Number(before) === 0);
     const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-    return { inserted: Number(after) - Number(before) };
+    // A line refused under a handle another line already holds, with other
+    // money, never landed: the file stays for a person.
+    const missing = missingOf(await held());
+    if (missing) console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) could not be copied (a handle held by other money) — kept for reconciling`);
+    return { inserted: Number(after) - Number(before), ...(missing ? { missing } : {}) };
   });
 }

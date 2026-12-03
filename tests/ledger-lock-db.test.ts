@@ -137,3 +137,22 @@ test("a builder's own rows commit with its lines, or not at all", opts, async ()
   const rows = (await orm()!.execute(sql`SELECT tenant FROM b1_side WHERE tenant IN (${tenant}, ${bad})`)) as unknown as { rows: { tenant: string }[] };
   assert.deepEqual(rows.rows.map((r) => r.tenant), [tenant], "the refused set took its side row with it");
 });
+
+test("the backfill keeps a file's snapshots in an empty book, and reports a line it could not copy", opts, async () => {
+  const D = await import("../src/ledger-db.ts");
+  const L = await import("../src/ledger.ts");
+  const tenant = `bf${Date.now()}`;
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  const file = [
+    { t: "2026-12-01T12:00:00.000Z", kind: "grant" as const, usd: 100, key: "bf:g", bucket: "plan" as const },
+    { t: "2026-12-01T11:59:00.000Z", kind: "run" as const, usd: -30, runId: "bf-r", key: "bf:r", pots: { plan: 70, bought: 0 } },
+    // Two keyless lines with one handle and other money: the second cannot land.
+    { t: at, kind: "topup" as const, usd: 10 },
+    { t: at, kind: "topup" as const, usd: 20 },
+  ];
+  const r = await D.backfillLedger(tenant, file);
+  assert.equal(r.inserted, 3);
+  assert.equal(r.missing, 1, "the $20 line is reported, not lost");
+  const book = await L.readLedger(tenant);
+  assert.deepEqual(book.find((e) => e.key === "bf:r")?.pots, { plan: 70, bought: 0 }, "the file's snapshot is kept into an empty book");
+});
