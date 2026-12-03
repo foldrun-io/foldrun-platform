@@ -31,6 +31,7 @@ import {
   masker,
   byteMasker,
   maskJson,
+  jsonText,
   resetSocketTriggersForTest,
   type SocketDeps,
   type SocketMessage,
@@ -729,6 +730,18 @@ test("a deeply nested message is masked without a stack overflow; a too-short se
   const out = maskJson(deep, mask);
   assert.ok(out.includes("[T]") && !out.includes("abcd-secret"));
   assert.equal(maskJson(deep, masker({})), deep, "nothing to mask: the text as it came, unparsed");
+  // Objects as deep, the secret escaped so only the parsed form shows it,
+  // and as deep as a 256 KiB message allows: written back without recursion
+  // (Node 22's JSON.stringify overflowed here on Linux CI).
+  const objs = '{"a":'.repeat(40_000) + '"abcd\\u002dsecret"' + "}".repeat(40_000);
+  const masked = maskJson(objs, mask);
+  assert.equal(masked, '{"a":'.repeat(40_000) + '"[T]"' + "}".repeat(40_000));
+  const arrs = "[".repeat(120_000) + '"abcd-secret"' + "]".repeat(120_000);
+  assert.equal(maskJson(arrs, mask), "[".repeat(120_000) + '"[T]"' + "]".repeat(120_000));
+  // The iterative writer gives JSON.stringify's text for a parsed value.
+  for (const v of [null, 1, -0.5, 1e21, "x\u2028\"y", true, [], {}, [1, [2, {}], { "2": 1, b: [null, "s"], "1": { c: false } }], { "": "", "\u0000k": [[[]]] }]) {
+    assert.equal(jsonText(JSON.parse(JSON.stringify(v))), JSON.stringify(v));
+  }
   const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
   fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
   setSecret(tenant, "PIN", "123");
