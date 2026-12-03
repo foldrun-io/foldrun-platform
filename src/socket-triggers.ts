@@ -158,8 +158,13 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
     }
     const o = v as { stream?: unknown; id?: unknown } | null;
     return o && typeof o.stream === "string" && typeof o.id === "string" ? { stream: o.stream, id: o.id } : null;
-  } catch {
-    return null;
+  } catch (err) {
+    // No cursor yet (no folder, or a torn file read as nothing) is a first
+    // connection; a store that did not answer is not: the caller waits for
+    // the next tick rather than opening at the stream's live edge and
+    // skipping what came during a handover (Codex r12).
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT" || err instanceof SyntaxError) return null;
+    throw err;
   }
 }
 
@@ -401,7 +406,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
       // made is a duplicate (FOL-686, Codex r8).
-      const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id));
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id), key);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else await start();
@@ -1462,7 +1467,14 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // An event stream resumes where the last holder stopped, if it is the same stream.
     let cursor: string | undefined;
     if (spec.protocol === "sse") {
-      const c = await deps.readCursor(w.tenant, w.workspace, w.flow.name);
+      let c: Awaited<ReturnType<typeof deps.readCursor>>;
+      try {
+        c = await deps.readCursor(w.tenant, w.workspace, w.flow.name);
+      } catch (err) {
+        opsLog("warn", "socket_trigger.cursor_unreadable", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, error: err instanceof Error ? err.message : String(err) });
+        await deps.releaseLease(LEASE_PREFIX + k);
+        continue;
+      }
       if (c && c.stream === streamOf(spec)) cursor = c.id;
     }
     if (moved()) {

@@ -152,15 +152,22 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
  *  file's entry, still inside its 24 hours)? Read only: a delivery claimed
  *  by the version before this one is a duplicate through its window. */
 async function claimedBefore(h: string, now: number): Promise<boolean> {
+  return (await claimOf(h, now)) !== null;
+}
+
+/** The claim's value (the run id it names, or "" for none), or null if unclaimed. */
+async function claimOf(h: string, now: number): Promise<string | null> {
   const c = await cacheClient();
   if (c) {
     try {
-      if ((await c.get(`idem:${h}`)) !== null) return true;
+      const v = await c.get(`idem:${h}`);
+      if (v !== null) return v;
     } catch (err) {
       cacheMissed("legacy", err);
     }
   }
-  return pruneSeen(loadSeen(), now).some((s) => s.h === h);
+  const hit = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  return hit ? (hit.runId ?? "") : null;
 }
 
 /** Keyed deliveries folded into a burst: each answered from now on by the
@@ -393,6 +400,7 @@ export async function admitTrigger(
         // A burst already carrying its most ids folds in nothing more: the
         // sender is asked to try again once it has fired (Codex r11).
         if (!m.held) throw Object.assign(new Error(`debounce: ${flow.name}'s burst holds its most ${BURST_KEYS_MAX} deliveries — try again once it has fired`), { status: 503, code: "burst_full", retryAfter: flow.debounce });
+        await markLegacy(tenant, workspace, flow.name, opts.deliveryKey!, "");
         return { merged: m };
       });
       if ("handled" in out) {
@@ -431,7 +439,8 @@ async function deliveryHandled(tenant: string, workspace: string, flow: string, 
   if (cursor.pending?.keys?.includes(request) || cursor.pending?.firing?.keys?.includes(request)) return true;
   if (await heardBefore(tenant, workspace, request)) return true;
   // Claimed by the gate as it was before FOL-686, inside its 24 hours.
-  if (await claimedBefore(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now())) return true;
+  const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now());
+  if (legacy !== null) return legacy || true;
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
   // Without the database the run records are the only answer, and a record
   // is visible before its run is queued (and taken back if that fails): only
@@ -467,9 +476,49 @@ export async function startDelivery(
   flow: FlowInfo,
   request: string,
   create: (id: string) => Promise<RunRecord>,
+  deliveryKey?: string | null,
 ): Promise<import("./run-requests.ts").StartOnce> {
   const { startOnce } = await import("./run-requests.ts");
-  return startOnce(tenant, workspace, request, { flow: flow.name, contextId: null, test: false, customer: null }, flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create);
+  const r = await startOnce(
+    tenant,
+    workspace,
+    request,
+    { flow: flow.name, contextId: null, test: false, customer: null },
+    flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
+    // A copy admitted before the flow began to debounce, racing one folded
+    // into a burst since: the burst has it, under this same lock (Codex r12).
+    async () => {
+      const p = (await getCursor(tenant, workspace, flow.name)).pending;
+      return p?.keys?.includes(request) || p?.firing?.keys?.includes(request) ? { gone: "" } : null;
+    },
+  );
+  if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
+  return r;
+}
+
+/** The delivery as the gate before FOL-686 claimed it (its `idem:` key, or
+ *  the file's entry), for 24 hours: a pod still on that version during a
+ *  rolling deploy then answers its copy as a duplicate, and a single machine
+ *  keeps a deleted run's delivery handled for its window, as it did (Codex
+ *  r12). Best effort: the run or the burst is the claim. */
+async function markLegacy(tenant: string, workspace: string, flow: string, deliveryKey: string, runId: string): Promise<void> {
+  const h = hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`);
+  try {
+    const c = await cacheClient();
+    if (c) {
+      try {
+        await c.set(`idem:${h}`, runId, "PX", IDEMPOTENCY_TTL_MS);
+        return;
+      } catch (err) {
+        cacheMissed("legacy-mark", err);
+      }
+    }
+    const now = Date.now();
+    const seen = pruneSeen(loadSeen(), now);
+    if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, t: tenant, ...(runId ? { runId } : {}) }]);
+  } catch (err) {
+    opsLog("warn", "trigger_gate.legacy_mark_failed", { tenant, workspace, flow, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /** A keyed delivery the gate let through, refused at its start: nothing was
@@ -680,7 +729,7 @@ export async function fireBurst(
   create: (id: string, request: string, burst: { body: string; tag: string; count: number }) => Promise<RunRecord>,
   now = Date.now(),
 ): Promise<"made" | "replayed" | "gone" | "pending" | "skipped"> {
-  const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending);
+  const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending, now);
   if (!taken?.id) return "skipped";
   const { startOnce } = await import("./run-requests.ts");
   const request = `brst.${taken.id}`;

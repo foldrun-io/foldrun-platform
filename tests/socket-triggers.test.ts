@@ -860,3 +860,14 @@ test("a keyed event-stream message whose start failed in passing is read again, 
   assert.equal(await deliverSocketMessage(tenant, "desk", sse, { text: "{}", id: "5", sse: true }, "conn"), "dropped");
   assert.equal(listRunSummaries(tenant, "desk").length, 1);
 });
+
+test("an event-stream cursor that cannot be read is not a first connection (Codex r12)", async () => {
+  const { readSocketCursorForTest, cursorDirForTest } = await import("../src/socket-triggers.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  assert.equal(await readSocketCursorForTest(tenant, "desk", "feed"), null, "none yet");
+  const dir = cursorDirForTest(tenant, "desk", "feed");
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  fs.writeFileSync(dir, "not a folder"); // a store that does not answer
+  await assert.rejects(readSocketCursorForTest(tenant, "desk", "feed"));
+  fs.rmSync(dir, { force: true });
+});

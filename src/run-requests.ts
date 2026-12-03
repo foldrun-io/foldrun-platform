@@ -152,13 +152,16 @@ const asRow = (r: Record<string, unknown>): RunRequestRow => ({
 
 /** Deliveries folded into a burst (FOL-686): each request id is answered,
  *  from now on, by the burst's run, as made (its redelivery is a duplicate).
- *  Rows already there are left as they are. */
+ *  A made row is left as it is; an unmade one (a start that died before its
+ *  record, which the fold found no run for) now names the burst's run (Codex r12). */
 export async function markRequestsHeard(tenant: string, workspace: string, requests: readonly string[], runId: string, flow: string): Promise<void> {
   if (!requests.length) return;
   await withClient((c) =>
     c.query(
       `INSERT INTO run_requests (tenant, workspace, request, run_id, flow, made)
-       SELECT $1, $2, r, $3, $4, true FROM unnest($5::text[]) AS r ON CONFLICT DO NOTHING`,
+       SELECT $1, $2, r, $3, $4, true FROM unnest($5::text[]) AS r
+       ON CONFLICT (tenant, workspace, request) DO UPDATE SET run_id = EXCLUDED.run_id, flow = EXCLUDED.flow, made = true, left_ids = NULL
+       WHERE run_requests.made = false`,
       [tenant, workspace, runId, flow, requests],
     ),
   );
@@ -295,6 +298,9 @@ export async function startOnce(
   request: string,
   who: RunRequestIdentity,
   create: (id: string) => Promise<RunRecord>,
+  /** Asked first, under the lock: an answer other than null is the start's
+   *  (a delivery already held in a debounce burst, FOL-686 Codex r12). */
+  before?: () => Promise<StartOnce | null>,
 ): Promise<StartOnce> {
   const mark = async (runId: string) => {
     if (!(await markRequestMade(tenant, workspace, request, runId))) {
@@ -313,6 +319,8 @@ export async function startOnce(
     return run;
   };
   return withRequestLock(tenant, workspace, request, async (): Promise<StartOnce> => {
+    const first = before ? await before() : null;
+    if (first) return first;
     if (!requestRowsKept()) {
       // A single machine without the database: the run records answer.
       const existing = runOfRequest(tenant, workspace, request);

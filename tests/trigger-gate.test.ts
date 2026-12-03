@@ -87,7 +87,7 @@ async function tickThatDiesAfterMake(now: number) {
   const { sealBurst } = await import("../src/flow-state.ts");
   const { startOnce } = await import("../src/run-requests.ts");
   const [b] = await dueDebounced(now);
-  const taken = b.firing ? b.pending : (await sealBurst("acme", "desk", b.flow, b.pending))!;
+  const taken = b.firing ? b.pending : (await sealBurst("acme", "desk", b.flow, b.pending, now))!;
   const request = `brst.${taken.id}`;
   await startOnce("acme", "desk", request, { flow: b.flow, contextId: null, test: false, customer: null }, async (id) => {
     const run = { ...ranAt(id, "running", 0), flow: b.flow, request } as RunRecord;
@@ -204,10 +204,10 @@ test("a burst's events at once are all counted; one that grew after it was read 
     // Read, then another event folds in before the take: the take is the burst as stored then.
     await admitTrigger("acme", "desk", f, { deliveryKey: "k5", body: "k5", now: t0 + 10 });
     const { sealBurst } = await import("../src/flow-state.ts");
-    const taken = await sealBurst("acme", "desk", "orders", b.pending);
+    const taken = await sealBurst("acme", "desk", "orders", b.pending, t0 + 10 * 60_000);
     assert.equal(taken?.count, 5);
     assert.equal(taken?.body, "k5", "the last event's body");
-    assert.equal(await sealBurst("acme", "desk", "orders", b.pending), null, "taken already");
+    assert.equal(await sealBurst("acme", "desk", "orders", b.pending, t0 + 10 * 60_000), null, "taken already");
     const due = await dueDebounced(t0 + 10 * 60_000);
     assert.equal(due.length, 1);
     assert.equal(due[0].firing, true, "the taken burst waits to be started");
@@ -355,6 +355,60 @@ test("verifier F1 plain: an event folded after the made-then-crash gets a run", 
     await admitTrigger("acme", "desk", f, { body: "B", now: t0 + 4 * 60_000 });
     await fireDue(t0 + 10 * 60_000);
     assert.equal(runsOf(f), 2, "B should have its own run");
+  } finally {
+    w.done();
+  }
+});
+
+// Codex r12.
+test("a burst that grew after the tick read it waits for its new deadline", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("debounce: 2m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "A", now: t0 });
+    const [b] = await dueDebounced(t0 + 3 * 60_000);
+    await admitTrigger("acme", "desk", f, { body: "B", now: t0 + 3 * 60_000 }); // deadline now t0 + 5m
+    assert.equal(await fireBurst(b, async () => assert.fail("fired early"), t0 + 3 * 60_000 + 1), "skipped");
+    assert.equal(runsOf(f), 0);
+    assert.deepEqual(await fireDue(t0 + 6 * 60_000), ["made"]);
+  } finally {
+    w.done();
+  }
+});
+
+test("a copy admitted before the flow debounced, racing one folded into a burst, starts nothing", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const plain = flow("idempotency: x-delivery");
+    const g = await admitTrigger("acme", "desk", plain, { deliveryKey: "z-1" });
+    assert.ok(g.admit);
+    // Meanwhile the flow debounces and another copy is folded in.
+    const held = await admitTrigger("acme", "desk", flow("idempotency: x-delivery\ndebounce: 2m"), { deliveryKey: "z-1", body: "x" });
+    assert.equal(held.admit === false && held.reason, "debounced");
+    const r = await startDelivery("acme", "desk", plain, (g as { request: string }).request, async () => assert.fail("a second run"));
+    assert.ok("gone" in r, "the burst has it");
+    assert.equal(runsOf(plain), 0);
+  } finally {
+    w.done();
+  }
+});
+
+test("a delivery whose run was deleted is still a duplicate for its 24 hours without a database", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const g = await admitTrigger("acme", "desk", f, { deliveryKey: "del-1" });
+    const r = await startDelivery("acme", "desk", f, (g as { request: string }).request, async (id) => {
+      const run = { ...ranAt(id, "running", 0), flow: "orders", request: (g as { request: string }).request } as RunRecord;
+      writeRun("acme", "desk", run);
+      return run;
+    }, "del-1");
+    assert.ok("made" in r);
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    deleteRun("acme", "desk", r.made.id);
+    const again = await admitTrigger("acme", "desk", f, { deliveryKey: "del-1" });
+    assert.equal(again.admit === false && again.reason, "duplicate");
   } finally {
     w.done();
   }

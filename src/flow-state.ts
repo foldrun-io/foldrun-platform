@@ -447,9 +447,11 @@ export async function mergeBurst(
  * Answers what was taken, or null when it is not stored any more, or another
  * is still being started. The run is made from the answer alone.
  */
-export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending): Promise<Pending | null> {
+export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now()): Promise<Pending | null> {
+  // Still due as stored now: an event folded in since the tick read it moved
+  // its deadline, and it waits for that (Codex r12).
   const same = (cur: Pending | null | undefined): cur is Pending =>
-    liveBurst(cur) && !cur.firing && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
+    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
   // (A burst being started is let go before the next is taken: one at a time.)
   const seal = (cur: Pending): { firing: Pending } => {
     const { firing: _f, ...taken } = cur;
