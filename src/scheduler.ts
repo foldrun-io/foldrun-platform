@@ -19,7 +19,7 @@ import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow
 import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
-import { enqueueFlowRun, liveClaimedRuns, afterReconciled, runOfFailedStart } from "./queue.ts";
+import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
@@ -722,18 +722,23 @@ function leaseFile() {
 
 function holdsLease(now: number): boolean {
   const file = leaseFile();
+  let since: number | undefined;
   try {
     const current = JSON.parse(fs.readFileSync(file, "utf8")) as {
       owner: string;
       renewedAt: number;
+      since?: number;
     };
     if (current.owner !== OWNER && now - current.renewedAt < LEASE_STALE_MS) return false;
+    if (current.owner === OWNER && typeof current.since === "number") since = current.since;
   } catch {
     // no lease yet, or unreadable — claimable
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${OWNER}`;
-  fs.writeFileSync(tmp, JSON.stringify({ owner: OWNER, renewedAt: now }));
+  // `since`: when this owner took it — later for every new owner, so what an
+  // owner writes can be ordered after its predecessor's (FOL-686).
+  fs.writeFileSync(tmp, JSON.stringify({ owner: OWNER, renewedAt: now, since: since ?? now }));
   fs.renameSync(tmp, file);
   return true;
 }
@@ -748,6 +753,18 @@ export function schedulerFileLeaseUntil(now = Date.now()): number | null {
     const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number };
     const until = current.renewedAt + LEASE_STALE_MS;
     return current.owner === OWNER && now < until ? until : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Without Redis: when this process took the scheduler's file lease, while
+ *  it still holds it, else null. Each new owner's is later than the last's:
+ *  a write stamped with it is ordered after its predecessor's (FOL-686). */
+export function schedulerFileLeaseEpoch(now = Date.now()): number | null {
+  try {
+    const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number; since?: number };
+    return current.owner === OWNER && now < current.renewedAt + LEASE_STALE_MS ? (current.since ?? current.renewedAt) : null;
   } catch {
     return null;
   }
@@ -861,7 +878,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         await enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null,
           spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {});
       } catch (err) {
-        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(runOfFailedStart(err) ? { runId: runOfFailedStart(err) } : {}) });
+        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
         throw err;
       }
       opsLog("info", "scheduler.queued", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule", secs: spread ? Math.round(spread / 1000) : 0 });
@@ -893,7 +910,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       try {
         await enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"]);
       } catch (err) {
-        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(runOfFailedStart(err) ? { runId: runOfFailedStart(err) } : {}) });
+        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
         throw err;
       }
       // Never the watched URL: its query can be a credential.

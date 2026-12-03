@@ -121,6 +121,9 @@ export interface Pending {
   tag: string;
   /** How many events collapsed into this one. */
   count: number;
+  /** The request ids of the deliveries folded in (an `idempotency:` key's,
+   *  FOL-686): written with the burst, so a redelivery is known held. */
+  keys?: string[];
 }
 
 /** The gates' memory of one flow. `undefined` fields are "nothing recorded". */
@@ -140,11 +143,6 @@ export interface Seen {
   at: number;
   t?: string;
   runId?: string;
-  /** In progress until then (ms): the delivery is being admitted and no run
-   *  is known yet. Past it with no run, the claim may be taken over. */
-  pending?: number;
-  /** The id its run will have (chosen first): a successor checks the record. */
-  token?: string;
 }
 
 /** The file's shape, kept so an install without a database changes nothing. */

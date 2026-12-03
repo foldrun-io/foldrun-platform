@@ -36,6 +36,9 @@ import { requestLockName, runOfRequest } from "./run-lookup.ts";
 import { withAdmissionLock } from "./flow-admission.ts";
 import { heldFence } from "./records-pg.ts";
 import { StaleFence } from "./pg-sync.ts";
+import { readRun, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { newRunId } from "../../foldrun-core/src/runner.ts";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 
 export interface RunRequestRow {
   runId: string;
@@ -241,4 +244,77 @@ export async function pruneRunRequests(cutoffMs: number, runExists: (tenant: str
     after = [last.at, last.tenant, last.workspace, last.request];
   }
   return gone;
+}
+
+/** What one start under a request id came to (startOnce). */
+export type StartOnce =
+  /** Made now: a new start, or the recovery of one that stopped before its record. */
+  | { made: RunRecord }
+  /** The same start already made this run. */
+  | { replayed: RunRecord }
+  /** Its run was made and is no longer kept (deleted, or past the runs' window). */
+  | { gone: string }
+  /** Still being started while the workspace's records are files: ask again. */
+  | { pending: string };
+
+/**
+ * One run per request id, for a caller with no answer of its own to shape
+ * (a trigger's delivery, FOL-686): the lookup, the reservation and the create
+ * under the request's fenced lock, exactly as the agent run route does it
+ * (FOL-482). `create(id)` makes the run under that id carrying `request`; a
+ * create that throws with no record left frees the reservation, so a retry
+ * starts again, and one that left its record is answered with it.
+ */
+export async function startOnce(
+  tenant: string,
+  workspace: string,
+  request: string,
+  who: RunRequestIdentity,
+  create: (id: string) => Promise<RunRecord>,
+): Promise<StartOnce> {
+  const mark = async (runId: string) => {
+    if (!(await markRequestMade(tenant, workspace, request, runId))) {
+      opsLog("error", "run_request.mark_lost", { tenant, workspace, request, runId });
+    }
+  };
+  const makeUnder = async (id: string): Promise<RunRecord> => {
+    let run: RunRecord;
+    try {
+      run = await create(id);
+    } catch (err) {
+      if (!readRun(tenant, workspace, id)) await releaseRequest(tenant, workspace, request, id).catch(() => {});
+      throw err;
+    }
+    await mark(id);
+    return run;
+  };
+  return withRequestLock(tenant, workspace, request, async (): Promise<StartOnce> => {
+    if (!requestRowsKept()) {
+      // A single machine without the database: the run records answer.
+      const existing = runOfRequest(tenant, workspace, request);
+      if (existing) return { replayed: existing };
+      return { made: await create(newRunId()) };
+    }
+    let row = (await requestRow(tenant, workspace, request)) ?? (await adoptFilesRun(tenant, workspace, request));
+    if (!row) {
+      const id = newRunId();
+      row = await reserveRequest(tenant, workspace, request, id, who);
+      if (row.runId === id) return { made: await makeUnder(id) };
+    }
+    const what = identityMismatch(row, who);
+    if (what) throw new Error(`request ${request} already started ${row.runId}, ${what}`);
+    const run = readRun(tenant, workspace, row.runId);
+    if (run) {
+      if (run.request !== request) throw new Error(`run ${row.runId} does not carry request ${request}`);
+      if (!row.made) await mark(row.runId);
+      return { replayed: run };
+    }
+    // Read the row again: a run deleted after the first read is gone, never made again.
+    const again = await requestRow(tenant, workspace, request);
+    if (!(again && again.runId === row.runId && !again.made)) return { gone: row.runId };
+    // Reserved, not made: the start that reserved it stopped (a crash, a lost
+    // lock). Made now under the same id; the fenced lock refuses a stale holder.
+    if (recordsOnFiles(tenant, workspace)) return { pending: row.runId };
+    return { made: await makeUnder(row.runId) };
+  });
 }

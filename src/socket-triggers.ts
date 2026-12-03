@@ -134,15 +134,30 @@ async function writeState(tenant: string, workspace: string, flow: string, s: So
 }
 
 const CURSOR_KEY = (tenant: string) => `socket-trigger:cursor:${tenant}`;
-const cursorFile = (tenant: string) => path.join(dataRoot(), "socket-triggers", `${encodeURIComponent(tenant)}.cursor.json`);
+/** Without Redis, one folder per flow, one file per lease owner, named by
+ *  when that owner took the scheduler's lease: the newest owner's file is the
+ *  cursor. A holder that stalled and was replaced still writes only its own,
+ *  older file, so it can never put back an earlier cursor over its
+ *  successor's (FOL-686, Codex r8). */
+const cursorDir = (tenant: string, workspace: string, flow: string) =>
+  path.join(dataRoot(), "socket-triggers", "cursors", encodeURIComponent(tenant), crypto.createHash("sha256").update(stateField(workspace, flow)).digest("hex").slice(0, 32));
+const EPOCH_FILE = /^(\d{16})\.json$/;
+const epochName = (epoch: number) => `${String(Math.max(0, Math.floor(epoch))).padStart(16, "0")}.json`;
 
 async function readCursor(tenant: string, workspace: string, flow: string): Promise<{ stream: string; id: string } | null> {
-  const field = stateField(workspace, flow);
   try {
     const c = cacheEnabled() ? cache() : null;
-    const raw = c ? await c.hget(CURSOR_KEY(tenant), field) : (JSON.parse(fs.readFileSync(cursorFile(tenant), "utf8")) as Record<string, unknown>)[field];
-    const v = typeof raw === "string" ? JSON.parse(raw) : raw;
-    return v && typeof v.stream === "string" && typeof v.id === "string" ? { stream: v.stream, id: v.id } : null;
+    let v: unknown;
+    if (c) {
+      const raw = await c.hget(CURSOR_KEY(tenant), stateField(workspace, flow));
+      v = typeof raw === "string" ? JSON.parse(raw) : null;
+    } else {
+      const dir = cursorDir(tenant, workspace, flow);
+      const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
+      v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
+    }
+    const o = v as { stream?: unknown; id?: unknown } | null;
+    return o && typeof o.stream === "string" && typeof o.id === "string" ? { stream: o.stream, id: o.id } : null;
   } catch {
     return null;
   }
@@ -157,20 +172,18 @@ async function writeCursor(tenant: string, workspace: string, flow: string, cur:
       await c.eval(FENCED_HSET, 2, CURSOR_KEY(tenant), leaseKeyOf(tenant, workspace, flow), OWNER, field, cur ? JSON.stringify(cur) : "", String(7 * 24 * 3600_000));
       return;
     }
-    if (!(await fileLeaseHeld())) return;
-    const file = cursorFile(tenant);
-    let all: Record<string, unknown> = {};
-    try {
-      all = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      // none yet
-    }
-    if (cur) all[field] = cur;
-    else delete all[field];
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(all));
+    const epoch = (await import("./scheduler.ts")).schedulerFileLeaseEpoch();
+    if (epoch === null) return;
+    const dir = cursorDir(tenant, workspace, flow);
+    fs.mkdirSync(dir, { recursive: true });
+    const mine = epochName(epoch);
+    const file = path.join(dir, mine);
+    // A removal is written too (null), so an older owner's file never shows again.
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cur));
     fs.renameSync(tmp, file);
+    // Older owners' files only: a newer one is never touched.
+    for (const f of fs.readdirSync(dir)) if (EPOCH_FILE.test(f) && f < mine) fs.rmSync(path.join(dir, f), { force: true });
   } catch {
     // best effort: a lost cursor resumes from the stream's start
   }
@@ -337,8 +350,7 @@ export const SOCKET_TAG = "socket_message";
  * disable_after:), then a run whose first step is handed the message.
  */
 export async function deliverSocketMessage(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld: () => boolean = () => true): Promise<"started" | "dropped" | "lost"> {
-  const { admitTrigger, rollbackTrigger, settleTrigger } = await import("./trigger-gate.ts");
-  const { runOfFailedStart } = await import("./queue.ts");
+  const { admitTrigger, rollbackTrigger, startDelivery } = await import("./trigger-gate.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
     recordTriggerEvent(tenant, workspace, { t: new Date().toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "overlap-skipped", detail: "overlap: skip — a run of this flow is still live, so this message started nothing" });
@@ -355,13 +367,9 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
   });
   if (!gate.admit) {
-    // Another start of this message is still being admitted (a holder that
-    // let go mid-start), or this holder let go before writing a burst: not
-    // handled here, so the next holder reads it again (FOL-686, Codex r6).
-    // An event stream reads it again from the last handled event; a WebSocket
-    // message cannot be read again, so only a lost lease gives the line up —
-    // another start already has this message (Codex r7).
-    if (gate.reason === "fenced" || (gate.reason === "in-progress" && msg.sse)) return "lost";
+    // This holder let go before writing a burst: not handled here, so the
+    // next holder reads it again (FOL-686).
+    if (gate.reason === "fenced") return "lost";
     return "dropped";
   }
   try {
@@ -369,13 +377,17 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // read and the run written under one lock, so no other start races it;
     // and the holder's ownership is asked under that lock, just before the
     // run is written, so a holder that let go while it waited starts nothing.
-    const run = await admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, ...(gate.claim ? { id: gate.claim } : {}) });
-    await settleTrigger(tenant, workspace, flow, { deliveryKey: key, runId: run.id, ...(gate.claim ? { claim: gate.claim } : {}) });
+    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, ...(id && gate.request ? { id, request: gate.request } : {}) });
+    if (gate.request) {
+      // A keyed message: at most one run under its request id, whichever
+      // holder (old or new, mid-handover) gets there; a copy that finds it
+      // made is a duplicate (FOL-686, Codex r8).
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id));
+      if ("pending" in r) return msg.sse ? "lost" : "dropped";
+      if (!("made" in r)) return "dropped";
+    } else await start();
   } catch (err) {
-    // A run made before the failure keeps the message handled (its claim
-    // marked with that run); only a start that made nothing releases it.
-    const madeRunId = runOfFailedStart(err);
-    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(madeRunId ? { runId: madeRunId } : {}), ...(gate.claim ? { claim: gate.claim } : {}) });
+    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
     // Not handled here: the next holder (an event stream) sees it again —
     // the holder let go, or something failed that was not a refusal.
     // Only a fence is: it is asked before the run is written, so nothing
@@ -1492,3 +1504,7 @@ export function resetSocketTriggersForTest(): void {
 export function heldSocketTriggers(): { key: string; state: SocketState }[] {
   return [...held.entries()].map(([key, h]) => ({ key, state: h.state }));
 }
+
+/** Tests: the stored cursor as a new holder reads it, and where it lives without Redis. */
+export const readSocketCursorForTest = readCursor;
+export const cursorDirForTest = cursorDir;

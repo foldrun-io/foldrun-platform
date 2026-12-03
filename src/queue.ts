@@ -224,11 +224,24 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
     }
     await bindReservation(tenant, hold, run.id);
   } catch (err) {
-    // The record is written and kept (the reconciler lines up a queued run
-    // with no job): the failure names it, so a trigger's claim is kept (FOL-686).
-    throw madeRun(err, run.id);
+    // Not admitted after all: the record goes with its hold, so no run is
+    // left that nothing will queue — a start either makes a queued run or
+    // leaves none (FOL-686, Codex r8).
+    await undoAdmitted(tenant, workspace, run.id, () => dropReservation(tenant, hold));
+    throw err;
   }
   return run;
+}
+
+/** Take back a run admitted but not queued: its money first, then its record
+ *  (deleteRun {undone}: a request id that named it is free again). */
+async function undoAdmitted(tenant: string, workspace: string, runId: string, release: () => Promise<unknown> = () => releaseReservation(tenant, runId)): Promise<void> {
+  await release().catch(() => {});
+  try {
+    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
+  } catch (err) {
+    opsLog("error", "queue.undo_failed", { tenant, workspace, runId, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /** A pending job for this run, if one exists. Claimed jobs don't count — the
@@ -512,37 +525,23 @@ export async function enqueueFlowRun(
     opts.customer,
     opts.payer ?? null,
   );
-  // A failed hold or pin undoes the run (its record deleted): nothing made.
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
   try {
     await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
-    // `throttle:` measures from the last run of this flow however it started.
-    // A person's run resets the window too: the window is about how often the
-    // work happens, not about who asked for it.
-    await noteRunStarted(tenant, workspace, flowName);
   } catch (err) {
-    // The record stays (a queued run with no job is lined up again by the
-    // reconciler): a failure from here on says which run it made, so
-    // a trigger's gate keeps the delivery as handled (rollbackTrigger) and a
-    // redelivery cannot start a second one (FOL-686, Codex r6).
-    throw madeRun(err, run.id);
+    // Not queued: the record is taken back with its money, as a lost input
+    // or snapshot does above. A queued run with no job was lined up only by
+    // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
+    await undoAdmitted(tenant, workspace, run.id);
+    throw err;
   }
+  // `throttle:` measures from the last run of this flow however it started.
+  // A person's run resets the window too: the window is about how often the
+  // work happens, not about who asked for it. Best effort: the run is queued,
+  // and a lost note only lets the next trigger come sooner.
+  await noteRunStarted(tenant, workspace, flowName).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
   return run;
-}
-
-/** A start that failed after its run record was written and kept:
- *  `madeRunId` on the error (not `runId`, which AdmissionRefused uses for the
- *  live run an overlap refusal names). */
-export function madeRun(err: unknown, runId: string): Error & { madeRunId: string } {
-  const e = err instanceof Error ? err : new Error(String(err));
-  return Object.assign(e, { madeRunId: runId });
-}
-
-/** The run a failed start had already made, if any (madeRun). */
-export function runOfFailedStart(err: unknown): string | undefined {
-  const id = (err as { madeRunId?: unknown } | null)?.madeRunId;
-  return typeof id === "string" && id ? id : undefined;
 }
 
 /**

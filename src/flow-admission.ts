@@ -79,6 +79,8 @@ export interface FlowStart {
   /** FOL-686: the run's id, chosen first: a trigger's idempotency claim
    *  names it, so a successor can tell whether the start it took over made it. */
   id?: string;
+  /** FOL-686: the delivery's request id (run-requests.ts), with `id`. */
+  request?: string;
 }
 
 const LIVE = new Set<RunRecord["status"]>(["running", "queued", "awaiting-approval"]);
@@ -162,6 +164,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.budget !== undefined ? { budget: start.budget } : {}),
       ...(start.fence ? { fence: start.fence } : {}),
       ...(start.id ? { id: start.id } : {}),
+      ...(start.request ? { request: start.request } : {}),
     });
   };
   // An overlap: skip flow and an A2A start need the read and the write
