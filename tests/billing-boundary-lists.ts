@@ -18,6 +18,7 @@ export const PRIVATE = new Set([
   "support-views",
   "credits",
   "plan-pot",
+  "plan-renewal-card",
   "operator-levers",
   "wallet",
   "pricing",
