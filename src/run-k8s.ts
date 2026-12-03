@@ -2374,8 +2374,9 @@ async function runStepInK8sOnce(
       const attach = (_skip: number) => {
         let buffer = "";
         let seen = 0;
+        // stderr is kubectl's own talk, never the log: discarded, so a full pipe can never stall the stream (Codex r3).
         const c = spawn(kubectl(), ["logs", "-f", name, "-n", ns], {
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: ["ignore", "pipe", "ignore"],
         });
         child = c;
         streams.add(c);
