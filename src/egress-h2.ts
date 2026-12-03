@@ -370,6 +370,9 @@ export async function relayH2Stream<L extends H2Lease>(
     }
   });
   up.on("end", () => {
+    // A reset (RST_STREAM) can end the stream with no error event: it is a
+    // failed upstream, not a finished call (Codex r7).
+    if (up.rstCode) return done(`${host} reset the call (HTTP/2 code ${up.rstCode})`);
     if (!stream.destroyed && !stream.closed && stream.headersSent) stream.end();
     done();
   });
