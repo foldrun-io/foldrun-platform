@@ -41,7 +41,7 @@ import {
   readBaseRevision,
   mtimeManifest,
   APPLY_MTIMES_JS,
-  parseDriverLine, displayDeclaredOf,
+  parseDriverLine, parseDriverRecord, displayDeclaredOf,
   parseDriverMark,
   timingLine,
   resolveResources,
@@ -211,7 +211,7 @@ export const KEPT_READER = `const fs=require("fs");const c=fs.constants;let fd;t
 export async function readKeptOutcome(
   ns: string,
   name: string,
-): Promise<{ kind: "done"; done: ContainerStepOutcome & { e: "done" } } | { kind: "none"; why: string } | { kind: "retry"; why: string }> {
+): Promise<{ kind: "done"; done: ContainerStepOutcome & { e: "done"; n?: number } } | { kind: "none"; why: string } | { kind: "retry"; why: string }> {
   const r = await kcBytes(["exec", "-n", ns, name, "--", "runuser", "-u", "agent", "--", "node", "-e", KEPT_READER], 60_000, DONE_FILE_MAX + 1);
   if (r.status === 3) return { kind: "none", why: "no done.json to read it from" };
   if (r.status === 4) return { kind: "none", why: "done.json is not a regular file of at most 16 MB" };
@@ -219,8 +219,9 @@ export async function readKeptOutcome(
   // stdout alone, as bytes, decoded once: a warning on stderr or a character
   // split across chunks must not change the outcome (Codex).
   // The whole file is one done line, or it is not an outcome (Codex).
-  const one = parseDriverLine(r.stdout.toString("utf8").trim());
-  return one?.e === "done" ? { kind: "done", done: one as ContainerStepOutcome & { e: "done" } } : { kind: "none", why: "done.json does not hold a done line" };
+  // With its sequence number (FOL-717): a numbered pod applies it under the same rule as the log's done line.
+  const one = parseDriverRecord(r.stdout.toString("utf8").trim());
+  return one?.e === "done" ? { kind: "done", done: one as ContainerStepOutcome & { e: "done"; n?: number } } : { kind: "none", why: "done.json does not hold a done line" };
 }
 
 /** Whether the log holds a done line that does not parse — the driver began
@@ -2333,30 +2334,196 @@ async function runStepInK8sOnce(
        *  loses one. */
       // What the step declared: a tool line's display names one of these or is dropped (FOL-608).
       const displayDeclared = displayDeclaredOf(args.input);
-      // The last log line applied (1-based), across the stream, its re-attaches and every re-read.
-      let handled = resuming ? resuming.consumed : 0;
+      // What `handled` counts, for the life of this pod (FOL-717). "seq": the driver's own line numbers (`n` on every
+      // event and on done), so a log the cluster rotated — a new file that starts again at line 1 — neither skips
+      // nor repeats a line. "line": the place in `kubectl logs`, as before, for a driver from before the numbers and
+      // for a checkpoint written in places (an older worker's: a place cannot be turned into a number). Undecided
+      // until the first event or done line says which.
+      let cursor: "line" | "seq" | undefined = resuming ? (resuming.cursor ?? (resuming.consumed > 0 ? "line" : undefined)) : undefined;
+      // The last line applied: in "line", its place (1-based); in "seq", the last number applied with none missing
+      // before it. Across the stream, its re-attaches and every re-read.
+      let handled = resuming && cursor ? resuming.consumed : 0;
+      // "seq": lines that came after a gap, by number, until the missing ones arrive (or are given up on).
+      const held = new Map<number, NonNullable<ReturnType<typeof parseDriverRecord>>>();
+      const stripSeq = <T extends { n?: number }>(r: T): Omit<T, "n"> => {
+        const { n: _n, ...rest } = r;
+        return rest;
+      };
+      /** "seq": apply one record whose number is the next one. Returns true when it settled the step. */
+      const applySeq = (rec: NonNullable<ReturnType<typeof parseDriverRecord>>, n: number): boolean => {
+        // Applied once, from whichever reader: a held copy of it goes too (Codex r5).
+        held.delete(n);
+        handled = n;
+        firstOutputAt ??= Date.now();
+        // The checkpoint goes on the record BEFORE the line is applied — the emit that follows saves both.
+        args.checkpoint?.(name, n, "seq");
+        if (rec.e === "event") {
+          const { e: _e, type, text, n: _n, ...extra } = rec;
+          args.emit(type, text, extra);
+          return false;
+        }
+        finish(stripSeq(rec) as ContainerStepOutcome);
+        return true;
+      };
+      /** "seq": one numbered record from any reader — the stream, a recovery re-read, the exit watcher's re-read or
+       *  the done.json kept in the sandbox. Returns true when the step settled. */
+      const takeSeq = (rec: NonNullable<ReturnType<typeof parseDriverRecord>>): boolean => {
+        // Another worker's now, or already settled: nothing more is applied (Codex r6).
+        if (settled || detaching) return true;
+        const n = rec.n;
+        // A record with no valid number on a numbered pod cannot be placed: it is not applied (never by its place).
+        if (n === undefined) return false;
+        if (n > seenTop) seenTop = n;
+        if (n <= handled) {
+          // Applied before. A done line already checkpointed still settles: a driver that died after checkpointing
+          // it but before settling must settle on it here.
+          if (rec.e === "done") {
+            finish(stripSeq(rec) as ContainerStepOutcome);
+            return true;
+          }
+          return false;
+        }
+        if (n > handled + 1) {
+          // A gap: hold it, and look for the lines before it in the log as it is now. Lines written before this one
+          // that are not in the current file were rotated away and will not come (FOL-717).
+          held.set(n, rec);
+          void fillGap();
+          return false;
+        }
+        if (applySeq(rec, n)) return true;
+        for (let next = held.get(handled + 1); next; next = held.get(handled + 1)) {
+          held.delete(handled + 1);
+          if (applySeq(next, handled + 1)) return true;
+        }
+        return false;
+      };
+      // One search at a time for the lines a gap is missing.
+      let filling: Promise<void> | null = null;
+      // The highest number seen by any reader: everything below it was written before it.
+      let seenTop = 0;
+      /** Lines are missing before a held one: re-read the log, twice when the reads succeed, then settle the gap
+       *  with what is there. kubelet keeps only the current log file readable, so a rotated-away line is gone. */
+      const fillGap = (): Promise<void> => {
+        if (filling) return filling;
+        let again = false;
+        filling = (async () => {
+          let reads = 0;
+          // The numbers a successful read has answered for: any below the highest seen before it began, or in it.
+          let covered = handled;
+          for (let tries = 0; reads < 2 && tries < KEPT_TRIES && !settled && !detaching && held.size; tries += 1) {
+            if (tries > 0) await new Promise((r) => setTimeout(r, 2000));
+            if (settled || detaching || !held.size) return;
+            const before = seenTop;
+            const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
+            if (settled || detaching) return;
+            // A read that failed is the cluster, not the log: it does not count as having looked.
+            if (full.status !== 0) continue;
+            reads += 1;
+            const lines = full.out.split("\n");
+            if (lines.length && lines[lines.length - 1] === "") lines.pop();
+            let inRead = 0;
+            for (let i = 0; i < lines.length; i += 1) {
+              const n = parseDriverRecord(lines[i]!)?.n ?? 0;
+              if (n > inRead) inRead = n;
+              if (handle(lines[i]!, i + 1) || settled) return;
+            }
+            covered = Math.max(covered, before, inRead);
+          }
+          if (settled || detaching || !held.size) return;
+          settleGap(reads, reads ? covered : Infinity);
+          // A gap that opened after the reads began has not been looked for yet: a fresh search (Codex r4).
+          again = !settled && !detaching && held.size > 0;
+        })().finally(() => {
+          filling = null;
+          if (again) void fillGap();
+        });
+        return filling;
+      };
+      /** Lines before a held one are not in the log. A command step is failed: its pass or fail is its exit line,
+       *  which may be among them. An agent step goes on past them with a note: its outcome is in its done line.
+       *  A command step's checkpoint is never moved past the gap, so a worker that inherits the run finds the
+       *  same gap and decides the same way. */
+      const settleGap = (reads: number, covered: number) => {
+        // From the records that arrived, never one step per missing number: a gap can be millions wide (Codex).
+        // Only what the reads answered for: a record past `covered` came after them, and so may its gap (Codex r4).
+        const keys = [...held.keys()].filter((k) => k <= covered).sort((a, b) => a - b);
+        if (!keys.length) return;
+        const gaps: string[] = [];
+        let count = 0;
+        let prev = handled;
+        for (const k of keys) {
+          if (k > prev + 1) {
+            gaps.push(k - 1 === prev + 1 ? String(prev + 1) : `${prev + 1}–${k - 1}`);
+            count += k - 1 - prev;
+          }
+          prev = k;
+        }
+        const ranges = gaps.join(", ");
+        const lost = `${count} of the step's log line${count === 1 ? "" : "s"} (${ranges})`;
+        const why = reads ? `${lost} were no longer in its log when it was read again — the cluster rotates a long log` : `the step's log could not be read again for ${lost}`;
+        if (args.input.command !== undefined) {
+          // Everything that did arrive after the gap is shown, in order — the end of a command's output is where its
+          // error is, and a nonzero exit among it still counts for a retry or rescue (Codex r6).
+          const all = [...held.keys()].sort((a, b) => a - b);
+          for (const k of all) {
+            const r = held.get(k)!;
+            if (r.e !== "event") continue;
+            const { e: _e, type, text, n: _n, ...extra } = r;
+            args.emit(type, text, extra);
+          }
+          const done = all.map((k) => held.get(k)!).find((r) => r.e === "done");
+          args.emit("error", `${why}; the command's record is incomplete, so the step is failed`);
+          const base: ContainerStepOutcome = done && done.e === "done" ? (stripSeq(done) as ContainerStepOutcome) : { status: "failed", result: null, costUsd: null };
+          finish({ ...base, status: "failed", reason: `the step's log lost lines ${ranges}` });
+          return;
+        }
+        args.emit("info", `${why}; the step goes on past them`);
+        // What did arrive is applied in order; the missing numbers are passed over.
+        for (const k of keys) {
+          const r = held.get(k);
+          if (r && applySeq(r, k)) return;
+        }
+        // Then whatever follows on without a gap (Codex r5).
+        for (let next = held.get(handled + 1); next; next = held.get(handled + 1)) if (applySeq(next, handled + 1)) return;
+      };
       const handle = (raw: string, index: number): boolean => {
-        if (detaching) return true;
-        // Each line once, by its place in the log: the stream, a recovery re-read and the exit watcher's re-read
-        // can each reach the same line (FOL-708).
-        // A line at or before the checkpoint is not applied again, except the terminal one: a driver that died
-        // after checkpointing the done line but before settling must still settle on it here (Codex r1).
+        // Settled: a line still buffered in a stream is not applied (a gap's lines arriving after the step failed
+        // on them must not move the checkpoint past it, Codex r3).
+        if (detaching || settled) return true;
+        const marked = parseDriverMark(raw);
+        const rec = marked ? null : parseDriverRecord(raw, displayDeclared);
+        // The first event or done line decides what `handled` counts for this pod.
+        if (cursor === undefined && rec) {
+          cursor = rec.n !== undefined ? "seq" : "line";
+          if (cursor === "seq") handled = 0;
+        }
+        if (cursor === "seq") {
+          // A start-up mark is a timing, never numbered and never output.
+          if (marked) {
+            if (!resuming) phases[marked.name] ??= Math.max(0, marked.at - begin);
+            return false;
+          }
+          // kubectl logs carries stderr too: lines that are not the protocol's JSON (a crash's reason is read from
+          // the whole log, checkExited).
+          return rec ? takeSeq(rec) : false;
+        }
+        // "line" (or not decided yet): each line once, by its place in the log — the stream, a recovery re-read and
+        // the exit watcher's re-read can each reach the same line (FOL-708). A line at or before the checkpoint is
+        // not applied again, except the terminal one: a driver that died after checkpointing the done line but
+        // before settling must still settle on it here (Codex r1).
         const replay = index <= handled;
         if (!replay) handled = index;
         // A start-up mark from the shim or the driver: on the record's
         // phases, never the step's output (and not its first output).
-        const marked = parseDriverMark(raw);
         if (marked) {
           if (!resuming && !replay) phases[marked.name] ??= Math.max(0, marked.at - begin);
           return false;
         }
-        const parsed = parseDriverLine(raw, displayDeclared);
-        // kubectl logs carries stderr too: lines that are not the protocol's
-        // JSON. A crash's reason is read from the whole log (checkExited).
+        const parsed = rec ? (stripSeq(rec) as NonNullable<ReturnType<typeof parseDriverLine>>) : null;
         if (!parsed) return false;
         if (replay && parsed.e === "event") return false;
         firstOutputAt ??= Date.now();
-        if (!replay) args.checkpoint?.(name, index);
+        if (!replay) args.checkpoint?.(name, index, cursor);
         if (parsed.e === "event") {
           // The pairing fields and a person-in-the-loop event (operator.ts)
           // ride along, as they do on the container path.
@@ -2428,6 +2595,9 @@ async function runStepInK8sOnce(
           }
           seen = Math.max(seen, lines.length);
         }
+        // A gap's search started by this re-read (or another) settles the step: wait for it (FOL-717, Codex).
+        while (filling) await filling;
+        if (settled) return;
         const phase = await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.status.phase}"]);
         if (settled) return;
         const alive = phase.status === 0 && (phase.out === "Running" || phase.out === "Pending");
@@ -2457,7 +2627,12 @@ async function runStepInK8sOnce(
         // Not running, and no done line: the cluster ended it. Say why, in
         // its words, so the retry policy can act on it (OOMKilled and
         // Evicted retry one size up; anything else retries as it was).
+        while (filling) await filling;
+        if (settled) return;
         const reason = (await podEndReason(ns, name)) ?? "pod ended without a done line";
+        // A re-read in flight meanwhile may have found a numbered done line past a gap (Codex r2).
+        while (filling) await filling;
+        if (settled) return;
         finish({ status: "failed", result: null, costUsd: null, reason });
       };
 
@@ -2482,12 +2657,18 @@ async function runStepInK8sOnce(
       const checkExited = async (now = false): Promise<void> => {
         if (checking && !now) return;
         while (checking) await checking;
+        // A forced check waits out a gap's search, then looks for itself if the step is still open (Codex r3).
+        if (now) while (filling) await filling;
         if (settled || detaching) return;
         checking = checkExitedOnce(now).finally(() => (checking = null));
         return checking;
       };
+      // Said once: the exit watcher can see the same re-read many times.
+      let missedSaid = false;
       const checkExitedOnce = async (now: boolean) => {
         if (settled || detaching) return;
+        // A gap's search is under way: it settles the step when it ends (FOL-717).
+        if (filling) return;
         // Every probe has a deadline, so a hung kubectl cannot hold the one
         // check slot (Codex).
         const code = await kc(["exec", "-n", ns, name, "--", "cat", "/opt/runner/job/exit"], undefined, 30_000);
@@ -2501,13 +2682,20 @@ async function runStepInK8sOnce(
         // backstop and the shim's hold still bound how long that can go on.
         if (full.status !== 0) return;
         if (doneInLog(full.out)) {
-          args.emit("info", "the done line arrived only in a full re-read of the log — the stream had missed it");
+          if (!missedSaid) args.emit("info", "the done line arrived only in a full re-read of the log — the stream had missed it");
+          missedSaid = true;
           // Every line the stream missed, in order, up to the done line: a command step's exit line among them,
           // which is what says the command passed (FOL-708). Lines already applied are skipped by their place.
           const lines = full.out.split("\n");
           if (lines.length && lines[lines.length - 1] === "") lines.pop();
           for (let i = 0; i < lines.length; i += 1) if (handle(lines[i]!, i + 1) || settled) return;
-          // Not reached: the done line is in the log, so handle() finished on it.
+          // A gap's search settles it (FOL-717).
+          if (filling) return;
+          // Reached only on a numbered pod whose done line carries no valid number: it cannot be placed, and the
+          // same read would come back every tick (Codex r2).
+          const reason = "the step's done line carries no valid line number, so it cannot be placed in its log";
+          args.emit("error", reason);
+          finish({ status: "failed", result: null, costUsd: null, reason });
           return;
         }
         // The driver keeps its outcome in the job folder too (FOL-374): a done
@@ -2532,9 +2720,16 @@ async function runStepInK8sOnce(
             kept = await readKeptOutcome(ns, name);
             if (settled) return;
           }
-          if (kept.kind === "done") {
+          if (kept.kind === "done" && !(cursor === "seq" && kept.done.n === undefined)) {
             args.emit("info", "the done line was cut in the log — the outcome was read from the sandbox's done.json");
-            finish(kept.done);
+            // A numbered pod: the kept line is the same numbered record, under the same gap rule (FOL-717).
+            // Undecided yet (a resumed pod whose log, rotated, holds only the cut line): the kept line decides it.
+            if (cursor !== "line" && kept.done.n !== undefined) {
+              if (cursor === undefined) (cursor = "seq"), (handled = 0);
+              takeSeq(kept.done);
+              return;
+            }
+            finish(stripSeq(kept.done) as ContainerStepOutcome);
             return;
           }
           // The cluster failing to answer is not the file being missing: the
@@ -2543,8 +2738,11 @@ async function runStepInK8sOnce(
             args.emit("info", `${kept.why} — trying again (${keptMisses}/${KEPT_TRIES})`);
             return;
           }
-          keptWhy = kept.why;
+          // A numbered pod's kept line with no valid number cannot be placed: not taken as the outcome (Codex r2).
+          keptWhy = kept.kind === "done" ? "done.json holds a done line with no valid line number" : kept.why;
         }
+        // The re-read found a gap and its search is under way: that search settles the step (FOL-717, Codex).
+        if (filling) return;
         const reason = exitedWithoutResult(code.out, full.out, keptWhy);
         args.emit("error", reason);
         finish({ status: "failed", result: null, costUsd: null, reason });
