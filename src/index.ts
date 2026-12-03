@@ -45,7 +45,8 @@ import { syncPublicShares } from "./shares.ts";
 import { tenantKey } from "./tenant-keys.ts";
 import { egressHooks } from "./egress-proxy.ts";
 import { markScheduleDirty } from "./scheduler.ts";
-import { runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { runComputeMeter, runMeter, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { budgetTokenSpend } from "../../foldrun-core/src/run-budget.ts";
 import { admitTrigger, rollbackTrigger } from "./trigger-gate.ts";
 import { noteOAuthRefresh } from "./oauth-connections.ts";
 import { connectPublic as connectTcpPublic, fetchPublic, refuseInternalUrl } from "./ssrf.ts";
@@ -175,6 +176,27 @@ export function installPlatform(): void {
     runSpend: (run) =>
       billing().price(runMeter(run), null, run.pricing ?? null).totalUsd +
       run.steps.reduce((sum, s) => sum + (s.carriedFrom ? 0 : (s.sideCostUsd ?? 0)), 0),
+    // FOL-669: what a run's budget gate reads — payer-independent. The bill
+    // above leaves out tokens foldrun's gateway meters itself and an
+    // account's own key; a budget over "AI per build" counts every step's
+    // tokens at the list price whoever pays, and its second model
+    // (budgetTokenSpend), plus compute and traffic as the bill prices them,
+    // with the bill's token part zeroed so nothing is counted twice. A step a
+    // loop wound back to pending still spent its seconds.
+    // The console's credits rate (billing.credits_per_usd), for every surface
+    // that shows an amount; unset shows dollars.
+    creditsPerUsd: () => {
+      const v = setting("billing.credits_per_usd");
+      return typeof v === "number" && v > 0 ? v : null;
+    },
+    budgetSpend: (run) => {
+      const ran = {
+        ...run,
+        steps: run.steps.map((s) => ((s.computeSecs ?? 0) > 0 && s.status !== "completed" && s.status !== "failed" && !s.carriedFrom ? { ...s, status: "completed" as const } : s)),
+      };
+      // The compute meter too, as settlement prices it (reserved cores, GiB, disk).
+      return billing().price({ ...runMeter(ran), compute: runComputeMeter(ran), tokenCostUsd: 0 }, null, run.pricing ?? null).totalUsd + budgetTokenSpend(run);
+    },
     // What a token costs on the console's price list, for a step on the
     // platform's credential to count its spend against its ceiling: without
     // it the runner guessed from the model's name, and priced a model the

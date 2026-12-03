@@ -452,6 +452,9 @@ export async function enqueueFlowRun(
     payer?: string | null;
     /** FOL-695: the hosts the run is held to (RunRecord.allowedHosts). */
     allowedHosts?: string[];
+    /** FOL-669: the start's own budget, USD, over the flow's; null: none
+     *  for this run (RunRecord.budgetUsd, budgetAsked). */
+    budget?: number | null;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -492,6 +495,8 @@ export async function enqueueFlowRun(
       opts.payer ?? undefined,
       // The hosts it is held to (FOL-695), likewise — before any worker sees it.
       opts.allowedHosts,
+      // Its own budget (FOL-669), likewise.
+      opts.budget,
     ),
     opts.customer,
     opts.payer ?? null,
@@ -883,7 +888,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[] } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer);
@@ -899,7 +904,7 @@ export async function startFlowFromStep(
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts);
+    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts, opts.budget);
     for (const step of r.steps) {
       if (step.group < fromStep) {
         step.status = "skipped";
@@ -1112,6 +1117,9 @@ export async function rerunFrom(
       approvedAt: undefined,
       // The source run's answer is not this run's (Codex r2): the new approval says its own, or nothing.
       approvalNote: undefined,
+      // FOL-669: a budget gate's answer was the source run's; the new run's
+      // budget is read afresh (tries and sideCostUsd are cleared below).
+      budgetGate: undefined,
       item: undefined,
       // A fresh loop budget, not none: the runner reads an unset
       // loopRemaining as zero, so `undefined` here exhausted every critic
