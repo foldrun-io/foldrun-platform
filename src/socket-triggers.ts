@@ -909,7 +909,10 @@ class Held {
     const throttled = (why: string) => {
       recordTriggerEvent(this.tenant, this.workspace, { t: new Date().toISOString(), flow: this.flow.name, trigger: "websocket", outcome: "throttled", detail: why });
       // Handled (dropped by a bound): a new holder need not see it again.
-      if (cursor !== undefined && !this.pending.length && !this.active) this.checkpoint(cursor);
+      if (cursor === undefined) return;
+      const last = this.pending[this.pending.length - 1] ?? this.active;
+      if (last) last.cursor = cursor; // once what is ahead of it is handled
+      else this.checkpoint(cursor);
     };
     if (this.window.starts >= deps.limits.startsPerMinute) return throttled(`more than ${deps.limits.startsPerMinute} runs a minute from one connection — this message started nothing`);
     if (this.pending.length >= deps.limits.pendingDeliveries) return throttled(`${deps.limits.pendingDeliveries} messages already waiting to become runs — this one started nothing`);
@@ -953,7 +956,9 @@ class Held {
   private async drain(): Promise<void> {
     for (let next = this.pending.shift(); next; next = this.pending.shift()) {
       if (this.stopped || !this.leaseOk()) {
-        this.pending = [];
+        // Not sure it is still ours: given up exactly as a fenced one is.
+        this.pending.unshift(next);
+        this.giveUp();
         break;
       }
       if (!next.msg) {
@@ -975,23 +980,26 @@ class Held {
         this.active = null;
       }
       if (!handled) {
-        // Not handled: it and everything after it are read again — the
-        // stream is closed and reopened from the last event handled.
-        // Each message given up hands back its start, to its own minute.
-        for (const e of this.pending) if (e.window) e.window.starts--;
-        this.pending = [];
-        if (this.spec.protocol === "sse") {
-          this.lastEventId = this.handledId;
-          if (this.opened) this.opened.close();
-          else if (this.opening) {
-            // A reopen already asking with a later id: cancelled, and asked again from here.
-            this.opening.abort();
-            this.retry();
-          }
-        }
+        this.giveUp();
         break;
       }
       if (next.cursor !== undefined) this.checkpoint(next.cursor);
+    }
+  }
+
+  /** Not handled: the waiting line and the one in hand are read again —
+   *  each hands back its start, to its own minute, and the stream reopens
+   *  from the last event handled. */
+  private giveUp(): void {
+    for (const e of this.pending) if (e.window) e.window.starts--;
+    this.pending = [];
+    if (this.spec.protocol !== "sse" || this.stopped) return;
+    this.lastEventId = this.handledId;
+    if (this.opened) this.opened.close();
+    else if (this.opening) {
+      // A reopen already asking with a later id: cancelled, and asked again from here.
+      this.opening.abort();
+      this.retry();
     }
   }
 
@@ -1155,30 +1163,34 @@ function orphanSlices(h: Held, slices: Slice[]): void {
 function settleOrphans(): Promise<void> {
   if (settlingOrphans || !orphans.length) return settlingOrphans ?? Promise.resolve();
   settlingOrphans = (async () => {
-    // Each account on its own: one whose writes fail does not hold up the
-    // rest; its slices wait, in order, for the next pass.
-    const failed = new Set<string>();
-    for (const o of [...orphans]) {
+    // Each flow on its own, all at once: in order within a flow, and one
+    // that fails or stalls does not hold up the rest.
+    const byFlow = new Map<string, typeof orphans>();
+    for (const o of orphans) {
       const who = `${o.target.tenant}/${o.target.workspace}/${o.target.flow}`;
-      if (failed.has(who)) continue;
-      try {
-        // Bounded: a write that never answers counts as failed (and goes again
-        // under the same key, so a late landing is not charged twice).
-        await withTimeout(deps.meter(o.target.tenant, {
-          workspace: o.target.workspace,
-          flow: o.target.flow,
-          protocol: o.target.protocol,
-          id: o.slice.id,
-          from: new Date(o.slice.from).toISOString(),
-          secs: Math.round(o.slice.until - o.slice.from) / 1000,
-          ...(o.slice.perHour !== undefined ? { perHour: o.slice.perHour } : {}),
-        }), 10_000);
-        orphans.splice(orphans.indexOf(o), 1);
-      } catch (err) {
-        failed.add(who);
-        opsError("socket_trigger.meter_failed", err, { tenant: o.target.tenant, workspace: o.target.workspace, flow: o.target.flow });
-      }
+      byFlow.set(who, [...(byFlow.get(who) ?? []), o]);
     }
+    await Promise.all([...byFlow.values()].map(async (line) => {
+      for (const o of line) {
+        try {
+          // Bounded: a write that never answers counts as failed (and goes
+          // again under the same key, so a late landing is not charged twice).
+          await withTimeout(deps.meter(o.target.tenant, {
+            workspace: o.target.workspace,
+            flow: o.target.flow,
+            protocol: o.target.protocol,
+            id: o.slice.id,
+            from: new Date(o.slice.from).toISOString(),
+            secs: Math.round(o.slice.until - o.slice.from) / 1000,
+            ...(o.slice.perHour !== undefined ? { perHour: o.slice.perHour } : {}),
+          }), 4_000);
+          orphans.splice(orphans.indexOf(o), 1);
+        } catch (err) {
+          opsError("socket_trigger.meter_failed", err, { tenant: o.target.tenant, workspace: o.target.workspace, flow: o.target.flow });
+          return;
+        }
+      }
+    }));
   })().finally(() => (settlingOrphans = null));
   return settlingOrphans;
 }
@@ -1293,10 +1305,8 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // is still this holder's, so a successor's cursor is never removed.
     gone.push(track((async () => {
       await h.stop("the flow no longer asks for a connection", null);
-      if (Date.now() < h.leaseUntil) {
-        await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
-        await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
-      }
+      if (Date.now() < h.leaseUntil) await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+      if (Date.now() < h.leaseUntil) await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
       await deps.releaseLease(LEASE_PREFIX + k);
     })()));
   }
@@ -1392,14 +1402,22 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       return;
     }
     // Still ours after those waits? Asked again just before installing.
+    // Tracked from before the ask until installed or released, so a shutdown
+    // that lands in between waits for it and the lease is not left held.
+    let install!: () => void;
+    const installing = new Promise<void>((r) => (install = r));
+    track(installing);
     const again = Date.now();
-    until = leaseDeadline(await deps.renewLease(LEASE_PREFIX + k), again);
-    if (until !== null && (moved() || held.has(k))) {
-      // Let go of everything meanwhile (or another pass installed one): not left held.
-      if (moved()) await track(deps.releaseLease(LEASE_PREFIX + k));
-      continue;
+    try {
+      until = leaseDeadline(await deps.renewLease(LEASE_PREFIX + k), again);
+      if (until !== null && (moved() || held.has(k))) {
+        if (moved()) await deps.releaseLease(LEASE_PREFIX + k);
+        continue;
+      }
+      if (until === null) continue;
+    } finally {
+      install();
     }
-    if (until === null) continue;
     refused.delete(k);
     const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor);
     h.leaseUntil = until;
