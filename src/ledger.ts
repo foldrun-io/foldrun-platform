@@ -439,8 +439,10 @@ export interface LedgerTail {
  *   2. `build(tail)` returns the lines, from the pots it is handed (a plan's
  *      rollover is worked out from what the pot holds at this moment, and
  *      nothing can land between that read and this write);
- *   3. each line's instant is moved, if it must be, to just after the last
- *      line's, so the book's order (at, id) is the order lines were decided;
+ *   3. lines keep the instant their writer gave them (reports file a line
+ *      by its day); the order they were decided in is their id, and every
+ *      line decided under the pot stores what it drew, so a replay in the
+ *      book's (at, id) order gives the same pots;
  *   4. the billing edition works out what each line drew and the pots after
  *      it (billing().drawLines), stored on the line;
  *   5. the lines are inserted. `all`: one refused (its key or run is there)
@@ -458,7 +460,6 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
       const lines = await build(tail);
       if (!lines.length) return [];
       for (const e of lines) stampBucket(e);
-      orderAfter(lines, last?.at ?? null);
       await billing().drawLines?.(tenant, lines, tail);
       const written: LedgerEntry[] = [];
       for (const e of lines) {
@@ -478,8 +479,6 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
     const lines = await build(tail);
     if (!lines.length) return [];
     for (const e of lines) stampBucket(e);
-    const lastAt = book.length ? Date.parse(book[book.length - 1].t) : null;
-    orderAfter(lines, Number.isFinite(lastAt) ? lastAt : null);
     await billing().drawLines?.(tenant, lines, tail);
     appendLedgerFile(tenant, lines);
     return lines;
@@ -488,18 +487,6 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   return run;
 }
 const fileQueue = new Map<string, Promise<unknown>>();
-
-/** Move instants, where needed, so each line sorts after the one before it
- *  (at millisecond grain, the file's and the JSON's). A line already later
- *  keeps the instant its writer gave it. */
-function orderAfter(lines: LedgerEntry[], lastAt: number | null): void {
-  let prev = lastAt;
-  for (const e of lines) {
-    const at = Date.parse(e.t);
-    if (prev !== null && !(at > prev)) e.t = new Date(prev + 1).toISOString();
-    prev = Date.parse(e.t);
-  }
-}
 
 /**
  * The file copy of lines the database already holds — for a writer that

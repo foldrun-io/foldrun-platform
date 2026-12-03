@@ -47,16 +47,15 @@ test("two writers on one account take turns: the second decides from the first's
   assert.deepEqual(seen, [0, 1], "the second writer saw the first's line");
 });
 
-test("a line given an earlier instant is moved after the last line", opts, async () => {
+test("a line keeps the instant its writer gave it, even one before the last line", opts, async () => {
   const L = await import("../src/ledger.ts");
   const tenant = `lo${Date.now()}`;
-  const late = new Date(Date.now() + 60_000).toISOString();
-  assert.ok(await L.append(tenant, { t: late, kind: "topup", usd: 5, key: "lo:1" }));
-  const early = new Date(Date.now() - 60_000).toISOString();
+  const now = new Date().toISOString();
+  assert.ok(await L.append(tenant, { t: now, kind: "topup", usd: 5, key: "lo:1" }));
+  const early = "2020-01-01T00:00:00.000Z";
   assert.ok(await L.append(tenant, { t: early, kind: "run", usd: -1, key: "lo:2" }));
   const book = await L.readLedger(tenant);
-  assert.deepEqual(book.map((e) => e.key), ["lo:1", "lo:2"]);
-  assert.ok(Date.parse(book[1].t) > Date.parse(book[0].t));
+  assert.deepEqual(book.map((e) => [e.key, e.t]), [["lo:2", early], ["lo:1", now]]);
 });
 
 test("the edition's draw is stored on the line, from the last line's pots", opts, async () => {

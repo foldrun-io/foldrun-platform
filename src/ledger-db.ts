@@ -128,24 +128,19 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
 }
 
 /**
- * The account's last line in the book's order, for the next write under the
- * ledger lock (FOL-713): its instant (a new line never sorts before it) and
- * its pots snapshot. `pots` is trusted only when that line is also the one
- * written last (the highest id): a line imported later with an older
- * instant sorts before it and was not in its snapshot, so the caller must
- * replay (null pots).
+ * The account's last line written (the highest id), for the next write under
+ * the ledger lock (FOL-713): its pots snapshot. Every line the lock writes
+ * stores one; a line inserted without it (the boot backfill of history)
+ * stores none, so the next writer replays the book (null pots).
  */
-export async function lastLineDb(tenant: string, on: Db): Promise<{ at: number; pots: unknown } | null> {
+export async function lastLineDb(tenant: string, on: Db): Promise<{ pots: unknown } | null> {
   const [last] = await on
-    .select({ id: ledger.id, at: ledger.at, pots: ledger.pots })
+    .select({ pots: ledger.pots })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))
-    .orderBy(desc(ledger.at), desc(ledger.id))
+    .orderBy(desc(ledger.id))
     .limit(1);
-  if (!last) return null;
-  const [top] = await on.select({ id: sql<string>`max(${ledger.id})::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-  const newest = Number(top?.id ?? 0) === last.id;
-  return { at: last.at.getTime(), pots: newest ? (last.pots ?? null) : null };
+  return last ? { pots: last.pots ?? null } : null;
 }
 
 /** The account's ledger lock, held to the end of the transaction `on`: one
