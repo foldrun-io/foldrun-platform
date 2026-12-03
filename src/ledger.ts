@@ -132,8 +132,13 @@ export interface LedgerEntry {
   /** FOL-713 (rollover B): what this line drew from each pot, worked out by
    *  the billing edition under the account's ledger lock when it was
    *  written (billing().drawLines). Absent on lines from before, and in an
-   *  edition that keeps no pots. */
-  draw?: { plan: number; bought: number };
+   *  edition that keeps no pots. For a usage draw (B3a) also the plan
+   *  period it counts in (`period`, that period's start; the subscription's
+   *  cap reads it), when the work was used (`usedAt`) and its bought part
+   *  per UTC month where it spans more than one (`boughtByMonth`), which
+   *  the wallet's monthly cap reads. The cutover's own line carries the
+   *  bought usage its period counted before it (`capSpentUsd`). */
+  draw?: { plan: number; bought: number; period?: string; usedAt?: string; boughtByMonth?: Record<string, number>; capSpentUsd?: number };
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
@@ -461,21 +466,7 @@ export interface LedgerTail {
  */
 export async function appendLocked(tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all = true): Promise<LedgerEntry[] | null> {
   if (databaseEnabled()) {
-    return tx(async (t) => {
-      await lockLedgerDb(tenant, t);
-      const last = await lastLineDb(tenant, t);
-      const tail: LedgerTail = { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t), on: t };
-      const lines = await build(tail);
-      if (!lines.length) return [];
-      for (const e of lines) stampBucket(e);
-      await billing().drawLines?.(tenant, lines, tail);
-      const written: LedgerEntry[] = [];
-      for (const e of lines) {
-        if (await appendDb(tenant, e, t)) written.push(e);
-        else if (all || lines.length > 1) throw new AppendRefused();
-      }
-      return written.length ? written : null;
-    }).catch((err) => {
+    return tx(async (t) => lockedOn(t, tenant, build, all)).catch((err) => {
       if (err instanceof AppendRefused) return null;
       throw err;
     });
@@ -506,6 +497,54 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   return run;
 }
 const fileQueue = new Map<string, Promise<unknown>>();
+
+/** The locked write's steps on a transaction already open: the lock, the
+ *  tail, `build`, the draw, the inserts. A refused set throws
+ *  AppendRefused. */
+async function lockedOn(t: Db, tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all: boolean): Promise<LedgerEntry[] | null> {
+  await lockLedgerDb(tenant, t);
+  const last = await lastLineDb(tenant, t);
+  const tail: LedgerTail = { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t), on: t };
+  const lines = await build(tail);
+  if (!lines.length) return [];
+  for (const e of lines) stampBucket(e);
+  await billing().drawLines?.(tenant, lines, tail);
+  const written: LedgerEntry[] = [];
+  for (const e of lines) {
+    if (await appendDb(tenant, e, t)) written.push(e);
+    else if (all || lines.length > 1) throw new AppendRefused();
+  }
+  return written.length ? written : null;
+}
+
+/**
+ * appendLocked on the caller's transaction (FOL-713 B3a): the ledger lock is
+ * taken on `t` and held until the caller commits, so a door's own row (a
+ * reservation, a meter row) and the lines and claims written beside it
+ * commit or roll back together. A refused set rolls back only its own
+ * savepoint and answers null; the caller's transaction goes on. Database
+ * only. Lock order for callers: the account's admission locks first, then
+ * this; nothing run under it takes an admission lock or opens another
+ * ledger transaction.
+ */
+export async function appendLockedOn(t: Db, tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all = true): Promise<LedgerEntry[] | null> {
+  if (!databaseEnabled()) throw new Error("appendLockedOn needs the database");
+  // The lock first, on the caller's transaction: it is held to its commit,
+  // not released with the savepoint.
+  await lockLedgerDb(tenant, t);
+  try {
+    // A refused line rolls its savepoint back, the builder's own writes with
+    // it, whether or not `all` (Codex on B3a, round 1).
+    return await t.transaction(async (sp) => {
+      const r = await lockedOn(sp, tenant, build, all);
+      if (r === null) throw new AppendRefused();
+      return r;
+    });
+  } catch (err) {
+    if (err instanceof AppendRefused) return null;
+    throw err;
+  }
+}
 
 /**
  * The file copy of lines the database already holds — for a writer that

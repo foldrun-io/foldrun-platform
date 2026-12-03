@@ -141,6 +141,7 @@ import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo 
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
+import { entitlementOf } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
@@ -2895,7 +2896,12 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
   if (via === "login") {
     const standing = await loginStandingOf(lease.tenant).catch((): "unreadable" => "unreadable");
     if (standing === "unreadable") return answer(503, { error: "unavailable", message: LOGIN_STANDING_UNREADABLE });
-    if (standing === "no") return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
+    if (standing === "no") {
+      // Held (FOL-713 B3): a 409 to try later, not "buy a plan".
+      const e = await entitlementOf(lease.tenant);
+      if (e.kind === "held") return answer(409, { error: e.code, message: e.message });
+      return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
+    }
   }
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   const meterAs: CallWho = lease.job
@@ -4138,7 +4144,11 @@ async function forwardToDoor(
   if (via === "login") {
     const standing = await loginStandingOf(lease.tenant).catch((): "unreadable" => "unreadable");
     if (standing === "unreadable") return refuse(503, LOGIN_STANDING_UNREADABLE);
-    if (standing === "no") return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
+    if (standing === "no") {
+      const e = await entitlementOf(lease.tenant);
+      if (e.kind === "held") return refuse(409, e.message);
+      return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
+    }
   }
   if (via === "operator" && !platformKeyAllowedFor(lease.tenant, edition() === "hosted")) {
     return refuse(403, "this account may not use the operator's model credential");

@@ -2193,7 +2193,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // reaches the next call with no restart.
     const standing = await loginStandingOf(who.tenant);
     if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5", [UNSENT]: "1" }, "billing_unreadable");
-    if (standing === "no") return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
+    if (standing === "no") {
+      // Held (FOL-713 B3): said as that, a 409 to try later, not "no plan".
+      const e = await entitlementOf(who.tenant);
+      if (e.kind === "held") return fail(res, 409, e.message, { [UNSENT]: "1" }, e.code);
+      return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
+    }
     // Where the install keeps several logins (billing().loginPool), the pool
     // says which one this call goes on — or that the key's share is used.
     const pool = loginPoolFn();
@@ -4010,7 +4015,9 @@ export async function loginAllowedFor(tenant: string): Promise<boolean> {
  *  23 Nov 2026): a paying run told to subscribe during an outage is worse
  *  than a 503 it retries. */
 export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "unreadable"> {
-  if (loginAllowedFn(tenant)) return "yes";
+  // Held (FOL-713 B3) closes the operator's own grant too: a switched
+  // account's login calls wait for their door (Codex on B3a, round 3).
+  if (loginAllowedFn(tenant)) return (await entitlementOf(tenant)).kind === "held" ? "no" : "yes";
   if (!loginPoolFn()) return "no";
   const e = await entitlementOf(tenant);
   if (e.kind === "unreadable") {
