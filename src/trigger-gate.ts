@@ -385,18 +385,19 @@ export async function admitTrigger(
 
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
-    // A held connection's holder that let go writes no burst (FOL-686).
-    if (opts.fence && !opts.fence()) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     if (dirty) await patchCursor(tenant, workspace, flow.name, { quarantinedAt: null });
     // FOL-595: a burst merges events from any number of causes, so the run
     // it becomes is unattributed — never one member's by a race. Folded in
     // atomically (Codex r9). Never a keyed delivery: a flow that dedupes
     // does not debounce (config/idempotency-with-debounce, refused above).
+    // A held connection's holder that let go writes no burst (FOL-686): its
+    // fence is asked by the write itself, after every await (FOL-729).
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
-    });
+    }, opts.fence);
+    if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
     const detail = `debounce: ${flow.debounce}s — held, and fires once the events stop`;
     note("debounced", detail);

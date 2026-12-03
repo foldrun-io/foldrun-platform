@@ -892,3 +892,28 @@ test("a delivery that arrives while a throttled start is in flight waits for it:
     w.done();
   }
 });
+
+// Codex on FOL-686: the holder's fence was asked before the gate's last
+// writes awaited, so one that let go meanwhile still folded its message in.
+test("a socket holder that lets go while the gate is writing folds nothing into the burst (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  const real = fs.renameSync;
+  try {
+    const f = flow("debounce: 2m");
+    const { patchCursor } = await import("../src/flow-state.ts");
+    // Switched off once: this admission clears that note first (a write that awaits).
+    await patchCursor("acme", "desk", "orders", { quarantinedAt: Date.now() - 1000 });
+    let held = true;
+    (fs as { renameSync: unknown }).renameSync = ((a: fs.PathLike, b: fs.PathLike) => {
+      real(a, b);
+      if (String(b).endsWith("triggers.json")) held = false; // the lease is handed on during that write
+    }) as typeof fs.renameSync;
+    const gone = await admitTrigger("acme", "desk", f, { body: "x", fence: () => held });
+    (fs as { renameSync: unknown }).renameSync = real;
+    assert.equal(gone.admit === false && gone.reason, "fenced");
+    assert.deepEqual(await dueDebounced(Date.now() + 10 * 60_000), [], "nothing folded in");
+  } finally {
+    (fs as { renameSync: unknown }).renameSync = real;
+    w.done();
+  }
+});

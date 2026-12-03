@@ -48,13 +48,13 @@ if (!url) {
     const t = tenant();
     const t0 = Date.now();
     await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 70_000, body: "B (newer)", tag: "event" });
-    const { pending } = await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A (older)", tag: "older" });
+    const { pending } = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A (older)", tag: "older" }))!;
     assert.equal(pending.count, 2);
     assert.equal(Number(pending.firesAt), t0 + 70_000, "the later deadline stands");
     assert.equal(pending.body, "B (newer)");
     assert.equal(pending.tag, "event");
     // A newer one still moves it on.
-    const again = await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 80_000, body: "C", tag: "event" });
+    const again = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 80_000, body: "C", tag: "event" }))!;
     assert.equal(Number(again.pending.firesAt), t0 + 80_000);
     assert.equal(again.pending.body, "C");
     assert.equal(again.pending.count, 3);
@@ -72,5 +72,11 @@ if (!url) {
     await noteRunStarted(t, "desk", "orders", manual);
     await rollbackTrigger(t, "desk", f, { reason: "queue down" });
     assert.equal((await fsx.getCursor(t, "desk", "orders")).lastRunAt, manual, "a newer run's window stays");
+  });
+
+  test("a holder that let go folds nothing in on Postgres (FOL-729)", async () => {
+    const t = tenant();
+    assert.equal(await fsx.mergeBurst(t, "desk", "orders", { firesAt: Date.now(), body: "x", tag: "event" }, () => false), null);
+    assert.deepEqual((await fsx.heldBursts()).filter((b) => b.tenant === t), []);
   });
 }

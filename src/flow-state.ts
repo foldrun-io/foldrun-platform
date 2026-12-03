@@ -368,9 +368,13 @@ export async function mergeBurst(
   workspace: string,
   flow: string,
   next: { firesAt: number; body: string; tag: string },
-): Promise<{ pending: Pending }> {
+  /** Asked just before the write, after every await: false writes nothing
+   *  and answers null (a held connection's holder that let go, FOL-729). */
+  fence?: () => boolean,
+): Promise<{ pending: Pending } | null> {
   if (!databaseEnabled()) {
     // One process, synchronous: nothing else runs between the read and the write.
+    if (fence && !fence()) return null;
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
@@ -391,7 +395,9 @@ export async function mergeBurst(
     return { pending };
   }
   const id = newBurstId();
-  const r = await ormRequired().execute<{ pending: Pending }>(sql`
+  const orm = ormRequired();
+  if (fence && !fence()) return null;
+  const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
       jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
