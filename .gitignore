@@ -67,6 +67,7 @@ data/
 /tests/postgres-live-billing.test.ts
 /tests/reservations-billing.test.ts
 /tests/settle-billing.test.ts
+/tests/socket-session-billing.test.ts
 /tests/stripe-events.test.ts
 /tests/stripe-sync.test.ts
 /tests/wallet.test.ts

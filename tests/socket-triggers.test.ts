@@ -1,0 +1,397 @@
+// trigger: websocket (FOL-686) — the connections the platform holds.
+//
+//   node --test tests/socket-triggers.test.ts
+//
+// Real sockets to servers on this machine (private egress allowed for the
+// test), the holder's other seams faked: who is billed, the lease, what a
+// message becomes.
+
+process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+process.env.FOLDRUN_DATA ??= (await import("node:fs")).mkdtempSync((await import("node:path")).join((await import("node:os")).tmpdir(), "socket-trig-"));
+
+import test, { afterEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import net from "node:net";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { parseFlow, type FlowInfo } from "../../foldrun-core/src/store.ts";
+import { setSecret, setSecretSites } from "../../foldrun-core/src/secrets.ts";
+import { SOCKET_TRIGGER_LIMITS } from "../../foldrun-core/src/socket-trigger.ts";
+import {
+  SseParser,
+  addressOf,
+  closeAllSocketTriggers,
+  heldSocketTriggers,
+  reconcileSocketTriggers,
+  setSocketDepsForTest,
+  socketSecrets,
+  type SocketDeps,
+  type SocketMessage,
+  type SocketState,
+} from "../src/socket-triggers.ts";
+import { wantedSockets } from "../src/scheduler.ts";
+
+const until = async (what: string, ok: () => boolean, ms = 5_000) => {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+// ---- a WebSocket server, by hand (RFC 6455: unmasked server frames, masked client frames)
+
+interface Peer { sock: net.Socket; got: string[]; headers: http.IncomingHttpHeaders; url: string }
+
+function textFrame(s: string): Buffer {
+  const p = Buffer.from(s, "utf8");
+  const head = p.length < 126 ? Buffer.from([0x81, p.length]) : Buffer.from([0x81, 126, p.length >> 8, p.length & 255]);
+  return Buffer.concat([head, p]);
+}
+
+function readFrames(buf: Buffer, out: string[]): Buffer {
+  for (;;) {
+    if (buf.length < 2) return buf;
+    let len = buf[1]! & 127;
+    let off = 2;
+    if (len === 126) { if (buf.length < 4) return buf; len = buf.readUInt16BE(2); off = 4; }
+    if (buf.length < off + 4 + len) return buf;
+    const mask = buf.subarray(off, off + 4);
+    const payload = Buffer.from(buf.subarray(off + 4, off + 4 + len));
+    for (let i = 0; i < payload.length; i++) payload[i]! ^= mask[i % 4]!;
+    if ((buf[0]! & 0x0f) === 0x1) out.push(payload.toString("utf8"));
+    buf = buf.subarray(off + 4 + len);
+  }
+}
+
+async function wsServer(): Promise<{ url: string; peers: Peer[]; server: http.Server; close: () => Promise<void> }> {
+  const peers: Peer[] = [];
+  const server = http.createServer((_q, r) => r.writeHead(426).end());
+  server.on("upgrade", (req, sock: net.Socket) => {
+    const accept = crypto.createHash("sha1").update(String(req.headers["sec-websocket-key"]) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    const proto = String(req.headers["sec-websocket-protocol"] ?? "").split(",")[0]?.trim();
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${proto ? `Sec-WebSocket-Protocol: ${proto}\r\n` : ""}\r\n`);
+    const peer: Peer = { sock, got: [], headers: req.headers, url: req.url ?? "" };
+    peers.push(peer);
+    let buf = Buffer.alloc(0);
+    sock.on("data", (c: Buffer) => (buf = readFrames(Buffer.concat([buf, c]), peer.got)));
+    sock.on("error", () => {});
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    url: `ws://127.0.0.1:${port}/feed`,
+    peers,
+    server,
+    close: () => new Promise<void>((r) => { for (const p of peers) p.sock.destroy(); server.close(() => r()); }),
+  };
+}
+
+// ---- the holder's seams
+
+interface Fake { delivered: SocketMessage[]; states: Map<string, SocketState | null>; history: SocketState[]; meters: { secs: number; from: string; id: string }[]; leases: Set<string>; lease: boolean }
+
+function fake(over: Partial<SocketDeps> = {}): Fake {
+  const f: Fake = { delivered: [], states: new Map(), history: [], meters: [], leases: new Set(), lease: true };
+  setSocketDepsForTest({
+    price: () => 0.01,
+    funds: async () => null,
+    meter: async (_t, s) => void f.meters.push({ secs: s.secs, from: s.from, id: s.id }),
+    takeLease: async (k) => (f.lease ? (f.leases.add(k), true) : false),
+    releaseLease: async (k) => void f.leases.delete(k),
+    deliver: async (_t, _w, _f, msg) => (f.delivered.push(msg), "started"),
+    writeState: async (_t, w, flow, s) => {
+      f.states.set(`${w}/${flow}`, s);
+      if (s) f.history.push(structuredClone(s));
+    },
+    limits: { ...SOCKET_TRIGGER_LIMITS, backoffFirstMs: 30, backoffMaxMs: 120, stableAfterMs: 50, openTimeoutMs: 2_000 },
+    meterSliceMs: 60_000,
+    ...over,
+  });
+  return f;
+}
+
+const flowOf = (front: string, name = "feed"): FlowInfo => parseFlow(`${name}.md`, `---\nname: ${name}\n${front}\n---\n\n1. [[watcher]] — Read it.\n`);
+const want = (flow: FlowInfo, tenant = "acme", workspace = "desk") => ({ tenant, workspace, flow });
+const stateOf = (f: Fake, flow = "feed") => f.states.get(`desk/${flow}`);
+
+afterEach(async () => {
+  await closeAllSocketTriggers("test over");
+  setSocketDepsForTest(null);
+});
+
+// ---- the event-stream reader
+
+test("SSE: data lines join, ids carry, comments and retry are read, CRLF and CR end lines", () => {
+  const got: { data: string; id?: string; event?: string }[] = [];
+  const p = new SseParser(1024, (e) => got.push(e));
+  p.feed(": hello\n\ndata: one\ndata: two\nid: 7\nevent: tick\n\n");
+  p.feed("data: three\r\n\r");
+  p.feed("\nretry: 2500\rdata: fo");
+  p.feed("ur\r\r");
+  assert.deepEqual(got, [
+    { data: "one\ntwo", id: "7", event: "tick" },
+    { data: "three", id: "7" },
+    { data: "four", id: "7" },
+  ]);
+  assert.equal(p.lastEventId, "7");
+  assert.equal(p.retryMs, 2500);
+});
+
+test("SSE: an event past the cap is dropped whole, and a line with no end cannot grow without bound", () => {
+  const got: string[] = [];
+  let dropped = 0;
+  const p = new SseParser(16, (e) => got.push(e.data), () => dropped++);
+  p.feed(`data: ${"x".repeat(10)}\ndata: ${"y".repeat(10)}\n\n`);
+  p.feed("data: ok\n\n");
+  p.feed(`data: ${"z".repeat(5000)}`);
+  p.feed(`${"z".repeat(5000)}\n\ndata: after\n\n`);
+  assert.deepEqual(got, ["ok", "after"]);
+  assert.equal(dropped, 2);
+});
+
+test("query: values are filled, then encoded once; the url's own query is kept", () => {
+  assert.equal(addressOf({ url: "wss://x.example/ws?v=1", query: { token: "${T}", room: "a b" } }, { T: "p&q=r" }), "wss://x.example/ws?v=1&token=p%26q%3Dr&room=a%20b");
+  assert.equal(addressOf({ url: "wss://x.example/ws", query: {} }, {}), "wss://x.example/ws");
+});
+
+// ---- holding a WebSocket
+
+test("a WebSocket flow: opened once, send: written on open, each message delivered; a drop reconnects with backoff", async () => {
+  const srv = await wsServer();
+  const f = fake();
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}\nquery: {channel: trades}\nprotocols: [feed.v1]\nsend:\n  - {op: subscribe}\nfilter: {type: [trade]}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("the connection", () => srv.peers.length === 1 && srv.peers[0]!.got.length === 1);
+    assert.equal(srv.peers[0]!.url, "/feed?channel=trades");
+    assert.equal(srv.peers[0]!.headers["sec-websocket-protocol"], "feed.v1");
+    assert.deepEqual(srv.peers[0]!.got, ['{"op":"subscribe"}']);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    srv.peers[0]!.sock.write(textFrame('{"type":"trade","p":1}'));
+    srv.peers[0]!.sock.write(textFrame('{"type":"trade","p":2}'));
+    await until("two deliveries", () => f.delivered.length === 2);
+    assert.deepEqual(f.delivered.map((m) => m.text), ['{"type":"trade","p":1}', '{"type":"trade","p":2}']);
+    // Reconciling again with the same flow leaves the one connection alone.
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(srv.peers.length, 1);
+    // The far end drops it: reconnecting, with a next try, then back.
+    srv.peers[0]!.sock.destroy();
+    // (The backoff here is 30-120 ms, so the page may already be past it.)
+    await until("reconnecting", () => f.history.some((h) => h.state === "reconnecting"));
+    const r = f.history.find((h) => h.state === "reconnecting")!;
+    assert.ok(r.nextTryAt, "the next try is shown");
+    assert.match(r.lastError ?? "", /closed 1006/);
+    await until("a second connection", () => srv.peers.length === 2 && srv.peers[1]!.got.length === 1);
+    await until("connected again", () => stateOf(f)?.state === "connected");
+    srv.peers[1]!.sock.write(textFrame('{"type":"trade","p":3}'));
+    await until("the third delivery", () => f.delivered.length === 3);
+    // The time it was open went on the meter when it dropped.
+    assert.ok(f.meters.length >= 1 && f.meters[0]!.secs > 0, JSON.stringify(f.meters));
+  } finally {
+    await closeAllSocketTriggers("done");
+    await srv.close();
+  }
+});
+
+test("not priced on a platform that bills: nothing is opened, and the page says why", async () => {
+  const srv = await wsServer();
+  const f = fake({ price: () => null });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(srv.peers.length, 0);
+    assert.equal(stateOf(f)?.state, "refused");
+    assert.equal(stateOf(f)?.reason, "not-priced");
+    assert.match(stateOf(f)?.lastError ?? "", /not for sale/);
+    assert.equal(heldSocketTriggers().length, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("an install without billing holds it free; an account that cannot pay is refused", async () => {
+  const srv = await wsServer();
+  try {
+    let f = fake({ price: () => undefined, funds: async () => "never asked" });
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    await closeAllSocketTriggers("next");
+    f = fake({ funds: async () => "out of credits" });
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    assert.equal(stateOf(f)?.state, "refused");
+    assert.equal(stateOf(f)?.reason, "no-funds");
+    assert.equal(srv.peers.length, 1, "no second connection");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("one copy holds a flow's connection: no lease, nothing opened; a lease lost closes it", async () => {
+  const srv = await wsServer();
+  const f = fake();
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    f.lease = false;
+    await reconcileSocketTriggers([want(flow)]);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(srv.peers.length, 0, "another copy holds it");
+    f.lease = true;
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    assert.ok(f.leases.has("socket-trigger:acme/desk/feed"));
+    f.lease = false;
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(heldSocketTriggers().length, 0);
+    await until("the far end sees it close", () => srv.peers[0]!.sock.destroyed || srv.peers[0]!.sock.readableEnded);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("undeployed: closed, its lease and its state let go; changed: replaced by a new one", async () => {
+  const srv = await wsServer();
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}\nsend: one`))]);
+    await until("connected", () => stateOf(f)?.state === "connected" && srv.peers.length === 1);
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}\nsend: two`))]);
+    await until("the second connection", () => srv.peers.length === 2 && srv.peers[1]!.got[0] === "two");
+    await until("the first one closed", () => srv.peers[0]!.sock.destroyed || srv.peers[0]!.sock.readableEnded);
+    await reconcileSocketTriggers([]);
+    assert.equal(heldSocketTriggers().length, 0);
+    assert.equal(f.leases.size, 0);
+    assert.equal(stateOf(f), null, "the page stops showing it");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a connection's runs a minute are bounded: past the bound a message starts nothing", async () => {
+  const srv = await wsServer();
+  const f = fake({ limits: { ...SOCKET_TRIGGER_LIMITS, startsPerMinute: 2, backoffFirstMs: 30, backoffMaxMs: 60 } });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected" && srv.peers.length === 1);
+    for (const n of [1, 2, 3, 4]) srv.peers[0]!.sock.write(textFrame(`m${n}`));
+    await until("messages counted", () => (heldSocketTriggers()[0]?.state.messages ?? 0) === 4);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(f.delivered.map((m) => m.text), ["m1", "m2"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("open time is metered in slices, each slice once, and the rest on close", async () => {
+  const srv = await wsServer();
+  const f = fake({ meterSliceMs: 1 });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    await new Promise((r) => setTimeout(r, 30));
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(f.meters.length, 1);
+    await new Promise((r) => setTimeout(r, 30));
+    await reconcileSocketTriggers([]);
+    assert.equal(f.meters.length, 2);
+    assert.notEqual(f.meters[0]!.from, f.meters[1]!.from, "each slice has its own start");
+    assert.equal(f.meters[0]!.id, f.meters[1]!.id);
+  } finally {
+    await srv.close();
+  }
+});
+
+// ---- an event stream
+
+test("an SSE flow: events delivered with their ids; a dropped stream resumes with Last-Event-ID", async () => {
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (asks.length === 1) res.end("id: 41\ndata: {\"n\":1}\n\nid: 42\nevent: tick\ndata: {\"n\":2}\n\n");
+    else res.write("id: 43\ndata: {\"n\":3}\n\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("three events", () => f.delivered.length === 3);
+    assert.deepEqual(f.delivered.map((m) => [m.text, m.id, m.event]), [['{"n":1}', "41", undefined], ['{"n":2}', "42", "tick"], ['{"n":3}', "43", undefined]]);
+    assert.equal(asks[0]!.accept, "text/event-stream");
+    assert.equal(asks[0]!["last-event-id"], undefined);
+    assert.equal(asks[1]!["last-event-id"], "42", "resumed after the last event it had");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("an SSE answer that is not an event stream is an error, and it tries again", async () => {
+  const server = http.createServer((_q, res) => res.writeHead(200, { "content-type": "text/html" }).end("<p>no</p>"));
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("reconnecting", () => f.history.some((h) => h.state === "reconnecting"));
+    assert.match(f.history.find((h) => h.state === "reconnecting")!.lastError ?? "", /answered 200 text\/html/);
+  } finally {
+    await closeAllSocketTriggers("done");
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+// ---- secrets
+
+test("secrets: filled from the vault, a site-bound one only for its sites, masked out of errors; a rotation replaces the connection", async () => {
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
+  setSecret(tenant, "FEED_TOKEN", "first-secret-value");
+  const spec = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}").socket!;
+  const one = await socketSecrets(tenant, "desk", spec);
+  assert.ok(!("refuse" in one));
+  assert.deepEqual(one.values, { FEED_TOKEN: "first-secret-value" });
+  setSecretSites(tenant, "FEED_TOKEN", ["api.other.example"]);
+  const bound = await socketSecrets(tenant, "desk", spec);
+  assert.ok("refuse" in bound && /bound to api\.other\.example, not to stream\.example\.com/.test(bound.refuse));
+  setSecretSites(tenant, "FEED_TOKEN", ["*.example.com"]);
+  const ok = await socketSecrets(tenant, "desk", spec);
+  assert.ok(!("refuse" in ok));
+  setSecret(tenant, "FEED_TOKEN", "second-secret-value");
+  const rotated = await socketSecrets(tenant, "desk", spec);
+  assert.ok(!("refuse" in rotated) && rotated.fingerprint !== ok.fingerprint, "a new stored value is a new fingerprint");
+  const missing = await socketSecrets(tenant, "desk", flowOf("trigger: websocket\nurl: wss://x.example/\nquery: {k: '${NOPE}'}").socket!);
+  assert.ok("refuse" in missing && /NOPE is not set/.test(missing.refuse));
+
+  // On a live connection: the header is filled, and a far end that echoes it
+  // in a refusal is masked on the page.
+  const echo = http.createServer((req, res) => res.writeHead(403).end(`denied ${req.headers.authorization}`));
+  await new Promise<void>((r) => echo.listen(0, "127.0.0.1", () => r()));
+  const port = (echo.address() as net.AddressInfo).port;
+  const f = fake({ connect: (_u, o) => new Promise((resolve, reject) => { const s = net.connect(port, "127.0.0.1", () => resolve(s)); s.once("error", reject); void o; }) });
+  try {
+    const flow = parseFlow("feed.md", `---\nname: feed\ntrigger: websocket\nurl: wss://stream.example.com/ws\nheaders: {authorization: 'Bearer \${FEED_TOKEN}'}\n---\n\n1. [[w]] — x\n`);
+    // wss:// over a plain test socket: TLS is the connect seam's to make;
+    // here the handshake goes in clear to the echo server.
+    await reconcileSocketTriggers([want(flow, tenant)]);
+    await until("refused by the far end", () => /answered 403/.test(stateOf(f)?.lastError ?? ""));
+    assert.match(stateOf(f)!.lastError!, /denied Bearer \[FEED_TOKEN\]/);
+    assert.doesNotMatch(JSON.stringify([...f.states.values()]), /second-secret-value/);
+  } finally {
+    await closeAllSocketTriggers("done");
+    await new Promise<void>((r) => echo.close(() => r()));
+  }
+});
+
+test("the scheduler wants a connection only for a websocket flow with steps", () => {
+  const ws = flowOf("trigger: websocket\nurl: wss://x.example/");
+  const hook = flowOf("trigger: webhook", "hook");
+  const empty = parseFlow("e.md", "---\nname: e\ntrigger: websocket\nurl: wss://x.example/\n---\n");
+  const got = wantedSockets(["acme"], () => [{ workspace: "desk", flows: [ws, hook, empty] }]);
+  assert.deepEqual(got.map((w) => w.flow.name), ["feed"]);
+});

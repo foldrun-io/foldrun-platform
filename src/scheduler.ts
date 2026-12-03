@@ -22,6 +22,7 @@ import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
+import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
 import { flowHasLiveRun } from "../../foldrun-core/src/store.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
@@ -89,7 +90,8 @@ import { sweepWebhookDeliveries } from "./webhook-deliveries.ts";
 import { sweepSnapshots } from "./snapshots.ts";
 import { settingsEnv } from "./settings.ts";
 
-const TICK_MS = 30_000;
+// FOLDRUN_SCHEDULER_TICK_MS shortens it for an end-to-end test (FOL-686); never under 1 s.
+const TICK_MS = Math.max(1_000, Number(process.env.FOLDRUN_SCHEDULER_TICK_MS) || 30_000);
 
 // How often the same interval also closes out abandoned runs. Reconciliation
 // used to happen only when the server booted, which assumed the only way to
@@ -750,6 +752,19 @@ export async function releaseSchedulerLease(): Promise<void> {
 }
 
 let sweepingWebhooks = false;
+/** One reconcile of the held trigger connections at a time (FOL-686). */
+let reconcilingSockets = false;
+
+/** Every flow in the catalogue that asks for a held connection. */
+export function wantedSockets(tenants: string[], source: FlowSource = catalogueSource): WantedSocket[] {
+  const out: WantedSocket[] = [];
+  for (const tenant of tenants) {
+    for (const w of source(tenant)) {
+      for (const flow of w.flows) if (flow.trigger === "websocket" && flow.socket && flow.steps.length > 0) out.push({ tenant, workspace: w.workspace, flow });
+    }
+  }
+  return out;
+}
 /** The daily security rescan (rescan.ts): a pass every ten minutes at most,
  *  off the tick's path, one at a time. */
 let rescanning = false;
@@ -771,13 +786,28 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
  * account, so a scoped pass never leaves the next full tick a partial one.
  */
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
-  if (!(await holdsSchedulerLease(now.getTime()))) return [];
+  if (!(await holdsSchedulerLease(now.getTime()))) {
+    // trigger: websocket (FOL-686): the connections go with the scheduler.
+    // A pod that lost it lets them go, and their leases, for the new holder.
+    if (started) void closeAllSocketTriggers("this copy of the platform is not the scheduler any more").catch((err) => opsError("scheduler.socket_close_failed", err));
+    return [];
+  }
   const scoped = opts.tenant !== undefined;
   const state = await loadScheduleState();
   const before = structuredClone(state);
   // The tenant list is a directory read; the flows come from the catalogue,
   // rebuilt in full every RESCAN_MS and patched per dirty workspace between.
   const allTenants = await refreshCatalogue(now.getTime(), listTenants());
+  // trigger: websocket (FOL-686): the held connections follow the catalogue
+  // — opened, replaced when a flow or a secret changed, closed when a flow
+  // went — off the tick's path, one pass at a time. Only from the running
+  // loop: a test calling tick() opens nothing.
+  if (!scoped && started && !reconcilingSockets) {
+    reconcilingSockets = true;
+    void reconcileSocketTriggers(wantedSockets(allTenants))
+      .catch((err) => opsError("scheduler.socket_reconcile_failed", err))
+      .finally(() => { reconcilingSockets = false; });
+  }
   const tenants = scoped ? allTenants.filter((t) => t === opts.tenant) : allTenants;
   // Runs other worker pods are driving, so the reconcile inside leaves them
   // alone. Asked only when there is a database to ask — on the file queue
@@ -1028,6 +1058,9 @@ export function startScheduler() {
       .catch((err) => opsError("scheduler.tick_failed", err))
       .finally(() => { ticking = false; });
   }, TICK_MS).unref?.();
+  // A clean stop puts each held connection's last open time on the ledger
+  // and hands its lease back, so the next scheduler opens it at once.
+  process.once("SIGTERM", () => void closeAllSocketTriggers("the platform is shutting down").catch(() => {}));
   console.log("[scheduler] started (30s tick)");
 }
 

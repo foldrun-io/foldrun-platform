@@ -71,6 +71,19 @@ export interface MeterRates {
   margin: number;
 }
 
+/** One slice of a held trigger connection's open time (FOL-686): what the
+ *  hosted billing puts on the ledger at the console's price per
+ *  connection-hour. `id` names the connection; `from` the slice's start, so a
+ *  slice written twice (a retry, a handover) is charged once. */
+export interface SocketSession {
+  workspace: string;
+  flow: string;
+  protocol: "websocket" | "sse";
+  id: string;
+  from: string;
+  secs: number;
+}
+
 /** The two pots of an account's balance, USD (credits.ts). */
 export interface CreditPots {
   planUsd: number;
@@ -466,6 +479,14 @@ export interface Billing {
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
   toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
+  /** trigger: websocket (FOL-686): USD per connection-hour a held connection
+   *  costs the account, the console's pricing.trigger_socket_hour; null while
+   *  the operator has not set it — then the trigger is not for sale and no
+   *  connection is opened. Absent (an install without billing): held free. */
+  socketHourPrice?(): number | null;
+  /** One slice of a held connection on the ledger at that price, once per
+   *  connection and slice start; null when nothing is charged. */
+  socketSession?(tenant: string, session: SocketSession): Promise<LedgerEntry | null>;
   /** foldrun's models: charge the calls the model gateway recorded
    *  (model_usage) into the ledger — claimed under a key, one line per run
    *  or host job, idempotent, and claims whose line never landed written
