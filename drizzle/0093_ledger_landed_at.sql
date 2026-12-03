@@ -1,0 +1,1 @@
+ALTER TABLE "ledger" ADD COLUMN "landed_at" timestamp with time zone DEFAULT clock_timestamp() NOT NULL;

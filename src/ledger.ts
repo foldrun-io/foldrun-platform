@@ -142,6 +142,9 @@ export interface LedgerEntry {
    *  newest stored snapshot and applies what was written after it in this
    *  order, which a late-dated line cannot disturb. */
   seq?: number;
+  /** Database lines only, read-only: when the line was written, by the
+   *  database's clock (`landed_at`), whatever its statement date `t` says. */
+  landedAt?: string;
 }
 
 export type LedgerBucket = "plan" | "bought";

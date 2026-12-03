@@ -24,7 +24,7 @@ import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = { id?: number } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
+type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -52,6 +52,7 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.draw ? { draw: r.draw as LedgerEntry["draw"] } : {}),
     ...(r.pots ? { pots: r.pots as LedgerEntry["pots"] } : {}),
     ...(typeof r.id === "number" ? { seq: r.id } : {}),
+    ...(r.landedAt ? { landedAt: new Date(r.landedAt).toISOString() } : {}),
   };
 }
 
