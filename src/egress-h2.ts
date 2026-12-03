@@ -1,0 +1,373 @@
+// HTTP/2 inside an intercepted CONNECT: gRPC through the egress proxy's
+// forward door (FOL-680, step 0).
+//
+// The forward door ends TLS on a host a secret is granted to (or on any host
+// of a run held to its hosts, FOL-695) so it can fill `${NAME}` in what the
+// sandbox sends. Until now it offered only HTTP/1.1 there (ALPN), which no
+// gRPC client can speak: gRPC is HTTP/2 with trailers. egress-proxy.ts now
+// lets a client that offers h2 and not http/1.1 (a gRPC client) choose h2,
+// and hands that connection here. Everything that offered http/1.1 before
+// still gets it, so nothing that worked changes.
+//
+// What this door carries is held to exactly what the HTTP/1.1 door holds a
+// request to (forward() in egress-proxy.ts), each rule by the same function:
+//   - the lease opens at the forward door, and its tunnel's host is the only
+//     upstream (interceptedTarget); a path that leaves it is refused;
+//   - a run held to its hosts reaches only them (runHostsRefusal);
+//   - placeholders are filled by prepareRequest, for this host's grants
+//     only, never in the authority; a site-bound secret only over TLS and
+//     never to this machine (boundSecretRefusal, before and after the client
+//     certificate is chosen);
+//   - a client certificate bound to the host is presented (clientCertFor),
+//     the one a token is bound to too (senderConstraint); a DPoP-bound token
+//     is refused here (its proof is made per HTTP request in forward());
+//   - the platform's model keys never ride this door, and a vendor browser's
+//     API never does (both have their own rules on the HTTP/1.1 door);
+//   - a test run's lease: a gRPC call is a POST the test policy decides on
+//     (testModeVerdict), refused in gRPC's own words when it says so;
+//   - upstream is a guarded connection (http2Public: no private address,
+//     no loopback with a bound secret); an idle upstream is cut off, and a
+//     sandbox that hangs up cancels the call upstream;
+//   - each call is one line of the step's trace and one credential-health
+//     note, as an HTTP/1.1 call is.
+// Only gRPC (POST, application/grpc*) is relayed; any other HTTP/2 request
+// is answered 501 in words.
+
+import http2 from "node:http2";
+import type http from "node:http";
+import { http2Public, PrivateAddressError, type ClientCert } from "./ssrf.ts";
+import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
+import type { EgressGrant } from "../../foldrun-core/src/egress.ts";
+
+/** What a relayed call needs of the lease (egress-proxy.ts's Lease). */
+export interface H2Lease {
+  token: string;
+  key: string;
+  tenant: string;
+  grant: EgressGrant;
+  test?: boolean;
+}
+
+/** egress-proxy.ts's own functions, handed in so each rule is the HTTP/1.1
+ *  door's very code (and nothing private there had to be exported). */
+export interface H2Deps<L extends H2Lease> {
+  openLease(token: string): Promise<L | null>;
+  interceptedTarget(t: { host: string; port: number }, path: string | undefined): string | null;
+  runHostsRefusal(grant: EgressGrant, host: string): string | null;
+  vendorHost(host: string): boolean;
+  prepareRequest(
+    req: Pick<http.IncomingMessage, "method" | "headers">,
+    lease: L,
+    target: string,
+    host: string,
+  ): Promise<{ raw: Record<string, string>; live: Record<string, string>; url: { text: string; used: string[] }; headers: Record<string, string>; used: Set<string> } | { status: number; message: string }>;
+  boundSecretRefusal(target: string, bound: string[]): string | null;
+  clientCertFor(grant: EgressGrant, tenant: string, host: string): { cert?: ClientCert; name?: string } | { error: string };
+  senderConstraint(used: string[], raw: Record<string, string>, live: Record<string, string>, authorization?: string): { dpop?: unknown; cert?: ClientCert; certName?: string; conflict?: string };
+  testModeVerdict(test: boolean, method: string, host: string, target: string, readBody: () => Promise<Buffer>): Promise<{ kind: "pass" } | { kind: "refuse" | "forward"; text: string; effect: unknown }>;
+  append(key: string, line: { kind: "call"; key: string; ms: number; secrets: string[] } | { kind: "line"; text: string } | { kind: "effect"; text: string; effect: unknown }): Promise<void>;
+  upstreamIdleMs(): number;
+  /** LeaseStoreUnavailable, to answer 503-like (UNAVAILABLE). */
+  isStoreDown(err: unknown): boolean;
+}
+
+/** HTTP/2 headers no hop carries on: connection-specific, and what HTTP/2
+ *  forbids (RFC 9113 §8.2.2). `te` is re-added as gRPC needs it. */
+const H2_HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host", "http2-settings", "proxy-authorization"]);
+
+/** gRPC's status codes this door answers with itself. */
+const GRPC = { UNAVAILABLE: 14, PERMISSION_DENIED: 7, UNAUTHENTICATED: 16, INTERNAL: 13, FAILED_PRECONDITION: 9, UNIMPLEMENTED: 12 } as const;
+
+/** A gRPC answer with no body: the status in the headers (trailers-only). */
+function grpcRefuse(stream: http2.ServerHttp2Stream, code: number, message: string): void {
+  if (stream.destroyed || stream.closed) return;
+  try {
+    if (stream.headersSent) {
+      stream.close(http2.constants.NGHTTP2_CANCEL);
+      return;
+    }
+    // grpc-message is percent-encoded (gRPC over HTTP/2).
+    stream.respond({ ":status": 200, "content-type": "application/grpc", "grpc-status": String(code), "grpc-message": encodeURIComponent(message).slice(0, 2000) }, { endStream: true });
+  } catch {
+    stream.destroy();
+  }
+}
+
+/** The status a credential-health note records for a gRPC answer: gRPC's
+ *  auth codes as HTTP's, so a dead key reads as one whichever way it was used. */
+function healthStatus(httpStatus: number, grpcStatus: number | null): number {
+  if (grpcStatus === GRPC.UNAUTHENTICATED) return 401;
+  if (grpcStatus === GRPC.PERMISSION_DENIED) return 403;
+  return httpStatus;
+}
+
+/** Lower-case request headers, pseudo-headers left out (prepareRequest reads
+ *  them as an HTTP/1.1 request's). */
+function requestHeaders(h: http2.IncomingHttpHeaders): http.IncomingHttpHeaders {
+  const out: http.IncomingHttpHeaders = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (k.startsWith(":") || v === undefined) continue;
+    out[k.toLowerCase()] = v as string | string[];
+  }
+  return out;
+}
+
+/** Answer headers or trailers as they go back: pseudo-headers and hop
+ *  headers out (`:status` is set by the caller). */
+function relayable(h: http2.IncomingHttpHeaders): http2.OutgoingHttpHeaders {
+  const out: http2.OutgoingHttpHeaders = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (k.startsWith(":") || v === undefined || H2_HOP.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * One HTTP/2 stream from an intercepted tunnel. Never throws: a refusal is a
+ * gRPC status (or, for what is not gRPC, a 501 in words), and the call line
+ * says what happened.
+ */
+export async function relayH2Stream<L extends H2Lease>(
+  stream: http2.ServerHttp2Stream,
+  headers: http2.IncomingHttpHeaders,
+  t: { token: string; host: string; port: number },
+  deps: H2Deps<L>,
+): Promise<void> {
+  const started = Date.now();
+  stream.on("error", () => undefined);
+  const method = String(headers[":method"] ?? "");
+  const path = typeof headers[":path"] === "string" ? headers[":path"] : undefined;
+  const type = String(headers["content-type"] ?? "");
+  if (method !== "POST" || !/^application\/grpc(\+[a-z0-9.-]+)?(;|$)/i.test(type)) {
+    if (!stream.headersSent && !stream.destroyed) {
+      stream.respond({ ":status": 501, "content-type": "text/plain; charset=utf-8" });
+      stream.end(`egress: over HTTP/2 only gRPC is relayed to ${t.host} (POST, application/grpc) — this client offered no HTTP/1.1, which every other request goes over\n`);
+    }
+    return;
+  }
+  let lease: L | null;
+  try {
+    lease = await deps.openLease(t.token);
+  } catch (err) {
+    if (deps.isStoreDown(err)) return grpcRefuse(stream, GRPC.UNAVAILABLE, err instanceof Error ? err.message : String(err));
+    return grpcRefuse(stream, GRPC.INTERNAL, `egress: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!lease) return grpcRefuse(stream, GRPC.UNAUTHENTICATED, "egress: no such lease — the step it belonged to is over");
+  const host = t.host;
+  const refuse = async (code: number, message: string) => {
+    await deps.append(lease!.key, { kind: "line", text: `egress: gRPC ${host}${path ?? ""} refused — ${message.replace(/^egress: /, "")}` }).catch(() => undefined);
+    grpcRefuse(stream, code, message.startsWith("egress: ") ? message : `egress: ${message}`);
+  };
+  const target = deps.interceptedTarget(t, path);
+  if (!target) return refuse(GRPC.PERMISSION_DENIED, "a request inside a tunnel names a path on its own host only");
+  const runRefused = deps.runHostsRefusal(lease.grant, host);
+  if (runRefused) return refuse(GRPC.PERMISSION_DENIED, runRefused);
+  if (deps.vendorHost(host)) return refuse(GRPC.PERMISSION_DENIED, "a vendor's API is reached over HTTP/1.1, through the vendor rules");
+
+  const prepared = await deps.prepareRequest({ method: "POST", headers: requestHeaders(headers) }, lease, target, host);
+  if ("status" in prepared) return refuse(prepared.status === 503 ? GRPC.UNAVAILABLE : GRPC.PERMISSION_DENIED, prepared.message);
+  const { raw, live, url, used } = prepared;
+  if ([...used].some((n) => lease!.grant.secrets[n]?.supply)) return refuse(GRPC.PERMISSION_DENIED, "the platform's model keys are not sent over gRPC");
+  const held = deps.boundSecretRefusal(target, [...used].filter((n) => lease!.grant.secrets[n]?.https));
+  if (held) return refuse(GRPC.PERMISSION_DENIED, held);
+
+  // Test mode, decided here as on the HTTP/1.1 door: a gRPC call is a POST,
+  // which the policy refuses unless it is one it lets through.
+  const verdict = await deps.testModeVerdict(lease.test === true, "POST", host, target, async () => Buffer.alloc(0));
+  if (verdict.kind !== "pass") {
+    await deps.append(lease.key, { kind: "effect", text: verdict.text, effect: verdict.effect }).catch(() => undefined);
+    return grpcRefuse(stream, GRPC.PERMISSION_DENIED, `egress: ${verdict.text}`);
+  }
+
+  const picked = deps.clientCertFor(lease.grant, lease.tenant, host);
+  if ("error" in picked) return refuse(GRPC.FAILED_PRECONDITION, picked.error);
+  const authHeader = Object.entries(prepared.headers).find(([k]) => k.toLowerCase() === "authorization")?.[1];
+  const sender = deps.senderConstraint([...used], raw, live, authHeader);
+  if (sender.conflict) return refuse(GRPC.FAILED_PRECONDITION, sender.conflict);
+  if (sender.dpop) return refuse(GRPC.FAILED_PRECONDITION, "a DPoP-bound token is sent over HTTP/1.1 only — its proof is made per HTTP request");
+  if (picked.cert && sender.cert && picked.cert.cert !== sender.cert.cert) return refuse(GRPC.FAILED_PRECONDITION, `${picked.name} and ${sender.certName} name different client certificates for ${host}`);
+  const clientCert = picked.cert ?? sender.cert;
+  if (picked.cert) used.add(picked.name!);
+  const boundUsed = [...used, ...(sender.certName ? [sender.certName] : [])].filter((n) => lease!.grant.secrets[n]?.https);
+  const heldLate = deps.boundSecretRefusal(url.text, boundUsed);
+  if (heldLate) return refuse(GRPC.PERMISSION_DENIED, heldLate);
+
+  // The request as it goes: the filled headers, minus what no hop carries,
+  // with gRPC's own `te: trailers` (prepareRequest drops `te` as hop-by-hop).
+  const u = new URL(url.text);
+  const sentPath = new URL(target).pathname;
+  const out: http2.OutgoingHttpHeaders = {
+    ":method": "POST",
+    ":scheme": "https",
+    ":authority": u.host,
+    ":path": `${u.pathname}${u.search}`,
+  };
+  for (const [k, v] of Object.entries(prepared.headers)) if (!H2_HOP.has(k.toLowerCase())) out[k.toLowerCase()] = v;
+  out.te = "trailers";
+
+  let session: http2.ClientHttp2Session;
+  try {
+    session = await http2Public(`${u.protocol}//${u.host}`, { timeoutMs: 30_000, ...(clientCert ? { clientCert } : {}), bound: boundUsed.length > 0 });
+  } catch (err) {
+    const inward = err instanceof PrivateAddressError || (err as { cause?: unknown })?.cause instanceof PrivateAddressError;
+    const message = err instanceof Error ? err.message : String(err);
+    await deps.append(lease.key, { kind: "line", text: `egress: gRPC ${host} ${inward ? "refused" : "→ unreachable"}: ${message}` }).catch(() => undefined);
+    return grpcRefuse(stream, inward ? GRPC.PERMISSION_DENIED : GRPC.UNAVAILABLE, `egress: ${inward ? "" : `could not reach ${host}: `}${message}`);
+  }
+  if (picked.cert) await deps.append(lease.key, { kind: "line", text: `egress: ${host} — client certificate ${picked.name} presented` }).catch(() => undefined);
+
+  const up = session.request(out, { endStream: false });
+  let httpStatus = 0;
+  let grpcStatus: number | null = null;
+  let trailers: http2.OutgoingHttpHeaders | null = null;
+  let finished = false;
+  let idle: NodeJS.Timeout | undefined;
+  const done = (why?: string) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(idle);
+    if (why) {
+      up.close(http2.constants.NGHTTP2_CANCEL);
+      grpcRefuse(stream, GRPC.UNAVAILABLE, `egress: ${why}`);
+    }
+    session.close();
+    setTimeout(() => session.destroy(), 1000).unref();
+    const status = grpcStatus === null ? `HTTP ${httpStatus || "—"}` : `grpc ${grpcStatus}`;
+    // The path as the sandbox sent it, never the filled one: a placeholder
+    // in it would put its value in the trace (Codex r1).
+    void deps.append(lease!.key, { kind: "call", key: `gRPC ${host}${sentPath} → ${status}`, ms: Date.now() - started, secrets: [...used] }).catch(() => undefined);
+    for (const name of used) {
+      const key = lease!.grant.healthKeys?.[name];
+      if (key && httpStatus) noteSecretUse(lease!.tenant, key, { host, status: healthStatus(httpStatus, grpcStatus) });
+    }
+  };
+  const quiet = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => done(`no reply from ${host} for ${Math.round(deps.upstreamIdleMs() / 1000)}s`), deps.upstreamIdleMs());
+    idle.unref();
+  };
+  quiet();
+  // The sandbox hung up (or its step ended): the call stops upstream too.
+  stream.on("close", () => {
+    if (!finished) {
+      up.close(http2.constants.NGHTTP2_CANCEL);
+      done();
+    }
+  });
+  session.on("error", (err) => done(`the connection to ${host} failed: ${err.message}`));
+  up.on("error", (err) => done(`the call to ${host} failed: ${err.message}`));
+  up.on("response", (h, flags) => {
+    quiet();
+    httpStatus = Number(h[":status"] ?? 0);
+    if (h["grpc-status"] !== undefined) grpcStatus = Number(h["grpc-status"]);
+    const endsHere = (flags & http2.constants.NGHTTP2_FLAG_END_STREAM) !== 0;
+    if (stream.destroyed || stream.closed) return;
+    stream.respond({ ":status": httpStatus || 502, ...relayable(h) }, endsHere ? { endStream: true } : { waitForTrailers: true });
+    if (endsHere) done();
+  });
+  up.on("trailers", (h) => {
+    if (h["grpc-status"] !== undefined) grpcStatus = Number(h["grpc-status"]);
+    trailers = relayable(h);
+  });
+  stream.on("wantTrailers", () => {
+    try {
+      stream.sendTrailers(trailers ?? { "grpc-status": String(GRPC.INTERNAL), "grpc-message": "egress: the server sent no trailers" });
+    } catch {
+      stream.destroy();
+    }
+  });
+  // Both ways with back-pressure: neither side's bytes pile up here.
+  up.on("data", (chunk: Buffer) => {
+    quiet();
+    if (!stream.write(chunk)) {
+      up.pause();
+      stream.once("drain", () => up.resume());
+    }
+  });
+  up.on("end", () => {
+    if (!stream.destroyed && !stream.closed && stream.headersSent) stream.end();
+    done();
+  });
+  stream.on("data", (chunk: Buffer) => {
+    quiet();
+    if (!up.write(chunk)) {
+      stream.pause();
+      up.once("drain", () => stream.resume());
+    }
+  });
+  stream.on("end", () => up.end());
+}
+
+/**
+ * The protocols a TLS ClientHello offers by ALPN, read from the first record
+ * a client sends; [] when it offers none, null when the bytes are not a
+ * whole ClientHello (the caller then treats the connection as it always did).
+ */
+export function offeredAlpn(buf: Buffer): string[] | null {
+  try {
+    if (buf.length < 5 || buf[0] !== 0x16) return null;
+    const recLen = buf.readUInt16BE(3);
+    if (buf.length < 5 + recLen) return null;
+    let i = 5;
+    if (buf[i] !== 0x01) return null; // ClientHello
+    const hsLen = buf.readUIntBE(i + 1, 3);
+    const end = Math.min(5 + recLen, i + 4 + hsLen);
+    i += 4 + 2 + 32; // type+len, version, random
+    i += 1 + buf[i]!; // session id
+    i += 2 + buf.readUInt16BE(i); // cipher suites
+    i += 1 + buf[i]!; // compression methods
+    if (i + 2 > end) return [];
+    const extEnd = Math.min(end, i + 2 + buf.readUInt16BE(i));
+    i += 2;
+    while (i + 4 <= extEnd) {
+      const type = buf.readUInt16BE(i);
+      const len = buf.readUInt16BE(i + 2);
+      i += 4;
+      if (type === 0x0010) {
+        const out: string[] = [];
+        let j = i + 2;
+        const listEnd = Math.min(i + len, i + 2 + buf.readUInt16BE(i));
+        while (j < listEnd) {
+          const n = buf[j]!;
+          out.push(buf.subarray(j + 1, j + 1 + n).toString("latin1"));
+          j += 1 + n;
+        }
+        return out;
+      }
+      i += len;
+    }
+    return [];
+  } catch {
+    return null;
+  }
+}
+
+/** The first TLS record of a connection, read and put back: what the
+ *  client's ClientHello offers, or null when it did not come whole in time. */
+export function peekClientHello(socket: import("node:net").Socket, timeoutMs = 10_000): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    let buf = Buffer.alloc(0);
+    const finish = (v: string[] | null) => {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("end", onEnd);
+      socket.pause();
+      if (buf.length) socket.unshift(buf);
+      resolve(v);
+    };
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length >= 5 && buf[0] === 0x16) {
+        const need = 5 + buf.readUInt16BE(3);
+        if (buf.length >= need) return finish(offeredAlpn(buf));
+        if (need > 16 * 1024 + 5) return finish(null);
+      } else if (buf.length >= 1) return finish(null);
+    };
+    const onEnd = () => finish(null);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref();
+    socket.on("data", onData);
+    socket.once("end", onEnd);
+  });
+}

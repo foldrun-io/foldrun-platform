@@ -67,6 +67,7 @@
 
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import http from "node:http";
+import http2 from "node:http2";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
@@ -90,6 +91,7 @@ import { isClientCertValue, clientCertOf } from "../../foldrun-core/src/secrets.
 import { dpopProof, dpopAth, dpopNonceFor, noteDpopNonce, wantsDpopNonce } from "../../foldrun-core/src/oauth-dpop.ts";
 import { mintIdentityToken } from "./oidc-issuer.ts";
 import { leafFor, egressCaPem } from "./egress-ca.ts";
+import { peekClientHello, relayH2Stream, type H2Deps } from "./egress-h2.ts";
 import { networkAllows, normalHost, refusalText, runHostAllows, siteCovers } from "../../foldrun-core/src/network.ts";
 import {
   HOP_BY_HOP,
@@ -4786,6 +4788,38 @@ intercepted.on("upgrade", (req: http.IncomingMessage, socket: net.Socket, head: 
   });
 });
 
+// ---- HTTP/2 inside an intercepted connection (FOL-680) ----------------------
+
+/** An intercepted tunnel that speaks HTTP/2: TLS by an HTTP/2 server made
+ *  for it (h2 only), each stream relayed by egress-h2.ts under the HTTP/1.1
+ *  door's own rules, handed in here. */
+function interceptH2(socket: net.Socket, t: Tunneled, cert: string, key: string): void {
+  const server = http2.createSecureServer({ cert, key, ALPNProtocols: ["h2"], maxSessionMemory: 16, settings: { maxConcurrentStreams: 100 } });
+  server.on("sessionError", () => undefined);
+  server.on("tlsClientError", () => socket.destroy());
+  server.on("stream", (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders) => {
+    void relayH2Stream(stream, headers, t, h2Deps).catch(() => {
+      if (!stream.destroyed) stream.destroy();
+    });
+  });
+  server.emit("connection", socket);
+}
+
+const h2Deps: H2Deps<Lease> = {
+  openLease: (token) => openLease(token, "forward"),
+  interceptedTarget,
+  runHostsRefusal,
+  vendorHost: (host) => !!vendorForHost(host),
+  prepareRequest: (req, lease, target, host) => prepareRequest(req as http.IncomingMessage, lease, target, host),
+  boundSecretRefusal,
+  clientCertFor,
+  senderConstraint,
+  testModeVerdict: (test, method, host, target, readBody) => testModeVerdict(test, method, host, target, readBody),
+  append: (key, line) => store().append(key, line as CallLine),
+  upstreamIdleMs,
+  isStoreDown: (err) => err instanceof LeaseStoreUnavailable,
+};
+
 function refuseConnect(socket: net.Socket, status: number, message: string): void {
   answerSocket(socket, status, message, status === 407 ? 'proxy-authenticate: Basic realm="foldrun"\r\n' : "");
 }
@@ -4854,18 +4888,28 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     }
     socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) socket.unshift(head);
-    // The chain is the leaf and the egress CA: a client that trusts the CA
-    // needs only the leaf, and a browser told to accept the CA by its key
-    // (Chromium's --ignore-certificate-errors-spki-list, FOL-110 phase 3)
-    // matches a key in the chain it is sent — never the leaf's own.
-    const secure = new tls.TLSSocket(socket, { isServer: true, cert: `${leaf.cert.trimEnd()}\n${egressCaPem().trimEnd()}\n`, key: leaf.key, ALPNProtocols: ["http/1.1"] });
-    secure.on("error", () => undefined);
-    (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = { token: lease.token, host: target.host, port: target.port, browse };
     // Closed when the lease ends, as a tunnel is (egress-tunnels.ts).
     const keptHere = trackTunnel(lease.token, socket);
     opened_();
     if (!keptHere) return;
     holdToDeadline(lease, socket);
+    const tunneled: Tunneled = { token: lease.token, host: target.host, port: target.port, browse };
+    // The chain is the leaf and the egress CA: a client that trusts the CA
+    // needs only the leaf, and a browser told to accept the CA by its key
+    // (Chromium's --ignore-certificate-errors-spki-list, FOL-110 phase 3)
+    // matches a key in the chain it is sent — never the leaf's own.
+    const chain = `${leaf.cert.trimEnd()}\n${egressCaPem().trimEnd()}\n`;
+    // HTTP/2 (FOL-680): a client whose ClientHello offers h2 and not
+    // http/1.1 (a gRPC client, which gRPC needs and which failed here before)
+    // is handed to an HTTP/2 server for this tunnel alone (egress-h2.ts).
+    // Every other client is handled exactly as before.
+    if (await peekClientHello(socket).then((offered) => !!offered && offered.includes("h2") && !offered.includes("http/1.1"))) {
+      interceptH2(socket, tunneled, chain, leaf.key);
+      return;
+    }
+    const secure = new tls.TLSSocket(socket, { isServer: true, cert: chain, key: leaf.key, ALPNProtocols: ["http/1.1"] });
+    secure.on("error", () => undefined);
+    (secure as unknown as { [TUNNEL]: Tunneled })[TUNNEL] = tunneled;
     intercepted.emit("connection", secure);
     return;
   }
