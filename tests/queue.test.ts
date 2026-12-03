@@ -126,6 +126,21 @@ test("recovery re-creates the job for a queued run whose file was lost", async (
   });
 });
 
+test("a recovered job drives with the flow's model: the run keeps its override (FOL-729)", async () => {
+  await withWorkspace(async () => {
+    const run = await enqueueFlowRun("acme", "desk", [STEP], "publish", "max");
+    assert.equal(readRun("acme", "desk", run.id)!.modelOverride, "max", "on the record");
+    fs.rmSync(pendingDir(), { recursive: true, force: true });
+    await recoverQueue();
+    const claimed = (await claimNext())!;
+    assert.equal(claimed.job.runId, run.id);
+    // The job lined up again has no override of its own; driveRun reads the record's (core).
+    assert.equal(claimed.job.modelOverride ?? readRun("acme", "desk", run.id)!.modelOverride, "max");
+    const plain = await enqueueFlowRun("acme", "desk", [STEP], "publish");
+    assert.equal("modelOverride" in readRun("acme", "desk", plain.id)!, false);
+  });
+});
+
 test("a snapshot run: pinned before its job; recovery pins it again, or fails it when the folder is gone (Codex)", async () => {
   await withWorkspace(async () => {
     const { packSnapshot } = await import("../../foldrun-core/src/snapshot-archive.ts");

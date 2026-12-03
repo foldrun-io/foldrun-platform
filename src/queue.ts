@@ -568,6 +568,9 @@ export async function enqueueFlowRun(
       opts.allowedHosts,
       // Its own budget (FOL-669), likewise.
       opts.budget,
+      // The flow's model (FOL-729), likewise: a job lined up again without
+      // one (recovery, a stranded start, a resume) drives with the record's.
+      modelOverride,
     );
   },
     opts.customer,
