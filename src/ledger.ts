@@ -132,8 +132,11 @@ export interface LedgerEntry {
   /** FOL-713 (rollover B): what this line drew from each pot, worked out by
    *  the billing edition under the account's ledger lock when it was
    *  written (billing().drawLines). Absent on lines from before, and in an
-   *  edition that keeps no pots. */
-  draw?: { plan: number; bought: number };
+   *  edition that keeps no pots. For a bought usage draw (B3a) also the
+   *  plan period it counts in (`periodEnd`, the subscription's cap reads
+   *  it), when the work was used (`usedAt`) and a run's bought part per UTC
+   *  month (`boughtByMonth`), which the wallet's monthly cap reads. */
+  draw?: { plan: number; bought: number; periodEnd?: string; usedAt?: string; boughtByMonth?: Record<string, number> };
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;

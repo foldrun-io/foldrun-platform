@@ -267,7 +267,10 @@ export type Entitlement =
       renews: boolean;
     }
   | { kind: "none" }
-  | { kind: "unreadable" };
+  | { kind: "unreadable" }
+  /** FOL-713 B3: the account's money is on the plan pot and the doors that
+   *  fund work from it are not all open yet; new paid work waits (409). */
+  | { kind: "held"; code: string; message: string };
 
 /** Past the allowance, the account's own extra usage: whether it is on, the
  *  monthly limit it set (null: none beyond the balance), and what it has

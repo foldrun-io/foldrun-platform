@@ -1069,6 +1069,9 @@ const OUT_OF_CREDITS = "foldrun's models: out of credits — nothing covers this
 async function subscriptionRefusal(tenant: string, inRun: string | null, ent: Entitlement | null): Promise<Refusal | null> {
   const e = ent ?? (await deps.entitlement(tenant));
   if (e.kind === "unreadable") return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
+  // Held (FOL-713 B3): refused even inside a run — no switched account has
+  // work admitted before its doors opened.
+  if (e.kind === "held") return { status: 409, message: `foldrun's models: ${e.message}`, code: e.code };
   if (e.kind !== "none") return null;
   if (inRun && (await deps.runSpend(tenant, inRun)) > 0) return null;
   return { status: 402, message: `foldrun's models: ${SUBSCRIPTION_REQUIRED_MESSAGE}`, code: SUBSCRIPTION_REQUIRED };

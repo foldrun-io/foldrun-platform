@@ -69,6 +69,7 @@ export async function entitlementOf(tenant: string, opts: { fresh?: boolean } = 
 export function refusalOf(e: Entitlement): BillingRefusal | null {
   if (e.kind === "none") return new BillingRefusal(SUBSCRIPTION_REQUIRED_MESSAGE, 402, SUBSCRIPTION_REQUIRED);
   if (e.kind === "unreadable") return new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE);
+  if (e.kind === "held") return new BillingRefusal(e.message, 409, e.code);
   return null;
 }
 
@@ -94,7 +95,7 @@ export async function dispatchRefusal(tenant: string): Promise<BillingRefusal | 
   if (!b.enabled()) return null;
   const e = await entitlementOf(tenant, { fresh: true });
   if (e.kind === "unreadable") return "retry";
-  if (e.kind === "none") return refusalOf(e);
+  if (e.kind === "none" || e.kind === "held") return refusalOf(e);
   if (e.kind !== "active") return null;
   let cover;
   try {
