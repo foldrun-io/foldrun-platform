@@ -516,7 +516,7 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     // identity for a fresh model turn); outcome_unknown tells the model a
     // step may already have acted.
     async browse(input, ctx) {
-      const got = await runBrowse({ tenant, keyId, input, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      const got = await runBrowse({ tenant, keyId, input, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.startMs !== undefined ? { startMs: ctx.startMs } : {}) });
       return got.ok ? { result: got.result, via: "foldrun-browser" } : { error: got.error };
     },
     async search(q, ctx) {

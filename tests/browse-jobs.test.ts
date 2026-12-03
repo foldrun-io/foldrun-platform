@@ -205,7 +205,7 @@ test("a call the pod never started is a failure that cost nothing; a pod that ca
 test("a worker lost after the call was sent: the sweep makes it unknown, and nothing sends it again", async () => {
   bj.resetBrowseJobsForTests();
   const { deps, seen } = fakeDeps({ call: () => new Promise(() => {}) });
-  const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }, Date.now() - bj.LIMITS.deadlineMs + 200);
+  const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }, Date.now() - bj.LIMITS.startMs + 200);
   void bj.drainBrowseJobs(deps);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal((await bj.getBrowseJob(job.id))!.state, "sent");
@@ -238,12 +238,19 @@ test("a caller already gone queues nothing; one gone right after queueing cancel
 test("a waiter past the deadline of a sent call is told outcome_unknown, never timeout", async () => {
   bj.resetBrowseJobsForTests();
   const { deps } = fakeDeps({ call: () => new Promise(() => {}) });
-  const live = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }, Date.now() - bj.LIMITS.deadlineMs + 300);
-  void bj.drainBrowseJobs(deps);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await bj.getBrowseJob(live.id))!.state, "sent");
-  const answer = await bj.waitBrowseJob(live.id);
-  assert.equal(answer.ok ? "" : answer.error, "outcome_unknown");
+  // Queued so its start deadline is now and its call has 300 ms left.
+  const was = bj.LIMITS.deadlineMs;
+  bj.LIMITS.deadlineMs = 300;
+  try {
+    const live = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }, Date.now() - bj.LIMITS.startMs + 100);
+    void bj.drainBrowseJobs(deps);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await bj.getBrowseJob(live.id))!.state, "sent");
+    const answer = await bj.waitBrowseJob(live.id);
+    assert.equal(answer.ok ? "" : answer.error, "outcome_unknown");
+  } finally {
+    bj.LIMITS.deadlineMs = was;
+  }
 });
 
 test("the shared queue is capped across accounts", async () => {
@@ -296,4 +303,138 @@ test("a job pod's deadline is a whole number of seconds (Kubernetes refuses a fr
   const { browsePodManifest } = await import("../src/browse-service.ts");
   const m = browsePodManifest({ token: "t".repeat(40), seg: "acme", job: "bj-1", configMap: "cm", deadlineSec: 43.725 }) as { spec: { activeDeadlineSeconds: number } };
   assert.equal(m.spec.activeDeadlineSeconds, 43);
+});
+
+// FOL-718 (owner, 3 Dec 2026: "wait for the machine"): a cold runner node takes
+// ~80 s, more than the call's 45 s; the start has its own allowance.
+async function withLimits<T>(l: { startMs: number; deadlineMs: number }, fn: () => Promise<T>): Promise<T> {
+  const was = { startMs: bj.LIMITS.startMs, deadlineMs: bj.LIMITS.deadlineMs };
+  Object.assign(bj.LIMITS, l);
+  try {
+    return await fn();
+  } finally {
+    Object.assign(bj.LIMITS, was);
+  }
+}
+
+test("a browser that takes longer to start than the call's own time still answers (a cold machine, FOL-718)", async () => {
+  bj.resetBrowseJobsForTests();
+  await withLimits({ startMs: 900, deadlineMs: 200 }, async () => {
+    const { deps } = fakeDeps();
+    const slow: typeof deps = { ...deps, ensurePod: async (p) => (await new Promise((r) => setTimeout(r, 450)), deps.ensurePod(p)) };
+    const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    await bj.drainBrowseJobs(slow);
+    const answer = await bj.waitBrowseJob(job.id);
+    assert.deepEqual(answer, { ok: true, result: { url: "https://example.com/", text: "# Example\n\nHello." } }, "a 450 ms start is past the 200 ms call time, inside the 900 ms start allowance");
+  });
+});
+
+test("the pod is told to be ready by the start deadline and to live to the job's deadline; the call keeps its own time after", async () => {
+  bj.resetBrowseJobsForTests();
+  await withLimits({ startMs: 600, deadlineMs: 250 }, async () => {
+    const seen: { untilMs?: number; deadlineSec: number }[] = [];
+    let aborted = 0;
+    const { deps } = fakeDeps({ call: (_b, signal) => new Promise((resolve) => signal.addEventListener("abort", () => ((aborted = Date.now()), resolve([])), { once: true })) });
+    const watched: typeof deps = { ...deps, ensurePod: async (p) => (seen.push({ untilMs: p.untilMs, deadlineSec: p.deadlineSec }), deps.ensurePod(p)) };
+    const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    const sentAt = Date.now();
+    await bj.drainBrowseJobs(watched);
+    for (let i = 0; i < 60 && !aborted; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(seen[0]!.untilMs, job.deadline - 250, "ready by the deadline less the call's time");
+    assert.ok(seen[0]!.deadlineSec > 0.6, `the pod lives to the job's deadline (${seen[0]!.deadlineSec} s)`);
+    const callMs = aborted - sentAt;
+    assert.ok(callMs >= 200 && callMs < 600, `a sent call is cut at its own 250 ms, not the job's 850 ms (${callMs} ms)`);
+    assert.equal((await bj.getBrowseJob(job.id))!.state, "unknown");
+  });
+});
+
+test("a start that runs past the start deadline fails free, before anything is sent", async () => {
+  bj.resetBrowseJobsForTests();
+  await withLimits({ startMs: 200, deadlineMs: 5_000 }, async () => {
+    const { deps, seen } = fakeDeps();
+    const stuck: typeof deps = { ...deps, ensurePod: (p) => new Promise((resolve) => p.signal!.addEventListener("abort", () => resolve({ error: "never ready", reason: "never_ready" }), { once: true })) };
+    const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    const t0 = Date.now();
+    await bj.drainBrowseJobs(stuck);
+    for (let i = 0; i < 50 && !["failed", "unknown", "done"].includes((await bj.getBrowseJob(job.id))!.state); i++) await new Promise((r) => setTimeout(r, 20));
+    const j = (await bj.getBrowseJob(job.id))!;
+    assert.equal(j.state, "failed");
+    assert.ok(Date.now() - t0 < 2_000, "cut at the start deadline, not at the job's");
+    assert.equal(seen.calls.length, 0, "nothing sent");
+  });
+});
+
+test("sendBy: a row with the one 45 s deadline of before FOL-718 keeps it whole; a new row's start ends a call's time before its deadline", () => {
+  const now = 1_000_000;
+  assert.equal(bj.sendBy({ createdAt: now, deadline: now + 45_000 }), now + 45_000);
+  assert.equal(bj.sendBy({ createdAt: now, deadline: now + bj.LIMITS.startMs + bj.LIMITS.deadlineMs }), now + bj.LIMITS.startMs);
+});
+
+test("a caller that waits in silence keeps the one 45 s deadline of before; no caller asks past the setting (FOL-718)", async () => {
+  await withLimits({ startMs: 120_000, deadlineMs: 45_000 }, async () => {
+    bj.resetBrowseJobsForTests();
+    const now = Date.now();
+    const quiet = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input(), startMs: bj.LIMITS.quietStartMs }, now);
+    assert.equal(quiet.deadline - now, 45_000, "start and call share 45 s, as before");
+    assert.equal(bj.sendBy(quiet), quiet.deadline, "a quiet job may be sent until its deadline, as before");
+    bj.resetBrowseJobsForTests();
+    const asked = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input(), startMs: 10 * 60_000 }, now);
+    assert.equal(asked.deadline - now, 165_000, "a caller cannot ask past the setting");
+  });
+});
+
+test("FOLDRUN_BROWSE_START_S: whole seconds 1 to 600, anything else the default", () => {
+  assert.equal(bj.startSetting("90", 120_000), 90_000);
+  assert.equal(bj.startSetting("10", 120_000), 10_000);
+  for (const bad of ["Infinity", "0", "1", "9", "-5", "1.5", "601", "abc", undefined]) assert.equal(bj.startSetting(bad, 120_000), 120_000, String(bad));
+});
+
+test("a pod made ready after the start deadline is never called: the job fails free (Codex, FOL-718)", async () => {
+  bj.resetBrowseJobsForTests();
+  await withLimits({ startMs: 150, deadlineMs: 5_000 }, async () => {
+    const { deps, seen } = fakeDeps();
+    // Ready late and deaf to the abort: the worker must still not send.
+    const late: typeof deps = { ...deps, ensurePod: async (p) => (await new Promise((r) => setTimeout(r, 300)), deps.ensurePod(p)) };
+    const job = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    await bj.drainBrowseJobs(late);
+    for (let i = 0; i < 50 && !["failed", "unknown", "done"].includes((await bj.getBrowseJob(job.id))!.state); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal((await bj.getBrowseJob(job.id))!.state, "failed");
+    assert.equal(seen.calls.length, 0, "nothing sent");
+  });
+});
+
+test("a queued job that can no longer start holds no slot and the sweep ends it; a running one keeps its slot to its deadline (Codex, FOL-718)", async () => {
+  await withLimits({ startMs: 120_000, deadlineMs: 45_000 }, async () => {
+    bj.resetBrowseJobsForTests();
+    // Queued so its start deadline passed a moment ago; its job deadline is still ahead.
+    const stale = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }, Date.now() - 120_000 - 50);
+    const fresh = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    assert.notEqual(fresh.id, stale.id, "the key's one slot is free again");
+    assert.equal((await bj.getBrowseJob(stale.id))!.state, "failed", "ended before its slot was reused: no worker can claim it now");
+    assert.equal(await bj.sweepBrowseJobs(Date.now() + 11_000), 0, "nothing left for the sweep");
+    assert.equal((await bj.getBrowseJob(fresh.id))!.state, "queued");
+    // A running row past its start deadline may still be sent by an older worker (a rollout): it keeps its slot.
+    bj.resetBrowseJobsForTests();
+    const run = await bj.queueBrowseJob({ tenant: "acme", keyId: "k2", input: input() }, Date.now() - 120_000 - 50);
+    bj.markRunningForTests(run.id);
+    await assert.rejects(bj.queueBrowseJob({ tenant: "acme", keyId: "k2", input: input() }), (e: unknown) => (e as { code?: string }).code === "too_many_requests");
+  });
+});
+
+test("a browse job's pod carries the call's time as its own cap", async () => {
+  const { browsePodManifest } = await import("../src/browse-service.ts");
+  const env = (m: object) => ((m as { spec: { containers: { env: { name: string; value: string }[] }[] } }).spec.containers[0]!.env);
+  const job = browsePodManifest({ token: "t".repeat(40), seg: "acme", job: "bj-1", configMap: "cm", deadlineSec: 165, callMs: 50_000 });
+  assert.equal(env(job).find((e) => e.name === "FOLDRUN_BROWSE_CALL_MS")?.value, "50000");
+  const step = browsePodManifest({ token: "t".repeat(40), seg: "acme", runPod: "run-1", configMap: "cm", deadlineSec: 165, callMs: 50_000 });
+  assert.equal(env(step).find((e) => e.name === "FOLDRUN_BROWSE_CALL_MS"), undefined, "a step's browse pod keeps its own timer");
+});
+
+test("quietBrowsing: a non-streaming reply's browses get the short start; a stream's do not", async () => {
+  const { quietBrowsing } = await import("../src/gateway-door.ts");
+  const asked: (number | undefined)[] = [];
+  const runners = { browse: async (_i: unknown, ctx: { startMs?: number }) => (asked.push(ctx.startMs), { error: "unavailable" as const }) } as unknown as import("../src/server-tools.ts").ToolRunners;
+  await quietBrowsing(runners, false).browse!(input(), {});
+  await quietBrowsing(runners, true).browse!(input(), {});
+  assert.deepEqual(asked, [bj.LIMITS.quietStartMs, undefined]);
 });
