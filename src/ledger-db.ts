@@ -18,12 +18,13 @@
 // the thing the backfill reads once. Nothing here deletes it.
 
 import crypto from "node:crypto";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { asc, desc, eq, sql } from "drizzle-orm";
-import { orm, ormRequired, type Db } from "./db.ts";
+import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
+type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -50,6 +51,8 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.draw ? { draw: r.draw as LedgerEntry["draw"] } : {}),
     ...(r.pots ? { pots: r.pots as LedgerEntry["pots"] } : {}),
+    ...(typeof r.id === "number" ? { seq: r.id } : {}),
+    ...(r.landedAt ? { landedAt: new Date(r.landedAt).toISOString() } : {}),
   };
 }
 
@@ -61,6 +64,27 @@ function toEntry(r: Cols): LedgerEntry {
  * what makes importing the file history a no-op on every boot after the
  * first, instead of a second copy of every old line.
  */
+/** A dollar amount as numeric(…, 6) stores it: the decimal the line is
+ *  sent as (the number's shortest form), rounded at six places, halves away
+ *  from zero, in decimal arithmetic so float noise cannot move a half. */
+export function microDb(n: number): number {
+  if (!Number.isFinite(n)) return n;
+  let s = Math.abs(n).toString();
+  if (s.includes("e")) {
+    const [m, e] = s.split("e");
+    const [i, f = ""] = m.split(".");
+    const digits = i + f;
+    const point = i.length + Number(e);
+    s = point <= 0 ? `0.${"0".repeat(-point)}${digits}` : point >= digits.length ? digits + "0".repeat(point - digits.length) : `${digits.slice(0, point)}.${digits.slice(point)}`;
+  }
+  const [ip, fp = ""] = s.split(".");
+  const f7 = (fp + "0000000").slice(0, 7);
+  let units = BigInt(ip + f7.slice(0, 6));
+  if (Number(f7[6]) >= 5) units += BigInt(1);
+  const r = Number(units) / 1e6;
+  return n < 0 && r !== 0 ? -r : r;
+}
+
 export function entryKey(entry: LedgerEntry): string {
   if (entry.key) return entry.key;
   if (entry.kind === "run" && entry.runId) return `run:${entry.runId}`;
@@ -76,7 +100,13 @@ export function entryKey(entry: LedgerEntry): string {
  * disagree by exactly the double charge this exists to prevent.
  */
 export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWritten = false): Promise<boolean> {
-  const q = on ?? ormRequired();
+  // Every writer takes the account's ledger lock (FOL-713, Codex on B2a): a
+  // line written beside a locked writer (a partner top-up) would otherwise
+  // land under a snapshot that never saw it. The lock is re-entrant, so a
+  // writer that already holds it (appendLocked) passes straight through.
+  if (!on) return tx((t) => appendDb(tenant, entry, t, asWritten));
+  await lockLedgerDb(tenant, on);
+  const q = on;
   // A line from history goes in as it was written: a grant from before the
   // two pots carries no bucket, and that absence is what makes the charges
   // under it replay by the old rule (foldrun-admin credits.ts creditBuckets).
@@ -105,7 +135,9 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       bucket: entry.bucket ?? null,
       payer: entry.payer ?? null,
       draw: entry.draw ?? null,
-      pots: entry.pots ?? null,
+      // A line from history keeps its draw but never its snapshot: the
+      // file's pots never saw the lines already here (Codex on B2a, round 3).
+      pots: asWritten ? null : (entry.pots ?? null),
     })
     .onConflictDoNothing()
     .returning({ id: ledger.id });
@@ -119,7 +151,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
       key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
-      draw: ledger.draw, pots: ledger.pots,
+      draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt,
     })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))
@@ -183,11 +215,6 @@ export async function windowSpendDb(tenant: string, workspace: string | null, si
   return Number(row?.sum ?? 0);
 }
 
-async function countDb(tenant: string): Promise<number> {
-  const [row] = await ormRequired().select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-  return Number(row?.c ?? 0);
-}
-
 /**
  * Copy a tenant's JSONL history in, once.
  *
@@ -197,10 +224,54 @@ async function countDb(tenant: string): Promise<number> {
  * of appearing to start from zero — which, for a ledger, would read as every
  * customer's balance being wrong.
  */
-export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number }> {
+/** Two stored draws say the same (jsonb need not keep member order). */
+const sameDraw = (a: LedgerEntry["draw"] | null | undefined, b: LedgerEntry["draw"] | null | undefined) =>
+  !a || !b ? !a === !b : microDb(a.plan) === microDb(b.plan) && microDb(a.bought) === microDb(b.bought);
+
+export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): Promise<{ inserted: number; missing?: number }> {
   if (!orm() || fromFile.length === 0) return { inserted: 0 };
-  const before = await countDb(tenant);
-  for (const e of fromFile) await appendDb(tenant, e, undefined, true);
-  const after = await countDb(tenant);
-  return { inserted: after - before };
+  // Pots are a database book's alone (the pot rule needs one): a file that
+  // carries snapshots is not history this code wrote — a person looks.
+  if (fromFile.some((e) => e.pots)) {
+    opsLog("error", "records.import_gap", { tenant, reason: "pot_snapshots", lines: fromFile.length });
+    return { inserted: 0, missing: fromFile.length };
+  }
+  // One transaction under the account's ledger lock (FOL-713). Before the
+  // book carries pot snapshots, what the file has and the book lacks is
+  // copied in (as since the database came, the old replay by date reads
+  // it). Once it carries them, nothing is copied (a line placed after rows
+  // it predates could fund or expire the wrong pot, Codex on B2a rounds
+  // 4–9). Either way every file line must then be a row of its own saying
+  // the same thing, or the copy is rolled back whole, the gap reported and
+  // the file kept for a person.
+  const gap = new Error("ledger backfill gap") as Error & { missing?: number };
+  try {
+    return await tx(async (t) => {
+      await lockLedgerDb(tenant, t);
+      const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
+      const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+      if (!stamped) for (const e of fromFile) await appendDb(tenant, e, t, true);
+      const rows = await t.select({ key: ledger.key, usd: ledger.usd, kind: ledger.kind, runId: ledger.runId, bucket: ledger.bucket, draw: ledger.draw }).from(ledger).where(eq(ledger.tenant, tenant));
+      const byKey = new Map(rows.map((r) => [r.key, r]));
+      const used = new Set<string>();
+      let missing = 0;
+      for (const e of fromFile) {
+        const k = entryKey(e);
+        const r = byKey.get(k);
+        const same = r && !used.has(k) && r.kind === e.kind && microDb(Number(r.usd)) === microDb(e.usd) && (r.runId ?? null) === (e.runId ?? null) && (r.bucket ?? null) === (e.bucket ?? null) && sameDraw(r.draw as LedgerEntry["draw"] | null, e.draw);
+        if (same) used.add(k);
+        else missing += 1;
+      }
+      if (missing) {
+        opsLog("error", "records.import_gap", { tenant, reason: stamped ? "not_in_book" : "refused", missing });
+        gap.missing = missing;
+        throw gap;
+      }
+      const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+      return { inserted: Number(after) - Number(before) };
+    });
+  } catch (err) {
+    if (err === gap) return { inserted: 0, missing: gap.missing };
+    throw err;
+  }
 }

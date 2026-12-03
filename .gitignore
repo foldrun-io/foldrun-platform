@@ -22,6 +22,7 @@ data/
 # scripts/billing-guard.mjs refuses them in pre-commit, pre-push and CI.
 /src/billing-details.ts
 /src/credits.ts
+/src/plan-pot.ts
 /src/operator-levers.ts
 /src/credit-units.ts
 /src/pricing.ts

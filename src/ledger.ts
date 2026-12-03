@@ -137,6 +137,14 @@ export interface LedgerEntry {
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
+  /** Read from the database only, never written: the row's id, the order
+   *  lines were written in (FOL-713). A replay of pots starts from the
+   *  newest stored snapshot and applies what was written after it in this
+   *  order, which a late-dated line cannot disturb. */
+  seq?: number;
+  /** Database lines only, read-only: when the line was written, by the
+   *  database's clock (`landed_at`), whatever its statement date `t` says. */
+  landedAt?: string;
 }
 
 export type LedgerBucket = "plan" | "bought";
@@ -476,8 +484,19 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   const run = prev.then(async () => {
     const book = readLedgerFile(tenant);
     const tail: LedgerTail = { pots: null, book: async () => book, on: null };
-    const lines = await build(tail);
-    if (!lines.length) return [];
+    const built = await build(tail);
+    if (!built.length) return [];
+    // The file store's once-only for keyed lines (the database's is its
+    // unique index): a key already in the book refuses the set (`all`) or
+    // that line.
+    const have = new Set(book.map((e) => e.key).filter((k): k is string => typeof k === "string"));
+    // Also within the set: two lines under one key are one too many.
+    // A run's one line, as the database's (tenant, run_id) index holds it.
+    const runs = new Set(book.filter((e) => e.kind === "run" && e.runId).map((e) => e.runId!));
+    const twice = (e: LedgerEntry) => (e.key && (have.has(e.key) || !have.add(e.key))) || (e.kind === "run" && e.runId && (runs.has(e.runId) || !runs.add(e.runId)));
+    const lines = built.filter((e) => !twice(e));
+    if (lines.length < built.length && (all || built.length > 1)) return null;
+    if (!lines.length) return null;
     for (const e of lines) stampBucket(e);
     await billing().drawLines?.(tenant, lines, tail);
     appendLedgerFile(tenant, lines);
@@ -839,7 +858,10 @@ export async function recordRunCost(
 export async function importLedgerToDatabase(tenant: string): Promise<number> {
   if (!databaseEnabled()) return 0;
   const file = ledgerFile(tenant);
-  const { inserted } = await backfillLedger(tenant, readLedgerFile(tenant));
+  const { inserted, missing } = await backfillLedger(tenant, readLedgerFile(tenant));
+  // Lines the book lacks and could not take: the file stays where it is, to
+  // be reconciled by a person, and is tried again at the next boot.
+  if (missing) return 0; // reported by the backfill; the file stays
   // The file is not the ledger any more: set it aside, with the once-only
   // markers beside it (their keys are the ledger's, already in the table).
   // A second pod booting at once finds the first one's rename done.

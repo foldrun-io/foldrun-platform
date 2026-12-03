@@ -2795,11 +2795,13 @@ async function runStepInK8sOnce(
     let outputsRefused: RefusedOutput[] = [];
     if (ownKey && back.status === 0) {
       try {
-        outputsRefused = (await keepSnapshotOutputs(wsOut, args.input.agentRel, args.workspaceRoot, args.tenant!, args.runId!, ownKey, legacyHandedIn(resuming, baseline, args.input.agentRel))).refused;
+        const kept = await keepSnapshotOutputs(wsOut, args.input.agentRel, args.workspaceRoot, args.tenant!, args.runId!, ownKey, legacyHandedIn(resuming, baseline, args.input.agentRel));
+        outputsRefused = kept.refused;
         // Each is noted on the run when it ends (noteRefused); the patch
         // itself not kept is the step's work lost.
         const vital = outputsRefused.find((r) => (SNAPSHOT_REQUIRED as readonly string[]).includes(r.path));
         if (vital) outputsLost = `the step's patch could not be kept: ${refusalText(vital)}`;
+        else if (kept.missing.length) outputsLost = `the step's patch could not be kept: ${kept.missing.join(", ")} did not reach the run's outputs`;
       } catch (err) {
         outputsLost = `the step's outputs (its patch) could not be kept: ${err instanceof Error ? err.message : String(err)}`;
       }

@@ -15,6 +15,8 @@ import { clearSnapshotOutputs, keepSnapshotOutputs, legacyHandedIn, sharedOutput
 import { listRunOutputs, localRunOutputStore, setRunOutputsBackend } from "../../foldrun-core/src/run-outputs.ts";
 import { fsBlobStore } from "../../foldrun-core/src/blob-store.ts";
 import { writeHandedIn } from "../../foldrun-core/src/run-container.ts";
+import { setLocalDiskGate } from "../../foldrun-core/src/mirror-base.ts";
+import { readRunOutput } from "../../foldrun-core/src/run-outputs.ts";
 
 const walk = (d: string, rel = ""): string[] =>
   fs.readdirSync(path.join(d, rel), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(d, path.join(rel, e.name)) : [path.join(rel, e.name)])).sort();
@@ -82,6 +84,39 @@ test("with the outputs store on: kept there, under the run, never on the volume"
     assert.deepEqual((await listRunOutputs("acme", "ws", "run-a")).map((f) => `${f.agent}/${f.path}`).sort(), ["coder/snapshot.patch", "coder/sub/notes.md"]);
     assert.equal(fs.existsSync(kept("run-a")), false);
   } finally {
+    setRunOutputsBackend(null);
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("FOL-552: on a pod-local worker with the store on, an agent named as its folder may be (_reviewer, a space, non-ASCII) keeps its patch; a fresh attempt clears it", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-snapown-"));
+  const ws = path.join(base, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  setRunOutputsBackend({ blobs: fsBlobStore(path.join(base, "objects")), store: localRunOutputStore(path.join(base, "records")), enabled: () => true, fileMaxBytes: () => 0, runMaxBytes: () => 0 });
+  setLocalDiskGate(() => true);
+  try {
+    for (const agent of ["_reviewer", "code reviewer", "résumé", "_review..v2", "node_modules", ".git"]) {
+      const o = path.join(base, `out-${agent}`);
+      fs.mkdirSync(path.join(o, "agents", agent, "outputs"), { recursive: true });
+      fs.writeFileSync(path.join(o, "agents", agent, "outputs", "snapshot.patch"), `patch of ${agent}\n`);
+      const key = snapshotKey({ snapshot: { id: "s" }, runId: "run-a", tenant: "acme", input: { agentRel: `agents/${agent}` } })!;
+      assert.equal(key, agent);
+      fs.writeFileSync(path.join(o, "agents", agent, "outputs", "snapshot.json"), "{}");
+      fs.mkdirSync(path.join(o, "agents", agent, "outputs", "node_modules"));
+      fs.writeFileSync(path.join(o, "agents", agent, "outputs", "node_modules", "x.js"), "not an output");
+      const r = await keepSnapshotOutputs(o, `agents/${agent}`, ws, "acme", "run-a", key);
+      assert.deepEqual(r.refused, []);
+      assert.deepEqual(r.missing, [], agent);
+      assert.equal(await readRunOutput("acme", "ws", "run-a", agent, "node_modules/x.js"), null, "the copy-back's rules still hold inside outputs/");
+      assert.equal((await readRunOutput("acme", "ws", "run-a", agent, "snapshot.patch"))?.toString(), `patch of ${agent}\n`, agent);
+    }
+    assert.equal(fs.existsSync(path.join(ws, "runs")), false, "nothing on the pod's own disk");
+    await clearSnapshotOutputs(ws, "acme", "run-a", "_reviewer");
+    assert.equal(await readRunOutput("acme", "ws", "run-a", "_reviewer", "snapshot.patch"), null, "a fresh attempt starts from none");
+    assert.deepEqual([...new Set((await listRunOutputs("acme", "ws", "run-a")).map((f) => f.agent))].sort(), [".git", "_review..v2", "code reviewer", "node_modules", "résumé"]);
+  } finally {
+    setLocalDiskGate(null);
     setRunOutputsBackend(null);
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -308,4 +343,16 @@ test("a re-attach: a handed file whose literal-backslash twin was deleted, and a
   await keepSnapshotOutputs(from, "agents/coder", ws, "acme", "run-a", "coder", { "agents/coder/outputs/a/b.md": "the deleted literal's hash" });
   assert.deepEqual(walk(kept("run-a")), ["snapshot.patch", "sub/notes.md"]);
   fs.rmSync(base, { recursive: true, force: true });
+});
+
+test("FOL-552: what a snapshot run cannot do without and did not reach its outputs is named (the k8s step fails on it)", async () => {
+  const { base, ws, out } = tree();
+  try {
+    const r = await keepSnapshotOutputs(out("run-a"), "agents/coder", ws, "acme", "run-a", "coder");
+    assert.deepEqual(r.missing, ["snapshot.json"], "the tree writes only the patch");
+    const none = await keepSnapshotOutputs(path.join(base, "nowhere"), "agents/coder", ws, "acme", "run-b", "coder");
+    assert.deepEqual(none.missing, ["snapshot.patch", "snapshot.json"]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
