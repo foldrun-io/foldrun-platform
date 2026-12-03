@@ -57,9 +57,11 @@ export interface Reservation {
 /** How many of a flow's last charges the estimate averages. */
 const SAMPLE = 10;
 
-/** The least a run is held for when nothing better is known: one credit.
- *  A hold of nothing would let a burst at $4.99 of a $5 cap admit every
- *  run again; a hold of a cent admits exactly one, which is the point. */
+/** What a run is held for when nothing is known of it: one credit. A hold of
+ *  nothing would let a burst at $4.99 of a $5 cap admit every run again; a
+ *  hold of a cent admits exactly one, which is the point. A hold, never a
+ *  charge: a flow whose runs are known to cost less is held at what they
+ *  cost (owner LOCK, 3 Dec 2026: no least charge per run). */
 const FLOOR_USD = 0.01;
 
 /**
@@ -79,7 +81,8 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
     .slice(-SAMPLE)
     .map((e) => -e.usd);
   if (!charges.length) return FLOOR_USD;
-  return Math.max(FLOOR_USD, Number((charges.reduce((n, v) => n + v, 0) / charges.length).toFixed(6)));
+  const mean = Number((charges.reduce((n, v) => n + v, 0) / charges.length).toFixed(6));
+  return mean > 0 ? mean : FLOOR_USD;
 }
 
 // ------------------------------------------------------------ the file store

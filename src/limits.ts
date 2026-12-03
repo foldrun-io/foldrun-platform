@@ -508,7 +508,9 @@ export async function workspaceWindowSpendUsd(tenant: string, workspace: string,
     if (e.usd >= 0 || e.workspace !== workspace) continue;
     if (new Date(e.t).getTime() >= since) spend += -e.usd;
   }
-  return Number(spend.toFixed(4));
+  // Six places, as the ledger keeps them: four refused a sub-cent run that
+  // still fitted (Codex, 3 Dec 2026).
+  return Number(spend.toFixed(6));
 }
 
 /** What the whole account has spent since its window began, across every
@@ -525,7 +527,9 @@ export async function accountWindowSpendUsd(tenant: string, period: BudgetPeriod
     if (e.usd >= 0 || !e.workspace) continue;
     if (new Date(e.t).getTime() >= since) spend += -e.usd;
   }
-  return Number(spend.toFixed(4));
+  // Six places, as the ledger keeps them: four refused a sub-cent run that
+  // still fitted (Codex, 3 Dec 2026).
+  return Number(spend.toFixed(6));
 }
 
 /** This calendar month's spend — the figure a workspace page and a

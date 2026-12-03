@@ -340,19 +340,29 @@ test("FOL-54: money is what was charged — the ledger's line and its agent spli
     },
   ));
 
-test("FOL-54: an unsettled run's estimate is split across its agents, never priced once per agent (Codex review)", () =>
+// FOL-54 guarded a per-run fee priced once per agent. There is no per-run fee
+// or least charge any more (owner LOCK, 3 Dec 2026), so a run's price is
+// linear in what its steps used and the agents' shares sum to it.
+test("FOL-54: an unsettled run's estimate is split across its agents and sums to the run's", () =>
   withRuns([run("fresh", 1, [step("writer"), step("editor"), step("writer")])], (tenant, ws) => {
-    const prev = process.env.FOLDRUN_RUN_FEE;
-    process.env.FOLDRUN_RUN_FEE = "0.02";
-    try {
-      const o = observeWorkspace(tenant, ws, 30, NOW);
-      const shares = o.agents.reduce((n, a) => n + a.chargedUsd, 0);
-      assert.ok(o.chargedUsd > 0);
-      assert.ok(Math.abs(shares - o.chargedUsd) < 1e-6, `agents ${shares} vs run ${o.chargedUsd}`);
-    } finally {
-      if (prev === undefined) delete process.env.FOLDRUN_RUN_FEE;
-      else process.env.FOLDRUN_RUN_FEE = prev;
-    }
+    const o = observeWorkspace(tenant, ws, 30, NOW);
+    const shares = o.agents.reduce((n, a) => n + a.chargedUsd, 0);
+    assert.ok(o.chargedUsd > 0);
+    assert.ok(Math.abs(shares - o.chargedUsd) < 1e-6, `agents ${shares} vs run ${o.chargedUsd}`);
+    // Each agent its own part, in whole micro-dollars: the writer ran two of
+    // the three like steps, the editor one (sub-cent splits:
+    // health-and-spend.test.ts).
+    const of = (name: string) => Math.round((o.agents.find((a) => a.agent === name)?.chargedUsd ?? 0) * 1e6);
+    const run = Math.round(o.chargedUsd * 1e6);
+    assert.equal(of("writer") + of("editor"), run);
+    assert.ok(Math.abs(of("writer") - 2 * of("editor")) <= 1, `writer ${of("writer")} editor ${of("editor")}`);
+    // An unsettled charge of five micro-dollars: the run's figure split
+    // (3.33 → 3, 1.67 → 2), never each agent priced on its own (Codex r3).
+    const tiny = observeWorkspace(tenant, ws, 30, NOW, { usd: new Map(), agents: new Map(), chargeOf: () => ({ usd: 0.000005, settled: false }) });
+    const ofTiny = (name: string) => Math.round((tiny.agents.find((a) => a.agent === name)?.chargedUsd ?? 0) * 1e6);
+    assert.equal(Math.round(tiny.chargedUsd * 1e6), 5);
+    assert.equal(ofTiny("writer"), 3);
+    assert.equal(ofTiny("editor"), 2);
   }));
 
 test("FOL-608: a customer's script and a built-in with the same name are two rows, each with its own qualified tool", () =>

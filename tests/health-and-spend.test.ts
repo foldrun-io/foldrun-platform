@@ -144,6 +144,24 @@ test("a run's charge splits across its agents in proportion to what they used", 
   assert.equal(Number((shares.writer + shares.editor).toFixed(6)), 1);
 });
 
+test("a tiny charge splits in whole micro-dollars: no negative share, the sum exact, the remainder to the largest parts (3 Dec 2026)", () => {
+  // Four agents, equal weight, two micro-dollars: two get one each, never -1, 1, 1, 1.
+  const four = attributeToAgents(["a", "b", "c", "d"].map((agent) => ({ agent, costUsd: 0.01, computeSecs: 0, status: "completed" as const })), 0.000002);
+  assert.ok(Object.values(four).every((v) => v >= 0), JSON.stringify(four));
+  assert.equal(Math.round(Object.values(four).reduce((n, v) => n + v, 0) * 1e6), 2);
+  // Three equal agents, five micro-dollars: 2, 2, 1 — pricing each alone
+  // would round to 2, 2, 2 and bill six.
+  const three = attributeToAgents(["x", "y", "z"].map((agent) => ({ agent, costUsd: 0.01, computeSecs: 0, status: "completed" as const })), 0.000005);
+  assert.deepEqual(Object.values(three).map((v) => Math.round(v * 1e6)).sort(), [1, 2, 2]);
+  // Unequal: 3 to 1 of seven micro-dollars is 5.25 and 1.75 → 5 and 2.
+  const uneven = attributeToAgents([
+    { agent: "big", costUsd: 0.03, computeSecs: 0, status: "completed" },
+    { agent: "small", costUsd: 0.01, computeSecs: 0, status: "completed" },
+  ], 0.000007);
+  assert.equal(Math.round(uneven.big * 1e6), 5);
+  assert.equal(Math.round(uneven.small * 1e6), 2);
+});
+
 test("steps that never ran own nothing", () => {
   const shares = attributeToAgents(
     [
