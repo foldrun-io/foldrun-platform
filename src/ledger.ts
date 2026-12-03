@@ -858,10 +858,7 @@ export async function importLedgerToDatabase(tenant: string): Promise<number> {
   const { inserted, missing } = await backfillLedger(tenant, readLedgerFile(tenant));
   // Lines the book lacks and could not take: the file stays where it is, to
   // be reconciled by a person, and is tried again at the next boot.
-  if (missing) {
-    opsLog("error", "records.import_gap", { tenant, missing });
-    return 0;
-  }
+  if (missing) return 0; // reported by the backfill; the file stays
   // The file is not the ledger any more: set it aside, with the once-only
   // markers beside it (their keys are the ledger's, already in the table).
   // A second pod booting at once finds the first one's rename done.

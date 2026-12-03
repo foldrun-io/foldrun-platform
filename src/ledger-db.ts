@@ -18,6 +18,7 @@
 // the thing the backfill reads once. Nothing here deletes it.
 
 import crypto from "node:crypto";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
@@ -227,44 +228,42 @@ export async function backfillLedger(tenant: string, fromFile: LedgerEntry[]): P
   // Pots are a database book's alone (the pot rule needs one): a file that
   // carries snapshots is not history this code wrote — a person looks.
   if (fromFile.some((e) => e.pots)) {
-    console.error(`[foldrun] ledger backfill ${tenant}: the file carries pot snapshots — not copied, kept for reconciling`);
+    opsLog("error", "records.import_gap", { tenant, reason: "pot_snapshots", lines: fromFile.length });
     return { inserted: 0, missing: fromFile.length };
   }
-  const gap = new Error("ledger backfill gap");
-  try {
-    // One transaction under the account's ledger lock (FOL-713): no live
-    // writer can put the first pot snapshot in between the check and the
-    // copy, and a copy with any line missing is rolled back whole.
-    return await tx(async (t) => {
-      await lockLedgerDb(tenant, t);
-      const [stamped] = await t.select({ id: ledger.id }).from(ledger).where(sql`${ledger.tenant} = ${tenant} AND ${ledger.pots} IS NOT NULL`).limit(1);
-      const [{ c: before }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-      // Once the book carries pot snapshots, history is no longer copied in
-      // behind them (the pots are worked out in write order from the newest
-      // snapshot): the file is only checked against the book.
-      if (!stamped) for (const e of fromFile) await appendDb(tenant, e, t, true);
-      // Every file line must be a row of its own: the same handle, the same
-      // money as numeric stores it, the same run (Codex on B2a, rounds 6–8).
-      const rows = await t.select({ key: ledger.key, usd: ledger.usd, kind: ledger.kind, runId: ledger.runId }).from(ledger).where(eq(ledger.tenant, tenant));
-      const byKey = new Map(rows.map((r) => [r.key, r]));
-      const used = new Set<string>();
-      let missing = 0;
-      for (const e of fromFile) {
-        const k = entryKey(e);
-        const r = byKey.get(k);
-        if (!r || used.has(k) || microDb(Number(r.usd)) !== microDb(e.usd) || (e.kind === "run" && (r.kind !== "run" || r.runId !== (e.runId ?? null)))) missing += 1;
-        else used.add(k);
-      }
-      if (missing) {
-        console.error(`[foldrun] ledger backfill ${tenant}: ${missing} file line(s) are not rows of the book — nothing copied, kept for reconciling`);
-        Object.assign(gap, { missing });
-        throw gap;
-      }
-      const [{ c: after }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
-      return { inserted: Number(after) - Number(before) };
-    });
-  } catch (err) {
-    if (err === gap) return { inserted: 0, missing: (gap as Error & { missing: number }).missing };
-    throw err;
-  }
+  // One transaction under the account's ledger lock (FOL-713). The file is
+  // copied whole into an empty book only — in its own order, which is the
+  // order its lines were written. Into a book that already has lines nothing
+  // is copied (a line placed after rows it predates could fund or expire
+  // the wrong pot, Codex on B2a rounds 4–9): the file only has to be there
+  // already, every line a row of its own saying the same thing, else the
+  // gap is reported and the file is kept for a person.
+  return tx(async (t) => {
+    await lockLedgerDb(tenant, t);
+    const [{ c }] = await t.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
+    const handles = fromFile.map(entryKey);
+    const ambiguous = handles.length - new Set(handles).size;
+    if (Number(c) === 0 && !ambiguous) {
+      let inserted = 0;
+      for (const e of fromFile) if (await appendDb(tenant, e, t, true)) inserted += 1;
+      if (inserted === fromFile.length) return { inserted };
+      // Something refused (a run id twice): nothing of it is kept.
+      opsLog("error", "records.import_gap", { tenant, reason: "refused", missing: fromFile.length - inserted });
+      await t.execute(sql`DELETE FROM ${ledger} WHERE ${ledger.tenant} = ${tenant}`);
+      return { inserted: 0, missing: fromFile.length - inserted };
+    }
+    const rows = await t.select({ key: ledger.key, usd: ledger.usd, kind: ledger.kind, runId: ledger.runId, bucket: ledger.bucket, draw: ledger.draw }).from(ledger).where(eq(ledger.tenant, tenant));
+    const byKey = new Map(rows.map((r) => [r.key, r]));
+    const used = new Set<string>();
+    let missing = 0;
+    for (const e of fromFile) {
+      const k = entryKey(e);
+      const r = byKey.get(k);
+      const same = r && !used.has(k) && r.kind === e.kind && microDb(Number(r.usd)) === microDb(e.usd) && (r.runId ?? null) === (e.runId ?? null) && (r.bucket ?? null) === (e.bucket ?? null) && JSON.stringify(r.draw ?? null) === JSON.stringify(e.draw ?? null);
+      if (same) used.add(k);
+      else missing += 1;
+    }
+    if (missing) opsLog("error", "records.import_gap", { tenant, reason: "not_in_book", missing });
+    return { inserted: 0, ...(missing ? { missing } : {}) };
+  });
 }
