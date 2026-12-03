@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listTenants, listWorkspaces, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { listRunOutputs, publishRunOutputs, runOutputsBackend, storedBlobIntact, storedRunOutputs } from "../../foldrun-core/src/run-outputs.ts";
-import { listRunOutputsOnVolume, runOutputPathOnVolume } from "../../foldrun-core/src/store.ts";
+import { isAgentName, listRunOutputsOnVolume, runOutputPathOnVolume } from "../../foldrun-core/src/store.ts";
 import { fileSource, hashRange } from "../../foldrun-core/src/blob-store.ts";
 import { backfillCall } from "../../foldrun-core/src/captured-calls.ts";
 import { readPlainText } from "../../foldrun-core/src/safe-open.ts";
@@ -31,6 +31,15 @@ export interface BackfillReport {
   failures: string[];
 }
 
+/** A line of the report as a terminal shows it: an agent's name may hold
+ *  any character a folder name can (FOL-552), so control and format
+ *  characters (a newline, an escape, a bidi override) are written as escapes
+ *  and one problem is always one line. */
+export function shownLine(text: string): string {
+  return text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+}
+
+/** A run folder's name (a run id). Agents' folders are core isAgentName's. */
 const SAFE = /^[A-Za-z0-9_.-]{1,128}$/;
 
 /** A folder's entries; null when it is not there. Any other error is thrown:
@@ -102,7 +111,9 @@ export async function backfillRunFiles(opts: { write: boolean; verify?: boolean;
         let agents: string[] = [];
         try {
           agents = (entries(outDir) ?? []).filter((a) => {
-            const ok = SAFE.test(a) && isDir(path.join(outDir, a));
+            // An agent's folder by the one agent-name rule (core isAgentName,
+            // FOL-552): `_reviewer` or `my agent` is copied like `writer`.
+            const ok = isAgentName(a) && isDir(path.join(outDir, a));
             if (!ok) skip("agents", `${where}/outputs/${a}`);
             return ok;
           });

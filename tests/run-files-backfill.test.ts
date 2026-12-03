@@ -81,11 +81,32 @@ test("skipped runs, agents, calls and refused files are counted and named, not d
   fs.writeFileSync(path.join(good, "café.md"), "decomposed name\n"); // not NFC: refused
   fs.mkdirSync(path.join(root, "runs", "bad run!", "outputs"), { recursive: true }); // fails SAFE
   fs.writeFileSync(path.join(root, "runs", "stray.txt"), "not a run\n");
-  fs.mkdirSync(path.join(root, "runs", "run-3", "outputs", "bad agent!"), { recursive: true });
+  fs.writeFileSync(path.join(out("run-3", "an agent!"), "x.md"), "a legal agent name (FOL-552)\n");
+  fs.writeFileSync(path.join(root, "runs", "run-3", "outputs", "not-a-folder"), "x");
   fs.mkdirSync(path.join(root, "runs", "run-3", "calls"), { recursive: true });
   fs.writeFileSync(path.join(root, "runs", "run-3", "calls", "notes.txt"), "x");
   const r = await backfillRunFiles({ write: true, tenants: [T] });
   assert.deepEqual([r.skipped.runs, r.skipped.agents, r.skipped.calls, r.outputs.refused], [2, 1, 1, 1]);
-  for (const name of ["bad run!", "stray.txt", "bad agent!", "notes.txt"]) assert.ok(r.skipped.names.some((x) => x.includes(name)), name);
+  assert.equal((await listRunOutputs(T, "desk", "run-3")).find((f) => f.agent === "an agent!")?.path, "x.md", "copied, not skipped");
+  for (const name of ["bad run!", "stray.txt", "not-a-folder", "notes.txt"]) assert.ok(r.skipped.names.some((x) => x.includes(name)), name);
   assert.ok(r.outputs.failed > 0 && r.failures.some((f) => /refused/.test(f)));
+});
+
+test("FOL-552: an agent folder named as an agent may be (_reviewer, a space, non-ASCII) is copied to the store and verified, not skipped", async () => {
+  const { T, out } = workspace();
+  const names = ["_reviewer", "code reviewer", "résumé"];
+  for (const a of names) fs.writeFileSync(path.join(out("run-5", a), "snapshot.patch"), `patch of ${a}\n`);
+  const r = await backfillRunFiles({ write: true, tenants: [T] });
+  assert.equal(r.skipped.agents, 0);
+  assert.equal(r.outputs.copied, names.length, JSON.stringify(r.failures));
+  const v = await backfillRunFiles({ write: false, verify: true, tenants: [T] });
+  assert.deepEqual([v.verify?.checked, v.verify?.ok], [names.length, names.length], JSON.stringify(v.verify?.problems));
+  assert.equal(v.outputs.present, names.length);
+});
+
+test("FOL-552: a report line naming an agent is one line on a terminal, whatever the name holds", async () => {
+  const { shownLine } = await import("../src/run-files-backfill.ts");
+  assert.equal(shownLine("ws/run/evil\nfailed: forged/x.md: not in the store"), "ws/run/evil\\u{a}failed: forged/x.md: not in the store");
+  assert.equal(shownLine("a\u001b[2Jb‮c d"), "a\\u{1b}[2Jb\\u{202e}c\\u{2028}d");
+  assert.equal(shownLine("_reviewer/résumé 日本語.md"), "_reviewer/résumé 日本語.md", "printable text is as it is");
 });

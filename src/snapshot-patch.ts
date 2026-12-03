@@ -196,16 +196,21 @@ export async function keepSnapshotOutputs(
   runId: string,
   key: string,
   handedIn?: Record<string, string> | null,
-): Promise<{ refused: RefusedOutput[] }> {
+): Promise<{ refused: RefusedOutput[]; missing: string[] }> {
   const tmp = fs.mkdtempSync(path.join(path.dirname(wsOut), "kept-outputs-"));
   try {
     const base = `${agentRel.replaceAll("\\", "/").replace(/\/$/, "")}/outputs`;
+    // The copy-back's rules are asked of the path INSIDE outputs/, under a
+    // stand-in agent: the agent's own name (`_review..v2`, `node_modules`)
+    // is any name its folder may have, and must not decide what is kept
+    // (FOL-552, Codex: `..` anywhere refused every file, silently).
+    const asked = (r: string) => `agents/a/outputs${r.slice(base.length)}`;
     const copy = (from: string, dst: string, rel: string) => {
       for (const e of fs.readdirSync(from, { withFileTypes: true })) {
         const r = `${rel}/${e.name}`;
         // A folder is asked as a folder too (".git/", ".secret-files/"): what
         // it holds would be refused, so it is not made at all.
-        if (!allowedBack(r) || (e.isDirectory() && !allowedBack(`${r}/`))) continue;
+        if (!allowedBack(asked(r)) || (e.isDirectory() && !allowedBack(`${asked(r)}/`))) continue;
         const s = path.join(from, e.name);
         const d = path.join(dst, e.name);
         if (e.isDirectory()) {
@@ -225,9 +230,12 @@ export async function keepSnapshotOutputs(
       }
     };
     const from = path.join(wsOut, agentRel, "outputs");
-    if (fs.existsSync(from) && fs.lstatSync(from).isDirectory() && allowedBack(base)) copy(from, tmp, base);
+    if (!base.split("/").includes("..") && fs.existsSync(from) && fs.lstatSync(from).isDirectory()) copy(from, tmp, base);
+    // What a snapshot run cannot do without, said when it is not in what is
+    // archived (never "kept" because nothing was refused).
+    const missing = SNAPSHOT_REQUIRED.filter((n) => !fs.existsSync(path.join(tmp, n)));
     const done = await archiveRunOutputs(tenant, path.basename(workspaceRoot), runId, key, tmp);
-    if (done.where === "store") return { refused: done.refused };
+    if (done.where === "store") return { refused: done.refused, missing };
     // On the volume: copied beside the archive, then put in its place, so a
     // copy that stops half way is never what a reader sees.
     const to = runOutputsVolumeDir(workspaceRoot, runId, key);
@@ -242,7 +250,7 @@ export async function keepSnapshotOutputs(
     } finally {
       fs.rmSync(next, { recursive: true, force: true });
     }
-    return { refused: [] };
+    return { refused: [], missing };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
