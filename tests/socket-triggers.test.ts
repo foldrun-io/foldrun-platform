@@ -736,3 +736,37 @@ test("a deeply nested message is masked without a stack overflow; a too-short se
   const r = await socketSecrets(tenant, "desk", spec);
   assert.match("refuse" in r ? r.refuse : "", /shorter than 4/);
 });
+
+// ---- Codex round 5 (FOL-686)
+
+test("SSE: a fenced delivery is read again from the last handled event; a failure that is not a fence is final", async () => {
+  const seen: (string | undefined)[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers["last-event-id"] as string | undefined);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (seen.length === 1) res.write('id: 1\ndata: {"n":1}\n\nid: 2\ndata: {"n":2}\n\nid: 3\ndata: {"n":3}\n\n');
+    else res.write(": hold\n\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  let calls = 0;
+  const f = fake({
+    deliver: async (_t, _w, _f, msg) => {
+      calls++;
+      f.delivered.push(msg);
+      if (msg.id === "1") throw new Error("the gate's own write failed"); // final: handled
+      if (msg.id === "2" && calls === 2) return "lost"; // fenced: read again
+      return "started";
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("reopened", () => seen.length >= 2, 3_000);
+    assert.equal(seen[1], "1", "reopened from the last event handled (1, final), not the last received (3)");
+    assert.equal(f.cursors.get("desk/feed")?.id, "1");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

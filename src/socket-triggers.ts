@@ -346,11 +346,11 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
     // Not handled here: the next holder (an event stream) sees it again —
     // the holder let go, or something failed that was not a refusal.
+    // Only a fence is: it is asked before the run is written, so nothing
+    // exists to start twice. Any other failure is final for this message,
+    // as it is for a webhook delivery — replaying it could make a second
+    // run beside one half-made (Codex r5).
     if ((err instanceof AdmissionRefused && err.code === "fenced") || refusalCode(err) === "fenced") return "lost";
-    if (!(err instanceof AdmissionRefused) && refusalCode(err) === undefined) {
-      opsError("socket_trigger.start_failed", err, { tenant, workspace, flow: flow.name });
-      return "lost";
-    }
     if (err instanceof AdmissionRefused && err.code === "overlap") overlapSkipped();
     else opsLog("info", "socket_trigger.not_started", { tenant, workspace, flow: flow.name, outcome: failedOutcome(refusalCode(err)), detail: conn });
     return "dropped";
@@ -937,6 +937,8 @@ class Held {
     const last = this.pending[this.pending.length - 1];
     if (last && !last.msg) last.cursor = id;
     else if (this.pending.length < deps.limits.pendingDeliveries) this.pending.push({ cursor: id });
+    // Full: the reset takes effect once the last waiting event is handled.
+    else if (last) last.cursor = id;
     this.kick();
   }
 
@@ -966,7 +968,7 @@ class Held {
         else next.window!.starts--;
         if (r === "lost") handled = false;
       } catch (err) {
-        handled = false;
+        // Final for this message (a gate's own failure): written down, not replayed.
         next.window!.starts--;
         opsError("socket_trigger.deliver_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name });
       } finally {
@@ -975,10 +977,17 @@ class Held {
       if (!handled) {
         // Not handled: it and everything after it are read again — the
         // stream is closed and reopened from the last event handled.
+        // Each message given up hands back its start, to its own minute.
+        for (const e of this.pending) if (e.window) e.window.starts--;
         this.pending = [];
         if (this.spec.protocol === "sse") {
           this.lastEventId = this.handledId;
-          this.opened?.close();
+          if (this.opened) this.opened.close();
+          else if (this.opening) {
+            // A reopen already asking with a later id: cancelled, and asked again from here.
+            this.opening.abort();
+            this.retry();
+          }
         }
         break;
       }
@@ -1030,6 +1039,7 @@ class Held {
     // dropped by one outage does not come back in the same second.
     const wait = Math.max(1, Math.round(cap / 2 + Math.random() * (cap / 2)));
     this.attempt++;
+    clearTimeout(this.timer);
     this.set({ state: "reconnecting", nextTryAt: new Date(Date.now() + wait).toISOString() });
     this.timer = setTimeout(() => void (this.openingDone = this.open()), wait);
     this.timer.unref?.();
@@ -1132,6 +1142,11 @@ class Held {
 const orphans: { target: ReturnType<Held["meterTarget"]>; slice: Slice }[] = [];
 let settlingOrphans: Promise<void> | null = null;
 
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<T>((_r, no) => { t = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
+}
+
 function orphanSlices(h: Held, slices: Slice[]): void {
   const target = h.meterTarget();
   for (const slice of slices) orphans.push({ target, slice });
@@ -1147,7 +1162,9 @@ function settleOrphans(): Promise<void> {
       const who = `${o.target.tenant}/${o.target.workspace}/${o.target.flow}`;
       if (failed.has(who)) continue;
       try {
-        await deps.meter(o.target.tenant, {
+        // Bounded: a write that never answers counts as failed (and goes again
+        // under the same key, so a late landing is not charged twice).
+        await withTimeout(deps.meter(o.target.tenant, {
           workspace: o.target.workspace,
           flow: o.target.flow,
           protocol: o.target.protocol,
@@ -1155,7 +1172,7 @@ function settleOrphans(): Promise<void> {
           from: new Date(o.slice.from).toISOString(),
           secs: Math.round(o.slice.until - o.slice.from) / 1000,
           ...(o.slice.perHour !== undefined ? { perHour: o.slice.perHour } : {}),
-        });
+        }), 10_000);
         orphans.splice(orphans.indexOf(o), 1);
       } catch (err) {
         failed.add(who);
@@ -1266,18 +1283,24 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
 
   // Gone from the catalogue (undeployed, deleted, trigger changed): closed,
   // and its state removed so the page stops showing it.
-  for (const [k, h] of held) {
+  // All of them at once, so none keeps delivering while another's ledger is slow.
+  const gone: Promise<unknown>[] = [];
+  for (const [k, h] of [...held]) {
     if (want.has(k)) continue;
     held.delete(k);
     // Owned cleanup first (the cursor, the state), the lease handed on last;
-    // tracked, so a shutdown waits for it.
-    await track((async () => {
+    // tracked, so a shutdown waits for it. The deletes only while the lease
+    // is still this holder's, so a successor's cursor is never removed.
+    gone.push(track((async () => {
       await h.stop("the flow no longer asks for a connection", null);
-      await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
-      await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+      if (Date.now() < h.leaseUntil) {
+        await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+        await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+      }
       await deps.releaseLease(LEASE_PREFIX + k);
-    })());
+    })()));
   }
+  await Promise.all(gone);
   for (const [k, r] of refused) {
     if (want.has(k)) continue;
     refused.delete(k);
@@ -1290,12 +1313,13 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     const spec = w.flow.socket!;
     const current = held.get(k);
     const close = async (why: string, reason: string) => {
-      if (current && held.get(k) === current) {
-        held.delete(k);
-        await track(current.stop(why, null));
-      }
-      await deps.releaseLease(LEASE_PREFIX + k);
-      await refuse(w, reason, why);
+      const mine = current && held.get(k) === current ? current : null;
+      if (mine) held.delete(k);
+      await track((async () => {
+        if (mine) await mine.stop(why, null);
+        await deps.releaseLease(LEASE_PREFIX + k);
+        await refuse(w, reason, why);
+      })());
     };
     // Not for sale on this platform: never opened.
     if (price === null) {
@@ -1370,7 +1394,12 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // Still ours after those waits? Asked again just before installing.
     const again = Date.now();
     until = leaseDeadline(await deps.renewLease(LEASE_PREFIX + k), again);
-    if (until === null || moved() || held.has(k)) continue;
+    if (until !== null && (moved() || held.has(k))) {
+      // Let go of everything meanwhile (or another pass installed one): not left held.
+      if (moved()) await track(deps.releaseLease(LEASE_PREFIX + k));
+      continue;
+    }
+    if (until === null) continue;
     refused.delete(k);
     const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor);
     h.leaseUntil = until;
