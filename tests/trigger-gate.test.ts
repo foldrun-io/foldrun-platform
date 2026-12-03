@@ -718,3 +718,24 @@ test("a trigger: once whose moment fell inside a pause is recorded, not run", ()
     w.done();
   }
 });
+
+// ------------------------------------------------------------ FOL-729
+
+// Codex on FOL-686 (pre-existing): a delivery that stalled after reading the
+// clock folds in after a newer one, and its earlier deadline and body win.
+test("an older delivery folded in late never shortens the burst's deadline or replaces the newer body (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "B (newer)", now: t0 + 10_000 });
+    const late = await admitTrigger("acme", "desk", f, { body: "A (older)", now: t0 });
+    assert.equal(late.admit === false && late.reason === "debounced" && late.firesAt, t0 + 70_000, "the later deadline stands");
+    assert.deepEqual(await dueDebounced(t0 + 60_000), [], "not due at the older deadline");
+    const [b] = await dueDebounced(t0 + 70_000);
+    assert.equal(b.count, 2);
+    assert.equal(b.body, "B (newer)", "the last event's body is the newest event's");
+  } finally {
+    w.done();
+  }
+});

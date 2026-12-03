@@ -368,10 +368,12 @@ export async function mergeBurst(
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
+    // The newest event wins, by its deadline, not by when its write landed (FOL-729).
+    const newer = !live || next.firesAt >= live.firesAt;
     const pending: Pending = {
-      firesAt: next.firesAt,
-      body: next.body,
-      tag: next.tag,
+      firesAt: newer ? next.firesAt : live.firesAt,
+      body: newer ? next.body : live.body,
+      tag: newer ? next.tag : live.tag,
       count: (live?.count ?? 0) + 1,
       id: live?.id ?? newBurstId(),
       ...(prev?.firing ? { firing: prev.firing } : {}),
@@ -388,7 +390,14 @@ export async function mergeBurst(
       jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
-      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+      pending = CASE
+          -- A late write of an older event (an earlier deadline) is counted,
+          -- but the newer event's deadline, body and tag stand (FOL-729).
+          WHEN (flow_state.pending->>'count')::int > 0 AND (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint
+            THEN jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag')
+          ELSE jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text)
+        END
+        || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),
           'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1)
         || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing')),
