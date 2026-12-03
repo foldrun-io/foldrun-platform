@@ -96,6 +96,7 @@ import {
   removeDb,
   statsDb,
   takeJobDb,
+  jobExistsDb,
 } from "./queue-db.ts";
 import { setting, settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
@@ -217,12 +218,78 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // in force at admission — an operator's price change reaches the next
   // run, never one already going.
   const snapshot = billing().priceSnapshot?.() ?? null;
-  if (snapshot) {
-    run.pricing = snapshot;
-    await writeRunAsync(tenant, workspace, run);
+  try {
+    if (snapshot) {
+      run.pricing = snapshot;
+      await writeRunAsync(tenant, workspace, run);
+    }
+    await bindReservation(tenant, hold, run.id);
+  } catch (err) {
+    // Not admitted after all: the record goes with its hold, so no run is
+    // left that nothing will queue — a start either makes a queued run or
+    // leaves none (FOL-686, Codex r8).
+    await undoAdmitted(tenant, workspace, run.id, () => dropReservation(tenant, hold));
+    throw err;
   }
-  await bindReservation(tenant, hold, run.id);
   return run;
+}
+
+/** Take back a run admitted but not queued: its money first, then its record
+ *  (deleteRun {undone}: a request id that named it is free again). */
+async function undoAdmitted(tenant: string, workspace: string, runId: string, release: () => Promise<unknown> = () => releaseReservation(tenant, runId)): Promise<void> {
+  await release().catch(() => {});
+  try {
+    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
+  } catch (err) {
+    opsLog("error", "queue.undo_failed", { tenant, workspace, runId, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/** Queued and never begun: nothing a worker did shows on it. */
+function untouched(run: RunRecord | null): boolean {
+  return Boolean(run && run.status === "queued" && run.steps.every((st) => st.status === "pending"));
+}
+
+/**
+ * A run whose start may have stopped between its record and its queue (a
+ * crash, a lost answer): lined up now if it is still queued, untouched and
+ * has no job, its snapshot and inputs held again first (FOL-686, Codex r10).
+ * Called under the run's request lock (run-requests.ts startOnce), so no
+ * other start of it is in flight. A run with a job, or begun, is left alone.
+ * False: it could not be lined up now and is still queued with no job.
+ */
+export async function lineUpStranded(tenant: string, workspace: string, runId: string): Promise<boolean> {
+  const run = readRun(tenant, workspace, runId);
+  if (!untouched(run)) return true;
+  if (databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId)) return true;
+  if (!(await snapshotKeptOrFailed(tenant, workspace, runId))) {
+    // Failed for good (its snapshot or inputs are gone): settled, as it says.
+    // Not lined up for a reason that may pass: the caller must not answer it
+    // as made, so the next copy tries again (Codex r11).
+    return readRun(tenant, workspace, runId)?.status !== "queued";
+  }
+  await enqueue({ tenant, workspace, runId, tags: run!.tags ?? [] }, { first: true });
+  opsLog("warn", "queue.stranded_lined_up", { tenant, workspace, runId });
+  return true;
+}
+
+/** Is a job for this run in the file queue? A queue folder that is not a
+ *  folder holds no job; any other read error throws. */
+function fileJobExists(runId: string): boolean {
+  try {
+    return Boolean(pendingFileFor(runId) || claimedFileFor(runId));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOTDIR" || (err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** A claimed job for this run, if one exists (file queue). */
+function claimedFileFor(runId: string): string | null {
+  const dir = queueDir("claimed");
+  if (!fs.existsSync(dir)) return null;
+  const hit = fs.readdirSync(dir).find((f) => f.endsWith(`-${runId}.json`));
+  return hit ? path.join(dir, hit) : null;
 }
 
 /** A pending job for this run, if one exists. Claimed jobs don't count — the
@@ -455,6 +522,9 @@ export async function enqueueFlowRun(
     /** FOL-669: the start's own budget, USD, over the flow's; null: none
      *  for this run (RunRecord.budgetUsd, budgetAsked). */
     budget?: number | null;
+    /** FOL-686: asked at the last moment, just before the record is written:
+     *  false and no run is made (a held trigger connection's holder let go). */
+    fence?: () => boolean;
   } = {},
 ): Promise<RunRecord> {
   // Money is checked where work is added, and only where work is added —
@@ -471,8 +541,9 @@ export async function enqueueFlowRun(
   const sm = opts.sessionMessages?.messages.length && opts.conversation?.context ? opts.sessionMessages : undefined;
   const chosenId = opts.id ?? (sm ? newRunId() : undefined);
   if (sm && chosenId) await bindSessionMessages(tenant, sm.claim, chosenId, sm.messages.length);
-  const run = await admit(tenant, workspace, flowName, () =>
-    createFlowRun(
+  const run = await admit(tenant, workspace, flowName, () => {
+    if (opts.fence && !opts.fence()) throw Object.assign(new Error(`${flowName}: the connection that asked is no longer held here — nothing started`), { status: 409, code: "fenced" });
+    return createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
       { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) },
       // An A2A task's correlation (flow-admission.ts): on the record from
@@ -497,17 +568,43 @@ export async function enqueueFlowRun(
       opts.allowedHosts,
       // Its own budget (FOL-669), likewise.
       opts.budget,
-    ),
+    );
+  },
     opts.customer,
     opts.payer ?? null,
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
-  await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
+  try {
+    await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
+  } catch (err) {
+    // Did it land? A commit whose answer was lost is queued all the same: the
+    // run goes ahead, never undone under a worker that has it (Codex r9). A
+    // question that cannot be answered leaves the record as it is (the boot
+    // reconciler lines it up) and fails the start.
+    let landed: boolean;
+    try {
+      landed = databaseEnabled() ? await jobExistsDb(run.id) : fileJobExists(run.id);
+    } catch {
+      throw err;
+    }
+    // No job is not enough: a worker that took the job and finished (or
+    // parked) the run has let its row go too. Only a run no worker has
+    // touched — still queued, no step begun — is taken back (Codex r10).
+    if (!landed && untouched(readRun(tenant, workspace, run.id))) {
+      // Not queued: the record is taken back with its money, as a lost input
+      // or snapshot does above. A queued run with no job was lined up only by
+      // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
+      await undoAdmitted(tenant, workspace, run.id);
+      throw err;
+    }
+    if (!landed) throw err;
+  }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
-  // work happens, not about who asked for it.
-  await noteRunStarted(tenant, workspace, flowName);
+  // work happens, not about who asked for it. Best effort: the run is queued,
+  // and a lost note only lets the next trigger come sooner.
+  await noteRunStarted(tenant, workspace, flowName).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
   return run;
 }
 
@@ -2285,6 +2382,13 @@ export function startWorker() {
       }
       await releaseWorkerLease().catch(() => {});
       opsLog("info", "worker.lease_released");
+      // Held trigger connections (FOL-686): their last open time onto the
+      // ledger and their leases back before the process goes — bounded, so
+      // a slow ledger cannot hold a rollout.
+      await Promise.race([
+        import("./socket-triggers.ts").then((m) => m.closeAllSocketTriggers("the platform is shutting down", { forGood: true })),
+        new Promise((r) => setTimeout(r, 5_000).unref()),
+      ]).catch(() => {});
       process.exit(0);
     }, 250);
     poll.unref();

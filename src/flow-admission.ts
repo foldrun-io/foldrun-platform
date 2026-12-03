@@ -26,7 +26,7 @@ import { enqueueFlowRun, startFlowFromStep } from "./queue.ts";
  *  for an overlap the live run's id. Nothing was created or held. */
 export class AdmissionRefused extends Error {
   status: number;
-  code: "overlap" | "no-steps" | "bad-from";
+  code: "overlap" | "no-steps" | "bad-from" | "fenced";
   runId?: string;
   constructor(message: string, status: number, code: AdmissionRefused["code"], runId?: string) {
     super(message);
@@ -62,6 +62,10 @@ export interface FlowStart {
   inputs?: RunInputFile[];
   /** FOL-168: which of the partner's own users it is for. */
   customer?: string;
+  /** FOL-686: checked under the flow's admission lock, just before the run
+   *  is written — false (a held trigger connection's holder let go while it
+   *  waited) and nothing is started. */
+  fence?: () => boolean;
   /** FOL-695: the hosts the run is held to, checked (runHostsProblem).
    *  `[]`: no host. Absent: as the agents' network: allows. */
   allowedHosts?: string[];
@@ -72,6 +76,11 @@ export interface FlowStart {
    *  in the browser or with their own `foldrun login` key. Unset for
    *  automation and other keys: unattributed. */
   payer?: string | null;
+  /** FOL-686: the run's id, chosen first: a trigger's idempotency claim
+   *  names it, so a successor can tell whether the start it took over made it. */
+  id?: string;
+  /** FOL-686: the delivery's request id (run-requests.ts), with `id`. */
+  request?: string;
 }
 
 const LIVE = new Set<RunRecord["status"]>(["running", "queued", "awaiting-approval"]);
@@ -121,6 +130,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
     throw new AdmissionRefused(`from must be a step number between 1 and ${lastStep}`, 400, "bad-from");
   }
   const go = async (): Promise<RunRecord> => {
+    if (start.fence && !start.fence()) throw new AdmissionRefused(`${flow.name}: this copy of the platform no longer holds the connection that asked — nothing started`, 409, "fenced");
     // Idempotent on the A2A task: a task already served by a run gets that
     // run, never a second — read under the same lock as the create, so a
     // retry that takes over a claim cannot race the start it took over.
@@ -152,6 +162,9 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.payer ? { payer: start.payer } : {}),
       ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}),
       ...(start.budget !== undefined ? { budget: start.budget } : {}),
+      ...(start.fence ? { fence: start.fence } : {}),
+      ...(start.id ? { id: start.id } : {}),
+      ...(start.request ? { request: start.request } : {}),
     });
   };
   // An overlap: skip flow and an A2A start need the read and the write

@@ -22,6 +22,7 @@ import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
+import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
 import { flowHasLiveRun } from "../../foldrun-core/src/store.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
@@ -67,7 +68,8 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst } from "./trigger-gate.ts";
+import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
 import { sweepGatesAndSlas } from "./watchdog.ts";
@@ -89,7 +91,8 @@ import { sweepWebhookDeliveries } from "./webhook-deliveries.ts";
 import { sweepSnapshots } from "./snapshots.ts";
 import { settingsEnv } from "./settings.ts";
 
-const TICK_MS = 30_000;
+// FOLDRUN_SCHEDULER_TICK_MS shortens it for an end-to-end test (FOL-686); never under 1 s.
+const TICK_MS = Math.max(1_000, Number(process.env.FOLDRUN_SCHEDULER_TICK_MS) || 30_000);
 
 // How often the same interval also closes out abandoned runs. Reconciliation
 // used to happen only when the server booted, which assumed the only way to
@@ -720,20 +723,52 @@ function leaseFile() {
 
 function holdsLease(now: number): boolean {
   const file = leaseFile();
+  let since: number | undefined;
   try {
     const current = JSON.parse(fs.readFileSync(file, "utf8")) as {
       owner: string;
       renewedAt: number;
+      since?: number;
     };
     if (current.owner !== OWNER && now - current.renewedAt < LEASE_STALE_MS) return false;
+    if (current.owner === OWNER && typeof current.since === "number") since = current.since;
   } catch {
     // no lease yet, or unreadable — claimable
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${OWNER}`;
-  fs.writeFileSync(tmp, JSON.stringify({ owner: OWNER, renewedAt: now }));
+  // `since`: when this owner took it — later for every new owner, so what an
+  // owner writes can be ordered after its predecessor's (FOL-686).
+  fs.writeFileSync(tmp, JSON.stringify({ owner: OWNER, renewedAt: now, since: since ?? now }));
   fs.renameSync(tmp, file);
   return true;
+}
+
+/** Without Redis: when this process's hold on the scheduler's file lease
+ *  runs out, or null if it does not hold it. Read only, no renewal — what a
+ *  held trigger connection's lease is on a single-node install, so a
+ *  scheduler that stalled past the lease and was replaced lets go of its
+ *  connections, at the lease's own end (FOL-686). */
+export function schedulerFileLeaseUntil(now = Date.now()): number | null {
+  try {
+    const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number };
+    const until = current.renewedAt + LEASE_STALE_MS;
+    return current.owner === OWNER && now < until ? until : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Without Redis: when this process took the scheduler's file lease, while
+ *  it still holds it, else null. Each new owner's is later than the last's:
+ *  a write stamped with it is ordered after its predecessor's (FOL-686). */
+export function schedulerFileLeaseEpoch(now = Date.now()): number | null {
+  try {
+    const current = JSON.parse(fs.readFileSync(leaseFile(), "utf8")) as { owner: string; renewedAt: number; since?: number };
+    return current.owner === OWNER && now < current.renewedAt + LEASE_STALE_MS ? (current.since ?? current.renewedAt) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Redis when the install has one — `SET NX PX` has no read-then-write
@@ -750,6 +785,19 @@ export async function releaseSchedulerLease(): Promise<void> {
 }
 
 let sweepingWebhooks = false;
+/** One reconcile of the held trigger connections at a time (FOL-686). */
+let reconcilingSockets = false;
+
+/** Every flow in the catalogue that asks for a held connection. */
+export function wantedSockets(tenants: string[], source: FlowSource = catalogueSource): WantedSocket[] {
+  const out: WantedSocket[] = [];
+  for (const tenant of tenants) {
+    for (const w of source(tenant)) {
+      for (const flow of w.flows) if (flow.trigger === "websocket" && flow.socket && flow.steps.length > 0) out.push({ tenant, workspace: w.workspace, flow });
+    }
+  }
+  return out;
+}
 /** The daily security rescan (rescan.ts): a pass every ten minutes at most,
  *  off the tick's path, one at a time. */
 let rescanning = false;
@@ -771,13 +819,28 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
  * account, so a scoped pass never leaves the next full tick a partial one.
  */
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
-  if (!(await holdsSchedulerLease(now.getTime()))) return [];
+  if (!(await holdsSchedulerLease(now.getTime()))) {
+    // trigger: websocket (FOL-686): the connections go with the scheduler.
+    // A pod that lost it lets them go, and their leases, for the new holder.
+    if (started) void closeAllSocketTriggers("this copy of the platform is not the scheduler any more").catch((err) => opsError("scheduler.socket_close_failed", err));
+    return [];
+  }
   const scoped = opts.tenant !== undefined;
   const state = await loadScheduleState();
   const before = structuredClone(state);
   // The tenant list is a directory read; the flows come from the catalogue,
   // rebuilt in full every RESCAN_MS and patched per dirty workspace between.
   const allTenants = await refreshCatalogue(now.getTime(), listTenants());
+  // trigger: websocket (FOL-686): the held connections follow the catalogue
+  // — opened, replaced when a flow or a secret changed, closed when a flow
+  // went — off the tick's path, one pass at a time. Only from the running
+  // loop: a test calling tick() opens nothing.
+  if (!scoped && started && !reconcilingSockets) {
+    reconcilingSockets = true;
+    void reconcileSocketTriggers(wantedSockets(allTenants))
+      .catch((err) => opsError("scheduler.socket_reconcile_failed", err))
+      .finally(() => { reconcilingSockets = false; });
+  }
   const tenants = scoped ? allTenants.filter((t) => t === opts.tenant) : allTenants;
   // Runs other worker pods are driving, so the reconcile inside leaves them
   // alone. Asked only when there is a database to ask — on the file queue
@@ -859,8 +922,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   }
   // The rest is the install's — every account's bursts, and the chores.
   if (scoped) return due;
-  // Bursts whose quiet window has passed. Taken from the state as they are
-  // read, so a failure here loses a run rather than repeating it forever.
+  // Bursts whose quiet window has passed. Each is started under its own
+  // request id and taken only once its run is made (fireBurst): a failure
+  // here leaves it for the next tick, never a second run (FOL-686, Codex r10).
   for (const b of await dueDebounced(now.getTime())) {
     const flow = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
     const stamp = (outcome: TriggerOutcome, detail: string) =>
@@ -870,18 +934,35 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
       stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }
     try {
-      const body = b.count > 1 ? `${b.body}\n\n(${b.count} events collapsed by debounce: ${flow.debounce}s)` : b.body;
       // FOL-595: unattributed — a burst merges events from any number of
-      // causes, so it is nobody's to pay for (trigger-gate.ts).
-      await enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, b.tag, body), flow.name, flow.model, ["debounced"]);
-      stamp("started", b.count > 1 ? `${b.count} events collapsed by debounce:` : "");
-      opsLog("info", "scheduler.queued", { tenant: b.tenant, workspace: b.workspace, flow: b.flow, kind: "debounced", count: b.count });
+      // causes, so it is nobody's to pay for (trigger-gate.ts). Made from the
+      // burst as taken, which may hold events folded in after this read.
+      let count = b.count;
+      const fired = await fireBurst(b, (id, request, burst) => {
+        count = burst.count;
+        const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
+        // overlap: skip is held here too, under the flow's admission lock, as
+        // every other start of it is (Codex r13): a refusal drops the burst.
+        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request });
+        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request });
+      }, now.getTime());
+      if (fired !== "made") continue; // made on an earlier tick (said then), another's, or ask again
+      stamp("started", count > 1 ? `${count} events collapsed by debounce:` : "");
+      opsLog("info", "scheduler.queued", { tenant: b.tenant, workspace: b.workspace, flow: b.flow, kind: "debounced", count });
     } catch (err) {
       stamp(failedOutcome(refusalCode(err)), err instanceof Error ? err.message : String(err));
       opsError("scheduler.debounced_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+      // A refusal (a status: no funds, a paused project) is final for the
+      // burst, as it was; anything else (a store that did not answer, the
+      // account's waiting line full) is tried again on the next tick.
+      const status = (err as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status < 500 && status !== 429 && refusalCode(err) !== "waiting_cap") {
+        await dropBurst(b, (err as { burst?: import("./flow-state.ts").Pending }).burst).catch((e) => opsError("scheduler.debounced_drop_failed", e, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      }
     }
   }
   // The chores, on the reconcile's cadence and under the HOUSEKEEPING
@@ -1028,6 +1109,9 @@ export function startScheduler() {
       .catch((err) => opsError("scheduler.tick_failed", err))
       .finally(() => { ticking = false; });
   }, TICK_MS).unref?.();
+  // A clean stop puts each held connection's last open time on the ledger
+  // and hands its lease back, so the next scheduler opens it at once.
+  process.once("SIGTERM", () => void closeAllSocketTriggers("the platform is shutting down", { forGood: true }).catch(() => {}));
   console.log("[scheduler] started (30s tick)");
 }
 

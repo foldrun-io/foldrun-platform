@@ -121,7 +121,23 @@ export interface Pending {
   tag: string;
   /** How many events collapsed into this one. */
   count: number;
+  /** This burst's own id, given when its first event is folded in: the run
+   *  it becomes is started under it (request `brst.<id>`), so a tick that
+   *  stopped part way starts it again at most once (FOL-686, Codex r10). */
+  id?: string;
+  /** A burst taken to be started, exactly as it was taken (FOL-686, Codex
+   *  r11): its run is made from this and from nothing else, under its id, so
+   *  a tick that stopped after making it credits only these events. Events
+   *  that arrive meanwhile start the next burst beside it. While only this is
+   *  stored, the other fields are absent. */
+  firing?: Pending;
 }
+
+/** A stored burst that is gathering events (not only one being started). */
+export const liveBurst = (p: Pending | null | undefined): p is Pending => typeof p?.count === "number" && p.count > 0;
+
+/** A new burst's id. */
+export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 
 /** The gates' memory of one flow. `undefined` fields are "nothing recorded". */
 export interface FlowCursor {
@@ -332,4 +348,176 @@ export async function importFlowStateFiles(): Promise<number> {
 export async function deleteFlowState(tenant: string): Promise<number> {
   if (!databaseEnabled()) return 0;
   return (await ormRequired().delete(flowState).where(eq(flowState.tenant, tenant)).returning({ flow: flowState.flow })).length;
+}
+
+/**
+ * Fold one event into a flow's burst, in one atomic step (FOL-686, Codex r9):
+ * the count goes up from what is stored now, not from a read taken earlier,
+ * so two events at once are both counted. A burst being started (`firing`)
+ * is carried as it is.
+ */
+export async function mergeBurst(
+  tenant: string,
+  workspace: string,
+  flow: string,
+  next: { firesAt: number; body: string; tag: string },
+): Promise<{ pending: Pending }> {
+  if (!databaseEnabled()) {
+    // One process, synchronous: nothing else runs between the read and the write.
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    const prev = f.pending?.[k];
+    const live = liveBurst(prev) ? prev : undefined;
+    const pending: Pending = {
+      firesAt: next.firesAt,
+      body: next.body,
+      tag: next.tag,
+      count: (live?.count ?? 0) + 1,
+      id: live?.id ?? newBurstId(),
+      ...(prev?.firing ? { firing: prev.firing } : {}),
+    };
+    f.pending ??= {};
+    f.pending[k] = pending;
+    writeTriggerFile(f);
+    return { pending };
+  }
+  const id = newBurstId();
+  const r = await ormRequired().execute<{ pending: Pending }>(sql`
+    INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
+    VALUES (${tenant}, ${workspace}, ${flow},
+      jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
+      now())
+    ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
+      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+          'id', COALESCE(flow_state.pending->>'id', ${id}::text),
+          'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1)
+        || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing')),
+      updated_at = now()
+    RETURNING pending`);
+  return { pending: r.rows[0].pending };
+}
+
+/**
+ * Take a due burst to be started: the burst as stored NOW (every event folded
+ * in so far, not only those the tick read) moves to `firing` under an id of
+ * its own, and the flow gathers its next burst afresh.
+ * Answers what was taken, or null when it is not stored any more, or another
+ * is still being started. The run is made from the answer alone.
+ */
+export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now()): Promise<Pending | null> {
+  // Still due as stored now: an event folded in since the tick read it moved
+  // its deadline, and it waits for that (Codex r12).
+  const same = (cur: Pending | null | undefined): cur is Pending =>
+    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
+  // (A burst being started is let go before the next is taken: one at a time.)
+  const seal = (cur: Pending): { firing: Pending } => {
+    const { firing: _f, ...taken } = cur;
+    // A fresh id: a run is only ever made under a taken burst's id, never a
+    // gathering one's, so nothing made before the take can be credited with
+    // events it did not hold.
+    return { firing: { ...taken, id: newBurstId() } };
+  };
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    const cur = f.pending?.[k];
+    if (!same(cur)) return null;
+    f.pending![k] = seal(cur) as Pending;
+    writeTriggerFile(f);
+    return f.pending![k].firing!;
+  }
+  return ormRequired().transaction(async (t) => {
+    const r = await t.execute<{ pending: Pending | null }>(sql`
+      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const cur = r.rows[0]?.pending ?? null;
+    if (!same(cur)) return null;
+    const next = seal(cur);
+    await t.execute(sql`
+      UPDATE flow_state SET pending = ${JSON.stringify(next)}::jsonb, updated_at = now()
+      WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
+    return next.firing;
+  });
+}
+
+/**
+ * Let go of a burst: the one being started (`firing`, matched by id) once its
+ * run is made or it was refused, or a gathering one (matched by id, or as
+ * read when written before ids) whose flow is gone. What else is stored is
+ * kept. False when it was not there.
+ */
+export async function takeBurst(tenant: string, workspace: string, flow: string, expected: Pending, _now?: number): Promise<boolean> {
+  const drop = (cur: Pending | null | undefined): Pending | null | false => {
+    if (!cur) return false;
+    if (cur.firing && expected.id && cur.firing.id === expected.id) {
+      const { firing: _f, ...rest } = cur;
+      return liveBurst(rest) ? rest : null;
+    }
+    if (liveBurst(cur) && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected))) {
+      return cur.firing ? ({ firing: cur.firing } as Pending) : null;
+    }
+    return false;
+  };
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    const next = drop(f.pending?.[k]);
+    if (next === false) return false;
+    if (next) f.pending![k] = next;
+    else delete f.pending![k];
+    writeTriggerFile(f);
+    return true;
+  }
+  return ormRequired().transaction(async (t) => {
+    const r = await t.execute<{ pending: Pending | null }>(sql`
+      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const next = drop(r.rows[0]?.pending ?? null);
+    if (next === false) return false;
+    await t.execute(sql`
+      UPDATE flow_state SET pending = ${next ? JSON.stringify(next) : null}::jsonb, updated_at = now()
+      WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
+    return true;
+  });
+}
+
+/** Put back the throttle's floor a failed start moved, only if it is still
+ *  the one that start wrote: a newer start's floor is never undone (Codex r11). */
+export async function restoreLastRun(tenant: string, workspace: string, flow: string, wrote: number, prev: number | null): Promise<void> {
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    if (f.lastRun?.[k] !== wrote) return;
+    if (prev) f.lastRun[k] = prev;
+    else delete f.lastRun[k];
+    writeTriggerFile(f);
+    return;
+  }
+  await ormRequired().execute(sql`
+    UPDATE flow_state SET last_run_at = ${prev ? new Date(prev) : null}, updated_at = now()
+    WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} AND last_run_at = ${new Date(wrote)}`);
+}
+
+/** Set only these of a flow's gate fields (null clears one), leaving its
+ *  burst as stored: a write of the whole cursor from an earlier read would
+ *  put back a burst as it was before an event folded in (FOL-686, Codex r9). */
+export async function patchCursor(tenant: string, workspace: string, flow: string, p: { lastRunAt?: number | null; quarantinedAt?: number | null }): Promise<void> {
+  if (!databaseEnabled()) {
+    const f = readTriggerFile();
+    const k = keyOf(tenant, workspace, flow);
+    if (p.lastRunAt !== undefined) {
+      f.lastRun ??= {};
+      if (p.lastRunAt) f.lastRun[k] = p.lastRunAt;
+      else delete f.lastRun[k];
+    }
+    if (p.quarantinedAt !== undefined) {
+      f.quarantined ??= {};
+      if (p.quarantinedAt) f.quarantined[k] = p.quarantinedAt;
+      else delete f.quarantined[k];
+    }
+    writeTriggerFile(f);
+    return;
+  }
+  const patch: Patch = {};
+  if (p.lastRunAt !== undefined) patch.lastRunAt = p.lastRunAt ? new Date(p.lastRunAt) : null;
+  if (p.quarantinedAt !== undefined) patch.quarantinedAt = p.quarantinedAt ? new Date(p.quarantinedAt) : null;
+  if (Object.keys(patch).length) await upsertFlowRow({ tenant, workspace, flow }, patch);
 }
