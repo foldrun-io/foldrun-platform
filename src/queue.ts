@@ -1062,6 +1062,8 @@ export async function rerunFrom(
     if (i < idx || (s.subagentOf && s.delegation && carriedJobs.has(s.delegation))) {
       steps.push({
         ...s,
+        // Its events are replaced below: an empty choice recorded only as an event (before pickedNone) moves onto the record.
+        ...(s.delegated && !s.pickedNone && s.events?.some((e) => e.text?.startsWith("delegate: chose nobody")) ? { pickedNone: true } : {}),
         carriedFrom: runId,
         // Its bytes are the source run's; any it moves again here, its own.
         traffic: null,

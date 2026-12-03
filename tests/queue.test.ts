@@ -1225,4 +1225,13 @@ test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps
     writeRun("acme", "desk", carriedNone);
     const r4 = await rerunFrom("acme", "desk", "run-pk-c", { step: 3 });
     assert.equal(r4.steps[2]!.delegated, undefined);
+    // Two reruns from a run before pickedNone: carried with its event, then re-run from the chooser.
+    const legacy = { ...source, id: "run-pk-l", steps: [{ ...source.steps[0], events: [{ t: "x", type: "info", text: "delegate: chose nobody (could have called on a, b)" }] }, { ...source.steps[2], group: 2 }] } as unknown as RunRecord;
+    const legacySteps = legacy.steps.map((st) => { const { pickOf: _p, ...rest } = st as unknown as Record<string, unknown>; return rest; });
+    writeRun("acme", "desk", { ...legacy, steps: legacySteps } as unknown as RunRecord);
+    const b = await rerunFrom("acme", "desk", "run-pk-l", { step: 2 });
+    assert.equal(b.steps[0]!.pickedNone, true, "carrying moves the empty choice onto the record");
+    writeRun("acme", "desk", { ...b, status: "completed", steps: b.steps.map((st) => ({ ...st, status: "completed" })) } as unknown as RunRecord);
+    const c = await rerunFrom("acme", "desk", b.id, { step: 1 });
+    assert.equal(c.steps[0]!.delegated, undefined);
   }));
