@@ -79,7 +79,7 @@ export function microDb(n: number): number {
   const [ip, fp = ""] = s.split(".");
   const f7 = (fp + "0000000").slice(0, 7);
   let units = BigInt(ip + f7.slice(0, 6));
-  if (Number(f7[6]) >= 5) units += 1n;
+  if (Number(f7[6]) >= 5) units += BigInt(1);
   const r = Number(units) / 1e6;
   return n < 0 && r !== 0 ? -r : r;
 }
