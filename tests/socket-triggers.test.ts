@@ -27,6 +27,7 @@ import {
   reconcileSocketTriggers,
   setSocketDepsForTest,
   socketSecrets,
+  sseFilterPayload,
   type SocketDeps,
   type SocketMessage,
   type SocketState,
@@ -91,14 +92,16 @@ async function wsServer(): Promise<{ url: string; peers: Peer[]; server: http.Se
 
 // ---- the holder's seams
 
-interface Fake { delivered: SocketMessage[]; states: Map<string, SocketState | null>; history: SocketState[]; meters: { secs: number; from: string; id: string }[]; leases: Set<string>; lease: boolean }
+interface Fake { delivered: SocketMessage[]; states: Map<string, SocketState | null>; history: SocketState[]; meters: { secs: number; from: string; id: string; perHour?: number }[]; leases: Set<string>; lease: boolean; cursors: Map<string, { stream: string; id: string }> }
 
 function fake(over: Partial<SocketDeps> = {}): Fake {
-  const f: Fake = { delivered: [], states: new Map(), history: [], meters: [], leases: new Set(), lease: true };
+  const f: Fake = { delivered: [], states: new Map(), history: [], meters: [], leases: new Set(), lease: true, cursors: new Map() };
   setSocketDepsForTest({
     price: () => 0.01,
     funds: async () => null,
-    meter: async (_t, s) => void f.meters.push({ secs: s.secs, from: s.from, id: s.id }),
+    meter: async (_t, s) => void f.meters.push({ secs: s.secs, from: s.from, id: s.id, ...(s.perHour !== undefined ? { perHour: s.perHour } : {}) }),
+    readCursor: async (_t, w, flow) => f.cursors.get(`${w}/${flow}`) ?? null,
+    writeCursor: async (_t, w, flow, c) => void (c ? f.cursors.set(`${w}/${flow}`, c) : f.cursors.delete(`${w}/${flow}`)),
     takeLease: async (k) => (f.lease ? (f.leases.add(k), true) : false),
     releaseLease: async (k) => void f.leases.delete(k),
     deliver: async (_t, _w, _f, msg) => (f.delivered.push(msg), "started"),
@@ -394,4 +397,173 @@ test("the scheduler wants a connection only for a websocket flow with steps", ()
   const empty = parseFlow("e.md", "---\nname: e\ntrigger: websocket\nurl: wss://x.example/\n---\n");
   const got = wantedSockets(["acme"], () => [{ workspace: "desk", flows: [ws, hook, empty] }]);
   assert.deepEqual(got.map((w) => w.flow.name), ["feed"]);
+});
+
+// ---- Codex round 1 (FOL-686): ownership, cancellation, ordering, billing
+
+test("the lease is renewed on a timer of its own: lost between ticks, the connection closes without a reconcile", async () => {
+  const srv = await wsServer();
+  const f = fake({ leaseMs: 150 });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    f.lease = false; // another copy took it; no scheduler tick comes
+    await until("closed by the renewal", () => heldSocketTriggers().length === 0, 2_000);
+    await until("the far end sees it close", () => srv.peers[0]!.sock.destroyed || srv.peers[0]!.sock.readableEnded, 2_000);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("letting go of everything stops a reconcile in flight: it opens nothing after", async () => {
+  const srv = await wsServer();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  fake({ funds: async () => (await gate, null) });
+  try {
+    const run = reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await new Promise((r) => setTimeout(r, 30));
+    await closeAllSocketTriggers("not the scheduler any more");
+    release();
+    await run;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(heldSocketTriggers().length, 0);
+    assert.equal(srv.peers.length, 0, "no connection was opened after ownership went");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("undeployed while still opening: the attempt is cancelled and no state comes back", async () => {
+  // A far end that accepts TCP and never answers the handshake.
+  const hang = net.createServer((sock) => sock.on("error", () => {}));
+  await new Promise<void>((r) => hang.listen(0, "127.0.0.1", () => r()));
+  const url = `ws://127.0.0.1:${(hang.address() as net.AddressInfo).port}/`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${url}`))]);
+    await until("connecting", () => stateOf(f)?.state === "connecting");
+    await reconcileSocketTriggers([]);
+    assert.equal(stateOf(f), null);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(stateOf(f), null, "a late callback did not write the removed flow back");
+  } finally {
+    hang.close();
+  }
+});
+
+test("a refused flow that is then removed loses its state", async () => {
+  const f = fake({ price: () => null });
+  await reconcileSocketTriggers([want(flowOf("trigger: websocket\nurl: wss://x.example/"))]);
+  assert.equal(stateOf(f)?.reason, "not-priced");
+  await reconcileSocketTriggers([]);
+  assert.equal(stateOf(f), null);
+});
+
+test("messages become runs one at a time per flow, and the waiting line is bounded", async () => {
+  const srv = await wsServer();
+  let live = 0;
+  let most = 0;
+  let calls = 0;
+  const f = fake({
+    limits: { ...SOCKET_TRIGGER_LIMITS, backoffFirstMs: 30, backoffMaxMs: 120, stableAfterMs: 50, openTimeoutMs: 2_000, pendingDeliveries: 3, startsPerMinute: 100 },
+    deliver: async () => {
+      calls++;
+      live++;
+      most = Math.max(most, live);
+      await new Promise((r) => setTimeout(r, 40));
+      live--;
+      return "started";
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    for (let i = 0; i < 8; i++) srv.peers[0]!.sock.write(textFrame(`{"n":${i}}`));
+    await until("the line drained", () => calls >= 4 && live === 0, 3_000);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(most, 1, "never two deliveries of one flow at once");
+    assert.ok(calls <= 4, `at most the one in hand and 3 waiting were taken (${calls})`);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a failed ledger write is tried again from the same start; a price change splits the slice", async () => {
+  const srv = await wsServer();
+  let fail = true;
+  let price = 0.01;
+  const f = fake({ price: () => price, meterSliceMs: 50 });
+  setSocketDepsForTest({
+    price: () => price,
+    funds: async () => null,
+    takeLease: async () => true,
+    releaseLease: async () => {},
+    deliver: async () => "started",
+    writeState: async (_t, w, flow, st) => void f.states.set(`${w}/${flow}`, st),
+    readCursor: async () => null,
+    writeCursor: async () => {},
+    meterSliceMs: 50,
+    limits: { ...SOCKET_TRIGGER_LIMITS, backoffFirstMs: 30, backoffMaxMs: 120, stableAfterMs: 50, openTimeoutMs: 2_000 },
+    meter: async (_t, sl) => {
+      if (fail) throw new Error("ledger away");
+      f.meters.push({ secs: sl.secs, from: sl.from, id: sl.id, ...(sl.perHour !== undefined ? { perHour: sl.perHour } : {}) });
+    },
+  });
+  const flow = want(flowOf(`trigger: websocket\nurl: ${srv.url}`));
+  try {
+    await reconcileSocketTriggers([flow]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    await new Promise((r) => setTimeout(r, 80));
+    await reconcileSocketTriggers([flow]); // slice due, ledger fails
+    fail = false;
+    await new Promise((r) => setTimeout(r, 80));
+    await reconcileSocketTriggers([flow]); // tried again, whole
+    assert.equal(f.meters.length, 1);
+    const first = f.meters[0]!;
+    assert.ok(first.secs >= 0.14, `the failed slice was not lost (${first.secs}s)`);
+    assert.equal(first.perHour, 0.01);
+    price = 0.02;
+    await reconcileSocketTriggers([flow]);
+    assert.equal(f.meters.at(-1)!.perHour, 0.01, "time held at the old price is put on the ledger at it");
+    await new Promise((r) => setTimeout(r, 20));
+    await closeAllSocketTriggers("done");
+    assert.equal(f.meters.at(-1)!.perHour, 0.02);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the first wait; the cursor survives a new holder", async () => {
+  let n = 0;
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    n++;
+    if (n === 1) res.end('retry: 0\nid: 7\nevent: trade\ndata: {"sym":"ABC"}\n\n');
+    else res.write(`id: ${7 + n}\nevent: trade\ndata: {"sym":"ABC"}\n\n`);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake({ limits: { ...SOCKET_TRIGGER_LIMITS, backoffFirstMs: 200, backoffMaxMs: 400, stableAfterMs: 50, openTimeoutMs: 2_000 } });
+  try {
+    assert.deepEqual(sseFilterPayload({ text: '{"sym":"ABC"}', id: "7", event: "trade", sse: true }), { event: "trade", id: "7", data: { sym: "ABC" } });
+    assert.deepEqual(sseFilterPayload({ text: "plain", sse: true }), { event: "message", data: "plain" });
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("reconnecting", () => f.history.some((h) => h.state === "reconnecting"));
+    const r = f.history.find((h) => h.state === "reconnecting")!;
+    const wait = new Date(r.nextTryAt!).getTime() - new Date(r.updatedAt).getTime();
+    assert.ok(wait >= 95, `retry: 0 did not make it spin (${wait} ms)`);
+    await until("second event", () => f.delivered.length === 2, 3_000);
+    assert.equal(f.cursors.get("desk/feed")?.id, "9");
+    // A new holder for the same stream (a header changed) resumes from the cursor.
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: two}`))]);
+    await until("the third ask", () => asks.length >= 3, 3_000);
+    assert.equal(asks.at(-1)!["last-event-id"], "9");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
 });

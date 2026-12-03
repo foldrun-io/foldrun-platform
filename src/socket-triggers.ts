@@ -37,7 +37,7 @@ import { SOCKET_TRIGGER_LIMITS, socketTriggerProblems, shownSocketUrl, type Sock
 import { getSecret, secretSites, materializeSecrets, isRecipeValue } from "../../foldrun-core/src/secrets.ts";
 import { siteCovers } from "../../foldrun-core/src/network.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { flowHasLiveRun, type FlowInfo } from "../../foldrun-core/src/store.ts";
+import { flowHasLiveRun, listFlows, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { recordTriggerEvent, refusalCode, failedOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { webhookFilterPayload } from "../../foldrun-core/src/trigger-filter.ts";
 import { withTask, deliveryKey } from "../../foldrun-core/src/triggers.ts";
@@ -116,6 +116,50 @@ async function writeState(tenant: string, workspace: string, flow: string, s: So
   }
 }
 
+const CURSOR_KEY = (tenant: string) => `socket-trigger:cursor:${tenant}`;
+const cursorFile = (tenant: string) => path.join(dataRoot(), "socket-triggers", `${encodeURIComponent(tenant)}.cursor.json`);
+
+async function readCursor(tenant: string, workspace: string, flow: string): Promise<{ stream: string; id: string } | null> {
+  const field = stateField(workspace, flow);
+  try {
+    const c = cacheEnabled() ? cache() : null;
+    const raw = c ? await c.hget(CURSOR_KEY(tenant), field) : (JSON.parse(fs.readFileSync(cursorFile(tenant), "utf8")) as Record<string, unknown>)[field];
+    const v = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return v && typeof v.stream === "string" && typeof v.id === "string" ? { stream: v.stream, id: v.id } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCursor(tenant: string, workspace: string, flow: string, cur: { stream: string; id: string } | null): Promise<void> {
+  const field = stateField(workspace, flow);
+  try {
+    const c = cacheEnabled() ? cache() : null;
+    if (c) {
+      if (cur) {
+        await c.hset(CURSOR_KEY(tenant), field, JSON.stringify(cur));
+        await c.pexpire(CURSOR_KEY(tenant), 7 * 24 * 3600_000);
+      } else await c.hdel(CURSOR_KEY(tenant), field);
+      return;
+    }
+    const file = cursorFile(tenant);
+    let all: Record<string, unknown> = {};
+    try {
+      all = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      // none yet
+    }
+    if (cur) all[field] = cur;
+    else delete all[field];
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(all));
+    fs.renameSync(tmp, file);
+  } catch {
+    // best effort: a lost cursor resumes from the stream's start
+  }
+}
+
 /** Each `trigger: websocket` flow's connection in a project, as its holder
  *  last wrote it. A state the holder has not refreshed within
  *  SOCKET_STATE_STALE_MS is shown as `stale: true`. */
@@ -135,9 +179,18 @@ export async function readSocketStates(tenant: string, workspace: string, now = 
       return [];
     }
   }
+  // Only flows that still ask for a connection: a state left behind (a flow
+  // refused, then removed, before any holder cleaned it up) is not shown.
+  let live: Set<string> | null = null;
+  try {
+    live = new Set(listFlows(tenant, workspace).filter((f) => f.trigger === "websocket").map((f) => f.name));
+  } catch {
+    live = null;
+  }
   const out: (SocketState & { stale?: true })[] = [];
   for (const [field, v] of Object.entries(raw)) {
     if (!field.startsWith(`${workspace}\t`)) continue;
+    if (live && !live.has(field.slice(workspace.length + 1))) continue;
     let s: SocketState;
     try {
       s = typeof v === "string" ? JSON.parse(v) : v;
@@ -159,6 +212,8 @@ export interface SocketMessage {
   id?: string;
   /** An SSE event's type, when it had one. */
   event?: string;
+  /** From an event stream: filter: sees {event, id, data}. */
+  sse?: boolean;
 }
 
 /** One open connection, whatever its protocol. */
@@ -186,6 +241,14 @@ export interface SocketDeps {
   fetch: (url: string, init: RequestInit, opts: { bound: boolean }) => Promise<Response>;
   /** Persist the state the pages read. */
   writeState(tenant: string, workspace: string, flow: string, s: SocketState | null): Promise<void>;
+  /** An event stream's resume point, kept apart from the state the pages
+   *  show, so a new holder (a handover, a rotation) resumes where the last
+   *  one stopped — for the same stream only. */
+  readCursor(tenant: string, workspace: string, flow: string): Promise<{ stream: string; id: string } | null>;
+  writeCursor(tenant: string, workspace: string, flow: string, c: { stream: string; id: string } | null): Promise<void>;
+  /** How long a flow's lease lasts; it is renewed every third of that, on a
+   *  timer of its own (not the scheduler's tick, which can run long). */
+  leaseMs: number;
   /** Timings, shortened by tests. */
   limits: typeof SOCKET_TRIGGER_LIMITS;
   /** How often an open connection's time is put on the ledger. */
@@ -215,12 +278,15 @@ const realDeps: SocketDeps = {
     if (entry) await billing().afterCharge(tenant, entry).catch(() => {});
   },
   // Without Redis there is one scheduler (its file lease), so one holder.
-  takeLease: async (key) => (cacheEnabled() ? (await takeLease(key, OWNER, LEASE_MS)).held : true),
+  takeLease: async (key) => (cacheEnabled() ? (await takeLease(key, OWNER, deps.leaseMs)).held : true),
   releaseLease: async (key) => (cacheEnabled() ? releaseLease(key, OWNER) : undefined),
   deliver: (tenant, workspace, flow, msg, conn) => deliverSocketMessage(tenant, workspace, flow, msg, conn),
   connect: (url, opts) => connectPublic(url, opts),
   fetch: (url, init, opts) => fetchPublic(url, init, { maxBytes: Infinity, bound: opts.bound }),
   writeState,
+  readCursor,
+  writeCursor,
+  leaseMs: LEASE_MS,
   limits: SOCKET_TRIGGER_LIMITS,
   meterSliceMs: 15 * 60_000,
 };
@@ -254,7 +320,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     deliveryKey: key,
     body: msg.text,
     tag: SOCKET_TAG,
-    ...(flow.filter != null ? { fields: webhookFilterPayload(msg.text) } : {}),
+    ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
   });
   if (!gate.admit) return "dropped";
   try {
@@ -265,6 +331,18 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     return "dropped";
   }
   return "started";
+}
+
+/** What filter: sees of an SSE event: {event, id, data}, data read as JSON
+ *  when it is JSON. */
+export function sseFilterPayload(msg: SocketMessage): Record<string, unknown> {
+  let data: unknown = msg.text;
+  try {
+    data = JSON.parse(msg.text);
+  } catch {
+    // plain text stays text
+  }
+  return { event: msg.event ?? "message", ...(msg.id !== undefined ? { id: msg.id } : {}), data };
 }
 
 // ---------------------------------------------------------- event streams
@@ -408,7 +486,9 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
   try {
     live = await materializeSecrets(stored, { tenant, workspace });
   } catch (err) {
-    return { refuse: err instanceof Error ? err.message : String(err) };
+    // A token refresh's own error text can carry what it was sent: only its
+    // class goes on the page and in the log.
+    return { refuse: `${spec.secrets.join(", ")}: could not be made live (${err instanceof Error ? err.name : "error"}) — check the secret in the vault` };
   }
   for (const [name, v] of Object.entries(live)) {
     if (isRecipeValue(v)) return { refuse: `${name} is a file, SSH, API or certificate secret — a socket trigger fills a value or a token only` };
@@ -459,6 +539,13 @@ function specPrint(spec: SocketTriggerSpec, secretsPrint: string): string {
   return crypto.createHash("sha256").update(JSON.stringify([spec, secretsPrint])).digest("hex");
 }
 
+/** Which stream an SSE cursor belongs to: the address and its query as
+ *  written (secrets as their names), so a rotation keeps the cursor and a
+ *  new destination drops it. */
+function streamOf(spec: SocketTriggerSpec): string {
+  return crypto.createHash("sha256").update(JSON.stringify([spec.url, spec.query])).digest("hex").slice(0, 32);
+}
+
 class Held {
   readonly tenant: string;
   readonly workspace: string;
@@ -469,18 +556,31 @@ class Held {
   private values: Record<string, string>;
   private mask: (t: string) => string;
   private opened: Opened | null = null;
+  /** The attempt in progress, cancelled at once by stop(). */
+  private opening: AbortController | null = null;
   private stopped = false;
   private attempt = 0;
+  private opens = 0;
   private timer: NodeJS.Timeout | undefined;
   private connId = "";
   private connectedAt = 0;
   private meteredFrom = 0;
-  private window = { at: 0, messages: 0, starts: 0 };
+  /** The console's price when the current slice began (undefined: an
+   *  install that bills nothing). */
+  private perHour: number | undefined;
+  /** Rate windows outlive a reconnect: a flapping stream does not earn a
+   *  fresh allowance each time it opens. */
+  private window = { at: Date.now(), messages: 0, starts: 0 };
+  private pending: { msg: SocketMessage; window: { starts: number } }[] = [];
+  private draining = false;
   private lastEventId: string | undefined;
   private retryMs: number | undefined;
+  /** Past this the lease may be someone else's: nothing more is delivered
+   *  or reopened until a renewal says it is still ours. */
+  leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string) {
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined) {
     this.tenant = tenant;
     this.workspace = workspace;
     this.flow = flow;
@@ -488,11 +588,21 @@ class Held {
     this.values = values;
     this.mask = masker(values);
     this.print = print;
+    this.perHour = perHour;
+    this.lastEventId = cursor;
     this.key = keyOfFlow(tenant, workspace, flow.name);
+    this.leaseUntil = Date.now() + deps.leaseMs;
     this.state = { flow: flow.name, protocol: this.spec.protocol, url: shownSocketUrl(this.spec), state: "connecting", since: new Date().toISOString(), updatedAt: new Date().toISOString() };
   }
 
-  private set(patch: Partial<SocketState>): void {
+  private leaseOk(): boolean {
+    return Date.now() < this.leaseUntil;
+  }
+
+  private set(patch: Partial<SocketState>, final = false): void {
+    // A stopped holder writes nothing but its last word: a late callback from
+    // an attempt that was cancelled must not bring back a removed flow's state.
+    if (this.stopped && !final) return;
     const now = new Date().toISOString();
     const moved = patch.state && patch.state !== this.state.state;
     this.state = { ...this.state, ...patch, ...(moved ? { since: now } : {}), updatedAt: now };
@@ -516,29 +626,46 @@ class Held {
 
   private async open(): Promise<void> {
     if (this.stopped) return;
+    if (!this.leaseOk()) return; // the renewal decides; it stops us if the lease went
     this.connId = crypto.randomBytes(6).toString("hex");
-    this.window = { at: Date.now(), messages: 0, starts: 0 };
     this.set({ state: "connecting", messages: 0, started: 0 });
+    const attempt = new AbortController();
+    this.opening = attempt;
     try {
-      this.opened = this.spec.protocol === "sse" ? await this.openSse() : await this.openWs();
+      // A token (OAuth) is made live again for each open after the first, so
+      // a reconnect never offers one that expired.
+      if (this.opens++ > 0 && this.spec.secrets.length) {
+        const fresh = await socketSecrets(this.tenant, this.workspace, this.spec);
+        if ("refuse" in fresh) throw new Error(fresh.refuse);
+        this.values = fresh.values;
+        this.mask = masker(fresh.values);
+      }
+      if (attempt.signal.aborted) return;
+      const opened = this.spec.protocol === "sse" ? await this.openSse(attempt) : await this.openWs(attempt);
+      if (attempt.signal.aborted || this.stopped) {
+        opened.close();
+        return;
+      }
+      this.opened = opened;
+      this.connected();
     } catch (err) {
+      if (attempt.signal.aborted || this.stopped) return;
       this.failed(err);
       return this.retry();
-    }
-    if (this.stopped) {
-      this.opened.close();
-      return;
+    } finally {
+      if (this.opening === attempt) this.opening = null;
     }
   }
 
   private connected(): void {
+    if (this.stopped) return;
     this.connectedAt = Date.now();
     this.meteredFrom = this.connectedAt;
     this.set({ state: "connected" });
     opsLog("info", "socket_trigger.connected", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, kind: this.spec.protocol });
   }
 
-  private async openWs(): Promise<Opened> {
+  private async openWs(attempt: AbortController): Promise<Opened> {
     const url = addressOf(this.spec, this.values);
     const headers = Object.fromEntries(Object.entries(this.spec.headers).map(([k, v]) => [k, fill(v, this.values)]));
     const bound = this.spec.secrets.length > 0;
@@ -550,11 +677,21 @@ class Held {
       maxMessageBytes: deps.limits.maxMessageBytes,
       mask: this.mask,
       socket: () => deps.connect(url, { timeoutMs: deps.limits.openTimeoutMs, bound }),
-      cancelled: () => this.stopped,
+      cancelled: () => this.stopped || attempt.signal.aborted,
     });
+    const shut = () => ws.close(1000, "trigger closed");
+    attempt.signal.addEventListener("abort", shut, { once: true });
     ws.unref();
-    ws.on("message", (data: Buffer, binary: boolean) => this.onMessage({ text: binary ? data.toString("base64") : data.toString("utf8") }));
-    ws.on("close", (info: CloseInfo) => this.ended(`closed ${info.code}${info.reason ? ` ${info.reason}` : ""} (${info.by})`));
+    ws.on("message", (data: Buffer, binary: boolean) => {
+      if (attempt.signal.aborted) return;
+      // The client already held the wire message to maxMessageBytes; a binary
+      // one is handed on as base64, which is longer, and is not cut again.
+      this.onMessage({ text: binary ? data.toString("base64") : data.toString("utf8") }, data.length);
+    });
+    ws.on("close", (info: CloseInfo) => {
+      if (attempt.signal.aborted && this.opened === null) return;
+      this.ended(`closed ${info.code}${info.reason ? ` ${info.reason}` : ""} (${info.by})`);
+    });
     for (const m of this.spec.send) {
       try {
         await ws.send(fill(m, this.values));
@@ -563,38 +700,39 @@ class Held {
         throw err;
       }
     }
-    this.connected();
-    return { close: () => ws.close(1000, "trigger closed") };
+    return { close: () => { attempt.abort(); shut(); } };
   }
 
-  private async openSse(): Promise<Opened> {
+  private async openSse(attempt: AbortController): Promise<Opened> {
     const url = addressOf(this.spec, this.values);
     const headers: Record<string, string> = Object.fromEntries(Object.entries(this.spec.headers).map(([k, v]) => [k, fill(v, this.values)]));
     headers.accept = "text/event-stream";
     headers["cache-control"] = "no-cache";
     if (this.lastEventId !== undefined) headers["last-event-id"] = this.lastEventId;
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(new Error(`no answer within ${Math.round(deps.limits.openTimeoutMs / 1000)}s`)), deps.limits.openTimeoutMs);
+    // Its own timeout, apart from the attempt: a timeout is a failure to try
+    // again, a cancelled attempt is not.
+    const slow = new AbortController();
+    const timer = setTimeout(() => slow.abort(new Error(`no answer within ${Math.round(deps.limits.openTimeoutMs / 1000)}s`)), deps.limits.openTimeoutMs);
     let res: Response;
     try {
-      res = await deps.fetch(url, { headers, signal: ctl.signal, redirect: "error" }, { bound: this.spec.secrets.length > 0 });
+      res = await deps.fetch(url, { headers, signal: AbortSignal.any([attempt.signal, slow.signal]), redirect: "error" }, { bound: this.spec.secrets.length > 0 });
     } finally {
       clearTimeout(timer);
     }
     const type = res.headers.get("content-type") ?? "";
     if (res.status !== 200 || !/^text\/event-stream\b/i.test(type)) {
-      const body = await res.text().catch(() => "");
-      ctl.abort();
-      throw new Error(`${new URL(url).host} answered ${res.status}${type ? ` ${type.split(";")[0]}` : ""}${body.trim() ? ` — ${this.mask(body.slice(0, 2000)).trim().slice(0, 200)}` : ""}`);
+      // Not read: a refusal's body may be endless, or echo what it was sent.
+      void res.body?.cancel().catch(() => {});
+      throw new Error(`${new URL(url).host} answered ${res.status}${type ? ` ${type.split(";")[0]}` : ""}, not an event stream`);
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }),
+      (e) => this.onMessage({ text: e.data, sse: true, ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8")),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
     );
     const reader = res.body!.getReader();
     const decoder = new TextDecoder();
-    this.connected();
+    const stream = streamOf(this.spec);
     void (async () => {
       let why = "the stream ended";
       try {
@@ -604,25 +742,27 @@ class Held {
           parser.feed(decoder.decode(value, { stream: true }));
           if (parser.lastEventId !== undefined && parser.lastEventId !== this.lastEventId) {
             this.lastEventId = parser.lastEventId;
-            this.state.lastEventId = this.lastEventId.slice(0, 200);
+            this.state.lastEventId = this.mask(this.lastEventId).slice(0, 200);
+            void deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream, id: this.lastEventId }).catch(() => {});
           }
           if (parser.retryMs !== undefined) this.retryMs = parser.retryMs;
-          if (this.stopped) break;
+          if (this.stopped || attempt.signal.aborted) break;
         }
       } catch (err) {
         why = err instanceof Error ? err.message : String(err);
       }
+      if (attempt.signal.aborted && this.opened === null) return;
       this.ended(why);
     })();
     return {
       close: () => {
-        ctl.abort();
+        attempt.abort();
         void reader.cancel().catch(() => {});
       },
     };
   }
 
-  private onMessage(msg: SocketMessage): void {
+  private onMessage(msg: SocketMessage, bytes: number): void {
     if (this.stopped) return;
     const now = Date.now();
     if (now - this.window.at >= 60_000) this.window = { at: now, messages: 0, starts: 0 };
@@ -633,22 +773,42 @@ class Held {
       this.opened?.close();
       return;
     }
-    if (Buffer.byteLength(msg.text, "utf8") > deps.limits.maxMessageBytes) return; // the client closes the socket (1009)
-    if (this.window.starts >= deps.limits.startsPerMinute) {
-      recordTriggerEvent(this.tenant, this.workspace, { t: new Date().toISOString(), flow: this.flow.name, trigger: "websocket", outcome: "throttled", detail: `more than ${deps.limits.startsPerMinute} runs a minute from one connection — this message started nothing` });
-      return;
+    if (bytes > deps.limits.maxMessageBytes) return; // the WebSocket client has closed it (1009)
+    const throttled = (why: string) =>
+      recordTriggerEvent(this.tenant, this.workspace, { t: new Date().toISOString(), flow: this.flow.name, trigger: "websocket", outcome: "throttled", detail: why });
+    if (this.window.starts >= deps.limits.startsPerMinute) return throttled(`more than ${deps.limits.startsPerMinute} runs a minute from one connection — this message started nothing`);
+    if (this.pending.length >= deps.limits.pendingDeliveries) return throttled(`${deps.limits.pendingDeliveries} messages already waiting to become runs — this one started nothing`);
+    // A secret the far end echoes back never reaches a run, the filter's notes or the log.
+    const safe: SocketMessage = { ...msg, text: this.mask(msg.text), ...(msg.id !== undefined ? { id: this.mask(msg.id) } : {}) };
+    const window = this.window;
+    window.starts++;
+    this.pending.push({ msg: safe, window });
+    void this.drain();
+  }
+
+  /** One message at a time per flow: overlap: skip, throttle: and debounce:
+   *  are decided against the run the last one started, never raced. */
+  private async drain(): Promise<void> {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      for (let next = this.pending.shift(); next; next = this.pending.shift()) {
+        if (this.stopped || !this.leaseOk()) {
+          this.pending = [];
+          break;
+        }
+        try {
+          const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId);
+          if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
+          else next.window.starts--;
+        } catch (err) {
+          next.window.starts--;
+          opsError("socket_trigger.deliver_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name });
+        }
+      }
+    } finally {
+      this.draining = false;
     }
-    this.window.starts++;
-    void deps
-      .deliver(this.tenant, this.workspace, this.flow, msg, this.connId)
-      .then((r) => {
-        if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
-        else this.window.starts--;
-      })
-      .catch((err) => {
-        this.window.starts--;
-        opsError("socket_trigger.deliver_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name });
-      });
   }
 
   private ended(why: string): void {
@@ -665,7 +825,8 @@ class Held {
 
   private retry(): void {
     if (this.stopped) return;
-    const first = this.retryMs ?? deps.limits.backoffFirstMs;
+    // A server's retry: is honoured, never below the platform's own first wait.
+    const first = Math.max(deps.limits.backoffFirstMs, this.retryMs ?? 0);
     const cap = Math.min(deps.limits.backoffMaxMs, first * 2 ** Math.min(this.attempt, 20));
     // Equal jitter: half the window fixed, half at random — every flow
     // dropped by one outage does not come back in the same second.
@@ -676,37 +837,92 @@ class Held {
     this.timer.unref?.();
   }
 
-  /** Put the open time since the last slice on the ledger. */
-  async meterNow(all = false): Promise<void> {
+  /** The console's price moved: the time so far is put on the ledger at the
+   *  old one, and the next slice begins at the new one. */
+  async repriced(perHour: number | undefined): Promise<void> {
+    if (perHour === this.perHour) return;
+    await this.meterNow(true);
+    this.perHour = perHour;
+  }
+
+  /** Put the open time since the last slice on the ledger. The slice start
+   *  moves only once the ledger took it: a failed write is tried again,
+   *  whole, under the same key. */
+  async meterNow(all = false, until = Date.now()): Promise<void> {
     if (!this.connectedAt) return;
-    const now = Date.now();
-    const secs = (now - this.meteredFrom) / 1000;
-    if (!all && now - this.meteredFrom < deps.meterSliceMs) return;
+    const from = this.meteredFrom;
+    const secs = (until - from) / 1000;
+    if (!all && until - from < deps.meterSliceMs) return;
     if (!(secs > 0)) return;
-    const from = new Date(this.meteredFrom).toISOString();
-    this.meteredFrom = now;
     try {
-      await deps.meter(this.tenant, { workspace: this.workspace, flow: this.flow.name, protocol: this.spec.protocol, id: this.connId, from, secs: Math.round(secs * 1000) / 1000 });
+      await deps.meter(this.tenant, {
+        workspace: this.workspace,
+        flow: this.flow.name,
+        protocol: this.spec.protocol,
+        id: this.connId,
+        from: new Date(from).toISOString(),
+        secs: Math.round(secs * 1000) / 1000,
+        ...(this.perHour !== undefined ? { perHour: this.perHour } : {}),
+      });
+      if (this.meteredFrom === from) this.meteredFrom = until;
     } catch (err) {
       opsError("socket_trigger.meter_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name });
     }
   }
 
-  /** Close for good: the flow changed, went away, or another copy holds it. */
+  /** Close for good: the flow changed, went away, or another copy holds it.
+   *  The transport goes first, then the ledger; the caller hands the lease
+   *  back after. */
   async stop(why: string, state: SocketState["state"] | null = "closed", reason?: string): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
     clearTimeout(this.timer);
-    await this.meterNow(true);
-    this.connectedAt = 0;
+    this.pending = [];
+    this.opening?.abort();
+    const until = Date.now();
+    const wasUp = this.connectedAt;
     this.opened?.close();
     this.opened = null;
+    if (wasUp) await this.meterNow(true, until);
+    this.connectedAt = 0;
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
-    if (state) this.set({ state, ...(reason ? { reason } : {}), lastError: why, lastErrorAt: new Date().toISOString() });
+    if (state) this.set({ state, ...(reason ? { reason } : {}), lastError: why, lastErrorAt: new Date().toISOString() }, true);
   }
 }
 
 const held = new Map<string, Held>();
+/** Flows refused here, so a refused flow that is then removed loses its state too. */
+const refused = new Map<string, { tenant: string; workspace: string; flow: string }>();
+/** Bumped when this process lets go of everything: a reconcile that started
+ *  before stops where it is and opens nothing. */
+let generation = 0;
+let renewTimer: NodeJS.Timeout | undefined;
+
+/** Each flow's lease, renewed on its own timer: a scheduler tick that runs
+ *  long cannot let it lapse while the connection still delivers. A renewal
+ *  that fails closes the connection at once. */
+function ensureRenewal(): void {
+  if (renewTimer || held.size === 0) return;
+  renewTimer = setInterval(() => void renewAll(), Math.max(50, Math.floor(deps.leaseMs / 3)));
+  renewTimer.unref?.();
+}
+
+async function renewAll(): Promise<void> {
+  if (held.size === 0) {
+    clearInterval(renewTimer);
+    renewTimer = undefined;
+    return;
+  }
+  for (const [k, h] of [...held]) {
+    const asked = Date.now();
+    if (await deps.takeLease(LEASE_PREFIX + k)) {
+      if (held.get(k) === h) h.leaseUntil = asked + deps.leaseMs;
+    } else if (held.get(k) === h) {
+      held.delete(k);
+      await h.stop("another copy of the platform holds this connection now", null);
+    }
+  }
+}
 
 /** A flow the catalogue says wants a connection. */
 export interface WantedSocket {
@@ -718,6 +934,7 @@ export interface WantedSocket {
 /** Refused before anything is opened: written down, so the page says why. */
 async function refuse(w: WantedSocket, reason: string, why: string): Promise<void> {
   const now = new Date().toISOString();
+  refused.set(keyOfFlow(w.tenant, w.workspace, w.flow.name), { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name });
   await deps.writeState(w.tenant, w.workspace, w.flow.name, {
     flow: w.flow.name,
     protocol: w.flow.socket?.protocol ?? "websocket",
@@ -738,6 +955,8 @@ async function refuse(w: WantedSocket, reason: string, why: string): Promise<voi
  * ledger. Called from the scheduler's tick, by the process that holds it.
  */
 export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<void> {
+  const gen = generation;
+  const moved = () => gen !== generation;
   const want = new Map<string, WantedSocket>();
   for (const w of wanted) if (w.flow.trigger === "websocket" && w.flow.steps.length > 0 && w.flow.socket) want.set(keyOfFlow(w.tenant, w.workspace, w.flow.name), w);
 
@@ -749,10 +968,17 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     await h.stop("the flow no longer asks for a connection", null);
     await deps.releaseLease(LEASE_PREFIX + k);
     await deps.writeState(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+    await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+  }
+  for (const [k, r] of refused) {
+    if (want.has(k)) continue;
+    refused.delete(k);
+    await deps.writeState(r.tenant, r.workspace, r.flow, null).catch(() => {});
   }
 
   const price = deps.price();
   for (const [k, w] of want) {
+    if (moved()) return;
     const spec = w.flow.socket!;
     const current = held.get(k);
     const close = async (why: string, reason: string) => {
@@ -774,14 +1000,16 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       continue;
     }
     const secrets = await socketSecrets(w.tenant, w.workspace, spec);
+    if (moved()) return;
     if ("refuse" in secrets) {
       await close(secrets.refuse, "secret");
       continue;
     }
     const print = specPrint(spec, secrets.fingerprint);
-    if (current && current.print === print && price !== undefined && price > 0) {
-      // An account that ran out while connected stops paying for one.
+    if (price !== undefined && price > 0) {
+      // An account that cannot pay holds none: not opened, or closed if it ran out while connected.
       const no = await deps.funds(w.tenant);
+      if (moved()) return;
       if (no) {
         await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");
         continue;
@@ -789,23 +1017,20 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     }
     if (current && current.print === print) {
       // Still ours? A copy that lost the lease lets go at once.
+      const asked = Date.now();
       if (!(await deps.takeLease(LEASE_PREFIX + k))) {
         held.delete(k);
         await current.stop("another copy of the platform holds this connection now", null);
         continue;
       }
+      current.leaseUntil = asked + deps.leaseMs;
       current.flow = w.flow; // steps, filter:, overlap: as the file says now
+      await current.repriced(price);
       await current.meterNow();
       current.touch();
       continue;
     }
-    if (price !== undefined && price > 0) {
-      const no = await deps.funds(w.tenant);
-      if (no) {
-        await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");
-        continue;
-      }
-    }
+    const asked = Date.now();
     if (!(await deps.takeLease(LEASE_PREFIX + k))) {
       // Another copy still holds it (a handover in progress): asked again next tick.
       if (current) {
@@ -818,18 +1043,35 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       held.delete(k);
       await current.stop("the flow or one of its secrets changed — opened again with the new one", null);
     }
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print);
+    // An event stream resumes where the last holder stopped, if it is the same stream.
+    let cursor: string | undefined;
+    if (spec.protocol === "sse") {
+      const c = await deps.readCursor(w.tenant, w.workspace, w.flow.name);
+      if (c && c.stream === streamOf(spec)) cursor = c.id;
+    }
+    if (moved()) {
+      await deps.releaseLease(LEASE_PREFIX + k);
+      return;
+    }
+    refused.delete(k);
+    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor);
+    h.leaseUntil = asked + deps.leaseMs;
     held.set(k, h);
     h.start();
   }
+  ensureRenewal();
 }
 
 /** Close every connection this process holds: it is not the scheduler any
  *  more, or it is shutting down. Leases are handed back so the next holder
- *  opens them at once. */
+ *  opens them at once. A reconcile in flight stops where it is. */
 export async function closeAllSocketTriggers(why: string): Promise<void> {
+  generation++;
   const all = [...held.entries()];
   held.clear();
+  refused.clear();
+  clearInterval(renewTimer);
+  renewTimer = undefined;
   await Promise.all(all.map(async ([k, h]) => {
     await h.stop(why, null);
     await deps.releaseLease(LEASE_PREFIX + k).catch(() => {});

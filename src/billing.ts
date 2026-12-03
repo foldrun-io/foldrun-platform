@@ -82,6 +82,9 @@ export interface SocketSession {
   id: string;
   from: string;
   secs: number;
+  /** The console's price per hour when this slice began, so a price change
+   *  is never applied to time already held (absent: the price now). */
+  perHour?: number;
 }
 
 /** The two pots of an account's balance, USD (credits.ts). */

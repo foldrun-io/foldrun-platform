@@ -240,9 +240,8 @@ export async function cacheConnected(ms = 3_000): Promise<boolean> {
 /**
  * Claim the lease, or renew it if we already hold it.
  *
- * Renewal is `SET … XX` rather than PEXPIRE so that losing the lease and
- * regaining it are the same code path: XX only succeeds if the key exists,
- * and the value comparison below is what stops us renewing someone else's.
+ * Renewal is a compare-and-PEXPIRE script: it extends only a lease this
+ * owner still holds, and says so; a lapsed one is taken again by SET NX.
  */
 export async function takeLease(key: string, owner: string, ttlMs: number): Promise<LeaseState> {
   const c = cache();
@@ -253,15 +252,18 @@ export async function takeLease(key: string, owner: string, ttlMs: number): Prom
     const taken = await c.set(k, owner, "PX", ttlMs, "NX");
     if (taken === "OK") return { held: true };
 
-    const holder = await c.get(k);
-    if (holder === owner) {
-      // Ours — extend it. If it expired between the GET and here, the SET NX
-      // on the next tick takes it again; a lease that lapses for one second
-      // costs a tick, not a run.
-      await c.set(k, owner, "PX", ttlMs, "XX");
-      return { held: true };
-    }
-    return { held: false };
+    // Ours? Extend it — the compare and the extend one operation (a script),
+    // as releaseLease does: a GET then SET XX could, if the lease lapsed and
+    // another owner took it between the two, write over the new owner
+    // (Codex, FOL-686). 1: extended; 0: someone else's, or gone.
+    const renewed = await c.eval(
+      `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`,
+      1,
+      k,
+      owner,
+      String(ttlMs),
+    );
+    return { held: Number(renewed) === 1 };
   } catch {
     // Redis unreachable. Say NOT held rather than assuming: two workers both
     // deciding "I hold it" because the coordinator is down is the exact
