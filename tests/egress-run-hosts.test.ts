@@ -354,8 +354,9 @@ test("a test tunnel's write past the body limit is refused unread, never buffere
       const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-test-big", grant: { secrets: {}, network: { level: "open", hosts: [] } }, test: true }))!;
       const t = await connect(port, `localhost:${upPort}`, tokenOf(lease.proxy!));
       const size = TEST_BODY_MAX + 1;
-      const reply = await inside(t.socket, lease.ca!, "localhost", `POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n${"x".repeat(size)}`);
+      const reply = await inside(t.socket, lease.ca!, "localhost", `POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${size}\r\nConnection: keep-alive\r\n\r\n${"x".repeat(size)}`);
       assert.match(reply, /^HTTP\/1\.1 413/);
+      assert.match(reply, /\r\nconnection: close\r\n/i, "the connection is not kept alive with a body left unread");
       assert.equal(seen.length, 0);
       await lease.release();
     });
@@ -376,4 +377,6 @@ test("the leaf cache is bounded, least recently used out; an IPv6 literal gets a
   assert.match(v6.subjectAltName ?? "", /IP Address:2001:DB8:0:0:0:0:0:1/i);
   assert.equal(interceptedTarget({ host: "2001:db8::1", port: 443 }, "/x"), "https://[2001:db8::1]/x");
   assert.equal(interceptedTarget({ host: "2001:db8::1", port: 8443 }, "/x"), "https://[2001:db8::1]:8443/x");
+  assert.ok(interceptedTarget({ host: "2001:0db8:0:0:0:0:0:1", port: 443 }, "/x"), "a longer spelling of the same address");
+  assert.ok(interceptedTarget({ host: "::ffff:192.0.2.1", port: 443 }, "/x"), "an IPv4-mapped address");
 });

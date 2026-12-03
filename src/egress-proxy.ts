@@ -3769,8 +3769,12 @@ async function forwardExchange(
   if (verdict.kind !== "pass") {
     await store().append(lease.key, { kind: "effect", text: verdict.text, effect: verdict.effect });
     if (verdict.kind === "refuse") {
-      res.writeHead(verdict.status, { "content-type": "application/json" });
+      // A body refused unread (413) leaves bytes on the wire: the connection
+      // closes after the answer, never kept alive with reads paused (Codex).
+      const sock = req.socket;
+      res.writeHead(verdict.status, { "content-type": "application/json", ...(verdict.status === 413 ? { connection: "close" } : {}) });
       res.end(verdict.body);
+      if (verdict.status === 413) res.once("finish", () => sock?.end());
       return;
     }
     // A model call on the platform's key is metered on what is sent: test
@@ -4705,7 +4709,10 @@ export function interceptedTarget(t: { host: string; port: number }, raw: string
   const target = `https://${bare.includes(":") ? `[${bare}]` : bare}${t.port === 443 ? "" : `:${t.port}`}${p}`;
   try {
     const u = new URL(target);
-    if (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() !== t.host.replace(/^\[|\]$/g, "").toLowerCase() || u.username || u.password) return null;
+    // An IPv6 literal compared in the URL parser's own spelling (Codex):
+    // 2001:0db8::1 and ::ffff:192.0.2.1 are the hosts they name.
+    const want = bare.includes(":") ? new URL(`https://[${bare}]/`).hostname : bare;
+    if (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() !== want.replace(/^\[|\]$/g, "").toLowerCase() || u.username || u.password) return null;
     if ((u.port ? Number(u.port) : 443) !== t.port) return null;
   } catch {
     return null;
