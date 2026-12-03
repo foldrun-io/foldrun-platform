@@ -762,12 +762,17 @@ esac
 // the pod log (the driver ended at once after the write), and the platform
 // marked a completed job failed. The driver now keeps the outcome in
 // /opt/runner/job/done.json as well; the host reads it when the line is cut.
-async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean }) {
+// FOL-717: `follow` is what the live stream prints before it goes quiet; `reads` are what each re-read of the log
+// returns in turn (the last one repeats) — a log the cluster rotated between them. `command` makes it a run: step.
+async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean; follow?: string; reads?: string[]; command?: boolean; cursor?: "line" | "seq" }) {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-donefile-"));
   fs.writeFileSync(path.join(dir, "log"), opts.log);
   if (opts.doneFile !== null) fs.writeFileSync(path.join(dir, "done.json"), opts.doneFile);
   fs.writeFileSync(path.join(dir, "fails"), String(opts.readFails ?? 0));
+  if (opts.follow !== undefined) fs.writeFileSync(path.join(dir, "follow"), opts.follow);
+  (opts.reads ?? []).forEach((r, i) => fs.writeFileSync(path.join(dir, `read-${i}`), r));
+  fs.writeFileSync(path.join(dir, "count"), "0");
   const fake = path.join(dir, "kubectl");
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
@@ -780,7 +785,8 @@ case "$1" in
       ${opts.notRegular ? "exit 4" : `[ -f "${dir}/done.json" ] || exit 3; cat "${dir}/done.json"`} ;;
   esac ;;
   logs)
-    case "$2" in -f) ${opts.ended ? `cat "${dir}/log"; exit 0` : opts.streamDrops ? "exit 0" : "exec sleep 30"} ;; esac
+    case "$2" in -f) ${opts.follow !== undefined ? `cat "${dir}/follow"; exec sleep 30` : opts.ended ? `cat "${dir}/log"; exit 0` : opts.streamDrops ? "exit 0" : "exec sleep 30"} ;; esac
+    ${opts.reads ? `k=$(cat "${dir}/count"); cat "${dir}/read-$k"; [ -f "${dir}/read-$((k+1))" ] && echo $((k+1)) > "${dir}/count"; exit 0` : ""}
     cat "${dir}/log" ;;
 esac
 `, { mode: 0o755 });
@@ -790,19 +796,21 @@ esac
   const errors: string[] = [];
   const infos: string[] = [];
   const events: { type: string; text: string; extra?: Record<string, unknown> }[] = [];
+  const checkpoints: { consumed: number; cursor?: string }[] = [];
   try {
     const out = await runStepInK8s({
       workspaceRoot: dir,
       libraryRoot: path.join(dir, "library"),
-      input: {} as never,
+      input: (opts.command ? { command: "make test" } : {}) as never,
       env: {},
       emit: (type, text, extra) => {
         events.push({ type, text, extra: extra as Record<string, unknown> | undefined });
         void (type === "error" ? errors.push(text) : type === "info" && infos.push(text));
       },
-      resume: { ref: "foldrun-run-held", consumed: opts.consumed ?? 0 },
+      checkpoint: (_ref, consumed, cursor) => void checkpoints.push({ consumed, ...(cursor ? { cursor } : {}) }),
+      resume: { ref: "foldrun-run-held", consumed: opts.consumed ?? 0, ...(opts.cursor ? { cursor: opts.cursor } : {}) },
     });
-    return { out, errors, infos, events };
+    return { out, errors, infos, events, checkpoints };
   } finally {
     keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -826,6 +834,83 @@ test("FOL-708: a cut done line still replays the lines the stream missed first �
   const { out, errors, events } = await exitWatchRun({ log, doneFile: FULL_DONE });
   assert.equal(out.status, "completed", errors.join(" | "));
   assert.equal(events.filter((e) => e.extra?.exitCode === 0).length, 1, JSON.stringify(events.map((e) => e.text)));
+});
+
+// FOL-717: kubelet rotates a long container log, and `kubectl logs` then returns only the new file, which starts
+// again at line 1. Lines are applied by the driver's own numbers, so a rotation neither skips nor repeats one.
+const ev = (n: number, text: string, extra: Record<string, unknown> = {}) => JSON.stringify({ e: "event", type: "info", text, ...extra, n });
+const doneN = (n: number, status = "completed") => JSON.stringify({ e: "done", status, result: "ok", costUsd: 0.5, n });
+const MARK = '{"e":"mark","name":"model","at":1795667729275}';
+
+test("FOL-717: a rotated log re-read after the stream applies the missed lines by number, once each, in order", async () => {
+  // The stream saw lines 1–2 (with a mark and stderr between); the re-read is a new file that starts at 3: by
+  // place its lines are 1 and 2, which the old place-based rule took as already applied — the exit line was lost.
+  const follow = [MARK, ev(1, "run: started", { commandStarted: true }), "warning: on stderr", ev(2, "building"), ""].join("\n");
+  const rotated = [ev(3, "run: the command exited 0", { exitCode: 0 }), doneN(4), ""].join("\n");
+  const { out, errors, events, checkpoints } = await exitWatchRun({ log: "", doneFile: null, follow, reads: [rotated], command: true });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  const driver = new Set(["run: started", "building", "run: the command exited 0"]);
+  assert.deepEqual(events.map((e) => e.text).filter((t) => driver.has(t)), ["run: started", "building", "run: the command exited 0"]);
+  assert.ok(events.every((e) => e.extra?.n === undefined), "the number is transport, never on an event");
+  assert.deepEqual(checkpoints.map((c) => c.consumed), [1, 2, 3, 4]);
+  assert.ok(checkpoints.every((c) => c.cursor === "seq"), JSON.stringify(checkpoints));
+  assert.equal((out as { n?: number }).n, undefined, "nor on the outcome");
+});
+
+test("FOL-717: a line rotated away for good fails a command step, naming the lost line; the checkpoint stays before it", async () => {
+  const follow = [ev(1, "run: started", { commandStarted: true }), ev(2, "building"), ""].join("\n");
+  // Line 3 (the exit line) is gone: every re-read starts at 4.
+  const rotated = [ev(4, "tail of the output"), doneN(5), ""].join("\n");
+  const { out, errors, events, checkpoints } = await exitWatchRun({ log: "", doneFile: null, follow, reads: [rotated], command: true });
+  assert.equal(out.status, "failed");
+  assert.match(String(out.reason), /lost lines 3$/);
+  assert.ok(errors.some((e) => /1 of the step's log line \(3\) were no longer in its log .* the step is failed/.test(e)), errors.join(" | "));
+  assert.equal(events.filter((e) => e.text === "tail of the output").length, 1, "what did arrive is kept, once");
+  assert.deepEqual(checkpoints.map((c) => c.consumed), [1, 2], "never moved past the gap");
+});
+
+test("FOL-717: an agent step goes on past lost lines with a note — its outcome is in its done line", async () => {
+  const follow = [ev(1, "thinking"), ""].join("\n");
+  const rotated = [ev(4, "writing"), doneN(5), ""].join("\n");
+  const { out, errors, infos, events } = await exitWatchRun({ log: "", doneFile: null, follow, reads: [rotated] });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.equal(out.result, "ok");
+  assert.ok(infos.some((i) => /2 of the step's log lines \(2–3\) were no longer in its log .* goes on past them/.test(i)), infos.join(" | "));
+  assert.deepEqual(events.map((e) => e.text).filter((t) => t === "thinking" || t === "writing"), ["thinking", "writing"]);
+});
+
+test("FOL-717: a worker that inherits a numbered step at line 4 settles on its done line without repeating a line", async () => {
+  const log = [doneN(5), ""].join("\n");
+  const { out, errors, events } = await exitWatchRun({ log: [ev(4, "seen before"), doneN(5), ""].join("\n"), doneFile: null, consumed: 4, cursor: "seq", ended: true });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.equal(events.filter((e) => e.text === "seen before").length, 0);
+  void log;
+});
+
+test("FOL-717: a resumed pod whose rotated log holds only a cut done line: the kept done.json is numbered and the gap is named (Codex r1)", async () => {
+  const kept = JSON.stringify({ e: "done", status: "completed", result: "ok", costUsd: 0.5, n: 5 });
+  const log = [kept.slice(0, 40), ""].join("\n");
+  const { out, errors, infos } = await exitWatchRun({ log, doneFile: kept });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.ok(infos.some((i) => /4 of the step's log lines \(1–4\) were no longer in its log/.test(i)), infos.join(" | "));
+  const cmd = await exitWatchRun({ log, doneFile: kept, command: true });
+  assert.equal(cmd.out.status, "failed", "a command step is not passed without its exit line");
+});
+
+test("FOL-717: an ended pod whose log has a gap settles by the gap rule, not as 'ended without a done line' (Codex r1)", async () => {
+  const log = [ev(1, "thinking"), doneN(3), ""].join("\n");
+  const { out, errors, infos } = await exitWatchRun({ log, doneFile: null, ended: true });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.ok(infos.some((i) => /1 of the step's log line \(2\) were no longer in its log/.test(i)), infos.join(" | "));
+});
+
+test("FOL-717: a checkpoint written in places (an older worker's) stays in places for that pod, even on numbered lines", async () => {
+  // consumed 2 counts the mark and line 1: by place, line 3 of the log is the next one — by number it would be n=2.
+  const log = [MARK, ev(1, "first"), ev(2, "second"), doneN(3), ""].join("\n");
+  const { out, errors, events, checkpoints } = await exitWatchRun({ log, doneFile: null, consumed: 2, ended: true });
+  assert.equal(out.status, "completed", errors.join(" | "));
+  assert.deepEqual(events.map((e) => e.text).filter((t) => t === "first" || t === "second"), ["second"]);
+  assert.ok(checkpoints.every((c) => c.cursor === "line"), JSON.stringify(checkpoints));
 });
 
 test("FOL-374: a cut done line and no done.json fails, saying the line was cut — not 'without reporting a result'", async () => {
