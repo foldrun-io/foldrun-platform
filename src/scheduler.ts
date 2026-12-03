@@ -16,7 +16,7 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
 import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
-import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
+import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
@@ -934,6 +934,15 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
       stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      continue;
+    }
+    if (debouncesKeyedDeliveries({ idempotency: flow.idempotency ?? false, debounce: flow.debounce })) {
+      // Held before FOL-686 refused a flow that dedupes and debounces
+      // (config/idempotency-with-debounce): the gate refuses its deliveries
+      // now, and a burst stored before the upgrade is not started under it
+      // either (FOL-729). Written down, then let go.
+      stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
       await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }
