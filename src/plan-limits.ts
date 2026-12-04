@@ -29,7 +29,8 @@ export type PlanLimitName =
   | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
   | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once"
   | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib"
-  | "run_minutes" | "fast_lane";
+  | "run_minutes" | "fast_lane"
+  | "api_rate";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
  *  shortest gap between two scheduled fires; switch: allowed or not;
@@ -49,7 +50,7 @@ export interface PlanLimitDef {
   waits?: true;
   /** What an amount is measured in (slice 3: "vCPU", "GiB"; slice 4:
    *  "minutes", a whole number of them). */
-  unit?: "vCPU" | "GiB" | "minutes";
+  unit?: "vCPU" | "GiB" | "minutes" | "×";
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -75,6 +76,9 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "run_minutes", kind: "amount", unit: "minutes", noun: "minutes one run may be active", per: "account" },
   // The fast queue lane (the plan's `priority: high`). Nothing is refused.
   { name: "fast_lane", kind: "switch", noun: "the fast queue lane", per: "account" },
+  // How many times the base API rate the account's keys and people may call
+  // (the per-credential and per-account buckets alike). Past it, a refusal to retry later.
+  { name: "api_rate", kind: "amount", unit: "×", noun: "times the base API rate", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
@@ -168,6 +172,22 @@ export async function planRunLength(tenant: string): Promise<{ minutes: number; 
   if (typeof v !== "number" || !(v > 0)) return null;
   const by = a.overrides?.run_minutes !== undefined ? "the figure set for this account" : a.tier === "wallet" ? "a wallet-only account" : `the ${PLAN_LABEL[a.tier]} plan`;
   return { minutes: v, by };
+}
+
+/** How many times the base API rate holds the account (slice 5), and the
+ *  column it comes from (a renewing plan in its grace keeps its own), or
+ *  null where nothing does (no plans, limits off, an exempt account, or its
+ *  plan could not be read: the rate limiter's own tiers then, as before).
+ *  Read through the 10 s plan cache unless `fresh` (a refusal about to be
+ *  sent: a purchase is seen at once). */
+export async function planApiRate(tenant: string, opts: { fresh?: boolean } = {}): Promise<{ multiple: number; tier: PlanTier } | null> {
+  try {
+    const a = await enforcedLimits(tenant, opts);
+    const v = a ? allowedOf(a, "api_rate") : null;
+    return a && typeof v === "number" && v > 0 ? { multiple: v, tier: a.tier } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** May a count of `current` grow by `adding`? Unlimited and unset pass. */
