@@ -2447,7 +2447,9 @@ export function startWorker() {
         // it lands or the claim is someone else's, so a funded hold is never
         // stranded or dropped (FOL-713 B3b-4c, Codex r5).
         const defer = async (job: QueueJob) => {
-          keepClaim = true;
+          // The file queue's hand-back writes a fresh pending file: its
+          // claimed one is still the release's to remove.
+          if (databaseEnabled()) keepClaim = true;
           try {
             await dispatchFaults.beforeHandBack?.();
             await handBack(job, claim.token);
@@ -2515,7 +2517,12 @@ export function startWorker() {
           if (run && run.status === "queued" && !run.parkedAt) {
             // A pot run whose admission ended before it started (FOL-713
             // B3b-4): failed here, never started.
-            const gone = await admissionExpired(tenant, workspace, run, claim.token);
+            // A throw is a retry too: its money may be settled and its record
+            // not yet written — the next dispatch finishes it (Codex r6).
+            const gone = await admissionExpired(tenant, workspace, run, claim.token).catch((err) => {
+              opsError("queue.admission_check_failed", err, { runId: run.id });
+              return "retry" as const;
+            });
             if (gone === "retry") {
               await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;
@@ -2530,7 +2537,11 @@ export function startWorker() {
               // Not failed (its money could not be settled now, or the claim
               // was lost): back to the queue while this worker still holds
               // it, never dropped with a funded hold (FOL-713 B3b-4c).
-              if (!(await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token }))) {
+              const failed = await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token }).catch((err) => {
+                opsError("queue.not_started_write_failed", err, { runId: run.id });
+                return false;
+              });
+              if (!failed) {
                 await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               }
               return;
