@@ -327,21 +327,46 @@ export async function getFeedback(id: string): Promise<FeedbackRecord | null> {
   return row ? fromRow(row) : null;
 }
 
-export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: string, now = new Date()): Promise<FeedbackRecord> {
+/** What a conditional status change found: the report as it stands, and whether this call changed it. */
+export interface FeedbackStatusChange {
+  feedback: FeedbackRecord;
+  changed: boolean;
+}
+
+/**
+ * Mark a report. With `opts.from`, only a report whose status is that one changes, decided in the write itself (one
+ * UPDATE with the condition, or under the file's lock): a report already moved on is answered as it stands, changed
+ * false, so a machine that marks what it read never reopens what an operator closed. A report that does not exist is
+ * a 404 either way.
+ */
+export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: string, now?: Date): Promise<FeedbackRecord>;
+export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: string, now: Date | undefined, opts: { from: FeedbackStatus }): Promise<FeedbackStatusChange>;
+export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: string, now = new Date(), opts?: { from: FeedbackStatus }): Promise<FeedbackRecord | FeedbackStatusChange> {
   if (!(FEEDBACK_STATUSES as readonly string[]).includes(status)) throw new FeedbackError(`status is one of ${FEEDBACK_STATUSES.join(", ")}`, 400);
+  const from = opts?.from;
+  if (from !== undefined && !(FEEDBACK_STATUSES as readonly string[]).includes(from)) throw new FeedbackError(`from is one of ${FEEDBACK_STATUSES.join(", ")}`, 400);
   if (!databaseEnabled()) {
-    return change((all) => {
+    const out = await change((all) => {
       const r = all.find((x) => x.id === id);
       if (!r) throw new FeedbackError(`no feedback ${id}`, 404);
+      if (from !== undefined && r.status !== from) return { feedback: { ...r }, changed: false };
       Object.assign(r, { status, statusAt: now.toISOString(), statusBy: by });
-      return { ...r };
+      return { feedback: { ...r }, changed: true };
     });
+    return from === undefined ? out.feedback : out;
   }
-  const r = await ormRequired().execute(sql`
-    UPDATE feedback SET status = ${status}, status_at = ${now}, status_by = ${by} WHERE id = ${id} RETURNING *`);
+  const r = await ormRequired().execute(
+    from === undefined
+      ? sql`UPDATE feedback SET status = ${status}, status_at = ${now}, status_by = ${by} WHERE id = ${id} RETURNING *`
+      : sql`UPDATE feedback SET status = ${status}, status_at = ${now}, status_by = ${by} WHERE id = ${id} AND status = ${from} RETURNING *`,
+  );
   const row = r.rows[0] as Row | undefined;
-  if (!row) throw new FeedbackError(`no feedback ${id}`, 404);
-  return fromRow(row);
+  if (row) return from === undefined ? fromRow(row) : { feedback: fromRow(row), changed: true };
+  if (from === undefined) throw new FeedbackError(`no feedback ${id}`, 404);
+  // Not changed: gone, or no longer `from`. Read it to tell which.
+  const current = await getFeedback(id);
+  if (!current) throw new FeedbackError(`no feedback ${id}`, 404);
+  return { feedback: current, changed: false };
 }
 
 /** An account was deleted: what its people sent goes with it — from the table, and from a file an install kept before
