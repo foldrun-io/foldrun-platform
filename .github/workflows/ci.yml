@@ -83,7 +83,7 @@ jobs:
     # a fork would run its code there. Hosted minutes are free for public
     # repositories.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35  # 4 Dec 2026: 20 → 35; the suite (~2,900 tests) took ~19 min and main was cancelled at 20 four times
     strategy:
       fail-fast: false
       matrix:

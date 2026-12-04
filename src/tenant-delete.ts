@@ -23,6 +23,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
 import { auditLog, ledger, queue, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
+import { deleteTeamBrand } from "./team-brand.ts";
 import { deleteFlowState } from "./flow-state.ts";
 import { deleteNotices } from "./notices.ts";
 import { deleteShares } from "./shares.ts";
@@ -265,6 +266,8 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   await deleteTenantMediaReads(tenant).catch(() => {});
   // What it chose to run its models on (foldrun's models or its own key).
   await deleteModelChoice(tenant).catch(() => {});
+  // Its home brand (foldrun or CloudAgent): a name given again starts afresh.
+  await deleteTeamBrand(tenant).catch(() => {});
   // Its A2A tasks: who called its published flows, and what they sent.
   await deleteTenantA2aTasks(tenant).catch(() => {});
   await deleteTenantSessionMessages(tenant).catch(() => {});

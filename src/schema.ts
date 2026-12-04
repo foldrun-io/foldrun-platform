@@ -250,6 +250,18 @@ export const tenantKeys = pgTable("tenant_keys", {
   rotatedAt: timestamp("rotated_at", { withTimezone: true }),
 });
 
+/** Each team's home brand (CloudAgent plan, owner LOCK 4 Dec 2026;
+ *  foldrun-infra docs/cloudagent-koder-plan.md): the site it signed up on.
+ *  Only a team that is not foldrun's has a row: no row is foldrun, which
+ *  every team made before this table is. Written once, when the team is
+ *  made (team-brand.ts); it sets the brand of the team's mail and links. */
+export const teamBrands = pgTable("team_brands", {
+  tenant: text("tenant").primaryKey(),
+  /** "cloudagent" (a "foldrun" row is never written; one would read the same). */
+  brand: text("brand").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+});
+
 /** People. Email is unique per install (one person, one sign-in); an
  *  invite to a second account is a membership, not a second person. */
 export const users = pgTable(

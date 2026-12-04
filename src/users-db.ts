@@ -6,6 +6,7 @@
 // the write-back-the-whole-array pattern the file forced becomes an upsert
 // of the one record that changed and a delete of the one that left.
 
+import { importTeamBrandsFile } from "./team-brand.ts";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Membership } from "./people.ts";
 import { orm, type Db } from "./db.ts";
@@ -303,6 +304,11 @@ export async function importUsersToDatabase(fromFile: UserRow[]): Promise<number
       if (r.length && u.also?.length) await setMembershipsDb(id, u.also, t);
       inserted += r.length;
     }
+    // Their teams' home brands (CloudAgent's; team-brand.ts) in the same
+    // write: all or nothing with the people, under the same marker, so it is
+    // never retried after a team could have been made again under a name,
+    // and the file stays as it was (a way back to files keeps it).
+    await importTeamBrandsFile(t);
     await t.insert(peopleImported).values({ id: IMPORT_ID }).onConflictDoNothing();
     return inserted;
   });
