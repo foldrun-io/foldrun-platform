@@ -26,11 +26,13 @@ export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max
 /** Slice 1, then slice 2 (work at once). Later slices add names here with their settings. */
 export type PlanLimitName =
   | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
-  | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once";
+  | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once"
+  | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
- *  shortest gap between two scheduled fires; switch: allowed or not. */
-export type PlanLimitKind = "count" | "minutes" | "switch";
+ *  shortest gap between two scheduled fires; switch: allowed or not;
+ *  amount: how much of something measured (`unit`), more is more (slice 3). */
+export type PlanLimitKind = "count" | "minutes" | "switch" | "amount";
 
 export interface PlanLimitDef {
   name: PlanLimitName;
@@ -43,6 +45,8 @@ export interface PlanLimitDef {
    *  run, a cloud koder turn or a cloud browser waits for one of the
    *  account's own to finish, as a step waits for compute). */
   waits?: true;
+  /** What an amount is measured in (slice 3: "vCPU", "GiB"). */
+  unit?: "vCPU" | "GiB";
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -57,6 +61,10 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "runs_at_once", kind: "count", noun: "runs at once", per: "account", waits: true },
   { name: "koder_sessions_at_once", kind: "count", noun: "cloud koder sessions at once", per: "account", waits: true },
   { name: "browsers_at_once", kind: "count", noun: "cloud browsers at once", per: "account", waits: true },
+  { name: "compute_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU the account's running steps hold together", per: "account", waits: true },
+  { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the account's running steps hold together", per: "account", waits: true },
+  { name: "sandbox_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU in one sandbox", per: "account" },
+  { name: "sandbox_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory in one sandbox", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
@@ -153,6 +161,7 @@ function enough(kind: PlanLimitKind, v: PlanLimitValue, needed: number | undefin
   if (v === null) return false;
   if (kind === "switch") return v === true;
   if (kind === "minutes") return typeof v === "number" && (needed !== undefined ? v <= needed : typeof than !== "number" || v < than);
+  // An amount: more is more, as a count (no "unlimited": a size is a number).
   if (v === "unlimited") return true;
   if (typeof v !== "number") return false;
   return needed !== undefined ? v >= needed : typeof than === "number" && v > than;

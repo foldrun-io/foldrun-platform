@@ -14,10 +14,10 @@ import type { ScheduleState } from "../src/flow-state.ts";
 import type { FlowInfo } from "../../foldrun-core/src/store.ts";
 
 const LOCKED: Record<PlanTier, Record<PlanLimitName, PlanLimitValue>> = {
-  wallet: { teams_owned: 1, members: 1, projects: 1, api_keys: 2, scheduled_flows: 2, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 1, koder_sessions_at_once: 1, browsers_at_once: 1 },
-  starter: { teams_owned: 1, members: 1, projects: 3, api_keys: 5, scheduled_flows: 5, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 2, koder_sessions_at_once: 1, browsers_at_once: 1 },
-  pro: { teams_owned: 3, members: 5, projects: 10, api_keys: 20, scheduled_flows: 50, schedule_min_minutes: 5, a2a_publish: true, runs_at_once: 5, koder_sessions_at_once: 3, browsers_at_once: 3 },
-  max: { teams_owned: 10, members: 20, projects: 50, api_keys: 100, scheduled_flows: 500, schedule_min_minutes: 1, a2a_publish: true, runs_at_once: 20, koder_sessions_at_once: 10, browsers_at_once: 10 },
+  wallet: { teams_owned: 1, members: 1, projects: 1, api_keys: 2, scheduled_flows: 2, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 1, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4 },
+  starter: { teams_owned: 1, members: 1, projects: 3, api_keys: 5, scheduled_flows: 5, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 2, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4 },
+  pro: { teams_owned: 3, members: 5, projects: 10, api_keys: 20, scheduled_flows: 50, schedule_min_minutes: 5, a2a_publish: true, runs_at_once: 5, koder_sessions_at_once: 3, browsers_at_once: 3, compute_vcpu: 8, compute_memory_gib: 16, sandbox_vcpu: 4, sandbox_memory_gib: 8 },
+  max: { teams_owned: 10, members: 20, projects: 50, api_keys: 100, scheduled_flows: 500, schedule_min_minutes: 1, a2a_publish: true, runs_at_once: 20, koder_sessions_at_once: 10, browsers_at_once: 10, compute_vcpu: 32, compute_memory_gib: 64, sandbox_vcpu: 8, sandbox_memory_gib: 32 },
 };
 const answer = (tier: PlanTier, extra: Partial<PlanLimitsAnswer> = {}): PlanLimitsAnswer => ({ on: true, tier, table: LOCKED, forSale: ["starter", "pro", "max"], planUrl: "https://dash.example/dashboard/billing/plans", ...extra });
 
@@ -48,13 +48,23 @@ test("a count past its figure is refused with plan_limit, the figures and the pl
   assert.doesNotThrow(() => assertCountRoom(null, "api_keys", 1e6));
 });
 
+test("slice 3: compute is an amount in its unit; more is more, and the next plan with more is offered", () => {
+  const vcpu = PLAN_LIMITS.find((d) => d.name === "compute_vcpu")!;
+  assert.equal(vcpu.kind, "amount");
+  assert.equal(vcpu.unit, "vCPU");
+  assert.equal(upgradeFor(answer("starter"), "compute_vcpu")?.plan, "pro");
+  assert.equal(upgradeFor(answer("starter"), "sandbox_memory_gib", 16)?.plan, "max", "16 GiB in one sandbox: only Max");
+  assert.equal(upgradeFor(answer("max"), "compute_vcpu"), null);
+  assert.equal(allowedOf(answer("pro", { overrides: { sandbox_vcpu: 6 } }), "sandbox_vcpu"), 6);
+});
+
 test("slice 2: a lever the operator placed holds the account instead of its plan's figure, and offers no upgrade", () => {
   const a = answer("starter", { overrides: { runs_at_once: 7 } });
   assert.equal(allowedOf(a, "runs_at_once"), 7);
   assert.equal(allowedOf(a, "koder_sessions_at_once"), 1, "a limit with no lever placed keeps the plan's");
   assert.equal(upgradeFor(a, "runs_at_once", 8), null);
   assert.equal(upgradeFor(answer("starter"), "runs_at_once", 3)?.plan, "pro");
-  assert.ok(PLAN_LIMITS.filter((d) => d.waits).map((d) => d.name).join() === "runs_at_once,koder_sessions_at_once,browsers_at_once", "the three that make work wait");
+  assert.deepEqual(PLAN_LIMITS.filter((d) => d.waits).map((d) => d.name), ["runs_at_once", "koder_sessions_at_once", "browsers_at_once", "compute_vcpu", "compute_memory_gib"], "the limits that make work wait");
 });
 
 test("the upgrade offered is the smallest plan for sale that allows what was refused", () => {
