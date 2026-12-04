@@ -260,7 +260,7 @@ export async function liveKeyCountDb(tenant: string, on?: Db): Promise<number> {
   const [r] = await (on ?? ormRequired())
     .select({ n: sql<number>`count(*)::int` })
     .from(apiKeys)
-    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), or(isNull(apiKeys.replacedBy), sql`NOT EXISTS (WITH RECURSIVE chain(id, n) AS (SELECT ${apiKeys.replacedBy}, 1 UNION ALL SELECT k.replaced_by, chain.n + 1 FROM api_keys k JOIN chain ON k.id = chain.id WHERE k.replaced_by IS NOT NULL AND chain.n < 64) SELECT 1 FROM chain JOIN api_keys r ON r.id = chain.id WHERE r.revoked_at IS NULL AND r.deleted_at IS NULL)`)));
+    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), or(isNull(apiKeys.replacedBy), sql`NOT EXISTS (WITH RECURSIVE chain(id, n) AS (SELECT ${apiKeys.replacedBy}, 1 UNION ALL SELECT k.replaced_by, chain.n + 1 FROM api_keys k JOIN chain ON k.id = chain.id WHERE k.replaced_by IS NOT NULL AND chain.n < 64) SELECT 1 FROM chain JOIN api_keys r ON r.id = chain.id WHERE r.revoked_at IS NULL AND r.deleted_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > now()))`)));
   return Number(r?.n ?? 0);
 }
 

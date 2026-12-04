@@ -61,6 +61,13 @@ test("keys at the last slot: of two made at once, exactly one lands", live, asyn
   await db.insertApiKeyDb(a as never);
   assert.equal(await db.liveKeyCountDb(TENANT), 0);
   await db.revokeApiKeyDb(TENANT, a.id);
+  // A successor past its expiry hides nothing (Codex code r4 #1).
+  const expired = row({ expiresAt: new Date(Date.now() - 60_000).toISOString(), origin: "cli-login" });
+  await db.insertApiKeyDb(expired as never);
+  const pred = row({ replacedBy: expired.id });
+  await db.insertApiKeyDb(pred as never);
+  assert.equal(await db.liveKeyCountDb(TENANT), 1);
+  await db.revokeApiKeyDb(TENANT, pred.id);
   const gone = row();
   await db.insertApiKeyDb(gone as never);
   await db.deleteApiKeyDb(TENANT, gone.id);
