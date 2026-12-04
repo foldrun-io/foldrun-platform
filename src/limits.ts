@@ -41,12 +41,17 @@ export async function accountPriority(tenant: string): Promise<number> {
  *  put them ahead of every paying account; the fast lane is a plan's. */
 async function accountLane(tenant: string): Promise<"high" | "normal" | "low"> {
   const plan = await billing().plan(tenant);
-  if (plan?.priority) return plan.priority;
+  // The account's own `priority: low` lowers the plan's lane, never raises
+  // it (as the docs always said; plan limits slice 4, Codex r1).
+  if (ownLaneIsLow(tenant)) return "low";
+  return plan?.priority ?? "normal";
+}
+
+function ownLaneIsLow(tenant: string): boolean {
   try {
-    const raw = configMatter(fs.readFileSync(path.join(accountDir(tenant), "AGENTS.md"), "utf8")).data?.priority;
-    return raw === "low" ? "low" : "normal";
+    return configMatter(fs.readFileSync(path.join(accountDir(tenant), "AGENTS.md"), "utf8")).data?.priority === "low";
   } catch {
-    return "normal";
+    return false;
   }
 }
 

@@ -23,11 +23,13 @@ const billing = async () => (await import("./billing.ts")).billing();
 export type PlanTier = "wallet" | "starter" | "pro" | "max";
 export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max"];
 
-/** Slice 1, then slice 2 (work at once). Later slices add names here with their settings. */
+/** Slice 1, then slice 2 (work at once), 3 (compute), 4 (run length, lane).
+ *  Later slices add names here with their settings. */
 export type PlanLimitName =
   | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
   | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once"
-  | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib";
+  | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib"
+  | "run_minutes" | "fast_lane";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
  *  shortest gap between two scheduled fires; switch: allowed or not;
@@ -45,8 +47,9 @@ export interface PlanLimitDef {
    *  run, a cloud koder turn or a cloud browser waits for one of the
    *  account's own to finish, as a step waits for compute). */
   waits?: true;
-  /** What an amount is measured in (slice 3: "vCPU", "GiB"). */
-  unit?: "vCPU" | "GiB";
+  /** What an amount is measured in (slice 3: "vCPU", "GiB"; slice 4:
+   *  "minutes", a whole number of them). */
+  unit?: "vCPU" | "GiB" | "minutes";
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -65,6 +68,13 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the account's running steps hold together", per: "account", waits: true },
   { name: "sandbox_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU in one sandbox", per: "account" },
   { name: "sandbox_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory in one sandbox", per: "account" },
+  // How long one run may be active (its time parked waiting for a person,
+  // a `wait:` or room is not counted); past it the run is stopped as a
+  // person's stop would, settled as any stop. Fixed when the run is first
+  // driven: a move down never cuts a run already going.
+  { name: "run_minutes", kind: "amount", unit: "minutes", noun: "minutes one run may be active", per: "account" },
+  // The fast queue lane (the plan's `priority: high`). Nothing is refused.
+  { name: "fast_lane", kind: "switch", noun: "the fast queue lane", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
@@ -101,9 +111,10 @@ export interface PlanLimitsAnswer {
   /** The operator's hand levers may set the project count (adminPlan.workspaces). */
   projectsOverride?: number | "unlimited" | null;
   /** The operator's hand levers on the work-at-once limits (adminPlan
-   *  concurrency, codeSessions, browsers): where one is placed it holds the
-   *  account, whatever the plan's figure (slice 2). */
-  overrides?: Partial<Record<PlanLimitName, number | "unlimited">>;
+   *  concurrency, codeSessions, browsers; slice 4 runMinutes, and priority
+   *  as the fast lane): where one is placed it holds the account, whatever
+   *  the plan's figure (slice 2). */
+  overrides?: Partial<Record<PlanLimitName, number | "unlimited" | boolean>>;
   /** Why limits read off although the switch is on (a figure missing or
    *  malformed in this process's settings): said by the GET route. */
   problem?: string;
@@ -141,8 +152,22 @@ export async function limitsSwitchedOn(tenant: string): Promise<boolean> {
 export function allowedOf(a: PlanLimitsAnswer, name: PlanLimitName): PlanLimitValue {
   if (name === "projects" && (a.projectsOverride === "unlimited" || (typeof a.projectsOverride === "number" && a.projectsOverride > 0))) return a.projectsOverride;
   const o = a.overrides?.[name];
-  if (o === "unlimited" || (typeof o === "number" && o > 0)) return o;
+  if (o === "unlimited" || typeof o === "boolean" || (typeof o === "number" && o > 0)) return o;
   return a.table[a.tier]?.[name] ?? null;
+}
+
+/** How long one run of the account may be active (slice 4), asked once when
+ *  a run is first driven (core PlatformHooks.runLength): the figure that
+ *  holds the account, read fresh (a purchase is seen at once), and whose it
+ *  is for the run's trail. Null where nothing holds it (no plans, limits
+ *  off, an exempt account). A plan that cannot be read throws. */
+export async function planRunLength(tenant: string): Promise<{ minutes: number; by: string } | null> {
+  const a = await enforcedLimits(tenant, { fresh: true });
+  if (!a) return null;
+  const v = allowedOf(a, "run_minutes");
+  if (typeof v !== "number" || !(v > 0)) return null;
+  const by = a.overrides?.run_minutes !== undefined ? "the figure set for this account" : a.tier === "wallet" ? "a wallet-only account" : `the ${PLAN_LABEL[a.tier]} plan`;
+  return { minutes: v, by };
 }
 
 /** May a count of `current` grow by `adding`? Unlimited and unset pass. */

@@ -173,6 +173,10 @@ export function installPlatform(): void {
           stepClosed: (a) => billing().stepClosed?.(a) ?? Promise.resolve(),
         }
       : {}),
+    // FOL-713 step 6, slice 4: how long one run may be active, fixed when it
+    // is first driven (core RunRecord.runLength). Nothing where no plan
+    // limits hold (self-hosting, limits off, an exempt account).
+    runLength: async (tenant) => (await import("./plan-limits.ts")).planRunLength(tenant),
     // Hosted or self-hosted — the one predicate the dashboard's commercial
     // surfaces ask. Decided by configuration, never by which build this is.
     edition,
