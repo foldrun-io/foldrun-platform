@@ -221,7 +221,7 @@ export async function isBlocked(tenant: string, customer: string): Promise<boole
   return blocked;
 }
 
-const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account — nothing was started (an admin unblocks it in Settings → API keys → Customers)`);
+const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account — nothing was started (an admin unblocks it in API keys → Customers)`);
 
 // ---------------------------------------------------------------- the checks
 
