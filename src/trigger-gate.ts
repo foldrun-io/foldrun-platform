@@ -134,6 +134,12 @@ async function idemQuery(text: string, values: unknown[]): Promise<{ rows: Recor
   if (!pool) throw new Error("trigger gate: no database");
   return pool.query(text, values);
 }
+/** Expired marks go, at most every ten minutes per process. */
+function pruneIdem(now: number): void {
+  if (now - lastIdemPrune <= 10 * 60_000) return;
+  lastIdemPrune = now;
+  void idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND NOT (${LIVE})`, []).catch((err) => cacheMissed("idem-prune", err));
+}
 const dbSeen: SeenStore = {
   async get(h) {
     const r = await idemQuery(`SELECT data FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND key = $1 AND ${LIVE}`, [h]);
@@ -150,14 +156,14 @@ const dbSeen: SeenStore = {
        RETURNING 1 AS made`,
       [h, JSON.stringify({ ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) })],
     );
-    if (now - lastIdemPrune > 10 * 60_000) {
-      lastIdemPrune = now;
-      void idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND NOT (${LIVE})`, []).catch((err) => cacheMissed("idem-prune", err));
-    }
+    pruneIdem(now);
     if (r.rows.length) return { dup: false };
     return { dup: true, runId: (await dbSeen.get(h, now))?.runId ?? "" };
   },
-  async put(h, _now, tenant, runId) {
+  async put(h, now, tenant, runId) {
+    // Every way a mark is written prunes: a webhook-only install writes
+    // only here (FOL-729, Codex r1).
+    pruneIdem(now);
     await idemQuery(
       `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ('', 'idem', $1, $2::jsonb)
        ON CONFLICT (tenant, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
