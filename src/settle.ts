@@ -16,7 +16,7 @@
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { accountDir, listTenants, readRun, writeRunAsync, runListMeter, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { accountDir, listTenants, readRun, writeRunAsync, runListMeter, meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
@@ -62,7 +62,8 @@ const chargeRun: Charge = async (tenant, workspace, runId, run) => {
     // so it survives the run record being pruned. At the prices the run
     // was admitted under, when it was stamped with them.
     // And who pays (FOL-595): the member the run was admitted for.
-    { flow: run.flow, steps: run.steps, pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
+    // The steps as the meter read them (saved goes a dead worker never wrote as rows included, FOL-713 B3b-4).
+    { flow: run.flow, steps: meteredSteps(run), pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
   );
 };
 
