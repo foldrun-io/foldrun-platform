@@ -121,9 +121,14 @@ export interface OpenCall {
   /** FOL-660: the run step's meter id, from its lease (schema.ts meter):
    *  which step made the call. Recorded only; nothing is held by it. */
   meter?: string | null;
+  /** FOL-713 B3c: a call whose money is on the plan pot is funded here, on
+   *  the row's own transaction, before its counters and the row: the
+   *  funding and the row commit together or not at all. Null: funded; else
+   *  the refusal, said as it is (the transaction rolled back). */
+  fund?: (t: Db, id: string) => Promise<{ status: number; message: string; code: string } | null>;
 }
 
-export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number };
+export type Reserved = { ok: true; id: string } | { ok: false; reason: string; spentUsd: number; capUsd: number; /** The pot's own refusal (FOL-713 B3c), said with its status and code. */ refusal?: { status: number; message: string; code: string } };
 
 export const dayOf = (at: Date) => at.toISOString().slice(0, 10);
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -185,7 +190,11 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     spentUsd: round6(spent),
     capUsd: cap,
     reason:
-      cap > 0
+      // A call on the plan pot (FOL-713 B3c) is the wallet's whatever part of
+      // it the plan's credit pays: the budget counts all of it.
+      cap > 0 && call.payerReason === POT_KEY_REASON
+        ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} spent from the wallet; each call is held at the most it could cost) — raise the key's wallet budget (dashboard: the API keys page)`
+        : cap > 0
         ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} from bought credits; each call is held at the most it could cost) — the plan pays while it has room; raise the key's wallet budget (dashboard: the API keys page) or wait for the plan's reset`
         : "this key is paid by the plan only, and the plan does not cover this call now — it resets on its own; to let bought credits pay, give the key a wallet budget (dashboard: the API keys page)",
   });
@@ -225,8 +234,15 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     // (fillCounters), holding no counter row, then the hold is tried again.
     // A guard-cleared counter can go missing again in between; a few rounds
     // settle it, and a call that still finds none is refused, never let by.
+    // The pot's funding (FOL-713 B3c) first in the transaction, after the
+    // shared admission lock and before any counter: its plan-admit and
+    // ledger locks come before every counter this account's closes take.
+    const fund = call.fund ? async (t: Db): Promise<Reserved | null> => {
+      const no = await call.fund!(t, id);
+      return no ? { ok: false, reason: no.message, spentUsd: 0, capUsd, refusal: no } : null;
+    } : undefined;
     for (let round = 0; ; round++) {
-      const got = await holdCall(call.tenant, scopes, (t) =>
+      const got = await holdCall(call.tenant, scopes, fund, (t) =>
         t.insert(modelUsage).values({
           id,
           tenant: row.tenant,
@@ -358,9 +374,9 @@ export async function closeUntilLanded(
 
 /** Close a call with what it cost. `estimated` when no usage came back:
  *  the estimate it held stands as the charge. */
-export async function closeCall(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now = new Date()): Promise<void> {
+export async function closeCall(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now = new Date(), opts: CloseOpts = {}): Promise<void> {
   if (databaseEnabled()) {
-    await closeCallDb(id, outcome, now);
+    await closeCallDb(id, outcome, now, opts);
     return;
   }
   await fileLocked(() => {
@@ -386,44 +402,97 @@ export async function closeCall(id: string, outcome: { tokens: UsageTokens; cost
  *  it cost, in one transaction: the counter of the day the call was held,
  *  and a gateway key's counters at the row's own margin. A row already
  *  closed or settled changes nothing — the hold stands as the charge. */
-async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now: Date): Promise<void> {
-  await tx(async (t) => {
-    await counting(t);
-    const [r] = (
-      // The account's spend lock, shared, in the same statement: closes never
-      // wait on each other, but a counter's fill (the same lock, exclusive)
-      // waits for this close and reads its cost, so a close's move is never
-      // lost to a fill running beside it (Codex).
-      await t.execute(sql`SELECT tenant, day, job, customer, cost_usd::text AS cost, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL FOR UPDATE`)
-    ).rows as { tenant: string; day: string; job: string | null; customer: string | null; cost: string; margin: string | null; covered: boolean }[];
-    if (!r) return;
-    let final: number;
-    if ("estimated" in outcome) {
-      // No usage came back: billed at the estimate. A hold above it (an
-      // account key's wallet bound) gives back the rest; an estimate is
-      // never raised over its hold (Codex review, FOL-208).
-      final = outcome.costUsd !== undefined ? Math.min(round6(outcome.costUsd), Number(r.cost)) : Number(r.cost);
-      await t.update(modelUsage).set({ status: "estimated", closedAt: now, costUsd: final.toFixed(6) }).where(eq(modelUsage.id, id));
-    } else {
-      final = round6(outcome.costUsd);
-      await t
-        .update(modelUsage)
-        .set({
-          status: "closed",
-          closedAt: now,
-          inputTokens: outcome.tokens.input,
-          outputTokens: outcome.tokens.output,
-          cacheReadTokens: outcome.tokens.cacheRead,
-          cacheWriteTokens: outcome.tokens.cacheWrite,
-          costUsd: final.toFixed(6),
-        })
-        .where(eq(modelUsage.id, id));
-    }
-    await moveHeld(t, r, final);
-  });
+async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now: Date, opts: CloseOpts = {}): Promise<void> {
+  // A call funded on the plan pot (FOL-713 B3c, `payer_reason = 'pot'`) is
+  // closed onto its hold, whatever the switch says now: read as any row
+  // first; a pot row found unprepared rolls that attempt back (nothing
+  // written) and is closed again with its account and waiver read once
+  // through the pool, its ledger lock taken before the row and the counters.
+  // A wallet row's close reads nothing more than before.
+  let pot: { tenant: string; waived: unknown } | null = null;
+  for (let attempt = 0; ; attempt++) {
+    const again = await tx(async (t) => {
+      await counting(t);
+      let at = now;
+      if (pot) {
+        // The ledger before the row and the counters: an admission of the
+        // same account holds the ledger before its counters, so a close
+        // never holds a counter while it waits for that ledger. One instant
+        // for the row and its hold: the database's, once the lock is held.
+        await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`ledger:${pot.tenant}`}))`);
+        const [{ us }] = (await t.execute(sql`SELECT (extract(epoch from clock_timestamp()) * 1000000)::bigint AS us`)).rows as { us: string | number }[];
+        at = new Date(Math.ceil(Number(us) / 1000));
+      }
+      // The sweep's close of an abandoned call: still silent, and still no
+      // direct tool call's to settle, re-checked under its row lock.
+      const silent = opts.silentBefore ? sql` AND coalesce(last_seen_at, created_at) < ${opts.silentBefore} AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${id} AND NOT tc.hold_settled)` : sql``;
+      const [r] = (
+        // The account's spend lock, shared, in the same statement: closes never
+        // wait on each other, but a counter's fill (the same lock, exclusive)
+        // waits for this close and reads its cost, so a close's move is never
+        // lost to a fill running beside it (Codex).
+        await t.execute(sql`SELECT tenant, day, job, customer, provider, model, payer_reason, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL${silent} FOR UPDATE`)
+      ).rows as { tenant: string; day: string; job: string | null; customer: string | null; provider: string; model: string; payer_reason: string | null; cost: string; estimate: string | null; margin: string | null; covered: boolean }[];
+      if (!r) return false;
+      if (isPotReason(r.payer_reason) && !pot) return true;
+      let final: number;
+      if ("estimated" in outcome) {
+        // No usage came back: billed at the estimate. A hold above it (an
+        // account key's wallet bound) gives back the rest; an estimate is
+        // never raised over its hold (Codex review, FOL-208). An abandoned
+        // call (`atEstimate`) is billed at what its row says it is billed
+        // at, as markSettled bills it.
+        const asked = outcome.costUsd ?? (opts.atEstimate && r.estimate !== null ? Number(r.estimate) : undefined);
+        final = asked !== undefined ? Math.min(round6(asked), Number(r.cost)) : Number(r.cost);
+        await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6) }).where(eq(modelUsage.id, id));
+      } else {
+        final = round6(outcome.costUsd);
+        await t
+          .update(modelUsage)
+          .set({
+            status: "closed",
+            closedAt: at,
+            inputTokens: outcome.tokens.input,
+            outputTokens: outcome.tokens.output,
+            cacheReadTokens: outcome.tokens.cacheRead,
+            cacheWriteTokens: outcome.tokens.cacheWrite,
+            costUsd: final.toFixed(6),
+          })
+          .where(eq(modelUsage.id, id));
+      }
+      await moveHeld(t, r, final);
+      // Its charge frozen on its hold, under the ledger lock taken above.
+      if (pot) {
+        const { billing } = await import("./billing.ts");
+        await billing().meterClose!(t, pot.tenant, id, { costUsd: final, margin: r.margin === null ? null : Number(r.margin), provider: r.provider, model: r.model, waived: pot.waived, at });
+      }
+      return false;
+    });
+    if (!again) return;
+    if (attempt > 0) throw new Error(`the call ${id} is the plan pot's and could not be closed onto its hold`);
+    const { billing } = await import("./billing.ts");
+    const b = billing();
+    pot = b.meterCloseFacts && b.meterClose ? await b.meterCloseFacts(id) : null;
+    // A pot row this build cannot close onto its hold stays open: never
+    // closed as a wallet row (its funding would claim forever).
+    if (!pot) throw new Error(`the call ${id} is the plan pot's and this build keeps no pot`);
+  }
 }
 
-type HeldRow = { tenant: string; day: string; job: string | null; customer: string | null; cost: string; margin: string | null; covered: boolean };
+/** What a close may ask beyond its outcome. `silentBefore`: only a call still
+ *  silent since before this instant, re-checked under its row lock (the
+ *  sweep's close of an abandoned call). `atEstimate`: an estimated close at
+ *  what the row says it is billed at (estimate_usd) when below its hold. */
+export type CloseOpts = { silentBefore?: Date; atEstimate?: boolean };
+
+/** The payer reason of a call whose money is on the plan pot (FOL-713 B3c);
+ *  `POT_KEY_REASON` when its admission also counted it on its key's wallet
+ *  budget (the close then moves that counter, and only then). */
+export const POT_REASON = "pot";
+export const POT_KEY_REASON = "pot-wallet";
+export const isPotReason = (r: string | null | undefined): boolean => r === POT_REASON || r === POT_KEY_REASON;
+
+type HeldRow = { tenant: string; day: string; job: string | null; customer: string | null; cost: string; margin: string | null; covered: boolean; payer_reason?: string | null };
 
 /** The counter moves that take a row from its hold (`r.cost`) to `final`,
  *  in the counters' one order — the order admission holds them in. */
@@ -443,7 +512,9 @@ function heldMoves(r: HeldRow, final: number, move: (scope: string, delta: numbe
     move(`jobday:${r.job}:${r.day}`, charged);
     // An account key's wallet budget: a call the wallet pays. A counter
     // that was never made (any other key) is not there to move.
-    if (!r.covered) move(`jobwallet:${r.job}`, charged);
+    // A pot call counts there only when its admission counted it (FOL-713
+    // B3c: POT_KEY_REASON); one whose key's budget was not asked never did.
+    if (!r.covered && r.payer_reason !== POT_REASON) move(`jobwallet:${r.job}`, charged);
   }
   // The end customer's day (FOL-168), at the margin its hold was taken at.
   if (r.customer && r.margin !== null) {
@@ -495,11 +566,16 @@ async function holdOn(t: Db, tenant: string, scope: string, add: number, cap: nu
 async function holdCall(
   tenant: string,
   scopes: { scope: string; add: number; cap: number | null; full: (spent: number, cap: number) => Reserved }[],
+  fund: ((t: Db) => Promise<Reserved | null>) | undefined,
   insert: (t: Db) => Promise<unknown>,
 ): Promise<"ok" | "missing" | Reserved> {
   try {
     return await tx(async (t) => {
       await counting(t, tenant);
+      if (fund) {
+        const no = await fund(t);
+        if (no) throw new Rollback(no);
+      }
       for (const sc of scopes) {
         const got = await holdOn(t, tenant, sc.scope, sc.add, sc.cap);
         if (got === "missing") throw new Rollback("missing");
@@ -560,7 +636,7 @@ function counterSum(tenant: string, scope: string, day: string, job: string | nu
     return sql`SELECT coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) FROM model_usage WHERE tenant = ${tenant} AND customer = ${customer} AND day = ${day}`;
   }
   if (scope.startsWith("jobwallet:")) {
-    return sql`SELECT coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false`;
+    return sql`SELECT coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0) FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false AND coalesce(payer_reason, '') <> ${POT_REASON}`;
   }
   return scope.startsWith("day:")
     ? sql`SELECT coalesce(sum(cost_usd), 0) FROM model_usage WHERE tenant = ${tenant} AND day = ${day}`
@@ -722,12 +798,15 @@ export async function walletSpentByJob(tenant: string, job: string, margin = 1, 
     const ended = opts.finished ? sql` AND status <> 'open'` : sql``;
     const [r] = (
       await ormRequired().execute(
-        sql`SELECT coalesce(sum(cost_usd * coalesce(margin, ${margin})), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false${ended}`,
+        // A pot call its key's budget never counted (FOL-713 B3c, plain 'pot')
+        // is not the budget's: as its counter reads it (counterSum).
+        // Each row rounded as its counter holds it (counterSum), then summed.
+        sql`SELECT coalesce(sum(round(cost_usd * coalesce(margin, ${margin}::numeric), 6)), 0)::text AS s FROM model_usage WHERE tenant = ${tenant} AND job = ${job} AND coalesce(covered, false) = false AND coalesce(payer_reason, '') <> ${POT_REASON}${ended}`,
       )
     ).rows as { s: string }[];
     return round6(Number(r?.s ?? 0));
   }
-  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true && (!opts.finished || x.status !== "open")).reduce((n, x) => n + x.costUsd * (x.margin ?? margin), 0));
+  return round6(readFile().filter((x) => x.tenant === tenant && x.job === job && x.covered !== true && x.payerReason !== POT_REASON && (!opts.finished || x.status !== "open")).reduce((n, x) => n + round6(x.costUsd * (x.margin ?? margin)), 0));
 }
 
 /** The calls one run made (for its charge and the per-step trace). */
@@ -803,13 +882,15 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
       // limit, so a backlog of them never fills the page (FOL-303, Codex review).
       // Nor an open hold a direct tool call (FOL-520, tool_calls) still owns: its row settles it from the call's outcome
       // (tool-calls.ts sweepToolCalls). Left out before the limit too, so a backlog of them never stalls the rest (Codex).
-      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
+      // A call funded on the plan pot (FOL-713 B3c) is the pot's sweep to
+      // close and settle (its own lines land what its hold froze): never here.
+      .where(and(isNull(modelUsage.settledKey), sql`coalesce(${modelUsage.payerReason}, '') NOT IN (${POT_REASON}, ${POT_KEY_REASON})`, sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);
   }
   return readFile()
-    .filter((x) => x.settledKey === null && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()) && !(x.status === "open" && x.provider === "foldrun" && x.model === "tool:code_run"))
+    .filter((x) => x.settledKey === null && !isPotReason(x.payerReason) && (x.status !== "open" || Date.parse(x.lastSeenAt ?? x.createdAt) < cutoff.getTime()) && !(x.status === "open" && x.provider === "foldrun" && x.model === "tool:code_run"))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(0, limit);
 }

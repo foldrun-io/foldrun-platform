@@ -54,7 +54,7 @@ export function setEntitlementForTests(fn: ((tenant: string) => Entitlement | Pr
   forTests = fn;
 }
 
-export async function entitlementOf(tenant: string, opts: { fresh?: boolean; door?: "run" } = {}): Promise<Entitlement> {
+export async function entitlementOf(tenant: string, opts: { fresh?: boolean; door?: "run" | "model" } = {}): Promise<Entitlement> {
   const b = billing();
   if (forTests && b.enabled()) return forTests(tenant);
   if (!b.enabled() || !b.entitlement) return { kind: "exempt", reason: "self-hosted" };
@@ -75,7 +75,7 @@ export function refusalOf(e: Entitlement): BillingRefusal | null {
 
 /** Refuse new paid work for an account without a subscription. Fresh by
  *  default: admission must see a plan that ended a second ago. */
-export async function requireSubscription(tenant: string, opts: { fresh?: boolean; door?: "run" } = { fresh: true }): Promise<Entitlement> {
+export async function requireSubscription(tenant: string, opts: { fresh?: boolean; door?: "run" | "model" } = { fresh: true }): Promise<Entitlement> {
   const e = await entitlementOf(tenant, opts);
   const refused = refusalOf(e);
   if (refused) throw refused;

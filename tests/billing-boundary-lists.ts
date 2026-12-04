@@ -21,6 +21,7 @@ export const PRIVATE = new Set([
   "plan-renewal-card",
   "hold-funding",
   "run-funding",
+  "meter-funding",
   "operator-levers",
   "wallet",
   "pricing",

@@ -2939,7 +2939,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
     if (standing === "unreadable") return answer(503, { error: "unavailable", message: LOGIN_STANDING_UNREADABLE });
     if (standing === "no") {
       // Held (FOL-713 B3): a 409 to try later, not "buy a plan".
-      const e = await entitlementOf(lease.tenant);
+      const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return answer(409, { error: e.code, message: e.message });
       return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
     }
@@ -4199,7 +4199,7 @@ async function forwardToDoor(
     const standing = await loginStandingOf(lease.tenant).catch((): "unreadable" => "unreadable");
     if (standing === "unreadable") return refuse(503, LOGIN_STANDING_UNREADABLE);
     if (standing === "no") {
-      const e = await entitlementOf(lease.tenant);
+      const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return refuse(409, e.message);
       return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
     }

@@ -2636,6 +2636,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // 15 Nov 2026): still on the login, metered — the wallet pays Anthropic's
   // API price for it. The limit it is past, for a refusal.
   let extraOnLogin: string | null = null;
+  // The account's money is on the plan pot (FOL-713 B3c; the pool's `pot`):
+  // every login call is metered as an extra one is, its hold funded on the
+  // pot, and a refusal is the pot's own, said alone.
+  let potLogin = false;
   // A run on the subscription the logins cannot serve (none, or none with
   // room, while the account is inside its share — owner, 23 Nov 2026: one
   // subscription, the pool under it is ours to supply): foldrun's own key,
@@ -2664,7 +2668,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5", [UNSENT]: "1" }, "billing_unreadable");
     if (standing === "no") {
       // Held (FOL-713 B3): said as that, a 409 to try later, not "no plan".
-      const e = await entitlementOf(who.tenant);
+      const e = await entitlementOf(who.tenant, { door: "model" });
       if (e.kind === "held") return fail(res, 409, e.message, { [UNSENT]: "1" }, e.code);
       return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
@@ -2697,11 +2701,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, {}, picked.refuse.code ?? "login_share");
       else if ("refuse" in picked) {
         onWallet = { message: picked.refuse.message };
+        // A pot account with every login full (FOL-713 B3c): metered on the
+        // key, its refusal the pot's own, said alone.
+        if (picked.refuse.pot) potLogin = true;
         token = null;
       } else {
         token = picked.token;
         pooled = { pool, login: picked.login, model };
         if (picked.extra) extraOnLogin = picked.extra;
+        if (picked.pot) potLogin = true;
       }
     } else if (poolOnly) return fail(res, 503, "the Claude subscription cannot be served on this installation", { "x-should-retry": "false" });
     else token = loginToken();
@@ -2766,7 +2774,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Extra usage on, and the wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
-      const message = limit && !notTheWallet(admitted.refuse.code) ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
+      const message = limit && !potLogin && !notTheWallet(admitted.refuse.code) ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
       // Refused before any hold or send: said so, so a caller inside the
       // door (review, debate) keeps nothing claimed (Codex).
       return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code, admitted.refuse.detail);
@@ -2908,7 +2916,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       route.path,
       customerBody(),
     );
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || potLogin || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
     metered = "metered" in admitted ? admitted.call : null;
@@ -3047,7 +3055,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // when — not Anthropic's own 429 (Codex, 2 Dec 2026).
       if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (!poolOnly || !supplyKeyOf(provider))) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
         const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         if (next && "refuse" in next && ((next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
           await reply.body?.cancel().catch(() => {});
@@ -3081,7 +3089,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (pooled) {
         // The pool hears of this try, and says which login the next goes on.
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
         const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         // No login to go on: the pool's own refusal, as on the first pick
         // (a used-up share is not mended by coming back in a moment).
@@ -3214,7 +3222,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const got = await readCapped(upstream, MODEL_LIST_MAX_BYTES);
     clearTimeout(idle);
     if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
     const listed = pricedModels(got, search, (id) => !FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider)));
     if (typeof listed !== "string") return fail(res, 400, listed.error);
@@ -3224,6 +3232,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   res.writeHead(upstream.status, out);
+  // A pot account's streamed login reply with no output closes at nothing
+  // (FOL-713 B3c): only when a pooled login served this final reply.
+  if (metered) metered.freeEmptyStream = potLogin && pooled !== null;
   metered?.start(upstream.headers.get("content-type"));
   const tap = pathname === "/v1/messages" ? new ReplyTap(upstream.headers.get("content-type"), traceActive(who.tenant)) : null;
   if (tap) { const o = observe(res); o.tap = tap; o.provider = String(provider); o.model = String(loggedModel ?? ""); }
@@ -3243,7 +3254,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     if (!pooled) return;
     await pooled.pool
-      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
+      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}), streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
       .catch((e) => opsError("gateway.login_record_failed", e));
   };
   if (!upstream.body) {
@@ -4489,9 +4500,11 @@ export async function loginAllowedFor(tenant: string): Promise<boolean> {
 export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "unreadable"> {
   // Held (FOL-713 B3) closes the operator's own grant too: a switched
   // account's login calls wait for their door (Codex on B3a, round 3).
-  if (loginAllowedFn(tenant)) return (await entitlementOf(tenant)).kind === "held" ? "no" : "yes";
+  // The model door (FOL-713 B3c): a switched account's login calls are
+  // funded on its plan pot, so they no longer wait.
+  if (loginAllowedFn(tenant)) return (await entitlementOf(tenant, { door: "model" })).kind === "held" ? "no" : "yes";
   if (!loginPoolFn()) return "no";
-  const e = await entitlementOf(tenant);
+  const e = await entitlementOf(tenant, { door: "model" });
   if (e.kind === "unreadable") {
     opsError("gateway.login_allowed_not_read", new Error(`the subscription of ${tenant} could not be read`));
     return "unreadable";
