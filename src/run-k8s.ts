@@ -944,7 +944,11 @@ export async function applyRetrying(
 }
 
 function kcSync(args: string[], input?: string): { status: number | null; out: string } {
-  const res = spawnSync(kubectl(), args, { encoding: "utf8", input });
+  // Bounded: a kubectl that hangs (an API server that stops answering) must
+  // not hold the process's one thread — a run-length stop runs on a worker
+  // timer beside every other run's (plan limits slice 4, Codex r2), and two
+  // calls together must stay well inside the worker's 30 s lease (r3).
+  const res = spawnSync(kubectl(), args, { encoding: "utf8", input, timeout: 10_000 });
   return { status: res.status, out: (res.stdout ?? "") + (res.stderr ?? "") };
 }
 
