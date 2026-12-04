@@ -599,6 +599,11 @@ export const flowState = pgTable(
      *  Here and not in Redis because a burst lost is a customer's event
      *  lost, which is more than Redis is allowed to hold. */
     pending: jsonb("pending"),
+    /** The burst taken to be started, apart from `pending` (FOL-730): a web
+     *  pod from before FOL-686 rewrites `pending` whole when it folds an
+     *  event in, and a taken burst kept inside it was lost with that write
+     *  during a rolling deploy. No older pod knows this column. */
+    firing: jsonb("firing"),
     quarantinedAt: timestamp("quarantined_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
   },

@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { flowState } from "./schema.ts";
@@ -139,6 +139,31 @@ export const liveBurst = (p: Pending | null | undefined): p is Pending => typeof
 /** A new burst's id. */
 export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 
+/**
+ * A row's two burst columns as the one Pending every reader works with (FOL-730).
+ * In the database a taken burst lives in its own `firing` column, because a
+ * web pod from before FOL-686 rewrites `pending` whole when it folds an event
+ * in, and a taken burst kept inside `pending` was lost with that write during
+ * a rolling deploy. A `pending.firing` written by a copy that kept it there
+ * (main between FOL-686 and FOL-730, never deployed) is read when the column
+ * is empty. The file, one process, keeps the combined shape.
+ */
+function joinBurst(pending: unknown, firing: unknown): Pending | undefined {
+  const p = pending && typeof pending === "object" ? (pending as Pending) : null;
+  const { firing: legacy, ...gathering } = p ?? ({} as Pending);
+  const fire = (firing && typeof firing === "object" ? (firing as Pending) : null) ?? legacy ?? null;
+  const live = liveBurst(gathering as Pending) ? (gathering as Pending) : null;
+  if (!live && !fire) return undefined;
+  return { ...(live ?? {}), ...(fire ? { firing: fire } : {}) } as Pending;
+}
+
+/** The Pending as its two columns: the gathering burst, and the taken one. */
+function splitBurst(p: Pending | null | undefined): { pending: Pending | null; firing: Pending | null } {
+  if (!p) return { pending: null, firing: null };
+  const { firing, ...gathering } = p;
+  return { pending: liveBurst(gathering as Pending) ? (gathering as Pending) : null, firing: firing ?? null };
+}
+
 /** The gates' memory of one flow. `undefined` fields are "nothing recorded". */
 export interface FlowCursor {
   /** When a trigger last started a run — the throttle measures from here. */
@@ -214,12 +239,13 @@ export async function getCursor(tenant: string, workspace: string, flow: string)
     return c;
   }
   const [r] = await ormRequired()
-    .select({ lastRunAt: flowState.lastRunAt, pending: flowState.pending, quarantinedAt: flowState.quarantinedAt })
+    .select({ lastRunAt: flowState.lastRunAt, pending: flowState.pending, firing: flowState.firing, quarantinedAt: flowState.quarantinedAt })
     .from(flowState)
     .where(and(eq(flowState.tenant, tenant), eq(flowState.workspace, workspace), eq(flowState.flow, flow)));
   const c: FlowCursor = {};
   if (r?.lastRunAt) c.lastRunAt = r.lastRunAt.getTime();
-  if (r?.pending) c.pending = r.pending as Pending;
+  const burst = joinBurst(r?.pending, r?.firing);
+  if (burst) c.pending = burst;
   if (r?.quarantinedAt) c.quarantinedAt = r.quarantinedAt.getTime();
   return c;
 }
@@ -245,7 +271,8 @@ export async function setCursor(tenant: string, workspace: string, flow: string,
     { tenant, workspace, flow },
     {
       lastRunAt: c.lastRunAt ? new Date(c.lastRunAt) : null,
-      pending: c.pending ?? null,
+      // The gathering burst only: a taken one is let go by takeBurst alone.
+      pending: splitBurst(c.pending).pending,
       quarantinedAt: c.quarantinedAt ? new Date(c.quarantinedAt) : null,
     },
   );
@@ -263,10 +290,15 @@ export async function heldBursts(): Promise<{ tenant: string; workspace: string;
     return out;
   }
   const rows = await ormRequired()
-    .select({ tenant: flowState.tenant, workspace: flowState.workspace, flow: flowState.flow, pending: flowState.pending })
+    .select({ tenant: flowState.tenant, workspace: flowState.workspace, flow: flowState.flow, pending: flowState.pending, firing: flowState.firing })
     .from(flowState)
-    .where(isNotNull(flowState.pending));
-  return rows.map((r) => ({ tenant: r.tenant, workspace: r.workspace, flow: r.flow, pending: r.pending as Pending }));
+    .where(or(isNotNull(flowState.pending), isNotNull(flowState.firing)));
+  const out: { tenant: string; workspace: string; flow: string; pending: Pending }[] = [];
+  for (const r of rows) {
+    const pending = joinBurst(r.pending, r.firing);
+    if (pending) out.push({ tenant: r.tenant, workspace: r.workspace, flow: r.flow, pending });
+  }
+  return out;
 }
 
 /** Every flow currently switched off, for the operator's health page. */
@@ -295,6 +327,7 @@ type Patch = Partial<{
   watchHash: string | null;
   lastRunAt: Date | null;
   pending: unknown;
+  firing: unknown;
   quarantinedAt: Date | null;
 }>;
 
@@ -335,7 +368,7 @@ export async function importFlowStateFiles(): Promise<number> {
       if (!k) continue;
       const patch: Patch = {
         lastRunAt: t.lastRun?.[key] ? new Date(t.lastRun[key]) : null,
-        pending: t.pending?.[key] ?? null,
+        ...splitBurst(t.pending?.[key]),
         quarantinedAt: t.quarantined?.[key] ? new Date(t.quarantined[key]) : null,
       };
       // The gate columns are the only ones this file knows; a row the
@@ -449,13 +482,14 @@ export async function sealBurst(tenant: string, workspace: string, flow: string,
     return f.pending![k].firing!;
   }
   return ormRequired().transaction(async (t) => {
-    const r = await t.execute<{ pending: Pending | null }>(sql`
-      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
-    const cur = r.rows[0]?.pending ?? null;
+    const r = await t.execute<{ pending: Pending | null; firing: Pending | null }>(sql`
+      SELECT pending, firing FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const cur = joinBurst(r.rows[0]?.pending, r.rows[0]?.firing);
     if (!same(cur)) return null;
     const next = seal(cur);
+    // The taken burst into its own column; `pending` gathers the next afresh.
     await t.execute(sql`
-      UPDATE flow_state SET pending = ${JSON.stringify(next)}::jsonb, updated_at = now()
+      UPDATE flow_state SET pending = NULL, firing = ${JSON.stringify(next.firing)}::jsonb, updated_at = now()
       WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
     return next.firing;
   });
@@ -490,12 +524,14 @@ export async function takeBurst(tenant: string, workspace: string, flow: string,
     return true;
   }
   return ormRequired().transaction(async (t) => {
-    const r = await t.execute<{ pending: Pending | null }>(sql`
-      SELECT pending FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
-    const next = drop(r.rows[0]?.pending ?? null);
+    const r = await t.execute<{ pending: Pending | null; firing: Pending | null }>(sql`
+      SELECT pending, firing FROM flow_state WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow} FOR UPDATE`);
+    const next = drop(joinBurst(r.rows[0]?.pending, r.rows[0]?.firing));
     if (next === false) return false;
+    const cols = splitBurst(next || null);
     await t.execute(sql`
-      UPDATE flow_state SET pending = ${next ? JSON.stringify(next) : null}::jsonb, updated_at = now()
+      UPDATE flow_state SET pending = ${cols.pending ? JSON.stringify(cols.pending) : null}::jsonb,
+        firing = ${cols.firing ? JSON.stringify(cols.firing) : null}::jsonb, updated_at = now()
       WHERE tenant = ${tenant} AND workspace = ${workspace} AND flow = ${flow}`);
     return true;
   });
