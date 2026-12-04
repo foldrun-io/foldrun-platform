@@ -41,7 +41,7 @@ import { parseAlerts, evaluateAlerts } from "../../foldrun-core/src/alerts.ts";
 import { readAgentsMd } from "../../foldrun-core/src/runner.ts";
 import { accountDir, workspaceDir, runDisplayStatus, runVerdict } from "../../foldrun-core/src/store.ts";
 import { outcomeOf } from "../../foldrun-core/src/outcome.ts";
-import { readLedger } from "./ledger.ts";
+import { readLedger, isRunStepLine } from "./ledger.ts";
 
 /** Fractions of a budget worth a warning. Two, not five: the first is "plan
  *  the rest of the month", the second is "this stops soon". More than that
@@ -141,7 +141,7 @@ async function warnOnAlerts(tenant: string, workspace: string, now: number): Pro
   const recent = runs.filter((r) => r.startedAt >= since && !r.test);
   const chargedUsd = config.creditsDay === undefined
     ? 0
-    : (await safelyAsync(() => readLedger(tenant), [])).filter((e) => e.kind === "run" && e.workspace === workspace && e.t >= since).reduce((n, e) => n + Math.max(0, -e.usd), 0);
+    : (await safelyAsync(() => readLedger(tenant), [])).filter((e) => (e.kind === "run" || isRunStepLine(e)) && e.workspace === workspace && e.t >= since).reduce((n, e) => n + Math.max(0, -e.usd), 0);
   const alerts = evaluateAlerts(
     config,
     {

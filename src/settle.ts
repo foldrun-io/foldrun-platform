@@ -98,8 +98,9 @@ export async function settleRun(
   // A record that is gone has nothing to charge from — unless the billing
   // edition settles the run from what its executions stored (B3b-3): only
   // a run it says is its own and owed goes on; any other is as before (no
-  // charge, its hold left to the sweep). A check that fails is retried.
-  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => true)) === true)) return null;
+  // charge, nothing released, its hold left to the sweep) — and so is a
+  // check that failed: the hourly redrive asks again (Codex on B3b-3, r2).
+  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => false)) === true)) return null;
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {

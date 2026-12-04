@@ -164,6 +164,13 @@ export interface LedgerEntry {
 
 export type LedgerBucket = "plan" | "bought";
 
+/** A run's step booked on its own line before its final one (FOL-713
+ *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
+ *  the run's money as much as its `kind: "run"` line. */
+export function isRunStepLine(e: Pick<LedgerEntry, "kind" | "reason" | "key">): boolean {
+  return e.kind === "adjustment" && e.reason === "usage" && /^run:[^:]+:exec:/.test(e.key ?? "");
+}
+
 /** The reasons a line can have. Stored as text; the list is the vocabulary
  *  every report, statement and burn figure reads through `entryReason`. */
 export type LedgerReason =

@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listWorkspaces, listRuns, workspaceDir, billedTokenCost, type RunRecord, type TokenUsage } from "../../foldrun-core/src/store.ts";
 import { STORAGE_DIR, accountDir } from "../../foldrun-core/src/store.ts";
-import { readLedger, micro } from "./ledger.ts";
+import { readLedger, micro, isRunStepLine } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
@@ -447,7 +447,7 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     // A run settled step by step (FOL-713 B3b-3) may have steps a boundary
     // booked on lines of their own (`run:<id>:exec:…`): their money is the
     // run's too, and its final line counts the run once, a zero included.
-    const stepLine = e.kind === "adjustment" && e.reason === "usage" && e.usd < 0 && /^run:[^:]+:exec:/.test(e.key ?? "");
+    const stepLine = isRunStepLine(e) && e.usd < 0;
     const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
     if (!stepLine && !potFinal && (e.kind !== "run" || e.usd >= 0)) continue;
     const runs = e.kind === "run" ? 1 : 0;
