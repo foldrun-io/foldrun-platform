@@ -69,7 +69,7 @@ test("the levers are the plan's, read only where the install charges; a missing,
     assert.equal(await accountCodeSessions("acme"), null);
     assert.equal(await accountBrowsers("acme"), null);
   });
-  await withBilling({ enabled: () => true, plan: async () => ({ browsers: "unlimited" }) }, async () => {
+  await withBilling({ enabled: () => true, plan: async () => ({ browsersUnlimited: true as const }) }, async () => {
     assert.equal(await accountBrowsers("acme"), "unlimited");
   });
   await withBilling({ enabled: () => true, plan: async () => null }, async () => {

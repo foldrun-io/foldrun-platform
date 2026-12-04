@@ -113,8 +113,8 @@ export async function accountCodeSessions(tenant: string): Promise<number | null
  *  queue's bound holds); null keeps the install's own per-account figure. */
 export async function accountBrowsers(tenant: string): Promise<number | "unlimited" | null> {
   if (!billing().enabled()) return null;
-  const v = (await billing().plan(tenant))?.browsers;
-  return v === "unlimited" ? "unlimited" : leverCount(v);
+  const p = await billing().plan(tenant);
+  return p?.browsersUnlimited === true ? "unlimited" : leverCount(p?.browsers);
 }
 
 /** The conversation a koder cloud job is started as: its session's id

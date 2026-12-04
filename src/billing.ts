@@ -202,9 +202,11 @@ export interface OperatorPlan {
   codeSessions?: number;
   /** Cloud browser calls with no run behind them (browse-jobs.ts) that may
    *  run at once: one past it waits for a browser of the account's own,
-   *  inside its start allowance (limits.ts accountBrowsers). "unlimited":
-   *  none of the account's own; the shared queue's bound still holds. */
-  browsers?: number | "unlimited";
+   *  inside its start allowance (limits.ts accountBrowsers). */
+  browsers?: number;
+  /** The plan's browsers at once is "unlimited": none of the account's
+   *  own; the shared queue's bound still holds. */
+  browsersUnlimited?: true;
   workspaces?: number;
   /** Runs that may wait for their turn at once; a start past it is refused
    *  (limits.ts waitingRunsCap). Set per plan. */

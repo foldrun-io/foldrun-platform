@@ -337,6 +337,14 @@ async function browserCap(tenant: string, now = Date.now(), opts: { fresh?: bool
   return cap;
 }
 
+/** The most one account's figure may take to read at a claim. */
+const CAP_READ_MS = 3_000;
+/** A promise's answer, or `late` once `ms` has passed. */
+function withinMs<T, L>(p: Promise<T>, ms: number, late: L): Promise<T | L> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<L>((r) => (timer = setTimeout(() => r(late), ms)))]).finally(() => clearTimeout(timer));
+}
+
 /** How many of an account's jobs may be live (queued, running or sent) at
  *  once: the install's per-account figure, or with a plan's browsers at
  *  once, that many running and the install's figure more waiting behind
@@ -573,16 +581,20 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
     SELECT DISTINCT tenant FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND ${sendBySql()} > now()`);
   const caps = new Map<string, number>();
   const seen: string[] = [];
-  for (const { tenant } of head.rows as { tenant: string }[]) {
-    // Fresh at the claim (Codex r2 #1): a pod's cached figure from before a
-    // move down never takes a browser the account no longer has.
-    const cap = await browserCap(tenant, now, { fresh: true });
+  // Fresh at the claim (Codex r2 #1): a pod's cached figure from before a
+  // move down never takes a browser the account no longer has. All at once,
+  // each within a short time (Codex r3 #4): one slow account's read never
+  // holds another's call past its start allowance.
+  const tenants = (head.rows as { tenant: string }[]).map((x) => x.tenant);
+  const read = await Promise.all(tenants.map((t) => withinMs(browserCap(t, now, { fresh: true }), CAP_READ_MS, "unreadable" as const)));
+  tenants.forEach((tenant, i) => {
+    const cap = read[i]!;
     // An account whose plan cannot be read now waits for the next claim; the
     // others go on (Codex r1 #11).
-    if (cap === "unreadable") continue;
+    if (cap === "unreadable") return;
     seen.push(tenant);
     if (typeof cap === "number") caps.set(tenant, cap);
-  }
+  });
   if (!seen.length) return null;
   const capOf = JSON.stringify(Object.fromEntries(caps));
   // Only accounts whose figure was read: one that joined the line since waits for the next claim.
