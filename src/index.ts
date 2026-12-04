@@ -163,6 +163,16 @@ export function installPlatform(): void {
     // starts a move, but a workspace another process moved is rows here too.
     ...(databaseEnabled() ? { records: pgRecords({ stepStateOn: () => setting("runs.step_state_store") === true, callsStoreOn: () => setting("runs.calls_store") === true, docsOn: () => setting("records.docs_store") === true }) } : {}),
     galleryDir: () => galleryRoot,
+    // FOL-713 B3b: step executions funded by the billing that funds them;
+    // registered only where it does (core changes nothing for a run when no
+    // hook is there: self-hosting, an install without billing).
+    ...(billing().stepAdmit
+      ? {
+          stepAdmit: (a) => billing().stepAdmit!(a),
+          stepAttempted: (a) => billing().stepAttempted?.(a) ?? Promise.resolve(),
+          stepClosed: (a) => billing().stepClosed?.(a) ?? Promise.resolve(),
+        }
+      : {}),
     // Hosted or self-hosted — the one predicate the dashboard's commercial
     // surfaces ask. Decided by configuration, never by which build this is.
     edition,

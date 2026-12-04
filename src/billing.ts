@@ -560,6 +560,12 @@ export interface Billing {
   closeHold?(t: Db, tenant: string, hold: string, billableUsd: number): Promise<HoldFunding | null>;
   voidHold?(t: Db, tenant: string, hold: string): Promise<HoldFunding | null>;
   landHolds?(t: Db, tenant: string, holds: readonly string[], line: import("./ledger.ts").LedgerEntry): Promise<import("./ledger.ts").LedgerEntry[] | null>;
+  /** FOL-713 B3b: a switched account's run funded step by step — core's
+   *  step execution hooks (foldrun-core platform.ts stepAdmit, stepAttempted,
+   *  stepClosed), answered for every account; nothing for an unswitched one. */
+  stepAdmit?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAdmit"]>>[0]): Promise<string | null>;
+  stepAttempted?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAttempted"]>>[0]): Promise<void>;
+  stepClosed?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepClosed"]>>[0]): Promise<void>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;

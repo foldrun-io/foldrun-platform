@@ -33,6 +33,11 @@ const waitMs = () => (Number(process.env.FOLDRUN_DATA_LOCK_WAIT_MS) > 0 ? Number
 export const dataLockFile = () => path.join(dataRoot(), ".people.lock");
 
 let sqlite: typeof import("node:sqlite") | null = null;
+// Every handle that holds the lock, until it is let go. Without this, a holder whose work is parked on a
+// promise nothing else references (a wait for a person, a timer it keeps itself) leaves its handle reachable
+// from nothing: the garbage collector closes it, and closing it lets go of the kernel lock while the holder
+// still runs. It did on Node 24 in CI, after FOL-574 merged; tests/data-lock.test.ts forces the collection.
+const holding = new Set<DatabaseSync>();
 async function openLock(): Promise<DatabaseSync> {
   // Loaded only here, so an install with a database never loads it (Node 22 prints it as experimental).
   sqlite ??= await import("node:sqlite");
@@ -77,6 +82,7 @@ async function acquire(until: number): Promise<() => void> {
         db.close();
         throw dataLockTimeout();
       }
+      holding.add(db);
       break;
     } catch (err) {
       if ((err as { code?: string }).code === "data_lock_timeout") throw err;
@@ -96,6 +102,7 @@ async function acquire(until: number): Promise<() => void> {
     try {
       db.exec("ROLLBACK");
     } finally {
+      holding.delete(db);
       db.close();
     }
   };
