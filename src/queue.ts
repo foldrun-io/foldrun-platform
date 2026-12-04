@@ -957,12 +957,18 @@ export function jobFileIsFor(file: string, tenant: string, workspace: string): b
  * hourly sweep is the backstop.
  */
 async function settleStopped(tenant: string, workspace: string, runId: string, driven: boolean): Promise<void> {
+  // A run whose money is the plan pot's (FOL-713 B3b-3) keeps its hold until
+  // its final line lands, and a driven one keeps its claim: its driver
+  // settles it at its end, or the worker that takes a dead driver's claim
+  // over does (the hourly redrive is the backstop). A check that fails is
+  // read as owed: nothing is let go that may still be needed.
+  const owed = databaseEnabled() && (await billing().runOwed?.(tenant, runId).catch(() => true)) === true;
   if (databaseEnabled()) {
-    const removed = await takeJobDb(runId, { tenant, workspace });
+    const removed = await takeJobDb(runId, { tenant, workspace }, { keepClaimed: owed });
     if (removed?.claimed) driven = true;
   }
   if (driven) {
-    await releaseReservation(tenant, runId).catch(() => {});
+    if (!owed) await releaseReservation(tenant, runId).catch(() => {});
     return;
   }
   await settleRun(tenant, workspace, runId);
@@ -1615,6 +1621,11 @@ export async function recoverQueue(): Promise<QueueRecovery> {
           continue;
         }
         if (!run || run.status === "completed" || run.status === "failed") {
+          // A finished run whose settlement on the plan pot is owed keeps its
+          // job (FOL-713 B3b-3): a stop left it with its driver, and whoever
+          // holds or takes the claim over settles the run, then lets it go.
+          // A check that fails keeps it too.
+          if (run && (await billing().runOwed?.(r.tenant, r.runId).catch(() => true)) === true) continue;
           await removeDb(r.runId);
           dropped.push(r.runId);
         }
@@ -1844,8 +1855,11 @@ export async function hourlyHousekeeping(): Promise<void> {
         await billing().daily(tenant, usage.totals.storageBytes);
       }
       // The history window (retention.ts): finished runs past it, deleted.
-      if (cutoff !== null) {
-        const pruned = pruneRunHistory(tenant, cutoff);
+      // A run whose pot settlement is still owed keeps its record (FOL-713
+      // B3b-3); when that cannot be read, nothing is pruned this pass.
+      const keep = cutoff === null ? null : await (billing().owedRuns?.(tenant) ?? Promise.resolve([])).then((r) => new Set(r.map((o) => o.runId))).catch(() => null);
+      if (cutoff !== null && keep) {
+        const pruned = pruneRunHistory(tenant, cutoff, keep);
         if (pruned) opsLog("info", "runs.pruned", { tenant, count: pruned });
       }
       // Held inputs whose run is gone (FOL-163): a run's delete releases its
@@ -2215,6 +2229,14 @@ export function startWorker() {
         try {
           const { tenant, workspace, runId, modelOverride, tags } = claim.job;
           const run = readRun(tenant, workspace, runId);
+          // A finished run whose claim this worker took over (FOL-713 B3b-3):
+          // a stop kept a pot run's claim with its driver, and a driver that
+          // died left it to whoever takes it over — who settles it. Nothing
+          // else happens to a finished run here.
+          if (run && (run.status === "completed" || run.status === "failed") && !drivingRuns.has(runId)) {
+            if ((await billing().runOwed?.(tenant, runId).catch(() => false)) === true) await settleRun(tenant, workspace, runId);
+            return;
+          }
           if (run && drivingRuns.has(runId)) {
             // Already being driven in this process: reconcile resumes an
             // idle parked run directly, outside the queue, and this job was

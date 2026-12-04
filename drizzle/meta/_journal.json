@@ -694,6 +694,13 @@
       "when": 1796359298858,
       "tag": "0098_session_turns",
       "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1796366910858,
+      "tag": "0099_ledger_run_total",
+      "breakpoints": true
     }
   ]
 }

@@ -21,6 +21,8 @@ import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
 import { markDelete, markGet, markList, markPut, marksInDatabase } from "./marks.ts";
+import { queuedRunIdsDb } from "./queue-db.ts";
+import { drivingRuns } from "../../foldrun-core/src/runner.ts";
 
 export interface Unsettled {
   tenant: string;
@@ -38,11 +40,18 @@ const dir = (tenant: string) => path.join(accountDir(tenant), "unsettled");
 const file = (tenant: string, runId: string) => path.join(dir(tenant), `${runId}.json`);
 
 /** What settling calls to charge; injectable so the failure path is testable
- *  without breaking a database. */
-export type Charge = (tenant: string, workspace: string, runId: string, run: RunRecord) => Promise<LedgerEntry | null>;
+ *  without breaking a database. `run` null: the record is gone (only the
+ *  billing edition's own settlement can charge such a run). */
+export type Charge = (tenant: string, workspace: string, runId: string, run: RunRecord | null) => Promise<LedgerEntry | null>;
 
-const chargeRun: Charge = (tenant, workspace, runId, run) =>
-  recordRunCost(
+const chargeRun: Charge = async (tenant, workspace, runId, run) => {
+  // A run whose money is the plan pot's (FOL-713 B3b-3) is settled by the
+  // billing edition: its executions' closes, its one final line and every
+  // hold it lands, in one transaction. Any other run: recordRunCost.
+  const pot = await billing().settleRun?.(tenant, workspace, runId, run);
+  if (pot) return pot.entry;
+  if (!run) return null;
+  return recordRunCost(
     tenant,
     workspace,
     runId,
@@ -55,6 +64,7 @@ const chargeRun: Charge = (tenant, workspace, runId, run) =>
     // And who pays (FOL-595): the member the run was admitted for.
     { flow: run.flow, steps: run.steps, pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
   );
+};
 
 /** Short, so a worker slot is not held for long over a database that is
  *  down — the hourly pass is the long retry. Overridable for tests. */
@@ -85,7 +95,9 @@ export async function settleRun(
   const backoff = opts.backoffMs ?? BACKOFF_MS;
   const log = opts.log;
   const run = readRun(tenant, workspace, runId);
-  if (!run) return null;
+  // A record that is gone has nothing to charge from — unless the billing
+  // edition settles the run from what its executions stored (B3b-3).
+  if (!run && !billing().settleRun) return null;
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {
@@ -128,7 +140,7 @@ export async function settleRun(
     fs.mkdirSync(dir(tenant), { recursive: true });
     fs.writeFileSync(file(tenant, runId), JSON.stringify(mark, null, 2));
   }
-  if (!previous) {
+  if (!previous && run) {
     await trail(tenant, workspace, run, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
   }
   if (log) log(`[foldrun] billing: run ${tenant}/${workspace}/${runId} unsettled after ${mark.attempts} attempt(s): ${lastError}`);
@@ -199,13 +211,20 @@ function safeTenants(): string[] {
  * a marker whose run no longer exists is dropped with a log line, because
  * there is nothing left to charge and nothing to charge it to.
  */
-export async function redriveUnsettled(tenant: string, opts: { charge?: Charge; log?: (line: string) => void } = {}): Promise<{ settled: string[]; still: string[] }> {
+export async function redriveUnsettled(
+  tenant: string,
+  opts: { charge?: Charge; log?: (line: string) => void; busy?: () => Promise<Set<string>> } = {},
+): Promise<{ settled: string[]; still: string[] }> {
   const log = opts.log;
   const settled: string[] = [];
   const still: string[] = [];
   for (const u of listUnsettled(tenant)) {
     const run = u.workspace ? readRun(tenant, u.workspace, u.runId) : null;
-    if (!run) {
+    // A record that is gone still owes what its executions stored, when its
+    // money is the plan pot's (B3b-3): settled from them, never dropped. A
+    // check that fails keeps the marker for the next pass.
+    const owed = !run && !!u.workspace && (await billing().runOwed?.(tenant, u.runId).catch(() => true)) === true;
+    if (!run && !owed) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
       else opsLog("info", "billing.unsettled_marker_dropped", { tenant, workspace: u.workspace, runId: u.runId });
@@ -217,8 +236,26 @@ export async function redriveUnsettled(tenant: string, opts: { charge?: Charge; 
       continue;
     }
     dropUnsettled(tenant, u.runId);
-    await trail(tenant, u.workspace, run, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
+    if (run) await trail(tenant, u.workspace, run, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
     settled.push(u.runId);
+  }
+  // Runs whose pot settlement is owed with no marker at all (B3b-3): a
+  // stopped run whose driver died, a worker that died before it settled.
+  // Each is settled once no worker holds it — none has its job in the queue
+  // (a claim kept for its driver, or a job about to be claimed) or drives it
+  // here — and its record, if it has one, says it is over.
+  const owed = (await billing().owedRuns?.(tenant).catch(() => [])) ?? [];
+  if (owed.length) {
+    const busy = await (opts.busy ?? queuedRunIdsDb)().catch(() => null);
+    for (const o of owed) {
+      if (!busy || settled.includes(o.runId) || still.includes(o.runId)) continue;
+      if (busy.has(o.runId) || drivingRuns.has(o.runId)) continue;
+      const run = readRun(tenant, o.workspace, o.runId);
+      if (run && run.status !== "completed" && run.status !== "failed") continue;
+      const result = await settleRun(tenant, o.workspace, o.runId, { charge: opts.charge, backoffMs: [], log });
+      if (result === false) still.push(o.runId);
+      else settled.push(o.runId);
+    }
   }
   return { settled, still };
 }

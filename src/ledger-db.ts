@@ -24,7 +24,7 @@ import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots">;
+type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots" | "runTotalUsd" | "executions">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -51,6 +51,8 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.payer ? { payer: r.payer } : {}),
     ...(r.draw ? { draw: r.draw as LedgerEntry["draw"] } : {}),
     ...(r.pots ? { pots: r.pots as LedgerEntry["pots"] } : {}),
+    ...(r.runTotalUsd === null || r.runTotalUsd === undefined ? {} : { runTotalUsd: Number(r.runTotalUsd) }),
+    ...(r.executions === null || r.executions === undefined ? {} : { executions: Number(r.executions) }),
     ...(typeof r.id === "number" ? { seq: r.id } : {}),
     ...(r.landedAt ? { landedAt: new Date(r.landedAt).toISOString() } : {}),
   };
@@ -138,6 +140,8 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       // A line from history keeps its draw but never its snapshot: the
       // file's pots never saw the lines already here (Codex on B2a, round 3).
       pots: asWritten ? null : (entry.pots ?? null),
+      runTotalUsd: entry.runTotalUsd === undefined ? null : entry.runTotalUsd.toString(),
+      executions: entry.executions ?? null,
     })
     .onConflictDoNothing()
     .returning({ id: ledger.id });
@@ -151,7 +155,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
       key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
-      draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt,
+      draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt, runTotalUsd: ledger.runTotalUsd, executions: ledger.executions,
     })
     .from(ledger)
     .where(eq(ledger.tenant, tenant))

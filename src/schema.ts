@@ -144,6 +144,12 @@ export const ledger = pgTable(
      *  the next line is drawn from, so a write reads one row, not the book.
      *  NULL where `draw` is. */
     pots: jsonb("pots"),
+    /** FOL-713 B3b-3: on a run's final line, what the whole run was charged
+     *  (this line and the step lines a boundary booked); NULL elsewhere and
+     *  on lines from before. */
+    runTotalUsd: numeric("run_total_usd", { precision: 14, scale: 6 }),
+    /** FOL-713 B3b-3: on a run's final line, its step executions. */
+    executions: integer("executions"),
   },
   (t) => [
     check("ledger_kind_check", sql`${t.kind} IN ('topup','run','adjustment','grant','expire')`),
