@@ -64,3 +64,43 @@ test("media_reads on Postgres: lang/ocr reach the worker, facts and refusals com
   await mr.deleteTenantMediaReads(tenant);
   mr.resetMediaReadsForTests();
 });
+
+test("FOL-569 on Postgres: a paid read waits as queued_paid with its payer, an older worker's claim (state = 'queued') never takes it, the worker that does gets the payer; a payer that is not this account's fails the row", opts, async () => {
+  const { migrate, ormRequired } = await import("../src/db.ts");
+  const { sql } = await import("drizzle-orm");
+  await migrate();
+  const mr = await import("../src/media-reads.ts");
+  const tenant = `paid-${Date.now()}`;
+  mr.resetMediaReadsForTests();
+  const payer = { who: { tenant, kind: "coding" as const, job: "gateway:k1" }, provider: "anthropic" as const };
+  // Queued with nobody reading: the row as written, and what a pre-FOL-569 worker's claim would pick.
+  const waiting = mr.readViaWorker(tenant, Buffer.from("pdf"), { name: "a.pdf", deadlineMs: 15_000, charge: payer }).catch((e: unknown) => e);
+  let row: Record<string, unknown> | undefined;
+  for (let i = 0; i < 50 && !row; i++) {
+    row = (await ormRequired().execute(sql`SELECT state, charge FROM media_reads WHERE tenant = ${tenant}`)).rows[0] as Record<string, unknown> | undefined;
+    if (!row) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.deepEqual(row, { state: "queued_paid", charge: payer });
+  const old = (await ormRequired().execute(sql`SELECT id FROM media_reads WHERE tenant = ${tenant} AND state = 'queued'`)).rows;
+  assert.equal(old.length, 0, "an older worker's claim finds nothing");
+  const seen: unknown[] = [];
+  mr.startMediaReads(async (_t, _b, o) => (seen.push(o.charge), { text: "read" }));
+  const r = await waiting;
+  assert.deepEqual(r, { text: "read" });
+  assert.deepEqual(seen, [payer]);
+  // A row whose payer names another account is failed, never read free.
+  mr.resetMediaReadsForTests();
+  const id = `mr-bad${Date.now()}`;
+  await ormRequired().execute(sql`INSERT INTO media_reads (id, tenant, actor, name, data, state, deadline, created_at, charge)
+    VALUES (${id}, ${tenant}, 'gateway', 'b.pdf', ${Buffer.from("x").toString("base64")}, 'queued_paid', now() + interval '15 seconds', now(), ${JSON.stringify({ ...payer, who: { ...payer.who, tenant: "someone-else" } })}::jsonb)`);
+  const read: unknown[] = [];
+  mr.startMediaReads(async (_t, _b, o) => (read.push(o.charge), { text: "should not" }));
+  let state = "";
+  for (let i = 0; i < 100 && state !== "failed"; i++) {
+    state = String(((await ormRequired().execute(sql`SELECT state FROM media_reads WHERE id = ${id}`)).rows[0] as { state: string }).state);
+    if (state !== "failed") await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(state, "failed");
+  assert.equal(read.length, 0);
+  mr.resetMediaReadsForTests();
+});

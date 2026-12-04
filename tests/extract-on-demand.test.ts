@@ -48,6 +48,9 @@ before(async () => {
 });
 
 const x = await import("../src/extract.ts");
+
+/** FOL-569: every extraction says who pays; these read free. */
+const extractFree = (tenant: string, bytes: Buffer, o: Omit<Parameters<typeof x.extractFile>[2], "charge"> = {}) => x.extractFile(tenant, bytes, { ...o, charge: { free: "test" } });
 const tp = await import("../src/tool-pod.ts");
 
 const POD = `http://foldrun-extract-${ACME}.foldrun-runs.svc.cluster.local:8090`;
@@ -79,14 +82,14 @@ test("the file goes to the account's own pod once it answers; a second read of i
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   });
   const bytes = unique("scan");
-  const r = await x.extractFile(ACME, bytes, { name: "scan.png" });
+  const r = await extractFree(ACME, bytes, { name: "scan.png" });
   assert.equal(r.text, "hello");
   assert.equal(health, 2, "waited through one 'not yet'");
   assert.equal(asked.length, 1);
   assert.ok(asked[0].startsWith(`${POD}/extract?`), `the account's pod, not a shared parser: ${asked[0]}`);
 
   health = 0;
-  const again = await x.extractFile(ACME, bytes, { name: "scan.png" });
+  const again = await extractFree(ACME, bytes, { name: "scan.png" });
   assert.equal(again.cached, true);
   assert.equal(health, 0, "a file already read costs no pod");
 });
@@ -94,7 +97,7 @@ test("the file goes to the account's own pod once it answers; a second read of i
 test("an account off the list is not configured, and no pod is waited for", opts, async () => {
   let health = 0;
   tp.setToolFetchForTests((async () => (health++, new Response("ok"))) as typeof fetch);
-  await assert.rejects(x.extractFile("beta", unique("x")), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "not_configured");
+  await assert.rejects(extractFree("beta", unique("x")), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "not_configured");
   assert.equal(health, 0);
 });
 
@@ -102,7 +105,7 @@ test("a pod that never starts: 503 tool_starting with Retry-After, not a hang", 
   process.env.FOLDRUN_TOOL_POD_START_S = "0.3";
   try {
     tp.setToolFetchForTests((async () => new Response("", { status: 503 })) as typeof fetch);
-    await assert.rejects(x.extractFile(ACME, unique("y")), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "tool_starting" && e.retryAfter === 30);
+    await assert.rejects(extractFree(ACME, unique("y")), (e: InstanceType<typeof x.ExtractError>) => e.status === 503 && e.code === "tool_starting" && e.retryAfter === 30);
   } finally {
     delete process.env.FOLDRUN_TOOL_POD_START_S;
   }

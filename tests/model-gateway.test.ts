@@ -1632,6 +1632,76 @@ test("a two-card model is held on the first card only when the body cannot hold 
   });
 });
 
+test("extract's hold (FOL-569): the bound held as one tool:extract row, settled at what was read, never above the hold; a refusal says why; nothing to hold is no row", async () => {
+  const day = new Date().toISOString().slice(0, 10);
+  const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:extract");
+  const who = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+  await atBalance({ balance: 10 }, async () => {
+    const h = await gw.holdExtractCall(who, "anthropic", 0.05);
+    assert.ok(h.ok && h.holdId, JSON.stringify(h));
+    const open = (await rows()).find((r) => r.id === h.holdId)!;
+    assert.equal(open.status, "open");
+    assert.equal(open.costUsd, 0.05, "the bound is held");
+    assert.equal(open.provider, "foldrun");
+    await h.touch();
+    await h.settle(0.012);
+    const closed = (await rows()).find((r) => r.id === h.holdId)!;
+    assert.equal(closed.status, "closed");
+    assert.equal(closed.costUsd, 0.012, "charged at what the parser read");
+    // Above the hold: the hold, never more.
+    const over = await gw.holdExtractCall(who, "anthropic", 0.01);
+    assert.ok(over.ok);
+    await over.settle(0.5);
+    assert.equal((await rows()).find((r) => r.id === over.holdId)!.costUsd, 0.01);
+    // A failure: released at nothing.
+    const failed = await gw.holdExtractCall(who, "anthropic", 0.02);
+    assert.ok(failed.ok);
+    await failed.settle(0);
+    assert.equal((await rows()).find((r) => r.id === failed.holdId)!.costUsd, 0);
+  });
+  usage.resetModelUsageForTests();
+  await atBalance({ balance: 10 }, async () => {
+    const none = await gw.holdExtractCall(who, "anthropic", 0);
+    assert.ok(none.ok && none.holdId === null, "nothing to hold: no row");
+    assert.equal((await rows()).length, 0);
+  });
+  usage.resetModelUsageForTests();
+  await atBalance({ balance: 0 }, async () => {
+    const h = await gw.holdExtractCall(who, "anthropic", 0.05);
+    assert.equal(h.ok, false, "an empty wallet and no plan: refused");
+    assert.ok(!h.ok && h.message && (h.status ?? 402) >= 400);
+  });
+  usage.resetModelUsageForTests();
+});
+
+test("extract's hold splits at the end of the plan's credit (Codex review): the plan's part settled first, so a read the plan can pay never lands on the wallet", async () => {
+  const day = new Date().toISOString().slice(0, 10);
+  const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:extract");
+  const who = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+  await atBalance({ balance: 10, planRoom: 0.015, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
+    const h = await gw.holdExtractCall(who, "anthropic", 0.03);
+    assert.ok(h.ok && h.holdId);
+    const held = await rows();
+    assert.equal(held.length, 2, "two holds: the plan's room and the rest");
+    await h.touch();
+    await h.settle(0.01);
+    const after = await rows();
+    const plan = after.find((r) => r.id === h.holdId)!;
+    const wallet = after.find((r) => r.id !== h.holdId)!;
+    assert.equal(plan.costUsd, 0.01, "all of it on the plan");
+    assert.equal(wallet.costUsd, 0, "nothing on the wallet");
+  });
+  usage.resetModelUsageForTests();
+  await atBalance({ balance: 10, planRoom: 0.015, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
+    const h = await gw.holdExtractCall(who, "anthropic", 0.03);
+    assert.ok(h.ok);
+    await h.settle(0.025);
+    const after = await rows();
+    assert.deepEqual(after.map((r) => r.costUsd).sort(), [0.01, 0.015], "the plan's room first, the rest on the wallet");
+  });
+  usage.resetModelUsageForTests();
+});
+
 test("code_run's hold splits at the end of the plan's credit (D10): what the plan has left on the plan, the rest on the wallet, each its own row; refused on the wallet, the plan's part is released", async () => {
   const day = new Date().toISOString().slice(0, 10);
   const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:code_run");

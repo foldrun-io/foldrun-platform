@@ -22,6 +22,11 @@ process.env.FOLDRUN_TRANSCRIBE_URL = "http://general:8080";
 delete process.env.FOLDRUN_TRANSCRIBE_FA_URL;
 
 const x = await import("../src/extract.ts");
+// Read as an install that does not charge extraction (FOL-569's charging: tests/extract-charge.test.ts), in either edition.
+x.setExtractPricesForTests(() => null);
+
+/** FOL-569: every extraction says who pays; these read free. */
+const extractFree = (tenant: string, bytes: Buffer, o: Omit<Parameters<typeof x.extractFile>[2], "charge"> = {}) => x.extractFile(tenant, bytes, { ...o, charge: { free: "test" } });
 const t = await import("../src/transcribe.ts");
 
 function wav(seconds: number): Buffer {
@@ -91,7 +96,7 @@ test("a recording: Whisper's repeats across segments collapsed, a [BLANK_AUDIO] 
     const text = n === 1 ? "Welcome back.\nThanks for watching.\nThanks for watching." : n === 2 ? "Thanks for watching.\nThanks for watching." : "[BLANK_AUDIO]";
     return Response.json({ text, language: "en" });
   });
-  const r = await x.extractFile("acme", unique("yt"), { name: "talk.mp3", lang: "en" });
+  const r = await extractFree("acme", unique("yt"), { name: "talk.mp3", lang: "en" });
   assert.equal(r.text, "[audio · 15:00 · transcript, en]\nWelcome back.\nThanks for watching.");
   assert.ok(r.warnings.includes("removed 3 repeated lines (likely Whisper hallucination)"), r.warnings.join("; "));
   assert.ok(r.warnings.some((w) => /1 silent part/.test(w)), r.warnings.join("; "));
@@ -104,7 +109,7 @@ test("maxSpeechSeconds: a recording past it is refused once the parser says how 
     whisper++;
     return Response.json({ text: "x", language: "en" });
   });
-  await assert.rejects(x.extractFile("acme", unique("long"), { name: "long.mp3", maxSpeechSeconds: 600 }), (e: InstanceType<typeof x.ExtractError>) => e.status === 413 && e.code === "too_long" && /10:00/.test(e.message));
+  await assert.rejects(extractFree("acme", unique("long"), { name: "long.mp3", maxSpeechSeconds: 600 }), (e: InstanceType<typeof x.ExtractError>) => e.status === 413 && e.code === "too_long" && /10:00/.test(e.message));
   assert.deepEqual(calls, ["extract"]);
   assert.equal(whisper, 0);
 });
@@ -125,7 +130,7 @@ test("withExtractSlot: the account's places, shared with the jobs; freed when fn
     await new Promise((r) => setTimeout(r, 20));
     await assert.rejects(x.withExtractSlot("slotco", "lease:r2", async () => 1), (e: InstanceType<typeof x.ExtractError>) => e.status === 429 && e.code === "too_many_running" && e.retryAfter === 15);
     await assert.rejects(
-      x.startExtractJob({ tenant: "slotco", actor: "key:k", bytes: Buffer.from("x") }),
+      x.startExtractJob({ charge: { free: "test" }, tenant: "slotco", actor: "key:k", bytes: Buffer.from("x") }),
       (e: InstanceType<typeof x.ExtractError>) => e.code === "too_many_running",
       "an API job counts the same places",
     );

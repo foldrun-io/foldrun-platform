@@ -11,12 +11,18 @@
 // A row past its deadline is failed by the sweep, and rows go an hour after they end. Without a database (tests,
 // one process) the rows live in this process. Switched on for a gateway by FOLDRUN_MEDIA_READ_VIA=worker, set only
 // where a worker reads (the cluster's tools-on-demand component): elsewhere nothing would ever claim a row.
+//
+// A paid read (foldrun_extract where extraction is charged, FOL-569) carries its payer in `charge` and waits as
+// `queued_paid`, a state a worker older than FOL-569 never claims: it is held and charged by the worker that reads
+// it (extract.ts extractFile), never read free by one that cannot charge it. Past its deadline it fails, free.
 
 import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { listen } from "./pg-listen.ts";
+import type { CallWho } from "./model-gateway.ts";
+import { isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 
 export const READ_CHANNEL = "foldrun_media_read";
 export const READ_DONE_CHANNEL = "foldrun_media_read_done";
@@ -36,8 +42,10 @@ export const MEDIA_READ_RAW_MAX = Math.floor((MEDIA_READ_DATA_MAX * 3) / 4);
 /** How long the gateway waits on one database statement before it gives the block up (Codex). */
 const DB_WAIT_MS = 5000;
 
-type State = "queued" | "running" | "done" | "failed" | "cancelled";
-const LIVE: State[] = ["queued", "running"];
+type State = "queued" | "queued_paid" | "running" | "done" | "failed" | "cancelled";
+const LIVE: State[] = ["queued", "queued_paid", "running"];
+/** Who pays for a read (FOL-569): the gateway round's payer, as the meter takes it. */
+export interface ReadCharge { who: CallWho; provider: SupplyProviderName }
 /** The parser's facts about a file, beside its text (foldrun_extract, FOL-519). */
 export interface ReadFacts {
   kind?: string;
@@ -51,6 +59,17 @@ export interface ReadFacts {
 export type ReadOutcome = { text: string } & ReadFacts;
 /** The options a file is read with; absent, the parser's defaults. */
 export interface ReadOptions { lang?: string; ocr?: string }
+
+const KINDS_PAID = new Set(["run", "grade", "judge", "draft", "assistant", "coding"]);
+/** A row's `charge`, believed only as far as its shape and only for the row's own account: null otherwise. */
+export function chargeOf(v: unknown, tenant: string): ReadCharge | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as { who?: unknown; provider?: unknown };
+  const w = o.who as Record<string, unknown> | null | undefined;
+  if (!w || typeof w !== "object" || w.tenant !== tenant || typeof w.kind !== "string" || !KINDS_PAID.has(w.kind)) return null;
+  if (typeof o.provider !== "string" || !isSupplyProvider(o.provider)) return null;
+  return { who: w as unknown as CallWho, provider: o.provider };
+}
 
 interface Job {
   id: string;
@@ -68,12 +87,15 @@ interface Job {
   errorCode: string | null;
   errorStatus: number | null;
   facts: ReadFacts | null;
+  /** Who pays (FOL-569); null: read free (a gateway call's attached files, an install that does not charge);
+   *  "invalid": a payer this worker cannot read, so the row is failed, never read free. */
+  charge: ReadCharge | null | "invalid";
 }
 
 /** The worker's way to read one file (extract.ts extractFile in the account's extraction slot, injectable for tests).
  *  An error carrying `code` (a short snake_case word) and `status` (its HTTP status) — an ExtractError — is written
  *  back as such, so the gateway can tell a refusal from a failure. */
-export type ReadFn = (tenant: string, bytes: Buffer, opts: { name: string; signal: AbortSignal; actor: string } & ReadOptions) => Promise<ReadOutcome>;
+export type ReadFn = (tenant: string, bytes: Buffer, opts: { name: string; signal: AbortSignal; actor: string; charge: ReadCharge | null } & ReadOptions) => Promise<ReadOutcome>;
 
 /** A read the worker failed, with the extraction's code and status when it wrote them (null: a worker older than
  *  those columns, or a failure that was no refusal). The message is the worker's. */
@@ -116,6 +138,7 @@ type Row = {
   id: string; tenant: string; actor: string; name: string; data: string | null; state: State; text: string | null; error: string | null; deadline: Date | string; created_at: Date | string;
   lang?: string | null; ocr?: string | null; error_code?: string | null; error_status?: number | null;
   kind?: string | null; format?: string | null; pages?: number | null; seconds?: number | null; truncated?: boolean | null; warnings?: unknown;
+  charge?: unknown;
 };
 /** The facts a row holds, or null when its worker wrote none (an older worker, or a gateway call's block). */
 function factsOf(r: Row): ReadFacts | null {
@@ -132,6 +155,7 @@ function factsOf(r: Row): ReadFacts | null {
 const fromRow = (r: Row): Job => ({
   id: r.id, tenant: r.tenant, actor: r.actor, name: r.name, data: r.data, state: r.state, text: r.text, error: r.error, deadline: new Date(r.deadline).getTime(), createdAt: new Date(r.created_at).getTime(),
   lang: r.lang ?? null, ocr: r.ocr ?? null, errorCode: r.error_code ?? null, errorStatus: r.error_status ?? null, facts: factsOf(r),
+  charge: r.charge === undefined || r.charge === null ? null : (chargeOf(r.charge, r.tenant) ?? "invalid"),
 });
 const COLS = sql`id, tenant, actor, name, NULL AS data, state, text, error, deadline, created_at, lang, ocr, error_code, error_status, kind, format, pages, seconds, truncated, warnings`;
 
@@ -153,17 +177,19 @@ export class MediaReadTooLarge extends MediaReadRefused {}
 const optionWord = (v: unknown): string | null => (typeof v === "string" && /^[a-z]{1,16}$/.test(v) ? v : null);
 
 /** Queue one block, inside the per-account and total limits. */
-async function queue(o: { id: string; tenant: string; actor: string; name: string; bytes: Buffer; deadlineMs: number } & ReadOptions, now = Date.now()): Promise<string> {
+async function queue(o: { id: string; tenant: string; actor: string; name: string; bytes: Buffer; deadlineMs: number; charge?: ReadCharge } & ReadOptions, now = Date.now()): Promise<string> {
   const id = o.id;
   const deadline = now + o.deadlineMs;
   const data = o.bytes.toString("base64");
   if (data.length > MEDIA_READ_DATA_MAX) throw new MediaReadTooLarge(`the file is too large to hand to the worker (at most ${MEDIA_READ_RAW_MAX} bytes)`);
   const lang = optionWord(o.lang);
   const ocr = optionWord(o.ocr);
+  const charge = o.charge ?? null;
+  const state: State = charge ? "queued_paid" : "queued";
   if (!databaseEnabled()) {
     const live = [...mem.values()].filter((j) => LIVE.includes(j.state) && j.deadline > now);
     if (live.length >= MEDIA_READS_TOTAL || live.filter((j) => j.tenant === o.tenant).length >= MEDIA_READS_PER_ACCOUNT) throw new MediaReadRefused("too many files being read now");
-    mem.set(id, { id, tenant: o.tenant, actor: o.actor, name: o.name, data, state: "queued", text: null, error: null, deadline, createdAt: now, lang, ocr, errorCode: null, errorStatus: null, facts: null });
+    mem.set(id, { id, tenant: o.tenant, actor: o.actor, name: o.name, data, state, text: null, error: null, deadline, createdAt: now, lang, ocr, errorCode: null, errorStatus: null, facts: null, charge });
     memWake();
     return id;
   }
@@ -173,12 +199,12 @@ async function queue(o: { id: string; tenant: string; actor: string; name: strin
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('media-reads'))`);
     const c = await t.execute(sql`
       SELECT count(*)::int AS total, count(*) FILTER (WHERE tenant = ${o.tenant})::int AS account FROM media_reads
-      WHERE state IN ('queued', 'running') AND deadline > now()`);
+      WHERE state IN ('queued', 'queued_paid', 'running') AND deadline > now()`);
     const n = (c.rows as { total: number; account: number }[])[0] ?? { total: 0, account: 0 };
     if (n.total >= MEDIA_READS_TOTAL || n.account >= MEDIA_READS_PER_ACCOUNT) throw new MediaReadRefused("too many files being read now");
     await t.execute(sql`
-      INSERT INTO media_reads (id, tenant, actor, name, data, state, deadline, created_at, lang, ocr)
-      VALUES (${id}, ${o.tenant}, ${o.actor}, ${o.name}, ${data}, 'queued', ${new Date(deadline).toISOString()}, ${new Date(now).toISOString()}, ${lang}, ${ocr})`);
+      INSERT INTO media_reads (id, tenant, actor, name, data, state, deadline, created_at, lang, ocr, charge)
+      VALUES (${id}, ${o.tenant}, ${o.actor}, ${o.name}, ${data}, ${state}, ${new Date(deadline).toISOString()}, ${new Date(now).toISOString()}, ${lang}, ${ocr}, ${charge ? JSON.stringify(charge) : null}::jsonb)`);
     await t.execute(sql`SELECT pg_notify(${READ_CHANNEL}, ${id})`);
   });
   return id;
@@ -191,7 +217,7 @@ async function cancel(id: string): Promise<void> {
     memWake();
     return;
   }
-  await ormRequired().execute(sql`UPDATE media_reads SET state = 'cancelled', data = NULL, finished_at = now() WHERE id = ${id} AND state IN ('queued', 'running')`);
+  await ormRequired().execute(sql`UPDATE media_reads SET state = 'cancelled', data = NULL, finished_at = now() WHERE id = ${id} AND state IN ('queued', 'queued_paid', 'running')`);
 }
 
 /**
@@ -209,6 +235,8 @@ export async function readViaWorker(
     /** Told once the row's insert is under way, with a promise that settles (never rejects) when it is over, written
      *  or not: until then the bytes are still held here, even when this call has already given up waiting on it. */
     onQueued?: (settled: Promise<void>) => void;
+    /** Who pays (FOL-569): the read waits as queued_paid, for a worker that charges it. */
+    charge?: ReadCharge;
   } & ReadOptions,
 ): Promise<ReadOutcome> {
   if (opts.signal?.aborted) throw new Error("the caller went away");
@@ -217,7 +245,7 @@ export async function readViaWorker(
   const until = Date.now() + opts.deadlineMs;
   // The id is chosen here, so a queueing that answered too late can still be taken back by it (Codex).
   const id = `mr-${Date.now().toString(36)}${crypto.randomBytes(8).toString("hex")}`;
-  const queued = queue({ id, tenant, actor: opts.actor ?? "gateway", name: opts.name, bytes, deadlineMs: opts.deadlineMs, ...(opts.lang ? { lang: opts.lang } : {}), ...(opts.ocr ? { ocr: opts.ocr } : {}) });
+  const queued = queue({ id, tenant, actor: opts.actor ?? "gateway", name: opts.name, bytes, deadlineMs: opts.deadlineMs, ...(opts.lang ? { lang: opts.lang } : {}), ...(opts.ocr ? { ocr: opts.ocr } : {}), ...(opts.charge ? { charge: opts.charge } : {}) });
   opts.onQueued?.(queued.then(() => undefined, () => undefined));
   await within(Math.min(DB_WAIT_MS, opts.deadlineMs), queued).catch((err) => {
     // A row that goes in after we stopped waiting is cancelled as soon as it does: never read for nobody.
@@ -245,7 +273,7 @@ export async function readViaWorker(
         throw err;
       });
       if (j?.state === "done") return { text: j.text ?? "", ...(j.facts ?? {}) };
-      if (!j || (j.state !== "queued" && j.state !== "running")) throw new MediaReadFailed(j?.error ?? "the file was not read", j?.errorCode ?? null, j?.errorStatus ?? null);
+      if (!j || !LIVE.includes(j.state)) throw new MediaReadFailed(j?.error ?? "the file was not read", j?.errorCode ?? null, j?.errorStatus ?? null);
       if (opts.signal?.aborted) throw new Error("the caller went away");
       if (Date.now() > until) {
         void cancel(id).catch(() => undefined);
@@ -273,7 +301,7 @@ const WORKER = `${process.env.HOSTNAME ?? "worker"}-${process.pid}`;
 async function claim(): Promise<Job | null> {
   if (!databaseEnabled()) {
     const now = Date.now();
-    const j = [...mem.values()].filter((x) => x.state === "queued" && x.deadline > now).sort((a, b) => a.createdAt - b.createdAt)[0];
+    const j = [...mem.values()].filter((x) => (x.state === "queued" || x.state === "queued_paid") && x.deadline > now).sort((a, b) => a.createdAt - b.createdAt)[0];
     if (!j) return null;
     const copy = { ...j, state: "running" as State };
     Object.assign(j, { state: "running", data: null });
@@ -282,10 +310,10 @@ async function claim(): Promise<Job | null> {
   // The bytes leave the row as they are claimed: a worker that dies leaves nothing to read in the table (Codex).
   const r = await ormRequired().execute(sql`
     WITH picked AS (
-      SELECT id, data FROM media_reads WHERE state = 'queued' AND deadline > now() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+      SELECT id, data FROM media_reads WHERE state IN ('queued', 'queued_paid') AND deadline > now() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
     UPDATE media_reads m SET state = 'running', worker = ${WORKER}, started_at = now(), data = NULL
     FROM picked WHERE m.id = picked.id
-    RETURNING m.id, m.tenant, m.actor, m.name, picked.data AS data, m.state, m.text, m.error, m.deadline, m.created_at, m.lang, m.ocr`);
+    RETURNING m.id, m.tenant, m.actor, m.name, picked.data AS data, m.state, m.text, m.error, m.deadline, m.created_at, m.lang, m.ocr, m.charge`);
   const row = (r.rows as Row[])[0];
   return row ? fromRow(row) : null;
 }
@@ -344,6 +372,7 @@ export async function runMediaRead(job: Job, read: ReadFn): Promise<void> {
   try {
     const left = job.deadline - Date.now();
     if (left <= 0 || !job.data) return await finish(job, { error: "it waited past its deadline" });
+    if (job.charge === "invalid") return await finish(job, { error: "who pays for this read could not be read", code: "unavailable", status: 503 });
     // A block its caller gave up on stops being read: the row is looked at every two seconds (Codex).
     const stop = new AbortController();
     // One look at a time: a slow database never piles these up in the worker's pool (Codex).
@@ -360,7 +389,7 @@ export async function runMediaRead(job: Job, read: ReadFn): Promise<void> {
     }, 2000);
     watch.unref?.();
     try {
-      const r = await read(job.tenant, Buffer.from(job.data, "base64"), { name: job.name, actor: job.actor, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]), ...(job.lang ? { lang: job.lang } : {}), ...(job.ocr ? { ocr: job.ocr } : {}) });
+      const r = await read(job.tenant, Buffer.from(job.data, "base64"), { name: job.name, actor: job.actor, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]), charge: job.charge, ...(job.lang ? { lang: job.lang } : {}), ...(job.ocr ? { ocr: job.ocr } : {}) });
       await finish(job, { ...r, text: String(r.text ?? "") });
     } finally {
       clearInterval(watch);
@@ -435,9 +464,9 @@ export async function sweepMediaReads(now = Date.now()): Promise<number> {
   const r = await ormRequired().execute(sql`
     WITH up AS (
       UPDATE media_reads SET state = 'failed', error = 'its worker was lost', data = NULL, finished_at = now()
-      WHERE state IN ('queued', 'running') AND deadline < now() - interval '10 seconds' RETURNING id)
+      WHERE state IN ('queued', 'queued_paid', 'running') AND deadline < now() - interval '10 seconds' RETURNING id)
     SELECT pg_notify(${READ_DONE_CHANNEL}, id) FROM up`);
-  await ormRequired().execute(sql`DELETE FROM media_reads WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'running')`);
+  await ormRequired().execute(sql`DELETE FROM media_reads WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'queued_paid', 'running')`);
   return r.rowCount ?? 0;
 }
 

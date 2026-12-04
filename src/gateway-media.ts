@@ -32,7 +32,12 @@ export interface MediaToText {
 
 type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: AbortSignal; actor?: string }) => Promise<Pick<ExtractResult, "text">>;
 
-let extractFn: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, opts);
+/** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked: not charged as extract
+ *  (FOL-569 charges /v1/extract, storage/extract, the extract server tool and agents' text tool). Whether it should
+ *  be is a decision of its own, not made here. */
+const MEDIA_TEXT_FREE = { free: "media: text on a gateway call (FOL-268), not part of FOL-569" } as const;
+
+let extractFn: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, { ...opts, charge: MEDIA_TEXT_FREE });
 /** Where this process cannot read files (the gateway), the worker reads them (media-reads.ts; owner, 25 Nov 2026). */
 let viaWorkerFn: (() => boolean) | null = null;
 let workerReadFn: Extract = (tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS });
@@ -41,7 +46,7 @@ type Slot = <T>(tenant: string, actor: string, fn: () => Promise<T>) => Promise<
 let slotFn: Slot = (tenant, actor, fn) => withExtractSlot(tenant, actor, fn);
 
 export function setMediaToTextForTests(o: { extract?: Extract; configured?: (tenant: string) => boolean; slot?: Slot; viaWorker?: () => boolean; workerRead?: Extract } | null): void {
-  extractFn = o?.extract ?? ((tenant, bytes, opts) => extractFile(tenant, bytes, opts));
+  extractFn = o?.extract ?? ((tenant, bytes, opts) => extractFile(tenant, bytes, { ...opts, charge: MEDIA_TEXT_FREE }));
   viaWorkerFn = o?.viaWorker ?? null;
   workerReadFn = o?.workerRead ?? ((tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS }));
   configuredFn = o?.configured ?? ((tenant) => extractConfiguredFor(tenant));

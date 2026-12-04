@@ -707,7 +707,9 @@ async function startLoopsOnce(): Promise<void> {
       // In the account's extraction slot, held while the parser reads (its pod kept up while it does).
       // The options and the parser's facts travel in the row for foldrun_extract (FOL-519); a gateway call's
       // attached files send none and read only the text.
-      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal, ...(o.lang ? { lang: o.lang } : {}), ...(o.ocr ? { ocr: o.ocr as "auto" | "always" | "never" } : {}) })));
+      // A paid read (FOL-569) is held and charged here, on the payer its row names; a row with none is a gateway
+      // call's attached files (media: text, not charged) or an install that does not charge.
+      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal, charge: o.charge ?? { free: "a worker read with no payer: media: text, or extraction not charged" }, ...(o.lang ? { lang: o.lang } : {}), ...(o.ocr ? { ocr: o.ocr as "auto" | "always" | "never" } : {}) })));
     })
     .catch((err) => opsError("media_read.start_failed", err));
   // Rotated OAuth refresh tokens of released v2 leases reach the vault even

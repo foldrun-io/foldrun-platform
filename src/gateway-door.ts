@@ -403,6 +403,10 @@ export function setGatewayPlanNowForTests(fn: ((tenant: string) => Promise<boole
   });
 }
 
+/** Who pays a key's platform-tool call made outside the gateway (FOL-569: POST /v1/extract on the web): the key's
+ *  own job and limits, as its tool calls here (keyPayerOf). */
+export const toolPayerOfKey = (who: GatewayWho, customer?: string): Promise<CallWho> => keyPayerOf(who, customer);
+
 /** Tests: who pays a key's tool call (keyPayerOf). */
 export const keyPayerOfForTests = (who: GatewayWho, customer?: string) => keyPayerOf(who, customer);
 
@@ -1526,9 +1530,9 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     fetchPage: (url, opts) => priced("web_fetch", () => inner.fetchPage(url, opts), { error: "unavailable" as const }),
     // Charged only when the page came back (a cut-off or failed browse is free).
     ...(browse ? { browse: (input, ctx) => priced("web_browse", () => browse(input, ctx), { error: "unavailable" as const }) } : {}),
-    // foldrun_extract (FOL-519) is not charged, as /v1/extract is not (the
-    // console's extract prices are charged: false); priced when /v1/extract is.
-    ...(inner.extract ? { extract: inner.extract.bind(inner) } : {}),
+    // foldrun_extract (FOL-569): held and charged inside the extraction (extract.ts extractFile) — the parser's
+    // bound held before the work, settled at the pages and minutes it read — on the round's payer, as code_run is.
+    ...(inner.extract ? { extract: (input, ctx) => inner.extract!(input, { ...ctx, payer: payerOf() }) } : {}),
     // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
     // the docs came back (not found, nothing for the topic, Context7 busy or
     // silent: free), as POST /v1/docs is.

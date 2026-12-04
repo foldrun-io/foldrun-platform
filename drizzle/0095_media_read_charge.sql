@@ -1,0 +1,1 @@
+ALTER TABLE "media_reads" ADD COLUMN "charge" jsonb;

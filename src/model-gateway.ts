@@ -1204,6 +1204,50 @@ export async function holdToolCall(
   };
 }
 
+/** extract's hold (FOL-569): what the work is held at, then settled at what the engine reported. */
+export type ExtractHold =
+  | { ok: true; holdId: string | null; touch: () => Promise<void>; settle: (usd: number) => Promise<void> }
+  | { ok: false; message: string; status?: number };
+
+/**
+ * extract (FOL-569): hold the most one file's reading can cost — the parser's
+ * own bound for it (/probe `bound`) at the console's prices — under every
+ * rule a model call meets (admitCall's fixed-price mode: the plan's credit,
+ * then the wallet; the key's, the customer's and the account's limits). The
+ * hold is a row provider "foldrun", model "tool:extract", margin 1.
+ * `settle(usd)` closes it at what the engine reported it read (never more
+ * than the hold; 0 for a failure), retried until it lands
+ * (closeUntilLanded). `touch` is a sign of life for a long read (an hour of
+ * audio), so the meter's sweep never charges the open row whole. No price
+ * or no billing: nothing held.
+ */
+export async function holdExtractCall(who: CallWho, provider: SupplyProviderName, usd: number): Promise<ExtractHold> {
+  const none: ExtractHold = { ok: true, holdId: null, touch: async () => {}, settle: async () => {} };
+  if (!(usd > 0) || !Number.isFinite(usd)) return none;
+  // Split where the plan has some room but not all of the bound (as code_run's, D10): a read the plan can pay is
+  // never moved whole onto the wallet by a bound it will not reach (Codex review). Settled plan first.
+  const held = await holdCodeCall(who, provider, usd, 0, "tool:extract");
+  if (!held.ok) return held;
+  if (!held.holdId) return none;
+  const first = held.holdId;
+  const split = held.split ?? null;
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  return {
+    ok: true,
+    holdId: first,
+    touch: async () => {
+      await touchCall(first);
+      if (split) await touchCall(split.hold2Id);
+    },
+    settle: async (charged) => {
+      const total = Math.max(0, Math.min(usd, Number.isFinite(charged) ? charged : usd));
+      const onFirst = split ? Math.min(total, split.holdUsd) : total;
+      await closeUntilLanded(first, { tokens: zero, costUsd: Math.round(onFirst * 1e6) / 1e6 });
+      if (split) await closeUntilLanded(split.hold2Id, { tokens: zero, costUsd: Math.round(Math.max(0, total - onFirst) * 1e6) / 1e6 });
+    },
+  };
+}
+
 /**
  * code_run (FOL-303; owner, 1 Dec 2026: D10): hold the most a code call can
  * cost — its size × its whole timeout at the compute prices in force — under
@@ -1226,10 +1270,10 @@ export type CodeHold =
  *  the plan's part is released and the call refused (with pay as you go off a
  *  call the plan cannot hold whole is refused). The charge settles plan first
  *  (code-jobs.ts settleCodeJob). */
-export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0): Promise<CodeHold> {
+export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0, model = "tool:code_run"): Promise<CodeHold> {
   if (!(usd > 0) || !Number.isFinite(usd)) return { ok: true, holdId: null, release: async () => {} };
   const one = async (amount: number): Promise<{ ok: true; call: MeteredCall | null } | { ok: false; message: string; status?: number }> => {
-    const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: "tool:code_run", usd: amount, priceVersion });
+    const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model, usd: amount, priceVersion });
     // The meter's own status kept (a key limit 429, a billing read 503, money 402), never all shown as payment.
     if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
