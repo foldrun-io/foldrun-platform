@@ -71,7 +71,7 @@ test("a taken burst stored inside `pending` by an earlier copy is still read and
   assert.equal((await fs.getCursor("acme", "desk", flow)).pending, undefined, "let go, from the old place too");
 });
 
-test("an import of the trigger file retried after a burst was taken keeps the taken burst", opts, async () => {
+test("an import of the trigger file retried after a burst was taken keeps the taken burst", opts, async (t) => {
   const { migrate } = await import("../src/db.ts");
   await migrate();
   const fs = await import("../src/flow-state.ts");
@@ -82,9 +82,36 @@ test("an import of the trigger file retried after a burst was taken keeps the ta
   const taken = await fs.sealBurst("acme", "desk", flow, (await fs.getCursor("acme", "desk", flow)).pending!, Date.now());
   assert.ok(taken?.id);
   // The file a first import wrote in but did not rename: no burst of its own.
-  const root = process.env.FOLDRUN_DATA!;
-  nodeFs.mkdirSync(root, { recursive: true });
+  // Its own data folder: the importer reads, and renames, what is there.
+  const os = await import("node:os");
+  const prev = process.env.FOLDRUN_DATA;
+  const root = nodeFs.mkdtempSync(path.join(os.tmpdir(), "foldrun-import-"));
+  process.env.FOLDRUN_DATA = root;
+  t.after(() => {
+    if (prev === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = prev;
+    nodeFs.rmSync(root, { recursive: true, force: true });
+  });
   nodeFs.writeFileSync(path.join(root, "triggers.json"), JSON.stringify({ lastRun: { [`acme/desk/${flow}`]: Date.now() - 5000 } }));
   await fs.importFlowStateFiles();
   assert.equal((await fs.getCursor("acme", "desk", flow)).pending?.firing?.id, taken.id, "still taken");
+});
+
+test("two flows' bursts holding the same events at the same deadline are taken under different ids", opts, async () => {
+  const { migrate, ormRequired } = await import("../src/db.ts");
+  await migrate();
+  const { sql } = await import("drizzle-orm");
+  const fs = await import("../src/flow-state.ts");
+  const at = Date.now() - 1000;
+  // As pods from before FOL-686 write them: no id of their own.
+  const burst = { firesAt: at, body: "same", tag: "event", count: 1 };
+  const ids: string[] = [];
+  for (const flow of [`twin-a-${at}`, `twin-b-${at}`]) {
+    await ormRequired().execute(sql`
+      INSERT INTO flow_state (tenant, workspace, flow, pending) VALUES ('acme', 'desk', ${flow}, ${JSON.stringify(burst)}::jsonb)`);
+    const read = (await fs.getCursor("acme", "desk", flow)).pending!; // as the tick reads it
+    assert.equal(read.id, undefined);
+    ids.push((await fs.sealBurst("acme", "desk", flow, read, Date.now()))!.id!);
+  }
+  assert.notEqual(ids[0], ids[1]);
 });

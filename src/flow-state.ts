@@ -141,8 +141,10 @@ export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 
 /** A taken burst's id: what it holds, hashed, so a copy of the same burst is
  *  taken under the same id (and its run's request) however it came back. */
-function takenId(p: Pending): string {
-  const what = JSON.stringify(["taken", p.id ?? null, p.firesAt, p.body, p.tag, p.count]);
+function takenId(tenant: string, workspace: string, flow: string, p: Pending): string {
+  // The flow is in it: two flows' bursts may hold the same events at the
+  // same deadline, and a request id is the project's (Codex r2).
+  const what = JSON.stringify(["taken", tenant, workspace, flow, p.id ?? null, p.firesAt, p.body, p.tag, p.count]);
   return crypto.createHash("sha256").update(what).digest("hex").slice(0, 24);
 }
 
@@ -387,11 +389,20 @@ export async function importFlowStateFiles(): Promise<number> {
         quarantinedAt: t.quarantined?.[key] ? new Date(t.quarantined[key]) : null,
       };
       // The gate columns are the only ones this file knows; a row the
-      // schedule import just made keeps its fire columns.
+      // schedule import just made keeps its fire columns. A burst already in
+      // the row is newer than the file's: an import retried after a crash
+      // (the file not yet renamed) never writes over one (FOL-730, Codex r2).
       await ormRequired()
         .insert(flowState)
         .values({ ...k, ...patch })
-        .onConflictDoUpdate({ target: [flowState.tenant, flowState.workspace, flowState.flow], set: patch });
+        .onConflictDoUpdate({
+          target: [flowState.tenant, flowState.workspace, flowState.flow],
+          set: {
+            ...patch,
+            pending: sql`COALESCE(${flowState.pending}, excluded.pending)`,
+            firing: sql`COALESCE(${flowState.firing}, excluded.firing)`,
+          },
+        });
       n++;
     }
     fs.renameSync(triggerFile(), `${triggerFile()}.imported-${day}`);
@@ -488,7 +499,7 @@ export async function sealBurst(tenant: string, workspace: string, flow: string,
     // writes back a cursor it read before the take restores this very burst,
     // and taking that copy again names the same request, so its run is never
     // made twice. A burst that gained an event since differs in count.
-    return { firing: { ...taken, id: takenId(taken) } };
+    return { firing: { ...taken, id: takenId(tenant, workspace, flow, taken) } };
   };
   if (!databaseEnabled()) {
     const f = readTriggerFile();
