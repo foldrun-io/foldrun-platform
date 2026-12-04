@@ -76,10 +76,14 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   const exposure = Number(settingText("FOLDRUN_MAX_RUN_EXPOSURE"));
   if (Number.isFinite(exposure) && exposure > 0) return exposure;
   if (!flow) return FLOOR_USD;
+  // What each run was charged in all: a run settled step by step (FOL-713
+  // B3b-3) may have most of it on step lines a boundary booked, and its
+  // final line says the whole (`runTotalUsd`) — counted when it ran a step,
+  // whatever it cost. Every other line as before: by its charge.
   const charges = (await readLedger(tenant))
-    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && e.usd < 0)
+    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0))
     .slice(-SAMPLE)
-    .map((e) => -e.usd);
+    .map((e) => e.runTotalUsd ?? -e.usd);
   if (!charges.length) return FLOOR_USD;
   const mean = Number((charges.reduce((n, v) => n + v, 0) / charges.length).toFixed(6));
   return mean > 0 ? mean : FLOOR_USD;
@@ -293,6 +297,10 @@ export async function sweepReservations(tenant: string, now = Date.now()): Promi
     if (r.runId) {
       const run = readRun(tenant, r.workspace, r.runId);
       if (run && run.status !== "completed" && run.status !== "failed") continue;
+      // A run whose money is the plan pot's keeps its hold until its final
+      // line lands (FOL-713 B3b-3): the hourly redrive settles it, and the
+      // settlement lets it go. A check that fails keeps it for the next pass.
+      if ((await billing().runOwed?.(tenant, r.runId).catch(() => true)) === true) continue;
       await releaseReservation(tenant, r.runId);
       released++;
     } else if (now - Date.parse(r.createdAt) > 3600_000) {

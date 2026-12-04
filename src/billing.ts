@@ -26,7 +26,7 @@ import type { Db } from "./db.ts";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { configMatter } from "../../foldrun-core/src/matter.ts";
 import { readLedger, asMeter, micro, type RunMeter, type LedgerEntry } from "./ledger.ts";
-import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
+import type { PriceSnapshot, RunRecord } from "../../foldrun-core/src/store.ts";
 import { hosted } from "./billing-hosted.ts";
 import type { ModelPrice } from "./model-gateway.ts";
 import type { SignupOffer } from "./signup.ts";
@@ -588,6 +588,24 @@ export interface Billing {
   stepAdmit?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAdmit"]>>[0]): Promise<string | null>;
   stepAttempted?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAttempted"]>>[0]): Promise<void>;
   stepClosed?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepClosed"]>>[0]): Promise<void>;
+  /** FOL-713 B3b-3: settle a finished run whose money is the plan pot's (its
+   *  executions were funded step by step, or the account is switched): in
+   *  one transaction under the account's ledger lock, close what core left
+   *  open, write the run's one final line (a zero included) and land every
+   *  hold it charges. `{ entry }`: this run is the pot's (entry null: its
+   *  final line was there already). null: not the pot's — recordRunCost
+   *  settles it as before. `run` null: the record is gone; what the
+   *  executions stored is charged. Throws when it must wait (a close in a
+   *  renewal gap) or failed; the caller retries and marks it unsettled. */
+  settleRun?(tenant: string, workspace: string, runId: string, run: RunRecord | null): Promise<{ entry: LedgerEntry | null } | null>;
+  /** FOL-713 B3b-3: whether this run's money is the pot's and its final line
+   *  is not written yet: its reservation stays held until it is (a stop of a
+   *  driven run, the hourly sweep), and its claim stays with its driver. */
+  runOwed?(tenant: string, runId: string): Promise<boolean>;
+  /** FOL-713 B3b-3: every run of the account whose pot settlement is owed
+   *  (an execution recorded, no final line): the hourly redrive settles
+   *  those no worker holds. */
+  owedRuns?(tenant: string): Promise<{ runId: string; workspace: string }[]>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;

@@ -21,6 +21,8 @@ import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
 import { markDelete, markGet, markList, markPut, marksInDatabase } from "./marks.ts";
+import { jobQueuedDb } from "./queue-db.ts";
+import { drivingRuns } from "../../foldrun-core/src/runner.ts";
 
 export interface Unsettled {
   tenant: string;
@@ -38,11 +40,18 @@ const dir = (tenant: string) => path.join(accountDir(tenant), "unsettled");
 const file = (tenant: string, runId: string) => path.join(dir(tenant), `${runId}.json`);
 
 /** What settling calls to charge; injectable so the failure path is testable
- *  without breaking a database. */
-export type Charge = (tenant: string, workspace: string, runId: string, run: RunRecord) => Promise<LedgerEntry | null>;
+ *  without breaking a database. `run` null: the record is gone (only the
+ *  billing edition's own settlement can charge such a run). */
+export type Charge = (tenant: string, workspace: string, runId: string, run: RunRecord | null) => Promise<LedgerEntry | null>;
 
-const chargeRun: Charge = (tenant, workspace, runId, run) =>
-  recordRunCost(
+const chargeRun: Charge = async (tenant, workspace, runId, run) => {
+  // A run whose money is the plan pot's (FOL-713 B3b-3) is settled by the
+  // billing edition: its executions' closes, its one final line and every
+  // hold it lands, in one transaction. Any other run: recordRunCost.
+  const pot = await billing().settleRun?.(tenant, workspace, runId, run);
+  if (pot) return pot.entry;
+  if (!run) return null;
+  return recordRunCost(
     tenant,
     workspace,
     runId,
@@ -55,6 +64,7 @@ const chargeRun: Charge = (tenant, workspace, runId, run) =>
     // And who pays (FOL-595): the member the run was admitted for.
     { flow: run.flow, steps: run.steps, pricing: run.pricing ?? null, ...(run.payer ? { payer: run.payer } : {}) },
   );
+};
 
 /** Short, so a worker slot is not held for long over a database that is
  *  down — the hourly pass is the long retry. Overridable for tests. */
@@ -81,11 +91,27 @@ export async function settleRun(
   runId: string,
   opts: { charge?: Charge; backoffMs?: number[]; log?: (line: string) => void; afterCharge?: (tenant: string, entry: LedgerEntry | null) => unknown } = {},
 ): Promise<LedgerEntry | null | false> {
-  const charge = opts.charge ?? chargeRun;
   const backoff = opts.backoffMs ?? BACKOFF_MS;
   const log = opts.log;
   const run = readRun(tenant, workspace, runId);
-  if (!run) return null;
+  // A record that is gone has nothing to charge from — unless the billing
+  // edition settles the run from what its executions stored (B3b-3): only
+  // a run it says is its own and owed goes on; any other is as before (no
+  // charge, nothing released, its hold left to the sweep) — and so is a
+  // check that failed: the hourly redrive asks again (Codex on B3b-3, r2).
+  // An ownership check that fails is no answer: the edition decides inside
+  // the retries below, and "not mine" there is a failure, not a settlement.
+  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => null)) !== false)) return null;
+  // With no record only the edition settles it, and an answer of "not
+  // mine" now is a failure to settle, never a settlement (Codex on B3b-3,
+  // round 4): the marker stays, and the next pass decides again.
+  const charge: Charge = run
+    ? (opts.charge ?? chargeRun)
+    : async (t, w, id) => {
+        const pot = await billing().settleRun!(t, w, id, null);
+        if (!pot) throw new Error("the run's record is gone and its settlement could not be decided");
+        return pot.entry;
+      };
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {
@@ -96,7 +122,10 @@ export async function settleRun(
       // wallet guard now — auto top-up or the email — instead of at the
       // next hourly sweep. Not awaited: a card charge is no reason to hold
       // a worker slot, and the guard never throws.
-      void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, entry);
+      // A run settled step by step (B3b-3) may have most of its money on
+      // step lines a boundary booked: the guard hears the whole run.
+      const heard = entry && entry.runTotalUsd !== undefined && entry.runTotalUsd > -entry.usd ? { ...entry, usd: -entry.runTotalUsd } : entry;
+      void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, heard);
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -128,8 +157,10 @@ export async function settleRun(
     fs.mkdirSync(dir(tenant), { recursive: true });
     fs.writeFileSync(file(tenant, runId), JSON.stringify(mark, null, 2));
   }
-  if (!previous) {
-    await trail(tenant, workspace, run, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
+  // On the record as it is now: never an older copy written back.
+  const current = readRun(tenant, workspace, runId);
+  if (!previous && current) {
+    await trail(tenant, workspace, current, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
   }
   if (log) log(`[foldrun] billing: run ${tenant}/${workspace}/${runId} unsettled after ${mark.attempts} attempt(s): ${lastError}`);
   else opsLog("error", "billing.run_unsettled", { tenant, workspace, runId, attempt: mark.attempts });
@@ -199,16 +230,35 @@ function safeTenants(): string[] {
  * a marker whose run no longer exists is dropped with a log line, because
  * there is nothing left to charge and nothing to charge it to.
  */
-export async function redriveUnsettled(tenant: string, opts: { charge?: Charge; log?: (line: string) => void } = {}): Promise<{ settled: string[]; still: string[] }> {
+export async function redriveUnsettled(
+  tenant: string,
+  opts: { charge?: Charge; log?: (line: string) => void; busy?: () => Promise<Set<string>> } = {},
+): Promise<{ settled: string[]; still: string[] }> {
   const log = opts.log;
   const settled: string[] = [];
   const still: string[] = [];
   for (const u of listUnsettled(tenant)) {
     const run = u.workspace ? readRun(tenant, u.workspace, u.runId) : null;
-    if (!run) {
+    // A record that is gone still owes what its executions stored, when its
+    // money is the plan pot's (B3b-3): settled from them, never dropped. A
+    // check that fails keeps the marker for the next pass.
+    // A check that fails decides nothing: the marker stays for the next pass.
+    const owned = u.workspace ? await (billing().runOwed?.(tenant, u.runId) ?? Promise.resolve(false)).catch(() => null) : false;
+    if (owned === null) {
+      still.push(u.runId);
+      continue;
+    }
+    const owed = owned === true;
+    if (!run && !owed) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
       else opsLog("info", "billing.unsettled_marker_dropped", { tenant, workspace: u.workspace, runId: u.runId });
+      continue;
+    }
+    // A pot run is settled only once no worker holds it, as below (Codex on
+    // B3b-3, round 1): a marker's run may have a live driver again.
+    if (owed && (await heldByWorker(u.runId, run, opts.busy))) {
+      still.push(u.runId);
       continue;
     }
     const result = await settleRun(tenant, u.workspace, u.runId, { charge: opts.charge, backoffMs: [], log });
@@ -217,10 +267,39 @@ export async function redriveUnsettled(tenant: string, opts: { charge?: Charge; 
       continue;
     }
     dropUnsettled(tenant, u.runId);
-    await trail(tenant, u.workspace, run, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
+    // The record as it is now: never an older copy written over a newer one.
+    const now = readRun(tenant, u.workspace, u.runId);
+    if (now) await trail(tenant, u.workspace, now, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
     settled.push(u.runId);
   }
+  // Runs whose pot settlement is owed with no marker at all (B3b-3): a
+  // stopped run whose driver died, a worker that died before it settled.
+  // Each is settled once no worker holds it — none has its job in the queue
+  // (a claim kept for its driver, or a job about to be claimed) or drives it
+  // here — and its record, if it has one, says it is over.
+  const owed = (await billing().owedRuns?.(tenant).catch(() => [])) ?? [];
+  if (owed.length) {
+    for (const o of owed) {
+      if (settled.includes(o.runId) || still.includes(o.runId)) continue;
+      const run = readRun(tenant, o.workspace, o.runId);
+      if (await heldByWorker(o.runId, run, opts.busy)) continue;
+      const result = await settleRun(tenant, o.workspace, o.runId, { charge: opts.charge, backoffMs: [], log });
+      if (result === false) still.push(o.runId);
+      else settled.push(o.runId);
+    }
+  }
   return { settled, still };
+}
+
+/** Whether a worker may still be driving the run, so its pot settlement
+ *  waits: its record not over, its job in the queue (a claim, or one about
+ *  to be claimed), or driven here — and when the queue cannot be read, yes. */
+async function heldByWorker(runId: string, run: RunRecord | null, busy?: () => Promise<Set<string>>): Promise<boolean> {
+  if (run && run.status !== "completed" && run.status !== "failed") return true;
+  if (drivingRuns.has(runId)) return true;
+  // One run's job, looked up by itself (Codex on B3b-3, round 7).
+  const queued = busy ? await busy().then((s) => s.has(runId)).catch(() => null) : await jobQueuedDb(runId).catch(() => null);
+  return queued === null || queued;
 }
 
 /** A run's charge is recorded (or there is nothing left to charge): its marker goes, row and file. */

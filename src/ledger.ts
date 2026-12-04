@@ -142,6 +142,16 @@ export interface LedgerEntry {
   /** The pots after this line: the snapshot the next line is drawn from.
    *  Opaque here; the billing edition reads and writes it. */
   pots?: Record<string, unknown>;
+  /** FOL-713 B3b-3: on a run's final line (`kind: "run"`) of a run settled
+   *  step by step, what the whole run was charged: this line plus every
+   *  step a boundary already booked on a line of its own (`run:<id>:exec:…`).
+   *  The admission estimate reads it in place of `-usd`. Absent: the line
+   *  is the run's whole charge. */
+  runTotalUsd?: number;
+  /** FOL-713 B3b-3: on such a final line, how many step executions the run
+   *  had (each admitted run of a step): a later step's estimate is the
+   *  flow's mean charge per execution. */
+  executions?: number;
   /** Read from the database only, never written: the row's id, the order
    *  lines were written in (FOL-713). A replay of pots starts from the
    *  newest stored snapshot and applies what was written after it in this
@@ -153,6 +163,13 @@ export interface LedgerEntry {
 }
 
 export type LedgerBucket = "plan" | "bought";
+
+/** A run's step booked on its own line before its final one (FOL-713
+ *  B3b-3: `run:<id>:exec:<executionId>`, at a change of the plan's credit):
+ *  the run's money as much as its `kind: "run"` line. */
+export function isRunStepLine(e: Pick<LedgerEntry, "kind" | "reason" | "key">): boolean {
+  return e.kind === "adjustment" && e.reason === "usage" && /^run:[^:]+:exec:/.test(e.key ?? "");
+}
 
 /** The reasons a line can have. Stored as text; the list is the vocabulary
  *  every report, statement and burn figure reads through `entryReason`. */

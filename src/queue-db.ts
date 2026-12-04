@@ -20,7 +20,7 @@
 // to be checked against the SQL anyway. Drizzle's `sql` template keeps it
 // typed at the edges and verbatim in the middle.
 
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { queue } from "./schema.ts";
 
@@ -259,6 +259,14 @@ export async function queuedRunIdsDb(): Promise<Set<string>> {
   return new Set(rows.map((r) => r.runId));
 }
 
+/** Whether a run has a job in the queue (claimed or not): one indexed read. */
+export async function jobQueuedDb(runId: string): Promise<boolean> {
+  const q = orm();
+  if (!q) return false;
+  const rows = await q.select({ id: queue.id }).from(queue).where(eq(queue.runId, runId)).limit(1);
+  return rows.length > 0;
+}
+
 /** Drop a run's job wherever it sits, for a stop. */
 export async function removeDb(runId: string): Promise<boolean> {
   return (await takeJobDb(runId)) !== null;
@@ -268,12 +276,22 @@ export async function removeDb(runId: string): Promise<boolean> {
  *  there was no job. A stop asks, because a claimed run's worker settles it.
  *  With `scope`, only that tenant's workspace's row (30 Oct 2026: a stop
  *  checked the record, then dropped the row by run id alone). */
-export async function takeJobDb(runId: string, scope?: { tenant: string; workspace: string }): Promise<{ claimed: boolean } | null> {
+export async function takeJobDb(runId: string, scope?: { tenant: string; workspace: string }, opts: { keepClaimed?: boolean } = {}): Promise<{ claimed: boolean } | null> {
   const q = orm();
   if (!q) return null;
   const where = scope
     ? and(eq(queue.runId, runId), eq(queue.tenant, scope.tenant), eq(queue.workspace, scope.workspace))
     : eq(queue.runId, runId);
+  if (opts.keepClaimed) {
+    // A claimed job stays with its driver (FOL-713 B3b-3: a run whose
+    // settlement is the plan pot's is settled by whoever holds its claim —
+    // its driver at its end, or the worker that takes a dead driver's claim
+    // over); only a job nobody claimed yet goes.
+    const gone = await q.delete(queue).where(and(where, isNull(queue.claimedAt))).returning({ id: queue.id });
+    if (gone.length) return { claimed: false };
+    const held = await q.select({ id: queue.id }).from(queue).where(where).limit(1);
+    return held.length ? { claimed: true } : null;
+  }
   const gone = await q.delete(queue).where(where).returning({ claimedAt: queue.claimedAt });
   return gone.length ? { claimed: gone[0].claimedAt !== null } : null;
 }

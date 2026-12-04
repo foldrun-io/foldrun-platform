@@ -58,14 +58,16 @@ export function auditRetentionCutoff(now = Date.now()): number | null {
  * Live runs are never touched, and neither is a run whose charge is still
  * to be recorded (an unsettled marker): the record is what settles it.
  */
-export function pruneRunHistory(tenant: string, cutoff: number): number {
+export function pruneRunHistory(tenant: string, cutoff: number, owed: ReadonlySet<string> = new Set()): number {
   const unsettled = new Set(listUnsettled(tenant).map((u) => u.runId));
   let pruned = 0;
   for (const ws of listWorkspaces(tenant)) {
     for (const r of listRunSummaries(tenant, ws.name)) {
       if (r.status !== "completed" && r.status !== "failed") continue;
       if (!r.finishedAt || new Date(r.finishedAt).getTime() >= cutoff) continue;
-      if (unsettled.has(r.id)) continue;
+      // Nor one whose settlement on the plan pot is still owed (FOL-713
+      // B3b-3): the record is what it is settled from.
+      if (unsettled.has(r.id) || owed.has(r.id)) continue;
       // The index picked it; the record confirms it before it goes.
       const whole = readRun(tenant, ws.name, r.id);
       if (!whole || (whole.status !== "completed" && whole.status !== "failed") || !whole.finishedAt || new Date(whole.finishedAt).getTime() >= cutoff) continue;
