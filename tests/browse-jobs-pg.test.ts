@@ -119,6 +119,30 @@ if (!url) {
     assert.equal(await state(s), "sent", "a sent call has its own time left");
   });
 
+  test("plan limits, slice 2: two claims at once never both take an account's last browser", async () => {
+    const t = tenant();
+    bj.setBrowserCapForTests(async (x) => (x === t ? 1 : null));
+    try {
+      for (let round = 0; round < 5; round++) {
+        await orm().execute(sql`DELETE FROM browse_jobs WHERE tenant = ${t}`);
+        await bj.queueBrowseJob({ tenant: t, keyId: "k1", input: input() });
+        await bj.queueBrowseJob({ tenant: t, keyId: "k2", input: input() });
+        const got = await Promise.all([bj.claimBrowseJobForTests(), bj.claimBrowseJobForTests()]);
+        assert.equal(got.filter((j) => j && j.tenant === t).length, 1, `round ${round}: one claim takes the one browser`);
+        const running = ((await orm().execute(sql`SELECT count(*)::int AS n FROM browse_jobs WHERE tenant = ${t} AND state = 'running'`)).rows as { n: number }[])[0]!.n;
+        assert.equal(running, 1);
+        assert.equal(await bj.runningBrowseCount(t), 1);
+        // The one waiting is claimed once the first is over.
+        await orm().execute(sql`UPDATE browse_jobs SET state = 'done' WHERE tenant = ${t} AND state = 'running'`);
+        const next = await bj.claimBrowseJobForTests();
+        assert.equal(next?.tenant, t);
+      }
+    } finally {
+      bj.setBrowserCapForTests(null);
+      await orm().execute(sql`DELETE FROM browse_jobs WHERE tenant = ${t}`);
+    }
+  });
+
   test("a claim never takes a queued row past its start deadline", async () => {
     const t = tenant();
     const id = await insert(t, "k9", "queued", bj.LIMITS.startMs + 500, bj.LIMITS.startMs + bj.LIMITS.deadlineMs);

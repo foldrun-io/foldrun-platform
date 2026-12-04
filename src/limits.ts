@@ -82,6 +82,33 @@ export async function accountConcurrency(tenant: string): Promise<{ cap: number;
   return Number.isInteger(installPlan) && installPlan > 0 ? { cap: installPlan, source: "plan" } : null;
 }
 
+/** A whole positive number from a plan's lever, or null for none. */
+const leverCount = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null);
+
+/** How many cloud koder turns this account may run at once (FOL-713 step 6,
+ *  slice 2): the plan's figure, where the install charges for runs; null is
+ *  no cap of its own (runs at once still holds them). A turn past it waits
+ *  in the queue, never fails (queue.ts). */
+export async function accountCodeSessions(tenant: string): Promise<number | null> {
+  if (!billing().enabled()) return null;
+  return leverCount((await billing().plan(tenant))?.codeSessions);
+}
+
+/** How many cloud browser calls with no run behind them (browse-jobs.ts)
+ *  this account may have running at once: the plan's figure, where the
+ *  install charges; null keeps the install's own per-account figure. */
+export async function accountBrowsers(tenant: string): Promise<number | null> {
+  if (!billing().enabled()) return null;
+  return leverCount((await billing().plan(tenant))?.browsers);
+}
+
+/** Is this run a cloud koder turn? A turn koder starts runs on a snapshot
+ *  of the person's folder (POST …/agents/<a>/run with `snapshot`), or as a
+ *  session's own turn (`session: true`). */
+export function isCodeTurn(run: Pick<RunRecord, "snapshot" | "context">): boolean {
+  return Boolean(run.snapshot?.id) || run.context?.session === true;
+}
+
 /** The most an account may give itself: the install's per-account share
  *  (FOLDRUN_ACCOUNT_CONCURRENCY) and, where billing is on, the plan number,
  *  whichever is smaller. An account's own `concurrency:` may lower its

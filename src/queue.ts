@@ -68,7 +68,7 @@ import { billingMetrics } from "./billing-metrics.ts";
 import { egressUrl, renewEgressLeases, startEgressProxy } from "./egress-proxy.ts";
 import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
-import { accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, priorityWeight } from "./limits.ts";
+import { accountCodeSessions, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
 import { bindReservation, bindReservationOn, dropReservation, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
 import { dispatchRefusal, type BillingRefusal } from "./entitlement.ts";
@@ -85,6 +85,7 @@ import {
   topOf,
   type AccountQueueTop,
   claimedCountDb,
+  claimedRunsDb,
   jobCountDb,
   queuedRunIdsDb,
   touchClaimDb,
@@ -174,6 +175,35 @@ async function countRunning(tenant: string, exceptRunId: string): Promise<number
     for (const r of listRunSummaries(tenant, ws.name)) if (r.status === "running" && r.id !== exceptRunId) n += 1;
   }
   return n;
+}
+
+/** The account's cloud koder turns that hold a slot now, other than one
+ *  run (FOL-713 step 6, slice 2): claimed jobs on Postgres, as countRunning
+ *  counts them; running records without a database. */
+export async function countRunningCodeTurns(tenant: string, exceptRunId: string): Promise<number> {
+  let n = 0;
+  if (databaseEnabled()) {
+    for (const j of await claimedRunsDb(tenant, exceptRunId)) {
+      const r = readRun(tenant, j.workspace, j.runId);
+      if (r && isCodeTurn(r)) n += 1;
+    }
+    return n;
+  }
+  for (const ws of listWorkspaces(tenant)) {
+    for (const s of listRunSummaries(tenant, ws.name)) {
+      if (s.status !== "running" || s.id === exceptRunId) continue;
+      const r = readRun(tenant, ws.name, s.id);
+      if (r && isCodeTurn(r)) n += 1;
+    }
+  }
+  return n;
+}
+
+/** What the account runs now, as the work-at-once limits count it (the
+ *  plan limits' "in use"): its runs holding a slot, and the cloud koder
+ *  turns among them. */
+export async function runningWorkCounts(tenant: string): Promise<{ runs: number; codeTurns: number }> {
+  return { runs: await countRunning(tenant, ""), codeTurns: await countRunningCodeTurns(tenant, "") };
 }
 
 /** How much of the balance is held against runs admitted and not settled:
@@ -2318,6 +2348,18 @@ export function startWorker() {
             // leaked inFlight downward, quietly raising real concurrency.
             await handBack(claim.job);
             return;
+          }
+          // Cloud koder turns at once (FOL-713 step 6, slice 2): the plan's
+          // figure, beside runs at once. A turn past it waits for one of the
+          // account's own to end, never fails. Two claimed at the last slot
+          // both see each other and both go back, each after its own short
+          // wait, so one of them takes the slot next time.
+          if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking && isCodeTurn(run)) {
+            const codeCap = await accountCodeSessions(tenant);
+            if (codeCap !== null && (await countRunningCodeTurns(tenant, runId)) >= codeCap) {
+              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 2_000 + Math.floor(Math.random() * 4_000)).toISOString() });
+              return;
+            }
           }
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {

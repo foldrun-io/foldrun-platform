@@ -442,6 +442,17 @@ export async function claimedCountDb(tenant: string, exceptRunId: string): Promi
   return Number(r.c);
 }
 
+/** The account's claimed jobs other than one run's: which runs they drive
+ *  (FOL-713 step 6, slice 2: the cloud koder turns among them). */
+export async function claimedRunsDb(tenant: string, exceptRunId: string): Promise<{ runId: string; workspace: string }[]> {
+  const q = orm();
+  if (!q) return [];
+  return q
+    .select({ runId: queue.runId, workspace: queue.workspace })
+    .from(queue)
+    .where(and(eq(queue.tenant, tenant), isNotNull(queue.claimedAt), sql`${queue.runId} <> ${exceptRunId}`));
+}
+
 /** The account's jobs, claimed or not — an upper bound on its runs waiting
  *  for their turn (limits.ts assertWaitingRoom), one indexed count. */
 export async function jobCountDb(tenant: string): Promise<number> {
