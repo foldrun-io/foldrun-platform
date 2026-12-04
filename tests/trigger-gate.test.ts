@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseFlow, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { admitTrigger, dueDebounced, fireBurst, pauseReason, quarantineReason, resetTriggerState, rollbackTrigger, startDelivery, deliveryRequest, noteRunStarted } from "../src/trigger-gate.ts";
+import { admitTrigger, dueDebounced, fireBurst, pauseReason, quarantineReason, resetTriggerState, rollbackTrigger, startDelivery, deliveryRequest, noteRunStarted, unwrittenFailure } from "../src/trigger-gate.ts";
 import { writeRun, listRunSummaries } from "../../foldrun-core/src/store.ts";
 import { findDueFlows, parseCron, lastFireIn } from "../src/scheduler.ts";
 import { setPaused } from "../src/admin.ts";
@@ -914,6 +914,26 @@ test("a socket holder that lets go while the gate is writing folds nothing into 
     assert.deepEqual(await dueDebounced(Date.now() + 10 * 60_000), [], "nothing folded in");
   } finally {
     (fs as { renameSync: unknown }).renameSync = real;
+    w.done();
+  }
+});
+
+test("a throttle window that cannot be read under its lock is a failure that wrote nothing, so an event stream reads the event again (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  const read = fs.readFileSync;
+  try {
+    const f = flow("throttle: 10m");
+    let reads = 0;
+    (fs as { readFileSync: unknown }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(p).endsWith("triggers.json") && ++reads === 2) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO", syscall: "read" });
+      return (read as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    const err = await admitTrigger("acme", "desk", f, { body: "x", startsThroughGate: true }).then(() => null, (e: unknown) => e);
+    assert.ok(err, "the second read failed the admission");
+    assert.equal(reads >= 2, true);
+    assert.equal(unwrittenFailure(err), true, "nothing was written: the caller may read it again");
+  } finally {
+    (fs as { readFileSync: unknown }).readFileSync = read;
     w.done();
   }
 });

@@ -454,15 +454,23 @@ export async function admitTrigger(
   let claimed = false;
   if (flow.throttle) {
     const claims = !request && !flow.debounce;
+    // Only the window's own write may have landed: a lock that was not
+    // taken, or a read under it that failed, wrote nothing, and is marked so
+    // an event stream reads the event again (FOL-729, Codex r1).
+    let writing = false;
     const last = await underThrottleLock(tenant, workspace, flow.name, async () => {
       const last = (await getCursor(tenant, workspace, flow.name)).lastRunAt ?? 0;
       if (last + flow.throttle! * 1000 - now > 0) return last;
       if (claims) {
+        writing = true;
         await patchCursor(tenant, workspace, flow.name, { lastRunAt: now });
         windowClaims.set(keyOf(tenant, workspace, flow.name), { wrote: now, prev: last || null });
         claimed = true;
       }
       return null;
+    }).catch((err: unknown) => {
+      if (!writing && err && typeof err === "object") (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+      throw err;
     });
     if (last !== null) {
       if (dirty) await patchCursor(tenant, workspace, flow.name, { quarantinedAt: null });
