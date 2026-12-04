@@ -96,8 +96,10 @@ export async function settleRun(
   const log = opts.log;
   const run = readRun(tenant, workspace, runId);
   // A record that is gone has nothing to charge from — unless the billing
-  // edition settles the run from what its executions stored (B3b-3).
-  if (!run && !billing().settleRun) return null;
+  // edition settles the run from what its executions stored (B3b-3): only
+  // a run it says is its own and owed goes on; any other is as before (no
+  // charge, its hold left to the sweep). A check that fails is retried.
+  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => true)) === true)) return null;
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {
@@ -223,11 +225,17 @@ export async function redriveUnsettled(
     // A record that is gone still owes what its executions stored, when its
     // money is the plan pot's (B3b-3): settled from them, never dropped. A
     // check that fails keeps the marker for the next pass.
-    const owed = !run && !!u.workspace && (await billing().runOwed?.(tenant, u.runId).catch(() => true)) === true;
+    const owed = !!u.workspace && (await billing().runOwed?.(tenant, u.runId).catch(() => true)) === true;
     if (!run && !owed) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
       else opsLog("info", "billing.unsettled_marker_dropped", { tenant, workspace: u.workspace, runId: u.runId });
+      continue;
+    }
+    // A pot run is settled only once no worker holds it, as below (Codex on
+    // B3b-3, round 1): a marker's run may have a live driver again.
+    if (owed && (await heldByWorker(u.runId, run, opts.busy))) {
+      still.push(u.runId);
       continue;
     }
     const result = await settleRun(tenant, u.workspace, u.runId, { charge: opts.charge, backoffMs: [], log });
@@ -236,7 +244,9 @@ export async function redriveUnsettled(
       continue;
     }
     dropUnsettled(tenant, u.runId);
-    if (run) await trail(tenant, u.workspace, run, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
+    // The record as it is now: never an older copy written over a newer one.
+    const now = readRun(tenant, u.workspace, u.runId);
+    if (now) await trail(tenant, u.workspace, now, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
     settled.push(u.runId);
   }
   // Runs whose pot settlement is owed with no marker at all (B3b-3): a
@@ -246,18 +256,26 @@ export async function redriveUnsettled(
   // here — and its record, if it has one, says it is over.
   const owed = (await billing().owedRuns?.(tenant).catch(() => [])) ?? [];
   if (owed.length) {
-    const busy = await (opts.busy ?? queuedRunIdsDb)().catch(() => null);
     for (const o of owed) {
-      if (!busy || settled.includes(o.runId) || still.includes(o.runId)) continue;
-      if (busy.has(o.runId) || drivingRuns.has(o.runId)) continue;
+      if (settled.includes(o.runId) || still.includes(o.runId)) continue;
       const run = readRun(tenant, o.workspace, o.runId);
-      if (run && run.status !== "completed" && run.status !== "failed") continue;
+      if (await heldByWorker(o.runId, run, opts.busy)) continue;
       const result = await settleRun(tenant, o.workspace, o.runId, { charge: opts.charge, backoffMs: [], log });
       if (result === false) still.push(o.runId);
       else settled.push(o.runId);
     }
   }
   return { settled, still };
+}
+
+/** Whether a worker may still be driving the run, so its pot settlement
+ *  waits: its record not over, its job in the queue (a claim, or one about
+ *  to be claimed), or driven here — and when the queue cannot be read, yes. */
+async function heldByWorker(runId: string, run: RunRecord | null, busy?: () => Promise<Set<string>>): Promise<boolean> {
+  if (run && run.status !== "completed" && run.status !== "failed") return true;
+  if (drivingRuns.has(runId)) return true;
+  const queued = await (busy ?? queuedRunIdsDb)().catch(() => null);
+  return !queued || queued.has(runId);
 }
 
 /** A run's charge is recorded (or there is nothing left to charge): its marker goes, row and file. */

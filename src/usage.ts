@@ -444,7 +444,13 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
 
   for (const e of await readLedger(tenant)) {
     // Charges only. A top-up is money in and belongs on the wallet page.
-    if (e.kind !== "run" || e.usd >= 0) continue;
+    // A run settled step by step (FOL-713 B3b-3) may have steps a boundary
+    // booked on lines of their own (`run:<id>:exec:…`): their money is the
+    // run's too, and its final line counts the run once, a zero included.
+    const stepLine = e.kind === "adjustment" && e.reason === "usage" && e.usd < 0 && /^run:[^:]+:exec:/.test(e.key ?? "");
+    const potFinal = e.kind === "run" && e.runTotalUsd !== undefined;
+    if (!stepLine && !potFinal && (e.kind !== "run" || e.usd >= 0)) continue;
+    const runs = e.kind === "run" ? 1 : 0;
     if (scope !== null && (!e.workspace || !scope.includes(e.workspace))) continue;
     const at = new Date(e.t);
     if (at < from || at > to) continue;
@@ -458,11 +464,11 @@ export async function spendHistory(tenant: string, days = 56, opts: { workspaces
     } else {
       unsplitUsd += usd;
     }
-    if (e.workspace) add(byWorkspace, e.workspace, period, usd, 1);
+    if (e.workspace) add(byWorkspace, e.workspace, period, usd, runs);
     // Named by workspace as well: two desks each with a `daily` flow are two
     // flows, and merging them reported one row with a meaningless trend.
     const ws = e.workspace ?? "?";
-    if (e.flow) add(byFlow, `${ws}/${e.flow}`, period, usd, 1);
+    if (e.flow) add(byFlow, `${ws}/${e.flow}`, period, usd, runs);
     else unattributedUsd += usd;
     for (const [agent, share] of Object.entries(e.agents ?? {})) {
       add(byAgent, `${ws}/${agent}`, period, share, 0);

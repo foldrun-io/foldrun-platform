@@ -78,10 +78,10 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   if (!flow) return FLOOR_USD;
   // What each run was charged in all: a run settled step by step (FOL-713
   // B3b-3) may have most of it on step lines a boundary booked, and its
-  // final line says the whole (`runTotalUsd`). Runs that ran a step count,
-  // whatever they cost; a line from before the meter, by its charge.
+  // final line says the whole (`runTotalUsd`) — counted when it ran a step,
+  // whatever it cost. Every other line as before: by its charge.
   const charges = (await readLedger(tenant))
-    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.meter ? e.meter.steps > 0 : e.usd < 0))
+    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0))
     .slice(-SAMPLE)
     .map((e) => e.runTotalUsd ?? -e.usd);
   if (!charges.length) return FLOOR_USD;
