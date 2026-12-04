@@ -254,12 +254,13 @@ export async function insertApiKeyDb(k: ApiKeyRow, on?: Db, room?: (live: number
  *  on one computer, made silently from the subscription, as a browser
  *  session is: owner, 26 Nov 2026 — never counted, never refused), nor one
  *  a rotation replaced that lives on through its grace while its replacement
- *  is live (the chain is one key, Codex code r1 #5, r2 #4). */
+ *  or any later key of its chain is live (the chain is one key, Codex code
+ *  r1 #5, r2 #4, r3 #4). */
 export async function liveKeyCountDb(tenant: string, on?: Db): Promise<number> {
   const [r] = await (on ?? ormRequired())
     .select({ n: sql<number>`count(*)::int` })
     .from(apiKeys)
-    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), or(isNull(apiKeys.replacedBy), sql`NOT EXISTS (SELECT 1 FROM api_keys r WHERE r.id = ${apiKeys.replacedBy} AND r.revoked_at IS NULL AND r.deleted_at IS NULL)`)));
+    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), or(isNull(apiKeys.replacedBy), sql`NOT EXISTS (WITH RECURSIVE chain(id, n) AS (SELECT ${apiKeys.replacedBy}, 1 UNION ALL SELECT k.replaced_by, chain.n + 1 FROM api_keys k JOIN chain ON k.id = chain.id WHERE k.replaced_by IS NOT NULL AND chain.n < 64) SELECT 1 FROM chain JOIN api_keys r ON r.id = chain.id WHERE r.revoked_at IS NULL AND r.deleted_at IS NULL)`)));
   return Number(r?.n ?? 0);
 }
 

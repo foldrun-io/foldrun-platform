@@ -244,9 +244,11 @@ function daysInARow(cron: { dom?: Set<number>; dow?: Set<number>; month?: Set<nu
   if ([...m].some((x) => m.has(x + 1))) return true;
   // The last of a month and the 1st of the next: only when two months in a
   // row can fire (Codex code r2 #7: `1,31 jan` never reaches 1 February).
-  const months = cron.month && cron.month.size < 12 ? cron.month : null;
-  const monthsInARow = !months || [...months].some((x) => months.has((x % 12) + 1));
-  return monthsInARow && m.has(1) && [28, 29, 30, 31].some((x) => m.has(x));
+  // The month's own last day must be named (Codex code r3 #5: April has no 31st).
+  if (!m.has(1)) return false;
+  const LAST: Record<number, number[]> = { 1: [31], 2: [28, 29], 3: [31], 4: [30], 5: [31], 6: [30], 7: [31], 8: [31], 9: [30], 10: [31], 11: [30], 12: [31] };
+  const months = cron.month && cron.month.size < 12 ? cron.month : new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  return [...months].some((x) => months.has((x % 12) + 1) && (LAST[x] ?? []).some((d) => m.has(d)));
 }
 
 /** Of a cron's fires, which one a plan's minimum lets through (FOL-713 step

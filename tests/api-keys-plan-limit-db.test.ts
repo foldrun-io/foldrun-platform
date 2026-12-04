@@ -51,6 +51,16 @@ test("keys at the last slot: of two made at once, exactly one lands", live, asyn
   await db.insertApiKeyDb(orphan as never);
   assert.equal(await db.liveKeyCountDb(TENANT), 1);
   await db.revokeApiKeyDb(TENANT, orphan.id);
+  // A → B (grace) → C (no grace, B revoked): A and C are one chain (Codex code r3 #4).
+  const c = row({ origin: "cli-login" });
+  const b = row({ replacedBy: c.id, origin: "cli-login" });
+  await db.insertApiKeyDb(c as never);
+  await db.insertApiKeyDb(b as never);
+  await db.revokeApiKeyDb(TENANT, b.id);
+  const a = row({ replacedBy: b.id });
+  await db.insertApiKeyDb(a as never);
+  assert.equal(await db.liveKeyCountDb(TENANT), 0);
+  await db.revokeApiKeyDb(TENANT, a.id);
   const gone = row();
   await db.insertApiKeyDb(gone as never);
   await db.deleteApiKeyDb(TENANT, gone.id);
