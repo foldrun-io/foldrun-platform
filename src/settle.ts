@@ -91,7 +91,6 @@ export async function settleRun(
   runId: string,
   opts: { charge?: Charge; backoffMs?: number[]; log?: (line: string) => void; afterCharge?: (tenant: string, entry: LedgerEntry | null) => unknown } = {},
 ): Promise<LedgerEntry | null | false> {
-  const charge = opts.charge ?? chargeRun;
   const backoff = opts.backoffMs ?? BACKOFF_MS;
   const log = opts.log;
   const run = readRun(tenant, workspace, runId);
@@ -101,6 +100,16 @@ export async function settleRun(
   // charge, nothing released, its hold left to the sweep) — and so is a
   // check that failed: the hourly redrive asks again (Codex on B3b-3, r2).
   if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => false)) === true)) return null;
+  // With no record only the edition settles it, and an answer of "not
+  // mine" now is a failure to settle, never a settlement (Codex on B3b-3,
+  // round 4): the marker stays, and the next pass decides again.
+  const charge: Charge = run
+    ? (opts.charge ?? chargeRun)
+    : async (t, w, id) => {
+        const pot = await billing().settleRun!(t, w, id, null);
+        if (!pot) throw new Error("the run's record is gone and its settlement could not be decided");
+        return pot.entry;
+      };
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
     try {
@@ -111,7 +120,10 @@ export async function settleRun(
       // wallet guard now — auto top-up or the email — instead of at the
       // next hourly sweep. Not awaited: a card charge is no reason to hold
       // a worker slot, and the guard never throws.
-      void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, entry);
+      // A run settled step by step (B3b-3) may have most of its money on
+      // step lines a boundary booked: the guard hears the whole run.
+      const heard = entry && entry.runTotalUsd !== undefined && entry.runTotalUsd > -entry.usd ? { ...entry, usd: -entry.runTotalUsd } : entry;
+      void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, heard);
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
