@@ -176,6 +176,7 @@ export async function reserveAdmission(
   const row: Reservation = { id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected, createdAt: new Date().toISOString() };
 
   if (databaseEnabled()) {
+    let onPot = false;
     await tx(async (t) => {
       // The account's admissions are serialised here: the second worker
       // waits for the first's hold to be visible before it judges.
@@ -195,7 +196,7 @@ export async function reserveAdmission(
         const balance = await billing().balanceUsd(tenant, t);
         await billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance });
       }
-      if (pot) potAdmissions.add(id);
+      onPot = pot;
       if (acBudget) {
         const since = new Date(windowStartMs(acBudget.period, budgetCalendar(tenant)) ?? 0);
         checkBudget("this account", acBudget, await windowSpendDb(tenant, null, since, t), held.usd, "the account's AGENTS.md");
@@ -205,8 +206,11 @@ export async function reserveAdmission(
         const wsHeld = await heldDb(tenant, workspace, t);
         checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
-      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected.toString(), payer });
+      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (pot ? Math.max(FLOOR_USD, expected) : expected).toString(), payer });
     });
+    // Known as the pot's only once committed (a refusal after the funding
+    // rolled it back).
+    if (onPot) potAdmissions.add(id);
     return id;
   }
 
@@ -292,13 +296,16 @@ export async function bindReservationOn(t: Db, id: string | null, runId: string,
  * before. `runId` null: the record never existed (or was never bound). A
  * run that recorded an execution is never aborted: its settlement owns it.
  */
-export async function abortReservation(tenant: string, id: string | null, runId: string | null, workspace?: string, opts: { owner?: boolean } = {}): Promise<"aborted" | "released" | "ran" | "bound"> {
+export async function abortReservation(tenant: string, id: string | null, runId: string | null, workspace?: string, opts: { owner?: boolean; potOnly?: boolean } = {}): Promise<"aborted" | "released" | "ran" | "bound" | "kept"> {
   if (!id && !runId) return "released";
   if (databaseEnabled() && billing().abortAdmission) {
     const answer = await tx((t) => billing().abortAdmission!(t, tenant, { rsvId: id, runId, workspace: workspace ?? null, owner: opts.owner }));
     // A run a worker may own (a job of it, or an execution) is never ended
     // here: the caller leaves its record alone too.
     if (answer !== "not-pot") return answer;
+    // A pot run's question answered "not the pot's" by a lookup that may
+    // race a bind: no delete by run id on that word (Codex on B3b-4b, r1).
+    if (opts.potOnly) return "kept";
   }
   if (runId) await releaseReservation(tenant, runId);
   if (id) await dropReservation(tenant, id);

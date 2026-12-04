@@ -760,14 +760,12 @@ async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, 
     const { runRewriteOn } = await import("./records-pg.ts");
     await runRewriteOn(c, tenant, workspace, run, summarizeRun(run), false);
   }
-  // Its admission on the plan pot ends with its keyed zero line, its holds
-  // void, in this same transaction (FOL-713 B3b-4); any other hold is let go.
+  // A pot admission's hold stays bound and funded: the run is failed now, and
+  // its settlement (the worker's, else the hourly redrive) writes its zero
+  // final line and voids it, in a transaction of its own (FOL-713 B3b-4; the
+  // ledger cannot append on this bare connection's transaction).
   const { billing } = await import("./billing.ts");
-  if (billing().abortAdmission) {
-    const { ormOn } = await import("./db.ts");
-    const answer = await billing().abortAdmission!(ormOn(c), tenant, { rsvId: null, runId, workspace, owner: true });
-    if (answer !== "not-pot") return;
-  }
+  if (await billing().runIsPot?.(tenant, runId)) return;
   await c.query(`DELETE FROM reservations WHERE run_id=$1`, [runId]);
 }
 
