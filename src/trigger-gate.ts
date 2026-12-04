@@ -563,11 +563,16 @@ export async function startDelivery(
       },
     );
   } catch (err) {
-    if (held && deliveryKey) await dropLegacyHold(tenant, workspace, flow.name, deliveryKey, request);
+    // A start that left its run for the reconciler (queue.ts runLeftBy):
+    // the key names that run. Otherwise the hold stays as it is — never
+    // deleted: a failed start may still be made by its recovery, and a
+    // retry under the same request may hold the same mark by now (Codex
+    // r1). New pods take the mark as their own; an old pod starts nothing.
+    const left = (err as { runLeft?: unknown } | null)?.runLeft;
+    if (held && deliveryKey && typeof left === "string" && left) await markLegacy(tenant, workspace, flow.name, deliveryKey, left);
     throw err;
   }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
-  else if (held && deliveryKey) await dropLegacyHold(tenant, workspace, flow.name, deliveryKey, request);
   return r;
 }
 
@@ -606,17 +611,6 @@ async function holdLegacy(tenant: string, workspace: string, flow: string, deliv
   return legacy === mark ? null : legacy;
 }
 
-/** A start that made nothing gives its hold back, if it is still the hold. */
-async function dropLegacyHold(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<void> {
-  const c = await cacheClient();
-  if (!c) return;
-  const k = `idem:${hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`)}`;
-  try {
-    await c.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end", 1, k, makingMark(request));
-  } catch (err) {
-    cacheMissed("legacy-drop", err);
-  }
-}
 
 /** The delivery as the gate before FOL-686 claimed it (its `idem:` key, or
  *  the file's entry), for 24 hours: a pod still on that version during a

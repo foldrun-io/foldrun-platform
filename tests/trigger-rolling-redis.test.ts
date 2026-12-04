@@ -51,13 +51,31 @@ test("an old pod's claim made while a new pod makes the run is refused; a start 
     assert.equal(old, null, "the old pod's SET NX lost: one run");
     assert.equal(await c.get(legacyKey(tenant, "orders", "d-1")), r.made.id, "the key names the run once made");
 
-    // Failed: the key is given back, so the sender's retry (on any pod) starts it.
+    // Failed with nothing made: the hold stays (an old pod starts nothing),
+    // and the sender's retry on a new pod takes it as its own and starts it.
+    // Deleting it raced a retry under the same mark (Codex r1).
     const gate2 = await admitTrigger(tenant, "desk", f, { deliveryKey: "d-2" });
     assert.ok(gate2.admit);
     await assert.rejects(startDelivery(tenant, "desk", f, gate2.request!, async () => {
       throw new Error("queue down");
     }, "d-2"));
-    assert.equal(await c.get(legacyKey(tenant, "orders", "d-2")), null, "nothing left claimed");
+    assert.equal(await oldPod("d-2"), null, "an old pod still starts nothing");
+    const retry = await startDelivery(tenant, "desk", f, gate2.request!, async (id) => {
+      const run = { id, flow: "orders", status: "running", startedAt: new Date().toISOString(), steps: [], request: gate2.request } as never;
+      writeRun(tenant, "desk", run);
+      return run;
+    }, "d-2");
+    assert.ok("made" in retry, "a new pod's retry starts it");
+    assert.equal(await c.get(legacyKey(tenant, "orders", "d-2")), retry.made.id);
+
+    // Failed but its run was left for the reconciler: the key names that run (Codex r1).
+    const gate3 = await admitTrigger(tenant, "desk", f, { deliveryKey: "d-3" });
+    assert.ok(gate3.admit);
+    await assert.rejects(startDelivery(tenant, "desk", f, gate3.request!, async (id) => {
+      throw Object.assign(new Error("enqueue answer lost"), { runLeft: id });
+    }, "d-3"));
+    const left = await c.get(legacyKey(tenant, "orders", "d-3"));
+    assert.match(left ?? "", /^run-/, `the key names the run left behind: ${left}`);
   } finally {
     /* disconnected after the last test */
   }
