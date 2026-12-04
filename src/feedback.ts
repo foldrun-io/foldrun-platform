@@ -159,8 +159,15 @@ function readAll(): FeedbackRecord[] {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-  const all = JSON.parse(raw) as unknown;
-  if (!Array.isArray(all)) throw new Error(`${file()} is not a list of feedback`);
+  // Damage is the platform's fault, never the caller's: a plain Error (a 500, which no Idempotency-Key keeps), not the
+  // SyntaxError a route would read as a bad request, and no path in the words.
+  let all: unknown;
+  try {
+    all = JSON.parse(raw);
+  } catch {
+    throw new Error("the feedback file is damaged");
+  }
+  if (!Array.isArray(all)) throw new Error("the feedback file is damaged");
   return all as FeedbackRecord[];
 }
 
@@ -328,16 +335,20 @@ export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: 
   return fromRow(row);
 }
 
-/** An account was deleted: what its people sent goes with it. */
+/** An account was deleted: what its people sent goes with it — from the table, and from a file an install kept before
+ *  it had a database, so a report never outlives its account in either place. */
 export async function deleteTenantFeedback(tenant: string): Promise<number> {
-  if (!databaseEnabled()) {
-    if (!fs.existsSync(file())) return 0;
-    return change((all) => {
+  let removed = 0;
+  if (fs.existsSync(file())) {
+    removed += await change((all) => {
       const before = all.length;
       for (let i = all.length - 1; i >= 0; i--) if (all[i].tenant === tenant) all.splice(i, 1);
       return before - all.length;
     });
   }
-  const r = await ormRequired().execute(sql`DELETE FROM feedback WHERE tenant = ${tenant}`);
-  return r.rowCount ?? 0;
+  if (databaseEnabled()) {
+    const r = await ormRequired().execute(sql`DELETE FROM feedback WHERE tenant = ${tenant}`);
+    removed += r.rowCount ?? 0;
+  }
+  return removed;
 }

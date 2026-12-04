@@ -148,3 +148,19 @@ test("stored with the team, person and credential; a credential lists only what 
   assert.equal((await fb.listFeedback({ tenant: T })).rows.length, 0);
   assert.equal((await fb.listFeedback({ tenant: T2 })).rows.length, 1);
 });
+
+test("a file kept from before a database is scrubbed on delete too; a damaged file is the platform's error, never the caller's", async () => {
+  const f = path.join(root, ".feedback.json");
+  const left = { id: "fb_left", tenant: T, actor: "user:u", kind: "bug", text: "old", client, status: "new", receivedAt: "2026-01-01T00:00:00.000Z" };
+  const other = { ...left, id: "fb_other", tenant: T2 };
+  fs.writeFileSync(f, JSON.stringify([left, other]));
+  await fb.deleteTenantFeedback(T);
+  assert.deepEqual((JSON.parse(fs.readFileSync(f, "utf8")) as { id: string }[]).map((r) => r.id), ["fb_other"]);
+  if (!url) {
+    fs.writeFileSync(f, "{not json");
+    await assert.rejects(fb.listFeedback({}), (e: unknown) => e instanceof Error && !(e instanceof SyntaxError) && e.message === "the feedback file is damaged");
+    fs.writeFileSync(f, "{}");
+    await assert.rejects(fb.getFeedback("x"), (e: unknown) => e instanceof Error && e.message === "the feedback file is damaged");
+  }
+  fs.rmSync(f);
+});
