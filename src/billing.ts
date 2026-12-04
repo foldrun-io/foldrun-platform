@@ -621,6 +621,33 @@ export interface Billing {
    *  (an execution recorded, no final line): the hourly redrive settles
    *  those no worker holds. */
   owedRuns?(tenant: string): Promise<{ runId: string; workspace: string }[]>;
+  /** FOL-713 B3b-4: a new run's admission on reserveAdmission's transaction
+   *  (the account's admission locks held). True: the reservation `rsvId` is
+   *  funded on the plan pot at `expectedUsd` and the run is the pot's from
+   *  here (assertFunds is not asked); false: not the pot's — assertFunds
+   *  as before. Throws the door's refusal (402) when it cannot be funded. */
+  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number): Promise<boolean>;
+  /** FOL-713 B3b-4: a run admitted that no worker ever saw ends with nothing
+   *  charged, on the caller's transaction: its keyed zero line (`run:<id>`,
+   *  or `reservation:<rsvId>:void` with no run), its holds void and its
+   *  reservation row deleted together. `not-pot`: the caller lets the hold
+   *  go as before; `bound`: an unbound hold asked about is bound by now;
+   *  `ran`: the run recorded an execution, or has a job a worker may own
+   *  (unless the caller is that worker: `owner`) — its settlement owns the
+   *  hold, and the caller leaves the run alone. */
+  abortAdmission?(t: Db, tenant: string, a: { rsvId: string | null; runId: string | null; workspace?: string | null; owner?: boolean }): Promise<"aborted" | "not-pot" | "bound" | "ran">;
+  /** FOL-713 B3b-4: bind a pot reservation to its run under the ledger
+   *  lock; `expired` when the hourly fence ended it first (the run must not
+   *  start); `not-pot`: bind as before. */
+  bindAdmission?(t: Db, tenant: string, rsvId: string, runId: string): Promise<"bound" | "expired" | "not-pot">;
+  /** FOL-713 B3b-4: before recovery lines a stranded queued run up and at
+   *  its first dispatch: `expired` (its final line or its admission's void
+   *  line is in the book, or no reservation bound to it is held) — it must
+   *  not start; `live`; `not-pot`. */
+  admissionLive?(tenant: string, runId: string, rsvId: string | null): Promise<"live" | "expired" | "not-pot">;
+  /** FOL-713 B3b-4: whether a run's money is the plan pot's (decided at its
+   *  admission): dispatch then asks the entitlement only. */
+  runIsPot?(tenant: string, runId: string): Promise<boolean>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
@@ -676,7 +703,7 @@ export interface Billing {
   /** Whether the account may start new paid work now (entitlement.ts). A
    *  build without it is a self-hosted one: exempt. `fresh` skips any kept
    *  copy — for admission, where a plan that just ended must be seen. */
-  entitlement?(tenant: string, opts?: { fresh?: boolean }): Promise<Entitlement>;
+  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" }): Promise<Entitlement>;
   /** The account's extra usage in its current period, or null without a
    *  live subscription. */
   extraUsage?(tenant: string): Promise<ExtraUsage | null>;

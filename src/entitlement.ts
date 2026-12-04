@@ -54,7 +54,7 @@ export function setEntitlementForTests(fn: ((tenant: string) => Entitlement | Pr
   forTests = fn;
 }
 
-export async function entitlementOf(tenant: string, opts: { fresh?: boolean } = {}): Promise<Entitlement> {
+export async function entitlementOf(tenant: string, opts: { fresh?: boolean; door?: "run" } = {}): Promise<Entitlement> {
   const b = billing();
   if (forTests && b.enabled()) return forTests(tenant);
   if (!b.enabled() || !b.entitlement) return { kind: "exempt", reason: "self-hosted" };
@@ -75,7 +75,7 @@ export function refusalOf(e: Entitlement): BillingRefusal | null {
 
 /** Refuse new paid work for an account without a subscription. Fresh by
  *  default: admission must see a plan that ended a second ago. */
-export async function requireSubscription(tenant: string, opts: { fresh?: boolean } = { fresh: true }): Promise<Entitlement> {
+export async function requireSubscription(tenant: string, opts: { fresh?: boolean; door?: "run" } = { fresh: true }): Promise<Entitlement> {
   const e = await entitlementOf(tenant, opts);
   const refused = refusalOf(e);
   if (refused) throw refused;
@@ -90,13 +90,23 @@ export async function requireSubscription(tenant: string, opts: { fresh?: boolea
  * "retry": the billing state could not be read; the run waits its turn
  * again rather than starting or failing.
  */
-export async function dispatchRefusal(tenant: string): Promise<BillingRefusal | "retry" | null> {
+export async function dispatchRefusal(tenant: string, runId?: string): Promise<BillingRefusal | "retry" | null> {
   const b = billing();
   if (!b.enabled()) return null;
-  const e = await entitlementOf(tenant, { fresh: true });
+  const e = await entitlementOf(tenant, { fresh: true, door: "run" });
   if (e.kind === "unreadable") return "retry";
   if (e.kind === "none" || e.kind === "held") return refusalOf(e);
   if (e.kind !== "active") return null;
+  // A run funded on the plan pot (FOL-713 B3b-4): its admission and each of
+  // its steps' goes are funded by the pot's own rule, so neither the
+  // allowance nor the wallet's switch is asked again here.
+  if (runId && b.runIsPot) {
+    try {
+      if (await b.runIsPot(tenant, runId)) return null;
+    } catch {
+      return "retry";
+    }
+  }
   let cover;
   try {
     cover = (await b.computeCover?.(tenant)) ?? null;

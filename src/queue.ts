@@ -70,8 +70,8 @@ import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
 import { accountCodeSessions, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
-import { bindReservation, bindReservationOn, dropReservation, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
-import { dispatchRefusal, type BillingRefusal } from "./entitlement.ts";
+import { abortReservation, admittedOnPot, bindReservation, bindReservationOn, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
+import { BillingRefusal, dispatchRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
 import { databaseEnabled, orm, tx, type Db } from "./db.ts";
@@ -243,7 +243,7 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   try {
     run = create();
   } catch (err) {
-    await dropReservation(tenant, hold).catch(() => {});
+    await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
   }
   // The prices it starts under (30 Oct 2026): stamped and written before it
@@ -251,17 +251,19 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // in force at admission — an operator's price change reaches the next
   // run, never one already going.
   const snapshot = billing().priceSnapshot?.() ?? null;
+  // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
+  // recovery and dispatch ask about it before it starts.
+  const onPot = admittedOnPot(hold);
   try {
-    if (snapshot) {
-      run.pricing = snapshot;
-      await writeRunAsync(tenant, workspace, run);
-    }
+    if (snapshot) run.pricing = snapshot;
+    if (onPot) run.reservationId = hold!;
+    if (snapshot || onPot) await writeRunAsync(tenant, workspace, run);
     await bindReservation(tenant, hold, run.id);
   } catch (err) {
     // Not admitted after all: the record goes with its hold, so no run is
     // left that nothing will queue — a start either makes a queued run or
     // leaves none (FOL-686, Codex r8).
-    await undoAdmitted(tenant, workspace, run.id, () => dropReservation(tenant, hold));
+    await undoAdmitted(tenant, workspace, run.id, () => abortReservation(tenant, hold, run.id, workspace));
     throw err;
   }
   return run;
@@ -269,8 +271,10 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
 
 /** Take back a run admitted but not queued: its money first, then its record
  *  (deleteRun {undone}: a request id that named it is free again). */
-async function undoAdmitted(tenant: string, workspace: string, runId: string, release: () => Promise<unknown> = () => releaseReservation(tenant, runId)): Promise<void> {
-  await release().catch(() => {});
+async function undoAdmitted(tenant: string, workspace: string, runId: string, release: () => Promise<unknown> = () => abortReservation(tenant, null, runId, workspace)): Promise<void> {
+  // A run a worker may own by now (FOL-713 B3b-4: its abort answered "ran")
+  // keeps its record: it is that worker's.
+  if ((await release().catch(() => null)) === "ran") return;
   try {
     deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
   } catch (err) {
@@ -295,6 +299,10 @@ export async function lineUpStranded(tenant: string, workspace: string, runId: s
   const run = readRun(tenant, workspace, runId);
   if (!untouched(run)) return true;
   if (databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId)) return true;
+  // A pot run whose admission ended (FOL-713 B3b-4): failed, never lined up.
+  const gone = await admissionExpired(tenant, workspace, run!);
+  if (gone === "retry") return false;
+  if (gone) return true;
   if (!(await snapshotKeptOrFailed(tenant, workspace, runId))) {
     // Failed for good (its snapshot or inputs are gone): settled, as it says.
     // Not lined up for a reason that may pass: the caller must not answer it
@@ -416,8 +424,7 @@ async function pinBeforeQueued(tenant: string, workspace: string, snapshot: stri
     await pinSnapshotToRun(tenant, workspace, snapshot, runId);
   } catch (err) {
     // Undo all of admit(): the record, and the room it reserved for the run (Codex).
-    await releaseReservation(tenant, runId).catch(() => {});
-    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
+    if ((await abortReservation(tenant, null, runId, workspace).catch(() => null)) !== "ran") deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
     throw err;
   }
 }
@@ -431,8 +438,7 @@ async function holdBeforeQueued(tenant: string, workspace: string, inputs: RunIn
   try {
     await holdRunInputs(tenant, workspace, runId, inputs);
   } catch (err) {
-    await releaseReservation(tenant, runId).catch(() => {});
-    deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
+    if ((await abortReservation(tenant, null, runId, workspace).catch(() => null)) !== "ran") deleteRun(tenant, workspace, runId, { pruned: true, undone: true });
     throw err;
   }
 }
@@ -456,13 +462,16 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
         return false;
       }
       const why = `not started: its input file ${(err as MissingInput).path} is gone`;
+      // Its money first (FOL-713 B3b-4): a pot admission's zero line is the
+      // mark that this run must not start, should the record's write fail. A
+      // run a worker may own is that worker's.
+      if ((await abortReservation(tenant, null, runId, workspace).catch(() => null)) === "ran") return true;
       writeRun(tenant, workspace, {
         ...run,
         status: "failed",
         finishedAt: new Date().toISOString(),
         steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: why } : st)),
       });
-      await releaseReservation(tenant, runId).catch(() => {});
       opsLog("warn", "queue.inputs_gone", { tenant, workspace, runId });
       return false;
     }
@@ -479,13 +488,13 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
       return false;
     }
     const why = `not started: its snapshot is gone (${(err as Error).message})`;
+    if ((await abortReservation(tenant, null, runId, workspace).catch(() => null)) === "ran") return true;
     writeRun(tenant, workspace, {
       ...run,
       status: "failed",
       finishedAt: new Date().toISOString(),
       steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: why } : st)),
     });
-    await releaseReservation(tenant, runId).catch(() => {});
     opsLog("warn", "queue.snapshot_gone", { tenant, workspace, runId });
     return false;
   }
@@ -498,14 +507,32 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
  */
 async function notStartedForBilling(tenant: string, workspace: string, run: RunRecord, why: BillingRefusal): Promise<void> {
   const text = `not started: ${why.message}`;
+  // Its money first (FOL-713 B3b-4), then the record (see snapshotKeptOrFailed).
+  // The worker refusing its own dispatch holds the run's claim: the owner.
+  await abortReservation(tenant, null, run.id, workspace, { owner: true }).catch(() => {});
   writeRun(tenant, workspace, {
     ...run,
     status: "failed",
     finishedAt: new Date().toISOString(),
     steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: text } : st)),
   });
-  await releaseReservation(tenant, run.id).catch(() => {});
   opsLog("warn", "queue.not_started_billing", { tenant, workspace, runId: run.id, code: why.code });
+}
+
+/** FOL-713 B3b-4: a queued run of the plan pot whose admission ended before
+ *  it was started (the fence voided it, or an abort wrote its zero line):
+ *  failed, never started. Null: it may start (or it is not the pot's). */
+async function admissionExpired(tenant: string, workspace: string, run: RunRecord): Promise<boolean | "retry"> {
+  if (!billing().admissionLive) return false;
+  let answer: "live" | "expired" | "not-pot";
+  try {
+    answer = await billing().admissionLive!(tenant, run.id, run.reservationId ?? null);
+  } catch {
+    return "retry";
+  }
+  if (answer !== "expired") return false;
+  await notStartedForBilling(tenant, workspace, run, new BillingRefusal("its admission expired before it started — nothing was charged; start it again", 409, "admission_expired"));
+  return true;
 }
 
 /**
@@ -765,7 +792,7 @@ export async function enqueueSharedRun(
     return run;
   } catch (err) {
     if (sent) throw new SharedStartUnknown(err);
-    await dropReservation(tenant, hold).catch(() => {});
+    await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
   }
 }
@@ -1709,6 +1736,16 @@ export async function recoverQueue(): Promise<QueueRecovery> {
             if (touched === null) continue;
             const age = now - touched;
             if (age < QUEUED_GRACE_MS) continue;
+            // A pot run whose admission ended (FOL-713 B3b-4): failed, never lined up.
+            const stranded = readRun(tenant, workspace.name, summary.id);
+            if (stranded) {
+              const gone = await admissionExpired(tenant, workspace.name, stranded);
+              if (gone === "retry") continue;
+              if (gone) {
+                dropped.push(summary.id);
+                continue;
+              }
+            }
             if (!(await snapshotKeptOrFailed(tenant, workspace.name, summary.id))) continue;
             await enqueue({ tenant, workspace: workspace.name, runId: summary.id, tags: summary.tags });
             requeued.push(summary.id);
@@ -2345,7 +2382,15 @@ export function startWorker() {
           // does not start after it ended, past a filled allowance, or past
           // extra usage's limit. A run already under way goes on.
           if (run && run.status === "queued" && !run.parkedAt) {
-            const no = await dispatchRefusal(tenant);
+            // A pot run whose admission ended before it started (FOL-713
+            // B3b-4): failed here, never started.
+            const gone = await admissionExpired(tenant, workspace, run);
+            if (gone === "retry") {
+              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
+              return;
+            }
+            if (gone) return;
+            const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined);
             if (no === "retry") {
               await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;
