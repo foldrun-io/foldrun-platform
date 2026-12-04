@@ -177,6 +177,9 @@ export async function reserveAdmission(
 
   if (databaseEnabled()) {
     let onPot = false;
+    // What the pot's funding reads through the pool, before this admission
+    // holds a connection of its own (FOL-713 B3b-4c).
+    const facts = money ? await billing().runAdmissionFacts?.(tenant) : undefined;
     await tx(async (t) => {
       // The account's admissions are serialised here: the second worker
       // waits for the first's hold to be visible before it judges.
@@ -191,7 +194,7 @@ export async function reserveAdmission(
       // A switched account's run is funded on the plan pot here, under these
       // locks (FOL-713 B3b-4): the pot's rule decides, and the run is the
       // pot's from here. Any other account: the wallet's gate, as before.
-      const funded = money ? (await billing().fundRun?.(t, tenant, id, expected)) ?? false : false;
+      const funded = money ? (await billing().fundRun?.(t, tenant, id, expected, facts)) ?? false : false;
       const pot = funded !== false;
       if (money && !pot) {
         const balance = await billing().balanceUsd(tenant, t);

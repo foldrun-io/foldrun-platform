@@ -48,6 +48,8 @@ import {
   listRunSummaries,
   listFlows as listWorkspaceFlows,
   readRun,
+  runStamp,
+  writeRunIfUnchanged,
   deleteRun,
   runUpdatedMs,
   writeRun,
@@ -398,8 +400,15 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
  * sets the not-before. The file store has no such guard problem — a fresh
  * pending file is written and the finally removes the claimed one.
  */
-async function handBack(job: QueueJob) {
+async function handBack(job: QueueJob, token?: string) {
   if (databaseEnabled()) {
+    // From inside a claim: only while this worker still holds it (FOL-713
+    // B3b-4c) — a claim handed back and taken by another worker is never
+    // cleared by a late hand-back of the first.
+    if (token) {
+      await handBackDb(job.runId, token, job.notBefore ?? null);
+      return;
+    }
     // With its lane, cap and weight, read now — the claimed row read back
     // carries none of them, and the upsert wrote NULL and 0, so a deferred
     // fast-lane run came back as a normal one with no cap. Read now, not
@@ -521,23 +530,43 @@ async function snapshotKeptOrFailed(tenant: string, workspace: string, runId: st
  */
 async function notStartedForBilling(tenant: string, workspace: string, run: RunRecord, why: BillingRefusal, opts: { claim?: string; expired?: boolean } = {}): Promise<boolean> {
   const text = `not started: ${why.message}`;
+  // Without a claim (recovery): decided on the record as it is now, and
+  // written only if nobody wrote it since (FOL-713 B3b-4c) — a creator that
+  // stamps or binds it meanwhile, or a worker that begins it, wins.
+  let stamp: string | null = null;
+  if (!opts.claim) {
+    stamp = runStamp(tenant, workspace, run.id);
+    const now = readRun(tenant, workspace, run.id);
+    if (!stamp || !now || !neverStarted(now) || (now.reservationId ?? null) !== (run.reservationId ?? null)) return false;
+    run = now;
+  }
   // Its money first (FOL-713 B3b-4), then the record (see snapshotKeptOrFailed).
-  // The worker refusing its own dispatch holds the run's claim (owner);
-  // recovery holds none. A run another worker may own is left alone; an
-  // expired admission is never let go by run id alone (potOnly).
+  // The worker refusing its own dispatch holds the run's claim; recovery
+  // holds none. A run another worker may own is left alone; an expired
+  // admission is never let go by run id alone (potOnly).
   const money = await abortReservation(tenant, run.reservationId ?? null, run.id, workspace, { claim: opts.claim, potOnly: opts.expired, ifExpired: opts.expired }).catch(() => null);
   if (money === null || money === "ran" || money === "bound") return false;
-  // Failed only as it was read: a recovery's copy must not overwrite a run
-  // that moved since (Codex on B3b-4b r2).
-  if (!opts.claim && !untouched(readRun(tenant, workspace, run.id))) return false;
-  writeRun(tenant, workspace, {
+  // The first step that has not run carries why (a run started from a later
+  // step keeps the steps before it as they are).
+  const at = run.steps.findIndex((st) => st.status === "pending");
+  const failed: RunRecord = {
     ...run,
     status: "failed",
     finishedAt: new Date().toISOString(),
-    steps: run.steps.map((st, i) => (i === 0 ? { ...st, status: "failed" as const, result: text } : st)),
-  });
+    steps: run.steps.map((st, i) => (i === (at < 0 ? 0 : at) ? { ...st, status: "failed" as const, result: text } : st)),
+  };
+  if (stamp) {
+    if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
+  } else writeRun(tenant, workspace, failed);
   opsLog("warn", "queue.not_started_billing", { tenant, workspace, runId: run.id, code: why.code });
   return true;
+}
+
+/** Queued and never begun here (FOL-713 B3b-4c): no step of this run ran —
+ *  each is pending, or carried from the run it was re-run from, or skipped
+ *  before any worker (a start from a later step). */
+function neverStarted(run: RunRecord): boolean {
+  return run.status === "queued" && !run.parkedAt && run.steps.every((st) => st.status === "pending" || ((st.carriedFrom || st.status === "skipped") && st.executionRun !== run.id && !st.attemptPending));
 }
 
 /** An abort's answer that lets a record go: its money settled (FOL-713 B3b-4). */
@@ -2406,7 +2435,7 @@ export function startWorker() {
           // carries parkedAt, and a rerun's copied step times say nothing
           // about whether the new run itself ever ran.
           if (run && run.status === "queued" && !run.parkedAt && pauseOf(await adminState(tenant), workspace)) {
-            await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
+            await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
             return;
           }
           // The subscription again, before compute is taken (23 Nov 2026):
@@ -2418,17 +2447,22 @@ export function startWorker() {
             // B3b-4): failed here, never started.
             const gone = await admissionExpired(tenant, workspace, run, claim.token);
             if (gone === "retry") {
-              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
+              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
               return;
             }
             if (gone) return;
             const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined);
             if (no === "retry") {
-              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
+              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
               return;
             }
             if (no) {
-              await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token });
+              // Not failed (its money could not be settled now, or the claim
+              // was lost): back to the queue while this worker still holds
+              // it, never dropped with a funded hold (FOL-713 B3b-4c).
+              if (!(await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token }))) {
+                await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
+              }
               return;
             }
           }
@@ -2447,7 +2481,7 @@ export function startWorker() {
             // The finally below removes the claim file and gives the slot
             // back — doing either here double-counted: every deferral
             // leaked inFlight downward, quietly raising real concurrency.
-            await handBack(claim.job);
+            await handBack(claim.job, claim.token);
             return;
           }
 
@@ -2468,7 +2502,7 @@ export function startWorker() {
             // The finally below removes the claim file and gives the slot
             // back — doing either here double-counted: every deferral
             // leaked inFlight downward, quietly raising real concurrency.
-            await handBack(claim.job);
+            await handBack(claim.job, claim.token);
             return;
           }
           // Cloud koder turns at once (FOL-713 step 6, slice 2): the plan's
@@ -2511,7 +2545,7 @@ export function startWorker() {
             const notBefore = settled ? parkedNotBefore(settled) : null;
             if (notBefore) {
               // Cleanup is the finally's; see the gates above.
-              await handBack({ ...claim.job, notBefore });
+              await handBack({ ...claim.job, notBefore }, claim.token);
               return;
             }
             if (settled && (settled.status === "completed" || settled.status === "failed")) {

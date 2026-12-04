@@ -626,7 +626,10 @@ export interface Billing {
    *  funded on the plan pot at `expectedUsd` and the run is the pot's from
    *  here (assertFunds is not asked); false: not the pot's — assertFunds
    *  as before. Throws the door's refusal (402) when it cannot be funded. */
-  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number): Promise<{ fundedUsd: number } | false>;
+  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number, facts?: { walletOnly: boolean; waived: unknown }): Promise<{ fundedUsd: number } | false>;
+  /** FOL-713 B3b-4c: what fundRun reads through the pool, read before the
+   *  admission's transaction takes its connection. */
+  runAdmissionFacts?(tenant: string): Promise<{ walletOnly: boolean; waived: unknown }>;
   /** FOL-713 B3b-4: a run admitted that no worker ever saw ends with nothing
    *  charged, on the caller's transaction: its keyed zero line (`run:<id>`,
    *  or `reservation:<rsvId>:void` with no run), its holds void and its

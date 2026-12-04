@@ -328,12 +328,12 @@ export async function claimedRowsDb(): Promise<Array<{ runId: string; claimedBy:
 /** Hand one claim back to the queue, if it is still held by `owner`: the
  *  next claimNext takes it. Owner-checked so a pass that decided on a stale
  *  read cannot un-claim a job a live worker re-claimed in between. */
-export async function handBackDb(runId: string, owner: string): Promise<boolean> {
+export async function handBackDb(runId: string, owner: string, notBefore?: string | null): Promise<boolean> {
   const q = orm();
   if (!q) return false;
   const rows = await q
     .update(queue)
-    .set({ claimedAt: null, claimedBy: null })
+    .set({ claimedAt: null, claimedBy: null, ...(notBefore !== undefined ? { notBefore: notBefore ? new Date(notBefore) : null } : {}) })
     .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
     .returning({ id: queue.id });
   return rows.length > 0;
