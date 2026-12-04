@@ -99,7 +99,9 @@ export async function settleRun(
   // a run it says is its own and owed goes on; any other is as before (no
   // charge, nothing released, its hold left to the sweep) — and so is a
   // check that failed: the hourly redrive asks again (Codex on B3b-3, r2).
-  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => false)) === true)) return null;
+  // An ownership check that fails is no answer: the edition decides inside
+  // the retries below, and "not mine" there is a failure, not a settlement.
+  if (!run && !(billing().settleRun && (await billing().runOwed?.(tenant, runId).catch(() => null)) !== false)) return null;
   // With no record only the edition settles it, and an answer of "not
   // mine" now is a failure to settle, never a settlement (Codex on B3b-3,
   // round 4): the marker stays, and the next pass decides again.
