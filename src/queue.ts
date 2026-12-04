@@ -86,6 +86,8 @@ import {
   type AccountQueueTop,
   claimedCountDb,
   claimedRunsDb,
+  setWaitingCapDb,
+  waitingCapsDb,
   jobCountDb,
   queuedRunIdsDb,
   touchClaimDb,
@@ -1834,6 +1836,34 @@ async function accountCapFor(tenant: string): Promise<number | null> {
   return null;
 }
 
+/** How often the worker gives waiting jobs the run cap their account's plan
+ *  says now (FOL-713 step 6, slice 2): a job carries the cap it was lined up
+ *  with, and the claim's SQL steps over it at that cap, so without this a
+ *  plan bought while runs wait would not let them start until one ended. */
+const CAP_REFRESH_MS = 30_000;
+let capsRefreshedAt = 0;
+export async function refreshWaitingCaps(now = Date.now()): Promise<number> {
+  if (!databaseEnabled() || now - capsRefreshedAt < CAP_REFRESH_MS) return 0;
+  capsRefreshedAt = now;
+  let changed = 0;
+  const seen = new Map<string, (number | null)[]>();
+  for (const r of await waitingCapsDb()) seen.set(r.tenant, [...(seen.get(r.tenant) ?? []), r.cap]);
+  for (const [tenant, caps] of seen) {
+    try {
+      const cap = await accountCapFor(tenant);
+      if (caps.some((c) => c !== cap)) changed += await setWaitingCapDb(tenant, cap);
+    } catch (err) {
+      // One account's plan that cannot be read leaves its rows as they are.
+      opsError("worker.cap_refresh_failed", err, { tenant });
+    }
+  }
+  return changed;
+}
+/** Tests: the next refresh runs at once. */
+export function resetCapRefreshForTests(): void {
+  capsRefreshedAt = 0;
+}
+
 const POLL_MS = 1000;
 /** How often the worker tries shared-agent turns that wait with nothing to start them (kickWaitingShared). */
 const SHARED_KICK_MS = Number(process.env.FOLDRUN_SHARED_KICK_MS) || 30_000;
@@ -2224,6 +2254,7 @@ export function startWorker() {
     // same data, or a second worker from a misapplied manifest, idles here
     // instead of double-driving runs.
     if (!(await holdsWorkerLease())) return;
+    void refreshWaitingCaps().catch((err) => opsError("worker.cap_refresh_failed", err));
     while (inFlight < concurrency()) {
       // In-process only: who may write an agent can change after boot without
       // a guarded write (in-process-trust.ts). Asked fresh before each claim;

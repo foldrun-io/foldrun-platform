@@ -17,7 +17,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-at-once-"));
 process.env.FOLDRUN_DATA = root;
 delete process.env.FOLDRUN_DATABASE_URL;
 
-const { accountBrowsers, accountCodeSessions, isCodeTurn } = await import("../src/limits.ts");
+const { accountBrowsers, accountCodeSessions, accountConcurrency, isCodeTurn } = await import("../src/limits.ts");
 const { countRunningCodeTurns, runningWorkCounts } = await import("../src/queue.ts");
 const { billing } = await import("../src/billing.ts");
 const { writeRun } = await import("../../foldrun-core/src/store.ts");
@@ -49,6 +49,9 @@ test("a cloud koder turn: a run on a snapshot of the folder, or a session's own 
   assert.equal(isCodeTurn({ context: { id: "s1", key: "s1", session: true } as RunRecord["context"] }), true);
   assert.equal(isCodeTurn({ context: { id: "s1", key: "s1" } as RunRecord["context"] }), false, "a conversation's turn that is not the session's own");
   assert.equal(isCodeTurn({}), false);
+  // A cloud job sent with no folder: its conversation is named for the job (foldrun-cli cloudJobContext; Codex r1 #3).
+  assert.equal(isCodeTurn({ context: { id: "koder-7f3a.job2-a1b2c3", key: "k" } as RunRecord["context"] }), true);
+  assert.equal(isCodeTurn({ context: { id: "support-chat-42", key: "k" } as RunRecord["context"] }), false);
 });
 
 test("the levers are the plan's, read only where the install charges; a missing, zero or fractional one is none", async () => {
@@ -78,4 +81,15 @@ test("what holds a slot: running runs, and the cloud koder turns among them, acr
   assert.equal(await countRunningCodeTurns("acme", ""), 2);
   assert.equal(await countRunningCodeTurns("acme", "r-koder-1"), 1, "the run asking is not counted against itself");
   assert.deepEqual(await runningWorkCounts("acme"), { runs: 3, codeTurns: 2 });
+});
+
+test("the account's own concurrency: lowers the plan's runs at once, never raises it (Codex r1 #13)", async () => {
+  const file = path.join(root, "acme/AGENTS.md");
+  await withBilling({ enabled: () => true, plan: async () => ({ concurrency: 5 }) }, async () => {
+    fs.writeFileSync(file, "---\nconcurrency: 2\n---\n");
+    assert.deepEqual(await accountConcurrency("acme"), { cap: 2, source: "account" });
+    fs.writeFileSync(file, "---\nconcurrency: 9\n---\n");
+    assert.deepEqual(await accountConcurrency("acme"), { cap: 5, source: "plan" });
+  });
+  fs.rmSync(file, { force: true });
 });

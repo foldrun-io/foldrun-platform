@@ -316,13 +316,21 @@ export function setBrowserCapForTests(read: ((tenant: string) => Promise<number 
   capReader = read;
   capCache.clear();
 }
-async function browserCap(tenant: string, now = Date.now()): Promise<number | null> {
+/** The figure, or "unreadable" when the account's plan cannot be read now
+ *  (not cached: asked again next time). */
+async function browserCap(tenant: string, now = Date.now()): Promise<number | null | "unreadable"> {
   const hit = capCache.get(tenant);
   if (hit && now - hit.at < CAP_TTL_MS) return hit.cap;
   // Imported where asked: limits.ts reaches billing, which this file's
   // tests and the browse service do not load.
   const read = capReader ?? (await import("./limits.ts")).accountBrowsers;
-  const cap = await read(tenant);
+  let cap: number | null;
+  try {
+    cap = await read(tenant);
+  } catch (err) {
+    opsError("browse_job.cap_unreadable", err, { tenant }, "warn");
+    return "unreadable";
+  }
   if (capCache.size > 5_000) capCache.clear();
   capCache.set(tenant, { at: now, cap });
   return cap;
@@ -336,8 +344,11 @@ const accountLiveCap = (cap: number | null) => (cap === null ? LIMITS.liveJobsPe
 
 /** Queue one job, inside the per-key and per-account limits. */
 export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string; startMs?: number }, now = Date.now()): Promise<BrowseJob> {
-  // The plan's figure, read before the queue's lock (a plan fact).
-  const liveCap = accountLiveCap(await browserCap(o.tenant, now));
+  // The plan's figure, read before the queue's lock (a plan fact). One that
+  // cannot be read now admits as the install's figure does (Codex r1 #11):
+  // the claim holds the job until the figure reads.
+  const read = await browserCap(o.tenant, now);
+  const liveCap = accountLiveCap(read === "unreadable" ? null : read);
   const job: BrowseJob = { id: o.id ?? newJobId(), tenant: o.tenant, keyId: o.keyId, invocation: o.invocation ?? null, input: o.input, state: "queued", cancelRequested: false, worker: null, podName: null, result: null, error: null, deadline: now + Math.max(0, Math.min(o.startMs ?? LIMITS.startMs, LIMITS.startMs)) + LIMITS.deadlineMs, createdAt: now };
   const tooMany = (account: number, key: number, total: number) =>
     total >= LIMITS.liveJobsTotal || account >= liveCap || (o.keyId !== null && key >= LIMITS.liveJobsPerKey);
@@ -543,6 +554,7 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
       }
       // The plan's browsers at once: one past it waits in line, inside its start allowance.
       const cap = await browserCap(j.tenant, now);
+      if (cap === "unreadable") continue;
       if (cap !== null && [...mem.values()].filter((x) => x.tenant === j.tenant && (x.state === "running" || x.state === "sent") && x.deadline > now).length >= cap) continue;
       if (j.state !== "queued") continue;
       j.state = "running";
@@ -559,18 +571,23 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
   const head = await ormRequired().execute(sql`
     SELECT DISTINCT tenant FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND ${sendBySql()} > now()`);
   const caps = new Map<string, number>();
-  const seen = (head.rows as { tenant: string }[]).map((x) => x.tenant);
-  if (!seen.length) return null;
-  for (const tenant of seen) {
+  const seen: string[] = [];
+  for (const { tenant } of head.rows as { tenant: string }[]) {
     const cap = await browserCap(tenant, now);
+    // An account whose plan cannot be read now waits for the next claim; the
+    // others go on (Codex r1 #11).
+    if (cap === "unreadable") continue;
+    seen.push(tenant);
     if (cap !== null) caps.set(tenant, cap);
   }
-  const capped = [...caps.keys()];
+  if (!seen.length) return null;
   const capOf = JSON.stringify(Object.fromEntries(caps));
   // Only accounts whose figure was read: one that joined the line since waits for the next claim.
   const known = JSON.stringify(seen);
   return ormRequired().transaction(async (t) => {
-    if (capped.length) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('browse-jobs:claim'))`);
+    // Every claim takes it, with figures or none: a worker whose figures say
+    // no cap still must not claim beside one that counts (Codex r1 #7).
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('browse-jobs:claim'))`);
     const r = await t.execute(sql`
       UPDATE browse_jobs SET state = 'running', worker = ${WORKER}, started_at = now()
       WHERE id = (

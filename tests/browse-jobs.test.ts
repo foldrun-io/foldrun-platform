@@ -177,6 +177,27 @@ test("plan limits, slice 2: past the plan's browsers at once a call waits for on
   }
 });
 
+test("plan limits, slice 2: an account whose plan cannot be read is let in at the install's figure and held at the claim; the others go on (Codex r1 #11)", async () => {
+  bj.resetBrowseJobsForTests();
+  bj.setBrowserCapForTests(async (t) => {
+    if (t === "acme") throw new Error("operator state unreadable");
+    return null;
+  });
+  try {
+    const { deps } = fakeDeps();
+    const a = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    const o = await bj.queueBrowseJob({ tenant: "other", keyId: "k9", input: input() });
+    await bj.drainBrowseJobs(deps);
+    assert.equal((await bj.waitBrowseJob(o.id)).ok, true);
+    assert.equal((await bj.getBrowseJob(a.id))!.state, "queued", "held until its figure reads");
+    bj.setBrowserCapForTests(async () => 1);
+    await bj.drainBrowseJobs(deps);
+    assert.equal((await bj.waitBrowseJob(a.id)).ok, true);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
 test("a caller that leaves before the claim: cancelled, no pod made, no call sent", async () => {
   bj.resetBrowseJobsForTests();
   const { deps, seen } = fakeDeps();
