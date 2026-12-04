@@ -259,6 +259,14 @@ export async function queuedRunIdsDb(): Promise<Set<string>> {
   return new Set(rows.map((r) => r.runId));
 }
 
+/** Whether a run has a job in the queue (claimed or not): one indexed read. */
+export async function jobQueuedDb(runId: string): Promise<boolean> {
+  const q = orm();
+  if (!q) return false;
+  const rows = await q.select({ id: queue.id }).from(queue).where(eq(queue.runId, runId)).limit(1);
+  return rows.length > 0;
+}
+
 /** Drop a run's job wherever it sits, for a stop. */
 export async function removeDb(runId: string): Promise<boolean> {
   return (await takeJobDb(runId)) !== null;

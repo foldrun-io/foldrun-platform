@@ -21,7 +21,7 @@ import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
 import { markDelete, markGet, markList, markPut, marksInDatabase } from "./marks.ts";
-import { queuedRunIdsDb } from "./queue-db.ts";
+import { jobQueuedDb } from "./queue-db.ts";
 import { drivingRuns } from "../../foldrun-core/src/runner.ts";
 
 export interface Unsettled {
@@ -297,8 +297,9 @@ export async function redriveUnsettled(
 async function heldByWorker(runId: string, run: RunRecord | null, busy?: () => Promise<Set<string>>): Promise<boolean> {
   if (run && run.status !== "completed" && run.status !== "failed") return true;
   if (drivingRuns.has(runId)) return true;
-  const queued = await (busy ?? queuedRunIdsDb)().catch(() => null);
-  return !queued || queued.has(runId);
+  // One run's job, looked up by itself (Codex on B3b-3, round 7).
+  const queued = busy ? await busy().then((s) => s.has(runId)).catch(() => null) : await jobQueuedDb(runId).catch(() => null);
+  return queued === null || queued;
 }
 
 /** A run's charge is recorded (or there is nothing left to charge): its marker goes, row and file. */
