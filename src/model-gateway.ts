@@ -1163,15 +1163,16 @@ export async function holdToolCall(
   who: CallWho,
   tool: PricedTool,
   provider: SupplyProviderName,
-): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void> } | { ok: false; message: string }> {
+): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number }> {
   const price = billing().toolPrice?.(tool);
   if (typeof price !== "number" || !Number.isFinite(price) || !(price > 0)) return { ok: true, close: async () => {} };
   const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: `tool:${tool}`, usd: price });
-  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message };
+  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
   if (!("metered" in admitted)) return { ok: true, close: async () => {} };
   const call = admitted.call;
   return {
     ok: true,
+    hold: { id: call.id, usd: price },
     // Retried: a close that never lands leaves the row open at its price,
     // which settlement charges (Codex review) — so a failed call tries hard
     // to write its zero.

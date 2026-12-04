@@ -2073,6 +2073,56 @@ export const reviewCalls = pgTable(
   (t) => [primaryKey({ columns: [t.tenant, t.invocation] }), index("review_calls_created_idx").on(t.createdAt)],
 );
 
+/**
+ * The direct tool routes' one claim store (FOL-520; foldrun-infra docs/api-tool-endpoints-plan.md):
+ * POST /v1/search, /v1/fetch, /v1/debate. A row is an invocation the gateway owns: written at the claim when the
+ * caller sent an Idempotency-Key, or when the call answers 202 (a plain call that ends inside its wait writes none).
+ * `first_status`/`first_body` are the first HTTP answer, kept apart from the live `state`, so a replay under the key
+ * answers what the first caller got; a poll (GET /v1/<tool>/{id}) reads only a row whose first answer was a 202.
+ * `hold_id` is the meter's row (model_usage) held for the call: whoever ends the row settles it from the row's
+ * outcome, so a replica that died mid-call never leaves it open to be charged at its price. A running row past
+ * `deadline_at` is never run again: it ends failed, outcome_unknown, and its hold is given back.
+ */
+export const toolCalls = pgTable(
+  "tool_calls",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    keyId: text("key_id").notNull(),
+    /** The end customer (FOL-168) the call was made for; "" for none. */
+    customer: text("customer").notNull().default(""),
+    /** search | fetch | debate */
+    tool: text("tool").notNull(),
+    /** The caller's Idempotency-Key; null for a call made without one. */
+    idem: text("idem"),
+    /** sha256 of the tool, its input and its options: another call under the same key is a 422. */
+    fingerprint: text("fingerprint").notNull(),
+    /** The claim that holds the row: only it finishes it while it runs. */
+    owner: text("owner").notNull(),
+    /** running | succeeded | failed */
+    state: text("state").notNull(),
+    /** The first HTTP answer: 200 (finished inside the wait) or 202 (pollable). Null until one was sent. */
+    firstStatus: integer("first_status"),
+    firstBody: jsonb("first_body"),
+    result: jsonb("result"),
+    error: jsonb("error"),
+    usage: jsonb("usage"),
+    /** The meter's hold for this call (model_usage.id) and its price, settled from the row's outcome. */
+    holdId: text("hold_id"),
+    holdUsd: numeric("hold_usd", { precision: 14, scale: 6 }),
+    holdSettled: boolean("hold_settled").notNull().default(false),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("tool_calls_idem_idx").on(t.tenant, t.keyId, t.customer, t.tool, t.idem).where(sql`${t.idem} IS NOT NULL`),
+    index("tool_calls_open_idx").on(t.state, t.deadlineAt),
+    index("tool_calls_expires_idx").on(t.expiresAt),
+  ],
+);
+
 /** An image or PDF in a gateway call, read into text by the worker (FOL-268; owner, 25 Nov 2026: a job for the
  *  worker). The gateway may neither make nor reach the parser; the worker can. One block per row: queued by the
  *  gateway with its bytes, claimed by a worker (SKIP LOCKED), its text written back and the bytes dropped. Rows go

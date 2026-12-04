@@ -680,6 +680,13 @@
       "when": 1796354858426,
       "tag": "0096_flow_state_firing",
       "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1796357415897,
+      "tag": "0097_tool_calls",
+      "breakpoints": true
     }
   ]
 }
