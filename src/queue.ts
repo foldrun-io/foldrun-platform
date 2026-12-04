@@ -1258,6 +1258,8 @@ export async function rerunFrom(
         // Its events are replaced below: an empty choice recorded only as an event (before pickedNone) moves onto the record.
         ...(s.delegated && !s.pickedNone && s.events?.some((e) => e.text?.startsWith("delegate: chose nobody")) ? { pickedNone: true } : {}),
         carriedFrom: runId,
+        // Its goes in waiting were the source run's (FOL-713 B3b-4).
+        goes: undefined,
         // Its bytes are the source run's; any it moves again here, its own.
         traffic: null,
         proxyTraffic: null,
@@ -1333,6 +1335,8 @@ export async function rerunFrom(
       // So are its attempt rows: recordAttempt sums them into the step's cost and compute, and copied they billed
       // the source run's attempts again in this one (Codex, FOL-668 review, 3 Dec 2026).
       tries: undefined,
+      // And its goes in waiting (FOL-713 B3b-4).
+      goes: undefined,
       attemptId: undefined,
       // FOL-668: a reused answer, its evidence and why it was not kept were that run's.
       reusedFrom: undefined,
