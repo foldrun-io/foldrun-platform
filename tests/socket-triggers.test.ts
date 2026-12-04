@@ -589,6 +589,32 @@ test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the f
   }
 });
 
+test("an SSE flow with headers keeps the checkpoint the version before FOL-729 stored for it (FOL-729, Codex r1)", async () => {
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 6\ndata: {}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  // What that version stored: the address and query only, no version mark.
+  const legacy = crypto.createHash("sha256").update(JSON.stringify([url, {}])).digest("hex").slice(0, 32);
+  f.cursors.set("desk/feed", { stream: legacy, id: "5" });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: one}`))]);
+    await until("the first ask", () => asks.length >= 1, 3_000);
+    assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
+    await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
+    assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
 // ---- Codex round 2 (FOL-686)
 
 test("SSE handover: the stored cursor never passes an event still waiting to become a run", async () => {

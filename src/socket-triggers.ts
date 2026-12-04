@@ -147,7 +147,12 @@ const cursorDir = (tenant: string, workspace: string, flow: string) =>
 const EPOCH_FILE = /^(\d{16})\.json$/;
 const epochName = (epoch: number) => `${String(Math.max(0, Math.floor(epoch))).padStart(16, "0")}.json`;
 
-async function readCursor(tenant: string, workspace: string, flow: string): Promise<{ stream: string; id: string } | null> {
+/** Where an event stream got to. `v: 2`: written since a stream's identity
+ *  includes its headers (FOL-729); a cursor without it was stored by the
+ *  version before, under the address and query alone. */
+export interface StreamCursor { stream: string; id: string; v?: 2 }
+
+async function readCursor(tenant: string, workspace: string, flow: string): Promise<StreamCursor | null> {
   try {
     const c = cacheEnabled() ? cache() : null;
     let v: unknown;
@@ -159,9 +164,9 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
-    const o = v as { stream?: unknown; id?: unknown } | null;
+    const o = v as { stream?: unknown; id?: unknown; v?: unknown } | null;
     if (o === null) return null; // removed on purpose (written null), or none yet
-    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id };
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}) };
     throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
     // No cursor yet (no folder) is a first connection; a store that did not
@@ -175,7 +180,7 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
 }
 
 /** Only the flow's holder moves its cursor: fenced on the lease in the store. */
-async function writeCursor(tenant: string, workspace: string, flow: string, cur: { stream: string; id: string } | null): Promise<void> {
+async function writeCursor(tenant: string, workspace: string, flow: string, cur: StreamCursor | null): Promise<void> {
   const field = stateField(workspace, flow);
   try {
     const c = cacheEnabled() ? cache() : null;
@@ -298,8 +303,8 @@ export interface SocketDeps {
   /** An event stream's resume point, kept apart from the state the pages
    *  show, so a new holder (a handover, a rotation) resumes where the last
    *  one stopped — for the same stream only. */
-  readCursor(tenant: string, workspace: string, flow: string): Promise<{ stream: string; id: string } | null>;
-  writeCursor(tenant: string, workspace: string, flow: string, c: { stream: string; id: string } | null): Promise<void>;
+  readCursor(tenant: string, workspace: string, flow: string): Promise<StreamCursor | null>;
+  writeCursor(tenant: string, workspace: string, flow: string, c: StreamCursor | null): Promise<void>;
   /** How long a flow's lease lasts; it is renewed every third of that, on a
    *  timer of its own (not the scheduler's tick, which can run long). */
   leaseMs: number;
@@ -785,6 +790,16 @@ function streamOf(spec: SocketTriggerSpec): string {
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
 }
 
+/** Is a stored cursor this stream's? Its own identity; or, for a cursor the
+ *  version before FOL-729 stored (no `v`), the address and query that
+ *  version's identity was made of, so a flow with headers keeps its place
+ *  across the upgrade (Codex r1). Rewritten under its own identity at the
+ *  next checkpoint. */
+function sameStream(c: StreamCursor, spec: SocketTriggerSpec): boolean {
+  if (c.stream === streamOf(spec)) return true;
+  return c.v === undefined && c.stream === crypto.createHash("sha256").update(JSON.stringify([spec.url, spec.query])).digest("hex").slice(0, 32);
+}
+
 /** An event id that can go back as a Last-Event-ID header: printable ASCII,
  *  bounded. Anything else is not kept, so it cannot break every reconnect. */
 const resumable = (id: string | undefined): id is string => typeof id === "string" && id.length <= 1024 && /^[\x20-\x7e]*$/.test(id);
@@ -1187,7 +1202,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2 });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1592,7 +1607,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         await deps.releaseLease(LEASE_PREFIX + k);
         continue;
       }
-      if (c && c.stream === streamOf(spec)) cursor = c.id;
+      if (c && sameStream(c, spec)) cursor = c.id;
     }
     if (moved()) {
       await deps.releaseLease(LEASE_PREFIX + k);
