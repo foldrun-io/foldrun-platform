@@ -959,3 +959,41 @@ test("a failed start gives back its own admission's window, not a later admissio
     w.done();
   }
 });
+
+test("a throttled delivery whose start left its run keeps the window, so the sender's retry is throttled, not a second run (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const { getCursor } = await import("../src/flow-state.ts");
+    const f = flow("throttle: 10m");
+    const g = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.ok(g.admit && g.request);
+    await assert.rejects(startDelivery("acme", "desk", f, g.request!, async (id) => {
+      writeRun("acme", "desk", { ...ranAt(id, "queued", 0), flow: f.name } as RunRecord);
+      throw Object.assign(new Error("enqueue answer lost"), { runLeft: id });
+    }));
+    assert.ok(((await getCursor("acme", "desk", "orders")).lastRunAt ?? 0) > Date.now() - 60_000, "the window stands for the run left");
+    const again = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.equal(again.admit ? "admitted" : again.reason, "throttled", "the retry is throttled");
+  } finally {
+    w.done();
+  }
+});
+
+test("a throttled delivery with no key is not held up by the workspace's run history (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const f = flow("throttle: 10m");
+    // A run file that cannot be read: nothing to do with this delivery.
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/runs/run-broken.json"), "{ not json");
+    const g = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.ok(g.admit && g.request);
+    const r = await startDelivery("acme", "desk", f, g.request!, async (id) => {
+      const run = { ...ranAt(id, "queued", 0), flow: f.name } as RunRecord;
+      writeRun("acme", "desk", run);
+      return run;
+    });
+    assert.ok("made" in r);
+  } finally {
+    w.done();
+  }
+});

@@ -556,6 +556,14 @@ export async function startDelivery(
   create: (id: string) => Promise<RunRecord>,
   deliveryKey?: string | null,
 ): Promise<import("./run-requests.ts").StartOnce> {
+  // A throttled start with no key of its own (`thr.<random>`): no copy of it
+  // can come again under this id, so there is nothing to look up — its run
+  // is made under the throttle lock alone, never after a scan of the
+  // workspace's run history (FOL-729, Codex r1).
+  if (request.startsWith("thr.") && !deliveryKey && flow.throttle) {
+    const { newRunId } = await import("../../foldrun-core/src/runner.ts");
+    return { made: await withinThrottle(tenant, workspace, flow, () => create(newRunId())) };
+  }
   const { startOnce } = await import("./run-requests.ts");
   let held = false;
   let r: import("./run-requests.ts").StartOnce;
@@ -686,7 +694,11 @@ async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo,
     try {
       return await make();
     } catch (err) {
-      await restoreLastRun(tenant, workspace, flow.name, now, last || null).catch((e) => cacheMissed("throttle-restore", e));
+      // A start that left its run for the reconciler (queue.ts runLeftBy)
+      // keeps its window: that run will go, and a retry inside the window is
+      // throttled rather than made a second time (FOL-729, Codex r1).
+      const left = (err as { runLeft?: unknown } | null)?.runLeft;
+      if (!(typeof left === "string" && left)) await restoreLastRun(tenant, workspace, flow.name, now, last || null).catch((e) => cacheMissed("throttle-restore", e));
       throw err;
     }
   });
