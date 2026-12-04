@@ -50,22 +50,26 @@ if (!url) {
     Object.assign(b, { enabled: () => true, plan: async () => ({ concurrency: cap }) });
     try {
       for (const id of ["r-a", "r-b", "r-c"]) await qdb.enqueueDb({ runId: `${T}-${id}`, tenant: T, workspace: "desk", accountCap: 1 });
-      const first = await qdb.claimNextDb("w1");
-      assert.equal(first?.tenant, T);
-      // At its cap of one: the claim steps over the other two.
-      const mine = async () => ((await orm().execute(sql`SELECT count(*)::int AS n FROM queue WHERE tenant = ${T} AND claimed_at IS NOT NULL`)).rows as { n: number }[])[0]!.n;
-      for (let i = 0; i < 3; i++) await qdb.claimNextDb("w1");
-      assert.equal(await mine(), 1);
-      // The plan moves up to five: nothing changes until the refresh…
+      // One of them claimed (by hand: claimNextDb would take any account's row in a shared database).
+      await orm().execute(sql`UPDATE queue SET claimed_at = now(), claimed_by = 'w1' WHERE run_id = ${`${T}-r-a`}`);
+      const caps = async () => ((await orm().execute(sql`SELECT run_id, account_cap FROM queue WHERE tenant = ${T} ORDER BY run_id`)).rows as { run_id: string; account_cap: number | null }[]).map((r) => r.account_cap);
+      assert.deepEqual(await caps(), [1, 1, 1]);
+      // The plan moves up to five: the waiting rows take it at the next refresh, the claimed one is left as it is.
       cap = 5;
       queue.resetCapRefreshForTests();
-      assert.equal(await queue.refreshWaitingCaps(), 2, "both waiting rows take the new cap");
-      for (let i = 0; i < 3; i++) await qdb.claimNextDb("w1");
-      assert.equal(await mine(), 3, "…then the waiting runs start");
+      // (Every account's waiting rows are refreshed; a shared test database has others', so only ours are read.)
+      assert.ok((await queue.refreshWaitingCaps()) >= 2);
+      assert.deepEqual(await caps(), [1, 5, 5], "both waiting rows take the new cap");
+      // The claim's own rule now lets them start: under a cap of 5 with one claimed.
+      const eligible = ((await orm().execute(sql`SELECT count(*)::int AS n FROM queue q WHERE q.tenant = ${T} AND q.claimed_at IS NULL
+        AND (SELECT count(*) FROM queue c WHERE c.tenant = q.tenant AND c.claimed_at IS NOT NULL) < q.account_cap`)).rows as { n: number }[])[0]!.n;
+      assert.equal(eligible, 2);
       // A refresh with nothing changed writes nothing, and the next one waits its turn.
       queue.resetCapRefreshForTests();
       assert.equal(await queue.refreshWaitingCaps(), 0);
-      assert.equal(await queue.refreshWaitingCaps(), 0);
+      cap = 2;
+      assert.equal(await queue.refreshWaitingCaps(), 0, "inside its interval: nothing read");
+      assert.deepEqual(await caps(), [1, 5, 5]);
     } finally {
       Object.assign(b, prev);
     }
