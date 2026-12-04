@@ -139,6 +139,13 @@ export const liveBurst = (p: Pending | null | undefined): p is Pending => typeof
 /** A new burst's id. */
 export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 
+/** A taken burst's id: what it holds, hashed, so a copy of the same burst is
+ *  taken under the same id (and its run's request) however it came back. */
+function takenId(p: Pending): string {
+  const what = JSON.stringify(["taken", p.id ?? null, p.firesAt, p.body, p.tag, p.count]);
+  return crypto.createHash("sha256").update(what).digest("hex").slice(0, 24);
+}
+
 /**
  * A row's two burst columns as the one Pending every reader works with (FOL-730).
  * In the database a taken burst lives in its own `firing` column, because a
@@ -155,6 +162,14 @@ function joinBurst(pending: unknown, firing: unknown): Pending | undefined {
   const live = liveBurst(gathering as Pending) ? (gathering as Pending) : null;
   if (!live && !fire) return undefined;
   return { ...(live ?? {}), ...(fire ? { firing: fire } : {}) } as Pending;
+}
+
+/** A file entry's bursts as columns to import. `firing` only when the file
+ *  holds one: an import retried after a crash (the file not yet renamed) must
+ *  not write null over a burst taken since (FOL-730, Codex r1). */
+function importedBurst(p: Pending | undefined): { pending: Pending | null; firing?: Pending } {
+  const cols = splitBurst(p);
+  return { pending: cols.pending, ...(cols.firing ? { firing: cols.firing } : {}) };
 }
 
 /** The Pending as its two columns: the gathering burst, and the taken one. */
@@ -368,7 +383,7 @@ export async function importFlowStateFiles(): Promise<number> {
       if (!k) continue;
       const patch: Patch = {
         lastRunAt: t.lastRun?.[key] ? new Date(t.lastRun[key]) : null,
-        ...splitBurst(t.pending?.[key]),
+        ...importedBurst(t.pending?.[key]),
         quarantinedAt: t.quarantined?.[key] ? new Date(t.quarantined[key]) : null,
       };
       // The gate columns are the only ones this file knows; a row the
@@ -467,10 +482,13 @@ export async function sealBurst(tenant: string, workspace: string, flow: string,
   // (A burst being started is let go before the next is taken: one at a time.)
   const seal = (cur: Pending): { firing: Pending } => {
     const { firing: _f, ...taken } = cur;
-    // A fresh id: a run is only ever made under a taken burst's id, never a
-    // gathering one's, so nothing made before the take can be credited with
-    // events it did not hold.
-    return { firing: { ...taken, id: newBurstId() } };
+    // An id of its own, never a gathering one's, so nothing made before the
+    // take can be credited with events it did not hold. Derived from exactly
+    // what was taken (FOL-730, Codex r1): a web pod from before FOL-686 that
+    // writes back a cursor it read before the take restores this very burst,
+    // and taking that copy again names the same request, so its run is never
+    // made twice. A burst that gained an event since differs in count.
+    return { firing: { ...taken, id: takenId(taken) } };
   };
   if (!databaseEnabled()) {
     const f = readTriggerFile();

@@ -70,3 +70,21 @@ test("a taken burst stored inside `pending` by an earlier copy is still read and
   assert.equal(await fs.takeBurst("acme", "desk", flow, cur.firing!), true);
   assert.equal((await fs.getCursor("acme", "desk", flow)).pending, undefined, "let go, from the old place too");
 });
+
+test("an import of the trigger file retried after a burst was taken keeps the taken burst", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const fs = await import("../src/flow-state.ts");
+  const nodeFs = await import("node:fs");
+  const path = await import("node:path");
+  const flow = `import-${Date.now()}`;
+  await fs.mergeBurst("acme", "desk", flow, { firesAt: Date.now() - 1000, body: "first", tag: "event" });
+  const taken = await fs.sealBurst("acme", "desk", flow, (await fs.getCursor("acme", "desk", flow)).pending!, Date.now());
+  assert.ok(taken?.id);
+  // The file a first import wrote in but did not rename: no burst of its own.
+  const root = process.env.FOLDRUN_DATA!;
+  nodeFs.mkdirSync(root, { recursive: true });
+  nodeFs.writeFileSync(path.join(root, "triggers.json"), JSON.stringify({ lastRun: { [`acme/desk/${flow}`]: Date.now() - 5000 } }));
+  await fs.importFlowStateFiles();
+  assert.equal((await fs.getCursor("acme", "desk", flow)).pending?.firing?.id, taken.id, "still taken");
+});

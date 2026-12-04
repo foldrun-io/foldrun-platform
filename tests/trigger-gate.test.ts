@@ -273,6 +273,29 @@ test("a burst whose start fails is kept for the next tick, and one made but not 
   }
 });
 
+// FOL-730, Codex r1: a web pod from before FOL-686 writes back the whole
+// cursor it read (noteRunStarted for a person's run), so a burst taken and
+// started meanwhile comes back as gathering. Its taken id is the burst's own
+// content, so the copy is taken under the same request and never made again.
+test("a burst an older pod writes back after it was started is not made a second time", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const { getCursor, setCursor } = await import("../src/flow-state.ts");
+    const f = flow("debounce: 2m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    const read = await getCursor("acme", "desk", f.name); // the older pod's read
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["made"]);
+    assert.equal(runsOf(f), 1);
+    await setCursor("acme", "desk", f.name, read); // ...and its write
+    assert.equal((await dueDebounced(t0 + 3 * 60_000)).length, 1, "back, as the older pod wrote it");
+    assert.notDeepEqual(await fireDue(t0 + 3 * 60_000), ["made"]);
+    assert.equal(runsOf(f), 1, "never made twice");
+  } finally {
+    w.done();
+  }
+});
+
 // Codex r11 (H1), proved by the verifier: an event folded in after a burst's
 // run was made, before the tick let it go, is its own burst — never credited
 // to a run made without it.
