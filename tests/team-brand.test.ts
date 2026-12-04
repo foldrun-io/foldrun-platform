@@ -63,12 +63,19 @@ test("the sender: foldrun's as always; CloudAgent's setting, else foldrun's addr
 });
 
 test("brandedMail: the install's sender takes the brand; an account's own sender is the account's", () => {
+  const was = process.env.FOLDRUN_RESEND_API_KEY;
+  process.env.FOLDRUN_RESEND_API_KEY = "re_x";
   const install = { key: "re_x", from: "foldrun <hello@foldrun.io>" };
   const own = { key: "re_own", from: "Acme <ops@acme.example>" };
+  // A team's own key sending from the install's address keeps it: the brand's sender may not be on that account.
+  const ownKeySameFrom = { key: "re_own", from: "foldrun <hello@foldrun.io>" };
+  assert.equal(tb.brandedMail(ownKeySameFrom, "cloudagent"), ownKeySameFrom);
   assert.equal(tb.brandedMail(install, "foldrun"), install);
   assert.deepEqual(tb.brandedMail(install, "cloudagent"), { key: "re_x", from: "CloudAgent <hello@foldrun.io>" });
   assert.equal(tb.brandedMail(own, "cloudagent"), own);
   assert.equal(tb.brandedMail(null, "cloudagent"), null);
+  if (was === undefined) delete process.env.FOLDRUN_RESEND_API_KEY;
+  else process.env.FOLDRUN_RESEND_API_KEY = was;
 });
 
 test("Postgres: the table answers the same, and the migration made it", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async () => {
