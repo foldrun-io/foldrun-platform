@@ -47,6 +47,7 @@ import { deleteGatewayTraceFor } from "./gateway-trace.ts";
 import { deleteTenantInvites } from "./invites.ts";
 import { deleteTenantA2aTasks } from "./a2a-tasks.ts";
 import { deleteTenantSessionMessages } from "./session-messages.ts";
+import { deleteTenantFeedback } from "./feedback.ts";
 import { deleteTenantRunEvents } from "./run-events.ts";
 import { billing } from "./billing.ts";
 import { dropTenantRevisions } from "../../foldrun-core/src/workspace-revisions.ts";
@@ -271,6 +272,8 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   // Its A2A tasks: who called its published flows, and what they sent.
   await deleteTenantA2aTasks(tenant).catch(() => {});
   await deleteTenantSessionMessages(tenant).catch(() => {});
+  // The feedback and bug reports its people sent foldrun (feedback.ts): their words, and the person who sent them.
+  await deleteTenantFeedback(tenant).catch((err) => opsError("tenant_delete.feedback_failed", err, { tenant }));
   // Its runs' wide events (run-events.ts): ids and figures, but its own.
   await deleteTenantRunEvents(tenant).catch(() => {});
   // Its runs, trigger log and storage index (records-pg.ts), where they are rows.
