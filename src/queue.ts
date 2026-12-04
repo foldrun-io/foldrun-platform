@@ -29,6 +29,7 @@ import { assertAccountActive, assertNotPaused, adminState, pauseOf } from "./adm
 import { noteNewHosts } from "./host-watch.ts";
 import { exportRunTrace } from "./otel-export.ts";
 import { pruneRunEvents, recordClaimed, recordEnqueued, recordRunEnded, sweepRunEvents } from "./run-events.ts";
+import { answerSessionTurn, sweepSessionTurns } from "./session-turns.ts";
 import { ensureBaseline, headRevision } from "../../foldrun-core/src/history.ts";
 import { syncFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
@@ -998,6 +999,8 @@ export async function afterReconciled(tenant: string, workspace: string, runId: 
   await noteNewHosts(tenant, workspace, run);
   await recordRunEnded(tenant, workspace, run);
   if (run.context?.shared === true) await kickSharedAfter(tenant, workspace);
+  // A koder session's admitted cloud turn (FOL-466): its answer goes back to its trusted senders. Never throws.
+  if (run.context?.session === true) await answerSessionTurn(tenant, workspace, run);
   void exportRunTrace(tenant, workspace, run);
   await sendRunNotification(tenant, workspace, run);
   await fireChainedFlows(tenant, workspace, run);
@@ -1862,6 +1865,8 @@ export async function hourlyHousekeeping(): Promise<void> {
   // write is finished from its record, a trace still to send is sent, and
   // rows past the run-history window go with the runs they describe.
   await sweepRunEvents();
+  // Admitted koder cloud turns whose answer was not sent back at their end (FOL-466).
+  await sweepSessionTurns(readRun);
   if (cutoff !== null) {
     const n = await pruneRunEvents(cutoff);
     if (n) opsLog("info", "run_events.pruned", { count: n });
@@ -2325,6 +2330,9 @@ export function startWorker() {
               // A turn of the project's shared agent (FOL-690): finish it and start the next waiting turn now, not
               // at the next read (reads stay the safety net). Never throws.
               if (settled.context?.shared === true) await kickSharedAfter(tenant, workspace);
+              // A koder session's admitted cloud turn (FOL-466): its answer goes back to the trusted sessions whose
+              // messages it carried, from here, so it does not wait for the person's laptop. Never throws.
+              if (settled.context?.session === true) await answerSessionTurn(tenant, workspace, settled);
               // telemetry: — the run as an OpenTelemetry trace, to the account's
               // collector. Not awaited: a slow collector must not hold the
               // chained flows below (it never throws, and times out at 10s).

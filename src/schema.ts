@@ -1876,12 +1876,52 @@ export const sessionMessages = pgTable(
     /** The sender had taken in outside content (web, files, other people's messages). Null = not reported = counts as
      *  outside (design 4). */
     outside: boolean("outside"),
+    /** An answer the platform sent back for a session's cloud turn (FOL-466, design 7): `<run>:<recipient session>`.
+     *  Unique, so a completion that is retried inserts nothing new. Null on every other message. */
+    replyKey: text("reply_key"),
   },
   (t) => [
     index("session_messages_context_idx").on(t.tenant, t.workspace, t.contextKey, t.createdAt),
     index("session_messages_created_idx").on(t.createdAt),
     /** What a conversation sent, and the thread between two (FOL-307). */
     index("session_messages_from_idx").on(t.tenant, t.workspace, t.fromContext, t.createdAt),
+    uniqueIndex("session_messages_reply_key_idx").on(t.tenant, t.replyKey).where(sql`${t.replyKey} IS NOT NULL`),
+  ],
+);
+
+/**
+ * A koder session's cloud turn the platform admitted as that session's (FOL-466, messaging plan design 5, 7): asked for
+ * at run creation by the session's own owner, not a test. Only an admitted turn sends as the session (session_send),
+ * takes its messages mid-turn, and has its answer sent back by the platform (`replies` = 'platform'). Any other run
+ * under the session's context does none of these. One row per run, kept with the project (renamed and deleted with it).
+ */
+export const sessionTurns = pgTable(
+  "session_turns",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    runId: text("run_id").notNull(),
+    contextKey: text("context_key").notNull(),
+    contextId: text("context_id").notNull(),
+    /** The session's owner, who started the turn (a person's id). */
+    owner: text("owner").notNull(),
+    /** What messages it sends are signed with: the owner's name as the client's sign-in gave it at admission. */
+    ownerName: text("owner_name").notNull(),
+    /** 'platform' when the platform answers the senders whose messages the turn carried; null: the client does. */
+    replies: text("replies"),
+    /** What the client reported of the conversation when it started the turn: false only when it said it had read
+     *  nothing from outside; null = not reported = outside. */
+    startOutside: boolean("start_outside"),
+    /** Sessions this turn wrote to itself (session_send): no automatic answer goes to them a second time. */
+    sentTo: text("sent_to").array().notNull().default(sql`'{}'::text[]`),
+    /** When the platform finished answering (or found nothing to answer). */
+    answeredAt: timestamp("answered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenant, t.runId] }),
+    index("session_turns_context_idx").on(t.tenant, t.workspace, t.contextKey),
+    index("session_turns_unanswered_idx").on(t.createdAt).where(sql`${t.answeredAt} IS NULL`),
   ],
 );
 

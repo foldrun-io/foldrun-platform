@@ -116,6 +116,7 @@ import { enforceVendorRequest, vendorForHost, type MintedCredential } from "./ve
 import { readRun } from "../../foldrun-core/src/store.ts";
 import { cloudJobParent } from "../../foldrun-core/src/conversation.ts";
 import { sendSessionMessage, SessionMessagesUnavailable, TooManyWaiting } from "./session-messages.ts";
+import { NoGrant, sendFromTurn, sessionTurnOf, takeForTurn } from "./session-turns.ts";
 import { mintVendorCredential, revokeVendorCredentialsForLease, saveVendorCredential, vendorCredentialStore, type VendorCredential } from "./vendor-egress-credentials.ts";
 import {
   JOB_MAX as DELEGATE_JOB_MAX,
@@ -2519,9 +2520,10 @@ async function handleOperator(
     return send({ to: targets.map(peerAddress) });
   }
   if (op.kind === "session") {
-    // A cloud job's line to the koder session that started it (session_send). One target, fixed by the run's own
-    // conversation id (`<session>.job<n>-<request>`): the job names no recipient and cannot widen it. The sender is the
-    // run, stamped here. A test run sends nothing. Stored for the session's next turn, which reads it as information.
+    // session_send. A cloud job's line to the koder session that started it: one target, fixed by the run's own
+    // conversation id (`<session>.job<n>-<request>`); the job names no recipient and cannot widen it. Or a koder
+    // session's admitted cloud turn (FOL-466): it names `to`, and is sent as the session only with its owner's outbound
+    // grant. The sender is stamped here, never read from the body. A test run sends nothing.
     if (req.method !== "POST") return deny(405, "operator: POST {text}");
     if (!lease.agent || !lease.peers) return deny(403, "operator: this step was not granted tools: [peers]");
     if (lease.test) return deny(403, "operator: a test run sends no session message");
@@ -2532,14 +2534,35 @@ async function handleOperator(
       raw += c;
       if (raw.length > 16_000) return deny(413, "operator: a message is at most 16 KB");
     }
-    let body: { text?: unknown };
+    let body: { text?: unknown; to?: unknown };
     try {
       body = JSON.parse(raw || "{}");
     } catch {
-      return deny(400, "operator: the body is JSON {text}");
+      return deny(400, "operator: the body is JSON {text, to?}");
     }
     const text = typeof body.text === "string" ? body.text.trim().slice(0, PEER_TEXT_MAX) : "";
     if (!text) return deny(400, "operator: expected {text}");
+    if (body.to !== undefined && body.to !== null) {
+      if (typeof body.to !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.to)) return deny(400, "operator: to: the other session's id");
+      let turn: Awaited<ReturnType<typeof sessionTurnOf>>;
+      try {
+        turn = await sessionTurnOf(lease.tenant, lease.runId);
+      } catch {
+        return deny(503, "operator: session messages are unavailable");
+      }
+      // Only the turn the platform admitted as the session's, in its own project, and only its first step (the turn).
+      if (!turn || turn.workspace !== workspace || lease.step !== 0) return deny(403, "operator: only a koder session's own cloud turn can message another session — this run is not one");
+      try {
+        await sendFromTurn(turn, body.to, text);
+      } catch (err) {
+        if (err instanceof NoGrant) return deny(403, `operator: ${err.message}`);
+        if (err instanceof TooManyWaiting) return deny(409, "operator: that session already has too many messages waiting");
+        if (err instanceof SessionMessagesUnavailable) return deny(503, "operator: session messages are unavailable");
+        if ((err as { status?: number }).status === 404) return deny(404, "operator: this project is no longer there");
+        throw err;
+      }
+      return send({ to: body.to });
+    }
     let run: ReturnType<typeof readRun> | null = null;
     try {
       run = readRun(lease.tenant, workspace, lease.runId);
@@ -2563,7 +2586,25 @@ async function handleOperator(
     const ended = await endedSteps(lease.tenant, lease.runId);
     return send({ peers: (lease.peers ?? []).filter((p) => !ended.has(p.step)) });
   }
-  if (op.kind === "inbox") return send({ messages: await drainInbox(lease.tenant, lease.runId, lease.step) });
+  if (op.kind === "inbox") {
+    const messages: unknown[] = await drainInbox(lease.tenant, lease.runId, lease.step);
+    // A koder session's admitted cloud turn (FOL-466) also takes its session's messages that may be shown unasked
+    // (both grants, nothing outside), claimed for this run as they are read: typed, so the sandbox shows them as that
+    // session's data, never as the person's. Only the turn's own step, never a test, never another run.
+    // Only to a reader that says it shows them as sessions' data (`x-foldrun-inbox: session`): an older runner image
+    // would read any inbox line without a peer's mark as the person's own word, so it is handed none (they wait).
+    const typed = String(req.headers["x-foldrun-inbox"] ?? "").split(/\s*,\s*/).includes("session");
+    if (typed && !lease.test && lease.step === 0 && lease.who?.workspace) {
+      try {
+        const turn = await sessionTurnOf(lease.tenant, lease.runId);
+        if (turn && turn.workspace === lease.who.workspace) messages.push(...(await takeForTurn(turn)));
+      } catch (err) {
+        // The person's own messages still go through; the session's wait for the next read.
+        opsError("egress.session_take_failed", err, { tenant: lease.tenant, runId: lease.runId });
+      }
+    }
+    return send({ messages });
+  }
   // op.kind === "answer": wait for it, up to the long-poll cap.
   const until = Date.now() + Math.max(0, Math.min(op.wait ?? 0, ANSWER_POLL_MAX_MS));
   for (;;) {

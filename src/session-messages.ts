@@ -56,6 +56,8 @@ export interface SessionMessageRow {
   fromPlace?: "cloud" | "local";
   /** The sender had read outside content, or did not say (counts as outside). */
   outside: boolean;
+  /** An answer the platform sent back for a session's cloud turn (FOL-466): never answered back in turn. */
+  reply?: true;
 }
 
 /** What claimed_run holds for a message a turn on a person's computer took: no run id is ever this. */
@@ -83,6 +85,7 @@ type Row = {
   claimed_at: Date | null;
   from_place?: string | null;
   outside?: boolean | null;
+  reply_key?: string | null;
 };
 
 const rowOf = (r: Row): SessionMessageRow => ({
@@ -99,11 +102,12 @@ const rowOf = (r: Row): SessionMessageRow => ({
   ...(r.claimed_run && r.claimed_at ? { usedAt: new Date(r.claimed_at).toISOString() } : {}),
   ...(r.from_place === "cloud" || r.from_place === "local" ? { fromPlace: r.from_place } : {}),
   outside: r.outside !== false,
+  ...(r.reply_key ? { reply: true as const } : {}),
 });
 
 /** What the run record carries — core's shape. */
 export function asRunMessage(r: SessionMessageRow): SessionMessage {
-  return { id: r.id, from: r.from, ...(r.fromContext ? { fromContext: r.fromContext } : {}), at: r.at, text: r.text };
+  return { id: r.id, from: r.from, ...(r.fromContext ? { fromContext: r.fromContext } : {}), ...(r.fromPlace ? { place: r.fromPlace } : {}), at: r.at, text: r.text };
 }
 
 async function withClient<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
@@ -144,6 +148,9 @@ export async function sendSessionMessage(m: {
   /** Is the project still there? Asked under the project's lock, so a send
    *  never lands after a delete swept its messages (Codex, 19 Nov 2026). */
   stillThere?: () => boolean | Promise<boolean>;
+  /** The same question asked on the send's own connection, under the lock (no second connection from the pool while
+   *  this one is held): true when the project is still there under this name. */
+  witness?: (c: PoolClient) => Promise<boolean>;
 }): Promise<SessionMessageRow> {
   const key = contextKey(m.context);
   return withClient(async (c) => {
@@ -151,6 +158,7 @@ export async function sendSessionMessage(m: {
     try {
       await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLock(m.tenant, m.workspace)]);
       if (m.stillThere && !(await m.stillThere())) throw Object.assign(new Error(`project ${m.workspace} not found`), { status: 404 });
+      if (m.witness && !(await m.witness(c))) throw Object.assign(new Error(`project ${m.workspace} not found`), { status: 404 });
       // One sender at a time per conversation, so the count below holds.
       await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`session_messages:${m.tenant}:${m.workspace}:${key}`]);
       await c.query(`DELETE FROM session_messages WHERE tenant=$1 AND created_at < now() - make_interval(days => $2)`, [m.tenant, KEEP_DAYS]);
@@ -365,6 +373,11 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
     from,
     async (c) => {
       await c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // Its sessions' owners, their grants and the cloud turns admitted as theirs move with it (FOL-466): a project
+      // made again under the old name starts with no owner, trust or turn of the renamed one.
+      await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      await c.query(`UPDATE session_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       // The shared agent's revision and history move with the project (FOL-550), and so does the snapshot that
       // holds its code: snapshot rows are per project, the blob per account, so the row moves (kept as long as it was).
       await c.query(
@@ -407,6 +420,10 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
     projectLock(tenant, workspace),
     async (lock) => {
       await lock.query(`DELETE FROM session_messages WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      // Its sessions' owners, grants and admitted cloud turns go with it (FOL-466).
+      await lock.query(`DELETE FROM code_sessions WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      await lock.query(`DELETE FROM session_trust WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      await lock.query(`DELETE FROM session_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // The shared agent goes with the project: a project made again under the name starts with none (FOL-550).
       await lock.query(`DELETE FROM shared_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // Kept answers of reuse: steps (FOL-668) are the project's: a project made again starts with none.
@@ -430,6 +447,9 @@ export async function deleteTenantSessionMessages(tenant: string): Promise<void>
   if (!db()) return;
   await withClient(async (c) => {
     await c.query(`DELETE FROM session_messages WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM code_sessions WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM session_trust WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM session_turns WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_turns WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM step_reuse WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_agents WHERE tenant=$1`, [tenant]);
