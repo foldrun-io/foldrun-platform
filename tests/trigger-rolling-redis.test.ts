@@ -1,0 +1,60 @@
+// A rolling deploy with Redis (FOL-729): a pod still on the gate before
+// FOL-686 claims a delivery with `SET NX idem:<h>` and starts its run. A new
+// pod that has checked that key and is making its run must already hold it,
+// or the old pod's copy of the same delivery starts a second run.
+//
+//   FOLDRUN_TEST_REDIS_URL=redis://127.0.0.1:6379 node --test tests/trigger-rolling-redis.test.ts
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const REDIS = process.env.FOLDRUN_TEST_REDIS_URL;
+if (REDIS) process.env.FOLDRUN_REDIS_URL = REDIS;
+delete process.env.FOLDRUN_DATABASE_URL;
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-rolling-"));
+const opts = { skip: REDIS ? false : "set FOLDRUN_TEST_REDIS_URL to run against a Valkey" };
+
+/** The `idem:` key the gate before FOL-686 claims for this delivery. */
+const legacyKey = (tenant: string, flow: string, deliveryKey: string) =>
+  `idem:${crypto.createHash("sha256").update(`${tenant}/desk/${flow}/${deliveryKey}`).digest("hex").slice(0, 32)}`;
+
+test("an old pod's claim made while a new pod makes the run is refused; a start that fails lets it go (FOL-729)", opts, async () => {
+  const { cache, cacheConnected } = await import("../src/cache.ts");
+  const { parseFlow, writeRun } = await import("../../foldrun-core/src/store.ts");
+  const { admitTrigger, startDelivery } = await import("../src/trigger-gate.ts");
+  try {
+    assert.equal(await cacheConnected(5_000), true, "Redis connected");
+    const c = cache()!;
+    const tenant = `roll${crypto.randomBytes(4).toString("hex")}`;
+    const f = parseFlow("orders.md", "---\nname: orders\ntrigger: webhook\nidempotency: x-delivery\n---\n\n1. [[a]] — go\n");
+    const oldPod = (key: string) => c.set(legacyKey(tenant, "orders", key), "", "PX", 24 * 3600_000, "NX");
+
+    // Made: the old pod, mid-make, is told it is taken.
+    const gate = await admitTrigger(tenant, "desk", f, { deliveryKey: "d-1" });
+    assert.ok(gate.admit);
+    let old: string | null = "unasked";
+    const r = await startDelivery(tenant, "desk", f, gate.request!, async (id) => {
+      old = await oldPod("d-1");
+      const run = { id, flow: "orders", status: "running", startedAt: new Date().toISOString(), steps: [], request: gate.request } as never;
+      writeRun(tenant, "desk", run);
+      return run;
+    }, "d-1");
+    assert.ok("made" in r);
+    assert.equal(old, null, "the old pod's SET NX lost: one run");
+    assert.equal(await c.get(legacyKey(tenant, "orders", "d-1")), r.made.id, "the key names the run once made");
+
+    // Failed: the key is given back, so the sender's retry (on any pod) starts it.
+    const gate2 = await admitTrigger(tenant, "desk", f, { deliveryKey: "d-2" });
+    assert.ok(gate2.admit);
+    await assert.rejects(startDelivery(tenant, "desk", f, gate2.request!, async () => {
+      throw new Error("queue down");
+    }, "d-2"));
+    assert.equal(await c.get(legacyKey(tenant, "orders", "d-2")), null, "nothing left claimed");
+  } finally {
+    cache()?.disconnect();
+  }
+});

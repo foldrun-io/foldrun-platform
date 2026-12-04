@@ -504,7 +504,8 @@ export function deliveryRequest(flow: string, deliveryKey: string): string {
 async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | true | null> {
   // Claimed by the gate as it was before FOL-686 (or by markLegacy), inside its 24 hours.
   const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now());
-  if (legacy !== null) return legacy || true;
+  // This delivery's own start in progress (holdLegacy) is decided under its lock.
+  if (legacy !== null && legacy !== makingMark(request)) return legacy || true;
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
   // Without the database the run records are the only answer, and a record
   // is visible before its run is queued (and taken back if that fails): only
@@ -531,24 +532,82 @@ export async function startDelivery(
   deliveryKey?: string | null,
 ): Promise<import("./run-requests.ts").StartOnce> {
   const { startOnce } = await import("./run-requests.ts");
-  const r = await startOnce(
-    tenant,
-    workspace,
-    request,
-    { flow: flow.name, contextId: null, test: false, customer: null },
-    flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
-    // A pod still on the version before FOL-686 that claimed it first, read
-    // again under the lock (Codex r13).
-    async () => {
-      if (deliveryKey) {
-        const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow.name)}/${deliveryKey}`), Date.now());
-        if (legacy !== null) return { gone: legacy };
-      }
-      return null;
-    },
-  );
+  let held = false;
+  let r: import("./run-requests.ts").StartOnce;
+  try {
+    r = await startOnce(
+      tenant,
+      workspace,
+      request,
+      { flow: flow.name, contextId: null, test: false, customer: null },
+      flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
+      // A pod still on the version before FOL-686 that claimed it first, read
+      // again under the lock (Codex r13) — and claimed here in the same step,
+      // so one that asks while this run is being made is told it is taken
+      // (FOL-729: it could win its SET NX after this check).
+      async () => {
+        if (deliveryKey) {
+          const legacy = await holdLegacy(tenant, workspace, flow.name, deliveryKey, request);
+          if (legacy !== null) return { gone: legacy };
+          held = true;
+        }
+        return null;
+      },
+    );
+  } catch (err) {
+    if (held && deliveryKey) await dropLegacyHold(tenant, workspace, flow.name, deliveryKey, request);
+    throw err;
+  }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
+  else if (held && deliveryKey) await dropLegacyHold(tenant, workspace, flow.name, deliveryKey, request);
   return r;
+}
+
+/** The `idem:` value a start in progress holds: not a run id, and its own
+ *  request's, so a recovery of the same start takes it as its own. A pod
+ *  before FOL-686 reads any value as "seen" and starts nothing. */
+const makingMark = (request: string) => `making:${request}`;
+
+/** Claim the delivery's `idem:` key (Redis) for this start, as the gate before
+ *  FOL-686 would: null when it is ours now, else the value another holds (a
+ *  run id, or "" for a claim with none). Without Redis, the read alone: a pod
+ *  before FOL-686 kept its claims in its own memory or this box's file, and
+ *  neither is shared with a rolling deploy's other pods. */
+async function holdLegacy(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | null> {
+  const h = hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`);
+  const mark = makingMark(request);
+  const c = await cacheClient();
+  if (c) {
+    try {
+      const k = `idem:${h}`;
+      if ((await c.set(k, mark, "PX", IDEMPOTENCY_TTL_MS, "NX")) === "OK") {
+        // The fallback store may still hold an old claim made while Redis was away.
+        const before = await seenStore().get(h, Date.now()).catch(() => undefined);
+        if (!before) return null;
+        await c.del(k).catch(() => {});
+        return before.runId ?? "";
+      }
+      const v = await c.get(k);
+      if (v === mark) return null;
+      if (v !== null) return v;
+    } catch (err) {
+      cacheMissed("legacy-hold", err);
+    }
+  }
+  const legacy = await claimOf(h, Date.now());
+  return legacy === mark ? null : legacy;
+}
+
+/** A start that made nothing gives its hold back, if it is still the hold. */
+async function dropLegacyHold(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<void> {
+  const c = await cacheClient();
+  if (!c) return;
+  const k = `idem:${hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`)}`;
+  try {
+    await c.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end", 1, k, makingMark(request));
+  } catch (err) {
+    cacheMissed("legacy-drop", err);
+  }
 }
 
 /** The delivery as the gate before FOL-686 claimed it (its `idem:` key, or
