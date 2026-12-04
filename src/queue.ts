@@ -586,9 +586,10 @@ async function notStartedForBilling(tenant: string, workspace: string, run: RunR
   // Without a claim (recovery): decided on the record as it is now, and
   // written only if nobody wrote it since (FOL-713 B3b-4c) — a creator that
   // stamps or binds it meanwhile, or a worker that begins it, wins.
-  let stamp: string | null = null;
-  if (!opts.claim) {
-    stamp = runStamp(tenant, workspace, run.id);
+  // With a claim too (Codex on B3b-4c r7): a stale worker whose claim was
+  // handed back must not overwrite what the next one did with the run.
+  const stamp = runStamp(tenant, workspace, run.id);
+  {
     const now = readRun(tenant, workspace, run.id);
     if (!stamp || !now || !neverStarted(now) || (now.reservationId ?? null) !== (run.reservationId ?? null)) return false;
     run = now;
@@ -608,9 +609,7 @@ async function notStartedForBilling(tenant: string, workspace: string, run: RunR
     finishedAt: new Date().toISOString(),
     steps: run.steps.map((st, i) => (i === (at < 0 ? 0 : at) ? { ...st, status: "failed" as const, result: text } : st)),
   };
-  if (stamp) {
-    if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
-  } else writeRun(tenant, workspace, failed);
+  if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
   opsLog("warn", "queue.not_started_billing", { tenant, workspace, runId: run.id, code: why.code });
   return true;
 }
