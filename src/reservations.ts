@@ -191,7 +191,8 @@ export async function reserveAdmission(
       // A switched account's run is funded on the plan pot here, under these
       // locks (FOL-713 B3b-4): the pot's rule decides, and the run is the
       // pot's from here. Any other account: the wallet's gate, as before.
-      const pot = money && (await billing().fundRun?.(t, tenant, id, expected)) === true;
+      const funded = money ? (await billing().fundRun?.(t, tenant, id, expected)) ?? false : false;
+      const pot = funded !== false;
       if (money && !pot) {
         const balance = await billing().balanceUsd(tenant, t);
         await billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance });
@@ -206,7 +207,7 @@ export async function reserveAdmission(
         const wsHeld = await heldDb(tenant, workspace, t);
         checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
-      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (pot ? Math.max(FLOOR_USD, expected) : expected).toString(), payer });
+      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (funded !== false ? funded.fundedUsd : expected).toString(), payer });
     });
     // Known as the pot's only once committed (a refusal after the funding
     // rolled it back).
@@ -296,10 +297,10 @@ export async function bindReservationOn(t: Db, id: string | null, runId: string,
  * before. `runId` null: the record never existed (or was never bound). A
  * run that recorded an execution is never aborted: its settlement owns it.
  */
-export async function abortReservation(tenant: string, id: string | null, runId: string | null, workspace?: string, opts: { owner?: boolean; potOnly?: boolean } = {}): Promise<"aborted" | "released" | "ran" | "bound" | "kept"> {
+export async function abortReservation(tenant: string, id: string | null, runId: string | null, workspace?: string, opts: { claim?: string; potOnly?: boolean; ifExpired?: boolean } = {}): Promise<"aborted" | "released" | "ran" | "bound" | "kept"> {
   if (!id && !runId) return "released";
   if (databaseEnabled() && billing().abortAdmission) {
-    const answer = await tx((t) => billing().abortAdmission!(t, tenant, { rsvId: id, runId, workspace: workspace ?? null, owner: opts.owner }));
+    const answer = await tx((t) => billing().abortAdmission!(t, tenant, { rsvId: id, runId, workspace: workspace ?? null, claim: opts.claim, ifExpired: opts.ifExpired }));
     // A run a worker may own (a job of it, or an execution) is never ended
     // here: the caller leaves its record alone too.
     if (answer !== "not-pot") return answer;

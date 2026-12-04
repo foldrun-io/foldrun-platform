@@ -626,7 +626,7 @@ export interface Billing {
    *  funded on the plan pot at `expectedUsd` and the run is the pot's from
    *  here (assertFunds is not asked); false: not the pot's — assertFunds
    *  as before. Throws the door's refusal (402) when it cannot be funded. */
-  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number): Promise<boolean>;
+  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number): Promise<{ fundedUsd: number } | false>;
   /** FOL-713 B3b-4: a run admitted that no worker ever saw ends with nothing
    *  charged, on the caller's transaction: its keyed zero line (`run:<id>`,
    *  or `reservation:<rsvId>:void` with no run), its holds void and its
@@ -635,7 +635,7 @@ export interface Billing {
    *  `ran`: the run recorded an execution, or has a job a worker may own
    *  (unless the caller is that worker: `owner`) — its settlement owns the
    *  hold, and the caller leaves the run alone. */
-  abortAdmission?(t: Db, tenant: string, a: { rsvId: string | null; runId: string | null; workspace?: string | null; owner?: boolean }): Promise<"aborted" | "not-pot" | "bound" | "ran">;
+  abortAdmission?(t: Db, tenant: string, a: { rsvId: string | null; runId: string | null; workspace?: string | null; claim?: string; ifExpired?: boolean }): Promise<"aborted" | "not-pot" | "bound" | "ran">;
   /** FOL-713 B3b-4: bind a pot reservation to its run under the ledger
    *  lock; `expired` when the hourly fence ended it first (the run must not
    *  start); `not-pot`: bind as before. */
@@ -647,7 +647,7 @@ export interface Billing {
   admissionLive?(tenant: string, runId: string, rsvId: string | null): Promise<"live" | "expired" | "not-pot">;
   /** FOL-713 B3b-4: whether a run's money is the plan pot's (decided at its
    *  admission): dispatch then asks the entitlement only. */
-  runIsPot?(tenant: string, runId: string): Promise<boolean>;
+  runIsPot?(tenant: string, runId: string, on?: Db): Promise<boolean>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;

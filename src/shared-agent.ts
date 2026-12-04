@@ -765,7 +765,8 @@ async function endUnstartedOn(c: PoolClient, tenant: string, workspace: string, 
   // final line and voids it, in a transaction of its own (FOL-713 B3b-4; the
   // ledger cannot append on this bare connection's transaction).
   const { billing } = await import("./billing.ts");
-  if (await billing().runIsPot?.(tenant, runId)) return;
+  const { ormOn } = await import("./db.ts");
+  if (await billing().runIsPot?.(tenant, runId, ormOn(c))) return;
   await c.query(`DELETE FROM reservations WHERE run_id=$1`, [runId]);
 }
 
