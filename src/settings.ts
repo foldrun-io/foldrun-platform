@@ -106,8 +106,10 @@ export interface SettingRule {
   id: string;
   keys: string[];
   /** A sentence saying what is wrong, or null. `v` reads the effective
-   *  value of any key (null where nothing is set). */
-  check: (v: (key: string) => SettingValue | null) => string | null;
+   *  value of any key (null where nothing is set); `touched` names the keys
+   *  this change sets or clears (a rule may refuse only what makes things
+   *  worse: setting a missing figure must not be refused for being alone). */
+  check: (v: (key: string) => SettingValue | null, touched?: ReadonlySet<string>) => string | null;
 }
 
 // ------------------------------------------------------------- registry
@@ -952,7 +954,7 @@ export function validateSettingChanges(changes: Record<string, unknown>, rows?: 
   const touched = new Set(Object.keys(parsed));
   for (const rule of reg.rules) {
     if (!rule.keys.some((k) => touched.has(k))) continue;
-    const msg = rule.check(v);
+    const msg = rule.check(v, touched);
     if (msg) errors.push({ key: null, rule: rule.id, message: msg });
   }
   const values: Record<string, SettingValue | null> = {};
