@@ -253,13 +253,13 @@ export async function insertApiKeyDb(k: ApiKeyRow, on?: Db, room?: (live: number
  *  not past their expiry, and not a `foldrun login` key (a person's sign-in
  *  on one computer, made silently from the subscription, as a browser
  *  session is: owner, 26 Nov 2026 — never counted, never refused), nor one
- *  a rotation replaced that lives on through its grace (the chain is one key,
- *  Codex code r1 #5). */
+ *  a rotation replaced that lives on through its grace while its replacement
+ *  is live (the chain is one key, Codex code r1 #5, r2 #4). */
 export async function liveKeyCountDb(tenant: string, on?: Db): Promise<number> {
   const [r] = await (on ?? ormRequired())
     .select({ n: sql<number>`count(*)::int` })
     .from(apiKeys)
-    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), isNull(apiKeys.replacedBy)));
+    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), or(isNull(apiKeys.replacedBy), sql`NOT EXISTS (SELECT 1 FROM api_keys r WHERE r.id = ${apiKeys.replacedBy} AND r.revoked_at IS NULL AND r.deleted_at IS NULL)`)));
   return Number(r?.n ?? 0);
 }
 

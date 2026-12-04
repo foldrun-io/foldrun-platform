@@ -86,6 +86,9 @@ test("a cron's shortest gap: within a day and across midnight", () => {
   assert.equal(gap("0 0,23 * * 1,2"), 60);
   assert.equal(gap("0 0,23 1 * *"), 1380);
   assert.equal(gap("0 0,23 1,31 * *"), 60);
+  // 31 January and 1 February: February cannot fire (Codex code r2 #7).
+  assert.equal(gap("0,59 0,23 1,31 jan *"), 59);
+  assert.equal(gap("0,59 0,23 1,31 jan,feb *"), 1);
 });
 
 test("the window rule: a cron as far apart as the minimum never loses a fire", () => {

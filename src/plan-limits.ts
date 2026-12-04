@@ -222,7 +222,7 @@ export function largestCount(values: PlanLimitValue[]): PlanLimitValue {
  *  told simply (a day of the month and a weekday both named, which cron
  *  reads as either), it is counted. Whatever a timezone's clock change does
  *  on the night is the scheduler's to hold. */
-export function cronShortestGapMinutes(cron: { minute: Set<number>; hour: Set<number>; dom?: Set<number>; dow?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): number {
+export function cronShortestGapMinutes(cron: { minute: Set<number>; hour: Set<number>; dom?: Set<number>; dow?: Set<number>; month?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): number {
   const times: number[] = [];
   for (const h of [...cron.hour].sort((a, b) => a - b)) for (const m of [...cron.minute].sort((a, b) => a - b)) times.push(h * 60 + m);
   if (times.length === 0) return Infinity;
@@ -232,7 +232,7 @@ export function cronShortestGapMinutes(cron: { minute: Set<number>; hour: Set<nu
 }
 
 /** Can a cron fire on two days in a row? */
-function daysInARow(cron: { dom?: Set<number>; dow?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): boolean {
+function daysInARow(cron: { dom?: Set<number>; dow?: Set<number>; month?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): boolean {
   const domR = cron.domRestricted === true && cron.dom !== undefined;
   const dowR = cron.dowRestricted === true && cron.dow !== undefined;
   if (domR === dowR) return true;
@@ -241,7 +241,12 @@ function daysInARow(cron: { dom?: Set<number>; dow?: Set<number>; domRestricted?
     return [...d].some((x) => d.has((x + 1) % 7));
   }
   const m = cron.dom!;
-  return [...m].some((x) => m.has(x + 1)) || (m.has(1) && [28, 29, 30, 31].some((x) => m.has(x)));
+  if ([...m].some((x) => m.has(x + 1))) return true;
+  // The last of a month and the 1st of the next: only when two months in a
+  // row can fire (Codex code r2 #7: `1,31 jan` never reaches 1 February).
+  const months = cron.month && cron.month.size < 12 ? cron.month : null;
+  const monthsInARow = !months || [...months].some((x) => months.has((x % 12) + 1));
+  return monthsInARow && m.has(1) && [28, 29, 30, 31].some((x) => m.has(x));
 }
 
 /** Of a cron's fires, which one a plan's minimum lets through (FOL-713 step

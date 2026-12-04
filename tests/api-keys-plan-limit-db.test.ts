@@ -41,8 +41,16 @@ test("keys at the last slot: of two made at once, exactly one lands", live, asyn
   await db.insertApiKeyDb(row({ revokedAt: new Date().toISOString() }) as never);
   await db.insertApiKeyDb(row({ expiresAt: new Date(Date.now() - 60_000).toISOString() }) as never);
   await db.insertApiKeyDb(row({ origin: "cli-login" }) as never);
-  // A key a rotation replaced, in its grace: the chain counts once.
-  await db.insertApiKeyDb(row({ replacedBy: "next" }) as never);
+  // A key a rotation replaced, in its grace: the chain counts once while
+  // the replacement lives, and the predecessor counts once it is gone.
+  const next = row({ origin: "cli-login" });
+  await db.insertApiKeyDb(next as never);
+  await db.insertApiKeyDb(row({ replacedBy: next.id }) as never);
+  assert.equal(await db.liveKeyCountDb(TENANT), 0);
+  const orphan = row({ replacedBy: "a-key-that-is-gone" });
+  await db.insertApiKeyDb(orphan as never);
+  assert.equal(await db.liveKeyCountDb(TENANT), 1);
+  await db.revokeApiKeyDb(TENANT, orphan.id);
   const gone = row();
   await db.insertApiKeyDb(gone as never);
   await db.deleteApiKeyDb(TENANT, gone.id);
