@@ -148,6 +148,86 @@ test("limits: one live job per key, two per account", async () => {
   assert.deepEqual(refused.ok ? null : refused.error, "too_many_requests");
 });
 
+test("plan limits, slice 2: past the plan's browsers at once a call waits for one of the account's own, never refused; two more may wait", async () => {
+  bj.resetBrowseJobsForTests();
+  bj.setBrowserCapForTests(async (t) => (t === "acme" ? 1 : null));
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { deps, seen } = fakeDeps({ call: async () => (await gate, OK_LINES) });
+    const a = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    const b = await bj.queueBrowseJob({ tenant: "acme", keyId: "k2", input: input() });
+    const c = await bj.queueBrowseJob({ tenant: "acme", keyId: "k3", input: input() });
+    // 1 running + 2 waiting: the fourth is refused, as the line is full.
+    await assert.rejects(bj.queueBrowseJob({ tenant: "acme", keyId: "k4", input: input() }), (e: unknown) => (e as { code?: string }).code === "too_many_requests");
+    const other = await bj.queueBrowseJob({ tenant: "other", keyId: "k9", input: input() });
+    void bj.drainBrowseJobs(deps);
+    for (let i = 0; i < 50 && seen.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await bj.getBrowseJob(a.id))!.state, "sent", "the first takes the account's one browser");
+    assert.equal((await bj.getBrowseJob(b.id))!.state, "queued", "the second waits");
+    assert.equal((await bj.getBrowseJob(c.id))!.state, "queued");
+    assert.equal((await bj.getBrowseJob(other.id))!.state, "sent", "another account is not held behind it");
+    assert.equal(await bj.runningBrowseCount("acme"), 1);
+    release();
+    assert.equal((await bj.waitBrowseJob(a.id)).ok, true);
+    assert.equal((await bj.waitBrowseJob(b.id)).ok, true, "the waiting one ran when the first ended");
+    assert.equal((await bj.waitBrowseJob(c.id)).ok, true);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
+test("plan limits, slice 2: an account whose plan cannot be read is let in at the install's figure and held at the claim; the others go on (Codex r1 #11)", async () => {
+  bj.resetBrowseJobsForTests();
+  bj.setBrowserCapForTests(async (t) => {
+    if (t === "acme") throw new Error("operator state unreadable");
+    return null;
+  });
+  try {
+    const { deps } = fakeDeps();
+    const a = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() });
+    const o = await bj.queueBrowseJob({ tenant: "other", keyId: "k9", input: input() });
+    await bj.drainBrowseJobs(deps);
+    assert.equal((await bj.waitBrowseJob(o.id)).ok, true);
+    assert.equal((await bj.getBrowseJob(a.id))!.state, "queued", "held until its figure reads");
+    bj.setBrowserCapForTests(async () => 1);
+    await bj.drainBrowseJobs(deps);
+    assert.equal((await bj.waitBrowseJob(a.id)).ok, true);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
+test("plan limits, slice 2: a figure that is slow to read still lets the call start, from the last one read (Codex r4)", async () => {
+  bj.resetBrowseJobsForTests();
+  let reads = 0;
+  bj.setBrowserCapForTests(async () => {
+    reads++;
+    await new Promise((r) => setTimeout(r, 3_500));
+    return 1;
+  });
+  try {
+    const { deps } = fakeDeps();
+    const a = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }); // admission waits out the first read: cached
+    assert.equal(reads, 1);
+    await bj.drainBrowseJobs(deps); // the claim's fresh read is late: the figure read at admission holds
+    assert.equal((await bj.waitBrowseJob(a.id)).ok, true);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
+test("plan limits, slice 2: unlimited browsers is none of the account's own, only the shared queue's bound (Codex r2 #3)", async () => {
+  bj.resetBrowseJobsForTests();
+  bj.setBrowserCapForTests(async () => "unlimited");
+  try {
+    for (let i = 0; i < 4; i++) await bj.queueBrowseJob({ tenant: "acme", keyId: `k${i}`, input: input() });
+    assert.equal(await bj.runningBrowseCount("acme"), 0);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
 test("a caller that leaves before the claim: cancelled, no pod made, no call sent", async () => {
   bj.resetBrowseJobsForTests();
   const { deps, seen } = fakeDeps();

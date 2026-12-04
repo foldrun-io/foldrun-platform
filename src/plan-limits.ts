@@ -23,12 +23,16 @@ const billing = async () => (await import("./billing.ts")).billing();
 export type PlanTier = "wallet" | "starter" | "pro" | "max";
 export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max"];
 
-/** Slice 1 (built). Later slices add names here with their settings. */
-export type PlanLimitName = "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish";
+/** Slice 1, then slice 2 (work at once). Later slices add names here with their settings. */
+export type PlanLimitName =
+  | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
+  | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once"
+  | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
- *  shortest gap between two scheduled fires; switch: allowed or not. */
-export type PlanLimitKind = "count" | "minutes" | "switch";
+ *  shortest gap between two scheduled fires; switch: allowed or not;
+ *  amount: how much of something measured (`unit`), more is more (slice 3). */
+export type PlanLimitKind = "count" | "minutes" | "switch" | "amount";
 
 export interface PlanLimitDef {
   name: PlanLimitName;
@@ -37,6 +41,12 @@ export interface PlanLimitDef {
   noun: string;
   /** Whose it is: a person's (accounts they own) or the account's. */
   per: "person" | "account";
+  /** Past it, new work waits for room and nothing is refused (slice 2: a
+   *  run, a cloud koder turn or a cloud browser waits for one of the
+   *  account's own to finish, as a step waits for compute). */
+  waits?: true;
+  /** What an amount is measured in (slice 3: "vCPU", "GiB"). */
+  unit?: "vCPU" | "GiB";
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -48,6 +58,13 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "scheduled_flows", kind: "count", noun: "scheduled flows", per: "account" },
   { name: "schedule_min_minutes", kind: "minutes", noun: "minutes between scheduled runs", per: "account" },
   { name: "a2a_publish", kind: "switch", noun: "flows published over A2A", per: "account" },
+  { name: "runs_at_once", kind: "count", noun: "runs at once", per: "account", waits: true },
+  { name: "koder_sessions_at_once", kind: "count", noun: "cloud koder sessions at once", per: "account", waits: true },
+  { name: "browsers_at_once", kind: "count", noun: "cloud browsers at once", per: "account", waits: true },
+  { name: "compute_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU the account's running steps hold together", per: "account", waits: true },
+  { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the account's running steps hold together", per: "account", waits: true },
+  { name: "sandbox_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU in one sandbox", per: "account" },
+  { name: "sandbox_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory in one sandbox", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
@@ -83,6 +100,10 @@ export interface PlanLimitsAnswer {
   planUrl: string | null;
   /** The operator's hand levers may set the project count (adminPlan.workspaces). */
   projectsOverride?: number | "unlimited" | null;
+  /** The operator's hand levers on the work-at-once limits (adminPlan
+   *  concurrency, codeSessions, browsers): where one is placed it holds the
+   *  account, whatever the plan's figure (slice 2). */
+  overrides?: Partial<Record<PlanLimitName, number | "unlimited">>;
   /** Why limits read off although the switch is on (a figure missing or
    *  malformed in this process's settings): said by the GET route. */
   problem?: string;
@@ -119,6 +140,8 @@ export async function limitsSwitchedOn(tenant: string): Promise<boolean> {
  *  project count over the plan's). */
 export function allowedOf(a: PlanLimitsAnswer, name: PlanLimitName): PlanLimitValue {
   if (name === "projects" && (a.projectsOverride === "unlimited" || (typeof a.projectsOverride === "number" && a.projectsOverride > 0))) return a.projectsOverride;
+  const o = a.overrides?.[name];
+  if (o === "unlimited" || (typeof o === "number" && o > 0)) return o;
   return a.table[a.tier]?.[name] ?? null;
 }
 
@@ -138,6 +161,7 @@ function enough(kind: PlanLimitKind, v: PlanLimitValue, needed: number | undefin
   if (v === null) return false;
   if (kind === "switch") return v === true;
   if (kind === "minutes") return typeof v === "number" && (needed !== undefined ? v <= needed : typeof than !== "number" || v < than);
+  // An amount: more is more, as a count (no "unlimited": a size is a number).
   if (v === "unlimited") return true;
   if (typeof v !== "number") return false;
   return needed !== undefined ? v >= needed : typeof than === "number" && v > than;
@@ -149,6 +173,7 @@ function enough(kind: PlanLimitKind, v: PlanLimitValue, needed: number | undefin
  *  operator's own project count holds the account whatever it buys. */
 export function upgradeFor(a: PlanLimitsAnswer, name: PlanLimitName, needed?: number): PlanUpgrade | null {
   if (name === "projects" && a.projectsOverride !== undefined && a.projectsOverride !== null) return null;
+  if (a.overrides?.[name] !== undefined) return null;
   const kind = PLAN_LIMITS.find((d) => d.name === name)!.kind;
   const rank = (t: PlanTier) => PLAN_TIERS.indexOf(t);
   const mine = a.table[a.tier]?.[name] ?? null;

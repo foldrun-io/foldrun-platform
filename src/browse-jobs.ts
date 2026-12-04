@@ -305,11 +305,85 @@ export class BrowseRefusal extends Error {
   }
 }
 
+/** The plan's cloud browsers at once for an account (FOL-713 step 6, slice
+ *  2; limits.ts accountBrowsers), or null for no figure of the plan's. Read
+ *  through a short cache: a claim asks it for every account in line. */
+type BrowserCap = number | "unlimited" | null;
+const capCache = new Map<string, { at: number; cap: BrowserCap }>();
+const CAP_TTL_MS = 10_000;
+let capReader: ((tenant: string) => Promise<BrowserCap>) | null = null;
+/** Tests: answer the plan's figure without billing. null puts the real reader back. */
+export function setBrowserCapForTests(read: ((tenant: string) => Promise<BrowserCap>) | null): void {
+  capReader = read;
+  capCache.clear();
+  capReading.clear();
+}
+/** The figure, or "unreadable" when the account's plan cannot be read now
+ *  (not cached: asked again next time). */
+const capReading = new Map<string, Promise<BrowserCap | "unreadable">>();
+async function browserCap(tenant: string, now = Date.now(), opts: { fresh?: boolean } = {}): Promise<BrowserCap | "unreadable"> {
+  const hit = capCache.get(tenant);
+  if (!opts.fresh && hit && now - hit.at < CAP_TTL_MS) return hit.cap;
+  // One read of an account's figure at a time: a slow read is shared, never stacked (Codex r4).
+  const reading = capReading.get(tenant);
+  if (reading) return reading;
+  const p = readBrowserCap(tenant, now).finally(() => capReading.delete(tenant));
+  capReading.set(tenant, p);
+  return p;
+}
+async function readBrowserCap(tenant: string, now: number): Promise<BrowserCap | "unreadable"> {
+  // Imported where asked: limits.ts reaches billing, which this file's
+  // tests and the browse service do not load.
+  const read = capReader ?? (await import("./limits.ts")).accountBrowsers;
+  let cap: BrowserCap;
+  try {
+    cap = await read(tenant);
+  } catch (err) {
+    opsError("browse_job.cap_unreadable", err, { tenant }, "warn");
+    return "unreadable";
+  }
+  if (capCache.size > 5_000) capCache.clear();
+  capCache.set(tenant, { at: now, cap });
+  return cap;
+}
+
+/** The most one account's figure may take to read at a claim, and how old
+ *  a figure read before may be when a fresh one is that slow. */
+const CAP_READ_MS = 3_000;
+const CAP_STALE_MS = 60_000;
+/** A promise's answer, or `late` once `ms` has passed. */
+function withinMs<T, L>(p: Promise<T>, ms: number, late: L): Promise<T | L> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<L>((r) => (timer = setTimeout(() => r(late), ms)))]).finally(() => clearTimeout(timer));
+}
+
+/** An account's figure as a claim reads it: fresh, within CAP_READ_MS; a
+ *  read that is slow but lands still counts, so past that the claim takes
+ *  the last figure read for the account (cached when that read lands), and
+ *  only with none at all does the account wait for the next claim (Codex r4). */
+async function claimCap(tenant: string, now: number): Promise<BrowserCap | "unreadable"> {
+  const got = await withinMs(browserCap(tenant, now, { fresh: true }), CAP_READ_MS, "late" as const);
+  if (got !== "late") return got;
+  const last = capCache.get(tenant);
+  return last && Date.now() - last.at < CAP_STALE_MS ? last.cap : "unreadable";
+}
+
+/** How many of an account's jobs may be live (queued, running or sent) at
+ *  once: the install's per-account figure, or with a plan's browsers at
+ *  once, that many running and the install's figure more waiting behind
+ *  them for a browser of the account's own. */
+const accountLiveCap = (cap: BrowserCap) => (cap === null ? LIMITS.liveJobsPerAccount : cap === "unlimited" ? LIMITS.liveJobsTotal : cap + LIMITS.liveJobsPerAccount);
+
 /** Queue one job, inside the per-key and per-account limits. */
 export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string; startMs?: number }, now = Date.now()): Promise<BrowseJob> {
+  // The plan's figure, read before the queue's lock (a plan fact). One that
+  // cannot be read now admits as the install's figure does (Codex r1 #11):
+  // the claim holds the job until the figure reads.
+  const read = await browserCap(o.tenant, now);
+  const liveCap = accountLiveCap(read === "unreadable" ? null : read);
   const job: BrowseJob = { id: o.id ?? newJobId(), tenant: o.tenant, keyId: o.keyId, invocation: o.invocation ?? null, input: o.input, state: "queued", cancelRequested: false, worker: null, podName: null, result: null, error: null, deadline: now + Math.max(0, Math.min(o.startMs ?? LIMITS.startMs, LIMITS.startMs)) + LIMITS.deadlineMs, createdAt: now };
   const tooMany = (account: number, key: number, total: number) =>
-    total >= LIMITS.liveJobsTotal || account >= LIMITS.liveJobsPerAccount || (o.keyId !== null && key >= LIMITS.liveJobsPerKey);
+    total >= LIMITS.liveJobsTotal || account >= liveCap || (o.keyId !== null && key >= LIMITS.liveJobsPerKey);
   const dup = () => new BrowseRefusal("duplicate", "this Idempotency-Key already made a browser call");
   if (!databaseEnabled()) {
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
@@ -503,26 +577,79 @@ const WORKER = `${process.env.HOSTNAME ?? "worker"}-${process.pid}`;
 
 async function claim(now = Date.now()): Promise<BrowseJob | null> {
   if (!databaseEnabled()) {
-    const j = [...mem.values()].filter((x) => x.state === "queued").sort((a, b) => a.createdAt - b.createdAt)[0];
-    if (!j) return null;
-    if (sendBy(j) <= now || j.cancelRequested) {
-      j.state = j.cancelRequested ? "cancelled" : "failed";
-      j.error = "timeout: it waited past its deadline";
-      memWake();
-      return claim(now);
+    for (const j of [...mem.values()].filter((x) => x.state === "queued").sort((a, b) => a.createdAt - b.createdAt)) {
+      if (sendBy(j) <= now || j.cancelRequested) {
+        j.state = j.cancelRequested ? "cancelled" : "failed";
+        j.error = "timeout: it waited past its deadline";
+        memWake();
+        continue;
+      }
+      // The plan's browsers at once: one past it waits in line, inside its start allowance.
+      const cap = await claimCap(j.tenant, now);
+      if (cap === "unreadable") continue;
+      if (typeof cap === "number" && [...mem.values()].filter((x) => x.tenant === j.tenant && (x.state === "running" || x.state === "sent") && x.deadline > now).length >= cap) continue;
+      if (j.state !== "queued") continue;
+      j.state = "running";
+      j.worker = WORKER;
+      return { ...j };
     }
-    j.state = "running";
-    j.worker = WORKER;
-    return { ...j };
+    return null;
   }
-  const r = await ormRequired().execute(sql`
-    UPDATE browse_jobs SET state = 'running', worker = ${WORKER}, started_at = now()
-    WHERE id = (
-      SELECT id FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND ${sendBySql()} > now()
-      ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
-    RETURNING *`);
-  const row = (r.rows as Row[])[0];
-  return row ? fromRow(row) : null;
+  // The oldest queued job whose account has a browser free (the plan's
+  // browsers at once, slice 2). One claim at a time across every worker
+  // (a short transaction-scoped lock), so two claims cannot both take an
+  // account's last browser; the plan's figures are read before it.
+  // Every account in line (queued jobs are few: LIMITS.liveJobsTotal bounds them).
+  const head = await ormRequired().execute(sql`
+    SELECT DISTINCT tenant FROM browse_jobs WHERE state = 'queued' AND NOT cancel_requested AND ${sendBySql()} > now()`);
+  const caps = new Map<string, number>();
+  const seen: string[] = [];
+  // Fresh at the claim (Codex r2 #1): a pod's cached figure from before a
+  // move down never takes a browser the account no longer has. All at once,
+  // each within a short time (Codex r3 #4): one slow account's read never
+  // holds another's call past its start allowance.
+  const tenants = (head.rows as { tenant: string }[]).map((x) => x.tenant);
+  const read = await Promise.all(tenants.map((t) => claimCap(t, now)));
+  tenants.forEach((tenant, i) => {
+    const cap = read[i]!;
+    // An account whose plan cannot be read now waits for the next claim; the
+    // others go on (Codex r1 #11).
+    if (cap === "unreadable") return;
+    seen.push(tenant);
+    if (typeof cap === "number") caps.set(tenant, cap);
+  });
+  if (!seen.length) return null;
+  const capOf = JSON.stringify(Object.fromEntries(caps));
+  // Only accounts whose figure was read: one that joined the line since waits for the next claim.
+  const known = JSON.stringify(seen);
+  return ormRequired().transaction(async (t) => {
+    // Every claim takes it, with figures or none: a worker whose figures say
+    // no cap still must not claim beside one that counts (Codex r1 #7).
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('browse-jobs:claim'))`);
+    const r = await t.execute(sql`
+      UPDATE browse_jobs SET state = 'running', worker = ${WORKER}, started_at = now()
+      WHERE id = (
+        SELECT j.id FROM browse_jobs j WHERE j.state = 'queued' AND NOT j.cancel_requested AND ${sendBySql()} > now()
+          AND ${known}::jsonb ? j.tenant
+          AND ((${capOf}::jsonb ->> j.tenant) IS NULL OR (
+            SELECT count(*) FROM browse_jobs b WHERE b.tenant = j.tenant AND b.state IN ('running', 'sent') AND b.deadline > now()
+          ) < (${capOf}::jsonb ->> j.tenant)::int)
+        ORDER BY j.created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+      RETURNING *`);
+    const row = (r.rows as Row[])[0];
+    return row ? fromRow(row) : null;
+  });
+}
+
+/** Tests: one claim, as a worker makes it (two at once race for a slot). */
+export const claimBrowseJobForTests = (now?: number): Promise<BrowseJob | null> => claim(now);
+
+/** How many of an account's cloud browsers are running now (the plan
+ *  limits' "in use"). */
+export async function runningBrowseCount(tenant: string, now = Date.now()): Promise<number> {
+  if (!databaseEnabled()) return [...mem.values()].filter((j) => j.tenant === tenant && (j.state === "running" || j.state === "sent") && j.deadline > now).length;
+  const r = await ormRequired().execute(sql`SELECT count(*)::int AS n FROM browse_jobs WHERE tenant = ${tenant} AND state IN ('running', 'sent') AND deadline > now()`);
+  return (r.rows as { n: number }[])[0]?.n ?? 0;
 }
 
 /** running → sent, only for the job still ours, not cancelled, in time:

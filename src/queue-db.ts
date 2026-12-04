@@ -442,6 +442,33 @@ export async function claimedCountDb(tenant: string, exceptRunId: string): Promi
   return Number(r.c);
 }
 
+/** The account's claimed jobs other than one run's: which runs they drive
+ *  (FOL-713 step 6, slice 2: the cloud koder turns among them). */
+export async function claimedRunsDb(tenant: string, exceptRunId: string): Promise<{ runId: string; workspace: string }[]> {
+  const q = orm();
+  if (!q) return [];
+  return q
+    .select({ runId: queue.runId, workspace: queue.workspace })
+    .from(queue)
+    .where(and(eq(queue.tenant, tenant), isNotNull(queue.claimedAt), sql`${queue.runId} <> ${exceptRunId}`));
+}
+
+/** The accounts with jobs waiting for a claim, and the run caps their rows
+ *  carry (FOL-713 step 6, slice 2: refreshed when a plan changes). */
+export async function waitingCapsDb(): Promise<{ tenant: string; cap: number | null }[]> {
+  const q = orm();
+  if (!q) return [];
+  return q.selectDistinct({ tenant: queue.tenant, cap: queue.accountCap }).from(queue).where(isNull(queue.claimedAt));
+}
+
+/** Give an account's waiting rows the run cap its plan says now. */
+export async function setWaitingCapDb(tenant: string, cap: number | null): Promise<number> {
+  const q = orm();
+  if (!q) return 0;
+  const r = await q.execute(sql`UPDATE queue SET account_cap = ${cap} WHERE tenant = ${tenant} AND claimed_at IS NULL AND account_cap IS DISTINCT FROM ${cap}::int`);
+  return r.rowCount ?? 0;
+}
+
 /** The account's jobs, claimed or not — an upper bound on its runs waiting
  *  for their turn (limits.ts assertWaitingRoom), one indexed count. */
 export async function jobCountDb(tenant: string): Promise<number> {

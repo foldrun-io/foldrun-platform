@@ -68,7 +68,7 @@ import { billingMetrics } from "./billing-metrics.ts";
 import { egressUrl, renewEgressLeases, startEgressProxy } from "./egress-proxy.ts";
 import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
-import { accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, priorityWeight } from "./limits.ts";
+import { accountCodeSessions, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
 import { bindReservation, bindReservationOn, dropReservation, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
 import { dispatchRefusal, type BillingRefusal } from "./entitlement.ts";
@@ -85,6 +85,9 @@ import {
   topOf,
   type AccountQueueTop,
   claimedCountDb,
+  claimedRunsDb,
+  setWaitingCapDb,
+  waitingCapsDb,
   jobCountDb,
   queuedRunIdsDb,
   touchClaimDb,
@@ -174,6 +177,35 @@ async function countRunning(tenant: string, exceptRunId: string): Promise<number
     for (const r of listRunSummaries(tenant, ws.name)) if (r.status === "running" && r.id !== exceptRunId) n += 1;
   }
   return n;
+}
+
+/** The account's cloud koder turns that hold a slot now, other than one
+ *  run (FOL-713 step 6, slice 2): claimed jobs on Postgres, as countRunning
+ *  counts them; running records without a database. */
+export async function countRunningCodeTurns(tenant: string, exceptRunId: string): Promise<number> {
+  let n = 0;
+  if (databaseEnabled()) {
+    for (const j of await claimedRunsDb(tenant, exceptRunId)) {
+      const r = readRun(tenant, j.workspace, j.runId);
+      if (r && isCodeTurn(r)) n += 1;
+    }
+    return n;
+  }
+  for (const ws of listWorkspaces(tenant)) {
+    for (const s of listRunSummaries(tenant, ws.name)) {
+      if (s.status !== "running" || s.id === exceptRunId) continue;
+      const r = readRun(tenant, ws.name, s.id);
+      if (r && isCodeTurn(r)) n += 1;
+    }
+  }
+  return n;
+}
+
+/** What the account runs now, as the work-at-once limits count it (the
+ *  plan limits' "in use"): its runs holding a slot, and the cloud koder
+ *  turns among them. */
+export async function runningWorkCounts(tenant: string): Promise<{ runs: number; codeTurns: number }> {
+  return { runs: await countRunning(tenant, ""), codeTurns: await countRunningCodeTurns(tenant, "") };
 }
 
 /** How much of the balance is held against runs admitted and not settled:
@@ -1804,6 +1836,44 @@ async function accountCapFor(tenant: string): Promise<number | null> {
   return null;
 }
 
+/** How often the worker gives waiting jobs the run cap their account's plan
+ *  says now (FOL-713 step 6, slice 2): a job carries the cap it was lined up
+ *  with, and the claim's SQL steps over it at that cap, so without this a
+ *  plan bought while runs wait would not let them start until one ended. */
+const CAP_REFRESH_MS = 30_000;
+let capsRefreshedAt = 0;
+let capsRefreshing = false;
+export async function refreshWaitingCaps(now = Date.now()): Promise<number> {
+  // One pass at a time, and the next one a full interval after this one ends (Codex r2 #5).
+  if (!databaseEnabled() || capsRefreshing || now - capsRefreshedAt < CAP_REFRESH_MS) return 0;
+  capsRefreshing = true;
+  try {
+    return await refreshPass();
+  } finally {
+    capsRefreshing = false;
+    capsRefreshedAt = Date.now();
+  }
+}
+async function refreshPass(): Promise<number> {
+  let changed = 0;
+  const seen = new Map<string, (number | null)[]>();
+  for (const r of await waitingCapsDb()) seen.set(r.tenant, [...(seen.get(r.tenant) ?? []), r.cap]);
+  for (const [tenant, caps] of seen) {
+    try {
+      const cap = await accountCapFor(tenant);
+      if (caps.some((c) => c !== cap)) changed += await setWaitingCapDb(tenant, cap);
+    } catch (err) {
+      // One account's plan that cannot be read leaves its rows as they are.
+      opsError("worker.cap_refresh_failed", err, { tenant });
+    }
+  }
+  return changed;
+}
+/** Tests: the next refresh runs at once. */
+export function resetCapRefreshForTests(): void {
+  capsRefreshedAt = 0;
+}
+
 const POLL_MS = 1000;
 /** How often the worker tries shared-agent turns that wait with nothing to start them (kickWaitingShared). */
 const SHARED_KICK_MS = Number(process.env.FOLDRUN_SHARED_KICK_MS) || 30_000;
@@ -2194,6 +2264,7 @@ export function startWorker() {
     // same data, or a second worker from a misapplied manifest, idles here
     // instead of double-driving runs.
     if (!(await holdsWorkerLease())) return;
+    void refreshWaitingCaps().catch((err) => opsError("worker.cap_refresh_failed", err));
     while (inFlight < concurrency()) {
       // In-process only: who may write an agent can change after boot without
       // a guarded write (in-process-trust.ts). Asked fresh before each claim;
@@ -2318,6 +2389,26 @@ export function startWorker() {
             // leaked inFlight downward, quietly raising real concurrency.
             await handBack(claim.job);
             return;
+          }
+          // Cloud koder turns at once (FOL-713 step 6, slice 2): the plan's
+          // figure, beside runs at once. A turn past it waits for one of the
+          // account's own to end, never fails. Two claimed at the last slot
+          // both see each other and both go back, each after its own short
+          // wait, so one of them takes the slot next time.
+          if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking && isCodeTurn(run)) {
+            // A count or a plan that cannot be read now: the turn goes back to
+            // wait a little, never dropped from the queue (Codex r2 #2).
+            const full = await (async () => {
+              const codeCap = await accountCodeSessions(tenant);
+              return codeCap !== null && (await countRunningCodeTurns(tenant, runId)) >= codeCap;
+            })().catch((err) => {
+              opsError("worker.code_turn_cap_unreadable", err, { tenant, runId }, "warn");
+              return true;
+            });
+            if (full) {
+              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 2_000 + Math.floor(Math.random() * 4_000)).toISOString() });
+              return;
+            }
           }
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
