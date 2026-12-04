@@ -598,7 +598,10 @@ async function notStartedForBilling(tenant: string, workspace: string, run: RunR
   // The worker refusing its own dispatch holds the run's claim; recovery
   // holds none. A run another worker may own is left alone; an expired
   // admission is never let go by run id alone (potOnly).
-  const money = await abortReservation(tenant, run.reservationId ?? null, run.id, workspace, { claim: opts.claim, potOnly: opts.expired, ifExpired: opts.expired }).catch(() => null);
+  // A wallet hold (not the pot's) is let go only after the record says the
+  // run failed: a write that fails leaves the hold with the run it may still
+  // start (Codex on B3b-4c r8).
+  const money = await abortReservation(tenant, run.reservationId ?? null, run.id, workspace, { claim: opts.claim, potOnly: true, ifExpired: opts.expired }).catch(() => null);
   if (money === null || money === "ran" || money === "bound") return false;
   // The first step that has not run carries why (a run started from a later
   // step keeps the steps before it as they are).
@@ -610,6 +613,7 @@ async function notStartedForBilling(tenant: string, workspace: string, run: RunR
     steps: run.steps.map((st, i) => (i === (at < 0 ? 0 : at) ? { ...st, status: "failed" as const, result: text } : st)),
   };
   if (!(await writeRunIfUnchanged(tenant, workspace, failed, stamp))) return false;
+  if (money === "kept" && !opts.expired) await releaseReservation(tenant, run.id).catch(() => {});
   opsLog("warn", "queue.not_started_billing", { tenant, workspace, runId: run.id, code: why.code });
   return true;
 }
