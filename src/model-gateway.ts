@@ -1143,7 +1143,11 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (sub) return sub;
   // Money on the plan pot (FOL-713 B3c): an estimate costs nothing, and the
   // call itself is funded on the pot when it is made.
-  if (await deps.meterPot(tenant)) return null;
+  try {
+    if (await deps.meterPot(tenant)) return null;
+  } catch {
+    return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
+  }
   if (ent.kind === "active" && ent.source === "subscription") {
     // A subscriber: the plan's provider with room, or extra usage on. A
     // legacy plan honoured to its paid-through date pays as it always did.
@@ -1407,7 +1411,14 @@ export async function admitCall(
   // Its money on the plan pot (decided now, kept on its row): funded by the
   // pot's one rule in the row's own transaction, never the allowance, the
   // extra-usage gate or a run's finishing grace below.
-  const pot = potHeld ? null : await deps.meterPot(who.tenant);
+  let pot: Awaited<ReturnType<typeof deps.meterPot>> = null;
+  try {
+    pot = potHeld ? null : await deps.meterPot(who.tenant);
+  } catch {
+    // Whether the money is the pot's, or what it needs, could not be read:
+    // a wait, never a guess either way.
+    return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+  }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and
   // an exempt account, pay as they always did.
