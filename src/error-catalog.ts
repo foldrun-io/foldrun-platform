@@ -54,6 +54,7 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   pay_as_you_go_off: { fix: "Turn pay as you go on, or choose a plan", command: "foldrun billing pay-as-you-go on", command_kind: "repair", docs: DOCS },
   login_share: { fix: "Wait for the plan's window to reset, or upgrade", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   payment_required: { fix: "Check your plan and wallet", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
+  plan_limit: { fix: "Move up to a larger plan, or remove one you no longer use", command: "foldrun account limits", command_kind: "diagnose", docs: DOCS },
   // How fast
   rate_limited: { fix: "Slow down and retry after the Retry-After seconds", docs: DOCS },
   too_many_open: { fix: "Wait for a call to finish, then retry", docs: DOCS },

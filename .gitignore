@@ -50,11 +50,13 @@ data/
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
+/src/plan-limits-hosted.ts
 /src/settings-login-pool.ts
 /src/extra-usage.ts
 /src/codex-logins.ts
 /src/plan-renewal-card.ts
 /src/hold-funding.ts
+/src/run-funding.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
 /tests/admin-billing.test.ts
@@ -81,11 +83,13 @@ data/
 /tests/payer-billing.test.ts
 /tests/settings-admin.test.ts
 /tests/hold-funding.test.ts
+/tests/run-funding.test.ts
 /tests/partner-topups.test.ts
 /tests/login-pool.test.ts
 /tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
 /tests/plan-allowance.test.ts
+/tests/plan-limits-hosted.test.ts
 /.foldrun-admin-laid
 
 # SBOMs the security gate writes (.githooks/security.sh); CI keeps them as artifacts
