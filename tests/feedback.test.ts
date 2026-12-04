@@ -156,11 +156,18 @@ test("a file kept from before a database is scrubbed on delete too; a damaged fi
   fs.writeFileSync(f, JSON.stringify([left, other]));
   await fb.deleteTenantFeedback(T);
   assert.deepEqual((JSON.parse(fs.readFileSync(f, "utf8")) as { id: string }[]).map((r) => r.id), ["fb_other"]);
+  const isDamaged = (e: unknown) => e instanceof Error && !(e instanceof SyntaxError) && e.message === "the feedback file is damaged" && (e as { status?: number }).status === 500;
   if (!url) {
     fs.writeFileSync(f, "{not json");
-    await assert.rejects(fb.listFeedback({}), (e: unknown) => e instanceof Error && !(e instanceof SyntaxError) && e.message === "the feedback file is damaged");
+    await assert.rejects(fb.listFeedback({}), isDamaged);
     fs.writeFileSync(f, "{}");
-    await assert.rejects(fb.getFeedback("x"), (e: unknown) => e instanceof Error && e.message === "the feedback file is damaged");
+    await assert.rejects(fb.getFeedback("x"), isDamaged);
+  } else {
+    // A damaged leftover file does not stop the table's rows from going.
+    await fb.addFeedback({ tenant: T, userId: null, person: null, actor: "key:k" }, feedbackInput({ kind: "bug", text: "row", client }));
+    fs.writeFileSync(f, "{not json");
+    await assert.rejects(fb.deleteTenantFeedback(T), isDamaged);
+    assert.equal((await fb.listFeedback({ tenant: T })).rows.length, 0);
   }
   fs.rmSync(f);
 });

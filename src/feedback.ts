@@ -149,6 +149,8 @@ export function feedbackInput(raw: unknown): FeedbackInput {
 // ------------------------------------------------------------------ storage
 
 const file = () => path.join(dataRoot(), ".feedback.json");
+/** The file cannot be read as reports: a 500 (it carries its status, so no route reads it as the caller's 400). */
+const damaged = () => Object.assign(new Error("the feedback file is damaged"), { status: 500 });
 
 /** Every report, as the file holds them. A file that is not a list is an error, never "no reports". */
 function readAll(): FeedbackRecord[] {
@@ -165,9 +167,9 @@ function readAll(): FeedbackRecord[] {
   try {
     all = JSON.parse(raw);
   } catch {
-    throw new Error("the feedback file is damaged");
+    throw damaged();
   }
-  if (!Array.isArray(all)) throw new Error("the feedback file is damaged");
+  if (!Array.isArray(all)) throw damaged();
   return all as FeedbackRecord[];
 }
 
@@ -218,6 +220,9 @@ const fromRow = (r: Row): FeedbackRecord => ({
   receivedAt: iso(r.created_at),
 });
 
+/** The file keeps reports in the order they arrived: newest first is that order reversed, then by time (stable). */
+const newestFirst = (all: FeedbackRecord[]) => all.reverse().sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+
 const own = (r: FeedbackRecord): OwnFeedback => ({ id: r.id, kind: r.kind, text: r.text, client: r.client, status: r.status, receivedAt: r.receivedAt });
 
 const clampLimit = (n: number | undefined, dflt: number) => Math.max(1, Math.min(FEEDBACK_LIMITS.list, Number.isInteger(n) ? (n as number) : dflt));
@@ -230,7 +235,10 @@ export interface FeedbackSender {
   actor: string;
 }
 
-export async function addFeedback(from: FeedbackSender, input: FeedbackInput, now = new Date()): Promise<FeedbackRecord> {
+/** A report taken now (or at `at`, for a test). With a database its time is the database's own clock to the
+ *  microsecond, so two reports in one millisecond keep the order they arrived in. */
+export async function addFeedback(from: FeedbackSender, input: FeedbackInput, at?: Date): Promise<FeedbackRecord> {
+  const now = at ?? new Date();
   const rec: FeedbackRecord = {
     id: `fb_${crypto.randomBytes(12).toString("hex")}`,
     tenant: from.tenant,
@@ -247,11 +255,13 @@ export async function addFeedback(from: FeedbackSender, input: FeedbackInput, no
     await change((all) => all.push(rec));
     return rec;
   }
-  await ormRequired().execute(sql`
+  const r = await ormRequired().execute(sql`
     INSERT INTO feedback (id, tenant, user_id, person, actor, kind, text, client, context, request_id, status, created_at)
     VALUES (${rec.id}, ${rec.tenant}, ${rec.userId}, ${rec.person}, ${rec.actor}, ${rec.kind}, ${rec.text},
-      ${JSON.stringify(rec.client)}::jsonb, ${rec.context === null ? null : JSON.stringify(rec.context)}::jsonb, ${rec.requestId}, 'new', ${now})`);
-  return rec;
+      ${JSON.stringify(rec.client)}::jsonb, ${rec.context === null ? null : JSON.stringify(rec.context)}::jsonb, ${rec.requestId}, 'new',
+      ${at ? sql`${at}` : sql`clock_timestamp()`})
+    RETURNING created_at`);
+  return { ...rec, receivedAt: iso((r.rows[0] as { created_at: Date | string }).created_at) };
 }
 
 /**
@@ -261,9 +271,8 @@ export async function addFeedback(from: FeedbackSender, input: FeedbackInput, no
 export async function listOwnFeedback(who: { tenant: string; actor: string }, limit?: number): Promise<OwnFeedback[]> {
   const n = clampLimit(limit, 20);
   if (!databaseEnabled()) {
-    return readAll()
+    return newestFirst(readAll())
       .filter((r) => r.tenant === who.tenant && r.actor === who.actor)
-      .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id))
       .slice(0, n)
       .map(own);
   }
@@ -286,7 +295,7 @@ export async function listFeedback(q: FeedbackQuery = {}): Promise<{ rows: Omit<
   const n = clampLimit(q.limit, 50);
   const strip = ({ context: _c, ...rest }: FeedbackRecord) => rest;
   if (!databaseEnabled()) {
-    let all = readAll().sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id));
+    let all = newestFirst(readAll());
     if (q.before) {
       const at = all.findIndex((r) => r.id === q.before);
       all = at === -1 ? [] : all.slice(at + 1);
@@ -338,17 +347,24 @@ export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: 
 /** An account was deleted: what its people sent goes with it — from the table, and from a file an install kept before
  *  it had a database, so a report never outlives its account in either place. */
 export async function deleteTenantFeedback(tenant: string): Promise<number> {
+  // Each place is cleaned whatever the other did; a failure is thrown once both have been tried.
   let removed = 0;
+  let failed: unknown = null;
   if (fs.existsSync(file())) {
-    removed += await change((all) => {
-      const before = all.length;
-      for (let i = all.length - 1; i >= 0; i--) if (all[i].tenant === tenant) all.splice(i, 1);
-      return before - all.length;
-    });
+    try {
+      removed += await change((all) => {
+        const before = all.length;
+        for (let i = all.length - 1; i >= 0; i--) if (all[i].tenant === tenant) all.splice(i, 1);
+        return before - all.length;
+      });
+    } catch (err) {
+      failed = err;
+    }
   }
   if (databaseEnabled()) {
     const r = await ormRequired().execute(sql`DELETE FROM feedback WHERE tenant = ${tenant}`);
     removed += r.rowCount ?? 0;
   }
+  if (failed) throw failed;
   return removed;
 }
