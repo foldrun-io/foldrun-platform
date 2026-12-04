@@ -609,7 +609,7 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
         `The account's webhook subscription ${subId}${sub?.description ? ` ("${sub.description}")` : ""} to ${originOf(sub?.url ?? "")} has been switched off: ${e.disabledReason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
         `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
-        `(Settings → API keys → Webhook subscriptions, or \`foldrun webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
+        `(Webhooks (Out), or \`foldrun webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
         `Changing its URL starts it fresh.\n` +
         (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=api#webhook-subscriptions\n` : ""),
     });

@@ -186,8 +186,8 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     capUsd: cap,
     reason:
       cap > 0
-        ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} from bought credits; each call is held at the most it could cost) — the plan pays while it has room; raise the key's wallet budget (dashboard: Settings → API keys) or wait for the plan's reset`
-        : "this key is paid by the plan only, and the plan does not cover this call now — it resets on its own; to let bought credits pay, give the key a wallet budget (dashboard: Settings → API keys)",
+        ? `this key's wallet budget has no room for this call (${usdText(spent)} of ${usdText(cap)} from bought credits; each call is held at the most it could cost) — the plan pays while it has room; raise the key's wallet budget (dashboard: the API keys page) or wait for the plan's reset`
+        : "this key is paid by the plan only, and the plan does not cover this call now — it resets on its own; to let bought credits pay, give the key a wallet budget (dashboard: the API keys page)",
   });
   // 0: the plan alone pays — a call it does not cover is refused whatever
   // it would cost, even a hold that rounds to nothing (Codex).

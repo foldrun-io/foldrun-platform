@@ -324,8 +324,8 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
   // are refused here, not honoured — each keeps exactly its old reach.
   const grant = modelGrantOf(record);
   if (!grant) {
-    if (record.purpose === undefined && !record.scope) return { status: 403, message: "this API key has no model access — make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`) or mint a gateway key on Settings → API keys", reason: "no_model_grant", tenant: record.tenant, keyId: record.id };
-    return { status: 403, message: "this is not a gateway key — mint one on Settings → API keys (or `foldrun keys create --gateway`)", reason: "not_gateway_key", tenant: record.tenant, keyId: record.id };
+    if (record.purpose === undefined && !record.scope) return { status: 403, message: "this API key has no model access — make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`) or mint a gateway key on the API keys page", reason: "no_model_grant", tenant: record.tenant, keyId: record.id };
+    return { status: 403, message: "this is not a gateway key — mint one on the API keys page (or `foldrun keys create --gateway`)", reason: "not_gateway_key", tenant: record.tenant, keyId: record.id };
   }
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
@@ -344,7 +344,7 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer | "too-large"
 }
 
 /** What a gateway key has spent, as charged: its finished calls, never an
- *  open call's hold (FOL-588), as Settings → API keys shows. Its limits are
+ *  open call's hold (FOL-588), as the API keys page shows. Its limits are
  *  checked in reserveCall, which counts holds too. */
 export interface GatewayUsage {
   metered: boolean;
