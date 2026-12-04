@@ -316,12 +316,22 @@ let capReader: ((tenant: string) => Promise<BrowserCap>) | null = null;
 export function setBrowserCapForTests(read: ((tenant: string) => Promise<BrowserCap>) | null): void {
   capReader = read;
   capCache.clear();
+  capReading.clear();
 }
 /** The figure, or "unreadable" when the account's plan cannot be read now
  *  (not cached: asked again next time). */
+const capReading = new Map<string, Promise<BrowserCap | "unreadable">>();
 async function browserCap(tenant: string, now = Date.now(), opts: { fresh?: boolean } = {}): Promise<BrowserCap | "unreadable"> {
   const hit = capCache.get(tenant);
   if (!opts.fresh && hit && now - hit.at < CAP_TTL_MS) return hit.cap;
+  // One read of an account's figure at a time: a slow read is shared, never stacked (Codex r4).
+  const reading = capReading.get(tenant);
+  if (reading) return reading;
+  const p = readBrowserCap(tenant, now).finally(() => capReading.delete(tenant));
+  capReading.set(tenant, p);
+  return p;
+}
+async function readBrowserCap(tenant: string, now: number): Promise<BrowserCap | "unreadable"> {
   // Imported where asked: limits.ts reaches billing, which this file's
   // tests and the browse service do not load.
   const read = capReader ?? (await import("./limits.ts")).accountBrowsers;
@@ -337,12 +347,25 @@ async function browserCap(tenant: string, now = Date.now(), opts: { fresh?: bool
   return cap;
 }
 
-/** The most one account's figure may take to read at a claim. */
+/** The most one account's figure may take to read at a claim, and how old
+ *  a figure read before may be when a fresh one is that slow. */
 const CAP_READ_MS = 3_000;
+const CAP_STALE_MS = 60_000;
 /** A promise's answer, or `late` once `ms` has passed. */
 function withinMs<T, L>(p: Promise<T>, ms: number, late: L): Promise<T | L> {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([p, new Promise<L>((r) => (timer = setTimeout(() => r(late), ms)))]).finally(() => clearTimeout(timer));
+}
+
+/** An account's figure as a claim reads it: fresh, within CAP_READ_MS; a
+ *  read that is slow but lands still counts, so past that the claim takes
+ *  the last figure read for the account (cached when that read lands), and
+ *  only with none at all does the account wait for the next claim (Codex r4). */
+async function claimCap(tenant: string, now: number): Promise<BrowserCap | "unreadable"> {
+  const got = await withinMs(browserCap(tenant, now, { fresh: true }), CAP_READ_MS, "late" as const);
+  if (got !== "late") return got;
+  const last = capCache.get(tenant);
+  return last && Date.now() - last.at < CAP_STALE_MS ? last.cap : "unreadable";
 }
 
 /** How many of an account's jobs may be live (queued, running or sent) at
@@ -562,7 +585,7 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
         continue;
       }
       // The plan's browsers at once: one past it waits in line, inside its start allowance.
-      const cap = await browserCap(j.tenant, now, { fresh: true });
+      const cap = await claimCap(j.tenant, now);
       if (cap === "unreadable") continue;
       if (typeof cap === "number" && [...mem.values()].filter((x) => x.tenant === j.tenant && (x.state === "running" || x.state === "sent") && x.deadline > now).length >= cap) continue;
       if (j.state !== "queued") continue;
@@ -586,7 +609,7 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
   // each within a short time (Codex r3 #4): one slow account's read never
   // holds another's call past its start allowance.
   const tenants = (head.rows as { tenant: string }[]).map((x) => x.tenant);
-  const read = await Promise.all(tenants.map((t) => withinMs(browserCap(t, now, { fresh: true }), CAP_READ_MS, "unreadable" as const)));
+  const read = await Promise.all(tenants.map((t) => claimCap(t, now)));
   tenants.forEach((tenant, i) => {
     const cap = read[i]!;
     // An account whose plan cannot be read now waits for the next claim; the

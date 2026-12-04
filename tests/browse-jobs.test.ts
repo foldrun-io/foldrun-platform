@@ -198,6 +198,25 @@ test("plan limits, slice 2: an account whose plan cannot be read is let in at th
   }
 });
 
+test("plan limits, slice 2: a figure that is slow to read still lets the call start, from the last one read (Codex r4)", async () => {
+  bj.resetBrowseJobsForTests();
+  let reads = 0;
+  bj.setBrowserCapForTests(async () => {
+    reads++;
+    await new Promise((r) => setTimeout(r, 3_500));
+    return 1;
+  });
+  try {
+    const { deps } = fakeDeps();
+    const a = await bj.queueBrowseJob({ tenant: "acme", keyId: "k1", input: input() }); // admission waits out the first read: cached
+    assert.equal(reads, 1);
+    await bj.drainBrowseJobs(deps); // the claim's fresh read is late: the figure read at admission holds
+    assert.equal((await bj.waitBrowseJob(a.id)).ok, true);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
 test("plan limits, slice 2: unlimited browsers is none of the account's own, only the shared queue's bound (Codex r2 #3)", async () => {
   bj.resetBrowseJobsForTests();
   bj.setBrowserCapForTests(async () => "unlimited");
