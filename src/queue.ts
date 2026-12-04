@@ -581,27 +581,7 @@ export async function enqueueFlowRun(
   try {
     await enqueue({ tenant, workspace, runId: run.id, modelOverride, tags, ...(opts.notBefore ? { notBefore: opts.notBefore } : {}) }, { first: true });
   } catch (err) {
-    // Did it land? A commit whose answer was lost is queued all the same: the
-    // run goes ahead, never undone under a worker that has it (Codex r9). A
-    // question that cannot be answered leaves the record as it is (the boot
-    // reconciler lines it up) and fails the start.
-    let landed: boolean;
-    try {
-      landed = databaseEnabled() ? await jobExistsDb(run.id) : fileJobExists(run.id);
-    } catch {
-      throw leftRun(err, run.id);
-    }
-    // No job is not enough: a worker that took the job and finished (or
-    // parked) the run has let its row go too. Only a run no worker has
-    // touched — still queued, no step begun — is taken back (Codex r10).
-    if (!landed && untouched(readRun(tenant, workspace, run.id))) {
-      // Not queued: the record is taken back with its money, as a lost input
-      // or snapshot does above. A queued run with no job was lined up only by
-      // a worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
-      await undoAdmitted(tenant, workspace, run.id);
-      throw err;
-    }
-    if (!landed) throw leftRun(err, run.id);
+    await enqueueFailed(tenant, workspace, run.id, err);
   }
   // `throttle:` measures from the last run of this flow however it started.
   // A person's run resets the window too: the window is about how often the
@@ -609,6 +589,35 @@ export async function enqueueFlowRun(
   // and a lost note only lets the next trigger come sooner.
   await noteRunStarted(tenant, workspace, flowName).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
   return run;
+}
+
+/**
+ * A start's job write failed. Did it land? A commit whose answer was lost is
+ * queued all the same: the run goes ahead, never undone under a worker that
+ * has it (Codex r9) — returns. A question that cannot be answered leaves the
+ * record as it is (the boot reconciler lines it up) and fails the start,
+ * saying which run it left. No job and a run no worker has touched: taken
+ * back, and the start fails.
+ */
+async function enqueueFailed(tenant: string, workspace: string, runId: string, err: unknown): Promise<void> {
+  let landed: boolean;
+  try {
+    landed = databaseEnabled() ? await jobExistsDb(runId) : fileJobExists(runId);
+  } catch {
+    throw leftRun(err, runId);
+  }
+  if (landed) return;
+  // No job is not enough: a worker that took the job and finished (or
+  // parked) the run has let its row go too. Only a run no worker has
+  // touched — still queued, no step begun — is taken back (Codex r10).
+  if (untouched(readRun(tenant, workspace, runId))) {
+    // Not queued: the record is taken back with its money, as a lost input
+    // or snapshot does. A queued run with no job was lined up only by a
+    // worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
+    await undoAdmitted(tenant, workspace, runId);
+    throw err;
+  }
+  throw leftRun(err, runId);
 }
 
 /**
@@ -1040,7 +1049,13 @@ export async function startFlowFromStep(
     writeRun(tenant, workspace, r);
     return r;
   }, opts.customer, opts.payer ?? null);
-  await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  try {
+    await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  } catch (err) {
+    // As a start from the first step does (FOL-729, Codex r1): it left a
+    // queued record with no job and a key handed back.
+    await enqueueFailed(tenant, workspace, run.id, err);
+  }
   return run;
 }
 
