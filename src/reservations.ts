@@ -207,7 +207,7 @@ export async function reserveAdmission(
         const wsHeld = await heldDb(tenant, workspace, t);
         checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
-      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (funded !== false ? funded.fundedUsd : expected).toString(), payer });
+      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (funded !== false ? Math.max(funded.fundedUsd, expected) : expected).toString(), payer });
     });
     // Known as the pot's only once committed (a refusal after the funding
     // rolled it back).
