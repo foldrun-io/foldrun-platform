@@ -207,6 +207,10 @@ export interface OperatorPlan {
   /** The plan's browsers at once is "unlimited": none of the account's
    *  own; the shared queue's bound still holds. */
   browsersUnlimited?: true;
+  /** Minutes one run may be active (FOL-713 step 6, slice 4). Shown only:
+   *  a run's own limit is read from the plan limits when it is first
+   *  driven (plan-limits.ts planRunLength), never from here. */
+  runMinutes?: number;
   workspaces?: number;
   /** Runs that may wait for their turn at once; a start past it is refused
    *  (limits.ts waitingRunsCap). Set per plan. */

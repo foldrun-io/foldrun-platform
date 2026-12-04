@@ -53,14 +53,17 @@ test("no code: the status picks a default entry; a code the catalog lacks keeps 
 });
 
 test("every command in the catalog is one the CLI has, written as a fixed template", () => {
-  const cli = path.join(import.meta.dirname, "../../foldrun-cli/docs/cli.md");
-  const known = fs2.existsSync(cli) ? fs2.readFileSync(cli, "utf8") : null;
+  // The CLI's bundled docs, every page: koder's commands moved from cli.md to koder.md (docs #126).
+  const dir = path.join(import.meta.dirname, "../../foldrun-cli/docs");
+  const known = fs2.existsSync(path.join(dir, "cli.md"))
+    ? fs2.readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => fs2.readFileSync(path.join(dir, f), "utf8")).join("\n")
+    : null;
   for (const [code, e] of Object.entries(cat.ERROR_CATALOG)) {
     assert.ok(e.fix.length > 5 && !/\.$/.test(e.fix), `${code}: a short fix, no full stop`);
     if (!e.command) continue;
     assert.match(e.command, /^foldrun( [a-z][a-z-]*){1,3}$/, `${code}: a plain command, no placeholders or shell`);
     assert.ok(e.command_kind === "diagnose" || e.command_kind === "repair", `${code}: says what the command does`);
-    if (known) assert.ok(known.includes(e.command) || known.includes(`\`${e.command.split(" ").slice(0, 3).join(" ")}`), `${code}: ${e.command} is in foldrun-cli docs/cli.md`);
+    if (known) assert.ok(known.includes(e.command) || known.includes(`\`${e.command.split(" ").slice(0, 3).join(" ")}`), `${code}: ${e.command} is in foldrun-cli's docs`);
   }
 });
 

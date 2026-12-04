@@ -14,10 +14,10 @@ import type { ScheduleState } from "../src/flow-state.ts";
 import type { FlowInfo } from "../../foldrun-core/src/store.ts";
 
 const LOCKED: Record<PlanTier, Record<PlanLimitName, PlanLimitValue>> = {
-  wallet: { teams_owned: 1, members: 1, projects: 1, api_keys: 2, scheduled_flows: 2, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 1, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4 },
-  starter: { teams_owned: 1, members: 1, projects: 3, api_keys: 5, scheduled_flows: 5, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 2, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4 },
-  pro: { teams_owned: 3, members: 5, projects: 10, api_keys: 20, scheduled_flows: 50, schedule_min_minutes: 5, a2a_publish: true, runs_at_once: 5, koder_sessions_at_once: 3, browsers_at_once: 3, compute_vcpu: 8, compute_memory_gib: 16, sandbox_vcpu: 4, sandbox_memory_gib: 8 },
-  max: { teams_owned: 10, members: 20, projects: 50, api_keys: 100, scheduled_flows: 500, schedule_min_minutes: 1, a2a_publish: true, runs_at_once: 20, koder_sessions_at_once: 10, browsers_at_once: 10, compute_vcpu: 32, compute_memory_gib: 64, sandbox_vcpu: 8, sandbox_memory_gib: 32 },
+  wallet: { teams_owned: 1, members: 1, projects: 1, api_keys: 2, scheduled_flows: 2, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 1, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4, run_minutes: 30, fast_lane: false, api_rate: 1, storage_gb: 0 },
+  starter: { teams_owned: 1, members: 1, projects: 3, api_keys: 5, scheduled_flows: 5, schedule_min_minutes: 60, a2a_publish: false, runs_at_once: 2, koder_sessions_at_once: 1, browsers_at_once: 1, compute_vcpu: 2, compute_memory_gib: 4, sandbox_vcpu: 2, sandbox_memory_gib: 4, run_minutes: 30, fast_lane: false, api_rate: 1, storage_gb: 2 },
+  pro: { teams_owned: 3, members: 5, projects: 10, api_keys: 20, scheduled_flows: 50, schedule_min_minutes: 5, a2a_publish: true, runs_at_once: 5, koder_sessions_at_once: 3, browsers_at_once: 3, compute_vcpu: 8, compute_memory_gib: 16, sandbox_vcpu: 4, sandbox_memory_gib: 8, run_minutes: 120, fast_lane: false, api_rate: 3, storage_gb: 5 },
+  max: { teams_owned: 10, members: 20, projects: 50, api_keys: 100, scheduled_flows: 500, schedule_min_minutes: 1, a2a_publish: true, runs_at_once: 20, koder_sessions_at_once: 10, browsers_at_once: 10, compute_vcpu: 32, compute_memory_gib: 64, sandbox_vcpu: 8, sandbox_memory_gib: 32, run_minutes: 480, fast_lane: true, api_rate: 10, storage_gb: 25 },
 };
 const answer = (tier: PlanTier, extra: Partial<PlanLimitsAnswer> = {}): PlanLimitsAnswer => ({ on: true, tier, table: LOCKED, forSale: ["starter", "pro", "max"], planUrl: "https://dash.example/dashboard/billing/plans", ...extra });
 

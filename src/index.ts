@@ -40,7 +40,7 @@ import { setRunOutputsBackend } from "../../foldrun-core/src/run-outputs.ts";
 import { pgRunOutputStore } from "./run-outputs-pg.ts";
 import { secretHealthDbStore } from "./secret-health-db.ts";
 import { enqueueFlowRun, enqueueResume } from "./queue.ts";
-import { runStepInK8s, killRunPods, killRunPod, killOrphanPods, roomCheckK8s } from "./run-k8s.ts";
+import { runStepInK8s, killRunPods, killRunPodsAsync, killRunPod, killOrphanPods, roomCheckK8s } from "./run-k8s.ts";
 import { syncPublicShares } from "./shares.ts";
 import { tenantKey } from "./tenant-keys.ts";
 import { egressHooks } from "./egress-proxy.ts";
@@ -173,6 +173,10 @@ export function installPlatform(): void {
           stepClosed: (a) => billing().stepClosed?.(a) ?? Promise.resolve(),
         }
       : {}),
+    // FOL-713 step 6, slice 4: how long one run may be active, fixed when it
+    // is first driven (core RunRecord.runLength). Nothing where no plan
+    // limits hold (self-hosting, limits off, an exempt account).
+    runLength: async (tenant) => (await import("./plan-limits.ts")).planRunLength(tenant),
     // Hosted or self-hosted — the one predicate the dashboard's commercial
     // surfaces ask. Decided by configuration, never by which build this is.
     edition,
@@ -258,6 +262,10 @@ export function installPlatform(): void {
     ...platformExtractHooks(),
     killRunSandboxes: (runId) => {
       if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") killRunPods(runId);
+    },
+    // The same, off the thread, for a stop made on a timer (run length).
+    killRunSandboxesAsync: async (runId) => {
+      if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await killRunPodsAsync(runId);
     },
     killOrphanSandboxes: (runId, keep) => {
       if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") killOrphanPods(runId, keep);

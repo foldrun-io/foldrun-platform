@@ -58,7 +58,7 @@ import {
   isSplicedRecord,
 } from "../../foldrun-core/src/store.ts";
 import {
-  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds } from "../../foldrun-core/src/runner.ts";
+  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
 import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { redriveUnsettled, settleRun } from "./settle.ts";
@@ -2410,6 +2410,9 @@ export function startWorker() {
               return;
             }
           }
+          // Handed back while the checks above were awaited (a rollout):
+          // the next driver owns the run now; driving it here would race it.
+          if (detached) return;
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
               parkOnApproval: true,
@@ -2532,6 +2535,8 @@ export function startWorker() {
       if (inFlight > 0) {
         detached = true;
         detachFromRunPods();
+        // Each run's deadline (plan limits slice 4) is the next driver's now.
+        disarmRunLengthTimers();
         for (const job of driving.values()) {
           try {
             await handBack(job);
