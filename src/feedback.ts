@@ -11,11 +11,17 @@
 //
 // The shape of a report is checked here too (feedbackInput), so the door and any other caller share one rule.
 //
-// Postgres when the platform has a database; a list in memory otherwise (one process: the tests, a laptop).
+// Postgres when the platform has a database; without one (a laptop, the one-box Docker install) one file in the data
+// folder, `.feedback.json`, read and written whole under a lock.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { sql } from "drizzle-orm";
+import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { withFileLock } from "../../foldrun-core/src/storage.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
+import { writeFileWhole } from "./data-lock.ts";
 
 export const FEEDBACK_KINDS = ["feedback", "bug", "crash"] as const;
 export const FEEDBACK_STATUSES = ["new", "seen", "closed"] as const;
@@ -76,6 +82,10 @@ export class FeedbackError extends Error {
   }
 }
 
+/** Text Postgres can hold: no NUL, no lone surrogate. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const storable = (s: string) => !s.includes("\u0000") && !LONE_SURROGATE.test(s);
+
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 function boundedString(v: unknown, field: string, max: number, opts: { optional?: boolean } = {}): string | undefined {
@@ -84,6 +94,7 @@ function boundedString(v: unknown, field: string, max: number, opts: { optional?
     throw new FeedbackError(`${field} is required`, 400);
   }
   if (typeof v !== "string") throw new FeedbackError(`${field} must be a string`, 400);
+  if (!storable(v)) throw new FeedbackError(`${field} holds a NUL or a broken surrogate, which cannot be stored`, 400);
   const s = v.trim();
   if (!s) {
     if (opts.optional) return undefined;
@@ -116,7 +127,19 @@ export function feedbackInput(raw: unknown): FeedbackInput {
   let context: Record<string, unknown> | null = null;
   if (raw.context !== undefined && raw.context !== null) {
     if (!isObject(raw.context)) throw new FeedbackError("context must be a JSON object", 400);
-    const bytes = Buffer.byteLength(JSON.stringify(raw.context), "utf8");
+    let text: string;
+    let bad: string | null = null;
+    try {
+      // Every key and string is looked at on the way: Postgres' jsonb refuses a NUL and a lone surrogate.
+      text = JSON.stringify(raw.context, (k, v) => {
+        if (bad === null && ((typeof v === "string" && !storable(v)) || !storable(k))) bad = k || "a value";
+        return v;
+      });
+    } catch {
+      throw new FeedbackError("context is nested too deep", 400);
+    }
+    if (bad !== null) throw new FeedbackError(`context holds a NUL or a broken surrogate (at ${JSON.stringify(String(bad).slice(0, 40))}), which cannot be stored`, 400);
+    const bytes = Buffer.byteLength(text, "utf8");
     if (bytes > FEEDBACK_LIMITS.contextBytes) throw new FeedbackError(`context is ${bytes} bytes as JSON; at most ${FEEDBACK_LIMITS.contextBytes}`, 413);
     context = raw.context;
   }
@@ -126,11 +149,30 @@ export function feedbackInput(raw: unknown): FeedbackInput {
 
 // ------------------------------------------------------------------ storage
 
-const mem: FeedbackRecord[] = [];
+const file = () => path.join(dataRoot(), ".feedback.json");
 
-/** Tests: forget what memory holds. */
-export function resetFeedbackMemory(): void {
-  mem.length = 0;
+/** Every report, as the file holds them. A file that is not a list is an error, never "no reports". */
+function readAll(): FeedbackRecord[] {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  const all = JSON.parse(raw) as unknown;
+  if (!Array.isArray(all)) throw new Error(`${file()} is not a list of feedback`);
+  return all as FeedbackRecord[];
+}
+
+/** One read-modify-write of the file, under its lock. */
+async function change<T>(fn: (all: FeedbackRecord[]) => T): Promise<T> {
+  return withFileLock(`${file()}.lock`, async () => {
+    const all = readAll();
+    const out = fn(all);
+    writeFileWhole(file(), JSON.stringify(all));
+    return out;
+  });
 }
 
 type Row = {
@@ -195,7 +237,7 @@ export async function addFeedback(from: FeedbackSender, input: FeedbackInput, no
     receivedAt: now.toISOString(),
   };
   if (!databaseEnabled()) {
-    mem.push(structuredClone(rec));
+    await change((all) => all.push(rec));
     return rec;
   }
   await ormRequired().execute(sql`
@@ -212,7 +254,7 @@ export async function addFeedback(from: FeedbackSender, input: FeedbackInput, no
 export async function listOwnFeedback(who: { tenant: string; userId: string | null; actor: string }, limit?: number): Promise<OwnFeedback[]> {
   const n = clampLimit(limit, 20);
   if (!databaseEnabled()) {
-    return mem
+    return readAll()
       .filter((r) => r.tenant === who.tenant && (who.userId !== null ? r.userId === who.userId : r.userId === null && r.actor === who.actor))
       .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id))
       .slice(0, n)
@@ -238,7 +280,7 @@ export async function listFeedback(q: FeedbackQuery = {}): Promise<{ rows: Omit<
   const n = clampLimit(q.limit, 50);
   const strip = ({ context: _c, ...rest }: FeedbackRecord) => rest;
   if (!databaseEnabled()) {
-    let all = [...mem].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id));
+    let all = readAll().sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id));
     if (q.before) {
       const at = all.findIndex((r) => r.id === q.before);
       all = at === -1 ? [] : all.slice(at + 1);
@@ -263,8 +305,7 @@ export async function listFeedback(q: FeedbackQuery = {}): Promise<{ rows: Omit<
 
 export async function getFeedback(id: string): Promise<FeedbackRecord | null> {
   if (!databaseEnabled()) {
-    const r = mem.find((x) => x.id === id);
-    return r ? structuredClone(r) : null;
+    return readAll().find((x) => x.id === id) ?? null;
   }
   const r = await ormRequired().execute(sql`SELECT * FROM feedback WHERE id = ${id}`);
   const row = r.rows[0] as Row | undefined;
@@ -274,10 +315,12 @@ export async function getFeedback(id: string): Promise<FeedbackRecord | null> {
 export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: string, now = new Date()): Promise<FeedbackRecord> {
   if (!(FEEDBACK_STATUSES as readonly string[]).includes(status)) throw new FeedbackError(`status is one of ${FEEDBACK_STATUSES.join(", ")}`, 400);
   if (!databaseEnabled()) {
-    const r = mem.find((x) => x.id === id);
-    if (!r) throw new FeedbackError(`no feedback ${id}`, 404);
-    Object.assign(r, { status, statusAt: now.toISOString(), statusBy: by });
-    return structuredClone(r);
+    return change((all) => {
+      const r = all.find((x) => x.id === id);
+      if (!r) throw new FeedbackError(`no feedback ${id}`, 404);
+      Object.assign(r, { status, statusAt: now.toISOString(), statusBy: by });
+      return { ...r };
+    });
   }
   const r = await ormRequired().execute(sql`
     UPDATE feedback SET status = ${status}, status_at = ${now}, status_by = ${by} WHERE id = ${id} RETURNING *`);
@@ -289,9 +332,12 @@ export async function setFeedbackStatus(id: string, status: FeedbackStatus, by: 
 /** An account was deleted: what its people sent goes with it. */
 export async function deleteTenantFeedback(tenant: string): Promise<number> {
   if (!databaseEnabled()) {
-    const before = mem.length;
-    for (let i = mem.length - 1; i >= 0; i--) if (mem[i].tenant === tenant) mem.splice(i, 1);
-    return before - mem.length;
+    if (!fs.existsSync(file())) return 0;
+    return change((all) => {
+      const before = all.length;
+      for (let i = all.length - 1; i >= 0; i--) if (all[i].tenant === tenant) all.splice(i, 1);
+      return before - all.length;
+    });
   }
   const r = await ormRequired().execute(sql`DELETE FROM feedback WHERE tenant = ${tenant}`);
   return r.rowCount ?? 0;

@@ -6,9 +6,14 @@
 
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-feedback-"));
+process.env.FOLDRUN_DATA = root;
 takeTurnsOnLiveDb(url);
 if (url) {
   const u = new URL(url);
@@ -34,6 +39,7 @@ after(async () => {
     const { db } = await import("../src/db.ts");
     await db()?.end();
   }
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 const client = { name: "koder", version: "41.6.0", os: "darwin 25.5.0", runtime: "node 26.1.0" };
@@ -66,6 +72,13 @@ test("a report's shape: kind, text by kind, client, context and requestId", () =
   assert.equal(Buffer.byteLength(JSON.stringify(fits)), FEEDBACK_LIMITS.contextBytes);
   assert.deepEqual(feedbackInput({ kind: "crash", client, context: fits }).context, fits);
   refused({ kind: "crash", client, context: { stack: fits.stack + "s" } }, 413, /context is 16385 bytes as JSON; at most 16384/);
+  // What Postgres cannot hold is a 400 here, never a 500 at the insert: a NUL, a lone surrogate, in a field or the context.
+  refused({ kind: "bug", text: "a\u0000b", client }, 400, /text holds a NUL/);
+  refused({ kind: "bug", text: "x", client: { name: "k\ud800", version: "1" } }, 400, /client.name holds a NUL or a broken surrogate/);
+  refused({ kind: "crash", client, context: { stack: ["ok", "a\u0000"] } }, 400, /context holds a NUL/);
+  refused({ kind: "crash", client, context: { ["k\udc00"]: 1 } }, 400, /context holds/);
+  // An escaped "\u0000" written as text (a backslash, then u0000) is ordinary text.
+  assert.deepEqual(feedbackInput({ kind: "crash", client, context: { s: "\\u0000" } }).context, { s: "\\u0000" });
   // A field a newer client sends is not a refusal.
   assert.equal(feedbackInput({ kind: "bug", text: "x", client, later: true }).kind, "bug");
 });
@@ -124,6 +137,9 @@ test("stored with the team, person and credential; a sender lists only their own
   assert.equal((await fb.listOwnFeedback({ tenant: T, userId: "u-ana", actor: "user:u-ana" })).find((r) => r.id === a1.id)?.status, "seen");
   await assert.rejects(fb.setFeedbackStatus(a1.id, "done" as never, "op"), (e: unknown) => e instanceof FeedbackError && e.status === 400);
   await assert.rejects(fb.setFeedbackStatus("fb_nope", "closed", "op"), (e: unknown) => e instanceof FeedbackError && e.status === 404);
+
+  // Without a database they are a file in the data folder, kept across restarts.
+  if (!url) assert.equal((JSON.parse(fs.readFileSync(path.join(root, ".feedback.json"), "utf8")) as unknown[]).length, 6);
 
   // An account deleted takes its reports with it, and only its own.
   assert.equal(await fb.deleteTenantFeedback(T), 5);
