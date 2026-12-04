@@ -168,12 +168,19 @@ export interface TriggerFile {
 
 const triggerFile = () => path.join(dataRoot(), "triggers.json");
 
+/** The file as stored; none yet is empty. Any other failure (an EIO, a file
+ *  that does not parse) throws: read as empty, a passing error let a burst
+ *  go as "not there any more", and the next write would have stored the
+ *  empty read over everything (FOL-729). */
 export function readTriggerFile(): TriggerFile {
+  let text: string;
   try {
-    return JSON.parse(fs.readFileSync(triggerFile(), "utf8")) as TriggerFile;
-  } catch {
-    return {};
+    text = fs.readFileSync(triggerFile(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return {};
+    throw err;
   }
+  return JSON.parse(text) as TriggerFile;
 }
 
 export function writeTriggerFile(state: TriggerFile): void {
@@ -361,17 +368,23 @@ export async function mergeBurst(
   workspace: string,
   flow: string,
   next: { firesAt: number; body: string; tag: string },
-): Promise<{ pending: Pending }> {
+  /** Asked just before the write, after every await: false writes nothing
+   *  and answers null (a held connection's holder that let go, FOL-729). */
+  fence?: () => boolean,
+): Promise<{ pending: Pending } | null> {
   if (!databaseEnabled()) {
     // One process, synchronous: nothing else runs between the read and the write.
+    if (fence && !fence()) return null;
     const f = readTriggerFile();
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
+    // The newest event wins, by its deadline, not by when its write landed (FOL-729).
+    const newer = !live || next.firesAt >= live.firesAt;
     const pending: Pending = {
-      firesAt: next.firesAt,
-      body: next.body,
-      tag: next.tag,
+      firesAt: newer ? next.firesAt : live.firesAt,
+      body: newer ? next.body : live.body,
+      tag: newer ? next.tag : live.tag,
       count: (live?.count ?? 0) + 1,
       id: live?.id ?? newBurstId(),
       ...(prev?.firing ? { firing: prev.firing } : {}),
@@ -382,13 +395,22 @@ export async function mergeBurst(
     return { pending };
   }
   const id = newBurstId();
-  const r = await ormRequired().execute<{ pending: Pending }>(sql`
+  const orm = ormRequired();
+  if (fence && !fence()) return null;
+  const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
       jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
-      pending = jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text,
+      pending = CASE
+          -- A late write of an older event (an earlier deadline) is counted,
+          -- but the newer event's deadline, body and tag stand (FOL-729).
+          WHEN (flow_state.pending->>'count')::int > 0 AND (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint
+            THEN jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag')
+          ELSE jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text)
+        END
+        || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),
           'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1)
         || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing')),

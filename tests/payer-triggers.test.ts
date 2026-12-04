@@ -124,3 +124,24 @@ test("a debounced burst of an overlap: skip flow does not start beside a live ru
     w.done();
   }
 });
+
+test("a burst held before the upgrade for a flow that now dedupes and debounces is dropped, not fired (FOL-729)", async () => {
+  // A GitHub-signed webhook with debounce: — allowed before FOL-686, refused
+  // now (config/idempotency-with-debounce) — whose burst was stored then.
+  const body = "---\nname: gh\ntrigger: webhook\nidempotency: x-delivery\ndebounce: 1\n---\n1. [[a]] — go\n";
+  const w = workspace({ gh: body });
+  try {
+    const { mergeBurst } = await import("../src/flow-state.ts");
+    (await import("../src/scheduler.ts")).resetCatalogue(); // the flow file is new to this process's catalogue
+    await mergeBurst("acme", "desk", "gh", { firesAt: Date.now() - 1000, body: "held", tag: "webhook_payload" });
+    assert.equal((await dueDebounced(Date.now())).length, 1);
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("gh").length, 0, "nothing started under the refused configuration");
+    assert.deepEqual(await dueDebounced(Date.now() + 120_000), [], "the burst is let go");
+    const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
+    const said = readTriggerEvents("acme", "desk").filter((e) => e.flow === "gh");
+    assert.ok(said.some((e) => e.outcome === "failed" && /idempotency:.*debounce:/.test(e.detail ?? "")), JSON.stringify(said));
+  } finally {
+    w.done();
+  }
+});

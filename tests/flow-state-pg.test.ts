@@ -1,0 +1,83 @@
+// The trigger gates' memory of a flow on Postgres (flow-state.ts): what the
+// file path does, the SQL path must do too (FOL-729).
+//
+// DB-gated like the other *-pg tests: FOLDRUN_TEST_DATABASE_URL=postgres://… npm test
+
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { sql } from "drizzle-orm";
+
+import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
+
+const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+takeTurnsOnLiveDb(url);
+
+if (!url) {
+  test("flow state on Postgres (set FOLDRUN_TEST_DATABASE_URL to run)", { skip: "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, () => {});
+} else {
+  const u = new URL(url);
+  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  process.env.FOLDRUN_DATA ??= fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-flow-state-pg-"));
+  const made: string[] = [];
+  const tenant = () => {
+    const t = `fs${crypto.randomBytes(4).toString("hex")}`;
+    made.push(t);
+    return t;
+  };
+  let fsx: typeof import("../src/flow-state.ts");
+  let orm: () => ReturnType<typeof import("../src/db.ts").ormRequired>;
+
+  before(async () => {
+    const db = await import("../src/db.ts");
+    await db.migrate();
+    orm = db.ormRequired;
+    fsx = await import("../src/flow-state.ts");
+  });
+  after(async () => {
+    for (const t of made) await orm().execute(sql`DELETE FROM flow_state WHERE tenant = ${t}`);
+    const { db } = await import("../src/db.ts");
+    await db()?.end();
+  });
+
+  test("an older delivery folded in late never shortens the burst's deadline or replaces the newer body (FOL-729)", async () => {
+    const t = tenant();
+    const t0 = Date.now();
+    await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 70_000, body: "B (newer)", tag: "event" });
+    const { pending } = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A (older)", tag: "older" }))!;
+    assert.equal(pending.count, 2);
+    assert.equal(Number(pending.firesAt), t0 + 70_000, "the later deadline stands");
+    assert.equal(pending.body, "B (newer)");
+    assert.equal(pending.tag, "event");
+    // A newer one still moves it on.
+    const again = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 80_000, body: "C", tag: "event" }))!;
+    assert.equal(Number(again.pending.firesAt), t0 + 80_000);
+    assert.equal(again.pending.body, "C");
+    assert.equal(again.pending.count, 3);
+    assert.equal(again.pending.id, pending.id, "one burst");
+  });
+
+  test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {
+    const t = tenant();
+    const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+    const { admitTrigger, rollbackTrigger, noteRunStarted } = await import("../src/trigger-gate.ts");
+    const f = parseFlow("orders.md", "---\nname: orders\ntrigger: webhook\nthrottle: 10m\n---\n\n1. [[a]] — go\n");
+    const gates = await Promise.all(["a", "b", "c"].map((body) => admitTrigger(t, "desk", f, { body })));
+    assert.deepEqual(gates.map((g) => (g.admit ? "admit" : g.reason)).sort(), ["admit", "throttled", "throttled"]);
+    const won = gates.find((g) => g.admit);
+    const manual = Date.now() + 5;
+    await noteRunStarted(t, "desk", "orders", manual);
+    await rollbackTrigger(t, "desk", f, { reason: "queue down", ...(won?.admit && won.window ? { window: won.window } : {}) });
+    assert.equal((await fsx.getCursor(t, "desk", "orders")).lastRunAt, manual, "a newer run's window stays");
+  });
+
+  test("a holder that let go folds nothing in on Postgres (FOL-729)", async () => {
+    const t = tenant();
+    assert.equal(await fsx.mergeBurst(t, "desk", "orders", { firesAt: Date.now(), body: "x", tag: "event" }, () => false), null);
+    assert.deepEqual((await fsx.heldBursts()).filter((b) => b.tenant === t), []);
+  });
+}

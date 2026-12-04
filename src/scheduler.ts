@@ -16,7 +16,7 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
 import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
-import { listWorkspaces, listFlows, listTenants, type FlowInfo } from "../../foldrun-core/src/store.ts";
+import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
 import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
@@ -68,7 +68,7 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
@@ -865,7 +865,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   await saveScheduleState(before, state);
   for (const d of due) {
     try {
-      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule" });
+      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule", startsThroughGate: true });
       if (!gate.admit) {
         opsLog("info", "scheduler.due_not_started", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, reason: gate.reason });
         continue;
@@ -875,11 +875,18 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // Through the queue, not straight to driveRun — the scheduler shares a
       // process with the worker, and firing five flows at one minute past
       // midnight should respect the same concurrency cap as everything else.
+      const make = (id?: string) =>
+        enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null, {
+          ...(spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {}),
+          ...(id && gate.request ? { id, request: gate.request } : {}),
+        });
       try {
-        await enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null,
-          spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {});
+        // A throttled flow: its window starts with its run (FOL-729).
+        if (gate.request) await startDelivery(d.tenant, d.workspace, d.flow, gate.request, (id) => make(id));
+        else await make();
       } catch (err) {
-        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
+        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
         throw err;
       }
       opsLog("info", "scheduler.queued", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule", secs: spread ? Math.round(spread / 1000) : 0 });
@@ -903,15 +910,20 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const body = w.body.slice(0, 20_000);
       // A page that flaps between two versions is a burst; `debounce:` is
       // what turns it back into one run.
-      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content" });
+      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true });
       if (!gate.admit) {
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, reason: gate.reason });
         continue;
       }
+      const make = (id?: string) =>
+        enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"], null, id && gate.request ? { id, request: gate.request } : {});
       try {
-        await enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"]);
+        // A throttled flow: its window starts with its run (FOL-729).
+        if (gate.request) await startDelivery(w.tenant, w.workspace, w.flow, gate.request, (id) => make(id));
+        else await make();
       } catch (err) {
-        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
+        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
         throw err;
       }
       // Never the watched URL: its query can be a credential.
@@ -934,6 +946,15 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
       stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      continue;
+    }
+    if (debouncesKeyedDeliveries({ idempotency: flow.idempotency ?? false, debounce: flow.debounce })) {
+      // Held before FOL-686 refused a flow that dedupes and debounces
+      // (config/idempotency-with-debounce): the gate refuses its deliveries
+      // now, and a burst stored before the upgrade is not started under it
+      // either (FOL-729). Written down, then let go.
+      stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
       await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }

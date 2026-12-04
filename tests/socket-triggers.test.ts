@@ -547,7 +547,7 @@ test("a failed ledger write is tried again from the same start; a price change s
   }
 });
 
-test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the first wait; the cursor survives a new holder", async () => {
+test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the first wait; the cursor survives a new holder of the same stream, not a header that picks another (FOL-729)", async () => {
   let n = 0;
   const asks: http.IncomingHttpHeaders[] = [];
   const server = http.createServer((req, res) => {
@@ -570,10 +570,44 @@ test("SSE: filter: sees {event, id, data}; a server retry: of 0 is held to the f
     assert.ok(wait >= 95, `retry: 0 did not make it spin (${wait} ms)`);
     await until("second event", () => f.delivered.length === 2, 3_000);
     assert.equal(f.cursors.get("desk/feed")?.id, "9");
-    // A new holder for the same stream (a header changed) resumes from the cursor.
+    // A header that is now sent can pick another stream (an account, a
+    // channel): that stream starts afresh, never from this one's id (FOL-729).
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: two}`))]);
     await until("the third ask", () => asks.length >= 3, 3_000);
-    assert.equal(asks.at(-1)!["last-event-id"], "9");
+    assert.equal(asks.at(-1)!["last-event-id"], undefined, "another stream: no Last-Event-ID from the old one");
+    await until("the new stream's first event", () => f.delivered.length === 3, 3_000);
+    assert.equal(f.cursors.get("desk/feed")?.id, "10");
+    // The same headers written differently (name case, order) are the same
+    // stream: a new holder resumes from the cursor.
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {X-Client: two}`))]);
+    await until("the fourth ask", () => asks.length >= 4, 3_000);
+    assert.equal(asks.at(-1)!["last-event-id"], "10", "same stream: resumed");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("an SSE flow with headers keeps the checkpoint the version before FOL-729 stored for it (FOL-729, Codex r1)", async () => {
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 6\ndata: {}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  // What that version stored: the address and query only, no version mark.
+  const legacy = crypto.createHash("sha256").update(JSON.stringify([url, {}])).digest("hex").slice(0, 32);
+  f.cursors.set("desk/feed", { stream: legacy, id: "5" });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}\nheaders: {x-client: one}`))]);
+    await until("the first ask", () => asks.length >= 1, 3_000);
+    assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
+    await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
+    assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
@@ -601,6 +635,42 @@ test("SSE handover: the stored cursor never passes an event still waiting to bec
     await reconcileSocketTriggers([]); // undeployed while event 1 is in admission and 2 waits
     assert.equal(f.delivered.length, 1, "the waiting event was not delivered by a holder that let go");
     assert.equal(f.cursors.get("desk/feed"), undefined, "removed with the flow");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("SSE graceful handover: an event handled while the holder stops moves the stored cursor before the lease goes, so the next holder does not run it again (FOL-729)", async () => {
+  const server = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 1\ndata: {"n":1}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  // The cursor store answers slowly: the write is still on its way when the stop would hand the lease on.
+  const released: string[] = [];
+  const g = fake({
+    deliver: async (_t, _w, _f, msg) => (g.delivered.push(msg), await held, "started"),
+    writeCursor: async (_t, w, flow, c) => {
+      await new Promise((r) => setTimeout(r, 100));
+      if (c) g.cursors.set(`${w}/${flow}`, c);
+    },
+    releaseLease: async (k) => {
+      released.push(`${k}@${g.cursors.get("desk/feed")?.id ?? "none"}`);
+      g.leases.delete(k);
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the event in hand", () => g.delivered.length === 1);
+    setTimeout(release, 50);
+    await closeAllSocketTriggers("handover"); // a deploy: this pod lets go while event 1 becomes a run
+    assert.equal(g.cursors.get("desk/feed")?.id, "1", "the run it made is past the cursor");
+    assert.ok(released.length && released.every((r) => r.endsWith("@1")), `the lease went only once the cursor was written: ${released.join(", ")}`);
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();

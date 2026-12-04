@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseFlow, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { admitTrigger, dueDebounced, fireBurst, pauseReason, quarantineReason, resetTriggerState, rollbackTrigger, startDelivery, deliveryRequest, noteRunStarted } from "../src/trigger-gate.ts";
+import { admitTrigger, dueDebounced, fireBurst, pauseReason, quarantineReason, resetTriggerState, rollbackTrigger, startDelivery, deliveryRequest, noteRunStarted, unwrittenFailure } from "../src/trigger-gate.ts";
 import { writeRun, listRunSummaries } from "../../foldrun-core/src/store.ts";
 import { findDueFlows, parseCron, lastFireIn } from "../src/scheduler.ts";
 import { setPaused } from "../src/admin.ts";
@@ -714,6 +714,285 @@ test("a trigger: once whose moment fell inside a pause is recorded, not run", ()
     const state = { lastFired: {} as Record<string, string> };
     assert.deepEqual(findDueFlows(new Date("2026-09-07T07:00:00Z"), state, ["acme"], undefined, undefined, pausedAt), []);
     assert.deepEqual(findDueFlows(new Date("2026-09-07T07:01:00Z"), state, ["acme"], undefined, undefined, () => false), [], "and never later");
+  } finally {
+    w.done();
+  }
+});
+
+// ------------------------------------------------------------ FOL-729
+
+// Codex on FOL-686 (pre-existing): a delivery that stalled after reading the
+// clock folds in after a newer one, and its earlier deadline and body win.
+test("an older delivery folded in late never shortens the burst's deadline or replaces the newer body (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "B (newer)", now: t0 + 10_000 });
+    const late = await admitTrigger("acme", "desk", f, { body: "A (older)", now: t0 });
+    assert.equal(late.admit === false && late.reason === "debounced" && late.firesAt, t0 + 70_000, "the later deadline stands");
+    assert.deepEqual(await dueDebounced(t0 + 60_000), [], "not due at the older deadline");
+    const [b] = await dueDebounced(t0 + 70_000);
+    assert.equal(b.count, 2);
+    assert.equal(b.body, "B (newer)", "the last event's body is the newest event's");
+  } finally {
+    w.done();
+  }
+});
+
+// Codex on FOL-686: triggers.json read as {} on any error, so a passing EIO
+// under the burst's lock read as "not ours any more" and the burst was let go.
+test("a triggers.json that could not be read keeps the burst for the next tick, never drops it (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  const real = fs.readFileSync;
+  try {
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    const { sealBurst } = await import("../src/flow-state.ts");
+    const [live] = await dueDebounced(t0 + 2 * 60_000);
+    assert.ok(await sealBurst("acme", "desk", "orders", live.pending, t0 + 2 * 60_000));
+    const [b] = await dueDebounced(t0 + 2 * 60_000);
+    assert.equal(b.firing, true);
+    // The next read of triggers.json fails once, as a disk that hiccups does.
+    let failed = 0;
+    (fs as { readFileSync: unknown }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (!failed && typeof p === "string" && p.endsWith("triggers.json")) {
+        failed++;
+        throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      }
+      return (real as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    await assert.rejects(fireBurst(b, async () => assert.fail("nothing is made on a read that failed"), t0 + 2 * 60_000));
+    assert.equal(failed, 1);
+    (fs as { readFileSync: unknown }).readFileSync = real;
+    assert.equal((await dueDebounced(t0 + 2 * 60_000)).length, 1, "still held");
+    assert.deepEqual(await fireDue(t0 + 2 * 60_000), ["made"]);
+    assert.equal(runsOf(f), 1);
+  } finally {
+    (fs as { readFileSync: unknown }).readFileSync = real;
+    w.done();
+  }
+});
+
+// Codex on FOL-686: on a file install the run records are the only answer to
+// "was this burst's run made?", so one a person deleted was made again.
+test("a file install never makes a burst's run again after it was made and deleted (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    await tickThatDiesAfterMake(t0 + 2 * 60_000);
+    const [made] = listRunSummaries("acme", "desk").filter((r) => r.flow === "orders");
+    assert.ok(made);
+    assert.equal(deleteRun("acme", "desk", made.id), true, "finished, then deleted by a person");
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["gone"]);
+    assert.equal(runsOf(f), 0, "not made a second time");
+    assert.deepEqual(await dueDebounced(t0 + 99 * 60_000), [], "let go");
+  } finally {
+    w.done();
+  }
+});
+
+test("a run the queue took back (undone) frees its request id on a file install (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const { deleteRun } = await import("../../foldrun-core/src/store.ts");
+    const f = flow("debounce: 1m");
+    const t0 = Date.now();
+    await admitTrigger("acme", "desk", f, { body: "x", now: t0 });
+    await tickThatDiesAfterMake(t0 + 2 * 60_000);
+    const [made] = listRunSummaries("acme", "desk").filter((r) => r.flow === "orders");
+    deleteRun("acme", "desk", made.id, { pruned: true, undone: true });
+    assert.deepEqual(await fireDue(t0 + 3 * 60_000), ["made"], "never started, so started now");
+    assert.equal(runsOf(f), 1);
+  } finally {
+    w.done();
+  }
+});
+
+// Codex on FOL-686 (r12 #7): a plain trigger's failed start cleared the
+// throttle floor whatever wrote it last.
+test("a plain trigger's failed start gives back only its own window, never a newer run's (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const { getCursor } = await import("../src/flow-state.ts");
+    const old = Date.now() - 60 * 60_000;
+    await noteRunStarted("acme", "desk", "orders", old); // an hour ago: outside the window
+    const t0 = Date.now();
+    const ga = await admitTrigger("acme", "desk", f, { body: "a", now: t0 });
+    assert.equal(ga.admit, true);
+    // A person's run is queued while this start is still being made, then the start fails.
+    const manual = t0 + 5;
+    await noteRunStarted("acme", "desk", "orders", manual);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(ga.admit && ga.window ? { window: ga.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, manual, "the person's run's window stays");
+    // And alone, a failed start puts back the floor that was there before it.
+    await noteRunStarted("acme", "desk", "orders", old);
+    const t1 = Date.now() + 10;
+    const gb = await admitTrigger("acme", "desk", f, { body: "b", now: t1 });
+    assert.equal(gb.admit, true);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(gb.admit && gb.window ? { window: gb.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, old, "the earlier floor, not none");
+  } finally {
+    w.done();
+  }
+});
+
+test("two plain triggers at once under a throttle: one admitted, the other throttled (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const gates = await Promise.all(["a", "b", "c"].map((body) => admitTrigger("acme", "desk", f, { body })));
+    assert.deepEqual(gates.map((g) => (g.admit ? "admit" : g.reason)).sort(), ["admit", "throttled", "throttled"]);
+  } finally {
+    w.done();
+  }
+});
+
+// Codex on FOL-686 (H2): the window started at admission, before the run
+// existed, so a delivery arriving while that start was in flight was told
+// "throttled" — and lost, when the start then failed.
+test("a delivery that arrives while a throttled start is in flight waits for it: admitted when it fails, throttled when it made its run (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("throttle: 10m");
+    const deliver = async (body: string, make: (id: string, request: string) => Promise<RunRecord>) => {
+      const g = await admitTrigger("acme", "desk", f, { body, startsThroughGate: true });
+      if (!g.admit) return g.reason;
+      assert.ok(g.request, "a throttled start is made through the gate");
+      const r = await startDelivery("acme", "desk", f, g.request!, (id) => make(id, g.request!));
+      return "made" in r ? "made" : "other";
+    };
+    const makeRun = async (id: string, request: string) => {
+      const run = { ...ranAt(id, "running", 0), flow: "orders", request } as RunRecord;
+      writeRun("acme", "desk", run);
+      await noteRunStarted("acme", "desk", "orders"); // as enqueueFlowRun does once queued
+      return run;
+    };
+    let release!: () => void;
+    let started!: () => void;
+    const inFlight = new Promise<void>((r) => (started = r));
+    const a = deliver("a", async () => {
+      started();
+      await new Promise<void>((r) => (release = r));
+      throw new Error("the queue did not answer");
+    });
+    await inFlight;
+    const b = deliver("b", makeRun);
+    await new Promise((r) => setTimeout(r, 30));
+    release();
+    await assert.rejects(a);
+    assert.equal(await b, "made", "b was not lost to a's window");
+    assert.equal(runsOf(f), 1);
+    // Now a run exists inside the window: the next is throttled.
+    assert.equal(await deliver("c", async () => assert.fail("inside the window")), "throttled");
+  } finally {
+    w.done();
+  }
+});
+
+// Codex on FOL-686: the holder's fence was asked before the gate's last
+// writes awaited, so one that let go meanwhile still folded its message in.
+test("a socket holder that lets go while the gate is writing folds nothing into the burst (FOL-729)", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  const real = fs.renameSync;
+  try {
+    const f = flow("debounce: 2m");
+    const { patchCursor } = await import("../src/flow-state.ts");
+    // Switched off once: this admission clears that note first (a write that awaits).
+    await patchCursor("acme", "desk", "orders", { quarantinedAt: Date.now() - 1000 });
+    let held = true;
+    (fs as { renameSync: unknown }).renameSync = ((a: fs.PathLike, b: fs.PathLike) => {
+      real(a, b);
+      if (String(b).endsWith("triggers.json")) held = false; // the lease is handed on during that write
+    }) as typeof fs.renameSync;
+    const gone = await admitTrigger("acme", "desk", f, { body: "x", fence: () => held });
+    (fs as { renameSync: unknown }).renameSync = real;
+    assert.equal(gone.admit === false && gone.reason, "fenced");
+    assert.deepEqual(await dueDebounced(Date.now() + 10 * 60_000), [], "nothing folded in");
+  } finally {
+    (fs as { renameSync: unknown }).renameSync = real;
+    w.done();
+  }
+});
+
+test("a throttle window that cannot be read under its lock is a failure that wrote nothing, so an event stream reads the event again (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  const read = fs.readFileSync;
+  try {
+    const f = flow("throttle: 10m");
+    let reads = 0;
+    (fs as { readFileSync: unknown }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(p).endsWith("triggers.json") && ++reads === 2) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO", syscall: "read" });
+      return (read as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    const err = await admitTrigger("acme", "desk", f, { body: "x", startsThroughGate: true }).then(() => null, (e: unknown) => e);
+    assert.ok(err, "the second read failed the admission");
+    assert.equal(reads >= 2, true);
+    assert.equal(unwrittenFailure(err), true, "nothing was written: the caller may read it again");
+  } finally {
+    (fs as { readFileSync: unknown }).readFileSync = read;
+    w.done();
+  }
+});
+
+test("a failed start gives back its own admission's window, not a later admission's (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const { getCursor } = await import("../src/flow-state.ts");
+    const f = flow("throttle: 1s");
+    const t0 = Date.now() - 10_000;
+    const a = await admitTrigger("acme", "desk", f, { body: "a", now: t0 });
+    assert.ok(a.admit);
+    // A's start is still going past its interval when B is admitted.
+    const b = await admitTrigger("acme", "desk", f, { body: "b", now: t0 + 2_000 });
+    assert.ok(b.admit);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(a.admit && a.window ? { window: a.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, t0 + 2_000, "B's window stands");
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(b.admit && b.window ? { window: b.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, t0, "B's own failure puts A's back");
+  } finally {
+    w.done();
+  }
+});
+
+test("a throttled delivery whose start left its run keeps the window, so the sender's retry is throttled, not a second run (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const { getCursor } = await import("../src/flow-state.ts");
+    const f = flow("throttle: 10m");
+    const g = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.ok(g.admit && g.request);
+    await assert.rejects(startDelivery("acme", "desk", f, g.request!, async (id) => {
+      writeRun("acme", "desk", { ...ranAt(id, "queued", 0), flow: f.name } as RunRecord);
+      throw Object.assign(new Error("enqueue answer lost"), { runLeft: id });
+    }));
+    assert.ok(((await getCursor("acme", "desk", "orders")).lastRunAt ?? 0) > Date.now() - 60_000, "the window stands for the run left");
+    const again = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.equal(again.admit ? "admitted" : again.reason, "throttled", "the retry is throttled");
+  } finally {
+    w.done();
+  }
+});
+
+test("a throttled delivery with no key is not held up by the workspace's run history (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const f = flow("throttle: 10m");
+    // A run file that cannot be read: nothing to do with this delivery.
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/runs/run-broken.json"), "{ not json");
+    const g = await admitTrigger("acme", "desk", f, { body: "a", startsThroughGate: true });
+    assert.ok(g.admit && g.request);
+    const r = await startDelivery("acme", "desk", f, g.request!, async (id) => {
+      const run = { ...ranAt(id, "queued", 0), flow: f.name } as RunRecord;
+      writeRun("acme", "desk", run);
+      return run;
+    });
+    assert.ok("made" in r);
   } finally {
     w.done();
   }

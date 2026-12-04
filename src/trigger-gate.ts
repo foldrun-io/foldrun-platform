@@ -20,8 +20,10 @@
 // State: one row per flow in the database (flow-state.ts) — the throttle's
 // floor, the burst a debounce holds, when disable_after switched it off —
 // or data/triggers.json on an install without one. Delivery ids live in
-// Redis where there is one, so every pod answers "seen it" the same way.
+// Redis where there is one, and in the database (or the file) beside it, so
+// every pod answers "seen it" the same way.
 
+import type { TriggerWindow } from "../../foldrun-core/src/platform.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -64,43 +66,132 @@ const IDEMPOTENCY_TTL_MS = 24 * 3600_000;
  *  not a policy: without one, a busy hook grows the list forever. */
 const IDEMPOTENCY_MAX = 5000;
 
-// ---- delivery ids, without Redis.
+// ---- delivery ids, without Redis (or while it does not answer).
 //
-// The file when the install has no database (one process, one file); this
-// process's memory when it has a database but no Redis — dedup then holds
-// within a pod, which is the most a pod can promise without a shared
-// atomic store, and the boot log says so.
-let memorySeen: Seen[] = [];
-let warnedNoRedis = false;
+// The file when the install has no database (one process, one file); a row
+// per id in platform_marks when it has one (tenant "", kind "idem"), so every
+// pod answers "seen it" the same way: each pod kept its own list in memory,
+// and two pods could both admit one key (FOL-729).
 
-function loadSeen(): Seen[] {
-  if (!databaseEnabled()) return readTriggerFile().seen ?? [];
-  if (!warnedNoRedis) {
-    warnedNoRedis = true;
-    console.warn("[triggers] no Redis: delivery ids are remembered per pod, not across the fleet");
-  }
-  return memorySeen;
+/** Where an id is remembered when Redis is not the answer. */
+interface SeenStore {
+  /** The id's entry while it is live (its 24 hours), or undefined. */
+  get(h: string, now: number): Promise<Seen | undefined>;
+  /** Claim it unless it is live already: atomic across every pod. */
+  claim(h: string, now: number, tenant?: string, runId?: string): Promise<{ dup: false } | { dup: true; runId: string }>;
+  /** Remember it, whatever was there. */
+  put(h: string, now: number, tenant: string, runId: string): Promise<void>;
+  /** Name the run a claim started, if it has none yet. */
+  setRun(h: string, runId: string): Promise<void>;
+  /** Give back a claim that never got a run. */
+  release(h: string): Promise<void>;
 }
 
-function storeSeen(seen: Seen[]): void {
-  if (!databaseEnabled()) {
+const fileSeen: SeenStore = {
+  async get(h, now) {
+    return pruneSeen(readTriggerFile().seen, now).find((s) => s.h === h);
+  },
+  // Check and claim in one synchronous step: no other start in this process
+  // runs between them (Codex r9).
+  async claim(h, now, tenant, runId) {
     const f = readTriggerFile();
-    f.seen = seen;
+    const seen = pruneSeen(f.seen, now);
+    const hit = seen.find((s) => s.h === h);
+    if (hit) return { dup: true, runId: hit.runId ?? "" };
+    f.seen = [...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }];
     writeTriggerFile(f);
-    return;
-  }
-  memorySeen = seen;
-}
+    return { dup: false };
+  },
+  async put(h, now, tenant, runId) {
+    const f = readTriggerFile();
+    const seen = pruneSeen(f.seen, now);
+    if (seen.some((s) => s.h === h)) return;
+    f.seen = [...seen, { h, at: now, t: tenant, ...(runId ? { runId } : {}) }];
+    writeTriggerFile(f);
+  },
+  async setRun(h, runId) {
+    const f = readTriggerFile();
+    const hit = (f.seen ?? []).find((s) => s.h === h);
+    if (!hit || hit.runId) return;
+    hit.runId = runId;
+    writeTriggerFile(f);
+  },
+  async release(h) {
+    const f = readTriggerFile();
+    const seen = f.seen ?? [];
+    const i = seen.findIndex((s) => s.h === h && !s.runId);
+    if (i === -1) return;
+    seen.splice(i, 1);
+    writeTriggerFile(f);
+  },
+};
 
+/** The rows: the database's clock keeps the 24 hours, and the primary key decides a claim. */
+const LIVE = `updated_at > now() - interval '${IDEMPOTENCY_TTL_MS / 1000} seconds'`;
+let lastIdemPrune = 0;
+async function idemQuery(text: string, values: unknown[]): Promise<{ rows: Record<string, unknown>[] }> {
+  const { db } = await import("./db.ts");
+  const pool = db();
+  if (!pool) throw new Error("trigger gate: no database");
+  return pool.query(text, values);
+}
+/** Expired marks go, at most every ten minutes per process. */
+function pruneIdem(now: number): void {
+  if (now - lastIdemPrune <= 10 * 60_000) return;
+  lastIdemPrune = now;
+  void idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND NOT (${LIVE})`, []).catch((err) => cacheMissed("idem-prune", err));
+}
+const dbSeen: SeenStore = {
+  async get(h) {
+    const r = await idemQuery(`SELECT data FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND key = $1 AND ${LIVE}`, [h]);
+    if (!r.rows[0]) return undefined;
+    const d = r.rows[0].data as { runId?: string; t?: string };
+    return { h, at: 0, ...(d.t ? { t: d.t } : {}), ...(d.runId ? { runId: d.runId } : {}) };
+  },
+  async claim(h, now, tenant, runId) {
+    // An expired row is taken over as a new claim; a live one answers.
+    const r = await idemQuery(
+      `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ('', 'idem', $1, $2::jsonb)
+       ON CONFLICT (tenant, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+         WHERE NOT (platform_marks.${LIVE})
+       RETURNING 1 AS made`,
+      [h, JSON.stringify({ ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) })],
+    );
+    pruneIdem(now);
+    if (r.rows.length) return { dup: false };
+    return { dup: true, runId: (await dbSeen.get(h, now))?.runId ?? "" };
+  },
+  async put(h, now, tenant, runId) {
+    // Every way a mark is written prunes: a webhook-only install writes
+    // only here (FOL-729, Codex r1).
+    pruneIdem(now);
+    await idemQuery(
+      `INSERT INTO platform_marks (tenant, kind, key, data) VALUES ('', 'idem', $1, $2::jsonb)
+       ON CONFLICT (tenant, kind, key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+      [h, JSON.stringify({ t: tenant, ...(runId ? { runId } : {}) })],
+    );
+  },
+  async setRun(h, runId) {
+    await idemQuery(
+      `UPDATE platform_marks SET data = jsonb_set(data, '{runId}', to_jsonb($2::text)) WHERE tenant = '' AND kind = 'idem' AND key = $1 AND COALESCE(data->>'runId', '') = ''`,
+      [h, runId],
+    );
+  },
+  async release(h) {
+    await idemQuery(`DELETE FROM platform_marks WHERE tenant = '' AND kind = 'idem' AND key = $1 AND COALESCE(data->>'runId', '') = ''`, [h]);
+  },
+};
+
+const seenStore = (): SeenStore => (databaseEnabled() ? dbSeen : fileSeen);
 
 // "Have we seen this?" has to be answered atomically across pods, or two
 // web pods receiving the same retried delivery both look, both see nothing,
 // and both start a run — defeating idempotency exactly when it matters,
 // because senders retry in parallel on a timeout. Redis SET NX is that
-// answer when the install has Redis; the file is the fallback for one box,
-// where there is one process to race with and it is this one.
-/** Redis is configured but did not answer: the claim falls to the file, which
- *  another web pod may not share — logged, so a duplicate run has a trail. */
+// answer when the install has Redis; the database's primary key (or, on one
+// box, the file this one process writes) when it has not.
+/** Redis is configured but did not answer: the claim falls to the database
+ *  or the file — logged, so a duplicate run has a trail. */
 function cacheMissed(op: string, err: unknown): void {
   opsLog("warn", "trigger_gate.cache_unavailable", { op, error: err instanceof Error ? err.message : String(err) });
 }
@@ -109,41 +200,43 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
   // cacheClient, not cache(): the client queues nothing while it connects, so
   // the first claim on a pod that has just started fell to the file (17 Nov 2026).
   const c = await cacheClient();
+  const store = seenStore();
   // The fallback is read first and written too, whichever store claims: a
   // key claimed while Redis was away stays claimed when it is back, and one
   // claimed in Redis stays claimed if it goes (Codex r10).
-  const before = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  const before = await store.get(h, now);
   if (before) return { dup: true, runId: before.runId ?? "" };
   if (c) {
     const k = `idem:${h}`;
     try {
       const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
       if (taken === "OK") {
+        let mirrored: Awaited<ReturnType<SeenStore["claim"]>>;
         try {
-          const seen = pruneSeen(loadSeen(), now);
-          if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
+          mirrored = await store.claim(h, now, tenant, runId);
         } catch (err) {
           // The mirror could not be written: the claim is given back, so the
           // caller's failure leaves nothing that answers its retry (Codex r11).
           await c.del(k).catch(() => {});
           throw err;
         }
+        // A pod that could not reach Redis claimed it in the database or the
+        // file since this one looked: that claim stands, and Redis answers
+        // with its run from now on (FOL-729, Codex r1).
+        if (mirrored.dup) {
+          await c.set(k, mirrored.runId, "PX", IDEMPOTENCY_TTL_MS).catch((err) => cacheMissed("claim-mirror", err));
+          return mirrored;
+        }
         return { dup: false };
       }
       return { dup: true, runId: (await c.get(k)) ?? "" };
     } catch (err) {
-      // Redis unreachable: fall through to the file rather than admit
-      // everything or refuse everything.
+      // Redis unreachable: fall through to the database or the file rather
+      // than admit everything or refuse everything.
       cacheMissed("claim", err);
     }
   }
-  // Check and claim in one synchronous step: no other start in this process
-  // runs between them (Codex r9).
-  const seen = pruneSeen(loadSeen(), now);
-  const hit = seen.find((s) => s.h === h);
-  if (hit) return { dup: true, runId: hit.runId ?? "" };
-  storeSeen([...seen, { h, at: now, ...(tenant ? { t: tenant } : {}), ...(runId ? { runId } : {}) }]);
-  return { dup: false };
+  return store.claim(h, now, tenant, runId);
 }
 
 /** The claim's value (the run id it names, or "" for none), or null if unclaimed. */
@@ -157,11 +250,9 @@ async function claimOf(h: string, now: number): Promise<string | null> {
       cacheMissed("legacy", err);
     }
   }
-  const hit = pruneSeen(loadSeen(), now).find((s) => s.h === h);
+  const hit = await seenStore().get(h, now);
   return hit ? (hit.runId ?? "") : null;
 }
-
-
 
 /** Drop what has expired, then bound each tenant to its own newest
  *  IDEMPOTENCY_MAX. A single ring across accounts let one busy hook push
@@ -184,8 +275,10 @@ const hash = (s: string) => crypto.createHash("sha256").update(s).digest("hex").
 
 export type Admission =
   /** `request`: with an idempotency key, the delivery's request id — start
-   *  its run through startDelivery(), which makes it at most once. */
-  | { admit: true; request?: string }
+   *  its run through startDelivery(), which makes it at most once.
+   *  `window`: the throttle window this admission started, for its own
+   *  rollbackTrigger when the start fails (FOL-729, Codex r1). */
+  | { admit: true; request?: string; window?: TriggerWindow }
   /** Dropped. `reason` is what the caller tells the sender, and what goes in
    *  the log — a hook that answers 200 with no explanation looks broken. */
   | { admit: false; reason: "duplicate" | "throttled" | "quarantined" | "paused" | "halted" | "filtered" | "fenced"; detail: string }
@@ -229,7 +322,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -286,9 +379,13 @@ export async function admitTrigger(
   // the request's fenced lock (run-requests.ts, FOL-482). Here only a quick
   // look, so a redelivery is told so before it counts toward any window;
   // the lock is what decides.
-  const request = flow.idempotency && opts.deliveryKey ? deliveryRequest(flow.name, opts.deliveryKey) : undefined;
-  if (request) {
-    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, request);
+  const keyed = flow.idempotency && opts.deliveryKey ? deliveryRequest(flow.name, opts.deliveryKey) : undefined;
+  // A throttled flow whose caller starts it through startDelivery gets a
+  // request of its own: its window is started under the flow's throttle
+  // lock with the run, never at admission before the run exists (FOL-729).
+  const request = keyed ?? (flow.throttle && !flow.debounce && opts.startsThroughGate ? `thr.${crypto.randomBytes(12).toString("hex")}` : undefined);
+  if (keyed) {
+    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed);
     if (handled) {
       const detail = `already handled this ${flow.idempotency}${handled !== true ? ` (run ${handled})` : ""} — no run started`;
       note("duplicate", detail);
@@ -351,11 +448,33 @@ export async function admitTrigger(
     dirty = true;
   }
 
-  // ---- throttle: a floor between two runs.
+  // ---- throttle: a floor between two runs. Read under the flow's throttle
+  // lock, which a start made through the gate holds until its run is made or
+  // refused (withinThrottle): a delivery that arrives meanwhile waits for
+  // that answer, never reading a window whose run may not come (FOL-729).
+  // A caller that starts the run itself has its window started here, under
+  // the same lock, so two admissions at once cannot both pass.
+  let claimed: TriggerWindow | null = null;
   if (flow.throttle) {
-    const last = cursor.lastRunAt ?? 0;
-    const wait = last + flow.throttle * 1000 - now;
-    if (wait > 0) {
+    const claims = !request && !flow.debounce;
+    // Only the window's own write may have landed: a lock that was not
+    // taken, or a read under it that failed, wrote nothing, and is marked so
+    // an event stream reads the event again (FOL-729, Codex r1).
+    let writing = false;
+    const last = await underThrottleLock(tenant, workspace, flow.name, async () => {
+      const last = (await getCursor(tenant, workspace, flow.name)).lastRunAt ?? 0;
+      if (last + flow.throttle! * 1000 - now > 0) return last;
+      if (claims) {
+        writing = true;
+        await patchCursor(tenant, workspace, flow.name, { lastRunAt: now });
+        claimed = { wrote: now, prev: last || null };
+      }
+      return null;
+    }).catch((err: unknown) => {
+      if (!writing && err && typeof err === "object") (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+      throw err;
+    });
+    if (last !== null) {
       if (dirty) await patchCursor(tenant, workspace, flow.name, { quarantinedAt: null });
       const detail = `throttle: ${flow.throttle}s — the last run of this flow started ${Math.round((now - last) / 1000)}s ago`;
       note("throttled", detail);
@@ -365,18 +484,19 @@ export async function admitTrigger(
 
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
-    // A held connection's holder that let go writes no burst (FOL-686).
-    if (opts.fence && !opts.fence()) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     if (dirty) await patchCursor(tenant, workspace, flow.name, { quarantinedAt: null });
     // FOL-595: a burst merges events from any number of causes, so the run
     // it becomes is unattributed — never one member's by a race. Folded in
     // atomically (Codex r9). Never a keyed delivery: a flow that dedupes
     // does not debounce (config/idempotency-with-debounce, refused above).
+    // A held connection's holder that let go writes no burst (FOL-686): its
+    // fence is asked by the write itself, after every await (FOL-729).
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
-    });
+    }, opts.fence);
+    if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
     const detail = `debounce: ${flow.debounce}s — held, and fires once the events stop`;
     note("debounced", detail);
@@ -386,9 +506,13 @@ export async function admitTrigger(
   // A keyed delivery's window starts when its run is made (noteRunStarted),
   // not here: a start that died after admission would otherwise throttle
   // its own retry and drop it (FOL-686, Codex r8).
-  if (!request || dirty) await patchCursor(tenant, workspace, flow.name, { ...(request ? {} : { lastRunAt: now }), ...(dirty ? { quarantinedAt: null } : {}) });
+  const opens = !request && !claimed;
+  if (opens || dirty) await patchCursor(tenant, workspace, flow.name, { ...(opens ? { lastRunAt: now } : {}), ...(dirty ? { quarantinedAt: null } : {}) });
   note("started", "");
-  return request ? { admit: true, request } : { admit: true };
+  if (request) return { admit: true, request };
+  // The window this admission started, for its own rollback alone (Codex r1).
+  const window: TriggerWindow = claimed ?? { wrote: now, prev: cursor.lastRunAt ?? null };
+  return { admit: true, window };
 }
 
 
@@ -405,7 +529,8 @@ export function deliveryRequest(flow: string, deliveryKey: string): string {
 async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | true | null> {
   // Claimed by the gate as it was before FOL-686 (or by markLegacy), inside its 24 hours.
   const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now());
-  if (legacy !== null) return legacy || true;
+  // This delivery's own start in progress (holdLegacy) is decided under its lock.
+  if (legacy !== null && legacy !== makingMark(request)) return legacy || true;
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
   // Without the database the run records are the only answer, and a record
   // is visible before its run is queued (and taken back if that fails): only
@@ -431,26 +556,86 @@ export async function startDelivery(
   create: (id: string) => Promise<RunRecord>,
   deliveryKey?: string | null,
 ): Promise<import("./run-requests.ts").StartOnce> {
+  // A throttled start with no key of its own (`thr.<random>`): no copy of it
+  // can come again under this id, so there is nothing to look up — its run
+  // is made under the throttle lock alone, never after a scan of the
+  // workspace's run history (FOL-729, Codex r1).
+  if (request.startsWith("thr.") && !deliveryKey && flow.throttle) {
+    const { newRunId } = await import("../../foldrun-core/src/runner.ts");
+    return { made: await withinThrottle(tenant, workspace, flow, () => create(newRunId())) };
+  }
   const { startOnce } = await import("./run-requests.ts");
-  const r = await startOnce(
-    tenant,
-    workspace,
-    request,
-    { flow: flow.name, contextId: null, test: false, customer: null },
-    flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
-    // A pod still on the version before FOL-686 that claimed it first, read
-    // again under the lock (Codex r13).
-    async () => {
-      if (deliveryKey) {
-        const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow.name)}/${deliveryKey}`), Date.now());
-        if (legacy !== null) return { gone: legacy };
-      }
-      return null;
-    },
-  );
+  let held = false;
+  let r: import("./run-requests.ts").StartOnce;
+  try {
+    r = await startOnce(
+      tenant,
+      workspace,
+      request,
+      { flow: flow.name, contextId: null, test: false, customer: null },
+      flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
+      // A pod still on the version before FOL-686 that claimed it first, read
+      // again under the lock (Codex r13) — and claimed here in the same step,
+      // so one that asks while this run is being made is told it is taken
+      // (FOL-729: it could win its SET NX after this check).
+      async () => {
+        if (deliveryKey) {
+          const legacy = await holdLegacy(tenant, workspace, flow.name, deliveryKey, request);
+          if (legacy !== null) return { gone: legacy };
+          held = true;
+        }
+        return null;
+      },
+    );
+  } catch (err) {
+    // A start that left its run for the reconciler (queue.ts runLeftBy):
+    // the key names that run. Otherwise the hold stays as it is — never
+    // deleted: a failed start may still be made by its recovery, and a
+    // retry under the same request may hold the same mark by now (Codex
+    // r1). New pods take the mark as their own; an old pod starts nothing.
+    const left = (err as { runLeft?: unknown } | null)?.runLeft;
+    if (held && deliveryKey && typeof left === "string" && left) await markLegacy(tenant, workspace, flow.name, deliveryKey, left);
+    throw err;
+  }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
   return r;
 }
+
+/** The `idem:` value a start in progress holds: not a run id, and its own
+ *  request's, so a recovery of the same start takes it as its own. A pod
+ *  before FOL-686 reads any value as "seen" and starts nothing. */
+const makingMark = (request: string) => `making:${request}`;
+
+/** Claim the delivery's `idem:` key (Redis) for this start, as the gate before
+ *  FOL-686 would: null when it is ours now, else the value another holds (a
+ *  run id, or "" for a claim with none). Without Redis, the read alone: a pod
+ *  before FOL-686 kept its claims in its own memory or this box's file, and
+ *  neither is shared with a rolling deploy's other pods. */
+async function holdLegacy(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | null> {
+  const h = hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`);
+  const mark = makingMark(request);
+  const c = await cacheClient();
+  if (c) {
+    try {
+      const k = `idem:${h}`;
+      if ((await c.set(k, mark, "PX", IDEMPOTENCY_TTL_MS, "NX")) === "OK") {
+        // The fallback store may still hold an old claim made while Redis was away.
+        const before = await seenStore().get(h, Date.now()).catch(() => undefined);
+        if (!before) return null;
+        await c.del(k).catch(() => {});
+        return before.runId ?? "";
+      }
+      const v = await c.get(k);
+      if (v === mark) return null;
+      if (v !== null) return v;
+    } catch (err) {
+      cacheMissed("legacy-hold", err);
+    }
+  }
+  const legacy = await claimOf(h, Date.now());
+  return legacy === mark ? null : legacy;
+}
+
 
 /** The delivery as the gate before FOL-686 claimed it (its `idem:` key, or
  *  the file's entry), for 24 hours: a pod still on that version during a
@@ -471,9 +656,7 @@ async function markLegacy(tenant: string, workspace: string, flow: string, deliv
         cacheMissed("legacy-mark", err);
       }
     }
-    const now = Date.now();
-    const seen = pruneSeen(loadSeen(), now);
-    if (!seen.some((s) => s.h === h)) storeSeen([...seen, { h, at: now, t: tenant, ...(runId ? { runId } : {}) }]);
+    await seenStore().put(h, Date.now(), tenant, runId);
   } catch (err) {
     opsLog("warn", "trigger_gate.legacy_mark_failed", { tenant, workspace, flow, error: err instanceof Error ? err.message : String(err) });
   }
@@ -496,8 +679,7 @@ export class TriggerRefused extends Error {
  *  flow, across pods, so two deliveries with different keys cannot both start
  *  inside one window (FOL-686, Codex r9). */
 async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo, make: () => Promise<RunRecord>): Promise<RunRecord> {
-  const { withAdmissionLock } = await import("./flow-admission.ts");
-  return withAdmissionLock(JSON.stringify(["throttle", tenant, workspace, flow.name]), async () => {
+  return underThrottleLock(tenant, workspace, flow.name, async () => {
     const last = (await getCursor(tenant, workspace, flow.name)).lastRunAt ?? 0;
     const now = Date.now();
     if (last + flow.throttle! * 1000 > now) {
@@ -512,11 +694,22 @@ async function withinThrottle(tenant: string, workspace: string, flow: FlowInfo,
     try {
       return await make();
     } catch (err) {
-      await restoreLastRun(tenant, workspace, flow.name, now, last || null).catch((e) => cacheMissed("throttle-restore", e));
+      // A start that left its run for the reconciler (queue.ts runLeftBy)
+      // keeps its window: that run will go, and a retry inside the window is
+      // throttled rather than made a second time (FOL-729, Codex r1).
+      const left = (err as { runLeft?: unknown } | null)?.runLeft;
+      if (!(typeof left === "string" && left)) await restoreLastRun(tenant, workspace, flow.name, now, last || null).catch((e) => cacheMissed("throttle-restore", e));
       throw err;
     }
   });
 }
+
+/** One flow's throttle decisions, one at a time across pods (flow-admission.ts). */
+async function underThrottleLock<T>(tenant: string, workspace: string, flow: string, fn: () => Promise<T>): Promise<T> {
+  const { withAdmissionLock } = await import("./flow-admission.ts");
+  return withAdmissionLock(JSON.stringify(["throttle", tenant, workspace, flow]), fn);
+}
+
 
 /**
  * Has this exact request already been handled?
@@ -568,11 +761,7 @@ export async function noteRequestRun(
         cacheMissed("note-run", err);
       }
     }
-    const seen = loadSeen();
-    const hit = seen.find((s) => s.h === h);
-    if (!hit || hit.runId) return;
-    hit.runId = runId;
-    storeSeen(seen);
+    await seenStore().setRun(h, runId);
   } catch {
     // best effort: the claim already stopped the second run, which is the job
   }
@@ -596,11 +785,7 @@ export async function releaseRequestKey(tenant: string, workspace: string, scope
         cacheMissed("release", err);
       }
     }
-    const seen = loadSeen();
-    const i = seen.findIndex((s) => s.h === h && !s.runId);
-    if (i === -1) return;
-    seen.splice(i, 1);
-    storeSeen(seen);
+    await seenStore().release(h);
   } catch {
     // best effort
   }
@@ -618,14 +803,19 @@ export async function rollbackTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; reason?: string; code?: string } = {},
+  opts: { deliveryKey?: string | null; reason?: string; code?: string; window?: TriggerWindow } = {},
 ): Promise<void> {
   try {
-    // Nothing to release for a keyed delivery: its run is the claim, a start
-    // that failed left no run (queue.ts undoes one it could not queue), and
-    // its admission started no window (noteRunStarted does, once made).
-    if (!(flow.idempotency && opts.deliveryKey)) {
-      await patchCursor(tenant, workspace, flow.name, { lastRunAt: null });
+    // Nothing to release for a start made through the gate (a keyed
+    // delivery, a throttled one): its run is the claim, a start that failed
+    // left no run (queue.ts undoes one it could not queue), and its window
+    // was given back under the throttle lock (withinThrottle). Otherwise the
+    // window the failed admission started (its own token, never another's:
+    // Codex r1) is put back as it was, and only while it is still the one it
+    // wrote: a newer run's floor stays (FOL-729; it was cleared outright).
+    const claim = opts.window;
+    if (claim && !(flow.idempotency && opts.deliveryKey)) {
+      await restoreLastRun(tenant, workspace, flow.name, claim.wrote, claim.prev);
     }
     recordTriggerEvent(tenant, workspace, {
       t: new Date().toISOString(),
@@ -891,6 +1081,5 @@ export async function noteRunStarted(tenant: string, workspace: string, flow: st
 
 /** For tests: nothing remembered about any flow. */
 export async function resetTriggerState(): Promise<void> {
-  memorySeen = [];
   await resetFlowState();
 }
