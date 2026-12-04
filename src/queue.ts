@@ -246,8 +246,13 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // nothing left behind if what follows throws.
   const onPot = admittedOnPot(hold);
   let run: T;
+  let firstStamp: string | null = null;
   try {
     run = create();
+    // The record as create() wrote it, read at once: a pot run's admission
+    // is stamped on it only if nobody wrote it since (recovery may fail it
+    // meanwhile; FOL-713 B3b-4c).
+    if (onPot) firstStamp = runStamp(tenant, workspace, run.id);
   } catch (err) {
     await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
@@ -260,9 +265,17 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   try {
     if (snapshot) run.pricing = snapshot;
     if (onPot) run.reservationId = hold!;
-    if (snapshot || onPot) await writeRunAsync(tenant, workspace, run);
+    if (onPot) {
+      if (!firstStamp || !(await writeRunIfUnchanged(tenant, workspace, run, firstStamp))) throw new StampLost();
+    } else if (snapshot) await writeRunAsync(tenant, workspace, run);
     await bindReservation(tenant, hold, run.id);
   } catch (err) {
+    // Recovery decided this run before its admission reached it: its money
+    // ends here, and its record stays as recovery left it.
+    if (err instanceof StampLost) {
+      await abortReservation(tenant, hold, run.id, workspace).catch(() => {});
+      throw leftRun(err, run.id);
+    }
     // Not admitted after all: the record goes with its hold, so no run is
     // left that nothing will queue — a start either makes a queued run or
     // leaves none (FOL-686, Codex r8).
@@ -270,6 +283,19 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
     throw err;
   }
   return run;
+}
+
+/** For tests: a fault before a refused dispatch's hand-back (FOL-713 B3b-4c). */
+export const dispatchFaults: { beforeHandBack?: () => Promise<void> } = {};
+
+/** A run's record changed between its creation and its admission's stamp
+ *  (FOL-713 B3b-4c): recovery decided it first. */
+class StampLost extends Error {
+  status = 409;
+  code = "admission_expired";
+  constructor() {
+    super("this run was ended before its admission reached it — nothing was charged; start it again");
+  }
 }
 
 /** Take back a run admitted but not queued: its money first, then its record
@@ -2359,7 +2385,7 @@ export function startWorker() {
 
   let inFlight = 0;
   // The jobs this process is driving, so a shutdown can hand them back.
-  const driving = new Map<string, QueueJob>();
+  const driving = new Map<string, { job: QueueJob; token?: string }>();
 
   const tickOnce = async () => {
     // Not the holder → not a worker this tick. A web replica pointed at the
@@ -2384,8 +2410,10 @@ export function startWorker() {
         return;
       }
 
-      driving.set(claim.job.runId, claim.job);
+      driving.set(claim.job.runId, { job: claim.job, token: claim.token });
       void (async () => {
+        // Set while this worker must not let the job go (FOL-713 B3b-4c).
+        let keepClaim = false;
         // Renew the claim for as long as this run is driven. recoverStaleDb
         // hands back any claim older than the stale window, and nothing used
         // to renew one — so a run longer than that window was handed to the
@@ -2461,7 +2489,13 @@ export function startWorker() {
               // was lost): back to the queue while this worker still holds
               // it, never dropped with a funded hold (FOL-713 B3b-4c).
               if (!(await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token }))) {
+                // Kept claimed if even the hand-back fails: the claim's age
+                // lets recovery take it over; deleting the job would strand
+                // its funded hold.
+                keepClaim = true;
+                await dispatchFaults.beforeHandBack?.();
                 await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
+                keepClaim = false;
               }
               return;
             }
@@ -2588,7 +2622,7 @@ export function startWorker() {
           // A detached run was handed back already; releasing it here would
           // delete the job the next driver is about to claim (release is by
           // owner, and the hand-back cleared ours — but say it outright).
-          if (!detached) {
+          if (!detached && !keepClaim) {
             // Whichever store this came from knows how to let it go.
             await claim.release().catch((err) =>
               opsError("worker.release_failed", err, { runId: claim.job.runId }),
@@ -2652,9 +2686,11 @@ export function startWorker() {
         detachFromRunPods();
         // Each run's deadline (plan limits slice 4) is the next driver's now.
         disarmRunLengthTimers();
-        for (const job of driving.values()) {
+        for (const { job, token } of driving.values()) {
           try {
-            await handBack(job);
+            // Under its own claim (FOL-713 B3b-4c): a job another worker
+            // has taken since is never cleared from here.
+            await handBack(job, token);
             opsLog("info", "worker.handed_back", { runId: job.runId });
           } catch (err) {
             opsError("worker.hand_back_failed", err, { runId: job.runId });
