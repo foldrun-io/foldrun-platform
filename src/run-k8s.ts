@@ -355,6 +355,22 @@ export function killRunPods(runId: string, scope?: { tenant: string; workspace: 
   return list.length;
 }
 
+/** killRunPods off the worker's thread (plan limits slice 4, Codex r4): a
+ *  run-length stop fires on a timer beside every other run, and several at
+ *  once each waiting on a slow API server must not hold the worker past its
+ *  lease. Each call bounded at 10 s. */
+export async function killRunPodsAsync(runId: string, scope?: { tenant: string; workspace: string }): Promise<number> {
+  stopWaitingFor(runId);
+  const ns = namespace();
+  const got = await kc([
+    "get", "pods", "-n", ns, "-l", `${RUN_LABEL}=${runId}`,
+    "-o", `jsonpath={range .items[*]}pod/{.metadata.name} {.metadata.labels.${ACCOUNT_LABEL.replaceAll(".", "\\.")}}{"\\n"}{end}`,
+  ], undefined, 10_000, { stdoutOnly: true });
+  const list = runPodsToKill(got.out ?? "", scope?.tenant);
+  if (list.length) await kc(["delete", ...list, "-n", ns, "--wait=false"], undefined, 10_000);
+  return list.length;
+}
+
 /** Every account's steps waiting for room on the records — another
  *  worker's, and those whose runs wait in the queue — each under its own
  *  account's limits, as the room gate's fair order reads them. Read at
