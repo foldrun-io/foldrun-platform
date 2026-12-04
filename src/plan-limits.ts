@@ -23,7 +23,8 @@ const billing = async () => (await import("./billing.ts")).billing();
 export type PlanTier = "wallet" | "starter" | "pro" | "max";
 export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max"];
 
-/** Slice 1, then slice 2 (work at once), 3 (compute), 4 (run length, lane).
+/** Slice 1, then slice 2 (work at once), 3 (compute), 4 (run length, lane),
+ *  5 (API rate), 8 (storage), 7 (Fable).
  *  Later slices add names here with their settings. */
 export type PlanLimitName =
   | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
@@ -31,7 +32,8 @@ export type PlanLimitName =
   | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib"
   | "run_minutes" | "fast_lane"
   | "api_rate"
-  | "storage_gb";
+  | "storage_gb"
+  | "fable_models";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
  *  shortest gap between two scheduled fires; switch: allowed or not;
@@ -83,6 +85,10 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   // The stored files the plan includes; past it storage is charged by the
   // GB-month, as before. Nothing is refused.
   { name: "storage_gb", kind: "amount", unit: "GB", noun: "GB of stored files included", per: "account" },
+  // Fable models inside the plan: its credit pays for them and the
+  // model list offers them. Off, a Fable call is refused, or paid from the
+  // wallet with pay as you go on, and the list leaves Fable out.
+  { name: "fable_models", kind: "switch", noun: "Fable models", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);

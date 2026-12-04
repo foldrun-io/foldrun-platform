@@ -154,7 +154,8 @@ export interface SubscriptionTerms {
   /** The GB of stored files the size includes; beyond it storage is charged
    *  by the GB-month (27 Nov 2026). Absent from an older build. */
   storageGb?: number;
-  /** Fable is in Max only. */
+  /** Fable models are inside the plan: the plan limits' `fable_models`
+   *  figure while they hold, else the size's own (Max only). */
   fable: boolean;
   /** The size one up, for "used it up → upgrade"; null at the top. */
   upgradeTo: "starter" | "pro" | "max" | null;
@@ -668,6 +669,11 @@ export interface Billing {
   /** The plan the account holds now ("pro", "max"), or null (15 Nov 2026):
    *  what a per-plan default asks (model-choice.ts). Absent: no plans. */
   livePlan?(tenant: string): Promise<string | null>;
+  /** Does the account's live plan (or, with none, the wallet-only column)
+   *  include Fable models now? One switch every Fable decision reads (plan
+   *  limits slice 7, `fable_models`; off, the size's own: Max). Throws when
+   *  the plan cannot be read. Absent: no plans, so nothing is held back. */
+  fableIncluded?(tenant: string): Promise<boolean>;
   /** Every account that holds a live plan now (16 Nov 2026): the accounts
    *  whose runs go on their Claude subscription when they bring no model key
    *  (model-choice.ts onSubscription). The runner asks synchronously, so this

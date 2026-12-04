@@ -4279,14 +4279,15 @@ function resolvedModelOf(id: string, models: GatewayWho["grant"]["models"], leas
   }
 }
 
-/** Whether an account's model list leaves Fable out: everyone but a live
- *  Max plan (owner, 2 Dec 2026: "only offers for max"). Unread plan: left
- *  out. An install that sells no plans (no livePlan): offered. */
+/** Whether an account's model list leaves Fable out: every account whose
+ *  plan does not include Fable (owner, 2 Dec 2026: "only offers for max";
+ *  plan limits slice 7: the `fable_models` figure decides). Unread plan:
+ *  left out. An install that sells no plans (no fableIncluded): offered. */
 async function fableHiddenFor(tenant: string): Promise<boolean> {
-  const read = billing().livePlan;
+  const read = billing().fableIncluded;
   if (!read) return false;
   try {
-    return (await read(tenant)) !== "max";
+    return !(await read(tenant));
   } catch {
     return true;
   }
