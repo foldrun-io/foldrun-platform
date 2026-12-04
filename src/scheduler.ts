@@ -886,7 +886,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         else await make();
       } catch (err) {
         if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
-        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
         throw err;
       }
       opsLog("info", "scheduler.queued", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule", secs: spread ? Math.round(spread / 1000) : 0 });
@@ -923,7 +923,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         else await make();
       } catch (err) {
         if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
-        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
         throw err;
       }
       // Never the watched URL: its query can be a credential.

@@ -823,17 +823,19 @@ test("a plain trigger's failed start gives back only its own window, never a new
     const old = Date.now() - 60 * 60_000;
     await noteRunStarted("acme", "desk", "orders", old); // an hour ago: outside the window
     const t0 = Date.now();
-    assert.equal((await admitTrigger("acme", "desk", f, { body: "a", now: t0 })).admit, true);
+    const ga = await admitTrigger("acme", "desk", f, { body: "a", now: t0 });
+    assert.equal(ga.admit, true);
     // A person's run is queued while this start is still being made, then the start fails.
     const manual = t0 + 5;
     await noteRunStarted("acme", "desk", "orders", manual);
-    await rollbackTrigger("acme", "desk", f, { reason: "queue down" });
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(ga.admit && ga.window ? { window: ga.window } : {}) });
     assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, manual, "the person's run's window stays");
     // And alone, a failed start puts back the floor that was there before it.
     await noteRunStarted("acme", "desk", "orders", old);
     const t1 = Date.now() + 10;
-    assert.equal((await admitTrigger("acme", "desk", f, { body: "b", now: t1 })).admit, true);
-    await rollbackTrigger("acme", "desk", f, { reason: "queue down" });
+    const gb = await admitTrigger("acme", "desk", f, { body: "b", now: t1 });
+    assert.equal(gb.admit, true);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(gb.admit && gb.window ? { window: gb.window } : {}) });
     assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, old, "the earlier floor, not none");
   } finally {
     w.done();
@@ -934,6 +936,26 @@ test("a throttle window that cannot be read under its lock is a failure that wro
     assert.equal(unwrittenFailure(err), true, "nothing was written: the caller may read it again");
   } finally {
     (fs as { readFileSync: unknown }).readFileSync = read;
+    w.done();
+  }
+});
+
+test("a failed start gives back its own admission's window, not a later admission's (FOL-729, Codex r1)", async () => {
+  const w = workspace({});
+  try {
+    const { getCursor } = await import("../src/flow-state.ts");
+    const f = flow("throttle: 1s");
+    const t0 = Date.now() - 10_000;
+    const a = await admitTrigger("acme", "desk", f, { body: "a", now: t0 });
+    assert.ok(a.admit);
+    // A's start is still going past its interval when B is admitted.
+    const b = await admitTrigger("acme", "desk", f, { body: "b", now: t0 + 2_000 });
+    assert.ok(b.admit);
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(a.admit && a.window ? { window: a.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, t0 + 2_000, "B's window stands");
+    await rollbackTrigger("acme", "desk", f, { reason: "queue down", ...(b.admit && b.window ? { window: b.window } : {}) });
+    assert.equal((await getCursor("acme", "desk", "orders")).lastRunAt, t0, "B's own failure puts A's back");
+  } finally {
     w.done();
   }
 });

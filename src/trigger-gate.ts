@@ -23,6 +23,7 @@
 // Redis where there is one, and in the database (or the file) beside it, so
 // every pod answers "seen it" the same way.
 
+import type { TriggerWindow } from "../../foldrun-core/src/platform.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -274,8 +275,10 @@ const hash = (s: string) => crypto.createHash("sha256").update(s).digest("hex").
 
 export type Admission =
   /** `request`: with an idempotency key, the delivery's request id — start
-   *  its run through startDelivery(), which makes it at most once. */
-  | { admit: true; request?: string }
+   *  its run through startDelivery(), which makes it at most once.
+   *  `window`: the throttle window this admission started, for its own
+   *  rollbackTrigger when the start fails (FOL-729, Codex r1). */
+  | { admit: true; request?: string; window?: TriggerWindow }
   /** Dropped. `reason` is what the caller tells the sender, and what goes in
    *  the log — a hook that answers 200 with no explanation looks broken. */
   | { admit: false; reason: "duplicate" | "throttled" | "quarantined" | "paused" | "halted" | "filtered" | "fenced"; detail: string }
@@ -451,7 +454,7 @@ export async function admitTrigger(
   // that answer, never reading a window whose run may not come (FOL-729).
   // A caller that starts the run itself has its window started here, under
   // the same lock, so two admissions at once cannot both pass.
-  let claimed = false;
+  let claimed: TriggerWindow | null = null;
   if (flow.throttle) {
     const claims = !request && !flow.debounce;
     // Only the window's own write may have landed: a lock that was not
@@ -464,8 +467,7 @@ export async function admitTrigger(
       if (claims) {
         writing = true;
         await patchCursor(tenant, workspace, flow.name, { lastRunAt: now });
-        windowClaims.set(keyOf(tenant, workspace, flow.name), { wrote: now, prev: last || null });
-        claimed = true;
+        claimed = { wrote: now, prev: last || null };
       }
       return null;
     }).catch((err: unknown) => {
@@ -479,7 +481,6 @@ export async function admitTrigger(
       return { admit: false, reason: "throttled", detail };
     }
   }
-  if (request) windowClaims.delete(keyOf(tenant, workspace, flow.name));
 
   // ---- debounce: wait for the burst to stop, then fire once.
   if (flow.debounce) {
@@ -506,10 +507,12 @@ export async function admitTrigger(
   // not here: a start that died after admission would otherwise throttle
   // its own retry and drop it (FOL-686, Codex r8).
   const opens = !request && !claimed;
-  if (opens) windowClaims.set(keyOf(tenant, workspace, flow.name), { wrote: now, prev: cursor.lastRunAt ?? null });
   if (opens || dirty) await patchCursor(tenant, workspace, flow.name, { ...(opens ? { lastRunAt: now } : {}), ...(dirty ? { quarantinedAt: null } : {}) });
   note("started", "");
-  return request ? { admit: true, request } : { admit: true };
+  if (request) return { admit: true, request };
+  // The window this admission started, for its own rollback alone (Codex r1).
+  const window: TriggerWindow = claimed ?? { wrote: now, prev: cursor.lastRunAt ?? null };
+  return { admit: true, window };
 }
 
 
@@ -695,11 +698,6 @@ async function underThrottleLock<T>(tenant: string, workspace: string, flow: str
   return withAdmissionLock(JSON.stringify(["throttle", tenant, workspace, flow]), fn);
 }
 
-/** The window an admission in this process started for a caller that starts
- *  the run itself: what it wrote and what was there before, so a failed
- *  start (rollbackTrigger, same process) puts back exactly that, and only
- *  while it is still the value it wrote (FOL-729). */
-const windowClaims = new Map<string, { wrote: number; prev: number | null }>();
 
 /**
  * Has this exact request already been handled?
@@ -793,20 +791,18 @@ export async function rollbackTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; reason?: string; code?: string } = {},
+  opts: { deliveryKey?: string | null; reason?: string; code?: string; window?: TriggerWindow } = {},
 ): Promise<void> {
   try {
     // Nothing to release for a start made through the gate (a keyed
     // delivery, a throttled one): its run is the claim, a start that failed
     // left no run (queue.ts undoes one it could not queue), and its window
     // was given back under the throttle lock (withinThrottle). Otherwise the
-    // window this process's admission started is put back as it was, and
-    // only while it is still the one it wrote: a newer run's floor stays
-    // (FOL-729; it was cleared outright).
-    const k = keyOf(tenant, workspace, flow.name);
-    const claim = windowClaims.get(k);
+    // window the failed admission started (its own token, never another's:
+    // Codex r1) is put back as it was, and only while it is still the one it
+    // wrote: a newer run's floor stays (FOL-729; it was cleared outright).
+    const claim = opts.window;
     if (claim && !(flow.idempotency && opts.deliveryKey)) {
-      windowClaims.delete(k);
       await restoreLastRun(tenant, workspace, flow.name, claim.wrote, claim.prev);
     }
     recordTriggerEvent(tenant, workspace, {
@@ -1073,6 +1069,5 @@ export async function noteRunStarted(tenant: string, workspace: string, flow: st
 
 /** For tests: nothing remembered about any flow. */
 export async function resetTriggerState(): Promise<void> {
-  windowClaims.clear();
   await resetFlowState();
 }

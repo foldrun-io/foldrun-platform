@@ -68,9 +68,10 @@ if (!url) {
     const f = parseFlow("orders.md", "---\nname: orders\ntrigger: webhook\nthrottle: 10m\n---\n\n1. [[a]] — go\n");
     const gates = await Promise.all(["a", "b", "c"].map((body) => admitTrigger(t, "desk", f, { body })));
     assert.deepEqual(gates.map((g) => (g.admit ? "admit" : g.reason)).sort(), ["admit", "throttled", "throttled"]);
+    const won = gates.find((g) => g.admit);
     const manual = Date.now() + 5;
     await noteRunStarted(t, "desk", "orders", manual);
-    await rollbackTrigger(t, "desk", f, { reason: "queue down" });
+    await rollbackTrigger(t, "desk", f, { reason: "queue down", ...(won?.admit && won.window ? { window: won.window } : {}) });
     assert.equal((await fsx.getCursor(t, "desk", "orders")).lastRunAt, manual, "a newer run's window stays");
   });
 

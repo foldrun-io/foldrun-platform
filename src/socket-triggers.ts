@@ -438,7 +438,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     } else await start();
   } catch (err) {
     if (err instanceof TriggerRefused) return "dropped"; // throttled at the start: written down, nothing made
-    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err) });
+    await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
     // Not handled here: the next holder (an event stream) sees it again —
     // the holder let go, or something failed that was not a refusal.
     // Only a fence is: it is asked before the run is written, so nothing
