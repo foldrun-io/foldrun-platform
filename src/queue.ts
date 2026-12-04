@@ -249,10 +249,17 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   let firstStamp: string | null = null;
   try {
     run = create();
-    // The record as create() wrote it, read at once: a pot run's admission
-    // is stamped on it only if nobody wrote it since (recovery may fail it
-    // meanwhile; FOL-713 B3b-4c).
-    if (onPot) firstStamp = runStamp(tenant, workspace, run.id);
+    // A pot run's admission is stamped on its record only while that record
+    // is still the queued one create() wrote: the stamp is read first, then
+    // the record it covers (a write between the two moves the stamp, and the
+    // conditional write below fails); a record recovery already ended is
+    // never brought back (FOL-713 B3b-4c, Codex r5).
+    if (onPot) {
+      await admitFaults.afterCreate?.(run);
+      firstStamp = runStamp(tenant, workspace, run.id);
+      const seen = readRun(tenant, workspace, run.id);
+      if (!seen || seen.status !== "queued" || (seen.reservationId ?? null) !== null) firstStamp = null;
+    }
   } catch (err) {
     await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
@@ -284,6 +291,26 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   }
   return run;
 }
+
+/** A claimed job's hand-back that failed, tried again until it lands or the
+ *  claim is no longer this worker's (FOL-713 B3b-4c): the job stays claimed
+ *  meanwhile, never deleted. Stops when the worker stops. */
+async function handBackUntilDone(job: QueueJob, token: string | undefined, waitMs = Number(process.env.FOLDRUN_HANDBACK_RETRY_MS) || 5_000): Promise<void> {
+  if (!token || !databaseEnabled()) return;
+  for (let i = 0; i < 10_000 && started; i++) {
+    await new Promise((r) => setTimeout(r, Math.min(60_000, waitMs * 2 ** Math.min(i, 4))));
+    try {
+      await dispatchFaults.beforeHandBack?.();
+      await handBackDb(job.runId, token, job.notBefore ?? null);
+      return;
+    } catch {
+      // still unreachable: try again
+    }
+  }
+}
+
+/** For tests: a step between a pot run's record and its admission's stamp. */
+export const admitFaults: { afterCreate?: (run: RunRecord) => Promise<void> | void } = {};
 
 /** For tests: a fault before a refused dispatch's hand-back (FOL-713 B3b-4c). */
 export const dispatchFaults: { beforeHandBack?: () => Promise<void> } = {};
@@ -2414,6 +2441,21 @@ export function startWorker() {
       void (async () => {
         // Set while this worker must not let the job go (FOL-713 B3b-4c).
         let keepClaim = false;
+        // Every deferral of this claimed job: back to pending under this
+        // claim, never the clearing upsert; and never deleted by the release
+        // below — a hand-back that fails is retried in the background until
+        // it lands or the claim is someone else's, so a funded hold is never
+        // stranded or dropped (FOL-713 B3b-4c, Codex r5).
+        const defer = async (job: QueueJob) => {
+          keepClaim = true;
+          try {
+            await dispatchFaults.beforeHandBack?.();
+            await handBack(job, claim.token);
+          } catch (err) {
+            opsError("worker.hand_back_failed", err, { runId: job.runId });
+            void handBackUntilDone(job, claim.token);
+          }
+        };
         // Renew the claim for as long as this run is driven. recoverStaleDb
         // hands back any claim older than the stale window, and nothing used
         // to renew one — so a run longer than that window was handed to the
@@ -2463,7 +2505,7 @@ export function startWorker() {
           // carries parkedAt, and a rerun's copied step times say nothing
           // about whether the new run itself ever ran.
           if (run && run.status === "queued" && !run.parkedAt && pauseOf(await adminState(tenant), workspace)) {
-            await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
+            await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
             return;
           }
           // The subscription again, before compute is taken (23 Nov 2026):
@@ -2475,13 +2517,13 @@ export function startWorker() {
             // B3b-4): failed here, never started.
             const gone = await admissionExpired(tenant, workspace, run, claim.token);
             if (gone === "retry") {
-              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
+              await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;
             }
             if (gone) return;
             const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined);
             if (no === "retry") {
-              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
+              await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;
             }
             if (no) {
@@ -2489,13 +2531,7 @@ export function startWorker() {
               // was lost): back to the queue while this worker still holds
               // it, never dropped with a funded hold (FOL-713 B3b-4c).
               if (!(await notStartedForBilling(tenant, workspace, run, no, { claim: claim.token }))) {
-                // Kept claimed if even the hand-back fails: the claim's age
-                // lets recovery take it over; deleting the job would strand
-                // its funded hold.
-                keepClaim = true;
-                await dispatchFaults.beforeHandBack?.();
-                await handBack({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() }, claim.token);
-                keepClaim = false;
+                await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               }
               return;
             }
@@ -2515,7 +2551,7 @@ export function startWorker() {
             // The finally below removes the claim file and gives the slot
             // back — doing either here double-counted: every deferral
             // leaked inFlight downward, quietly raising real concurrency.
-            await handBack(claim.job, claim.token);
+            await defer(claim.job);
             return;
           }
 
@@ -2536,7 +2572,7 @@ export function startWorker() {
             // The finally below removes the claim file and gives the slot
             // back — doing either here double-counted: every deferral
             // leaked inFlight downward, quietly raising real concurrency.
-            await handBack(claim.job, claim.token);
+            await defer(claim.job);
             return;
           }
           // Cloud koder turns at once (FOL-713 step 6, slice 2): the plan's
@@ -2555,7 +2591,7 @@ export function startWorker() {
               return true;
             });
             if (full) {
-              await handBack({ ...claim.job, notBefore: new Date(Date.now() + 2_000 + Math.floor(Math.random() * 4_000)).toISOString() });
+              await defer({ ...claim.job, notBefore: new Date(Date.now() + 2_000 + Math.floor(Math.random() * 4_000)).toISOString() });
               return;
             }
           }
@@ -2579,7 +2615,7 @@ export function startWorker() {
             const notBefore = settled ? parkedNotBefore(settled) : null;
             if (notBefore) {
               // Cleanup is the finally's; see the gates above.
-              await handBack({ ...claim.job, notBefore }, claim.token);
+              await defer({ ...claim.job, notBefore });
               return;
             }
             if (settled && (settled.status === "completed" || settled.status === "failed")) {
