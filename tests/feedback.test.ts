@@ -140,6 +140,19 @@ test("stored with the team, person and credential; a credential lists only what 
   await assert.rejects(fb.setFeedbackStatus(a1.id, "done" as never, "op"), (e: unknown) => e instanceof FeedbackError && e.status === 400);
   await assert.rejects(fb.setFeedbackStatus("fb_nope", "closed", "op"), (e: unknown) => e instanceof FeedbackError && e.status === 404);
 
+  // Conditional (the console's triage key, 5 Dec 2026): only from the status named, decided in the write; a report
+  // already moved on is answered as it stands, never reopened; a missing one is still a 404.
+  const a3 = (await fb.listFeedback({ tenant: T, status: "new" })).rows[0];
+  const first = await fb.setFeedbackStatus(a3.id, "seen", "machine:mk_test", new Date("2026-12-05T01:00:00Z"), { from: "new" });
+  assert.deepEqual([first.changed, first.feedback.status, first.feedback.statusBy], [true, "seen", "machine:mk_test"]);
+  const again = await fb.setFeedbackStatus(a3.id, "seen", "machine:mk_other", new Date("2026-12-05T02:00:00Z"), { from: "new" });
+  assert.deepEqual([again.changed, again.feedback.status, again.feedback.statusBy, again.feedback.statusAt], [false, "seen", "machine:mk_test", "2026-12-05T01:00:00.000Z"]);
+  await fb.setFeedbackStatus(a3.id, "closed", "op@foldrun.io");
+  const closed = await fb.setFeedbackStatus(a3.id, "seen", "machine:mk_test", undefined, { from: "new" });
+  assert.deepEqual([closed.changed, closed.feedback.status, closed.feedback.statusBy], [false, "closed", "op@foldrun.io"], "a closed report is never reopened");
+  await assert.rejects(fb.setFeedbackStatus("fb_nope", "seen", "machine:mk_test", undefined, { from: "new" }), (e: unknown) => e instanceof FeedbackError && e.status === 404);
+  await assert.rejects(fb.setFeedbackStatus(a3.id, "seen", "m", undefined, { from: "open" as never }), (e: unknown) => e instanceof FeedbackError && e.status === 400);
+
   // Without a database they are a file in the data folder, kept across restarts.
   if (!url) assert.equal((JSON.parse(fs.readFileSync(path.join(root, ".feedback.json"), "utf8")) as unknown[]).length, 6);
 
