@@ -308,23 +308,24 @@ export class BrowseRefusal extends Error {
 /** The plan's cloud browsers at once for an account (FOL-713 step 6, slice
  *  2; limits.ts accountBrowsers), or null for no figure of the plan's. Read
  *  through a short cache: a claim asks it for every account in line. */
-const capCache = new Map<string, { at: number; cap: number | null }>();
+type BrowserCap = number | "unlimited" | null;
+const capCache = new Map<string, { at: number; cap: BrowserCap }>();
 const CAP_TTL_MS = 10_000;
-let capReader: ((tenant: string) => Promise<number | null>) | null = null;
+let capReader: ((tenant: string) => Promise<BrowserCap>) | null = null;
 /** Tests: answer the plan's figure without billing. null puts the real reader back. */
-export function setBrowserCapForTests(read: ((tenant: string) => Promise<number | null>) | null): void {
+export function setBrowserCapForTests(read: ((tenant: string) => Promise<BrowserCap>) | null): void {
   capReader = read;
   capCache.clear();
 }
 /** The figure, or "unreadable" when the account's plan cannot be read now
  *  (not cached: asked again next time). */
-async function browserCap(tenant: string, now = Date.now()): Promise<number | null | "unreadable"> {
+async function browserCap(tenant: string, now = Date.now(), opts: { fresh?: boolean } = {}): Promise<BrowserCap | "unreadable"> {
   const hit = capCache.get(tenant);
-  if (hit && now - hit.at < CAP_TTL_MS) return hit.cap;
+  if (!opts.fresh && hit && now - hit.at < CAP_TTL_MS) return hit.cap;
   // Imported where asked: limits.ts reaches billing, which this file's
   // tests and the browse service do not load.
   const read = capReader ?? (await import("./limits.ts")).accountBrowsers;
-  let cap: number | null;
+  let cap: BrowserCap;
   try {
     cap = await read(tenant);
   } catch (err) {
@@ -340,7 +341,7 @@ async function browserCap(tenant: string, now = Date.now()): Promise<number | nu
  *  once: the install's per-account figure, or with a plan's browsers at
  *  once, that many running and the install's figure more waiting behind
  *  them for a browser of the account's own. */
-const accountLiveCap = (cap: number | null) => (cap === null ? LIMITS.liveJobsPerAccount : cap + LIMITS.liveJobsPerAccount);
+const accountLiveCap = (cap: BrowserCap) => (cap === null ? LIMITS.liveJobsPerAccount : cap === "unlimited" ? LIMITS.liveJobsTotal : cap + LIMITS.liveJobsPerAccount);
 
 /** Queue one job, inside the per-key and per-account limits. */
 export async function queueBrowseJob(o: { tenant: string; keyId: string | null; input: BrowseInput; invocation?: string; id?: string; startMs?: number }, now = Date.now()): Promise<BrowseJob> {
@@ -553,9 +554,9 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
         continue;
       }
       // The plan's browsers at once: one past it waits in line, inside its start allowance.
-      const cap = await browserCap(j.tenant, now);
+      const cap = await browserCap(j.tenant, now, { fresh: true });
       if (cap === "unreadable") continue;
-      if (cap !== null && [...mem.values()].filter((x) => x.tenant === j.tenant && (x.state === "running" || x.state === "sent") && x.deadline > now).length >= cap) continue;
+      if (typeof cap === "number" && [...mem.values()].filter((x) => x.tenant === j.tenant && (x.state === "running" || x.state === "sent") && x.deadline > now).length >= cap) continue;
       if (j.state !== "queued") continue;
       j.state = "running";
       j.worker = WORKER;
@@ -573,12 +574,14 @@ async function claim(now = Date.now()): Promise<BrowseJob | null> {
   const caps = new Map<string, number>();
   const seen: string[] = [];
   for (const { tenant } of head.rows as { tenant: string }[]) {
-    const cap = await browserCap(tenant, now);
+    // Fresh at the claim (Codex r2 #1): a pod's cached figure from before a
+    // move down never takes a browser the account no longer has.
+    const cap = await browserCap(tenant, now, { fresh: true });
     // An account whose plan cannot be read now waits for the next claim; the
     // others go on (Codex r1 #11).
     if (cap === "unreadable") continue;
     seen.push(tenant);
-    if (cap !== null) caps.set(tenant, cap);
+    if (typeof cap === "number") caps.set(tenant, cap);
   }
   if (!seen.length) return null;
   const capOf = JSON.stringify(Object.fromEntries(caps));

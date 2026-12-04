@@ -198,6 +198,17 @@ test("plan limits, slice 2: an account whose plan cannot be read is let in at th
   }
 });
 
+test("plan limits, slice 2: unlimited browsers is none of the account's own, only the shared queue's bound (Codex r2 #3)", async () => {
+  bj.resetBrowseJobsForTests();
+  bj.setBrowserCapForTests(async () => "unlimited");
+  try {
+    for (let i = 0; i < 4; i++) await bj.queueBrowseJob({ tenant: "acme", keyId: `k${i}`, input: input() });
+    assert.equal(await bj.runningBrowseCount("acme"), 0);
+  } finally {
+    bj.setBrowserCapForTests(null);
+  }
+});
+
 test("a caller that leaves before the claim: cancelled, no pod made, no call sent", async () => {
   bj.resetBrowseJobsForTests();
   const { deps, seen } = fakeDeps();

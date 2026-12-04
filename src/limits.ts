@@ -109,15 +109,20 @@ export async function accountCodeSessions(tenant: string): Promise<number | null
 
 /** How many cloud browser calls with no run behind them (browse-jobs.ts)
  *  this account may have running at once: the plan's figure, where the
- *  install charges; null keeps the install's own per-account figure. */
-export async function accountBrowsers(tenant: string): Promise<number | null> {
+ *  install charges; "unlimited", no figure of the account's own (the shared
+ *  queue's bound holds); null keeps the install's own per-account figure. */
+export async function accountBrowsers(tenant: string): Promise<number | "unlimited" | null> {
   if (!billing().enabled()) return null;
-  return leverCount((await billing().plan(tenant))?.browsers);
+  const v = (await billing().plan(tenant))?.browsers;
+  return v === "unlimited" ? "unlimited" : leverCount(v);
 }
 
-/** The conversation a koder cloud job is started as: its session's id and
- *  `.job<n>-<six letters of its request id>` (foldrun-cli cloudJobContext). */
-const CLOUD_JOB_CONTEXT = /\.job[0-9]{1,6}-[A-Za-z0-9]{1,6}$/;
+/** The conversation a koder cloud job is started as: its session's id
+ *  (`code-` and 16 hex, foldrun-cli newContext) and `.job<n>-<six letters of
+ *  its request id>` (cloudJobContext). Only koder's own session ids: a
+ *  caller's conversation that happens to end the same way is not one
+ *  (Codex r2 #4); a session started with its own --context is not seen. */
+const CLOUD_JOB_CONTEXT = /^code-[0-9a-f]{16}\.job[0-9]{1,6}-[A-Za-z0-9]{1,6}$/;
 
 /** Is this run a cloud koder turn? A turn koder starts runs on a snapshot
  *  of the person's folder (POST …/agents/<a>/run with `snapshot`), as a

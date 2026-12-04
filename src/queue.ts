@@ -1842,9 +1842,19 @@ async function accountCapFor(tenant: string): Promise<number | null> {
  *  plan bought while runs wait would not let them start until one ended. */
 const CAP_REFRESH_MS = 30_000;
 let capsRefreshedAt = 0;
+let capsRefreshing = false;
 export async function refreshWaitingCaps(now = Date.now()): Promise<number> {
-  if (!databaseEnabled() || now - capsRefreshedAt < CAP_REFRESH_MS) return 0;
-  capsRefreshedAt = now;
+  // One pass at a time, and the next one a full interval after this one ends (Codex r2 #5).
+  if (!databaseEnabled() || capsRefreshing || now - capsRefreshedAt < CAP_REFRESH_MS) return 0;
+  capsRefreshing = true;
+  try {
+    return await refreshPass();
+  } finally {
+    capsRefreshing = false;
+    capsRefreshedAt = Date.now();
+  }
+}
+async function refreshPass(): Promise<number> {
   let changed = 0;
   const seen = new Map<string, (number | null)[]>();
   for (const r of await waitingCapsDb()) seen.set(r.tenant, [...(seen.get(r.tenant) ?? []), r.cap]);
@@ -2386,8 +2396,16 @@ export function startWorker() {
           // both see each other and both go back, each after its own short
           // wait, so one of them takes the slot next time.
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking && isCodeTurn(run)) {
-            const codeCap = await accountCodeSessions(tenant);
-            if (codeCap !== null && (await countRunningCodeTurns(tenant, runId)) >= codeCap) {
+            // A count or a plan that cannot be read now: the turn goes back to
+            // wait a little, never dropped from the queue (Codex r2 #2).
+            const full = await (async () => {
+              const codeCap = await accountCodeSessions(tenant);
+              return codeCap !== null && (await countRunningCodeTurns(tenant, runId)) >= codeCap;
+            })().catch((err) => {
+              opsError("worker.code_turn_cap_unreadable", err, { tenant, runId }, "warn");
+              return true;
+            });
+            if (full) {
               await handBack({ ...claim.job, notBefore: new Date(Date.now() + 2_000 + Math.floor(Math.random() * 4_000)).toISOString() });
               return;
             }

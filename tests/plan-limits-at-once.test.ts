@@ -50,8 +50,10 @@ test("a cloud koder turn: a run on a snapshot of the folder, or a session's own 
   assert.equal(isCodeTurn({ context: { id: "s1", key: "s1" } as RunRecord["context"] }), false, "a conversation's turn that is not the session's own");
   assert.equal(isCodeTurn({}), false);
   // A cloud job sent with no folder: its conversation is named for the job (foldrun-cli cloudJobContext; Codex r1 #3).
-  assert.equal(isCodeTurn({ context: { id: "koder-7f3a.job2-a1b2c3", key: "k" } as RunRecord["context"] }), true);
+  assert.equal(isCodeTurn({ context: { id: "code-0123456789abcdef.job2-a1b2c3", key: "k" } as RunRecord["context"] }), true);
   assert.equal(isCodeTurn({ context: { id: "support-chat-42", key: "k" } as RunRecord["context"] }), false);
+  // A caller's own conversation that only ends like a job is not one (Codex r2 #4).
+  assert.equal(isCodeTurn({ context: { id: "invoice.job2-a1b2c3", key: "k" } as RunRecord["context"] }), false);
 });
 
 test("the levers are the plan's, read only where the install charges; a missing, zero or fractional one is none", async () => {
@@ -66,6 +68,9 @@ test("the levers are the plan's, read only where the install charges; a missing,
   await withBilling({ enabled: () => true, plan: async () => ({ codeSessions: 0, browsers: 1.5 }) }, async () => {
     assert.equal(await accountCodeSessions("acme"), null);
     assert.equal(await accountBrowsers("acme"), null);
+  });
+  await withBilling({ enabled: () => true, plan: async () => ({ browsers: "unlimited" }) }, async () => {
+    assert.equal(await accountBrowsers("acme"), "unlimited");
   });
   await withBilling({ enabled: () => true, plan: async () => null }, async () => {
     assert.equal(await accountCodeSessions("acme"), null);
