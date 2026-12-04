@@ -538,7 +538,11 @@ test("mode=aria interactive=true keeps only what can be acted on", () => {
 
 test("an action takes @e4 wherever it takes a selector, and fails by name rather than guess", () => {
   const src = browser.wrapper!.content;
-  assert.match(src, /async function target\(sel\) \{\n  if \(isRef\(sel\)\) return refTarget\(sel\);/, "every action finds its element through target()");
+  assert.match(src, /async function target\(sel, o = \{\}\) \{\n  if \(isRef\(sel\)\) return refTarget\(sel\);/, "every action finds its element through target()");
+  // Plain words that match no selector are a control's name: exact before partial, never for a wait (Codex, 4 Dec 2026).
+  assert.match(src, /for \(const exact of \[true, false\]\)/);
+  assert.equal((src.match(/target\(v, \{ names: false \}\)\)\.first\(\)\.waitFor/g) ?? []).length, 2, "both waits take no name");
+  assert.match(src, /locate\(sc, sel\)\.or\(any\)/, "nothing yet: whichever comes first, the selector or the exact name");
   assert.match(src, /ariaSnapshot\(\{ mode: "ai", timeout: ARIA_TIMEOUT, \.\.\.\(ariaDepth \? \{ depth: ariaDepth \} : \{\}\) \}\)/, "the aria snapshot is capped so it cannot hang on a heavy page");
   assert.match(src, /returning the visible text instead/, "on timeout it falls back to visible text");
   assert.match(src, /getByRole\(r\.role/, "found again through the public API, not the unlisted aria-ref selector");
