@@ -13,7 +13,7 @@
 import crypto from "node:crypto";
 import { contextKey } from "../../foldrun-core/src/conversation.ts";
 import { db } from "./db.ts";
-import { SessionMessagesUnavailable } from "./session-messages.ts";
+import { projectLockName, SessionMessagesUnavailable } from "./session-messages.ts";
 
 const pool = () => {
   const p = db();
@@ -50,21 +50,40 @@ export async function mayUseSession(tenant: string, workspace: string, context: 
 
 type Direction = "in" | "out";
 
-/** `in`: `holder` takes `other`'s messages unasked. `out`: `holder` may write to `other` unasked. Only holder's owner may grant. */
+/** `in`: `holder` takes `other`'s messages unasked. `out`: `holder` may write to `other` unasked. Only holder's owner may
+ *  grant. Under the project's lock (shared) with the owner read in the same transaction, so a rename or delete, which
+ *  holds it alone, never leaves a grant behind under a name a new project may take (FOL-466, Codex). */
 export async function grantTrust(m: { tenant: string; workspace: string; direction: Direction; holder: string; other: string; by: string }): Promise<{ id: string }> {
-  if (!(await mayUseSession(m.tenant, m.workspace, m.holder, m.by))) throw new NotOwner(`only the owner of ${m.holder} may grant for it`);
   const [receiver, sender] = m.direction === "in" ? [m.holder, m.other] : [m.other, m.holder];
-  const open = await pool().query<{ id: string }>(
-    `SELECT id FROM session_trust WHERE tenant=$1 AND workspace=$2 AND direction=$3 AND receiver_key=$4 AND sender_key=$5 AND revoked_at IS NULL`,
-    [m.tenant, m.workspace, m.direction, contextKey(receiver), contextKey(sender)],
-  );
-  if (open.rows[0]) return { id: open.rows[0].id };
-  const id = `st-${crypto.randomBytes(9).toString("base64url")}`;
-  await pool().query(
-    `INSERT INTO session_trust (id, tenant, workspace, direction, receiver_key, receiver_id, sender_key, sender_id, granted_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-    [id, m.tenant, m.workspace, m.direction, contextKey(receiver), receiver, contextKey(sender), sender, m.by],
-  );
-  return { id };
+  const c = await pool().connect();
+  try {
+    await c.query("BEGIN");
+    try {
+      await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(m.tenant, m.workspace)]);
+      const owner = (await c.query<{ owner: string }>(`SELECT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [m.tenant, m.workspace, contextKey(m.holder)])).rows[0]?.owner;
+      if (owner !== m.by) throw new NotOwner(`only the owner of ${m.holder} may grant for it`);
+      const open = await c.query<{ id: string }>(
+        `SELECT id FROM session_trust WHERE tenant=$1 AND workspace=$2 AND direction=$3 AND receiver_key=$4 AND sender_key=$5 AND revoked_at IS NULL`,
+        [m.tenant, m.workspace, m.direction, contextKey(receiver), contextKey(sender)],
+      );
+      if (open.rows[0]) {
+        await c.query("COMMIT");
+        return { id: open.rows[0].id };
+      }
+      const id = `st-${crypto.randomBytes(9).toString("base64url")}`;
+      await c.query(
+        `INSERT INTO session_trust (id, tenant, workspace, direction, receiver_key, receiver_id, sender_key, sender_id, granted_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [id, m.tenant, m.workspace, m.direction, contextKey(receiver), receiver, contextKey(sender), sender, m.by],
+      );
+      await c.query("COMMIT");
+      return { id };
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  } finally {
+    c.release();
+  }
 }
 
 export async function revokeTrust(m: { tenant: string; workspace: string; direction: Direction; holder: string; other: string; by: string }): Promise<number> {
@@ -77,7 +96,7 @@ export async function revokeTrust(m: { tenant: string; workspace: string; direct
   return r.rowCount ?? 0;
 }
 
-async function granted(tenant: string, workspace: string, direction: Direction, receiver: string, sender: string): Promise<boolean> {
+export async function granted(tenant: string, workspace: string, direction: Direction, receiver: string, sender: string): Promise<boolean> {
   const r = await pool().query(
     `SELECT 1 FROM session_trust WHERE tenant=$1 AND workspace=$2 AND direction=$3 AND receiver_key=$4 AND sender_key=$5 AND revoked_at IS NULL LIMIT 1`,
     [tenant, workspace, direction, contextKey(receiver), contextKey(sender)],
@@ -92,4 +111,24 @@ export async function waitReason(m: { tenant: string; workspace: string; receive
   if (!(await granted(m.tenant, m.workspace, "out", m.receiver, m.sender))) return "the sender may not write to this session unasked";
   if (!(await granted(m.tenant, m.workspace, "in", m.receiver, m.sender))) return "this session takes no unasked messages from the sender";
   return "";
+}
+
+/** One grant a session holds, as its owner sees it. */
+export interface TrustGrant {
+  /** `in`: this session takes `with`'s messages unasked. `out`: this session may write to `with` unasked. */
+  direction: Direction;
+  with: string;
+  grantedAt: string;
+}
+
+/** The grants `holder` holds now (revoked ones are not listed), newest first. */
+export async function listTrust(tenant: string, workspace: string, holder: string): Promise<TrustGrant[]> {
+  const key = contextKey(holder);
+  const r = await pool().query<{ direction: Direction; receiver_id: string; sender_id: string; granted_at: Date }>(
+    `SELECT direction, receiver_id, sender_id, granted_at FROM session_trust
+      WHERE tenant=$1 AND workspace=$2 AND revoked_at IS NULL AND ((direction='in' AND receiver_key=$3) OR (direction='out' AND sender_key=$3))
+      ORDER BY granted_at DESC LIMIT 200`,
+    [tenant, workspace, key],
+  );
+  return r.rows.map((x) => ({ direction: x.direction, with: x.direction === "in" ? x.sender_id : x.receiver_id, grantedAt: new Date(x.granted_at).toISOString() }));
 }
