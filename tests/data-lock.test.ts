@@ -87,17 +87,20 @@ test("a call inside a held lock runs straight through; calls in one process take
   });
 });
 
-// A process that takes the lock, says so, and holds it until killed.
+// A process that takes the lock, says so, and holds it until killed, parked on a promise nothing references
+// and collecting its garbage over and over: a held lock's handle must not be collected (and closed, letting
+// go of the lock) while its holder runs. Node 24 did that in CI.
 const holderScript = `
 const { withDataLock } = await import(${JSON.stringify(LOCK_MODULE)});
 await withDataLock(async () => {
+  gc();
   process.stdout.write("held\\n");
-  await new Promise(() => setInterval(() => {}, 1000)); // until killed
+  await new Promise(() => setInterval(() => gc(), 20)); // until killed
 });
 `;
 
 async function holder(root: string) {
-  const p = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", holderScript], { env: { ...process.env, FOLDRUN_DATA: root }, stdio: ["ignore", "pipe", "inherit"] });
+  const p = spawn(process.execPath, ["--no-warnings", "--expose-gc", "--input-type=module", "-e", holderScript], { env: { ...process.env, FOLDRUN_DATA: root }, stdio: ["ignore", "pipe", "inherit"] });
   await new Promise<void>((resolve) => p.stdout!.once("data", () => resolve()));
   return p;
 }
@@ -105,17 +108,21 @@ async function holder(root: string) {
 test("a holder that dies, however it dies, lets go: no waiting for a timeout", async () => {
   await withRoot(async (root) => {
     const h = await holder(root);
-    let done = false;
-    const p = withDataLock(() => {
-      done = true;
-    });
-    await new Promise((r) => setTimeout(r, 300));
-    assert.equal(done, false, "waits while the holder lives");
-    h.kill("SIGKILL");
-    const t0 = Date.now();
-    await p;
-    assert.equal(done, true);
-    assert.ok(Date.now() - t0 < 2_000);
+    try {
+      let done = false;
+      const p = withDataLock(() => {
+        done = true;
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(done, false, "waits while the holder lives");
+      h.kill("SIGKILL");
+      const t0 = Date.now();
+      await p;
+      assert.equal(done, true);
+      assert.ok(Date.now() - t0 < 2_000);
+    } finally {
+      h.kill("SIGKILL"); // a failure above must not leave it holding, or the file never ends
+    }
   });
 });
 
