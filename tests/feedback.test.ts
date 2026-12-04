@@ -83,7 +83,7 @@ test("a report's shape: kind, text by kind, client, context and requestId", () =
   assert.equal(feedbackInput({ kind: "bug", text: "x", client, later: true }).kind, "bug");
 });
 
-test("stored with the team, person and credential; a sender lists only their own, newest first, without context", async () => {
+test("stored with the team, person and credential; a credential lists only what it sent, newest first, without context", async () => {
   const ana = { tenant: T, userId: "u-ana", person: "ana@example.com", actor: "user:u-ana" };
   const anaKey = { tenant: T, userId: "u-ana", person: "ana@example.com", actor: "key:k-ana" };
   const ben = { tenant: T, userId: "u-ben", person: "ben@example.com", actor: "user:u-ben" };
@@ -103,14 +103,16 @@ test("stored with the team, person and credential; a sender lists only their own
   assert.equal(a1.status, "new");
   assert.equal(a1.receivedAt, "2026-12-04T10:00:01.000Z");
 
-  // Ana's session and her key list the same two (by person), newest first, no context, no one else's.
-  const mine = await fb.listOwnFeedback({ tenant: T, userId: "u-ana", actor: "key:k-ana" });
-  assert.deepEqual(mine.map((r) => r.id), [a2.id, a1.id]);
-  assert.deepEqual(Object.keys(mine[1]).sort(), ["client", "id", "kind", "receivedAt", "status", "text"]);
-  assert.deepEqual(mine[1].client, client);
-  assert.equal((await fb.listOwnFeedback({ tenant: T, userId: "u-ana", actor: "user:u-ana" }, 1)).length, 1);
-  // A key with no person behind it lists what that key sent, and nothing a person sent.
-  assert.deepEqual((await fb.listOwnFeedback({ tenant: T, userId: null, actor: "key:k-bare" })).map((r) => r.id), [k1.id]);
+  // A credential lists what it sent, newest first, no context, no one else's: Ana's session its one, her key its one.
+  assert.deepEqual((await fb.listOwnFeedback({ tenant: T, actor: "user:u-ana" })).map((r) => r.id), [a1.id]);
+  const mine = await fb.listOwnFeedback({ tenant: T, actor: "key:k-ana" });
+  assert.deepEqual(mine.map((r) => r.id), [a2.id]);
+  assert.deepEqual(Object.keys(mine[0]).sort(), ["client", "id", "kind", "receivedAt", "status", "text"]);
+  assert.deepEqual((await fb.listOwnFeedback({ tenant: T, actor: "user:u-ana" }))[0].client, client);
+  assert.deepEqual((await fb.listOwnFeedback({ tenant: T, actor: "key:k-bare" })).map((r) => r.id), [k1.id]);
+  // The same credential id in another account is another account's list.
+  assert.equal((await fb.listOwnFeedback({ tenant: T2, actor: "user:u-ana" })).length, 1);
+  assert.equal((await fb.listOwnFeedback({ tenant: T, actor: "key:k-bare" }, 1)).length, 1);
 
   // The console: everything, newest first, filtered, paged by id; context only on one report.
   const all = await fb.listFeedback({ tenant: T });
@@ -134,7 +136,7 @@ test("stored with the team, person and credential; a sender lists only their own
   assert.equal(seen.statusBy, "op@foldrun.io");
   assert.equal(seen.statusAt, "2026-12-04T11:00:00.000Z");
   assert.deepEqual((await fb.listFeedback({ tenant: T, status: "seen" })).rows.map((r) => r.id), [a1.id]);
-  assert.equal((await fb.listOwnFeedback({ tenant: T, userId: "u-ana", actor: "user:u-ana" })).find((r) => r.id === a1.id)?.status, "seen");
+  assert.equal((await fb.listOwnFeedback({ tenant: T, actor: "user:u-ana" })).find((r) => r.id === a1.id)?.status, "seen");
   await assert.rejects(fb.setFeedbackStatus(a1.id, "done" as never, "op"), (e: unknown) => e instanceof FeedbackError && e.status === 400);
   await assert.rejects(fb.setFeedbackStatus("fb_nope", "closed", "op"), (e: unknown) => e instanceof FeedbackError && e.status === 404);
 

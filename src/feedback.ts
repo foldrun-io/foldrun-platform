@@ -3,7 +3,7 @@
 //
 //   addFeedback        — one report, as the door checked it (POST /v1/feedback): stored with the team, the person
 //                        and the credential that sent it, status `new`.
-//   listOwnFeedback    — what one person (or one key with no person behind it) sent, newest first, without context.
+//   listOwnFeedback    — what one credential sent (a person's sessions, or one key), newest first, without context.
 //   listFeedback       — every report, newest first, by kind and status (the operator console).
 //   getFeedback        — one report, context included (the console).
 //   setFeedbackStatus  — new → seen → closed, or back: an operator's mark, with who and when.
@@ -12,16 +12,15 @@
 // The shape of a report is checked here too (feedbackInput), so the door and any other caller share one rule.
 //
 // Postgres when the platform has a database; without one (a laptop, the one-box Docker install) one file in the data
-// folder, `.feedback.json`, read and written whole under a lock.
+// folder, `.feedback.json`, read and written whole under the install's data lock.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { withFileLock } from "../../foldrun-core/src/storage.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { writeFileWhole } from "./data-lock.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
 
 export const FEEDBACK_KINDS = ["feedback", "bug", "crash"] as const;
 export const FEEDBACK_STATUSES = ["new", "seen", "closed"] as const;
@@ -165,9 +164,10 @@ function readAll(): FeedbackRecord[] {
   return all as FeedbackRecord[];
 }
 
-/** One read-modify-write of the file, under its lock. */
+/** One read-modify-write of the file, under the install's data lock (kernel-held: a paused writer cannot have it
+ *  taken from it and then write an older copy over a newer report). */
 async function change<T>(fn: (all: FeedbackRecord[]) => T): Promise<T> {
-  return withFileLock(`${file()}.lock`, async () => {
+  return withDataLock(async () => {
     const all = readAll();
     const out = fn(all);
     writeFileWhole(file(), JSON.stringify(all));
@@ -248,21 +248,20 @@ export async function addFeedback(from: FeedbackSender, input: FeedbackInput, no
 }
 
 /**
- * What one sender sent, newest first: by their person id when the credential names one (their sessions, their
- * `foldrun login` keys and the keys they made, alike), else by the credential itself.
+ * What one credential sent, newest first: a person's sessions together (`user:<id>`), each key by itself (`key:<id>`).
+ * Never by an address or a person read from it: an address moves between people, a credential's id never does.
  */
-export async function listOwnFeedback(who: { tenant: string; userId: string | null; actor: string }, limit?: number): Promise<OwnFeedback[]> {
+export async function listOwnFeedback(who: { tenant: string; actor: string }, limit?: number): Promise<OwnFeedback[]> {
   const n = clampLimit(limit, 20);
   if (!databaseEnabled()) {
     return readAll()
-      .filter((r) => r.tenant === who.tenant && (who.userId !== null ? r.userId === who.userId : r.userId === null && r.actor === who.actor))
+      .filter((r) => r.tenant === who.tenant && r.actor === who.actor)
       .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.id.localeCompare(a.id))
       .slice(0, n)
       .map(own);
   }
-  const by = who.userId !== null ? sql`user_id = ${who.userId}` : sql`user_id IS NULL AND actor = ${who.actor}`;
   const r = await ormRequired().execute(sql`
-    SELECT * FROM feedback WHERE tenant = ${who.tenant} AND ${by} ORDER BY created_at DESC, id DESC LIMIT ${n}`);
+    SELECT * FROM feedback WHERE tenant = ${who.tenant} AND actor = ${who.actor} ORDER BY created_at DESC, id DESC LIMIT ${n}`);
   return (r.rows as Row[]).map((row) => own(fromRow(row)));
 }
 

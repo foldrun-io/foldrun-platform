@@ -2395,7 +2395,7 @@ export const stepReuse = pgTable(
 
 /**
  * Feedback, bug reports and crash reports a client sends the foldrun team (koder first; POST /v1/feedback, 4 Dec 2026).
- * One row per report, kept with the team and the person who sent it so they can list their own (GET /v1/feedback); the
+ * One row per report, kept with the team and the person who sent it so a credential can list what it sent (GET /v1/feedback); the
  * operator console lists every row and moves its status new → seen → closed. `actor` is the credential that sent it
  * (`user:<id>` or `key:<id>`): what a report with no person behind it (a key made by hand) is listed by. `context` is
  * the client's free-form JSON (timings, an error, a stack, turn steps), bounded at the door (16 KiB serialized).
@@ -2405,7 +2405,7 @@ export const feedback = pgTable(
   {
     id: text("id").primaryKey(),
     tenant: text("tenant").notNull(),
-    /** The person (users.id) who sent it, when the credential names one. */
+    /** The person (users.id) behind the credential, as read when it was sent: for the operator, never an owner. */
     userId: text("user_id"),
     /** Their address when it was sent, for the operator: a person's id says nothing on a list. */
     person: text("person"),
@@ -2423,7 +2423,6 @@ export const feedback = pgTable(
   },
   (t) => [
     index("feedback_created_idx").on(t.createdAt),
-    index("feedback_user_idx").on(t.tenant, t.userId, t.createdAt),
     index("feedback_actor_idx").on(t.tenant, t.actor, t.createdAt),
     check("feedback_kind_chk", sql`${t.kind} IN ('feedback', 'bug', 'crash')`),
     check("feedback_status_chk", sql`${t.status} IN ('new', 'seen', 'closed')`),

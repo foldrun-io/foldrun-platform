@@ -18,5 +18,4 @@ CREATE TABLE "feedback" (
 );
 --> statement-breakpoint
 CREATE INDEX "feedback_created_idx" ON "feedback" USING btree ("created_at");--> statement-breakpoint
-CREATE INDEX "feedback_user_idx" ON "feedback" USING btree ("tenant","user_id","created_at");--> statement-breakpoint
 CREATE INDEX "feedback_actor_idx" ON "feedback" USING btree ("tenant","actor","created_at");

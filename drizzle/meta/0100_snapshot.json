@@ -1,5 +1,5 @@
 {
-  "id": "7094e493-09a8-4da6-855a-a9765e5eb4e0",
+  "id": "8c54cebd-7d0c-497f-bca5-925f33924e63",
   "prevId": "969f04a5-2b9d-4420-8b0a-37a0a5755615",
   "version": "7",
   "dialect": "postgresql",
@@ -2354,33 +2354,6 @@
         "feedback_created_idx": {
           "name": "feedback_created_idx",
           "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "feedback_user_idx": {
-          "name": "feedback_user_idx",
-          "columns": [
-            {
-              "expression": "tenant",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
             {
               "expression": "created_at",
               "isExpression": false,
