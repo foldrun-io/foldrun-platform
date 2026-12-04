@@ -30,7 +30,8 @@ export type PlanLimitName =
   | "runs_at_once" | "koder_sessions_at_once" | "browsers_at_once"
   | "compute_vcpu" | "compute_memory_gib" | "sandbox_vcpu" | "sandbox_memory_gib"
   | "run_minutes" | "fast_lane"
-  | "api_rate";
+  | "api_rate"
+  | "storage_gb";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
  *  shortest gap between two scheduled fires; switch: allowed or not;
@@ -50,7 +51,7 @@ export interface PlanLimitDef {
   waits?: true;
   /** What an amount is measured in (slice 3: "vCPU", "GiB"; slice 4:
    *  "minutes", a whole number of them). */
-  unit?: "vCPU" | "GiB" | "minutes" | "×";
+  unit?: "vCPU" | "GiB" | "minutes" | "×" | "GB";
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -79,6 +80,9 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   // How many times the base API rate the account's keys and people may call
   // (the per-credential and per-account buckets alike). Past it, a refusal to retry later.
   { name: "api_rate", kind: "amount", unit: "×", noun: "times the base API rate", per: "account" },
+  // The stored files the plan includes; past it storage is charged by the
+  // GB-month, as before. Nothing is refused.
+  { name: "storage_gb", kind: "amount", unit: "GB", noun: "GB of stored files included", per: "account" },
 ];
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
