@@ -204,13 +204,21 @@ async function seenBefore(h: string, now: number, runId?: string, tenant?: strin
     try {
       const taken = await c.set(k, runId ?? "", "PX", IDEMPOTENCY_TTL_MS, "NX");
       if (taken === "OK") {
+        let mirrored: Awaited<ReturnType<SeenStore["claim"]>>;
         try {
-          await store.claim(h, now, tenant, runId);
+          mirrored = await store.claim(h, now, tenant, runId);
         } catch (err) {
           // The mirror could not be written: the claim is given back, so the
           // caller's failure leaves nothing that answers its retry (Codex r11).
           await c.del(k).catch(() => {});
           throw err;
+        }
+        // A pod that could not reach Redis claimed it in the database or the
+        // file since this one looked: that claim stands, and Redis answers
+        // with its run from now on (FOL-729, Codex r1).
+        if (mirrored.dup) {
+          await c.set(k, mirrored.runId, "PX", IDEMPOTENCY_TTL_MS).catch((err) => cacheMissed("claim-mirror", err));
+          return mirrored;
         }
         return { dup: false };
       }

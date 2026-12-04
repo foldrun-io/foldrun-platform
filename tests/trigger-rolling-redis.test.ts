@@ -5,7 +5,7 @@
 //
 //   FOLDRUN_TEST_REDIS_URL=redis://127.0.0.1:6379 node --test tests/trigger-rolling-redis.test.ts
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -17,6 +17,10 @@ if (REDIS) process.env.FOLDRUN_REDIS_URL = REDIS;
 delete process.env.FOLDRUN_DATABASE_URL;
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-rolling-"));
 const opts = { skip: REDIS ? false : "set FOLDRUN_TEST_REDIS_URL to run against a Valkey" };
+after(async () => {
+  const { cache } = await import("../src/cache.ts");
+  cache()?.disconnect();
+});
 
 /** The `idem:` key the gate before FOL-686 claims for this delivery. */
 const legacyKey = (tenant: string, flow: string, deliveryKey: string) =>
@@ -55,6 +59,39 @@ test("an old pod's claim made while a new pod makes the run is refused; a start 
     }, "d-2"));
     assert.equal(await c.get(legacyKey(tenant, "orders", "d-2")), null, "nothing left claimed");
   } finally {
-    cache()?.disconnect();
+    /* disconnected after the last test */
+  }
+});
+
+test("a key claimed in Redis that the database or file already holds (a pod that fell back) is a duplicate, not a second start (FOL-729, Codex r1)", opts, async () => {
+  const { cache, cacheConnected } = await import("../src/cache.ts");
+  const { claimRequestKey } = await import("../src/trigger-gate.ts");
+  try {
+    assert.equal(await cacheConnected(5_000), true, "Redis connected");
+    const tenant = `fb${crypto.randomBytes(4).toString("hex")}`;
+    const key = `k-${crypto.randomBytes(4).toString("hex")}`;
+    const h = crypto.createHash("sha256").update(`${tenant}/desk/run:screen/${key}`).digest("hex").slice(0, 32);
+    // The other pod, without Redis, claimed it in the file just after this pod looked there.
+    const file = path.join(process.env.FOLDRUN_DATA!, "triggers.json");
+    fs.writeFileSync(file, JSON.stringify({ seen: [{ h, at: Date.now(), t: tenant, runId: "run-other" }] }));
+    const read = fs.readFileSync;
+    let first = true;
+    (fs as { readFileSync: unknown }).readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (first && String(p) === file) {
+        first = false;
+        return "{}";
+      }
+      return (read as (...a: unknown[]) => unknown)(p, ...rest);
+    }) as typeof fs.readFileSync;
+    let got: string | null;
+    try {
+      got = await claimRequestKey(tenant, "desk", "run:screen", key, "");
+    } finally {
+      (fs as { readFileSync: unknown }).readFileSync = read;
+    }
+    assert.equal(first, false, "the first look saw nothing");
+    assert.equal(got, "run-other", "the other pod's start answers");
+  } finally {
+    /* disconnected after the last test */
   }
 });
