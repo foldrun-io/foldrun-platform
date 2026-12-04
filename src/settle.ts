@@ -143,8 +143,10 @@ export async function settleRun(
     fs.mkdirSync(dir(tenant), { recursive: true });
     fs.writeFileSync(file(tenant, runId), JSON.stringify(mark, null, 2));
   }
-  if (!previous && run) {
-    await trail(tenant, workspace, run, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
+  // On the record as it is now: never an older copy written back.
+  const current = readRun(tenant, workspace, runId);
+  if (!previous && current) {
+    await trail(tenant, workspace, current, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
   }
   if (log) log(`[foldrun] billing: run ${tenant}/${workspace}/${runId} unsettled after ${mark.attempts} attempt(s): ${lastError}`);
   else opsLog("error", "billing.run_unsettled", { tenant, workspace, runId, attempt: mark.attempts });
@@ -226,7 +228,13 @@ export async function redriveUnsettled(
     // A record that is gone still owes what its executions stored, when its
     // money is the plan pot's (B3b-3): settled from them, never dropped. A
     // check that fails keeps the marker for the next pass.
-    const owed = !!u.workspace && (await billing().runOwed?.(tenant, u.runId).catch(() => true)) === true;
+    // A check that fails decides nothing: the marker stays for the next pass.
+    const owned = u.workspace ? await (billing().runOwed?.(tenant, u.runId) ?? Promise.resolve(false)).catch(() => null) : false;
+    if (owned === null) {
+      still.push(u.runId);
+      continue;
+    }
+    const owed = owned === true;
     if (!run && !owed) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
