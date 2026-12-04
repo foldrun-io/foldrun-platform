@@ -252,12 +252,14 @@ export async function insertApiKeyDb(k: ApiKeyRow, on?: Db, room?: (live: number
 /** The account's live keys, as a plan counts them: not revoked, not deleted,
  *  not past their expiry, and not a `foldrun login` key (a person's sign-in
  *  on one computer, made silently from the subscription, as a browser
- *  session is: owner, 26 Nov 2026 — never counted, never refused). */
+ *  session is: owner, 26 Nov 2026 — never counted, never refused), nor one
+ *  a rotation replaced that lives on through its grace (the chain is one key,
+ *  Codex code r1 #5). */
 export async function liveKeyCountDb(tenant: string, on?: Db): Promise<number> {
   const [r] = await (on ?? ormRequired())
     .select({ n: sql<number>`count(*)::int` })
     .from(apiKeys)
-    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login"))));
+    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login")), isNull(apiKeys.replacedBy)));
   return Number(r?.n ?? 0);
 }
 

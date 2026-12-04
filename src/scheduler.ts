@@ -592,12 +592,14 @@ export async function schedulePlanOf(tenant: string): Promise<SchedulePlan | nul
  *  those due now), as `workspace/flow`. Null: every one. */
 export function scheduledAllowed(flows: WorkspaceFlows[], max: number | null): Set<string> | null {
   if (max === null) return null;
-  const keys: string[] = [];
+  const keys: [string, string][] = [];
   for (const { workspace, flows: fs } of flows) {
-    for (const f of fs) if (f.trigger === "schedule" && f.schedule && f.steps.length > 0 && parseCron(f.schedule)) keys.push(`${workspace}/${f.name}`);
+    for (const f of fs) if (f.trigger === "schedule" && f.schedule && f.steps.length > 0 && parseCron(f.schedule)) keys.push([workspace, f.name]);
   }
-  keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return new Set(keys.slice(0, Math.max(0, max)));
+  // Project, then flow, each compared whole: "a" before "a-b" (Codex code r1 #13).
+  const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  keys.sort((a, b) => cmp(a[0], b[0]) || cmp(a[1], b[1]));
+  return new Set(keys.slice(0, Math.max(0, max)).map(([w, f]) => `${w}/${f}`));
 }
 
 /** The latest fire in (after, now] that the plan's shortest gap lets

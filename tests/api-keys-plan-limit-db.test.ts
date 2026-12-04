@@ -41,6 +41,8 @@ test("keys at the last slot: of two made at once, exactly one lands", live, asyn
   await db.insertApiKeyDb(row({ revokedAt: new Date().toISOString() }) as never);
   await db.insertApiKeyDb(row({ expiresAt: new Date(Date.now() - 60_000).toISOString() }) as never);
   await db.insertApiKeyDb(row({ origin: "cli-login" }) as never);
+  // A key a rotation replaced, in its grace: the chain counts once.
+  await db.insertApiKeyDb(row({ replacedBy: "next" }) as never);
   const gone = row();
   await db.insertApiKeyDb(gone as never);
   await db.deleteApiKeyDb(TENANT, gone.id);
@@ -48,7 +50,7 @@ test("keys at the last slot: of two made at once, exactly one lands", live, asyn
   assert.equal(await db.liveKeyCountDb(TENANT), 1);
   for (let round = 0; round < 5; round++) {
     // Back to one live key (the first counted one); the uncounted kinds stay.
-    const live1 = `tenant = '${TENANT}' AND origin IS NULL AND revoked_at IS NULL AND expires_at IS NULL`;
+    const live1 = `tenant = '${TENANT}' AND origin IS NULL AND revoked_at IS NULL AND expires_at IS NULL AND replaced_by IS NULL`;
     await orm()!.execute(`DELETE FROM api_keys WHERE ${live1} AND id NOT IN (SELECT id FROM api_keys WHERE ${live1} ORDER BY created_at, id LIMIT 1)`);
     assert.equal(await db.liveKeyCountDb(TENANT), 1);
     const results = await Promise.allSettled([db.insertApiKeyDb(row() as never, undefined, room(2)), db.insertApiKeyDb(row() as never, undefined, room(2))]);

@@ -217,16 +217,31 @@ export function largestCount(values: PlanLimitValue[]): PlanLimitValue {
 /** The shortest gap between two fires of a cron, in minutes, as a write is
  *  judged against the plan's minimum: the times of day its minute and hour
  *  fields make, and the step from the last of a day to the first of the
- *  next (counted as if every day may fire: a cron is never let through for
- *  a gap that a month or weekday could still close). Whatever a timezone's
- *  clock change does on the night is the scheduler's to hold. */
-export function cronShortestGapMinutes(cron: { minute: Set<number>; hour: Set<number> }): number {
+ *  next, counted only when two days in a row can fire (Codex code r1 #9: a
+ *  Monday-only `0 0,23` is 23 hours apart, not one). Where that cannot be
+ *  told simply (a day of the month and a weekday both named, which cron
+ *  reads as either), it is counted. Whatever a timezone's clock change does
+ *  on the night is the scheduler's to hold. */
+export function cronShortestGapMinutes(cron: { minute: Set<number>; hour: Set<number>; dom?: Set<number>; dow?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): number {
   const times: number[] = [];
   for (const h of [...cron.hour].sort((a, b) => a - b)) for (const m of [...cron.minute].sort((a, b) => a - b)) times.push(h * 60 + m);
   if (times.length === 0) return Infinity;
-  let gap = 1440 - times[times.length - 1]! + times[0]!;
+  let gap = daysInARow(cron) ? 1440 - times[times.length - 1]! + times[0]! : Infinity;
   for (let i = 1; i < times.length; i++) gap = Math.min(gap, times[i]! - times[i - 1]!);
-  return gap;
+  return gap === Infinity ? 1440 : gap;
+}
+
+/** Can a cron fire on two days in a row? */
+function daysInARow(cron: { dom?: Set<number>; dow?: Set<number>; domRestricted?: boolean; dowRestricted?: boolean }): boolean {
+  const domR = cron.domRestricted === true && cron.dom !== undefined;
+  const dowR = cron.dowRestricted === true && cron.dow !== undefined;
+  if (domR === dowR) return true;
+  if (dowR) {
+    const d = new Set([...cron.dow!].map((x) => x % 7));
+    return [...d].some((x) => d.has((x + 1) % 7));
+  }
+  const m = cron.dom!;
+  return [...m].some((x) => m.has(x + 1)) || (m.has(1) && [28, 29, 30, 31].some((x) => m.has(x)));
 }
 
 /** Of a cron's fires, which one a plan's minimum lets through (FOL-713 step

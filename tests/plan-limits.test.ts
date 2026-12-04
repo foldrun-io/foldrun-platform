@@ -81,6 +81,11 @@ test("a cron's shortest gap: within a day and across midnight", () => {
   assert.equal(gap("4,5 * 1 * *"), 1); // Codex r2 #4: the 1st of a month is judged by its clock, not by the next week
   assert.equal(gap("55 23 * * *"), 1440);
   assert.equal(gap("0 0,23 * * *"), 60);
+  // Two days in a row cannot fire: no step across midnight (Codex code r1 #9).
+  assert.equal(gap("0 0,23 * * 1"), 1380);
+  assert.equal(gap("0 0,23 * * 1,2"), 60);
+  assert.equal(gap("0 0,23 1 * *"), 1380);
+  assert.equal(gap("0 0,23 1,31 * *"), 60);
 });
 
 test("the window rule: a cron as far apart as the minimum never loses a fire", () => {
@@ -109,6 +114,8 @@ test("past the count the first in project, then flow, order fire; the rest are c
     { workspace: "a", flows: [flow("two", "* * * * *"), flow("one", "* * * * *")] },
   ];
   assert.deepEqual([...scheduledAllowed(flows, 2)!], ["a/one", "a/two"]);
+  // Project then flow, each whole: "a" before "a-b" (Codex code r1 #13).
+  assert.deepEqual([...scheduledAllowed([{ workspace: "a-b", flows: [flow("job", "* * * * *")] }, { workspace: "a", flows: [flow("job", "* * * * *")] }], 1)!], ["a/job"]);
   const now = new Date("2026-12-04T10:00:00Z");
   const last = new Date(now.getTime() - 60_000).toISOString();
   const state: ScheduleState = { lastFired: { "t/a/one": last, "t/a/two": last, "t/b/one": last } };
