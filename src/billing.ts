@@ -158,6 +158,9 @@ export interface SubscriptionTerms {
   fable: boolean;
   /** The size one up, for "used it up → upgrade"; null at the top. */
   upgradeTo: "starter" | "pro" | "max" | null;
+  /** The plan's limits (FOL-713 step 6, plan-limits.ts), each the console's
+   *  figure; absent while plan limits are not switched on. */
+  limits?: Partial<Record<import("./plan-limits.ts").PlanLimitName, import("./plan-limits.ts").PlanLimitValue>>;
 }
 
 /** The public catalogue: everything foldrun.io and foldrun.ir show. */
@@ -167,6 +170,9 @@ export interface PricingCatalogue {
   creditUsd: number;
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
+  /** What an account with no plan (wallet only) may hold (FOL-713 step 6);
+   *  absent while plan limits are not switched on. */
+  walletLimits?: Partial<Record<import("./plan-limits.ts").PlanLimitName, import("./plan-limits.ts").PlanLimitValue>>;
   contact: { label: string };
   meters: { meter: "vcpu" | "ram" | "disk" | "storage" | "network" | "network_in" | "network_out"; unit: string; usd: number; over?: string }[];
   /** The platform tools at the console's prices (27 Nov 2026): USD per
@@ -604,6 +610,14 @@ export interface Billing {
    *  (model-choice.ts onSubscription). The runner asks synchronously, so this
    *  is read in the background with the model choices. Absent: no plans. */
   livePlanTenants?(): Promise<string[]>;
+  /** The plan limits that hold the account (FOL-713 step 6, plan-limits.ts):
+   *  its column of the console's figures, every column, and the upgrade per
+   *  limit, and whether it is exempt (the platform's own, one the operator
+   *  charges nothing). null: an install that sells nothing. `enforcing`: a
+   *  door that may refuse asks, so with limits off no plan is read. `fresh` skips any kept
+   *  copy of the plan, for a write a limit can refuse. A read that fails
+   *  throws, never "no plan". Absent: no plans, nothing limited. */
+  planLimits?(tenant: string, opts?: { fresh?: boolean; enforcing?: boolean }): Promise<import("./plan-limits.ts").PlanLimitsAnswer | null>;
   /** The rates in force (see MeterRates). Absent: nothing is priced. */
   meterRates?(): MeterRates;
   /** The account's credits as the Usage page shows them. Absent: none. */

@@ -72,6 +72,7 @@ import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, star
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
+import { allowedOf, enforcedLimits, minScheduleMinutes } from "./plan-limits.ts";
 import { sweepGatesAndSlas } from "./watchdog.ts";
 import { rescanPass } from "./rescan.ts";
 import { gradePass, setAfterGrades, setEachAccount } from "./grade-pass.ts";
@@ -568,6 +569,67 @@ export function scheduleHold(at: Date, env: NodeJS.ProcessEnv = process.env): Da
 }
 const heldNoted = new Set<string>();
 
+/** What an account's plan allows the scheduler (FOL-713 step 6), read
+ *  once a tick per account with schedules: how many scheduled flows fire
+ *  (null: no limit) and the shortest gap in minutes (null: none). */
+export interface SchedulePlan {
+  maxFlows: number | null;
+  minMinutes: number | null;
+}
+
+/** The plan's figures for one account, or null when nothing limits it.
+ *  Throws when the plan cannot be read: the tick then leaves that account's
+ *  scheduled flows for the next one (Codex r1 #9). */
+export async function schedulePlanOf(tenant: string): Promise<SchedulePlan | null> {
+  const a = await enforcedLimits(tenant);
+  if (!a) return null;
+  const max = allowedOf(a, "scheduled_flows");
+  return { maxFlows: typeof max === "number" ? max : null, minMinutes: minScheduleMinutes(a) };
+}
+
+/** The scheduled flows of an account that its plan lets fire: the first
+ *  `max` of its whole catalogue in project, then flow, order (not only
+ *  those due now), as `workspace/flow`. Null: every one. */
+export function scheduledAllowed(flows: WorkspaceFlows[], max: number | null): Set<string> | null {
+  if (max === null) return null;
+  const keys: string[] = [];
+  for (const { workspace, flows: fs } of flows) {
+    for (const f of fs) if (f.trigger === "schedule" && f.schedule && f.steps.length > 0 && parseCron(f.schedule)) keys.push(`${workspace}/${f.name}`);
+  }
+  keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return new Set(keys.slice(0, Math.max(0, max)));
+}
+
+/** The latest fire in (after, now] that the plan's shortest gap lets
+ *  through: the first fire of its window (plan-limits.ts firstInWindow),
+ *  found in one pass, so a late tick picks the 10:00 fire over a held
+ *  10:05 one rather than losing both (Codex r2 #5). `raw` says whether
+ *  any fire fell in the span at all. */
+export function lastEligibleFireIn(cron: Cron, after: Date, now: Date, timeZone: string, minMinutes: number): { fire: Date | null; raw: boolean } {
+  const w = minMinutes * 60_000;
+  const start = Math.max(after.getTime(), now.getTime() - 24 * 60 * 60_000);
+  const first = Math.floor(start / 60_000) * 60_000 + 60_000;
+  let windowSeen = -1;
+  let fire: Date | null = null;
+  let raw = false;
+  // From the start of the first fire's window, so a fire before `after` in
+  // the same window holds the ones after it.
+  for (let t = Math.floor(first / w) * w; t <= now.getTime(); t += 60_000) {
+    if (!cronMatches(cron, new Date(t), timeZone)) continue;
+    const win = Math.floor(t / w);
+    const firstOfWindow = win !== windowSeen;
+    windowSeen = win;
+    if (t < first) continue;
+    raw = true;
+    if (firstOfWindow) fire = new Date(t);
+  }
+  return { fire, raw };
+}
+
+/** When an account's flow past its plan's count was last said to be held,
+ *  so the trigger log says it once an hour, not every minute. */
+const heldTold = new Map<string, number>();
+
 export interface DueFlow {
   tenant: string;
   workspace: string;
@@ -590,10 +652,16 @@ export function findDueFlows(
   /** May the reconcile resume runs (in-process trust allows code here)? The
    *  chores keep their cadence either way (Codex r3). */
   mayResume = true,
+  /** Each account's plan (FOL-713 step 6): undefined or null, no limit;
+   *  "unreadable", its scheduled flows wait for the next tick unconsumed. */
+  plans: (tenant: string) => SchedulePlan | "unreadable" | null | undefined = () => null,
 ): DueFlow[] {
   const due: DueFlow[] = [];
   for (const tenant of tenants) {
-    for (const { workspace: wsName, flows } of source(tenant)) {
+    const plan = plans(tenant);
+    const sourced = source(tenant);
+    const allowed = plan && plan !== "unreadable" ? scheduledAllowed(sourced, plan.maxFlows) : null;
+    for (const { workspace: wsName, flows } of sourced) {
       const workspace = { name: wsName };
       for (const flow of flows) {
         // trigger: once — a single instant. Fires on the first tick at or
@@ -621,6 +689,9 @@ export function findDueFlows(
         if (flow.trigger !== "schedule" || !flow.schedule || flow.steps.length === 0) continue;
         const cron = parseCron(flow.schedule);
         if (!cron) continue;
+        // The account's plan could not be read this tick: nothing consumed,
+        // the next tick that reads it fires what fell due (Codex r1 #9).
+        if (plan === "unreadable") continue;
         const key = `${tenant}/${workspace.name}/${flow.name}`;
         const last = state.lastFired[key];
         // First sighting: record now, don't backfire.
@@ -628,7 +699,30 @@ export function findDueFlows(
           state.lastFired[key] = now.toISOString();
           continue;
         }
-        const fired = lastFireIn(cron, new Date(last), now, flow.timezone ?? "UTC");
+        const tz = flow.timezone ?? "UTC";
+        const minMinutes = plan ? plan.minMinutes : null;
+        const eligible = minMinutes ? lastEligibleFireIn(cron, new Date(last), now, tz, minMinutes) : null;
+        const fired = eligible ? eligible.fire : lastFireIn(cron, new Date(last), now, tz);
+        // Past the plan's count (an account that moved down): consumed, said
+        // once an hour, never made up (FOL-713 step 6).
+        if (allowed && !allowed.has(`${workspace.name}/${flow.name}`)) {
+          if (fired || eligible?.raw) {
+            state.lastFired[key] = now.toISOString();
+            const told = heldTold.get(key) ?? 0;
+            if (now.getTime() - told >= 60 * 60_000) {
+              heldTold.set(key, now.getTime());
+              opsLog("info", "scheduler.not_fired", { tenant, workspace: workspace.name, flow: flow.name, reason: "plan_limit" });
+              recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail: `the account's plan fires ${allowed.size} scheduled flows, and this one is past them (in project, then flow, order) — it runs again when the plan allows more, or another schedule is removed` });
+            }
+          }
+          continue;
+        }
+        // Fires the plan's shortest gap holds back are consumed, never made
+        // up late (Codex r1 #8).
+        if (!fired && eligible?.raw) {
+          state.lastFired[key] = now.toISOString();
+          continue;
+        }
         if (fired) {
           // Held around the credential refresh: the tick is NOT consumed, so
           // the first tick after the window finds the same fire and starts it.
@@ -855,10 +949,21 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // rule allows code here (in-process-trust.ts; Codex r2). Fires still queue:
   // the worker's claim gate holds them.
   const mayResume = scoped ? false : !(await inProcessClaimRefusal());
+  // Each account's plan, read once a tick and only for an account with a
+  // schedule; one that cannot be read waits alone (FOL-713 step 6).
+  const plans = new Map<string, SchedulePlan | "unreadable" | null>();
+  for (const t of tenants) {
+    if (!catalogueSource(t).some((w) => w.flows.some((f) => f.trigger === "schedule"))) continue;
+    plans.set(t, await schedulePlanOf(t).catch((err) => {
+      opsError("scheduler.plan_unreadable", err, { tenant: t }, "warn");
+      return "unreadable" as const;
+    }));
+  }
   const due = findDueFlows(now, state, tenants, live, catalogueSource, (t, ws, at) =>
     pauseWindows(pauses.get(t) ?? {}, ws).some((w) => at >= w.from && (w.to === null || at <= w.to)),
     !scoped,
     mayResume,
+    (t) => plans.get(t),
   );
   // Saved before anything is queued, as before: a tick that dies between
   // the two loses a fire rather than repeating one.

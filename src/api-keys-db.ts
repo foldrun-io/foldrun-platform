@@ -233,8 +233,32 @@ const toValues = (k: ApiKeyRow): typeof apiKeys.$inferInsert => ({
   requireCustomer: k.requireCustomer ? true : null,
 });
 
-export async function insertApiKeyDb(k: ApiKeyRow, on?: Db): Promise<void> {
-  await (on ?? ormRequired()).insert(apiKeys).values(toValues(k));
+export async function insertApiKeyDb(k: ApiKeyRow, on?: Db, room?: (live: number) => void): Promise<void> {
+  if (!room) {
+    await (on ?? ormRequired()).insert(apiKeys).values(toValues(k));
+    return;
+  }
+  // Plan limits (FOL-713 step 6): the account's live keys are counted and the
+  // new one written in one transaction, after an advisory lock on the account
+  // (a row lock does not serialise inserts, FOL-683), so two keys made at the
+  // last slot cannot both land. `room` throws to refuse.
+  await inTx(on, async (d) => {
+    await d.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`plan:api_keys:${k.tenant}`}))`);
+    room(await liveKeyCountDb(k.tenant, d));
+    await d.insert(apiKeys).values(toValues(k));
+  });
+}
+
+/** The account's live keys, as a plan counts them: not revoked, not deleted,
+ *  not past their expiry, and not a `foldrun login` key (a person's sign-in
+ *  on one computer, made silently from the subscription, as a browser
+ *  session is: owner, 26 Nov 2026 — never counted, never refused). */
+export async function liveKeyCountDb(tenant: string, on?: Db): Promise<number> {
+  const [r] = await (on ?? ormRequired())
+    .select({ n: sql<number>`count(*)::int` })
+    .from(apiKeys)
+    .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), isNull(apiKeys.deletedAt), or(isNull(apiKeys.expiresAt), sql`${apiKeys.expiresAt} > now()`), or(isNull(apiKeys.origin), ne(apiKeys.origin, "cli-login"))));
+  return Number(r?.n ?? 0);
 }
 
 /** The key presented, by its hash — revoked or not; the caller says which. */

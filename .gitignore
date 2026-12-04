@@ -50,6 +50,7 @@ data/
 /src/login-pool.ts
 /src/coding-plans.ts
 /src/plan-allowance.ts
+/src/plan-limits-hosted.ts
 /src/settings-login-pool.ts
 /src/extra-usage.ts
 /src/codex-logins.ts
@@ -86,6 +87,7 @@ data/
 /tests/codex-logins.test.ts
 /tests/coding-plans.test.ts
 /tests/plan-allowance.test.ts
+/tests/plan-limits-hosted.test.ts
 /.foldrun-admin-laid
 
 # SBOMs the security gate writes (.githooks/security.sh); CI keeps them as artifacts
