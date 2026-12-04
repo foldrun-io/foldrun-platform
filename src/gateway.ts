@@ -25,7 +25,8 @@ import { databaseEnabled } from "./db.ts";
 import { gatewayMetricsText } from "./gateway-observe.ts";
 import { flushGatewayCalls, GATEWAY_CALLS_FLUSH_MS, pruneGatewayCalls } from "./gateway-calls.ts";
 import { pruneGatewayTrace } from "./gateway-trace.ts";
-import { startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
+import { drainDirectTools, startGatewayDoor, stopGatewayDoor } from "./gateway-door.ts";
+import { sweepToolCalls } from "./tool-calls.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
 const DRAIN_MS = Number(process.env.FOLDRUN_GATEWAY_DRAIN_MS) || 10 * 60_000;
@@ -77,6 +78,9 @@ async function main(): Promise<void> {
     setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS).unref();
     setInterval(() => void pruneGatewayCalls().catch(() => {}), 3_600_000).unref();
     setInterval(() => void pruneGatewayTrace().catch(() => {}), 600_000).unref();
+    // The direct tool calls a dead replica left (FOL-520): ended unknown and their holds given back, inside the
+    // fifteen minutes before model-usage's own sweep would charge an open hold at its price.
+    setInterval(() => void sweepToolCalls().catch((err) => opsError("gateway.tool_call_sweep_failed", err)), 60_000).unref();
     opsLog("info", "gateway.ready", { port });
   } catch (err) {
     opsError("gateway.boot_failed", err);
@@ -86,7 +90,10 @@ async function main(): Promise<void> {
   process.once("SIGTERM", async () => {
     draining = true;
     opsLog("info", "gateway.draining", { signal: "SIGTERM", secs: Math.round(DRAIN_MS / 1000) });
+    const started = Date.now();
     const clean = await stopGatewayDoor(DRAIN_MS);
+    // A 202's work runs on after its caller left: given what is left of the drain to end (FOL-520).
+    await drainDirectTools(Math.max(0, DRAIN_MS - (Date.now() - started))).catch(() => false);
     await flushGatewayCalls().catch(() => {});
     opsLog("info", "gateway.exiting", { outcome: clean ? "drained" : "deadline" });
     health.close();

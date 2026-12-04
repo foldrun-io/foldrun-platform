@@ -71,6 +71,8 @@ import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, review
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
+import { claimToolCall, commitFirst, dropRow, envelopeOf, fingerprintOf, finishToolCall, getToolCall, insertDetached, KEEP_MS, newToolCallId, readForPoll, recordUnsettled, settleFinished, settleHoldOnly, startClaim, zeroUsage, type DirectTool, type NewCall, type ToolCallRow, type ToolOutcome } from "./tool-calls.ts";
+import { checkDirectCall, cleanText, messageOf, runFetch, runSearch, TOOL_BODY_MAX, TOOL_DEADLINE_MS, TOOL_RATE_PER_MINUTE, type DebateCall } from "./tool-direct.ts";
 
 
 const port = () => Number(process.env.FOLDRUN_GATEWAY_PORT) || 8091;
@@ -195,7 +197,7 @@ const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "
 interface Caller {
   tenant?: string;
   key?: string;
-  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code";
+  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code" | "search" | "fetch" | "debate";
   /** The model the call names, once serveModelCall has read it (19 Nov
    *  2026): a `login_share` refusal said which key, not which model, and a
    *  plan's share is counted per model. An id, or the line drops it. */
@@ -1321,6 +1323,352 @@ async function codeGetRoute(req: http.IncomingMessage, res: http.ServerResponse,
   await answerCode(res, id, waitS, cancel.signal, false);
 }
 
+/** The direct tool calls this process is running, detached from their callers (a 202's work goes on): the drain
+ *  on SIGTERM waits for them (drainDirectTools), and a poll on this replica waits on the work itself. */
+const directInFlight = new Map<string, Promise<void>>();
+/** The meter's hold for a direct search or fetch (holdToolCall); a test's own seam. */
+let directHold: typeof holdToolCall = holdToolCall;
+export function setDirectToolHoldForTests(fn: typeof holdToolCall | null): void {
+  directHold = fn ?? holdToolCall;
+}
+
+/** Waits for this process's detached tool calls, at most `ms`: a call cut by the exit is ended unknown by the
+ *  sweep on another replica, never run twice. True when none was left. */
+export async function drainDirectTools(ms: number): Promise<boolean> {
+  if (!directInFlight.size) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((r) => (timer = setTimeout(() => r(false), ms)));
+  const all = Promise.allSettled([...directInFlight.values()]).then(() => true as const);
+  try {
+    return await Promise.race([all, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** `?wait=` of a direct tool call, in seconds, 0–60: how long the request holds for the answer before it is a 202
+ *  to poll. The POST's default is 5 (the plan's contract); a poll's is 0. */
+function directWaitOf(req: http.IncomingMessage, fallback: number): number | null {
+  const raw = new URL(req.url ?? "/", "http://x").searchParams.get("wait");
+  if (raw === null) return fallback;
+  return /^\d{1,2}$/.test(raw) && Number(raw) <= 60 ? Number(raw) : null;
+}
+
+const sleepMs = (ms: number) => new Promise<"slept">((r) => setTimeout(() => r("slept"), ms));
+/** `p`, or "slept" once `ms` passed — the timer cleared either way, so a call that ends early holds no timer. */
+async function orAfter<T>(p: Promise<T>, ms: number): Promise<T | "slept"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<"slept">((r) => (timer = setTimeout(() => r("slept"), ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A refusal of the request itself, as the tool routes' error codes say it (the API's error envelope, no id). */
+const DIRECT_REFUSAL: Record<string, number> = { invalid_tool_input: 400, input_too_long: 413 };
+
+/** The end customer of a direct tool call (FOL-168), as on /v1/messages: required where the key says so, checked
+ *  against the block list, held while the call runs. Null: refused (already answered). */
+async function directCustomer(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho): Promise<{ customer: string; held: { release: () => Promise<void> } | null } | null> {
+  const raw = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && raw === undefined) return (fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer"), null);
+  if (raw === undefined) return { customer: "", held: null };
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  const problem = customerProblem(v);
+  if (problem) return (fail(res, 400, `x-foldrun-customer: ${problem}`), null);
+  try {
+    return { customer: v as string, held: await admitCustomerCall(who.tenant, v as string, takeSlot) };
+  } catch (err) {
+    if (err instanceof CustomerRefused) return (fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code), null);
+    return (fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`), null);
+  }
+}
+
+/** A debate, as foldrun_debate's: one call to a model of another provider, admitted, held and metered at that
+ *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
+ *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
+ *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
+async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal): Promise<ToolOutcome & { unsent?: true }> {
+  const q = { ...(c.options.model ? { model: c.options.model } : {}), maxTokens: c.options.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: c.prompt };
+  // A test's runners may answer the second model themselves; the platform's never do (callSecondModel).
+  const own = serverToolRunnersFn(who.tenant, who.keyId ?? null).consult;
+  const got: Awaited<ReturnType<typeof callSecondModel>> = own
+    ? await own(q, { signal }).catch(() => ({ error: "unavailable" as const, maybeCharged: true as const }))
+    : await callSecondModel({ req, who, customer: customer || null, isGone: () => false }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
+  // Only the door's own refusals prove nothing was sent (callSecondModel: 402 and 429 come before the send, another
+  // provider is refused before the call). "unavailable" without maybeCharged may be a reset after the request went
+  // out (the meter closed at nothing, UNSENT), so it is a failed call kept under its key, never run again (Codex).
+  const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && (got.error === "payment_required" || got.error === "too_many_requests" || got.error === "model_not_allowed");
+  if ("error" in got) return { state: "failed", error: { type: got.error, message: messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
+  const usage = { input_tokens: got.result.usage.input_tokens, output_tokens: got.result.usage.output_tokens };
+  const text = cleanText(got.result.text.trim().slice(0, RESULT_TEXT_MAX));
+  if (!text) return { state: "failed", error: { type: "unavailable", message: `${got.result.model} gave no answer` }, usage };
+  return { state: "succeeded", result: { model: got.result.model, text }, usage };
+}
+
+/** A debate refused at the door before anything was sent, as an HTTP status. */
+const UNSENT_STATUS: Record<string, number> = { payment_required: 402, too_many_requests: 429, model_not_allowed: 400 };
+
+/**
+ * POST /v1/search, /v1/fetch, /v1/debate (FOL-520): `{input, options}` in, the tool routes' one envelope out —
+ * `{id, tool, status, result | error, usage, expires_at}` — 200 when it ended inside `?wait=` (1–60 s, default 5),
+ * else 202 with `Location: /v1/<tool>/{id}` (GET it until it ends; kept a day); `wait=0` is the 202 at once. Refused
+ * before it is accepted (auth, a bad body, the key's rate, the meter, a debate the door refused before sending): the
+ * API's error envelope, no id, nothing held, an Idempotency-Key freed. The call is the server tool's own engine
+ * (search, fetch: ToolRunners; debate: the second model), held and metered once per invocation: search and fetch at
+ * the console's pricing.tool_web_search / tool_web_fetch (holdToolCall: the plan's credit, then the wallet; charged
+ * only when it worked), debate at its model's tokens. A caller that leaves does not stop it, and the end customer's
+ * slot is held until it ends. An Idempotency-Key (bound to the key, the end customer and the tool) replays the first
+ * answer, refuses another input with 422 and a call still running with 409 (tool-calls.ts).
+ */
+async function directToolRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool): Promise<void> {
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) {
+    noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: tool });
+    return fail(res, auth.status, auth.message, {}, auth.reason);
+  }
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: tool });
+  const waitS = directWaitOf(req, 5);
+  if (waitS === null) return fail(res, 400, "wait is a whole number of seconds from 0 to 60", {}, "invalid_tool_input");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const ch of req) {
+    size += (ch as Buffer).length;
+    if (size > TOOL_BODY_MAX[tool]) return fail(res, 413, `a ${tool} request is at most ${TOOL_BODY_MAX[tool] / 1024} KB`, {}, "input_too_long");
+    chunks.push(ch as Buffer);
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch {
+    body = null;
+  }
+  const checked = checkDirectCall(tool, body, { modelProvider: (m) => providerOfModel(m)?.provider ?? null, known: (p) => p in SUPPLY_PROVIDERS });
+  if ("error" in checked) return fail(res, DIRECT_REFUSAL[checked.error] ?? 400, checked.message, {}, checked.error);
+  const rawIdem = req.headers["idempotency-key"];
+  const idem = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
+  if (rawIdem !== undefined && (idem === undefined || !/^[\x21-\x7e]{1,255}$/.test(idem))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
+  // Every request of the key, replays too, before the claim store is touched: a key past it costs the database nothing.
+  const rate = await rateLimit(`gwt:${tool}:${who.keyId}`, TOOL_RATE_PER_MINUTE[tool], 60).catch(() => ({ allowed: true, retryAfter: 0 }));
+  if (!rate.allowed) return fail(res, 429, `this key may make ${TOOL_RATE_PER_MINUTE[tool]} ${tool} calls a minute — wait a moment`, { "retry-after": String(rate.retryAfter > 0 ? rate.retryAfter : 10) }, "too_many_requests");
+  const cust = await directCustomer(req, res, who);
+  if (!cust) return;
+  const { customer } = cust;
+  const id = newToolCallId(tool);
+  const call: NewCall = { id, tenant: who.tenant, keyId: who.keyId, customer, tool, idem: idem ?? null, fingerprint: fingerprintOf(tool, checked.input, checked.options), deadlineMs: TOOL_DEADLINE_MS[tool] };
+  // The claim this request holds while nothing is held or sent: freed on a refusal, so a retry runs it.
+  let owner: string | null = null;
+  let freeKey = false;
+  // The customer's slot follows the work: a 202 hands it to the detached call, which lets it go when it ends.
+  let slotGoesWithWork = false;
+  try {
+    if (idem) {
+      const c = await claimToolCall(call);
+      if (c.kind === "conflict") return fail(res, 422, `this Idempotency-Key was used for another ${tool} call`, { "x-should-retry": "false" }, "idempotency_conflict");
+      if (c.kind === "running") return fail(res, 409, `a ${tool} call with this Idempotency-Key is still running — ask again in a moment`, { "retry-after": "5" }, "in_progress");
+      if (c.kind === "replay") {
+        const pending = c.status === 202;
+        res.writeHead(c.status, { "content-type": "application/json", "cache-control": "no-store", "idempotent-replayed": "true", ...(pending ? { location: `/v1/${tool}/${c.id}`, "retry-after": "2" } : {}) });
+        return void res.end(JSON.stringify(c.body));
+      }
+      owner = c.owner;
+      freeKey = true;
+    } else {
+      owner = crypto.randomUUID();
+    }
+    const theOwner = owner;
+    const runners = serverToolRunnersFn(who.tenant, who.keyId ?? null);
+    const payer = await toolPayerOf(who, customer || undefined);
+    // Held before it runs, as the server tool's call is (pricedRunners): one hold per invocation, its id kept on the
+    // row before anything is sent, so whoever ends the row settles it. A meter that did not answer, or could not read
+    // the account, is a 503 to retry, never a payment refusal.
+    let hold: Extract<Awaited<ReturnType<typeof holdToolCall>>, { ok: true }> = { ok: true, close: async () => {} };
+    if (tool !== "debate") {
+      const h = await directHold(payer, tool === "search" ? "web_search" : "web_fetch", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
+      if (!h.ok) {
+        const status = h.status === 503 || h.status === 429 ? h.status : 402;
+        if (status === 402) return fail(res, 402, `foldrun's tools: ${h.message}`, {}, "tool_refused");
+        return fail(res, status, `foldrun's tools: ${h.message} — try again in a moment`, { "retry-after": "5" }, status === 429 ? "too_many_requests" : "unavailable");
+      }
+      hold = h;
+      if (idem && h.hold) {
+        // Only on a claim still running: one the sweep ended meanwhile is final, and nothing is sent for it (Codex).
+        const kept = await startClaim(id, theOwner, TOOL_DEADLINE_MS[tool], h.hold).catch((err) => (opsError("gateway.tool_call_hold_lost", err, { tenant: who.tenant, kind: tool }), false));
+        if (!kept) {
+          // Nothing was sent: the hold is given back and the key freed, so a retry runs it.
+          await hold.close(false).catch(() => undefined);
+          return fail(res, 503, `the ${tool} call could not be recorded — nothing ran; try again in a moment`, { "retry-after": "5" }, "unavailable");
+        }
+      }
+    }
+    // A keyed debate takes up its claim at dispatch too (search and fetch did with their hold): one the sweep ended
+    // while this request paused is final, and nothing is sent for it (Codex).
+    if (tool === "debate" && idem) {
+      const live = await startClaim(id, theOwner, TOOL_DEADLINE_MS[tool]).catch((err) => (opsError("gateway.tool_call_hold_lost", err, { tenant: who.tenant, kind: tool }), false));
+      if (!live) {
+        freeKey = false;
+        const r = await getToolCall(id).catch(() => null);
+        if (r && r.state !== "running") {
+          res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+          return void res.end(JSON.stringify(envelopeOf(r)));
+        }
+        return fail(res, 503, `the ${tool} call could not be started — retry with the same key`, { "retry-after": "5" }, "unavailable");
+      }
+    }
+    // Accepted: the call is dispatched, so the key is never freed (a retry replays, or is told it is running) — save
+    // for a debate the door refuses before anything is sent, below.
+    freeKey = false;
+    opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: tool, requestId: id, outcome: "accepted", count: 1, provider: "foldrun", streaming: false });
+    // The call's own deadline, never the caller's socket: a 202's work goes on after the caller leaves.
+    const signal = AbortSignal.timeout(TOOL_DEADLINE_MS[tool]);
+    const work: Promise<ToolOutcome & { unsent?: true }> = (
+      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal)
+    ).catch((err) => (opsError("gateway.tool_call_failed", err, { tenant: who.tenant, kind: tool }), { state: "failed" as const, error: { type: "unavailable", message: messageOf("unavailable") }, usage: zeroUsage(tool) }));
+    const held = hold.hold ?? null;
+    // In the drain's sight from dispatch, not only once detached: a SIGTERM during the wait still waits for it.
+    const dispatched = work.then(() => undefined, () => undefined);
+    directInFlight.set(id, dispatched);
+    // Ends the call: its row first (the durable outcome), then its hold from that outcome — marked settled only once
+    // the close landed, so a lost close is the sweep's to retry. Answers the envelope the row holds: when the sweep
+    // ended it first (unknown, its hold given back), that one, never this replica's own result.
+    const settle = async (o: ToolOutcome, first: { status: number; body: unknown } | null, rowed: boolean): Promise<{ kept: true; env: Record<string, unknown> | null } | { kept: false }> => {
+      if (!rowed) {
+        if (!held) return { kept: true, env: null };
+        // Closed by its id; a close that did not land is written down as a finished row with its hold, which the
+        // tool sweep settles from the outcome — never left open for the hosted settle to zero (Codex).
+        const landed = await settleHoldOnly(held, o.state === "succeeded").then(() => true, (err) => (opsError("gateway.tool_charge_failed", err, { tenant: who.tenant, kind: tool }), false));
+        if (landed) return { kept: true, env: null };
+        const recorded = await recordUnsettled(call, theOwner, o, held).catch((err) => (opsError("gateway.tool_call_hold_lost", err, { tenant: who.tenant, kind: tool }), false));
+        // Neither the charge nor its record landed: nothing would ever charge it, so the result is not handed over.
+        return recorded ? { kept: true, env: null } : { kept: false };
+      }
+      const kept = await finishToolCall(id, theOwner, o, first).catch((err) => (opsError("gateway.tool_call_finish_failed", err, { tenant: who.tenant, kind: tool }), null));
+      if (kept === null) return { kept: false }; // not known to be kept: the sweep ends it unknown and gives the hold back
+      if (!kept) {
+        const r = await getToolCall(id).catch(() => null);
+        return r ? { kept: true, env: envelopeOf(r) } : { kept: false };
+      }
+      if (held) await settleFinished({ id, tenant: who.tenant, tool, holdId: held.id, holdUsd: held.usd, state: o.state }).catch((err) => opsError("gateway.tool_charge_failed", err, { tenant: who.tenant, kind: tool }));
+      return { kept: true, env: null };
+    };
+    const envelope = (o: ToolOutcome) => envelopeOf({ id, tool, state: o.state, result: o.state === "succeeded" ? o.result : null, error: o.state === "failed" ? o.error : null, usage: o.usage, expiresAt: Date.now() + KEEP_MS });
+    const logEnd = (o: ToolOutcome) => opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: tool, requestId: id, outcome: o.state === "succeeded" ? "succeeded" : o.error.type, count: o.state === "succeeded" ? 1 : 0, provider: "foldrun", streaming: false });
+    // wait=0 asks for the 202 at once: never raced, so a call that ends in a microtask is still pollable.
+    const ended = waitS === 0 ? "slept" : await orAfter(work, waitS * 1000);
+    if (ended !== "slept") {
+      // Refused at the door before anything was sent (a debate's payment, limits, no price or key): a refusal, the
+      // key freed, nothing kept.
+      if (ended.unsent && ended.state === "failed") {
+        if (idem) freeKey = true;
+        const status = UNSENT_STATUS[ended.error.type] ?? 503;
+        directInFlight.delete(id);
+        return fail(res, status, ended.error.message, status === 429 || status === 503 ? { "retry-after": "5" } : {}, ended.error.type);
+      }
+      const env = envelope(ended);
+      // Under a key the answer is sent only once it is kept, so every retry gets this same answer.
+      const done = await settle(ended, { status: 200, body: env }, Boolean(idem)).finally(() => directInFlight.delete(id));
+      if (!done.kept) return fail(res, 503, idem ? `the ${tool} call may not have been kept under its Idempotency-Key — retry with the same key: it replays the answer once known` : `the ${tool} call's outcome could not be recorded — try again in a moment`, { "retry-after": "5" }, idem ? "idempotency_lost" : "unavailable");
+      logEnd(ended);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return void res.end(JSON.stringify(done.env ?? env));
+    }
+    // Still running: the first answer is a 202, kept before it is sent (a keyed row) or written with it (a plain
+    // call's first row, its hold in the same insert); the work is never queued again, and goes on when the caller
+    // leaves.
+    const pending = envelopeOf({ id, tool, state: "running", result: null, error: null, usage: null, expiresAt: Date.now() + KEEP_MS });
+    let rowed = false;
+    let unknownFirst = false;
+    try {
+      rowed = idem ? await commitFirst(id, theOwner, 202, pending) : await insertDetached(call, theOwner, pending, held);
+    } catch (err) {
+      opsError("gateway.tool_call_detach_failed", err, { tenant: who.tenant, kind: tool });
+      // The write may have landed with its acknowledgement lost: what the row says is the first answer. Unreadable,
+      // nothing is promised: a keyed call answers a 503 to retry under its key (below).
+      const r = await getToolCall(id).then((x) => x, () => undefined);
+      rowed = r?.firstStatus === 202 && r.owner === theOwner;
+      if (r === undefined && idem) unknownFirst = true;
+    }
+    slotGoesWithWork = true;
+    const detached = work
+      .then(async (o) => {
+        await settle(o, null, idem ? true : rowed);
+        logEnd(o);
+      })
+      .catch((err) => opsError("gateway.tool_call_finish_failed", err, { tenant: who.tenant, kind: tool }))
+      .finally(async () => {
+        directInFlight.delete(id);
+        await cust.held?.release().catch(() => undefined);
+      });
+    directInFlight.set(id, detached);
+    if (!rowed) {
+      // No row to poll (the database refused the write): the caller waits for the end instead, as a plain call does.
+      const o = await work;
+      await detached;
+      if (idem) {
+        // Under a key, only what the row says is answered, so a retry under it hears the same.
+        const r = unknownFirst ? null : await getToolCall(id).catch(() => null);
+        if (!r || r.state === "running" || (r.firstStatus !== null && r.firstStatus !== 200)) {
+          return fail(res, 503, `the ${tool} call's answer was not recorded — retry with the same key: it replays the answer once known`, { "retry-after": "5" }, "idempotency_lost");
+        }
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+        return void res.end(JSON.stringify(envelopeOf(r)));
+      }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      return void res.end(JSON.stringify(envelope(o)));
+    }
+    res.writeHead(202, { "content-type": "application/json", "cache-control": "no-store", location: `/v1/${tool}/${id}`, "retry-after": "2" });
+    res.end(JSON.stringify(pending));
+  } finally {
+    if (freeKey && owner && idem) await dropRow(id, owner).catch((err) => opsError("gateway.tool_call_forget_failed", err, { tenant: who.tenant, kind: tool }));
+    if (!slotGoesWithWork) await cust.held?.release();
+  }
+}
+
+/** GET /v1/search/{id}, /v1/fetch/{id}, /v1/debate/{id} (FOL-520): a call that answered 202, read until it ends,
+ *  waiting up to `?wait=` (0–60 s, default 0). Only the key that started it, under the same end customer, reads it;
+ *  any other caller — another account, another key of the same account, another customer — and a call that answered
+ *  200 at once are told there is no such call. Free: polling never charges. */
+async function directToolGetRoute(req: http.IncomingMessage, res: http.ServerResponse, tool: DirectTool, id: string): Promise<void> {
+  if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
+  const auth = await authenticate(req.headers);
+  if ("status" in auth) return fail(res, auth.status, auth.message, {}, auth.reason);
+  const { who } = auth;
+  noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: tool });
+  const waitS = directWaitOf(req, 0);
+  if (waitS === null) return fail(res, 400, "wait is a whole number of seconds from 0 to 60", {}, "invalid_tool_input");
+  const raw = req.headers["x-foldrun-customer"];
+  if (who.requireCustomer && raw === undefined) return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer");
+  const customer = raw === undefined ? "" : ((Array.isArray(raw) ? raw[0] : raw) ?? "");
+  if (customer) {
+    const problem = customerProblem(customer);
+    if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
+  }
+  const mine = (r: ToolCallRow | null): r is ToolCallRow => !!r && r.tool === tool && r.tenant === who.tenant && r.keyId === who.keyId && r.customer === customer && r.firstStatus === 202;
+  // Whose it is, read before anything may end it: a stranger's poll never ends another key's row.
+  if (!mine(await getToolCall(id))) return fail(res, 404, `no such ${tool} call (answers are kept a day; only the key that started a call that answered 202 reads it)`, {}, "not_found");
+  let r = await readForPoll(id);
+  if (!mine(r)) return fail(res, 404, `no such ${tool} call (answers are kept a day; only the key that started a call that answered 202 reads it)`, {}, "not_found");
+  const until = Date.now() + waitS * 1000;
+  while (r.state === "running" && Date.now() < until) {
+    const here = directInFlight.get(id);
+    const left = until - Date.now();
+    await (here ? orAfter(here, left) : sleepMs(Math.min(1000, left)));
+    const next = await readForPoll(id);
+    if (!mine(next)) return fail(res, 404, `no such ${tool} call (answers are kept a day; only the key that started a call that answered 202 reads it)`, {}, "not_found");
+    r = next;
+  }
+  const running = r.state === "running";
+  res.writeHead(running ? 202 : 200, { "content-type": "application/json", "cache-control": "no-store", ...(running ? { location: `/v1/${tool}/${id}`, "retry-after": "2" } : {}) });
+  res.end(JSON.stringify(envelopeOf(r)));
+}
+
+/** The direct tool routes (FOL-520): POST /v1/<tool>, GET /v1/<tool>/{id}. */
+const DIRECT_TOOLS: readonly DirectTool[] = ["search", "fetch", "debate"];
+const DIRECT_ID = /^\/v1\/(search|fetch|debate)\/((?:search|fetch|debate)_[A-Za-z0-9_-]{16})$/;
+
 /** Routes renamed on 29 Nov 2026 (FOL-518): the old path, for the 404 that says where it went. */
 const MOVED_ROUTES: Readonly<Record<string, string>> = {
   "/v1/foldrun/transcribe": "POST /v1/transcribe",
@@ -1350,6 +1698,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (method === "POST" && pathname === "/v1/docs") return docsRoute(req, res);
   if (method === "POST" && pathname === "/v1/code") return codeRoute(req, res);
   if (method === "GET" && /^\/v1\/code\/cj_[A-Za-z0-9]{1,80}$/.test(pathname)) return codeGetRoute(req, res, pathname.slice("/v1/code/".length));
+  // The direct tool routes (FOL-520): nginx sends exactly these methods and paths here; any other method or path
+  // under /v1/search stays the platform's (its old GET ?q= answers there where it moved).
+  if (method === "POST" && DIRECT_TOOLS.some((t) => pathname === `/v1/${t}`)) return directToolRoute(req, res, pathname.slice("/v1/".length) as DirectTool);
+  const direct = method === "GET" ? DIRECT_ID.exec(pathname) : null;
+  if (direct) return directToolGetRoute(req, res, direct[1] as DirectTool, direct[2]!);
   // The old spellings (owner, 29 Nov 2026: no platform name in an API path,
   // FOL-518) are gone with no alias: a caller still using one is told where
   // the route lives now, and nothing runs.
@@ -1366,7 +1719,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // tool a gateway says it runs, so an account without it is never offered a tool that would only refuse (FOL-303).
   const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !t.startsWith("code_run_")).join(","));
   if (known) sayTools(false);
-  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code and GET /v1/code/{id}`);
+  if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
   const auth = await authenticate(req.headers);

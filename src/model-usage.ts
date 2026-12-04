@@ -801,7 +801,9 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
       .from(modelUsage)
       // An open code_run hold is code-jobs.ts's to close (from its job's row), never this pass's: left out before the
       // limit, so a backlog of them never fills the page (FOL-303, Codex review).
-      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`))
+      // Nor an open hold a direct tool call (FOL-520, tool_calls) still owns: its row settles it from the call's outcome
+      // (tool-calls.ts sweepToolCalls). Left out before the limit too, so a backlog of them never stalls the rest (Codex).
+      .where(and(isNull(modelUsage.settledKey), sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);
