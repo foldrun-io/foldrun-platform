@@ -62,6 +62,8 @@ export interface FlowStart {
   inputs?: RunInputFile[];
   /** FOL-168: which of the partner's own users it is for. */
   customer?: string;
+  /** Plan limits slice 1b: when the request that starts it was let in. */
+  authorizedAt?: number;
   /** FOL-686: checked under the flow's admission lock, just before the run
    *  is written — false (a held trigger connection's holder let go while it
    *  waited) and nothing is started. */
@@ -150,7 +152,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
     if (from > 1) {
       if (start.conversation) throw new AdmissionRefused("context and from can't be combined: the conversation goes to the first step, which from skips", 400, "bad-from");
       if (start.inputs?.length) throw new AdmissionRefused("inputs and from can't be combined: the inputs go to the first step, which from skips", 400, "bad-from");
-      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}) });
+      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}) });
     }
     return enqueueFlowRun(tenant, workspace, start.steps ?? flow.steps, flow.name, flow.model, start.tags ?? [], start.startedBy ?? null, {
       test: start.test,
@@ -158,7 +160,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.a2a ? { a2a: start.a2a } : {}),
       ...(start.conversation ? { conversation: start.conversation } : {}),
       ...(start.inputs?.length ? { inputs: start.inputs } : {}),
-      ...(start.customer ? { customer: start.customer } : {}),
+      ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}),
       ...(start.payer ? { payer: start.payer } : {}),
       ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}),
       ...(start.budget !== undefined ? { budget: start.budget } : {}),

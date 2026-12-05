@@ -32,8 +32,25 @@ import { listRunSummaries, listTenants, listWorkspaces, runFilePath } from "../.
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { CUSTOMER_ID } from "../../foldrun-core/src/customer.ts";
 import { routeOf } from "./records-routing.ts";
+import { INSTALL_DIRS } from "./retired-names.ts";
+
+/** Folders at the data root that are the install's, not an account's (the
+ *  model catalogue's cache, held trigger state, and those retired-names
+ *  keeps: Codex s1b d8 P1 #1). */
+const NOT_ACCOUNTS: ReadonlySet<string> = new Set([...INSTALL_DIRS, "catalog", "socket-triggers", "audit"]);
 
 export type TrackVia = "run" | "gateway" | "admin";
+
+/** The account this request was let in for was deleted since (and its name
+ *  may be another account's now): nothing is recorded, and the work it asked
+ *  for is not started in the account of that name (Codex s1b d8 #1, #2). */
+export class AccountGone extends Error {
+  readonly status = 404;
+  readonly code = "account_gone";
+  constructor() {
+    super("this account was deleted after the request was let in — nothing was started");
+  }
+}
 
 /** A tracking read or write that failed: the call does not go on (a call
  *  served is always recorded first), as an unreadable block list refuses. */
@@ -126,8 +143,17 @@ async function markerOn(t: Db, share: boolean): Promise<TrackingMarker | null> {
 
 const lockAccount = (t: Db, tenant: string) => t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`plan:end_customers:${tenant}`}))`);
 
+/** The account's lifetime starts after its last delete: the lifetime mark,
+ *  or a delete known only from its audit entry (a deleter of an older
+ *  release writes no mark and removes no rows: Codex s1b d8 #4). Every row
+ *  of this lifetime was first seen after it, so rows at or before it are an
+ *  earlier account's and are never read as this one's. */
+const fenceSql = (tenant: string) => sql`GREATEST(
+  COALESCE((SELECT (m.data->>'at')::timestamptz FROM customer_tracking m WHERE m.key = ${`deleted:${tenant}`}), '-infinity'::timestamptz),
+  COALESCE((SELECT max(a.at) FROM audit_log a WHERE a.tenant = ${tenant} AND a.action = 'tenant.deleted'), '-infinity'::timestamptz))`;
+
 async function liveCount(t: Db, tenant: string): Promise<number> {
-  const r = await t.execute(sql`SELECT count(*)::int AS n FROM tracked_customers WHERE tenant = ${tenant} AND forgotten_at IS NULL`);
+  const r = await t.execute(sql`SELECT count(*)::int AS n FROM tracked_customers WHERE tenant = ${tenant} AND forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)}`);
   return Number((r.rows[0] as { n: number }).n);
 }
 
@@ -160,10 +186,13 @@ async function deletedAtOn(t: Db, tenant: string): Promise<string | null> {
  *  that lands during or after it records nothing (Codex s1b d4 #3). Asked
  *  under the account's lock. */
 async function accountThere(t: Db, tenant: string): Promise<boolean> {
-  const r = await t.execute(sql`SELECT EXISTS (SELECT 1 FROM users WHERE tenant = ${tenant}) OR EXISTS (SELECT 1 FROM memberships WHERE tenant = ${tenant}) AS people, EXISTS (SELECT 1 FROM customer_tracking WHERE key = ${`deleted:${tenant}`}) AS closed`);
-  const row = r.rows[0] as { people: boolean; closed: boolean };
+  // A delete's lifetime mark is written in the transaction that removes its
+  // people, and every row before it is fenced, so the account is simply its
+  // people or its folder (a folder-only account provisioned again after a
+  // delete is there: Codex s1b d9 P1 #2).
+  const r = await t.execute(sql`SELECT EXISTS (SELECT 1 FROM users WHERE tenant = ${tenant}) OR EXISTS (SELECT 1 FROM memberships WHERE tenant = ${tenant}) AS people`);
+  const row = r.rows[0] as { people: boolean };
   if (row.people) return true;
-  if (row.closed) return false;
   try {
     return fs.statSync(path.join(dataRoot(), tenant)).isDirectory();
   } catch {
@@ -218,7 +247,7 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
   let couldEnforce: boolean;
   try {
     const db = ormRequired();
-    const r = await db.execute(sql`SELECT forgotten_at IS NULL AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer}`);
+    const r = await db.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer}`);
     if ((r.rows[0] as { live?: boolean } | undefined)?.live) return "tracked";
     // The switch's own row too: off there, no plan is read (Codex s1b d6 #7).
     couldEnforce = enforcingUnder(await markerOn(db, false), await recordingOn(db)) && (await switchRowOn(db));
@@ -243,12 +272,19 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
         // wait for this one, so the phase is decided with the insert.
         const marker = await markerOn(t, true);
         const rec = await recordingOn(t, true);
-        const row = await t.execute(sql`SELECT forgotten_at IS NULL AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer} FOR UPDATE`);
+        const row = await t.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer} FOR UPDATE`);
         if ((row.rows[0] as { live?: boolean } | undefined)?.live) return "tracked" as const;
-        if (!(await accountThere(t, tenant))) return "tracked" as const;
         const deleted = await deletedAtOn(t, tenant);
+        // Not there, or let in before the name's last delete: nothing is
+        // recorded for it. Never a refusal: a refusal keyed on a lifetime
+        // could refuse a live account (Codex s1b d9 P1 #2); a run an old
+        // request makes after a delete and a recreation is the platform's
+        // older class of in-flight requests across a name given again, not
+        // this limit's (§8i, d9).
+        if (!(await accountThere(t, tenant))) return "tracked" as const;
         if (deleted && Date.parse(deleted) >= authorizedAt) return "tracked" as const;
-        if (enforcingUnder(marker, rec)) {
+        // The switch's row first: off, nothing needs the plan (Codex s1b d7 P1 #1).
+        if (enforcingUnder(marker, rec) && (await switchRowOn(t))) {
           if (limits === undefined) return "need-plan" as const;
           const figure = limits ? await figureOn(t, limits.tier) : null;
           if (figure !== null) {
@@ -265,13 +301,13 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
           ON CONFLICT (tenant, customer) DO UPDATE SET
             forgotten_at = NULL, forgotten_by = NULL, revived_at = now(), first_seen_at = now(),
             via = EXCLUDED.via, added_by = EXCLUDED.added_by
-          WHERE tracked_customers.forgotten_at IS NOT NULL`);
+          WHERE tracked_customers.forgotten_at IS NOT NULL OR tracked_customers.first_seen_at <= ${fenceSql(tenant)}`);
         // An admin's add is audited in the same transaction (Codex s1b d4 #8).
         if (via === "admin") await t.execute(sql`INSERT INTO audit_log (tenant, actor, action, subject) VALUES (${tenant}, ${opts.by ?? "admin"}, 'customer.tracked_added', ${customer})`);
         return "inserted" as const;
       });
     } catch (err) {
-      if (err instanceof PlanLimitRefused) throw err;
+      if (err instanceof PlanLimitRefused || err instanceof AccountGone) throw err;
       throw new TrackingUnavailable(customer, err);
     }
     if (answer !== "need-plan") return answer;
@@ -303,7 +339,8 @@ export async function captureBeforePrune(t: Db | null, rows: { tenant: string; c
         SELECT ${r.tenant}, ${r.customer}, ${at}::timestamptz, 'import'
         WHERE NOT EXISTS (SELECT 1 FROM customer_tracking WHERE key = ${`deleted:${r.tenant}`} AND (data->>'at')::timestamptz >= ${at}::timestamptz)
           AND NOT EXISTS (SELECT 1 FROM audit_log WHERE tenant = ${r.tenant} AND action = 'tenant.deleted' AND at >= ${at}::timestamptz)
-        ON CONFLICT (tenant, customer) DO NOTHING`);
+        ON CONFLICT (tenant, customer) DO UPDATE SET first_seen_at = EXCLUDED.first_seen_at, via = 'import', added_by = NULL, forgotten_at = NULL, forgotten_by = NULL, revived_at = NULL
+        WHERE tracked_customers.first_seen_at <= ${fenceSql(r.tenant)}`);
     }
   };
   if (t) await go(t);
@@ -311,12 +348,24 @@ export async function captureBeforePrune(t: Db | null, rows: { tenant: string; c
 }
 
 /** A project about to be deleted: every run's id recorded first (Codex s1b
- *  d6 #6). A failure stops the delete. */
+ *  d6 #6), read strictly — its rows, and its run files where it has them; a
+ *  file that cannot be read or parsed stops the delete (d7 P1 #2). */
 export async function captureProjectRuns(tenant: string, workspace: string): Promise<void> {
   if (!databaseEnabled()) return;
-  const rows = listRunSummaries(tenant, workspace)
-    .filter((r) => r.customer)
-    .map((r) => ({ tenant, customer: r.customer!, at: r.startedAt ?? new Date().toISOString() }));
+  const rows: { tenant: string; customer: string | null; at: string }[] = [];
+  const r = await ormRequired().execute(sql`SELECT summary->>'customer' AS c, min(started_at) AS at FROM run_records WHERE tenant = ${tenant} AND workspace = ${workspace} AND summary ? 'customer' GROUP BY 1`);
+  for (const x of r.rows as { c: string; at: string }[]) rows.push({ tenant, customer: x.c, at: Number.isFinite(Date.parse(x.at)) ? x.at : new Date().toISOString() });
+  const dir = path.dirname(runFilePath(tenant, workspace, "x"));
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir).filter((f) => f.endsWith(".json") && !f.startsWith("."));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  for (const f of names) {
+    const rec = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as { customer?: unknown; startedAt?: unknown };
+    if (typeof rec.customer === "string") rows.push({ tenant, customer: rec.customer, at: typeof rec.startedAt === "string" && Number.isFinite(Date.parse(rec.startedAt)) ? rec.startedAt : new Date().toISOString() });
+  }
   for (let i = 0; i < rows.length; i += BATCH) await captureBeforePrune(null, rows.slice(i, i + BATCH));
 }
 
@@ -345,8 +394,14 @@ export interface TrackedCustomer {
 }
 
 /** The live tracked ids, newest first, paged by (first seen, id). */
-export async function listTrackedCustomers(tenant: string, opts: { limit?: number; cursor?: string | null } = {}): Promise<{ customers: TrackedCustomer[]; next: string | null }> {
+export async function listTrackedCustomers(tenant: string, opts: { limit?: number; cursor?: string | null; authorizedAt?: number } = {}): Promise<{ customers: TrackedCustomer[]; next: string | null }> {
   if (!databaseEnabled()) return { customers: [], next: null };
+  // A reader let in before the account's last delete reads nothing of the
+  // account given that name since (Codex s1b d8 #3).
+  if (opts.authorizedAt !== undefined) {
+    const deleted = await deletedAtOn(ormRequired(), tenant);
+    if (deleted && Date.parse(deleted) >= opts.authorizedAt) throw new AccountGone();
+  }
   const limit = Math.min(500, Math.max(1, Math.floor(opts.limit ?? 100)));
   let after: { at: string; id: string } | null = null;
   if (opts.cursor) {
@@ -360,7 +415,8 @@ export async function listTrackedCustomers(tenant: string, opts: { limit?: numbe
   }
   const r = await ormRequired().execute(sql`
     SELECT customer, first_seen_at, first_seen_at::text AS exact, via, added_by FROM tracked_customers
-    WHERE tenant = ${tenant} AND forgotten_at IS NULL
+    WHERE tenant = ${tenant} AND forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)}
+      ${opts.authorizedAt !== undefined ? sql`AND ${fenceSql(tenant)} < to_timestamp(${opts.authorizedAt / 1000})` : sql``}
       ${after ? sql`AND (first_seen_at, customer) < (${after.at}::timestamptz, ${after.id})` : sql``}
     ORDER BY first_seen_at DESC, customer DESC LIMIT ${limit + 1}`);
   const rows = r.rows as { customer: string; first_seen_at: Date | string; exact: string; via: TrackedCustomer["via"]; added_by: string | null }[];
@@ -406,10 +462,10 @@ export async function forgetTrackedCustomers(tenant: string, ids: string[], by: 
     await lockAccount(t, tenant);
     // A request let in before a delete never acts on the account given that name since (Codex s1b d6 #4).
     const deleted = await deletedAtOn(t, tenant);
-    if (deleted && Date.parse(deleted) >= authorizedAt) return ids.map((customer) => ({ customer, result: "not_tracked" as const }));
+    if (deleted && Date.parse(deleted) >= authorizedAt) throw new AccountGone();
     const out: { customer: string; result: "forgotten" | "not_tracked" }[] = [];
     for (const id of ids) {
-      const r = await t.execute(sql`UPDATE tracked_customers SET forgotten_at = now(), forgotten_by = ${by} WHERE tenant = ${tenant} AND customer = ${id} AND forgotten_at IS NULL RETURNING customer`);
+      const r = await t.execute(sql`UPDATE tracked_customers SET forgotten_at = now(), forgotten_by = ${by} WHERE tenant = ${tenant} AND customer = ${id} AND forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} RETURNING customer`);
       // Audited in the same transaction (Codex s1b d4 #8).
       if (r.rows.length) await t.execute(sql`INSERT INTO audit_log (tenant, actor, action, subject) VALUES (${tenant}, ${by}, 'customer.forgotten', ${id})`);
       out.push({ customer: id, result: r.rows.length ? "forgotten" : "not_tracked" });
@@ -418,20 +474,24 @@ export async function forgetTrackedCustomers(tenant: string, ids: string[], by: 
   });
 }
 
-const closeMark = (t: Db, tenant: string) =>
+/** The account's lifetime mark: `done` false while its delete runs (nothing
+ *  is recorded then), true at its end, with the end's time. */
+const closeMark = (t: Db, tenant: string, done: boolean) =>
   t.execute(sql`
-    INSERT INTO customer_tracking (key, data) VALUES (${`deleted:${tenant}`}, jsonb_build_object('at', now()))
+    INSERT INTO customer_tracking (key, data) VALUES (${`deleted:${tenant}`}, jsonb_build_object('at', now(), 'done', ${done}::boolean))
     ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`);
 
 /** The first step of an account's delete (tenant-delete.ts): its lifetime
  *  closed, under its lock, before anything else goes — from here a request
  *  authorized earlier records nothing, and no import or prune adds to it. */
-export async function closeTenantTracking(tenant: string): Promise<void> {
+export async function closeTenantTracking(tenant: string, on?: Db): Promise<void> {
   if (!databaseEnabled()) return;
-  await tx(async (t) => {
+  const go = async (t: Db) => {
     await lockAccount(t, tenant);
-    await closeMark(t, tenant);
-  });
+    await closeMark(t, tenant, true);
+  };
+  if (on) await go(on);
+  else await tx(go);
 }
 
 /** An account's rows go with the account (Codex s1b d2 #7): a name given
@@ -445,7 +505,7 @@ export async function deleteTenantTracking(tenant: string): Promise<void> {
     await t.execute(sql`DELETE FROM tracked_customers WHERE tenant = ${tenant}`);
     await t.execute(sql`DELETE FROM customer_import WHERE tenant = ${tenant}`);
     // The fence: what the account left before now is never imported again.
-    await closeMark(t, tenant);
+    await closeMark(t, tenant, true);
   });
 }
 
@@ -652,6 +712,18 @@ async function importAccounts(): Promise<string[]> {
   const r = await ormRequired().execute(sql`SELECT tenant FROM users WHERE tenant IS NOT NULL UNION SELECT tenant FROM memberships`);
   const names = new Set((r.rows as { tenant: string }[]).map((x) => x.tenant));
   for (const t of listTenants()) names.add(t);
+  // And every account-shaped folder, whether or not its tree of projects is
+  // here (listTenants needs the tree: Codex s1b d7 #1); projectsOf then keeps
+  // such an account's pass open.
+  // A data root that is not here at all is no proof of no files (Codex s1b
+  // d8 #6): where records may be files, the pass stays open.
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(dataRoot(), { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || (await anyFileRecords())) throw err;
+  }
+  for (const d of entries) if (d.isDirectory() && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(d.name) && !NOT_ACCOUNTS.has(d.name)) names.add(d.name);
   return [...names].filter((t) => !onlyAccounts || onlyAccounts(t)).sort();
 }
 
@@ -663,8 +735,24 @@ async function projectsOf(tenant: string): Promise<string[]> {
   // the error stops this account's pass, logged, and it is tried again. Nor
   // is an account folder that is not on this server at all, wherever a
   // project of it may keep its records in files (d5 #3).
-  if (!fs.existsSync(path.join(dataRoot(), tenant)) && (await mayHaveFileRecords(tenant))) throw new Error("the account's folder is not on this server");
+  const root = path.join(dataRoot(), tenant);
+  if (await mayHaveFileRecords(tenant)) {
+    if (!fs.existsSync(root)) throw new Error("the account's folder is not on this server");
+    // Its folder is here but no tree of projects in it (current or legacy
+    // name): every account has at least its first project, so a missing tree
+    // is a mount this server does not have, never "no projects" (Codex s1b
+    // d6 #2). A file-only project no list in the database names would be
+    // missed: the account's pass stays open instead.
+    if (!fs.existsSync(path.join(root, "workspaces")) && !fs.existsSync(path.join(root, "projects"))) throw new Error("the account's projects are not on this server");
+  }
   for (const w of listWorkspaces(tenant)) names.add(w.name);
+  // Both trees, when an account has the old one beside the new (a project
+  // there is still served from it: Codex s1b d7 #1).
+  for (const tree of ["workspaces", "projects"]) {
+    const dir = path.join(root, tree);
+    if (!fs.existsSync(dir)) continue;
+    for (const d of fs.readdirSync(dir, { withFileTypes: true })) if (d.isDirectory() && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(d.name)) names.add(d.name);
+  }
   const r = await ormRequired().execute(sql`
     SELECT workspace FROM workspace_heads WHERE tenant = ${tenant} AND scope = 'workspace'
     UNION SELECT workspace FROM records_routing WHERE tenant = ${tenant} AND workspace <> '*'
@@ -676,6 +764,13 @@ async function projectsOf(tenant: string): Promise<string[]> {
 
 /** Could a project of this account keep its run records in files? Unless
  *  every route that can name it says database. */
+/** Could any project of the install keep its records in files? */
+async function anyFileRecords(): Promise<boolean> {
+  const r = await ormRequired().execute(sql`SELECT state FROM records_routing`);
+  const states = (r.rows as { state: string }[]).map((x) => x.state);
+  return !states.length || states.some((x) => x !== "database");
+}
+
 async function mayHaveFileRecords(tenant: string): Promise<boolean> {
   const r = await ormRequired().execute(sql`SELECT state FROM records_routing WHERE tenant = ${tenant} OR (tenant = '*' AND workspace = '*')`);
   const states = (r.rows as { state: string }[]).map((x) => x.state);
@@ -789,6 +884,19 @@ export async function customerImportRun(opts: { budgetMs?: number; now?: () => n
       const db = ormRequired();
       await checkBeats(now());
       await db.execute(sql`INSERT INTO customer_tracking (key, data) VALUES ('install', '{"generation": 1}'::jsonb) ON CONFLICT (key) DO NOTHING`);
+      // A delete an older release made writes no mark: its audit entry is
+      // copied into one, so the audit window pruning it later loses no fence
+      // (Codex s1b d9 #3).
+      await db.execute(sql`
+        INSERT INTO customer_tracking (key, data)
+        SELECT 'deleted:' || tenant, jsonb_build_object('at', max(at), 'done', true) FROM audit_log WHERE action = 'tenant.deleted' AND tenant IS NOT NULL GROUP BY tenant
+        ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
+        WHERE (customer_tracking.data->>'at')::timestamptz < (EXCLUDED.data->>'at')::timestamptz`);
+      // Rows an earlier account of a name left (a deleter of an older release
+      // removes none): gone, as the reads already ignore them.
+      await db.execute(sql`DELETE FROM tracked_customers t WHERE t.first_seen_at <= GREATEST(
+        COALESCE((SELECT (m.data->>'at')::timestamptz FROM customer_tracking m WHERE m.key = 'deleted:' || t.tenant), '-infinity'::timestamptz),
+        COALESCE((SELECT max(a.at) FROM audit_log a WHERE a.tenant = t.tenant AND a.action = 'tenant.deleted'), '-infinity'::timestamptz))`);
       let m = (await markerOn(db, false))!;
       if (enforcingUnder(m, await recordingOn(db))) return { phase: "ready" };
       // At most a third of the run for the sweep: the passes always move on (Codex s1b d4 #6).

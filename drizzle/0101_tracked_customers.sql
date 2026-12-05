@@ -28,4 +28,8 @@ CREATE TABLE "tracked_customers" (
 );
 --> statement-breakpoint
 CREATE INDEX "tracked_customers_live_idx" ON "tracked_customers" USING btree ("tenant") WHERE "tracked_customers"."forgotten_at" IS NULL;--> statement-breakpoint
-CREATE INDEX "tracked_customers_list_idx" ON "tracked_customers" USING btree ("tenant","first_seen_at","customer");
+CREATE INDEX "tracked_customers_list_idx" ON "tracked_customers" USING btree ("tenant","first_seen_at","customer");--> statement-breakpoint
+-- Every account deleted before this release, fenced by its delete's audit
+-- entry while that entry still exists: the import never reads what such an
+-- account left, even after the audit log's own window prunes the entry.
+INSERT INTO "customer_tracking" ("key", "data") SELECT 'deleted:' || "tenant", jsonb_build_object('at', max("at"), 'done', true) FROM "audit_log" WHERE "action" = 'tenant.deleted' AND "tenant" IS NOT NULL GROUP BY "tenant" ON CONFLICT ("key") DO NOTHING;

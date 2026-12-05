@@ -233,9 +233,9 @@ const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_
  *  `inherited`: automatic compaction carrying its run's id into the same
  *  conversation — not a new sighting, never tracked or refused by the plan
  *  (only queueCompactionAfter passes it; Codex s1b d2 #8). */
-export async function admitCustomerStart(tenant: string, customer: string, opts: { inherited?: boolean } = {}): Promise<void> {
+export async function admitCustomerStart(tenant: string, customer: string, opts: { inherited?: boolean; authorizedAt?: number } = {}): Promise<void> {
   if (await isBlocked(tenant, customer)) throw blockedRefusal(customer);
-  if (!opts.inherited) await trackCustomer(tenant, customer, "run");
+  if (!opts.inherited) await trackCustomer(tenant, customer, "run", opts.authorizedAt === undefined ? {} : { authorizedAt: opts.authorizedAt });
   const { startsPerMinute } = await customerLimits(tenant);
   const rate = await rateLimit(`cust-start:${customerKey(tenant, customer)}`, startsPerMinute, 60);
   if (!rate.allowed) {
@@ -262,11 +262,12 @@ export async function admitCustomerCall(
   tenant: string,
   customer: string,
   takeSlot: (key: string, limit: number) => Promise<{ ok: boolean; release: () => Promise<void> }>,
+  authorizedAt?: number,
 ): Promise<{ release: () => Promise<void> }> {
   if (await isBlocked(tenant, customer)) throw new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account`);
   // Recorded before anything names it, and a new one past the plan refused
   // (plan limits slice 1b).
-  await trackCustomer(tenant, customer, "gateway");
+  await trackCustomer(tenant, customer, "gateway", authorizedAt === undefined ? {} : { authorizedAt });
   const limits = await customerLimits(tenant);
   const k = customerKey(tenant, customer);
   const rate = await rateLimit(`cust-gw:${k}`, limits.gatewayRpm, 60);

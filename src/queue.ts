@@ -680,6 +680,9 @@ export async function enqueueFlowRun(
      *  tracked or refused by the plan (its block and throttles still hold).
      *  Set by queueCompactionAfter alone, never from a request. */
     inheritedCustomer?: true;
+    /** Plan limits slice 1b: when the request that starts it was let in (an
+     *  account deleted after it never has the customer recorded). */
+    authorizedAt?: number;
     /** Session messages (session-messages.ts) the caller included and
      *  claimed for this turn under `claim` — on the record from its first
      *  write, and bound to the run before it is queued, so nothing after
@@ -711,7 +714,7 @@ export async function enqueueFlowRun(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   assertHeldRunsOn(opts.allowedHosts);
-  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.inheritedCustomer ? { inherited: true } : {});
+  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.inheritedCustomer ? { inherited: true } : opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Session messages are bound to the run's id before its record exists:
   // no crash after this leaves them claimable by a second turn — at worst
   // they are the turn's that never ran, and say so (Codex, 19 Nov 2026).
@@ -1211,10 +1214,10 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
-  if (opts.customer) await admitCustomerStart(tenant, opts.customer);
+  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   const flow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
   if (!flow) throw new Error(`flow ${flowName} not found`);
   const maxGroup = Math.max(...flow.steps.map((s) => s.group));
@@ -1283,6 +1286,8 @@ export async function rerunFrom(
     /** FOL-595: who pays for the re-run (a user id): whoever asked for it,
      *  never the source run's payer. Unset: unattributed. */
     payer?: string | null;
+    /** Plan limits slice 1b: when the request that re-runs it was let in. */
+    authorizedAt?: number;
   } = {},
 ): Promise<RunRecord> {
   const edited = typeof opts.instruction === "string" && opts.instruction.trim() ? opts.instruction.trim().slice(0, 20_000) : null;
@@ -1325,7 +1330,7 @@ export async function rerunFrom(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   // A blocked end customer's run is not re-run either (FOL-168).
-  if (source.customer) await admitCustomerStart(tenant, source.customer);
+  if (source.customer) await admitCustomerStart(tenant, source.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Nor a held one while held runs are off (FOL-695).
   assertHeldRunsOn(source.allowedHosts);
   // FOL-703: nor one that needs a feature this release does not hold — the

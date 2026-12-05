@@ -41,6 +41,7 @@ async function setup() {
   await q.execute(`DELETE FROM run_records WHERE tenant LIKE 'trk-%'`);
   await q.execute(`DELETE FROM platform_settings WHERE key LIKE 'plans.end_customers_%'`);
   await q.execute(`DELETE FROM memberships WHERE tenant LIKE 'trk-%'`);
+  for (const d of fs.readdirSync(process.env.FOLDRUN_DATA!)) if (d.startsWith("trk-")) fs.rmSync(path.join(process.env.FOLDRUN_DATA!, d), { recursive: true, force: true });
   await q.execute(`DELETE FROM audit_log WHERE tenant LIKE 'trk-%'`);
   account(T);
   const t = await import("../src/tracked-customers.ts");
@@ -95,6 +96,104 @@ test("an account that is gone (no person, no folder) records nothing; its delete
   await q.execute(`UPDATE customer_tracking SET data = data - 'pass1At' WHERE key = 'install'`);
   await t.customerImportRun({ budgetMs: 60_000 });
   assert.deepEqual((await rows()).map((r) => r.customer), ["c-new"]);
+});
+
+test("an account folder here without its tree of projects keeps pass 1 open: a file-only project there is never taken as none (Codex s1b d6 #2)", live, async () => {
+  const { q, t } = await setup();
+  const bare = "trk-bare";
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, bare), { recursive: true });
+  // An account with a person in it, its folder here, its tree of projects not.
+  await q.execute(`INSERT INTO memberships (id, user_id, tenant) VALUES ('m-bare', 'u-bare', '${bare}') ON CONFLICT DO NOTHING`);
+  try {
+    const r = await t.customerImportRun({ budgetMs: 60_000 });
+    assert.equal(r.phase, "pass1", "not done while an account's projects cannot be seen");
+    const open = (await q.execute(`SELECT problem FROM customer_import WHERE tenant = '${bare}' AND done_at IS NULL`)).rows as { problem: string | null }[];
+    assert.ok(open.length === 0 || open.every((x) => x.problem === null || /not on this server/.test(x.problem)));
+    // Its tree comes back: the pass finishes.
+    fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, bare, "workspaces", "desk"), { recursive: true });
+    assert.equal((await t.customerImportRun({ budgetMs: 60_000 })).phase, "record-only");
+  } finally {
+    fs.rmSync(path.join(process.env.FOLDRUN_DATA!, bare), { recursive: true, force: true });
+  }
+});
+
+test("round 7: an account folder with no person and no tree still keeps the pass open; an old projects/ tree beside workspaces/ is read", live, async () => {
+  const { t, rows } = await setup();
+  const bare = "trk-lone";
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, bare), { recursive: true });
+  try {
+    assert.equal((await t.customerImportRun({ budgetMs: 60_000 })).phase, "pass1", "a folder-only account without its tree is not taken as empty");
+  } finally {
+    fs.rmSync(path.join(process.env.FOLDRUN_DATA!, bare), { recursive: true, force: true });
+  }
+  // The old tree's project, served from projects/old, with a run file naming a customer.
+  const old = path.join(process.env.FOLDRUN_DATA!, T, "projects", "old", "runs");
+  fs.mkdirSync(old, { recursive: true });
+  fs.writeFileSync(path.join(old, "run-1.json"), JSON.stringify({ id: "run-1", customer: "c-legacy", startedAt: "2026-10-01T00:00:00.000Z" }));
+  try {
+    await t.customerImportRun({ budgetMs: 60_000 });
+    assert.ok((await rows()).some((r) => r.customer === "c-legacy"), "the legacy tree's run file was read");
+  } finally {
+    fs.rmSync(path.join(process.env.FOLDRUN_DATA!, T, "projects"), { recursive: true, force: true });
+  }
+});
+
+test("round 7/9: a delete's lifetime ends with its people; a request let in before it records nothing after it, and a call from the name's next account does", live, async () => {
+  const { q, t, rows } = await setup();
+  await q.execute(`INSERT INTO memberships (id, user_id, tenant) VALUES ('m-del', 'u-del', '${T}') ON CONFLICT DO NOTHING`);
+  await t.trackCustomer(T, "c-old", "gateway");
+  const before = Date.now() - 1000;
+  await new Promise((r) => setTimeout(r, 20));
+  await t.closeTenantTracking(T);
+  await t.deleteTenantTracking(T);
+  const c = await import("../src/customers.ts");
+  await c.admitCustomerCall(T, "c-inflight", async () => ({ ok: true, release: async () => {} }), before);
+  assert.deepEqual(await rows(), [], "an in-flight gateway call from before the delete records nothing (and is not refused)");
+  await c.admitCustomerCall(T, "c-new-owner", async () => ({ ok: true, release: async () => {} }), Date.now());
+  assert.deepEqual((await rows()).map((r) => r.customer), ["c-new-owner"]);
+});
+
+test("round 9: a folder-only account given a name again after a delete records its customers; a capture revives a row an earlier account left", live, async () => {
+  const { q, t, rows } = await setup();
+  await q.execute(`INSERT INTO tracked_customers (tenant, customer, via, first_seen_at) VALUES ('${T}', 'c-stale', 'gateway', now() - interval '2 hours')`);
+  await q.execute(`INSERT INTO audit_log (tenant, actor, action, subject, at) VALUES ('${T}', 'op', 'tenant.deleted', '${T}', now() - interval '1 hour')`);
+  // The folder is the account (no person): it is there, and records.
+  assert.equal(await t.trackCustomer(T, "c-fresh", "gateway"), "inserted");
+  // The stale row is not this account's; a trace of it now is.
+  await t.captureBeforePrune(null, [{ tenant: T, customer: "c-stale", at: new Date() }]);
+  const got = await rows();
+  assert.ok(new Date(got.find((r) => r.customer === "c-stale")!.first_seen_at).getTime() > Date.now() - 60_000, "the capture moved it into this lifetime");
+  assert.equal(await t.trackedCount(T), 2);
+});
+
+test("round 7: a project's delete reads its run files strictly — one that does not parse stops it", live, async () => {
+  const { t } = await setup();
+  const runs = path.join(process.env.FOLDRUN_DATA!, T, "workspaces", "desk", "runs");
+  fs.mkdirSync(runs, { recursive: true });
+  fs.writeFileSync(path.join(runs, "run-bad.json"), "{ not json");
+  try {
+    await assert.rejects(t.captureProjectRuns(T, "desk"));
+  } finally {
+    fs.rmSync(runs, { recursive: true, force: true });
+  }
+});
+
+test("round 8: a request let in before a delete records nothing in the name's next account, and its list read is refused; rows an older deleter left are not this account's", live, async () => {
+  const { q, t, rows } = await setup();
+  await q.execute(`INSERT INTO memberships (id, user_id, tenant) VALUES ('m-r8', 'u-r8', '${T}') ON CONFLICT DO NOTHING`);
+  await t.trackCustomer(T, "c-old-owner", "gateway");
+  // A deleter of an older release: its audit entry, no lifetime mark, no row removed.
+  const before = Date.now() - 1000;
+  await q.execute(`INSERT INTO audit_log (tenant, actor, action, subject) VALUES ('${T}', 'op', 'tenant.deleted', '${T}')`);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(await t.trackCustomer(T, "c-inflight", "run", { authorizedAt: before }), "tracked", "recorded for nobody, refused for nobody");
+  await assert.rejects(t.listTrackedCustomers(T, { authorizedAt: before }), t.AccountGone);
+  // The name's next account (a person in it) reads none of the old rows.
+  assert.equal(await t.trackedCount(T), 0);
+  assert.deepEqual((await t.listTrackedCustomers(T)).customers, []);
+  assert.equal(await t.trackCustomer(T, "c-old-owner", "gateway"), "inserted", "named again in the new account: a new one");
+  await t.customerImportRun({ budgetMs: 60_000 });
+  assert.deepEqual((await rows()).map((r) => r.customer), ["c-old-owner"], "the old row is gone, this account's is kept");
 });
 
 test("a delete made before this release (only its audit entry) fences what that account left too", live, async () => {

@@ -57,7 +57,7 @@ import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gat
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
-import { TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
+import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
@@ -250,6 +250,7 @@ export function customerFail(res: http.ServerResponse, err: unknown, customer: s
   if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
   if (err instanceof TooManyNewCustomers) return fail(res, 429, err.message, { "retry-after": String(err.retryAfter) }, err.code);
   if (err instanceof TrackingUnavailable) return fail(res, 503, err.message, {}, err.code);
+  if (err instanceof AccountGone) return fail(res, 404, err.message, {}, err.code);
   const o = err as { status?: number; code?: string; message?: string };
   if (o?.status === 503 && o.code === "billing_unreadable") return fail(res, 503, o.message ?? "the account's plan could not be read just now — try again in a few seconds", {}, "billing_unreadable");
   return fail(res, 503, `the block list for customer ${customer} could not be read — try again in a moment`);
@@ -262,6 +263,9 @@ const notTheWallet = (code: string | undefined): boolean => code !== undefined &
 
 export interface GatewayWho {
   keyId: string;
+  /** When this request's key was read (plan limits slice 1b): an account
+   *  deleted after it never has its customers recorded by this request. */
+  authenticatedAt?: number;
   /** FOL-168: this key's calls must name an end customer (x-foldrun-customer). */
   requireCustomer?: boolean;
   /** An API key's model grant (one key), not a gateway key. */
@@ -325,7 +329,7 @@ export async function authenticate(headers: http.IncomingHttpHeaders, now = Date
   let refused: GatewayRefusal | null = null;
   for (const presented of keys) {
     const got = await authenticateOne(presented, now);
-    if ("who" in got) return got;
+    if ("who" in got) return { who: { ...got.who, authenticatedAt: now } };
     if (!refused || (refused.reason === "key_unknown" && got.reason !== "key_unknown")) refused = got;
   }
   return refused!;
@@ -598,7 +602,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
-      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -697,7 +701,7 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
-      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -856,7 +860,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
-      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -1093,7 +1097,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
-      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -1281,7 +1285,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
-      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
+      customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -1392,7 +1396,7 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
   const problem = customerProblem(v);
   if (problem) return (fail(res, 400, `x-foldrun-customer: ${problem}`), null);
   try {
-    return { customer: v as string, held: await admitCustomerCall(who.tenant, v as string, takeSlot) };
+    return { customer: v as string, held: await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt) };
   } catch (err) {
     return (customerFail(res, err, v as string), null);
   }
@@ -1783,7 +1787,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     customer = v as string;
     try {
-      const held = await admitCustomerCall(who.tenant, customer, takeSlot);
+      const held = await admitCustomerCall(who.tenant, customer, takeSlot, who.authenticatedAt);
       res.on("close", () => void held.release());
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
