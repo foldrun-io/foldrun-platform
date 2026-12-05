@@ -462,6 +462,36 @@ test("only the three routes are served; an unpriced model and a bad key are refu
   });
 });
 
+test("a refusal carries its own request id, in the body and the header, as a call that went through does (FOL-402)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const ids = new Set<string>();
+    const one = async (res: Response, status: number) => {
+      assert.equal(res.status, status);
+      const body = JSON.parse(await res.text()) as { type: string; request_id?: string; error: { type: string; message: string } };
+      assert.equal(body.type, "error", "Anthropic's shape is kept");
+      assert.match(body.request_id ?? "", /^req_fr_[A-Za-z0-9_-]{16}$/, "the id is in the body");
+      assert.equal(res.headers.get("request-id"), body.request_id, "and in the request-id header, the same one");
+      ids.add(body.request_id!);
+      return body;
+    };
+    // A bad key (401), no key at all (401), an unpriced model (402 with a catalog fix): each its own id.
+    await one(await call(url, { "x-api-key": "mda_wrong" }), 401);
+    const nokey = await one(await call(url, {}), 401);
+    assert.match(nokey.error.message, /foldrun key/i, "the message is as before");
+    await one(await call(url, { "x-api-key": "mda_good" }, "claude-unknown"), 402);
+    await one(await fetch(`${url}/v1/files`, { headers: { "x-api-key": "mda_good" } }), 404);
+    assert.equal(ids.size, 4, "one id per refusal");
+    assert.equal(up.seen.length, 0, "none of it reached the provider");
+    // A call that goes through keeps the provider's id, not ours.
+    const ok = await call(url, { "x-api-key": "mda_good" });
+    assert.equal(ok.status, 200);
+    await ok.text();
+    assert.equal(ok.headers.get("request-id"), "req_1");
+  });
+});
+
 test("calls at once cannot pass the key's cap together: the limit is held with each call's estimate (Codex review)", async () => {
   // Each call is held at about $0.06 (4000 output tokens at $15/M): a $0.10
   // cap has room for one in flight, not three.

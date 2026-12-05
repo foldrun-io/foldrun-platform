@@ -214,24 +214,36 @@ function noteCaller(res: http.ServerResponse, c: Caller): void {
 /** A refusal's reason, as one word an operator can count. */
 const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized", 402: "payment_required", 403: "forbidden", 404: "not_found", 413: "too_large", 429: "rate_limited", 500: "error", 502: "upstream_error", 503: "unavailable" };
 
+/** The id of a refusal the gateway makes itself (FOL-402): what a successful
+ *  call carries as `request-id` (the provider's, passed through), a refusal
+ *  carries too, so a person can quote one id for either. `req_fr_` marks it
+ *  as foldrun's own, never a provider's. It is in the body (`request_id`,
+ *  Anthropic's shape), in the `request-id` header (not on a reply already
+ *  committed to 200, whose headers are gone) and in the `gateway.refused`
+ *  log line, so an id a caller quotes finds the refusal. */
+function refusalId(): string {
+  return `req_fr_${crypto.randomBytes(12).toString("base64url")}`;
+}
+
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>): void {
   const who = callers.get(res);
+  const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
     // plain identifier the check chose, never the caller's text.
-    opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model });
+    opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status), ...(fields ?? {}) } });
+  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
     keptStatus.set(res, status);
     return void res.end(body());
   }
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...extra });
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "request-id": requestId, ...extra });
   // The reason a program can branch on rides beside Anthropic's own fields
   // (23 Nov 2026): subscription_required, model_not_in_plan, no_supply_key…
   // and, from the catalog (FOL-402), the message leads with what to do and
