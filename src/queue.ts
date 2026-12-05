@@ -675,6 +675,11 @@ export async function enqueueFlowRun(
     /** FOL-168: which of the partner's own users it is for — refused here
      *  when blocked or past its starts a minute (customers.ts). */
     customer?: string;
+    /** Plan limits slice 1b: automatic compaction carrying its run's
+     *  customer into the same conversation — not a new sighting, so not
+     *  tracked or refused by the plan (its block and throttles still hold).
+     *  Set by queueCompactionAfter alone, never from a request. */
+    inheritedCustomer?: true;
     /** Session messages (session-messages.ts) the caller included and
      *  claimed for this turn under `claim` — on the record from its first
      *  write, and bound to the run before it is queued, so nothing after
@@ -706,7 +711,7 @@ export async function enqueueFlowRun(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   assertHeldRunsOn(opts.allowedHosts);
-  if (opts.customer) await admitCustomerStart(tenant, opts.customer);
+  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.inheritedCustomer ? { inherited: true } : {});
   // Session messages are bound to the run's id before its record exists:
   // no crash after this leaves them claimable by a second turn — at worst
   // they are the turn's that never ran, and say so (Codex, 19 Nov 2026).
@@ -980,7 +985,7 @@ export async function queueCompactionAfter(tenant: string, workspace: string, ru
         {
           request,
           conversation: { context: { ...ctx, compaction: true }, input: { text: "" } },
-          ...(run.customer ? { customer: run.customer } : {}),
+          ...(run.customer ? { customer: run.customer, inheritedCustomer: true as const } : {}),
           ...(run.payer ? { payer: run.payer } : {}),
           // FOL-695: a turn of a held run's conversation is held the same.
           ...(run.allowedHosts ? { allowedHosts: run.allowedHosts } : {}),
@@ -2087,6 +2092,9 @@ export async function hourlyHousekeeping(): Promise<void> {
       // B3b-3); when that cannot be read, nothing is pruned this pass.
       const keep = cutoff === null ? null : await (billing().owedRuns?.(tenant) ?? Promise.resolve([])).then((r) => new Set(r.map((o) => o.runId))).catch(() => null);
       if (cutoff !== null && keep) {
+        // Each run's end customer is recorded before the run goes (plan
+        // limits slice 1b): a failure here prunes nothing this hour.
+        await import("./tracked-customers.ts").then((m) => m.captureRunHistory(tenant, cutoff));
         const pruned = pruneRunHistory(tenant, cutoff, keep);
         if (pruned) opsLog("info", "runs.pruned", { tenant, count: pruned });
       }
@@ -2768,6 +2776,17 @@ export function startWorker() {
   const accrue = () => withHousekeeping("hourly-accrual", hourlyHousekeeping, { tries: 3 });
   setInterval(() => void accrue().catch((err) => opsError("billing.hourly_accrual_failed", err)), 60 * 60 * 1000).unref();
   accrue().catch((err) => opsError("billing.startup_accrual_failed", err));
+
+  // End customers tracked (plan limits slice 1b, tracked-customers.ts): the
+  // import of every id already in use, every 10 minutes from boot (the
+  // short-lived sources are read before they are deleted), one worker at a
+  // time under its own named lock; a run held elsewhere is skipped.
+  const customersImport = () =>
+    void import("./tracked-customers.ts")
+      .then((m) => m.customerImportRun())
+      .catch((err) => (err as { code?: string })?.code === "55P03" ? undefined : opsError("customers.import_failed", err));
+  setTimeout(customersImport, 30_000).unref();
+  setInterval(customersImport, 10 * 60 * 1000).unref();
 
   // foldrun's models: the calls the model gateway metered, charged into the
   // ledger every five minutes, under the lease (billing.ts settleModelCalls).

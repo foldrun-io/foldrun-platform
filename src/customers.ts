@@ -27,6 +27,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, withNamedLock } from "./db.ts";
 import { customerBlocks, customerLimits as customerLimitsTable } from "./schema.ts";
 import { rateLimit } from "./cache.ts";
+import { trackCustomer } from "./tracked-customers.ts";
 
 export interface CustomerLimits {
   /** Runs a customer may start in a minute. */
@@ -225,10 +226,16 @@ const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_
 
 // ---------------------------------------------------------------- the checks
 
-/** A run start that names a customer: refused when it is blocked or past its
- *  starts a minute. Throws CustomerRefused. */
-export async function admitCustomerStart(tenant: string, customer: string): Promise<void> {
+/** A run start that names a customer: refused when it is blocked, when it is
+ *  a new end customer past the plan's figure (plan limits slice 1b: it is
+ *  recorded here first, before anything else names it), or past its starts a
+ *  minute. Throws CustomerRefused, or the plan's PlanLimitRefused.
+ *  `inherited`: automatic compaction carrying its run's id into the same
+ *  conversation — not a new sighting, never tracked or refused by the plan
+ *  (only queueCompactionAfter passes it; Codex s1b d2 #8). */
+export async function admitCustomerStart(tenant: string, customer: string, opts: { inherited?: boolean } = {}): Promise<void> {
   if (await isBlocked(tenant, customer)) throw blockedRefusal(customer);
+  if (!opts.inherited) await trackCustomer(tenant, customer, "run");
   const { startsPerMinute } = await customerLimits(tenant);
   const rate = await rateLimit(`cust-start:${customerKey(tenant, customer)}`, startsPerMinute, 60);
   if (!rate.allowed) {
@@ -236,15 +243,30 @@ export async function admitCustomerStart(tenant: string, customer: string): Prom
   }
 }
 
+/** A route that answers a start by its request id (a replay of a run it
+ *  made) before the queue admits anything: the customer is checked against
+ *  the block list and recorded (or, a new one past the plan, refused) there
+ *  first, as a fresh start would be (plan limits slice 1b, Codex s1b d3 #6).
+ *  No starts-a-minute here: the queue's admission counts those once. */
+export async function admitCustomerNamed(tenant: string, customer: string, authorizedAt?: number): Promise<void> {
+  if (await isBlocked(tenant, customer)) throw blockedRefusal(customer);
+  await trackCustomer(tenant, customer, "run", authorizedAt === undefined ? {} : { authorizedAt });
+}
+
 /** A gateway call that names a customer, before the key's own buckets:
- *  blocked, its calls a minute, its calls at once. Answers the slot to
- *  release when the call ends. Throws CustomerRefused. */
+ *  blocked, a new one past the plan (recorded here first), its calls a
+ *  minute, its calls at once. Answers the slot to release when the call
+ *  ends. Throws CustomerRefused, or the tracking's PlanLimitRefused (402),
+ *  TooManyNewCustomers (429) or TrackingUnavailable (503). */
 export async function admitCustomerCall(
   tenant: string,
   customer: string,
   takeSlot: (key: string, limit: number) => Promise<{ ok: boolean; release: () => Promise<void> }>,
 ): Promise<{ release: () => Promise<void> }> {
   if (await isBlocked(tenant, customer)) throw new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account`);
+  // Recorded before anything names it, and a new one past the plan refused
+  // (plan limits slice 1b).
+  await trackCustomer(tenant, customer, "gateway");
   const limits = await customerLimits(tenant);
   const k = customerKey(tenant, customer);
   const rate = await rateLimit(`cust-gw:${k}`, limits.gatewayRpm, 60);

@@ -97,6 +97,10 @@ export interface SettingDef {
   owner?: boolean;
   /** Registered by the hosted build (foldrun-admin). */
   hosted?: boolean;
+  /** Only a console write sets it: never seeded from the environment, and
+   *  its reader reads the row (plan limits slice 1b: an operator's own word
+   *  that a rollout was verified, never a value a boot supplies). */
+  consoleOnly?: true;
 }
 
 export type SettingValue = string | number | boolean;

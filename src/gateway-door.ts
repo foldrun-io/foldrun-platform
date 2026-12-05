@@ -57,6 +57,8 @@ import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gat
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
+import { TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
+import { PlanLimitRefused } from "./plan-limits.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
@@ -214,14 +216,14 @@ const REASONS: Record<number, string> = { 400: "bad_request", 401: "unauthorized
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
-function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string): void {
+function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>): void {
   const who = callers.get(res);
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model });
   }
-  const body = () => JSON.stringify({ type: "error", error: catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status) });
+  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status), ...(fields ?? {}) } });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -234,6 +236,23 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   // and, from the catalog (FOL-402), the message leads with what to do and
   // error.foldrun says it again for a program (error-catalog.ts).
   res.end(body());
+}
+
+/** Every customer door's refusal (FOL-168; plan limits slice 1b), in one
+ *  place: a blocked or busy customer as before; a NEW end customer past the
+ *  plan's figure as 402 plan_limit with the `planLimit` object inside
+ *  `error` (Anthropic's shape, as refusalFields gives the API's); the
+ *  account's first sightings past their minute, 429; a sighting that could
+ *  not be recorded or a plan that could not be read, 503; anything else is
+ *  the block list unreadable, 503, as before. */
+export function customerFail(res: http.ServerResponse, err: unknown, customer: string): void {
+  if (err instanceof PlanLimitRefused) return fail(res, 402, err.message, {}, "plan_limit", undefined, { planLimit: err.planLimit });
+  if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
+  if (err instanceof TooManyNewCustomers) return fail(res, 429, err.message, { "retry-after": String(err.retryAfter) }, err.code);
+  if (err instanceof TrackingUnavailable) return fail(res, 503, err.message, {}, err.code);
+  const o = err as { status?: number; code?: string; message?: string };
+  if (o?.status === 503 && o.code === "billing_unreadable") return fail(res, 503, o.message ?? "the account's plan could not be read just now — try again in a few seconds", {}, "billing_unreadable");
+  return fail(res, 503, `the block list for customer ${customer} could not be read — try again in a moment`);
 }
 
 /** A refusal about what was asked, not about money: said alone, never
@@ -581,8 +600,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+      return customerFail(res, err, v as string);
     }
   }
   try {
@@ -681,8 +699,7 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+      return customerFail(res, err, v as string);
     }
     customer = v as string;
   }
@@ -841,8 +858,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+      return customerFail(res, err, v as string);
     }
     customer = v as string;
   }
@@ -1079,8 +1095,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+      return customerFail(res, err, v as string);
     }
     customer = v as string;
   }
@@ -1268,8 +1283,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot);
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`);
+      return customerFail(res, err, v as string);
     }
     customer = v as string;
   }
@@ -1380,8 +1394,7 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
   try {
     return { customer: v as string, held: await admitCustomerCall(who.tenant, v as string, takeSlot) };
   } catch (err) {
-    if (err instanceof CustomerRefused) return (fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code), null);
-    return (fail(res, 503, `the block list for customer ${v} could not be read — try again in a moment`), null);
+    return (customerFail(res, err, v as string), null);
   }
 }
 
@@ -1775,8 +1788,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
     } catch (err) {
-      if (err instanceof CustomerRefused) return fail(res, err.status, err.message, err.retryAfter ? { "retry-after": String(err.retryAfter) } : {}, err.code);
-      return fail(res, 503, `the block list for customer ${customer} could not be read — try again in a moment`);
+      return customerFail(res, err, customer as string);
     }
   }
 

@@ -16,6 +16,7 @@
 
 // First: the log boundary (FOL-121), before anything that might print.
 import "./ops-boot.ts";
+import { startCustomerBeats } from "./tracked-customers.ts";
 import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.ts";
 import http from "node:http";
 import path from "node:path";
@@ -74,6 +75,9 @@ async function main(): Promise<void> {
   try {
     await boot("gateway");
     const { port } = await startGatewayDoor();
+    // This role records end customers (plan limits slice 1b): its beat says
+    // so, and a long silence of it resets the tracking marker.
+    startCustomerBeats("gateway");
     ready = true;
     setInterval(() => void flushGatewayCalls(), GATEWAY_CALLS_FLUSH_MS).unref();
     setInterval(() => void pruneGatewayCalls().catch(() => {}), 3_600_000).unref();

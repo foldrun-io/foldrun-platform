@@ -28,6 +28,7 @@
 //
 // Without a database (tests, one process) the rows live in this process.
 
+import { captureBeforePrune } from "./tracked-customers.ts";
 import crypto from "node:crypto";
 import http from "node:http";
 import { sql } from "drizzle-orm";
@@ -967,7 +968,11 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   // settlement and goes once settled.
   await db.execute(sql`UPDATE code_jobs SET result = NULL WHERE result IS NOT NULL AND finished_at < now() - interval '1 day'`);
   // Kept a day from its answer (D12), then gone.
-  await db.execute(sql`DELETE FROM code_jobs WHERE finished_at < now() - interval '1 day' AND state NOT IN ('holding', 'queued', 'running', 'sent') AND settled_at IS NOT NULL`);
+  // Each job's end customer recorded before the job goes (plan limits slice 1b).
+  await db.transaction(async (t) => {
+    const gone = await t.execute(sql`DELETE FROM code_jobs WHERE finished_at < now() - interval '1 day' AND state NOT IN ('holding', 'queued', 'running', 'sent') AND settled_at IS NOT NULL RETURNING tenant, customer, created_at`);
+    await captureBeforePrune(t, (gone.rows as { tenant: string; customer: string | null; created_at: Date }[]).map((r) => ({ tenant: r.tenant, customer: r.customer, at: r.created_at })));
+  });
   return n;
 }
 

@@ -29,6 +29,7 @@
 // File mode (no database) reads the run records and the note of deleted
 // ones (30 days); past that a deleted run's id is unused again there.
 
+import { captureBeforePrune } from "./tracked-customers.ts";
 import type { PoolClient } from "pg";
 import { db, databaseEnabled } from "./db.ts";
 import { records } from "../../foldrun-core/src/records.ts";
@@ -215,7 +216,7 @@ export async function pruneRunRequests(cutoffMs: number, runExists: (tenant: str
   for (let n = 0; n < maxBatches; n++) {
     const old = await withClient((c) =>
       c.query(
-        `SELECT tenant, workspace, request, run_id, made, created_at::text AS at FROM run_requests
+        `SELECT tenant, workspace, request, run_id, made, customer, created_at::text AS at FROM run_requests
          WHERE created_at < $1 AND (created_at, tenant, workspace, request) > ($2::timestamptz, $3, $4, $5)
          ORDER BY created_at, tenant, workspace, request LIMIT $6`,
         [new Date(cutoffMs), ...after, batch],
@@ -232,7 +233,12 @@ export async function pruneRunRequests(cutoffMs: number, runExists: (tenant: str
       const drop = () => fencedWrite(`DELETE FROM run_requests WHERE tenant=$1 AND workspace=$2 AND request=$3 AND run_id=$4 AND made=$5`, [r.tenant, r.workspace, r.request, r.run_id, r.made]);
       if (r.made) {
         // A made row is never touched by a start again (its run, or 410).
-        if (!there()) gone += await drop();
+        // Its end customer is recorded first, while the plan's import may
+        // still need it (plan limits slice 1b); a failure keeps the row.
+        if (!there()) {
+          await captureBeforePrune(null, [{ tenant: r.tenant, customer: r.customer ?? null, at: r.at }]);
+          gone += await drop();
+        }
       } else {
         // Not made: a recovery may be making its run now, so looked at and
         // dropped under the start's own lock.

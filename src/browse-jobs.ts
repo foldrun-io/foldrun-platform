@@ -21,6 +21,7 @@
 // no `if`, no `eval`, no uploads, downloads, cookies, mocks or captchas.
 // Without a database (tests, one process) the rows live in this process.
 
+import { captureBeforePrune } from "./tracked-customers.ts";
 import crypto from "node:crypto";
 import http from "node:http";
 import { sql } from "drizzle-orm";
@@ -812,7 +813,12 @@ export async function sweepBrowseJobs(now = Date.now()): Promise<number> {
       WHERE (state IN ('queued', 'running', 'sent') AND deadline < now() - interval '10 seconds')
         OR (state IN ('queued', 'running') AND ${sendBySql()} < now() - interval '10 seconds') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
-  await ormRequired().execute(sql`DELETE FROM browse_jobs WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'running', 'sent')`);
+  // Each job's end customer is recorded before the job goes, while the plan's
+  // import may still need it (plan limits slice 1b, tracked-customers.ts).
+  await ormRequired().transaction(async (t) => {
+    const gone = await t.execute(sql`DELETE FROM browse_jobs WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'running', 'sent') RETURNING tenant, split_part(invocation, '|', 3) AS customer, created_at`);
+    await captureBeforePrune(t, (gone.rows as { tenant: string; customer: string | null; created_at: Date }[]).map((r) => ({ tenant: r.tenant, customer: r.customer || null, at: r.created_at })));
+  });
   return r.rowCount ?? 0;
 }
 
