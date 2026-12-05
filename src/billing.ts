@@ -425,7 +425,10 @@ export interface LoginPool {
   /** `code` on a refusal: the error code to answer with (`model_unavailable`
    *  for a model the console's price list does not name, FOL-604); absent,
    *  `login_share`. */
-  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean): Promise<{ login: string; token: string; extra?: string } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number } }>;
+  /** `pot` on a pick (FOL-713 B3c): the account's money is on the plan pot —
+   *  the call is metered as an `extra` one is, its hold funded on the pot,
+   *  and nothing goes on the account's share. */
+  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean): Promise<{ login: string; token: string; extra?: string; pot?: true } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),
@@ -434,7 +437,9 @@ export interface LoginPool {
    *  reply with no output answered nothing; a non-streamed one may be a cache
    *  pre-warm (max_tokens: 0, which Anthropic refuses on a stream). Optional:
    *  a pool that is not told counts as before. */
-  record(who: LoginCaller, call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean }, now: Date): Promise<void>;
+  /** `meter`: the meter row (model_usage id) the call was metered on, kept
+   *  with the call's record (FOL-713 B3c: the report reads what it drew). */
+  record(who: LoginCaller, call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
   /** The key's share now, for GET /v1/usage. Null: no share is kept. */
   shareOf(who: LoginCaller, now: Date): Promise<LoginShare | null>;
   /** Whether this account may use a login key for a reason of the pool's
@@ -652,6 +657,24 @@ export interface Billing {
   /** FOL-713 B3b-4: whether a run's money is the plan pot's (decided at its
    *  admission): dispatch then asks the entitlement only. */
   runIsPot?(tenant: string, runId: string, on?: Db): Promise<boolean>;
+  /** FOL-713 B3c: whether this account's new gateway calls are funded on the
+   *  plan pot, and what that admission reads through the pool first (read
+   *  before the row's transaction takes its connection). Null: not the
+   *  pot's — admitCall as before; with the pot off, no query. */
+  meterPot?(tenant: string): Promise<{ walletOnly: boolean; waived: unknown } | null>;
+  /** FOL-713 B3c: fund a call's hold (`meter:<id>`) on the row's own
+   *  transaction `t`, before its counters and the row (plan-admit, then the
+   *  ledger lock). `costUsd` × `margin`: what it is held at, charged. Null: funded;
+   *  else the refusal, and the transaction is rolled back. */
+  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
+  /** FOL-713 B3c: before a pot call's close transaction (its row says
+   *  payer_reason 'pot', whatever the switch says now): its account and the
+   *  waiver, read once; null when the row is not the pot's. */
+  meterCloseFacts?(id: string): Promise<{ tenant: string; waived: unknown } | null>;
+  /** FOL-713 B3c: on the close's transaction (its ledger lock taken before
+   *  the row's), after the row is written: the charge frozen on its hold at
+   *  `at`, the close's one instant. Throws when the hold is missing. */
+  meterClose?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number | null; provider: string; model: string; waived: unknown; at: Date }): Promise<void>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
@@ -712,7 +735,7 @@ export interface Billing {
   /** Whether the account may start new paid work now (entitlement.ts). A
    *  build without it is a self-hosted one: exempt. `fresh` skips any kept
    *  copy — for admission, where a plan that just ended must be seen. */
-  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" }): Promise<Entitlement>;
+  entitlement?(tenant: string, opts?: { fresh?: boolean; door?: "run" | "model" }): Promise<Entitlement>;
   /** The account's extra usage in its current period, or null without a
    *  live subscription. */
   extraUsage?(tenant: string): Promise<ExtraUsage | null>;

@@ -57,6 +57,7 @@ data/
 /src/plan-renewal-card.ts
 /src/hold-funding.ts
 /src/run-funding.ts
+/src/meter-funding.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
 /tests/admin-billing.test.ts
@@ -84,6 +85,7 @@ data/
 /tests/settings-admin.test.ts
 /tests/hold-funding.test.ts
 /tests/run-funding.test.ts
+/tests/meter-funding.test.ts
 /tests/partner-topups.test.ts
 /tests/login-pool.test.ts
 /tests/codex-logins.test.ts

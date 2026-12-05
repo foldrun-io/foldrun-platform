@@ -37,7 +37,7 @@ import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, SUBSCRIPTION_REQUIRED, 
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
-import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
+import { POT_KEY_REASON, POT_REASON, callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -123,8 +123,13 @@ export interface GatewayDeps {
    *  across every copy of the gateway): the plan's room is read again and
    *  the call held in one step (Codex review, 20 Nov 2026). */
   planLock<T>(tenant: string, fn: () => Promise<T>): Promise<T>;
-  /** Whether the account may start new paid work (entitlement.ts). */
-  entitlement(tenant: string): Promise<Entitlement>;
+  /** Whether the account may start new paid work (entitlement.ts), asked at
+   *  `door` (FOL-713 B3c: "model" for the calls the pot funds; none for
+   *  what stays held for a switched account). */
+  entitlement(tenant: string, door?: "model"): Promise<Entitlement>;
+  /** FOL-713 B3c: whether the account's new calls are funded on the plan pot
+   *  (billing().meterPot), with what that admission reads first; null: not. */
+  meterPot(tenant: string): Promise<{ walletOnly: boolean; waived: unknown } | null>;
   /** The account's extra usage this period (on, limit, spent), or null. */
   extraUsage(tenant: string): Promise<ExtraUsage | null>;
   /** Whether `usd` more of extra usage fits under the monthly limit. */
@@ -204,7 +209,8 @@ const realDeps: GatewayDeps = {
   planCover: async (tenant, provider, incoming) => (await billing().planCover?.(tenant, provider, incoming)) ?? null,
   planRoom: async (tenant, provider) => (await billing().planRoomUsd?.(tenant, provider)) ?? null,
   planLock: (tenant, fn) => (databaseEnabled() ? planLockLocal(tenant, () => withNamedLock(`plan-admit:${tenant}`, fn, 10_000)) : fn()),
-  entitlement: (tenant) => entitlementOf(tenant),
+  entitlement: (tenant, door) => entitlementOf(tenant, door ? { door } : {}),
+  meterPot: async (tenant) => (await billing().meterPot?.(tenant)) ?? null,
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   extraUsageRoom: async (tenant, usd, opts) => (await billing().extraUsageRoom?.(tenant, usd, opts)) ?? null,
 };
@@ -787,6 +793,10 @@ export class UsageReader {
   /** UTF-8 bytes of model output streamed so far in Anthropic's format:
    *  text, thinking and tool input deltas (FOL-589). */
   private streamedBytes = 0;
+  /** A content block started that is output in itself (a tool call, even
+   *  one with no input; a text block that opens with text): FOL-713 B3c's
+   *  "delivered nothing" reads it. */
+  private blockOutput = false;
   /** Anthropic's stream sent an error event: the reply failed part-way. */
   private errored = false;
   /** Anthropic's stream sent message_stop: it ended as the format ends. */
@@ -911,6 +921,13 @@ export class UsageReader {
    *  estimate); broken off or cut, usedSoFar. The last line is read before
    *  either is chosen, so a message_stop right at the end counts (Codex).
    *  `maxOutput` is asked only for a cut reply. */
+  /** Whether the reply delivered any output: a text, thinking or tool-input
+   *  delta, or an output count above zero (FOL-713 B3c: a pot account's
+   *  streamed login reply that delivered none is not charged). */
+  deliveredOutput(): boolean {
+    return this.streamedBytes > 0 || this.blockOutput || (this.usage?.output ?? 0) > 0;
+  }
+
   billable(complete: boolean, maxOutput: () => number = () => Infinity): UsageTokens | null {
     const whole = this.result();
     return complete && !this.brokeOff ? whole : this.usedSoFar(maxOutput());
@@ -945,6 +962,10 @@ export class UsageReader {
       this.take((ev.message as Record<string, unknown> | undefined)?.usage);
       const u = this.usage;
       this.started = u && u.input + u.cacheRead + u.cacheWrite > 0 ? "counted" : "seen";
+    } else if (ev.type === "content_block_start") {
+      const blk = ev.content_block as Record<string, unknown> | undefined;
+      const quiet = blk && (blk.type === "text" || blk.type === "thinking") && !(typeof blk.text === "string" && blk.text) && !(typeof blk.thinking === "string" && blk.thinking);
+      if (blk && !quiet) this.blockOutput = true;
     } else if (ev.type === "content_block_delta") {
       const d = ev.delta as Record<string, unknown> | undefined;
       for (const f of ["text", "thinking", "partial_json"]) if (typeof d?.[f] === "string") this.streamedBytes += Buffer.byteLength(d[f] as string, "utf8");
@@ -1014,6 +1035,12 @@ export interface MeteredCall {
    *  says (Anthropic's stream), else at its estimate. A refusal from the
    *  provider (not 2xx), and status 0 (no reply came), cost nothing. */
   finish(status: number, complete: boolean): Promise<{ costUsd: number; estimated: boolean }>;
+  /** FOL-713 B3c: the reply about to be read came from a Claude login for an
+   *  account whose money is on the plan pot: a streamed reply with no output
+   *  answered nothing and closes at nothing (the client sends it again), as
+   *  the plan's share never counted one. Set by the door at the final reply
+   *  (a retry may have moved the call to an API key). */
+  freeEmptyStream?: boolean;
 }
 
 export interface CallWho {
@@ -1109,11 +1136,18 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
   // so an estimate is not a way to reach a provider without one.
-  const ent = await deps.entitlement(tenant);
+  const ent = await deps.entitlement(tenant, "model");
   // Charged for nothing: stands as the call itself does (admitCall).
   if (ent.kind === "exempt" && ent.reason === "operator") return null;
   const sub = await subscriptionRefusal(tenant, null, ent);
   if (sub) return sub;
+  // Money on the plan pot (FOL-713 B3c): an estimate costs nothing, and the
+  // call itself is funded on the pot when it is made.
+  try {
+    if (await deps.meterPot(tenant)) return null;
+  } catch {
+    return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
+  }
   if (ent.kind === "active" && ent.source === "subscription") {
     // A subscriber: the plan's provider with room, or extra usage on. A
     // legacy plan honoured to its paid-through date pays as it always did.
@@ -1164,8 +1198,11 @@ export async function holdToolCall(
   tool: PricedTool,
   provider: SupplyProviderName,
 ): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number }> {
-  const price = billing().toolPrice?.(tool);
-  if (typeof price !== "number" || !Number.isFinite(price) || !(price > 0)) return { ok: true, close: async () => {} };
+  const listed = billing().toolPrice?.(tool);
+  // Rounded once to the meter's six places: what the row holds, what its
+  // owner (a direct tool call) settles at, and what is funded agree.
+  const price = typeof listed === "number" && Number.isFinite(listed) ? Math.round(listed * 1e6) / 1e6 : NaN;
+  if (!(price > 0)) return { ok: true, close: async () => {} };
   const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: `tool:${tool}`, usd: price });
   if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
   if (!("metered" in admitted)) return { ok: true, close: async () => {} };
@@ -1363,9 +1400,25 @@ export async function admitCall(
   // A subscription before anything else (23 Nov 2026): a balance alone no
   // longer pays for a new call. Before the free routes too — a token count
   // reaches the provider as well.
-  const ent = await deps.entitlement(who.tenant);
+  // FOL-713 B3c: a switched account's model calls and per-call tools are
+  // funded on the plan pot (door "model"); what has not moved to the pot
+  // yet — code_run and extract (B3d), the assistant and drafts (B3e) —
+  // still waits on such an account (no door).
+  const potHeld = (fixed && (fixed.model === "tool:code_run" || fixed.model === "tool:extract")) || who.kind === "assistant" || who.kind === "draft";
+  const ent = await deps.entitlement(who.tenant, potHeld ? undefined : "model");
   const unsubscribed = await subscriptionRefusal(who.tenant, inRun, ent);
   if (unsubscribed) return { refuse: unsubscribed };
+  // Its money on the plan pot (decided now, kept on its row): funded by the
+  // pot's one rule in the row's own transaction, never the allowance, the
+  // extra-usage gate or a run's finishing grace below.
+  let pot: Awaited<ReturnType<typeof deps.meterPot>> = null;
+  try {
+    pot = potHeld ? null : await deps.meterPot(who.tenant);
+  } catch {
+    // Whether the money is the pot's, or what it needs, could not be read:
+    // a wait, never a guess either way.
+    return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+  }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and
   // an exempt account, pay as they always did.
@@ -1387,7 +1440,7 @@ export async function admitCall(
   const planKind = who.kind === "run" || who.kind === "coding" || who.kind === "judge" || who.kind === "grade" || who.kind === "draft";
   // A tool call's plan cover is the plan's for foldrun's tools ("foldrun").
   const coverProvider = fixed ? "foldrun" : provider;
-  const cover = planKind && who.planCover !== false ? await deps.planCover(who.tenant, coverProvider) : null;
+  const cover = !pot && planKind && who.planCover !== false ? await deps.planCover(who.tenant, coverProvider) : null;
   if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this account's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
   // Past the allowance a run in flight still finishes on the plan — one
   // that has calls behind it already; only new work waits for the reset.
@@ -1401,7 +1454,7 @@ export async function admitCall(
   // covered provider and then names one outside the plan (a step's own
   // model:, 23 Nov 2026) must not reach the wallet without the switch
   // (Codex review).
-  const extraOnly = (subscribed && cover === null) || walletOnly;
+  const extraOnly = !pot && ((subscribed && cover === null) || walletOnly);
   if (extraOnly && (who.optInOnly === true || !(inRun && (await deps.runSpend(who.tenant, inRun, true)) > 0))) {
     const extra = await deps.extraUsage(who.tenant);
     if (!extra?.on && walletOnly) return { refuse: PAYG_OFF };
@@ -1413,7 +1466,7 @@ export async function admitCall(
   // is still metered; settlement charges it nothing (waive.models). Not the
   // platform's own account by name: settlement still debits it.
   const exempt = ent.kind === "exempt" && ent.reason === "operator";
-  const funded = onPlan || exempt ? true : stands.funded;
+  const funded = onPlan || exempt || pot !== null ? true : stands.funded;
   if (rule === "free") {
     // A model list or a token count costs nothing: it passes for an account
     // that stands, and a run in flight keeps counting its tokens at zero.
@@ -1536,7 +1589,40 @@ export async function admitCall(
     }
     return { held: await reserve(false, reason, bound) };
   };
-  const outcome: Outcome = planned
+  // A switched account's call (FOL-713 B3c): held at its upper bound, its
+  // charge at the margin, its hold funded on the pot in the row's own
+  // transaction (billing().fundMeter: the plan first; bought only with pay
+  // as you go on, within its limit and what bought holds; Fable outside Max
+  // bought-only and only with pay as you go on). A key whose wallet budget
+  // is 0 (the plan alone) may not draw bought: said to the funding, never
+  // counted as wallet spend (every pot call is uncovered).
+  const reservePot = async (facts: NonNullable<typeof pot>) => {
+    const planOnly = who.jobLimits?.walletUsd === 0;
+    const jobLimits = who.jobLimits ? (planOnly ? { capUsd: who.jobLimits.capUsd, dailyUsd: who.jobLimits.dailyUsd } : who.jobLimits) : undefined;
+    const margin = fixed ? 1 : chargeMargin();
+    // The row's hold as stored (six places), at the margin, rounded as the
+    // close rounds its charge (meter-funding.ts, exactly).
+    const held = Math.round((fixed ? fixed.usd : trueBound) * 1e6) / 1e6;
+    const b = billing();
+    if (!b.fundMeter) return { ok: false as const, reason: "this account's billing cannot be read just now", spentUsd: 0, capUsd: 0, refusal: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+    return reserveCall(
+      {
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model,
+        estimateUsd: trueBound, ...(trueBound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin, legacyMargin: chargeMargin(),
+        // Counted on the key's wallet budget (a positive one) only when this
+        // admission counts it: the close moves that counter, and only then.
+        payerReason: jobLimits?.walletUsd !== undefined && jobLimits.walletUsd > 0 ? POT_KEY_REASON : POT_REASON,
+        ...(jobLimits ? { jobLimits } : {}),
+        ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
+        ...(who.payer ? { payer: who.payer } : {}),
+        fund: (t, id) => b.fundMeter!(t, who.tenant, id, { costUsd: held, margin, provider: fixed ? "foldrun" : provider, model: read.model, fixed: !!fixed, planOnly, facts }),
+      },
+      standing.dailyUsd,
+    );
+  };
+  const outcome: Outcome = pot
+    ? { held: await reservePot(pot) }
+    : planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
         const again = await deps.planCover(who.tenant, coverProvider, { model: read.model, estimateUsd: estimate });
         if (again?.kind === "covered") return { held: await reserve(true, "plan") };
@@ -1554,7 +1640,8 @@ export async function admitCall(
       : { held: await reserve(onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse };
   const held = outcome.held;
-  if (!held.ok) return { refuse: { status: 429, message: `foldrun's models: ${held.reason}` } };
+  // The pot's own refusal is said as it is (its status and code).
+  if (!held.ok) return { refuse: held.refusal ?? { status: 429, message: `foldrun's models: ${held.reason}` } };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any
@@ -1575,12 +1662,14 @@ export async function admitCall(
       lastBeat = 0;
     });
   };
+  let streamed = false;
   const call: MeteredCall = {
     id: held.id,
     provider,
     model: read.model,
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
+      streamed = /text\/event-stream/i.test(contentType ?? "");
       beat();
     },
     feed(chunk) {
@@ -1608,7 +1697,13 @@ export async function admitCall(
           // client that hangs up nothing for free: it is billed every token
           // it was sent, and what it was not sent it never had.
           const usage = reader?.billable(complete, () => Math.min(read.maxTokens ?? price.maxOutputTokens, price.maxOutputTokens)) ?? null;
-          if (!usage) {
+          if (call.freeEmptyStream === true && streamed && reader && !reader.deliveredOutput()) {
+            // A pot account's streamed login reply that delivered no output
+            // (FOL-713 B3c): nothing, whether or not it said its usage — the
+            // client sends it again, and the plan's share never counted one.
+            decided = { tokens: usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0 };
+            result = { costUsd: 0, estimated: false };
+          } else if (!usage) {
             // Billed at the estimate, never at a wallet bound held above it (Codex).
             decided = { estimated: true, costUsd: estimate };
             result = { costUsd: estimate, estimated: true };
