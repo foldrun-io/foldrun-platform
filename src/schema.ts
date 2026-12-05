@@ -1770,6 +1770,61 @@ export const customerBlocks = pgTable(
   (t) => [primaryKey({ columns: [t.tenant, t.customer] })],
 );
 
+/** Plan limits slice 1b (FOL-713 step 6, owner 5 Dec 2026): the end
+ *  customers an account has named — on a run start or a gateway call — or
+ *  an admin added, and whether one was forgotten since. The plan's
+ *  `end_customers` figure counts the live rows (forgotten_at null); a
+ *  forgotten row stays as a tombstone so no import brings it back. Design:
+ *  foldrun-infra docs/plan-limits-plan.md §8i. */
+export const trackedCustomers = pgTable(
+  "tracked_customers",
+  {
+    tenant: text("tenant").notNull(),
+    customer: text("customer").notNull(),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull().default(now()),
+    via: text("via").notNull(),
+    addedBy: text("added_by"),
+    forgottenAt: timestamp("forgotten_at", { withTimezone: true }),
+    forgottenBy: text("forgotten_by"),
+    /** Made live again after a forget: the import keeps its own date. */
+    revivedAt: timestamp("revived_at", { withTimezone: true }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenant, t.customer] }),
+    index("tracked_customers_live_idx").on(t.tenant).where(sql`${t.forgottenAt} IS NULL`),
+    index("tracked_customers_list_idx").on(t.tenant, t.firstSeenAt, t.customer),
+    check("tracked_customers_via_chk", sql`${t.via} IN ('run', 'gateway', 'import', 'admin')`),
+  ],
+);
+
+/** Slice 1b's install-wide marker (key 'install': the generation, the
+ *  import's passes, readiness) and each recording role's beat
+ *  ('beat:<role>'). */
+export const customerTracking = pgTable("customer_tracking", {
+  key: text("key").primaryKey(),
+  data: jsonb("data").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+});
+
+/** Slice 1b's import checkpoints: one row per attempt (a pass of one
+ *  generation, pass 2 also of one record-only deadline), account and unit
+ *  (a source, or a project's run records); `problem` says why one could not
+ *  finish. */
+export const customerImport = pgTable(
+  "customer_import",
+  {
+    attempt: text("attempt").notNull(),
+    tenant: text("tenant").notNull(),
+    unit: text("unit").notNull(),
+    /** The last customer id its committed batches reached (a unit is read
+     *  in batches, by id order). */
+    cursor: text("cursor"),
+    doneAt: timestamp("done_at", { withTimezone: true }),
+    problem: text("problem"),
+  },
+  (t) => [primaryKey({ columns: [t.attempt, t.tenant, t.unit] })],
+);
+
 /** FOL-168: an account's limits per end customer, over the defaults
  *  (customers.ts CUSTOMER_DEFAULTS). One row per account that changed them. */
 export const customerLimits = pgTable("customer_limits", {

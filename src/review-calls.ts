@@ -13,6 +13,7 @@
 // Postgres when the platform has a database; a map in memory otherwise (one
 // process, the tests).
 
+import { captureBeforePrune } from "./tracked-customers.ts";
 import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { databaseEnabled, ormRequired } from "./db.ts";
@@ -48,7 +49,12 @@ export async function claimReview(tenant: string, invocation: string, inputHash:
     return { kind: "new", owner };
   }
   const db = ormRequired();
-  await db.execute(sql`DELETE FROM review_calls WHERE created_at < now() - ${KEEP}::interval`);
+  // Each claim's end customer is recorded before the claim goes, while the
+  // plan's import may still need it (plan limits slice 1b).
+  await db.transaction(async (t) => {
+    const gone = await t.execute(sql`DELETE FROM review_calls WHERE created_at < now() - ${KEEP}::interval RETURNING tenant, split_part(invocation, '|', 3) AS customer, created_at`);
+    await captureBeforePrune(t, (gone.rows as { tenant: string; customer: string | null; created_at: Date }[]).map((r) => ({ tenant: r.tenant, customer: r.customer || null, at: r.created_at })));
+  });
   const took = await db.execute(sql`
     INSERT INTO review_calls (tenant, invocation, input_hash, owner, state)
     VALUES (${tenant}, ${invocation}, ${inputHash}, ${owner}, 'running')

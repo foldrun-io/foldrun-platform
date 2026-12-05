@@ -14,6 +14,7 @@
 // sense — there is no second copy of the key to recover from — so it lives
 // behind a script an operator runs on purpose, with the account named twice.
 
+import { closeTenantTracking, deleteTenantTracking } from "./tracked-customers.ts";
 import { deleteTenantMediaReads } from "./media-reads.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
@@ -182,6 +183,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // survives even if a later step fails halfway.
     await q.insert(auditLog).values({ tenant, actor: opts.by, action: "tenant.deleted", subject: tenant, detail: {} });
 
+
     // The account's queue, its sessions and its people go together or not at
     // all (FOL-469): a person whose first account this was moves on to the
     // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
@@ -219,6 +221,11 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
         WHERE tenant = ${tenant}`);
 
       const people = await deleteTenantPeopleDb(tenant, t);
+      // Its end customers' lifetime ends in the same transaction as its
+      // people (plan limits slice 1b): a rollback leaves the account as it
+      // was, and everything its people recorded before is fenced from the
+      // name's next account (Codex s1b d9 P1 #2).
+      await closeTenantTracking(tenant, t);
       report.peopleRemoved = people.removed;
       report.peopleMoved = people.moved;
     });
@@ -280,6 +287,9 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   // By whether there is a database, not by which backend is selected now:
   // rows written before FOLDRUN_RECORDS=files must not outlive the account.
   if (databaseEnabled()) await deleteTenantRecords(tenant);
+  // Its end customers tracked for the plan (tracked-customers.ts), with the
+  // import's checkpoints: a name given again starts afresh.
+  await deleteTenantTracking(tenant);
   deleteTenantMarks(tenant);
   // Its built runtimes in the object store (runtime-archives.ts).
   if (databaseEnabled()) await deleteTenantRuntimeArchives(tenant);

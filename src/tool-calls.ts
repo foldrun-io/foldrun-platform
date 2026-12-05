@@ -23,6 +23,7 @@
 //
 // Postgres when the platform has a database; a map in memory otherwise (one process, the tests).
 
+import { captureBeforePrune } from "./tracked-customers.ts";
 import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { databaseEnabled, ormRequired } from "./db.ts";
@@ -464,8 +465,12 @@ export async function sweepToolCalls(now = Date.now(), limit = 200): Promise<{ e
       opsError("gateway.tool_call_sweep_failed", err, { requestId: row.id });
     }
   }
-  const gone = await db.execute(sql`DELETE FROM tool_calls WHERE expires_at < ${new Date(now)} AND state <> 'running' AND (hold_id IS NULL OR hold_settled) RETURNING id`);
-  pruned = gone.rows.length;
+  // Each call's end customer recorded before the call goes (plan limits slice 1b).
+  pruned = await db.transaction(async (t) => {
+    const gone = await t.execute(sql`DELETE FROM tool_calls WHERE expires_at < ${new Date(now)} AND state <> 'running' AND (hold_id IS NULL OR hold_settled) RETURNING id, tenant, customer, created_at`);
+    await captureBeforePrune(t, (gone.rows as { tenant: string; customer: string; created_at: Date }[]).map((r) => ({ tenant: r.tenant, customer: r.customer || null, at: r.created_at })));
+    return gone.rows.length;
+  });
   return { ended, settled, pruned };
 }
 

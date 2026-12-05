@@ -92,6 +92,7 @@ data/
 /tests/coding-plans.test.ts
 /tests/plan-allowance.test.ts
 /tests/plan-limits-hosted.test.ts
+/tests/tracked-customers-hosted.test.ts
 /.foldrun-admin-laid
 
 # SBOMs the security gate writes (.githooks/security.sh); CI keeps them as artifacts

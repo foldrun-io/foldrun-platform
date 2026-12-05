@@ -675,6 +675,14 @@ export async function enqueueFlowRun(
     /** FOL-168: which of the partner's own users it is for — refused here
      *  when blocked or past its starts a minute (customers.ts). */
     customer?: string;
+    /** Plan limits slice 1b: automatic compaction carrying its run's
+     *  customer into the same conversation — not a new sighting, so not
+     *  tracked or refused by the plan (its block and throttles still hold).
+     *  Set by queueCompactionAfter alone, never from a request. */
+    inheritedCustomer?: true;
+    /** Plan limits slice 1b: when the request that starts it was let in (an
+     *  account deleted after it never has the customer recorded). */
+    authorizedAt?: number;
     /** Session messages (session-messages.ts) the caller included and
      *  claimed for this turn under `claim` — on the record from its first
      *  write, and bound to the run before it is queued, so nothing after
@@ -706,7 +714,7 @@ export async function enqueueFlowRun(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   assertHeldRunsOn(opts.allowedHosts);
-  if (opts.customer) await admitCustomerStart(tenant, opts.customer);
+  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.inheritedCustomer ? { inherited: true } : opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Session messages are bound to the run's id before its record exists:
   // no crash after this leaves them claimable by a second turn — at worst
   // they are the turn's that never ran, and say so (Codex, 19 Nov 2026).
@@ -980,7 +988,7 @@ export async function queueCompactionAfter(tenant: string, workspace: string, ru
         {
           request,
           conversation: { context: { ...ctx, compaction: true }, input: { text: "" } },
-          ...(run.customer ? { customer: run.customer } : {}),
+          ...(run.customer ? { customer: run.customer, inheritedCustomer: true as const } : {}),
           ...(run.payer ? { payer: run.payer } : {}),
           // FOL-695: a turn of a held run's conversation is held the same.
           ...(run.allowedHosts ? { allowedHosts: run.allowedHosts } : {}),
@@ -1206,10 +1214,10 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
-  if (opts.customer) await admitCustomerStart(tenant, opts.customer);
+  if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   const flow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
   if (!flow) throw new Error(`flow ${flowName} not found`);
   const maxGroup = Math.max(...flow.steps.map((s) => s.group));
@@ -1278,6 +1286,8 @@ export async function rerunFrom(
     /** FOL-595: who pays for the re-run (a user id): whoever asked for it,
      *  never the source run's payer. Unset: unattributed. */
     payer?: string | null;
+    /** Plan limits slice 1b: when the request that re-runs it was let in. */
+    authorizedAt?: number;
   } = {},
 ): Promise<RunRecord> {
   const edited = typeof opts.instruction === "string" && opts.instruction.trim() ? opts.instruction.trim().slice(0, 20_000) : null;
@@ -1320,7 +1330,7 @@ export async function rerunFrom(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   // A blocked end customer's run is not re-run either (FOL-168).
-  if (source.customer) await admitCustomerStart(tenant, source.customer);
+  if (source.customer) await admitCustomerStart(tenant, source.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Nor a held one while held runs are off (FOL-695).
   assertHeldRunsOn(source.allowedHosts);
   // FOL-703: nor one that needs a feature this release does not hold — the
@@ -2087,6 +2097,9 @@ export async function hourlyHousekeeping(): Promise<void> {
       // B3b-3); when that cannot be read, nothing is pruned this pass.
       const keep = cutoff === null ? null : await (billing().owedRuns?.(tenant) ?? Promise.resolve([])).then((r) => new Set(r.map((o) => o.runId))).catch(() => null);
       if (cutoff !== null && keep) {
+        // Each run's end customer is recorded before the run goes (plan
+        // limits slice 1b): a failure here prunes nothing this hour.
+        await import("./tracked-customers.ts").then((m) => m.captureRunHistory(tenant, cutoff));
         const pruned = pruneRunHistory(tenant, cutoff, keep);
         if (pruned) opsLog("info", "runs.pruned", { tenant, count: pruned });
       }
@@ -2768,6 +2781,17 @@ export function startWorker() {
   const accrue = () => withHousekeeping("hourly-accrual", hourlyHousekeeping, { tries: 3 });
   setInterval(() => void accrue().catch((err) => opsError("billing.hourly_accrual_failed", err)), 60 * 60 * 1000).unref();
   accrue().catch((err) => opsError("billing.startup_accrual_failed", err));
+
+  // End customers tracked (plan limits slice 1b, tracked-customers.ts): the
+  // import of every id already in use, every 10 minutes from boot (the
+  // short-lived sources are read before they are deleted), one worker at a
+  // time under its own named lock; a run held elsewhere is skipped.
+  const customersImport = () =>
+    void import("./tracked-customers.ts")
+      .then((m) => m.customerImportRun())
+      .catch((err) => (err as { code?: string })?.code === "55P03" ? undefined : opsError("customers.import_failed", err));
+  setTimeout(customersImport, 30_000).unref();
+  setInterval(customersImport, 10 * 60 * 1000).unref();
 
   // foldrun's models: the calls the model gateway metered, charged into the
   // ledger every five minutes, under the lease (billing.ts settleModelCalls).

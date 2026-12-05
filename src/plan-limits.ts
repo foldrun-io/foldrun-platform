@@ -24,7 +24,8 @@ export type PlanTier = "wallet" | "starter" | "pro" | "max";
 export const PLAN_TIERS: readonly PlanTier[] = ["wallet", "starter", "pro", "max"];
 
 /** Slice 1, then slice 2 (work at once), 3 (compute), 4 (run length, lane),
- *  5 (API rate), 8 (storage), 7 (Fable).
+ *  5 (API rate), 8 (storage), 7 (Fable), 1b (end customers) and 6
+ *  (retention, shown only).
  *  Later slices add names here with their settings. */
 export type PlanLimitName =
   | "teams_owned" | "members" | "projects" | "api_keys" | "scheduled_flows" | "schedule_min_minutes" | "a2a_publish"
@@ -33,7 +34,9 @@ export type PlanLimitName =
   | "run_minutes" | "fast_lane"
   | "api_rate"
   | "storage_gb"
-  | "fable_models";
+  | "fable_models"
+  | "end_customers"
+  | "history_days" | "audit_days";
 
 /** count: how many may exist (a whole number or "unlimited"); minutes: the
  *  shortest gap between two scheduled fires; switch: allowed or not;
@@ -53,7 +56,18 @@ export interface PlanLimitDef {
   waits?: true;
   /** What an amount is measured in (slice 3: "vCPU", "GiB"; slice 4:
    *  "minutes", a whole number of them). */
-  unit?: "vCPU" | "GiB" | "minutes" | "×" | "GB";
+  unit?: "vCPU" | "GiB" | "minutes" | "×" | "GB" | "days";
+  /** Held by a switch of its own as well as `plans.limits_on` (slice 1b:
+   *  end customers are enforced only once their readiness marker says so).
+   *  Not among the figures the switch needs: an unset one holds that limit
+   *  to nothing and never turns the others off (an older console cannot
+   *  write a name it does not know). */
+  ownSwitch?: true;
+  /** Shown only, never enforced (slice 6, owner 5 Dec 2026: what each plan
+   *  keeps at least; nothing is deleted by plan). Not among the figures the
+   *  switch needs either: a figure that enforces nothing never turns the
+   *  others off. */
+  display?: true;
 }
 
 /** The limits built so far, in the order every surface lists them. */
@@ -89,7 +103,20 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   // model list offers them. Off, a Fable call is refused, or paid from the
   // wallet with pay as you go on, and the list leaves Fable out.
   { name: "fable_models", kind: "switch", noun: "Fable models", per: "account" },
+  // End customers (the ids a partner names) the account has named or added and not
+  // forgotten (end customers, owner decisions of December): every id is recorded first; once
+  // the record-only period is over and the readiness marker is set, only a
+  // NEW id past the figure is refused. One already recorded never is.
+  { name: "end_customers", kind: "count", noun: "end customers", per: "account", ownSwitch: true },
+  // Retention, shown only: what the plan keeps at least.
+  { name: "history_days", kind: "amount", unit: "days", noun: "days of run history and backups kept at least", per: "account", display: true },
+  { name: "audit_days", kind: "amount", unit: "days", noun: "days of audit log kept at least", per: "account", display: true },
 ];
+
+/** The figures `plans.limits_on` needs set (and checks complete in every
+ *  serving process): every limit but those held by a switch of their own
+ *  and those shown only. */
+export const SWITCH_FIGURES: readonly PlanLimitDef[] = PLAN_LIMITS.filter((d) => !d.ownSwitch && !d.display);
 
 export const isPlanLimitName = (x: unknown): x is PlanLimitName => PLAN_LIMITS.some((d) => d.name === x);
 
