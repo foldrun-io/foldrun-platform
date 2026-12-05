@@ -1753,6 +1753,10 @@ export async function gateGoOnServices(
  *  it was put on the slim image for could not be had (the gate's `again`). */
 const BROWSER_AGAIN = new WeakSet<object>();
 
+/** Resumes that found the step pod never told to start (the driver that made it died before `go`, FOL-743): the pod
+ *  was deleted, and runStepInK8s starts the step fresh. */
+const NOT_STARTED_AGAIN = new WeakSet<object>();
+
 type ServiceHooks = {
   ensureSearch?: (tenant: string, log: (line: string) => void, opts?: { pod?: string }) => Promise<string | null>;
   ensureBrowser?: (tenant: string, log: (line: string) => void, opts?: { pod?: string }) => Promise<string | null>;
@@ -1776,6 +1780,10 @@ export async function runStepInK8s(
   hooks: ServiceHooks = {},
 ): Promise<ContainerStepOutcome> {
   const first = await runStepInK8sOnce(args, hooks);
+  if (NOT_STARTED_AGAIN.has(first)) {
+    // Not the same pod: a new one, from the start, as the first driver would have made it.
+    return runStepInK8s({ ...args, resume: null }, hooks);
+  }
   if (!BROWSER_AGAIN.has(first)) return first;
   args.emit("info", "browser: starting the sandbox again, waiting for the browser pod first");
   return runStepInK8sOnce(args, hooks, { browserInline: true });
@@ -1848,6 +1856,26 @@ async function runStepInK8sOnce(
       if (reason === "pod gone" || reason === null && (await kc(["get", "pod", name, "-n", ns])).status !== 0) {
         args.emit("error", `sandbox ${name} is gone — the step cannot be resumed`);
         return { status: "failed", result: null, costUsd: null, reason: "sandbox gone before the driver could re-attach" };
+      }
+      // The pod waits for /opt/runner/job/go (SHIM), which only the driver that made it touches, after the stage-in and
+      // the wait for its browser and search pods. A driver replaced before that (a deploy rolled the worker, FOL-743)
+      // left a pod no one will ever start: a re-attach would tail an empty log until the shim gives up, ten minutes
+      // on. Nothing consumed and no go: the step never began, so it is started again, not resumed. Only a positive
+      // answer counts (a Pending pod, or go-absent from the pod itself); anything unclear re-attaches as before.
+      if (resuming.consumed === 0 && reason === null) {
+        const phase = (await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.status.phase}"])).out.trim();
+        let neverStarted = phase === "Pending";
+        if (phase === "Running") {
+          const marker = await kc(["exec", "-n", ns, name, "--", "sh", "-c", "[ -f /opt/runner/job/go ] && echo go-present || echo go-absent"], undefined, 20_000);
+          neverStarted = marker.status === 0 && marker.out.includes("go-absent");
+        }
+        if (neverStarted) {
+          args.emit("info", `driver changed before the sandbox ${name} was told to start — starting the step again`);
+          await kc(["delete", `pod/${name}`, "-n", ns, "--wait=false"]);
+          const again = { status: "failed" as const, result: null, costUsd: null, reason: "sandbox never started: driver changed before go" };
+          NOT_STARTED_AGAIN.add(again);
+          return again;
+        }
       }
       created = true; // ours to delete when done, as if we had made it
       // What the first driver handed in, as the HOST noted it — never read
