@@ -577,8 +577,19 @@ interface Snapshot {
    *  (state.modelSupplyDailyUsd). Read with the platform-key levers. */
   supplyDenied: Set<string>;
   supplyDailyUsd: Map<string, number>;
+  /** Accounts the operator suspended or the customer paused (FOL-237): what
+   *  holds their gateway keys and run leases, read with the grants. */
+  halted: Map<string, Halt>;
   /** When the store last answered. */
   at: number;
+}
+
+/** What holds an account: a suspension (the operator's), the account's own
+ *  pause, and the workspaces paused on their own. */
+export interface Halt {
+  suspended?: string;
+  paused?: { by: string; reason?: string };
+  workspaces: Map<string, { by: string; reason?: string }>;
 }
 
 /** A grant older than this (the store stopped answering) no longer counts:
@@ -639,21 +650,33 @@ async function readFingerprint(): Promise<string> {
 
 /** The accounts whose operator record grants (or refuses) the platform's
  *  model key. Without a database there is no operator console to set it. */
-async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number> }> {
-  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map() };
+async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt> }> {
+  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map() };
   const res = await ormRequired().execute(
-    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d FROM operator_accounts
-        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd'`,
+    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused FROM operator_accounts
+        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused'`,
   );
   const allow = new Set<string>(), deny = new Set<string>(), supplyDenied = new Set<string>();
   const supplyDailyUsd = new Map<string, number>();
-  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null }[]) {
+  const halted = new Map<string, Halt>();
+  type Mark = { by?: string; reason?: string; resumedAt?: string };
+  const live = (m: Mark | undefined): { by: string; reason?: string } | null => (m && !m.resumedAt ? { by: m.by ?? "", ...(m.reason ? { reason: m.reason } : {}) } : null);
+  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null; susp: { reason?: string } | null; paused: { account?: Mark; workspaces?: Record<string, Mark> } | null }[]) {
     if (r.k !== null) (r.k === "true" ? allow : deny).add(r.tenant);
     if (r.s === "false") supplyDenied.add(r.tenant);
     const d = r.d === null ? NaN : Number(r.d);
     if (Number.isFinite(d) && d >= 0) supplyDailyUsd.set(r.tenant, d);
+    const h: Halt = { workspaces: new Map() };
+    if (r.susp) h.suspended = r.susp.reason ?? "";
+    const acct = live(r.paused?.account);
+    if (acct) h.paused = acct;
+    for (const [ws, m] of Object.entries(r.paused?.workspaces ?? {})) {
+      const l = live(m);
+      if (l) h.workspaces.set(ws, l);
+    }
+    if (h.suspended !== undefined || h.paused || h.workspaces.size) halted.set(r.tenant, h);
   }
-  return { allow, deny, supplyDenied, supplyDailyUsd };
+  return { allow, deny, supplyDenied, supplyDailyUsd, halted };
 }
 
 // Loads can overlap (the poll, a notice, a write's reload). Settings rows and
@@ -685,6 +708,7 @@ function applyGrants(gen: number, keys: Grants): void {
   reg.snap.platformKeyDenied = keys.deny;
   reg.snap.supplyDenied = keys.supplyDenied;
   reg.snap.supplyDailyUsd = keys.supplyDailyUsd;
+  reg.snap.halted = keys.halted;
 }
 
 /** The lease (reg.snap.at): renewed only by a check that read BOTH the
@@ -716,6 +740,7 @@ export async function loadSettings(): Promise<boolean> {
         platformKeyDenied: prev?.platformKeyDenied ?? new Set(),
         supplyDenied: prev?.supplyDenied ?? new Set(),
         supplyDailyUsd: prev?.supplyDailyUsd ?? new Map(),
+        halted: prev?.halted ?? new Map(),
         at: prev?.at ?? 0,
       };
     }
@@ -1041,7 +1066,7 @@ export function supplyStanding(tenant: string, now = Date.now()): { ok: true; da
 
 /** For tests: the supply levers on the snapshot. */
 export function setSupplyLeversForTest(denied: string[], daily: Record<string, number> = {}): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), at: Date.now() };
   reg.snap.supplyDenied = new Set(denied);
   reg.snap.supplyDailyUsd = new Map(Object.entries(daily));
   reg.snap.at = Date.now();
@@ -1054,7 +1079,7 @@ export function platformKeyAccounts(): string[] {
 
 /** For tests: set the snapshot's platform-key accounts. */
 export function setPlatformKeyAccountsForTest(granted: string[], refused: string[] = []): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), at: Date.now() };
   reg.snap.platformKey = new Set(granted);
   reg.snap.platformKeyDenied = new Set(refused);
   reg.snap.at = Date.now();
@@ -1063,4 +1088,19 @@ export function setPlatformKeyAccountsForTest(granted: string[], refused: string
 /** For tests: make the snapshot look `ms` old. */
 export function ageSnapshotForTest(ms: number): void {
   if (reg.snap) reg.snap.at = Date.now() - ms;
+}
+
+/** What holds this account's gateway keys and run leases now, from the
+ *  snapshot every pod keeps (the grants read, refreshed on a notice): its
+ *  suspension, its own pause, or — given a workspace — that workspace's.
+ *  Null when nothing does, and with no snapshot yet (the first read is at
+ *  boot; the model door refuses without one anyway). */
+export function haltedAccount(tenant: string, workspace?: string): { kind: "suspended" | "paused"; message: string } | null {
+  const h = reg.snap?.halted.get(tenant);
+  if (!h) return null;
+  if (h.suspended !== undefined) return { kind: "suspended", message: `account ${tenant} is suspended${h.suspended ? `: ${h.suspended}` : ""}` };
+  if (h.paused) return { kind: "paused", message: `account ${tenant} is paused${h.paused.by ? ` by ${h.paused.by}` : ""}${h.paused.reason ? `: ${h.paused.reason}` : ""}` };
+  const w = workspace ? h.workspaces.get(workspace) : undefined;
+  if (w) return { kind: "paused", message: `workspace ${workspace} is paused${w.by ? ` by ${w.by}` : ""}${w.reason ? `: ${w.reason}` : ""}` };
+  return null;
 }

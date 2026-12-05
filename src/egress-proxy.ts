@@ -66,6 +66,7 @@
 //   FOLDRUN_EGRESS_FORWARD=0        no forward door; pods go direct
 
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
+import { accountHalt } from "./admin.ts";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
@@ -1092,7 +1093,28 @@ type LeaseDoor = "forward" | "e" | "live" | "identity" | "operator" | "browse" |
  */
 export async function openLease(token: string, door: LeaseDoor, now?: number): Promise<Lease | null> {
   const lease = await store().get(token);
-  return lease && leaseOpensAt(lease, door, now ?? Date.now()) ? lease : null;
+  if (!lease || !leaseOpensAt(lease, door, now ?? Date.now())) return null;
+  // A suspended account's live steps are held too (FOL-237): the lease stays
+  // until the step ends, but nothing opens under it — no model call, no tool,
+  // no outbound request — until the account is restored. A customer's own
+  // pause is not this: without --stop a run already under way finishes (the
+  // docs promise it), so only the account's keys are held by a pause.
+  const halt = await accountHalt(lease.tenant);
+  if (halt?.kind === "suspended") {
+    haltLogged(lease.tenant);
+    return null;
+  }
+  return lease;
+}
+
+/** The refusal is said once a minute per account, not once per request. */
+const haltedAt = new Map<string, number>();
+function haltLogged(tenant: string): void {
+  const at = Date.now();
+  if (at - (haltedAt.get(tenant) ?? 0) < 60_000) return;
+  if (haltedAt.size > 1_000) haltedAt.clear();
+  haltedAt.set(tenant, at);
+  opsLog("warn", "egress.lease_held", { tenant, reason: "account_halted" });
 }
 
 /** Whether a lease opens at a door at `now` (openLease's rule; reads the

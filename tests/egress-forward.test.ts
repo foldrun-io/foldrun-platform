@@ -497,3 +497,29 @@ test("waiting on a slow reader is not upstream going quiet; a reader that never 
     up.server.close();
   }
 });
+
+test("a suspended account's live lease opens no door until it is restored (FOL-237)", async () => {
+  const { openLease } = await import("../src/egress-proxy.ts");
+  const { updateAdminState, setPaused } = await import("../src/admin.ts");
+  const doors = ["forward", "e", "live", "identity", "operator", "browse", "search", "text"] as const;
+  await withProxy(async () => {
+    const mk = async (tenant: string, workspace: string, runId: string) => {
+      const l = (await egressHooks.lease({ tenant, runId, grant: { secrets: {}, network: { level: "trusted", hosts: [] } }, who: { workspace } as never }))!;
+      return tokenOf(l.proxy!);
+    };
+    const held = await mk("held-co", "desk", "run-held-1");
+    const free = await mk("free-co", "desk", "run-held-2");
+    for (const d of doors) assert.ok(await openLease(held, d), `${d} opens before`);
+    await updateAdminState("held-co", { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse" } }, "op", "suspend");
+    for (const d of doors) assert.equal(await openLease(held, d), null, `${d} held while suspended`);
+    assert.ok(await openLease(free, "forward"), "another account's lease is untouched");
+    await updateAdminState("held-co", { suspended: undefined }, "op", "restore");
+    assert.ok(await openLease(held, "forward"), "restored: the same lease opens again");
+    await setPaused("held-co", null, { pause: { by: "owner" } });
+    assert.ok(await openLease(held, "forward"), "a customer's pause lets a run under way finish (docs): its lease still opens");
+    await updateAdminState("held-co", { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse" } }, "op", "suspend");
+    assert.equal(await openLease(held, "forward"), null, "suspended while paused: held");
+    await updateAdminState("held-co", { suspended: undefined }, "op", "restore");
+    await setPaused("held-co", null, { resume: { by: "owner" } });
+  });
+});
