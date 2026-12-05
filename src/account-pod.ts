@@ -99,6 +99,18 @@ export function runnerRuntime(env: NodeJS.ProcessEnv = process.env): string {
   return name;
 }
 
+/** The PriorityClass the runner-pool pods ask for, when one is configured
+ *  (FOL-409). Staging shares the runner pool with production; its run,
+ *  browser, search and browse pods name a class below production's (priority
+ *  0, no class), so on a full pool production's pods preempt them and not the
+ *  other way round. Unset (production, a box of its own): no class, as before.
+ *  The class must exist in the cluster before the setting does: a pod naming
+ *  a missing one is refused at creation. */
+export function runnerPriority(env: NodeJS.ProcessEnv = process.env): { priorityClassName?: string } {
+  const name = (env.FOLDRUN_RUNNER_PRIORITY_CLASS ?? "").trim();
+  return name ? { priorityClassName: name } : {};
+}
+
 /**
  * One kind of account service. The pod is the kind's own — search is a
  * SearXNG with a settings file, the browser a Playwright server on the

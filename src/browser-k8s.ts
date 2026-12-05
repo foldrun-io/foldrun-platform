@@ -63,6 +63,7 @@ import {
   ensureAccountPod,
   namespace,
   podName,
+  runnerPriority,
   runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
@@ -134,6 +135,7 @@ export function browserPodManifest(seg: string, now = new Date(), name = browser
       // credential the API server accepts; the pod has no business with it.
       automountServiceAccountToken: false,
       runtimeClassName: runnerRuntime(),
+      ...runnerPriority(),
       securityContext: {
         seccompProfile: { type: "RuntimeDefault" },
         runAsNonRoot: true,
