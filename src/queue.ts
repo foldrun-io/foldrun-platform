@@ -2804,6 +2804,17 @@ export function startWorker() {
       });
     setInterval(() => void settle().catch((err) => opsError("billing.model_settle_failed", err)), 5 * 60 * 1000).unref();
   }
+  // The plan-covered calls again every minute (FOL-741): their line and the plan's allowance follow the call within a
+  // minute, not five. Only timing: the same claim and line the five-minute sweep writes, for calls whose amount does not
+  // depend on how a run's calls are split (settleCoveredCalls in the billing edition says which).
+  if (hostedBilling.settleCoveredCalls) {
+    const settleCovered = () =>
+      withHousekeeping("covered-settle", async () => {
+        const r = await hostedBilling.settleCoveredCalls!();
+        if (r.lines) opsLog("info", "billing.covered_calls_charged", { count: r.calls, tries: r.lines });
+      });
+    setInterval(() => void settleCovered().catch((err) => opsError("billing.covered_settle_failed", err)), 60 * 1000).unref();
+  }
 
   // Every workspace and library a point to restore to (core history.ts
   // ensureBaseline): history moved off git on 17 Oct 2026 and started fresh,
