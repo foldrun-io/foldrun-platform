@@ -647,7 +647,12 @@ export async function migrate(): Promise<string[]> {
       // in the catalogue, and one fails "duplicate key value violates unique
       // constraint pg_type_typname_nsp_index" (FOL-92, seen when the live-DB
       // tests first ran side by side).
+      // Bounded: a replica that waits on a lock another one holds for minutes gives up with a transient error
+      // (55P03) and boot tries again with its backoff, logged, instead of sitting silent and not ready (FOL-742).
+      // Only the lock wait: the migrations themselves run with no limit, as before.
+      await client.query(`SET lock_timeout = ${Math.max(1, Math.round(Number(process.env.FOLDRUN_MIGRATION_LOCK_WAIT_MS) || 60_000))}`);
       await client.query("SELECT pg_advisory_lock($1)", [727_314_159]);
+      await client.query("SET lock_timeout = 0");
       await client.query(`
         CREATE TABLE IF NOT EXISTS schema_migrations (
           name       TEXT PRIMARY KEY,

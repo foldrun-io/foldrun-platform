@@ -340,11 +340,25 @@ export function prepare(): Promise<void> {
  *  has only a message. A migration that failed in SQL is wrapped by migrate()
  *  with neither, so it stays fatal. */
 export function transientDatabaseError(err: unknown): boolean {
+  return transientReason(err) !== null;
+}
+
+/** Why an error counts as transient, for the boot log (`reason`): the pooler
+ *  (PgBouncer says "pooler error: server login has been failing, cached
+ *  error: ..." while Postgres restarts, and query_wait_timeout while it has
+ *  no server connection to give), the migration lock (another replica holds
+ *  it longer than FOLDRUN_MIGRATION_LOCK_WAIT_MS), a full database, or a
+ *  connection that would not open. null: not about reaching the database. */
+export function transientReason(err: unknown): "pooler" | "lock_wait" | "database_full" | "connect" | null {
   const e = err as { code?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : "";
-  if (["53300", "57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return true;
   const message = typeof e?.message === "string" ? e.message : "";
-  return /timeout exceeded when trying to connect|timeout expired|connection terminated|too many (clients|connections)|the database system is (starting up|shutting down)/i.test(message);
+  if (/pooler error|server login has been failing|query_wait_timeout|no more connections allowed|server conn crashed|server terminated/i.test(message)) return "pooler";
+  if (code === "55P03" || /canceling statement due to lock timeout/i.test(message)) return "lock_wait";
+  if (code === "53300" || /too many (clients|connections)/i.test(message)) return "database_full";
+  if (["57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return "connect";
+  if (/timeout exceeded when trying to connect|timeout expired|connection terminated|the database system is (starting up|shutting down)/i.test(message)) return "connect";
+  return null;
 }
 
 // On the process, not in this module: Next.js bundles instrumentation.ts and
@@ -391,10 +405,12 @@ export async function retryWhileTransient<T>(attempt: () => Promise<T>, pause: (
     try {
       return await attempt();
     } catch (err) {
-      if (!transientDatabaseError(err)) throw err;
+      const reason = transientReason(err);
+      if (!reason) throw err;
       reset();
       const ms = pause(n);
-      opsLog("warn", "boot.database_unavailable", { attempt: n, ms });
+      // Every attempt says why, so a copy that stays not ready has a trail (FOL-742).
+      opsLog("warn", "boot.database_unavailable", { attempt: n, ms, reason });
       await new Promise((r) => setTimeout(r, ms));
     }
   }

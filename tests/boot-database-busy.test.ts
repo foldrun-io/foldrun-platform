@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { transientDatabaseError, retryWhileTransient, bootComplete, markBooted } from "../src/boot.ts";
+import { transientDatabaseError, transientReason, retryWhileTransient, bootComplete, markBooted } from "../src/boot.ts";
 
 const pgError = (code: string, message = "boom") => Object.assign(new Error(message), { code });
 
@@ -17,6 +17,26 @@ test("which errors mean the database is full or out of reach", () => {
   assert.equal(transientDatabaseError(new Error("Connection terminated unexpectedly")), true);
   assert.equal(transientDatabaseError(new Error("timeout expired")), true, "a direct connection (new Client) that did not answer in time");
   assert.equal(transientDatabaseError(new Error("sorry, too many clients already")), true);
+});
+
+test("the pooler's own errors and a migration lock that waited too long are transient, with a reason (FOL-742)", () => {
+  // Dev, 5 Dec 2026: Postgres restarted under PgBouncer, which answers every client with its cached login error.
+  for (const m of [
+    "pooler error: server login has been failing, cached error: the database system is shutting down (server_login_retry)",
+    "server login has been failing, cached error: connect failed (server_login_retry)",
+    "pooler error: query_wait_timeout",
+    "no more connections allowed (max_client_conn)",
+    "server conn crashed?",
+  ]) {
+    assert.equal(transientReason(new Error(m)), "pooler", m);
+  }
+  // The pooler's cached error may itself be an authentication failure while the secret and the server catch up.
+  assert.equal(transientDatabaseError(new Error("pooler error: server login has been failing, cached error: password authentication failed")), true);
+  assert.equal(transientReason(pgError("55P03", "canceling statement due to lock timeout")), "lock_wait");
+  assert.equal(transientReason(new Error("migration 0083_x.sql failed: canceling statement due to lock timeout")), "lock_wait");
+  assert.equal(transientReason(pgError("53300")), "database_full");
+  assert.equal(transientReason(new Error("timeout expired")), "connect");
+  assert.equal(transientReason(new Error("syntax error")), null);
 });
 
 test("a failure that is not about reaching the database stays fatal", () => {
