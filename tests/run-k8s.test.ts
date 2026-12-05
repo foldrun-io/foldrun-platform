@@ -2218,3 +2218,68 @@ test("FOL-708: a resume to a pod that already ended settles on the done line it 
   assert.equal(out.status, "completed", JSON.stringify(events.map((e) => e.type + ": " + e.text)));
   assert.equal(events.filter((e) => e.text === "run: npm test").length, 0, "an applied event is not applied again");
 });
+
+// FOL-743, 5 Dec 2026: a dev deploy rolled the worker while a step's pod waited for its browser pod. The pod's shell
+// waits for /opt/runner/job/go, which only the driver that made it touches; the new driver re-attached ("0 lines
+// already applied") and tailed an empty log for ten minutes. A resume that finds nothing consumed and no go starts
+// the step again; a pod that did get go is re-attached to as before.
+function resumeStub(phase: "Running" | "Pending", go: "present" | "absent") {
+  const stub = browserStub();
+  const kc = path.join(stub.tmp, "kubectl");
+  fs.writeFileSync(kc,
+    "#!/usr/bin/env node\n" +
+    "const fs=require('fs'),path=require('path');const a=process.argv.slice(2);const dir=process.env.FAKE_KC_DIR;\n" +
+    "fs.appendFileSync(path.join(dir,'kc-calls.log'),a.join(' ')+'\\n');\n" +
+    "const j=a.join(' ');\n" +
+    `if(a[0]==='get'&&j.includes('jsonpath={.status.phase}'))process.stdout.write('${phase}');\n` +
+    `else if(a[0]==='get'&&j.includes('-o')&&j.includes('json'))process.stdout.write('{"status":{"phase":"${phase}"}}\\n');\n` +
+    "else if(a[0]==='apply')process.stdout.write('pod/created\\n');\n" +
+    `else if(a[0]==='exec'&&j.includes('go-present'))process.stdout.write('go-${go}\\n');\n` +
+    "let input='';process.stdin.on('data',(d)=>input+=d);\n" +
+    "process.stdin.on('end',()=>{\n" +
+    "  if(a[0]==='apply'){let n=0;while(fs.existsSync(path.join(dir,'apply-'+n+'.json')))n++;fs.writeFileSync(path.join(dir,'apply-'+n+'.json'),input);}\n" +
+    "  if(j.includes('/opt/runner/job/env.sh'))fs.writeFileSync(path.join(dir,'env-out.sh'),input);\n" +
+    "  process.exit(0);});process.stdin.resume();\n" +
+    "setTimeout(()=>process.exit(0),1500);\n");
+  return stub;
+}
+
+for (const [phase, why] of [["Running", "its pod is up but was never handed go"], ["Pending", "its pod never got to run"]] as const) {
+  test(`FOL-743: a resume with nothing consumed whose ${why} deletes that pod and starts the step again`, async () => {
+    const stub = resumeStub(phase, "absent");
+    try {
+      const events: { type: string; text: string }[] = [];
+      const outcome = await runStepInK8s(
+        { ...webStep(stub.ws, stub.tmp), resume: { ref: "foldrun-run-held", consumed: 0 }, stopRequested: () => stub.calls().includes("cat > /opt/runner/job/env.sh"), emit: (type, text) => events.push({ type, text }) },
+        { ensureBrowser: async () => null },
+      );
+      assert.ok(events.some((e) => /driver changed before the sandbox foldrun-run-held was told to start — starting the step again/.test(e.text)), events.map((e) => e.text).join(" | "));
+      assert.match(stub.calls(), /delete pod\/foldrun-run-held/);
+      assert.doesNotMatch(stub.calls(), /logs -f foldrun-run-held/, "never tailed the pod no one started");
+      assert.equal(stub.applied().length, 1, "a new pod was made, as for a first start");
+      assert.doesNotMatch(outcome.reason ?? "", /never started/, "the caller sees the new attempt's outcome, not the abandoned one's");
+    } finally {
+      stub.done();
+    }
+  });
+}
+
+test("FOL-743: a resume whose pod did get go, or that already consumed output, is re-attached to as before", async () => {
+  for (const { go, consumed } of [{ go: "present", consumed: 0 }, { go: "absent", consumed: 3 }] as const) {
+    const stub = resumeStub("Running", go);
+    try {
+      const events: { type: string; text: string }[] = [];
+      let tailed = false;
+      await runStepInK8s(
+        { ...webStep(stub.ws, stub.tmp), resume: { ref: "foldrun-run-held", consumed }, stopRequested: () => (tailed ||= /logs -f foldrun-run-held/.test(stub.calls())), emit: (type, text) => events.push({ type, text }) },
+        { ensureBrowser: async () => null },
+      );
+      const beforeTail = stub.calls().split("logs -f foldrun-run-held")[0];
+      assert.doesNotMatch(beforeTail, /delete pod\/foldrun-run-held/, `go ${go}, consumed ${consumed}: not deleted before it is tailed (the step's own cleanup comes at its end)`);
+      assert.equal(stub.applied().length, 0, "no new pod");
+      assert.ok(events.some((e) => /re-attached to foldrun-run-held/.test(e.text)), events.map((e) => e.text).join(" | "));
+    } finally {
+      stub.done();
+    }
+  }
+});
