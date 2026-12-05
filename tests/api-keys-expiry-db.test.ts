@@ -70,16 +70,16 @@ test("retargetKeyWorkspacesDb drops or moves a project's name; an emptied list s
   await migrate();
   const k = await import("../src/api-keys-db.ts");
   const t = `rt-${Date.now()}`;
-  const mk = (id: string, workspaces: string[] | null, over: Record<string, unknown> = {}) =>
-    k.insertApiKeyDb({ id, hash: `h-${id}`, prefix: "mda_t", label: id, tenant: t, createdAt: new Date().toISOString(), revokedAt: null, role: "editor", workspaces, ...over } as never);
+  const mk = (name: string, workspaces: string[] | null, over: Record<string, unknown> = {}) =>
+    k.insertApiKeyDb({ id: `${t}-${name}`, hash: `h-${t}-${name}`, prefix: "mda_t", label: name, tenant: t, createdAt: new Date().toISOString(), revokedAt: null, role: "editor", workspaces, ...over } as never);
   await mk("only", ["desk"]);
   await mk("two", ["keep", "desk"]);
   await mk("all", null);
   await mk("other", ["keep"]);
   await mk("a2a", ["desk"], { purpose: "a2a", a2a: { workspace: "desk", flows: ["f"], principal: "a2a", maxTasks: 1 } });
-  const scope = async (id: string) => (await k.listApiKeysDb(t)).find((r) => r.id === id);
+  const scope = async (name: string) => (await k.listApiKeysDb(t)).find((r) => r.id === `${t}-${name}`);
 
-  assert.deepEqual((await k.retargetKeyWorkspacesDb(t, "desk", "desk2")).sort(), ["a2a", "only", "two"]);
+  assert.deepEqual((await k.retargetKeyWorkspacesDb(t, "desk", "desk2")).sort(), ["a2a", "only", "two"].map((n) => `${t}-${n}`));
   assert.deepEqual((await scope("only"))?.workspaces, ["desk2"], "a rename follows");
   assert.deepEqual((await scope("two"))?.workspaces, ["keep", "desk2"], "in place");
   assert.equal((await scope("a2a"))?.a2a?.workspace, "desk2");
@@ -92,4 +92,21 @@ test("retargetKeyWorkspacesDb drops or moves a project's name; an emptied list s
   assert.equal((await scope("all"))?.workspaces, null, "every project stays every project");
   assert.deepEqual((await scope("other"))?.workspaces, ["keep"]);
   assert.deepEqual(await k.retargetKeyWorkspacesDb(t, "nothing-here", null), [], "nothing named, nothing changed");
+});
+
+// A key made by a `foldrun login` key (or by one of its descendants) is marked
+// "cli-minted" (FOL-237): the password sweep reaches it, and it is counted and
+// warned about as any ordinary key.
+test("a cli-minted origin is stored, read back, and counted against the plan like an ordinary key", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const k = await import("../src/api-keys-db.ts");
+  const t = `cm-${Date.now()}`;
+  const row = (name: string, origin?: "cli-login" | "cli-minted") => ({ id: `${t}-${name}`, hash: `h-${t}-${name}`, prefix: "mda_c", label: name, tenant: t, createdAt: new Date().toISOString(), revokedAt: null, role: "editor" as const, workspaces: null, ...(origin ? { origin } : {}) });
+  await k.insertApiKeyDb(row("login", "cli-login"));
+  await k.insertApiKeyDb(row("minted", "cli-minted"));
+  await k.insertApiKeyDb(row("plain"));
+  const origins = Object.fromEntries((await k.listApiKeysDb(t)).map((r) => [r.label, r.origin ?? null]));
+  assert.deepEqual(origins, { login: "cli-login", minted: "cli-minted", plain: null });
+  assert.equal(await k.liveKeyCountDb(t), 2, "a login key is never counted; a minted one and a plain one are");
 });
