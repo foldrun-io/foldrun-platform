@@ -38,7 +38,11 @@ test("the baseline migrates a fresh database once, and again is a no-op", opts, 
   // Every table in the schema, read from the database — not a list kept by
   // hand, which forgot backups and every table after it (0012 onward) and
   // left a reused database failing "relation already exists".
+  // Under the migrator's own advisory lock (db.ts migrate): a migrate() that
+  // another file starts at that moment waits for the drop to finish instead of
+  // finding schema_migrations gone between its CREATE and its SELECT.
   await orm()!.execute(`DO $$ DECLARE t text; BEGIN
+    PERFORM pg_advisory_xact_lock(727314159);
     FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() LOOP
       EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', t);
     END LOOP; END $$`);
