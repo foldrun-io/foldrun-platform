@@ -349,6 +349,33 @@ export async function setApiKeyExpiryDb(tenant: string, id: string, expiresAt: D
   });
 }
 
+/** A project was deleted (`to` null) or renamed: the name leaves every key of
+ *  the account that names it, so a later project given that name is not theirs
+ *  (FOL-237). On rename the key follows to the new name. A key that named only
+ *  this project is left with an EMPTY list, which opens nothing — never NULL,
+ *  which is every project. An A2A key's one project goes the same way: revoked
+ *  on a delete, moved on a rename. Announced like any change to a key.
+ *  Returns the keys changed. */
+export async function retargetKeyWorkspacesDb(tenant: string, from: string, to: string | null, on?: Db): Promise<string[]> {
+  return inTx(on, async (d) => {
+    const named = await d
+      .update(apiKeys)
+      .set({
+        workspaces: sql`(SELECT coalesce(jsonb_agg(CASE WHEN e.v = ${from}::text THEN ${to}::text ELSE e.v END ORDER BY e.n) FILTER (WHERE e.v <> ${from}::text OR ${to}::text IS NOT NULL), '[]'::jsonb) FROM jsonb_array_elements_text(${apiKeys.workspaces}) WITH ORDINALITY AS e(v, n))`,
+      })
+      .where(and(eq(apiKeys.tenant, tenant), sql`jsonb_typeof(${apiKeys.workspaces}) = 'array'`, sql`${apiKeys.workspaces} ? ${from}::text`))
+      .returning({ id: apiKeys.id });
+    const a2a = await d
+      .update(apiKeys)
+      .set(to === null ? { revokedAt: sql`coalesce(${apiKeys.revokedAt}, now())` } : { a2a: sql`jsonb_set(${apiKeys.a2a}, '{workspace}', to_jsonb(${to}::text))` })
+      .where(and(eq(apiKeys.tenant, tenant), sql`${apiKeys.a2a}->>'workspace' = ${from}::text`, ...(to === null ? [isNull(apiKeys.revokedAt)] : [])))
+      .returning({ id: apiKeys.id });
+    const ids = [...new Set([...named, ...a2a].map((x) => x.id))];
+    await announceKeys(d, ids);
+    return ids;
+  });
+}
+
 /** A member's address changed: the keys they minted in this account keep
  *  naming them (FOL-97), so removing them later still finds those keys. */
 export async function renameKeyOwnerDb(tenant: string, from: string, to: string, on?: Db): Promise<number> {

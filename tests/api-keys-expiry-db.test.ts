@@ -61,3 +61,35 @@ test("markApiKeyReplacedDb records the replacement once, and only on a live key 
   assert.equal((await k.listApiKeysDb("acme")).find((r) => r.id === id)?.replacedBy, "new-1");
   assert.equal((await k.findApiKeyByHashDb(`h-${id}`))?.replacedBy, "new-1");
 });
+
+// A project's name leaves the keys that name it when it is deleted or renamed
+// (FOL-237): a key left with no project has an EMPTY list, never NULL (every
+// project), and a key for every project is never touched.
+test("retargetKeyWorkspacesDb drops or moves a project's name; an emptied list stays empty, a null list stays null", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const k = await import("../src/api-keys-db.ts");
+  const t = `rt-${Date.now()}`;
+  const mk = (id: string, workspaces: string[] | null, over: Record<string, unknown> = {}) =>
+    k.insertApiKeyDb({ id, hash: `h-${id}`, prefix: "mda_t", label: id, tenant: t, createdAt: new Date().toISOString(), revokedAt: null, role: "editor", workspaces, ...over } as never);
+  await mk("only", ["desk"]);
+  await mk("two", ["keep", "desk"]);
+  await mk("all", null);
+  await mk("other", ["keep"]);
+  await mk("a2a", ["desk"], { purpose: "a2a", a2a: { workspace: "desk", flows: ["f"], principal: "a2a", maxTasks: 1 } });
+  const scope = async (id: string) => (await k.listApiKeysDb(t)).find((r) => r.id === id);
+
+  assert.deepEqual((await k.retargetKeyWorkspacesDb(t, "desk", "desk2")).sort(), ["a2a", "only", "two"]);
+  assert.deepEqual((await scope("only"))?.workspaces, ["desk2"], "a rename follows");
+  assert.deepEqual((await scope("two"))?.workspaces, ["keep", "desk2"], "in place");
+  assert.equal((await scope("a2a"))?.a2a?.workspace, "desk2");
+  assert.equal((await scope("a2a"))?.revokedAt, null);
+
+  await k.retargetKeyWorkspacesDb(t, "desk2", null);
+  assert.deepEqual((await scope("only"))?.workspaces, [], "emptied, not null");
+  assert.deepEqual((await scope("two"))?.workspaces, ["keep"]);
+  assert.notEqual((await scope("a2a"))?.revokedAt, null, "an A2A key for a deleted project is revoked");
+  assert.equal((await scope("all"))?.workspaces, null, "every project stays every project");
+  assert.deepEqual((await scope("other"))?.workspaces, ["keep"]);
+  assert.deepEqual(await k.retargetKeyWorkspacesDb(t, "nothing-here", null), [], "nothing named, nothing changed");
+});
