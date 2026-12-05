@@ -492,6 +492,33 @@ test("a refusal carries its own request id, in the body and the header, as a cal
   });
 });
 
+test("a call held for a suspended or paused account is refused with a request id too (FOL-402, FOL-237)", async () => {
+  const { updateAdminState, setPaused } = await import("../src/admin.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const held = async (code: string) => {
+      const res = await call(url, { "x-api-key": "mda_good" });
+      assert.equal(res.status, 423);
+      const body = JSON.parse(await res.text()) as { request_id?: string; error: { code?: string } };
+      assert.equal(body.error.code, code);
+      assert.match(body.request_id ?? "", /^req_fr_/);
+      assert.equal(res.headers.get("request-id"), body.request_id);
+    };
+    try {
+      await updateAdminState("acme", { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse report" } }, "op", "suspend");
+      await held("account_suspended");
+      await updateAdminState("acme", { suspended: undefined }, "op", "restore");
+      await setPaused("acme", null, { pause: { by: "owner@acme.test", reason: "audit" } });
+      await held("account_paused");
+    } finally {
+      await updateAdminState("acme", { suspended: undefined }, "op", "restore");
+      await setPaused("acme", null, { resume: { by: "owner@acme.test" } });
+    }
+    assert.equal(up.seen.length, 0, "none of it reached the provider");
+  });
+});
+
 test("calls at once cannot pass the key's cap together: the limit is held with each call's estimate (Codex review)", async () => {
   // Each call is held at about $0.06 (4000 output tokens at $15/M): a $0.10
   // cap has room for one in flight, not three.
