@@ -85,6 +85,32 @@ test("a request must carry a live gateway key; any other key is refused, not hon
   }
 });
 
+test("a suspended or paused account's keys are held at the door, and freed when it is resumed (FOL-237)", async () => {
+  const { updateAdminState, setPaused } = await import("../src/admin.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_held", { tenant: "held-co" });
+  add(table, "mda_other", { tenant: "free-co", id: "k2" });
+  keys(table);
+  try {
+    const a = (k: string) => door.authenticate({ "x-api-key": k });
+    await updateAdminState("held-co", { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse report" } }, "op", "suspend");
+    const sus = await a("mda_held");
+    assert.ok("status" in sus && sus.status === 423 && sus.reason === "account_suspended" && /suspended: abuse report/.test(sus.message), JSON.stringify(sus));
+    assert.ok("who" in (await a("mda_other")), "another account is not held");
+    await updateAdminState("held-co", { suspended: undefined }, "op", "restore");
+    assert.ok("who" in (await a("mda_held")), "restored: the same key works");
+    await setPaused("held-co", null, { pause: { by: "owner@held.test", reason: "audit" } });
+    const paused = await a("mda_held");
+    assert.ok("status" in paused && paused.status === 423 && paused.reason === "account_paused", "the customer's own pause holds its keys");
+    await setPaused("held-co", null, { resume: { by: "owner@held.test" } });
+    assert.ok("who" in (await a("mda_held")), "resumed: the same key works");
+    await setPaused("held-co", "desk", { pause: { by: "owner@held.test" } });
+    assert.ok("who" in (await a("mda_held")), "a paused workspace does not hold a key that belongs to no workspace");
+  } finally {
+    door.setGatewayKeyLookupForTests(null);
+  }
+});
+
 // ------------------------------------------------------- end to end
 
 type Seen = { method: string; path: string; headers: http.IncomingHttpHeaders; body: string };

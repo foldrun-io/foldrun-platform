@@ -30,7 +30,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
-import { announceSettings } from "./settings.ts";
+import { announceSettings, haltedAccount } from "./settings.ts";
 import { auditLog, operatorAccounts } from "./schema.ts";
 import type { OperatorPlan, OperatorWaive } from "./billing.ts";
 
@@ -39,8 +39,9 @@ const SAFE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 export interface AdminState {
   /** Set while the account may not start runs. Login still works — a
    *  suspended customer must still be able to read the notice and talk to
-   *  someone — and runs in flight finish; new ones are refused with the
-   *  reason. */
+   *  someone. New runs are refused with the reason, and (FOL-237) so are the
+   *  account's gateway keys and the model calls, tools and requests of steps
+   *  already running: their leases open nothing until it is restored. */
   suspended?: { at: string; by: string; reason: string };
   /** The operator's plan for this customer (foldrun-admin sets it). */
   plan?: OperatorPlan;
@@ -197,7 +198,7 @@ export async function updateAdminState<S extends AdminState = AdminState>(
 }
 
 /** The state keys settings.ts reads for every account. */
-const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd"];
+const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspended", "paused"];
 
 /** Pause or resume runs in the account (`workspace` absent) or one
  *  workspace — the customer's own switch. Read-merge-write in one
@@ -247,6 +248,9 @@ export async function setPaused(
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
     const stored = JSON.parse(JSON.stringify(apply((row?.state as AdminState) ?? {}))) as AdminState;
     await t.update(operatorAccounts).set({ state: stored, updatedAt: new Date(at) }).where(eq(operatorAccounts.tenant, tenant));
+    // A pause or a resume holds or frees the account's gateway keys and run
+    // leases: every pod learns it on commit, not at its next poll (FOL-237).
+    await announceSettings(t, "grants");
     return stored;
   });
   // Resumed: shared-agent turns refused while paused wait with no run to start them; try them now (Codex r3).
@@ -378,6 +382,18 @@ export class AccountSuspended extends Error {
   constructor(tenant: string, reason: string) {
     super(`account ${tenant} is suspended: ${reason}`);
   }
+}
+
+/** What holds this account's gateway keys and run leases right now (FOL-237):
+ *  its suspension, its own pause, or the workspace's. From the snapshot every
+ *  pod keeps of the operator records (settings.ts, refreshed on a notice) —
+ *  no statement per call; an install without a database reads its state file. */
+export async function accountHalt(tenant: string, workspace?: string): Promise<{ kind: "suspended" | "paused"; message: string } | null> {
+  if (databaseEnabled()) return haltedAccount(tenant, workspace);
+  const state = await adminState(tenant);
+  if (state.suspended) return { kind: "suspended", message: `account ${tenant} is suspended: ${state.suspended.reason}` };
+  const mark = pauseOf(state, workspace ?? null);
+  return mark ? { kind: "paused", message: `${mark.scope === "account" ? `account ${tenant}` : `workspace ${workspace}`} is paused by ${mark.by}${mark.reason ? `: ${mark.reason}` : ""}` } : null;
 }
 
 export async function assertAccountActive(tenant: string): Promise<void> {

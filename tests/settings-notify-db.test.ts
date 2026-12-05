@@ -61,6 +61,37 @@ test("a setting and a grant written elsewhere are heard at once", opts, async ()
   }
 });
 
+test("a suspension and a pause are heard at once and held at the door of every pod (FOL-237)", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const S = await import("../src/settings.ts");
+  const A = await import("../src/admin.ts");
+  const { listening, stopListening } = await import("../src/pg-listen.ts");
+  const tenant = `hold${Date.now()}`;
+  try {
+    await S.startSettings();
+    assert.ok(await until(() => listening(S.SETTINGS_CHANNEL)), "LISTEN is in effect");
+    assert.equal(await A.accountHalt(tenant), null);
+    await A.updateAdminState(tenant, { suspended: { at: new Date().toISOString(), by: "op", reason: "abuse" } }, "op", "suspend");
+    assert.ok(await until(() => S.haltedAccount(tenant)?.kind === "suspended"), "the suspension was heard");
+    assert.match((await A.accountHalt(tenant))!.message, /suspended: abuse/);
+    await A.updateAdminState(tenant, { suspended: undefined }, "op", "restore");
+    assert.ok(await until(() => S.haltedAccount(tenant) === null), "and its lifting");
+    await A.setPaused(tenant, null, { pause: { by: "owner@x.test" } });
+    assert.ok(await until(() => S.haltedAccount(tenant)?.kind === "paused"), "the account's pause was heard");
+    await A.setPaused(tenant, null, { resume: { by: "owner@x.test" } });
+    assert.ok(await until(() => S.haltedAccount(tenant) === null), "and its resume");
+    await A.setPaused(tenant, "desk", { pause: { by: "owner@x.test" } });
+    assert.ok(await until(() => S.haltedAccount(tenant, "desk") !== null), "a workspace's pause");
+    assert.equal(S.haltedAccount(tenant, "other"), null, "holds only that workspace");
+    assert.equal(S.haltedAccount(tenant), null, "and not the account's keys");
+  } finally {
+    await A.deleteAdminState(tenant);
+    S.stopSettings();
+    await stopListening();
+  }
+});
+
 test("only a check of both settings and grants renews the lease; a grants notice applies but extends nothing", opts, async () => {
   const { migrate, ormRequired } = await import("../src/db.ts");
   await migrate();
