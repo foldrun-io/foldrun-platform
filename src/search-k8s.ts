@@ -28,6 +28,7 @@ import {
   idleAccountPods,
   namespace,
   podName,
+  runnerPriority,
   runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
@@ -122,6 +123,7 @@ export function searchPodManifest(seg: string, now = new Date(), name = searchNa
       // carries the nodeSelector, so without it this pod landed on the
       // platform's own nodes on plain runc.
       runtimeClassName: runnerRuntime(),
+      ...runnerPriority(),
       securityContext: {
         seccompProfile: { type: "RuntimeDefault" },
         runAsNonRoot: true,

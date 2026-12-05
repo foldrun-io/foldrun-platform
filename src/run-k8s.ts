@@ -70,7 +70,7 @@ import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser
 import { BROWSE_SERVICE_ENV, browseDoorUrl, browseServiceOn, leaseTokenOf } from "./browse-door.ts";
 import { deleteBrowsePod, ensureBrowsePod } from "./browse-service.ts";
 import { egressCaConfigMapName, egressCaPemOf, ensureEgressCaConfigMap, SYSTEM_CA_LINE, withSystemCaTrust } from "./egress-ca-trust.ts";
-import { NETWORK_LABEL, parseNetDev, runnerRuntime } from "./account-pod.ts";
+import { NETWORK_LABEL, parseNetDev, runnerPriority, runnerRuntime } from "./account-pod.ts";
 import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAliases, resumedDnsLine, walledDnsSpec, type HostAlias } from "./run-dns.ts";
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
@@ -846,6 +846,7 @@ export function runPodManifest(
       // until it finishes, and stopping it is what the stop button is for.
       ...(deadlineSec ? { activeDeadlineSeconds: deadlineSec } : {}),
       runtimeClassName: runnerRuntime(),
+      ...runnerPriority(),
       ...(cache
         ? {
             volumes: [
