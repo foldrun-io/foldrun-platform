@@ -61,3 +61,20 @@ test("markApiKeyReplacedDb records the replacement once, and only on a live key 
   assert.equal((await k.listApiKeysDb("acme")).find((r) => r.id === id)?.replacedBy, "new-1");
   assert.equal((await k.findApiKeyByHashDb(`h-${id}`))?.replacedBy, "new-1");
 });
+
+// A key made by a `foldrun login` key (or by one of its descendants) is marked
+// "cli-minted" (FOL-237): the password sweep reaches it, and it is counted and
+// warned about as any ordinary key.
+test("a cli-minted origin is stored, read back, and counted against the plan like an ordinary key", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const k = await import("../src/api-keys-db.ts");
+  const t = `cm-${Date.now()}`;
+  const row = (id: string, origin?: "cli-login" | "cli-minted") => ({ id, hash: `h-${id}`, prefix: "mda_c", label: id, tenant: t, createdAt: new Date().toISOString(), revokedAt: null, role: "editor" as const, workspaces: null, ...(origin ? { origin } : {}) });
+  await k.insertApiKeyDb(row("login", "cli-login"));
+  await k.insertApiKeyDb(row("minted", "cli-minted"));
+  await k.insertApiKeyDb(row("plain"));
+  const origins = Object.fromEntries((await k.listApiKeysDb(t)).map((r) => [r.id, r.origin ?? null]));
+  assert.deepEqual(origins, { login: "cli-login", minted: "cli-minted", plain: null });
+  assert.equal(await k.liveKeyCountDb(t), 2, "a login key is never counted; a minted one and a plain one are");
+});

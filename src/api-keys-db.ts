@@ -53,8 +53,11 @@ export interface ApiKeyRow {
   expiryWarnedAt?: string | null;
   /** The id of the key that replaced it in a rotation; null until then. */
   replacedBy?: string | null;
-  /** "cli-login" for a key `foldrun login` minted; absent for any other. */
-  origin?: "cli-login";
+  /** "cli-login" for a key `foldrun login` minted; "cli-minted" for a key one
+   *  of those (or one of theirs) made — an ordinary key in every way except
+   *  that it ends with the person's password, factor change (FOL-237); absent
+   *  for any other. */
+  origin?: "cli-login" | "cli-minted";
   /** "a2a" for an outside agent's key (1 Nov 2026): it opens /a2a only. */
   purpose?: "a2a" | "gateway";
   /** An A2A key's grant; absent on every other key. */
@@ -201,7 +204,7 @@ const toRow = (r: typeof apiKeys.$inferSelect): ApiKeyRow => ({
   lastIp: r.lastIp ?? null,
   expiryWarnedAt: r.expiryWarnedAt ? r.expiryWarnedAt.toISOString() : null,
   replacedBy: r.replacedBy ?? null,
-  ...(r.origin === "cli-login" ? { origin: "cli-login" as const } : {}),
+  ...(r.origin === "cli-login" || r.origin === "cli-minted" ? { origin: r.origin } : {}),
   ...(r.purpose === "a2a" || r.purpose === "gateway" ? { purpose: r.purpose } : {}),
   ...(r.a2a ? { a2a: r.a2a as A2aGrant } : {}),
   ...(r.gateway ? { gateway: r.gateway as GatewayGrant } : {}),

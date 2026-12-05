@@ -24,7 +24,7 @@ export interface PayerKey {
   tenant: string;
   createdAt: string;
   createdBy?: string;
-  origin?: "cli-login";
+  origin?: "cli-login" | "cli-minted";
 }
 
 /** As long as a key's own record is cached (key-cache.ts): a member removed
