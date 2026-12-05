@@ -553,6 +553,10 @@ export interface Billing {
    *  again. Run every few minutes under the housekeeping lease. Absent: an
    *  install that bills nothing has nothing to settle. */
   settleModelCalls?(): Promise<{ lines: number; calls: number }>;
+  /** The quick half of that sweep (FOL-741): only the calls a plan covered, charged within a minute so a plan's line
+   *  and allowance are not five minutes behind the call. Same claim and line as the full sweep, only earlier; what
+   *  it leaves (wallet calls, open calls, a run that has either) is the full sweep's. Absent: nothing runs early. */
+  settleCoveredCalls?(): Promise<{ lines: number; calls: number }>;
   /** foldrun's models: the price list as an account pays it (the margin
    *  in force applied), for its Settings page and the API. Absent or empty:
    *  nothing is priced. */
