@@ -238,9 +238,10 @@ async function figureOn(t: Db, tier: string): Promise<number | null> {
  */
 export async function trackCustomer(tenant: string, customer: string, via: TrackVia, opts: { by?: string; authorizedAt?: number } = {}): Promise<"tracked" | "inserted"> {
   if (!databaseEnabled()) return "tracked";
-  // The account's lifetime this request was let in under: a delete after it
-  // (and a name given again) is never written into (Codex s1b d5 #4).
-  const authorizedAt = opts.authorizedAt ?? Date.now();
+  // opts.authorizedAt (when the request was let in) is kept for the
+  // callers that pass it; recording does not compare it with the database's
+  // delete times (a clock skew would leave the next account's customers
+  // unrecorded: §8i d9).
   // The fast path, and whether a refusal could apply at all: the marker and
   // the settings rows, read on the pool. Billing is read only then (Codex s1b
   // d3 #8: a record-only request never depends on it).
@@ -274,15 +275,16 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
         const rec = await recordingOn(t, true);
         const row = await t.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer} FOR UPDATE`);
         if ((row.rows[0] as { live?: boolean } | undefined)?.live) return "tracked" as const;
-        const deleted = await deletedAtOn(t, tenant);
-        // Not there, or let in before the name's last delete: nothing is
-        // recorded for it. Never a refusal: a refusal keyed on a lifetime
+        // Not there: nothing is recorded for it. (A request let in before the
+        // name's last delete is not told from one after it here: the delete's
+        // time is the database's and the request's the pod's, and a skew
+        // between them would leave the next account's own customers
+        // unrecorded. That in-flight class is cut, §8i d9.) Never a refusal: a refusal keyed on a lifetime
         // could refuse a live account (Codex s1b d9 P1 #2); a run an old
         // request makes after a delete and a recreation is the platform's
         // older class of in-flight requests across a name given again, not
         // this limit's (§8i, d9).
         if (!(await accountThere(t, tenant))) return "tracked" as const;
-        if (deleted && Date.parse(deleted) >= authorizedAt) return "tracked" as const;
         // The switch's row first: off, nothing needs the plan (Codex s1b d7 P1 #1).
         if (enforcingUnder(marker, rec) && (await switchRowOn(t))) {
           if (limits === undefined) return "need-plan" as const;
@@ -460,9 +462,9 @@ export async function forgetTrackedCustomers(tenant: string, ids: string[], by: 
   if (!databaseEnabled()) return ids.map((customer) => ({ customer, result: "not_tracked" as const }));
   return tx(async (t) => {
     await lockAccount(t, tenant);
-    // A request let in before a delete never acts on the account given that name since (Codex s1b d6 #4).
-    const deleted = await deletedAtOn(t, tenant);
-    if (deleted && Date.parse(deleted) >= authorizedAt) throw new AccountGone();
+    // authorizedAt is not compared with the delete's database time (a skew
+    // would refuse the next account's own admin: §8i d9).
+    void authorizedAt;
     const out: { customer: string; result: "forgotten" | "not_tracked" }[] = [];
     for (const id of ids) {
       const r = await t.execute(sql`UPDATE tracked_customers SET forgotten_at = now(), forgotten_by = ${by} WHERE tenant = ${tenant} AND customer = ${id} AND forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} RETURNING customer`);

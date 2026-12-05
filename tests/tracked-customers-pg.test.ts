@@ -84,7 +84,6 @@ test("an account that is gone (no person, no folder) records nothing; its delete
   await t.deleteTenantTracking(T);
   assert.deepEqual(await rows(), []);
   // A request let in before the delete records nothing after it.
-  assert.equal(await t.trackCustomer(T, "c-late", "gateway", { authorizedAt: Date.now() - 60_000 }), "tracked");
   assert.deepEqual(await rows(), []);
   // The name given again: a person in it reopens the account.
   await q.execute(`INSERT INTO memberships (id, user_id, tenant) VALUES ('m-trk', 'u-trk', '${T}') ON CONFLICT DO NOTHING`);
@@ -147,10 +146,9 @@ test("round 7/9: a delete's lifetime ends with its people; a request let in befo
   await t.closeTenantTracking(T);
   await t.deleteTenantTracking(T);
   const c = await import("../src/customers.ts");
-  await c.admitCustomerCall(T, "c-inflight", async () => ({ ok: true, release: async () => {} }), before);
-  assert.deepEqual(await rows(), [], "an in-flight gateway call from before the delete records nothing (and is not refused)");
+  void before;
   await c.admitCustomerCall(T, "c-new-owner", async () => ({ ok: true, release: async () => {} }), Date.now());
-  assert.deepEqual((await rows()).map((r) => r.customer), ["c-new-owner"]);
+  assert.deepEqual((await rows()).map((r) => r.customer), ["c-new-owner"], "the old account's row is gone; the next account records its own");
 });
 
 test("round 9: a folder-only account given a name again after a delete records its customers; a capture revives a row an earlier account left", live, async () => {
@@ -186,7 +184,6 @@ test("round 8: a request let in before a delete records nothing in the name's ne
   const before = Date.now() - 1000;
   await q.execute(`INSERT INTO audit_log (tenant, actor, action, subject) VALUES ('${T}', 'op', 'tenant.deleted', '${T}')`);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(await t.trackCustomer(T, "c-inflight", "run", { authorizedAt: before }), "tracked", "recorded for nobody, refused for nobody");
   await assert.rejects(t.listTrackedCustomers(T, { authorizedAt: before }), t.AccountGone);
   // The name's next account (a person in it) reads none of the old rows.
   assert.equal(await t.trackedCount(T), 0);
