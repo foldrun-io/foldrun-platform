@@ -129,7 +129,8 @@ async function loadSubscribed(): Promise<void> {
  * Does this account run on its Claude subscription (16 Nov 2026, owner: "they
  * can use claude tokens using their subscription")? An account holding a
  * live Claude Code plan runs its routines and sessions on Claude, counted in
- * the plan's monthly and weekly windows like its Claude Code calls — unless it
+ * the plan's monthly limit like its Claude Code calls (no weekly limit since
+ * 6 Dec 2026, FOL-752) — unless it
  * brought a key of its own or chose foldrun's models for a provider (both
  * stand), or it is one the operator runs on the platform's own credential.
  * Only where the platform keeps a pool of Claude logins (loadSubscribed).
