@@ -58,12 +58,27 @@ test("a line keeps the instant its writer gave it, even one before the last line
   assert.deepEqual(book.map((e) => [e.key, e.t]), [["lo:2", early], ["lo:1", now]]);
 });
 
+/** Put a fake drawLines on the billing the ledger actually calls: billing(),
+ *  the hosted one when foldrun-admin is laid over, else freeBilling. Faking
+ *  freeBilling alone was never called in the hosted build, so both tests
+ *  below failed there (6 Dec 2026). Gives back what restores it. */
+function fakeDraw(B: typeof import("../src/billing.ts"), fn: NonNullable<ReturnType<typeof B.billing>["drawLines"]>): () => void {
+  const b = B.billing() as { drawLines?: typeof fn };
+  const had = Object.prototype.hasOwnProperty.call(b, "drawLines");
+  const before = b.drawLines;
+  b.drawLines = fn;
+  return () => {
+    if (had) b.drawLines = before;
+    else delete b.drawLines;
+  };
+}
+
 test("the edition's draw is stored on the line, from the last line's pots", opts, async () => {
   const L = await import("../src/ledger.ts");
   const B = await import("../src/billing.ts");
   const tenant = `ld${Date.now()}`;
   const tails: (Record<string, unknown> | null)[] = [];
-  B.freeBilling.drawLines = async (_t, lines, tail) => {
+  const restore = fakeDraw(B, async (_t, lines, tail) => {
     tails.push(tail.pots);
     let bought = Number((tail.pots as { bought?: number } | null)?.bought ?? 0);
     for (const e of lines) {
@@ -71,7 +86,7 @@ test("the edition's draw is stored on the line, from the last line's pots", opts
       e.draw = { plan: 0, bought: e.usd < 0 ? -e.usd : 0 };
       e.pots = { bought };
     }
-  };
+  });
   try {
     assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 10, key: "ld:1" }));
     assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "run", usd: -3, key: "ld:2" }));
@@ -80,7 +95,7 @@ test("the edition's draw is stored on the line, from the last line's pots", opts
     assert.deepEqual(book[1].draw, { plan: 0, bought: 3 });
     assert.deepEqual(book[1].pots, { bought: 7 });
   } finally {
-    delete B.freeBilling.drawLines;
+    restore();
   }
 });
 
@@ -90,10 +105,10 @@ test("a snapshot behind a line imported later is not trusted", opts, async () =>
   const B = await import("../src/billing.ts");
   const tenant = `ls${Date.now()}`;
   const tails: (Record<string, unknown> | null)[] = [];
-  B.freeBilling.drawLines = async (_t, lines, tail) => {
+  const restore = fakeDraw(B, async (_t, lines, tail) => {
     tails.push(tail.pots);
     for (const e of lines) e.pots = { n: 1 };
-  };
+  });
   try {
     assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:1" }));
     // The boot backfill inserts an old line as written: it sorts first but
@@ -104,7 +119,7 @@ test("a snapshot behind a line imported later is not trusted", opts, async () =>
     assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:3" }));
     assert.deepEqual(tails[2], { n: 1 }, "then the snapshot is the newest again");
   } finally {
-    delete B.freeBilling.drawLines;
+    restore();
   }
 });
 
