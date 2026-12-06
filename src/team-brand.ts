@@ -151,7 +151,12 @@ export function cloudagentPublicUrl(): string | null {
  *  foldrun team's: null, so core sends what it always did. Throws when the
  *  team's brand cannot be read (core then sends nothing). */
 export async function teamMailFace(tenant: string): Promise<MailFace | null> {
-  const brand = await teamBrand(tenant);
+  return mailFaceOf(await teamBrand(tenant));
+}
+
+/** The mail face of a brand already read: a caller that wrote its mail for
+ *  the team's brand hands this to sendMail, so it is not read twice. */
+export function mailFaceOf(brand: Brand): MailFace | null {
   if (brand === "foldrun") return null;
   return { origin: cloudagentPublicUrl(), cli: brandFacts(brand).cli, sender: (m) => brandedMail(m, brand) ?? m };
 }

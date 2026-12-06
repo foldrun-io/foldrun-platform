@@ -46,7 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
-import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, BRAND_NAMES, type Brand } from "./team-brand.ts";
+import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -598,7 +598,7 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
   const subId = subOfKey(workspace);
   const sub = subId ? await getSubscription(tenant, subId) : null;
   const m = switchedOffMail({ brand, workspace, subId, description: sub?.description ?? null, origin: originOf(sub?.url ?? ""), shown: subId ? "" : webhookTarget(tenant, workspace).shown, reason: String(e.disabledReason), base });
-  await sendMail({ tenant, mail, to, category: "account", ...(subId ? {} : { workspace }), subject: m.subject, text: m.text });
+  await sendMail({ tenant, mail, face: mailFaceOf(brand), to, category: "account", ...(subId ? {} : { workspace }), subject: m.subject, text: m.text });
 }
 
 /** The mail that says a webhook was switched off, in the team's brand's

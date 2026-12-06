@@ -198,7 +198,10 @@ const SECRET_SHAPES: [RegExp, string][] = [
 ];
 
 /** What is wrong with these proposals as files in this workspace. */
-export function checkProposals(tenant: string, workspace: string, files: { path: string; content: string }[]): DraftIssue[] {
+export function checkProposals(tenant: string, workspace: string, files: { path: string; content: string }[], brand: Brand = "foldrun"): DraftIssue[] {
+  // The product's name and CLI word in this check's own sentences (the page's brand); values from files go in as they are.
+  const product = brand === "foldrun" ? "foldrun" : brandFacts(brand).name;
+  const cli = brandFacts(brand).cli;
   const dir = workspaceDir(tenant, workspace);
   const issues: DraftIssue[] = [];
   const add = (where: string, message: string, level: DraftIssue["level"] = "error") => {
@@ -215,7 +218,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     }
     if (f.content.length > ASSISTANT_LIMITS.fileChars) add(f.path, `${f.content.length} characters — one file is at most ${ASSISTANT_LIMITS.fileChars}`);
     for (const [re, what] of SECRET_SHAPES) {
-      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets, or foldrun secrets set)`);
+      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets, or ${cli} secrets set)`);
     }
     if (!f.path.endsWith(".md") || kind === "skill-file") continue;
 
@@ -234,7 +237,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     // not read — a model's invention, which would sit there doing nothing.
     if (known.size) {
       for (const key of Object.keys(front)) {
-        if (!known.has(key)) add(f.path, `\`${key}:\` appears nowhere in the foldrun docs — foldrun does not read it. Use a documented field or leave it out`);
+        if (!known.has(key)) add(f.path, `\`${key}:\` appears nowhere in the ${product} docs — ${product} does not read it. Use a documented field or leave it out`);
       }
     }
     const folder = f.path.split("/")[1];
@@ -253,7 +256,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     if (kind === "tool") {
       const fallback = path.basename(f.path) === "tool.md" ? folder : path.basename(f.path, ".md");
       const def = parseToolDef(front, fallback, body);
-      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script, MCP, GraphQL and WebSocket shapes");
+      if (!def) add(f.path, `${product} cannot read this as a tool — see the tools doc for the HTTP, script, MCP, GraphQL and WebSocket shapes`);
       if (typeof front.run === "string") {
         const program = path.posix.join(path.posix.dirname(f.path), front.run);
         if (path.basename(f.path) !== "tool.md") add(f.path, "a tool with run: is a folder: write it as tools/<name>/tool.md with the program beside it");
@@ -355,6 +358,13 @@ export function brandText(text: string, brand: Brand): string {
     .replace(word(" code"), f.coder)
     .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|eval|login|init|invoke|hook|agent|flow|keys|team)\\b)", "g"), f.cli)
     .replace(word(""), f.name);
+}
+
+/** A docs heading as a CloudAgent page shows it (display only; the lookup
+ *  keeps the heading as written): its words branded, a foldrun host dropped. */
+export function brandHeading(heading: string, brand: Brand): string {
+  if (brand === "foldrun") return heading;
+  return brandText(heading, brand).replace(/\s*\(\s*foldrun\.(?:io|ir|dev)\s*\)|\s*\bfoldrun\.(?:io|ir|dev)\b/g, "").trim();
 }
 
 export function assistantSystem(workspace: string, brand: Brand = "foldrun"): string {
@@ -499,7 +509,7 @@ function assistantTools(
         section: { max: 200, optional: true, description: "A heading on that page" },
       },
       run: ({ doc, section }) => {
-        status(`Reading ${String(doc)}${section ? ` › ${brandText(String(section), brand)}` : ""}`);
+        status(`Reading ${String(doc)}${section ? ` › ${brandHeading(String(section), brand)}` : ""}`);
         const r = readDoc(String(doc), typeof section === "string" ? section : undefined, ASSISTANT_LIMITS.docRead);
         if (!r.ok) return r.error;
         cite(String(doc).replace(/\.md$/, ""), typeof section === "string" && section ? section : String(doc), r.url);
@@ -827,12 +837,12 @@ export async function askAssistant(
     if (before === content) continue;
     files.push({ path: p, content, before, sha256: before === null ? null : sha256(before) });
   }
-  const issues = checkProposals(tenant, workspace, files).map((i) => ({ ...i, message: brandText(i.message, brand) }));
+  const issues = checkProposals(tenant, workspace, files, brand);
   const result: AssistantResult = {
     reply: out.text.trim(),
     files,
     issues,
-    sources: [...sources.values()].slice(0, 12).map((x) => ({ ...x, section: brandText(x.section, brand) })),
+    sources: [...sources.values()].slice(0, 12).map((x) => ({ ...x, section: brandHeading(x.section, brand) })),
     supply: out.supply,
     workspace: newWorkspace.current,
     usage: out.usage ?? null,

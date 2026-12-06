@@ -124,3 +124,21 @@ test("the assistant: the page's brand wins; names and doc headings put in as the
   assert.equal(brandText("In `foldrun code`, on this computer", "cloudagent"), "In `koder`, on this computer");
   assert.equal(brandText("what foldrun reads.", "cloudagent"), "what CloudAgent reads.");
 });
+
+test("cited headings on CloudAgent drop foldrun's hosts; the check's own sentences are branded, file values kept (Codex r3)", async () => {
+  const { brandHeading, checkProposals } = await import("../src/assistant/engine.ts");
+  assert.equal(brandHeading("Paying in Toman (foldrun.ir)", "cloudagent"), "Paying in Toman");
+  assert.equal(brandHeading("Paying in Toman (foldrun.ir)", "foldrun"), "Paying in Toman (foldrun.ir)");
+  const issues = checkProposals("catest", "desk", [{ path: "agents/foldrun/agent.md", content: "---\nname: foldrun\nfoldrun_only_key: 1\n---\nkey sk-ant-api03-" + "a".repeat(90) + "\n" }], "cloudagent");
+  const text = issues.map((i) => `${i.where} ${i.message}`).join("\n");
+  assert.match(text, /agents\/foldrun\/agent\.md/, "the file's own path as it is");
+  assert.match(text, /koder secrets set/);
+  assert.doesNotMatch(text.replace(/agents\/foldrun\/agent\.md/g, "").replace(/foldrun_only_key/g, ""), /\bfoldrun secrets|the foldrun docs|foldrun does not/);
+});
+
+test("the switched-off webhook mail's face is the brand already read (Codex r3)", () => {
+  assert.equal(tb.mailFaceOf("foldrun"), null);
+  const f = tb.mailFaceOf("cloudagent");
+  assert.equal(f?.cli, "koder");
+  assert.equal(f?.origin, "https://dash.cloudagent.example");
+});
