@@ -258,7 +258,9 @@ export async function ensureBrowseJobPod(o: { token: string; tenant: string; job
   const until = Math.min(lifeUntil, o.untilMs ?? lifeUntil);
   const left = () => Math.max(1, Math.floor((until - Date.now()) / 1000));
   const life = () => Math.max(1, Math.floor((lifeUntil - Date.now()) / 1000));
-  const kc = (args: string[], input?: string) => kcRaw([`--request-timeout=${left()}s`, ...args], input);
+  // The process too is bounded (FOL-720): killed when the job is cancelled or
+  // the start deadline passes, whatever number of API requests it was making.
+  const kc = (args: string[], input?: string) => kcRaw([`--request-timeout=${left()}s`, ...args], input, { ...(o.signal ? { signal: o.signal } : {}), timeoutMs: Math.max(1, until - Date.now()) + 1000 });
   const seg = accountSegment(o.tenant);
   if (!seg || !browserImage()) return { error: "no account label or runner image", reason: "no_image_or_label" };
   const cm = programConfigMap() as { metadata: { name: string } };
@@ -274,6 +276,9 @@ export async function ensureBrowseJobPod(o: { token: string; tenant: string; job
   // activeDeadlineSeconds is a whole number (Codex): what is left, floored.
   const pod = browsePodManifest({ token: o.token, seg, job: o.job, configMap: cm.metadata.name, deadlineSec: life(), ...(o.callMs ? { callMs: o.callMs } : {}) });
   const applied = await kc(["apply", "-f", "-"], [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n"));
+  // An apply killed part-way (status null: cancelled, or past the deadline)
+  // may have made the pod: it goes, in the background, as for a late one.
+  if (applied.status === null) void deleteBrowseJobPod(name);
   if (applied.status !== 0) return { reason: "create_failed", error: `could not create ${name}: ${(applied.err || applied.out).trim().split("\n").pop()}` };
   if (o.signal?.aborted || Date.now() >= until) {
     void deleteBrowseJobPod(name);
