@@ -103,7 +103,7 @@ test("the dashboard assistant on a CloudAgent team calls itself CloudAgent and i
 test("an environment address is held to the console's check: no query, space or shell character (Codex)", () => {
   const was = process.env.FOLDRUN_CLOUDAGENT_SITE_URL;
   try {
-    for (const bad of ["https://cloudagent.example/?x=1", "https://cloudagent.example/a b", "https://cloudagent.example/$(id)", "https://cloudagent.example/#f", "http://cloudagent.example"]) {
+    for (const bad of ["https://cloudagent.example/?x=1", "https://cloudagent.example/a b", "https://cloudagent.example/$(id)", "https://cloudagent.example/#f", "http://cloudagent.example", "https://api.123"]) {
       process.env.FOLDRUN_CLOUDAGENT_SITE_URL = bad;
       assert.equal(tb.brandFacts("cloudagent").site, null, bad);
       assert.doesNotMatch(tb.brandFacts("cloudagent").install, /cloudagent\.example/, bad);
@@ -123,6 +123,8 @@ test("the assistant: the page's brand wins; names and doc headings put in as the
   assert.equal(brandText("run: foldrun-helper.ts is missing; see foldrun.io and @foldrun/core", "cloudagent"), "run: foldrun-helper.ts is missing; see foldrun.io and @foldrun/core");
   assert.equal(brandText("In `foldrun code`, on this computer", "cloudagent"), "In `koder`, on this computer");
   assert.equal(brandText("what foldrun reads.", "cloudagent"), "what CloudAgent reads.");
+  assert.equal(brandText("no active foldrun subscription (or `foldrun billing plan pro`)", "cloudagent"), "no active CloudAgent subscription (or `koder billing plan pro`)");
+  assert.equal(brandText("foldrun notify test", "cloudagent"), "koder notify test");
 });
 
 test("cited headings on CloudAgent drop foldrun's hosts; the check's own sentences are branded, file values kept (Codex r3)", async () => {

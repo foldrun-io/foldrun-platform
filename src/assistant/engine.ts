@@ -358,7 +358,7 @@ export function brandText(text: string, brand: Brand): string {
   const word = (after: string) => new RegExp(`(?<![\\w./@-])foldrun${after}(?![\\w/-])(?!\\.[a-z])`, "g");
   return text
     .replace(word(" code"), f.coder)
-    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|eval|login|init|invoke|hook|agent|flow|keys|team)\\b)", "g"), f.cli)
+    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|runs|eval|login|init|invoke|hook|agent|flow|keys|team|billing|notify|notifications|webhooks|api|mcp|sessions|gateway|doctor|me|usage|schedule|issues|approve|reject|answer|account|audit|storage|library|export|import|report)\\b)", "g"), f.cli)
     .replace(word(""), f.name);
 }
 
@@ -496,7 +496,7 @@ function assistantTools(
       description: "Search foldrun's docs. Returns the best-matching sections with their text. Use the words foldrun uses (`when:`, `each:`, `transport: script`, `SKILL.md`).",
       args: { query: { max: 300, description: "What to look for" } },
       run: ({ query: q }) => {
-        status(`Searching the docs: ${brandText(String(q).slice(0, 60), brand)}`);
+        status(`Searching the docs: ${brandHeading(String(q).slice(0, 60), brand)}`);
         const hits = searchDocs(String(q));
         if (!hits.length) return "Nothing in the docs matches. Try other words, or read_doc a page from the outline.";
         for (const h of hits) cite(h.doc, h.section, h.url);
@@ -784,12 +784,18 @@ export async function askAssistant(
   // The platform pays on its own credential, so the balance is asked first,
   // as a run's start asks. A provider of the account's own is its own bill.
   // A subscription first (23 Nov 2026): a balance alone does not pay.
+  const brand: Brand = req.brand ?? (await teamBrand(tenant));
   if (paidByPlatform(tenant, workspace)) {
-    await requireSubscription(tenant);
-    await billing().assertFunds(tenant);
+    try {
+      await requireSubscription(tenant);
+      await billing().assertFunds(tenant);
+    } catch (err) {
+      // The refusal a person reads, in the page's words (status and code kept).
+      if (err instanceof Error && brand !== "foldrun") err.message = brandText(err.message, brand);
+      throw err;
+    }
   }
 
-  const brand: Brand = req.brand ?? (await teamBrand(tenant));
   const proposals = new Map((req.files ?? []).map((f) => [f.path, f.content]));
   const sources = new Map<string, AssistantSource>();
   const newWorkspace: { current: ProposedWorkspace | null } = { current: null };

@@ -70,7 +70,13 @@ const FOLDRUN_INSTALL = "npm i -g foldrun";
 // address goes into a copied shell command (the install line) and links.
 const setting = (env: string): string | null => {
   const v = platform.setting(env)?.trim().replace(/\/+$/, "");
-  return v && BRAND_URL.test(v) ? v : null;
+  if (!v || !BRAND_URL.test(v)) return null;
+  try {
+    new URL(v); // what the regex lets by and the parser cannot use (https://api.123)
+    return v;
+  } catch {
+    return null;
+  }
 };
 
 export function brandFacts(brand: Brand): BrandFacts {
