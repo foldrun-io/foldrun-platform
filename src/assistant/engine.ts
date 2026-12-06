@@ -622,7 +622,7 @@ const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, wor
       system,
       prompt,
       tools,
-      model: resolveModel("default"),
+      model: resolveModel(),
       env: e,
       maxTurns: ASSISTANT_LIMITS.turns,
       maxBudgetUsd: ASSISTANT_LIMITS.budgetUsd,
