@@ -61,7 +61,7 @@ import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
-import { brandOfHost } from "./brand-words.ts";
+import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
 import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
@@ -234,7 +234,7 @@ function refusalId(): string {
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
-function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>): void {
+function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
   const who = callers.get(res);
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
@@ -242,7 +242,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res)), ...(fields ?? {}) }, request_id: requestId });
+  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -1104,7 +1104,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   } catch {
     return fail(res, 400, 'the body is JSON: {"input": {"library": "next.js", "topic": "…", "tokens": 5000}}', {}, "invalid_tool_input");
   }
-  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a docs request: it takes input and options`, {}, "invalid_tool_input");
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a docs request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   const options = body.options === undefined ? {} : body.options;
   if (!options || typeof options !== "object" || Array.isArray(options) || Object.keys(options).length) return fail(res, 400, "options is an empty object: a docs read has none yet", {}, "invalid_tool_input");
   const checked = checkDocsInput(body.input);
@@ -1304,7 +1304,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   } catch {
     return fail(res, 400, 'the body is JSON: {"input": {"command": "python3 -c \'print(2+2)\'"}, "options": {"size": "small", "timeout_s": 60}}', {}, "invalid_tool_input");
   }
-  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input");
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   const checked = checkCodeInput(body.input, body.options);
   if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
   const rawIdem = req.headers["idempotency-key"];
@@ -2313,12 +2313,14 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>) => {
     const cap = new CaptureResponse();
+    // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
+    answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
     rounds.add(cap);
     cap.on("close", () => rounds.delete(cap));
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
-      cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "this step of the turn failed on foldrun's side" } }));
+      cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
     const head = await cap.head;
     // The latest round's payer pays for the tool calls it asked for.
@@ -3678,7 +3680,8 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
     const extra: Record<string, string> = { [UNSENT]: "1" };
     const ra = upstream.headers.get("retry-after");
     if (ra) extra["retry-after"] = ra;
-    return fail(res, upstream.status, message, extra);
+    // The provider's words, as it said them (never rebranded).
+    return fail(res, upstream.status, message, extra, undefined, undefined, undefined, { verbatim: true });
   }
   let complete = false;
   let beat: ReturnType<typeof sseKeepAlive> | null = null;

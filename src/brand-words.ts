@@ -44,7 +44,7 @@ export function sayInBrand(text: string, brand: Brand): string {
       // foldrun's docs: CloudAgent's at the same page, else no address of foldrun's.
       .replace(/https:\/\/docs\.foldrun\.io(\/[^\s)`'"]*)?/g, (_url, rest: string | undefined) => (f.docs ? `${f.docs}${rest && rest !== "/" ? rest : ""}` : "the docs"))
       // The installer: CloudAgent's own (its site), never npm's foldrun package.
-      .replace(/npm i(?:nstall)? -g foldrun(?:@[\w.-]+)?/g, /foldrun/i.test(f.install) ? `the latest ${f.cli}` : f.install)
+      .replace(/npm i(?:nstall)? -g foldrun(?:@[\w.-]+)?/g, f.site ? f.install : `the latest ${f.cli}`)
       // The coding agent, then a command: in backticks or a parenthesis, or a known verb.
       .replace(new RegExp(`${BEFORE}foldrun code${AFTER}`, "g"), f.coder)
       .replace(new RegExp(String.raw`(?<=[\x60(])foldrun(?= [a-z])`, "g"), f.cli)

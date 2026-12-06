@@ -102,8 +102,11 @@ export function brandedError(e: FoldrunError | null, brand: Brand): FoldrunError
 }
 
 /** Anthropic's `error` object for a refusal, with the catalog's fields, in
- *  the brand of the host it is answered on (foldrun unless told). */
-export function catalogError(type: string, message: string, code: string | undefined, status: number, brand: Brand = "foldrun"): Record<string, unknown> {
+ *  the brand of the host it is answered on (foldrun unless told).
+ *  `verbatim`: the message is not the platform's own words (a provider's
+ *  refusal relayed, or one that quotes the caller's input), so it is kept
+ *  as it came; only the catalog's fix in front of it is the brand's. */
+export function catalogError(type: string, message: string, code: string | undefined, status: number, brand: Brand = "foldrun", opts: { verbatim?: boolean } = {}): Record<string, unknown> {
   const e = brandedError(foldrunError(code, status), brand);
-  return { type, message: sayInBrand(actionFirst(message, e), brand), ...(code ? { code } : {}), ...(e ? { foldrun: e } : {}) };
+  return { type, message: actionFirst(opts.verbatim ? message : sayInBrand(message, brand), e), ...(code ? { code } : {}), ...(e ? { foldrun: e } : {}) };
 }

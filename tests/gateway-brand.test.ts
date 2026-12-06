@@ -57,6 +57,14 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update koder (curl -fsSL https://cloudagent.example/install.sh | bash)");
   assert.equal(ca("read them at https://docs.foldrun.io/api#errors"), "read them at https://docs.cloudagent.example/api#errors");
   assert.equal(ca("read them at https://docs.foldrun.io"), "read them at https://docs.cloudagent.example");
+  // A CloudAgent site whose own address holds the word still gives its installer (Codex r1).
+  const site = process.env.FOLDRUN_CLOUDAGENT_SITE_URL;
+  process.env.FOLDRUN_CLOUDAGENT_SITE_URL = "https://dash-ir.foldrun.dev";
+  try {
+    assert.equal(ca("update foldrun (npm i -g foldrun@latest)"), "update koder (curl -fsSL https://dash-ir.foldrun.dev/install.sh | bash)");
+  } finally {
+    process.env.FOLDRUN_CLOUDAGENT_SITE_URL = site;
+  }
   for (const kept of ["send x-foldrun-customer", "the foldrun_review tool", "set FOLDRUN_TOKEN", "foldrun-ignore", "see https://dash.example/foldrun/x", "a@foldrun.io"]) assert.equal(ca(kept), kept, kept);
   assert.equal(words.sayInBrand("foldrun's Claude models", "foldrun"), "foldrun's Claude models");
 });
@@ -71,6 +79,14 @@ test("catalogError on CloudAgent: the fix, the command and the docs are CloudAge
     const b = JSON.stringify(cat.catalogError("api_error", "x", code, 400, "cloudagent")).replace(/"foldrun":/g, "");
     assert.doesNotMatch(b, SAYS_FOLDRUN, code);
   }
+});
+
+test("a message the platform did not write keeps its words: the fix in front is CloudAgent's (Codex r1)", () => {
+  const e = cat.catalogError("invalid_request_error", "foldrun is not a field of a docs request", "invalid_tool_input", 400, "cloudagent", { verbatim: true });
+  assert.match(e.message as string, /(^|: )foldrun is not a field of a docs request$/);
+  const relayed = cat.catalogError("api_error", "upstream says foldrun", undefined, 502, "cloudagent", { verbatim: true });
+  assert.equal(relayed.message, "upstream says foldrun");
+  assert.equal(cat.catalogError("api_error", "upstream says foldrun", undefined, 502, "cloudagent").message, "upstream says CloudAgent");
 });
 
 test("CloudAgent's docs unset: the docs link is left out, never foldrun's", () => {
