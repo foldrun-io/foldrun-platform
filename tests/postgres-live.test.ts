@@ -41,10 +41,23 @@ test("the baseline migrates a fresh database once, and again is a no-op", opts, 
   // Under the migrator's own advisory lock (db.ts migrate): a migrate() that
   // another file starts at that moment waits for the drop to finish instead of
   // finding schema_migrations gone between its CREATE and its SELECT.
-  await orm()!.execute(`DO $$ DECLARE t text; BEGIN
+  // Functions and sequences too (6 Dec 2026): dropping only the tables left
+  // hosted/0017's trigger function behind, so the next migrate() failed
+  // "function console_machine_keys_revoke_for_operator already exists" in
+  // every live-DB file that ran after this one (~200 failures in a full
+  // hosted run with a database). An extension's own functions are kept.
+  await orm()!.execute(`DO $$ DECLARE t text; f regprocedure; BEGIN
     PERFORM pg_advisory_xact_lock(727314159);
     FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() LOOP
       EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', t);
+    END LOOP;
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+      WHERE p.pronamespace = current_schema()::regnamespace
+        AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
+      EXECUTE format('DROP FUNCTION IF EXISTS %s CASCADE', f);
+    END LOOP;
+    FOR t IN SELECT sequencename FROM pg_sequences WHERE schemaname = current_schema() LOOP
+      EXECUTE format('DROP SEQUENCE IF EXISTS %I CASCADE', t);
     END LOOP; END $$`);
   const applied = await migrate();
   assert.equal(applied[0], "0000_baseline");
