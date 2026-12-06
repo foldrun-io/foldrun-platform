@@ -479,7 +479,7 @@ function assistantTools(
     if (!sources.has(url)) sources.set(url, { doc, section, url });
   };
   const verdict = (p: string) => {
-    const mine = checkProposals(tenant, workspace, [...proposals].map(([path, content]) => ({ path, content })));
+    const mine = checkProposals(tenant, workspace, [...proposals].map(([path, content]) => ({ path, content })), brand);
     const own = mine.filter((i) => i.where === p || i.where.startsWith(`${p}:`));
     const elsewhere = mine.filter((i) => i.level === "error" && !own.includes(i));
     if (!own.length && !elsewhere.length) return `${p}: proposed. The check passes.`;
@@ -496,7 +496,7 @@ function assistantTools(
       description: "Search foldrun's docs. Returns the best-matching sections with their text. Use the words foldrun uses (`when:`, `each:`, `transport: script`, `SKILL.md`).",
       args: { query: { max: 300, description: "What to look for" } },
       run: ({ query: q }) => {
-        status(`Searching the docs: ${brandHeading(String(q).slice(0, 60), brand)}`);
+        status(`Searching the docs: ${brandHeading(String(q).slice(0, 60), brand).replace(/\bFOLDRUN_/g, brand === "foldrun" ? "FOLDRUN_" : `${brandFacts(brand).env}_`)}`);
         const hits = searchDocs(String(q));
         if (!hits.length) return "Nothing in the docs matches. Try other words, or read_doc a page from the outline.";
         for (const h of hits) cite(h.doc, h.section, h.url);
