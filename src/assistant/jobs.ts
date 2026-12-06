@@ -557,7 +557,7 @@ let loop: { stop: () => Promise<void> } | null = null;
  * whether a database call answered; only then is recovery said.
  */
 export function backoffTick(
-  body: () => Promise<boolean>,
+  body: (abandoned: () => boolean) => Promise<boolean>,
   o: {
     deadlineMs?: number;
     skip?: () => boolean;
@@ -565,21 +565,33 @@ export function backoffTick(
     recovered: (tries: number) => void;
     reset: (tries: number) => void;
   },
-): () => Promise<void> {
+): { tick: () => Promise<void>; settled: () => Promise<void> } {
   const deadlineMs = o.deadlineMs ?? 60_000;
   let fails = 0;
   let waitUntil = 0;
   let ticking = false;
-  return async () => {
+  // Bodies still running, given up or not: a stop waits for them (up to the
+  // deadline), so a claim that answers late is not started after the stop.
+  const running = new Set<Promise<unknown>>();
+  const tick = async () => {
     if (o.skip?.() || ticking || Date.now() < waitUntil) return;
     ticking = true;
     let timer: NodeJS.Timeout | undefined;
+    let given = false;
     try {
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("tick timed out"), { opsReason: "tick_timeout" })), deadlineMs);
+        timer = setTimeout(() => {
+          given = true;
+          const e = Object.assign(new Error("tick timed out"), { opsReason: "tick_timeout" });
+          e.name = "TimeoutError"; // errorClass "timeout"
+          reject(e);
+        }, deadlineMs);
         timer.unref?.();
       });
-      const answered = await Promise.race([body(), deadline]);
+      const run = body(() => given);
+      const tracked = run.catch(() => undefined).finally(() => running.delete(tracked));
+      running.add(tracked);
+      const answered = await Promise.race([run, deadline]);
       if (answered && fails) {
         o.recovered(fails);
         fails = 0;
@@ -595,6 +607,13 @@ export function backoffTick(
       ticking = false;
     }
   };
+  const settled = async () => {
+    if (!running.size) return;
+    let t: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled([...running]), new Promise<void>((res) => (t = setTimeout(res, deadlineMs)))]);
+    clearTimeout(t);
+  };
+  return { tick, settled };
 }
 
 /**
@@ -611,7 +630,7 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
-  const body = async (): Promise<boolean> => {
+  const body = async (abandoned: () => boolean): Promise<boolean> => {
     let answered = false;
     if (Date.now() - lastReap > 30_000) {
       const n = await reapStaleAssistantJobs();
@@ -624,16 +643,18 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
       lastSweep = Date.now();
       sweepAssistantEvents();
     }
-    while (!stopping && held.size < concurrency) {
+    while (!stopping && !abandoned() && held.size < concurrency) {
       const job = await claimAssistantJob();
       answered = true;
       if (!job) break;
+      // Claimed is claimed: it runs even if this tick was given up meanwhile
+      // (dropped, it would sit claimed until the reaper ended it as failed).
       const p = runAssistantJob(job).finally(() => held.delete(job.id));
       held.set(job.id, p);
     }
     return answered;
   };
-  const tick = backoffTick(body, {
+  const { tick, settled } = backoffTick(body, {
     deadlineMs: opts.tickDeadlineMs,
     skip: () => stopping,
     failed: (err, tries, ms) => opsError("assistant.worker_failed", err, { tries, ms, count: held.size, ...poolStats() }),
@@ -654,6 +675,7 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
     async stop() {
       stopping = true;
       clearInterval(timer);
+      await settled();
       await Promise.allSettled([...held.values()]);
       clearInterval(beat);
       loop = null;

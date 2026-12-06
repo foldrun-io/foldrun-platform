@@ -24,7 +24,7 @@ function recorder() {
 test("a tick that hangs is given up at its deadline, counted as a failure, and the loop goes on", async () => {
   const r = recorder();
   let calls = 0;
-  const tick = backoffTick(() => {
+  const { tick } = backoffTick(() => {
     calls += 1;
     return new Promise<boolean>(() => undefined); // a query that never answers
   }, { ...r.o, deadlineMs: 20 });
@@ -37,7 +37,7 @@ test("one tick at a time: a tick while one runs does nothing", async () => {
   const r = recorder();
   let calls = 0;
   let release!: (v: boolean) => void;
-  const tick = backoffTick(() => {
+  const { tick } = backoffTick(() => {
     calls += 1;
     return new Promise<boolean>((res) => (release = res));
   }, r.o);
@@ -52,7 +52,7 @@ test("failures in a row wait longer each time, and every 5th resets the pool", a
   const r = recorder();
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   let calls = 0;
-  const tick = backoffTick(async () => {
+  const { tick } = backoffTick(async () => {
     calls += 1;
     throw new Error("connection refused");
   }, r.o);
@@ -69,7 +69,7 @@ test("recovery is said only after a database call answered, not on a tick that a
   const r = recorder();
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   const answers: (boolean | Error)[] = [new Error("down"), false, true];
-  const tick = backoffTick(async () => {
+  const { tick } = backoffTick(async () => {
     const a = answers.shift()!;
     if (a instanceof Error) throw a;
     return a;
@@ -85,10 +85,43 @@ test("recovery is said only after a database call answered, not on a tick that a
 test("skip() stops a tick before it runs", async () => {
   const r = recorder();
   let calls = 0;
-  const tick = backoffTick(async () => {
+  const { tick } = backoffTick(async () => {
     calls += 1;
     return true;
   }, { ...r.o, skip: () => true });
   await tick();
   assert.equal(calls, 0);
+});
+
+test("a tick given up is told so, and its timeout is class timeout", async () => {
+  const { errorFields } = await import("../../foldrun-core/src/ops-log.ts");
+  let seen: unknown;
+  let abandonedSeen = false;
+  let release!: () => void;
+  const { tick } = backoffTick(async (abandoned) => {
+    await new Promise<void>((res) => (release = res));
+    abandonedSeen = abandoned();
+    return true;
+  }, { failed: (err) => (seen = err), recovered: () => undefined, reset: () => undefined, deadlineMs: 20 });
+  await tick();
+  release();
+  await new Promise((res) => setImmediate(res));
+  assert.equal(abandonedSeen, true, "the body learns it was given up, and claims no more");
+  assert.equal(errorFields(seen).errorClass, "timeout");
+});
+
+test("settled() waits for a body that is still running, up to the deadline", async () => {
+  let release!: () => void;
+  let done = false;
+  const { tick, settled } = backoffTick(async () => {
+    await new Promise<void>((res) => (release = res));
+    done = true;
+    return true;
+  }, { failed: () => undefined, recovered: () => undefined, reset: () => undefined, deadlineMs: 200 });
+  const t = tick();
+  const s = settled();
+  setTimeout(() => release(), 10);
+  await s;
+  assert.equal(done, true);
+  await t;
 });
