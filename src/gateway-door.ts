@@ -3243,6 +3243,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     res.end(listed);
     return;
   }
+  // The call's own row (6 Dec 2026): a client reads what it was charged, as the platform metered it, from
+  // GET /v1/account/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
+  if (metered) out["foldrun-call-id"] = metered.id;
   res.writeHead(upstream.status, out);
   // A pot account's streamed login reply with no output closes at nothing
   // (FOL-713 B3c): only when a pooled login served this final reply.
@@ -3691,10 +3694,11 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         throw err;
       }
       await saveExtras(tenant, t.extras);
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       res.end(JSON.stringify(msg));
     } else {
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      // The call's own id, as on a reply in Anthropic's format (6 Dec 2026).
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       beat = sseKeepAlive(res);
       const machine = t.wire === "responses" ? new ResponsesStreamTranslator(t.model) : new StreamTranslator(t.model, t.stops, t.extras);
       const decoder = new TextDecoder();

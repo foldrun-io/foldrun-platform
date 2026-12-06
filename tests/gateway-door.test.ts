@@ -325,6 +325,27 @@ test("Claude Code's call is metered, sent with the platform's key, and the calle
   });
 });
 
+test("a metered call answers with its own call id; the account reads its tokens, list price and charge by it, no other account does (6 Dec 2026)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url }) => {
+    const res = await call(url, { "x-api-key": "mda_good" });
+    assert.equal(res.status, 200);
+    await res.text();
+    const id = res.headers.get("foldrun-call-id");
+    assert.ok(id && /^mu_[0-9a-f]{16,}$/.test(id), `a call id: ${id}`);
+    const [row] = await usage.callCosts("acme", [id!, "not an id", id!], 1.2);
+    assert.ok(row, "found");
+    assert.equal(row.id, id);
+    assert.equal(row.status, "closed");
+    assert.deepEqual([row.tokens.input, row.tokens.output], [1000, 2000]);
+    assert.equal(row.listUsd, Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)), "the provider's list price for those tokens");
+    assert.ok(row.chargedUsd >= row.listUsd, "charged at the margin it was held at");
+    assert.deepEqual(await usage.callCosts("other-account", [id!]), [], "never another account's call");
+    assert.deepEqual(await usage.callCosts("acme", []), []);
+  });
+});
+
 test("a Bearer token works too, and the free routes pass unmetered", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
@@ -1421,6 +1442,7 @@ test("a Gemini model: Chat Completions with its usage asked for, translated back
   await withDoor({}, table, async ({ url, up }) => {
     const res = await call(url, { "x-api-key": "mda_gem" }, "gemini-x");
     assert.equal(res.status, 200);
+    assert.match(res.headers.get("foldrun-call-id") ?? "", /^mu_[0-9a-f]{16,}$/, "a translated reply carries its call id too");
     const text = await res.text();
     assert.match(text, /"text_delta","text":"pong"/);
     assert.match(text, /event: message_stop/);

@@ -818,6 +818,41 @@ export async function callsOfRun(tenant: string, runId: string): Promise<ModelUs
   return readFile().filter((x) => x.tenant === tenant && x.runId === runId);
 }
 
+/** One call as its caller is shown it (6 Dec 2026, owner: "platform shows the cost it needs to be pulled from
+ *  platform"): the tokens the provider reported, the provider's list price for them (`listUsd`) and what the
+ *  account is charged (`chargedUsd`, the list price × the margin it was held at). */
+export interface CallCost {
+  id: string;
+  provider: string;
+  model: string;
+  status: "open" | "closed" | "estimated";
+  tokens: UsageTokens;
+  listUsd: number;
+  chargedUsd: number;
+  createdAt: string;
+}
+
+/** The calls with these ids, of this account only; at most 100. `chargedUsd` is the list price at the margin the call
+ *  was held at: koder's price for it, before any charge an operator waived for the account. An id is a random token (mu_…) the gateway hands only to
+ *  the caller that made the call (the `foldrun-call-id` header), and a row of another account is never returned. */
+export async function callCosts(tenant: string, ids: readonly string[], margin = 1): Promise<CallCost[]> {
+  const want = [...new Set(ids.filter((x) => typeof x === "string" && /^[A-Za-z0-9_-]{6,64}$/.test(x)))].slice(0, 100);
+  if (!want.length) return [];
+  const rows = databaseEnabled()
+    ? (await ormRequired().select().from(modelUsage).where(and(eq(modelUsage.tenant, tenant), inArray(modelUsage.id, want)))).map(fromDb)
+    : readFile().filter((x) => x.tenant === tenant && want.includes(x.id));
+  return rows.map((x) => ({
+    id: x.id,
+    provider: x.provider,
+    model: x.model,
+    status: x.status,
+    tokens: x.tokens,
+    listUsd: round6(x.costUsd),
+    chargedUsd: round6(x.costUsd * (x.margin ?? margin)),
+    createdAt: x.createdAt,
+  }));
+}
+
 /** One finished call of a run, as much as its money needs (FOL-660). */
 export interface RunCallMoney {
   runId: string;
