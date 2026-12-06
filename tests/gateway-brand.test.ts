@@ -67,6 +67,10 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   }
   for (const kept of ["send x-foldrun-customer", "the foldrun_review tool", "set FOLDRUN_TOKEN", "foldrun-ignore", "see https://dash.example/foldrun/x", "a@foldrun.io"]) assert.equal(ca(kept), kept, kept);
   assert.equal(words.sayInBrand("foldrun's Claude models", "foldrun"), "foldrun's Claude models");
+  // Codex r2: docs_read's library name stays a value; prose with a comma still speaks the brand.
+  assert.equal(ca("each a name (foldrun, next.js) or a Context7 id"), "each a name (foldrun, next.js) or a Context7 id");
+  assert.equal(ca("on foldrun, use Claude Code"), "on CloudAgent, use Claude Code");
+  assert.equal(ca("foldrun's docs are not on this server: read them at https://docs.foldrun.io"), "CloudAgent's docs are not on this server: read them at https://docs.cloudagent.example");
 });
 
 test("catalogError on CloudAgent: the fix, the command and the docs are CloudAgent's; error.foldrun keeps its name", () => {
@@ -103,6 +107,7 @@ test("CloudAgent's docs unset: the docs link is left out, never foldrun's", () =
 test("the busy supply and the status line in CloudAgent's name on its host", () => {
   assert.doesNotMatch(words.sayInBrand(door.supplyBusy("12:00"), "cloudagent"), SAYS_FOLDRUN);
   assert.equal(door.usageLine({ metered: false, limits: [] } as never, "cloudagent"), "CloudAgent · included in your plan");
+  assert.equal(words.sayInBrand(door.CONNECTION_TEST_REPLY, "cloudagent"), "OK. On a CloudAgent plan, use Claude Code: the terminal, or the Code tab in Claude Desktop.");
   assert.equal(door.usageLine({ metered: false, limits: [] } as never), "foldrun · included in your plan");
   assert.equal(door.refusalLine(401, "API key revoked", "cloudagent"), "CloudAgent · key revoked");
   assert.equal(door.refusalLine(401, "send your foldrun gateway key as x-api-key"), "foldrun · no key set");

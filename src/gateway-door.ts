@@ -709,7 +709,8 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     return fail(res, 400, "the body is JSON: {url, steps?, mode?}");
   }
   const checked = checkBrowseInput(body);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   // Idempotency-Key (Codex): a retry of a call already made gets that
   // call's answer, never a second browser and never a second charge.
   const rawIdem = req.headers["idempotency-key"];
@@ -1108,7 +1109,8 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   const options = body.options === undefined ? {} : body.options;
   if (!options || typeof options !== "object" || Array.isArray(options) || Object.keys(options).length) return fail(res, 400, "options is an empty object: a docs read has none yet", {}, "invalid_tool_input");
   const checked = checkDocsInput(body.input);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   const rawIdem = req.headers["idempotency-key"];
   const invocation = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
   if (rawIdem !== undefined && (invocation === undefined || !/^[\x21-\x7e]{1,255}$/.test(invocation))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
@@ -1199,7 +1201,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
             ? 'foldrun\'s docs have no such page or part, and nothing for that topic: ask with no topic for the list of pages'
             : "foldrun's docs are not on this server: read them at https://docs.foldrun.io"
           : got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
-        answer = { id, tool: "docs", status: "failed", error: { type: got.error, message }, usage: { requests: 0 } };
+        answer = { id, tool: "docs", status: "failed", error: { type: got.error, message: sayInBrand(message, brandOf(res)) }, usage: { requests: 0 } };
       } else {
         answer = { id, tool: "docs", status: "succeeded", result: got.result, usage: { requests: 1 } };
       }
@@ -1306,7 +1308,8 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   }
   for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   const checked = checkCodeInput(body.input, body.options);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   const rawIdem = req.headers["idempotency-key"];
   const idem = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
   if (rawIdem !== undefined && (idem === undefined || !/^[\x21-\x7e]{1,255}$/.test(idem))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
@@ -3699,7 +3702,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         const got = collectResponse(Buffer.concat(chunks).toString("utf8"));
         if ("error" in got) {
           if (got.cut) complete = false;
-          return fail(res, 502, got.error);
+          return fail(res, 502, got.error, {}, undefined, undefined, undefined, { verbatim: true });
         }
         parsed = got.response;
       } else parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
@@ -3710,7 +3713,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         // The provider did not finish the reply in a way Anthropic's format
         // can say (FOL-211): its own reason, as an error, never a 200. The
         // tokens it did produce are charged as for any reply.
-        if (err instanceof UnfinishedReply) return fail(res, 502, err.message);
+        if (err instanceof UnfinishedReply) return fail(res, 502, err.message, {}, undefined, undefined, undefined, { verbatim: true });
         throw err;
       }
       await saveExtras(tenant, t.extras);
@@ -4169,7 +4172,8 @@ export const CONNECTION_TEST_REPLY = "OK. On a foldrun plan, use Claude Code: th
 function answerConnectionTest(res: http.ServerResponse, probe: { model: string; stream: boolean }): void {
   const id = `msg_foldrun_${Date.now().toString(36)}`;
   const usage = { input_tokens: 0, output_tokens: 1 };
-  const message = { id, type: "message", role: "assistant", model: probe.model, content: [{ type: "text", text: CONNECTION_TEST_REPLY }], stop_reason: "end_turn", stop_sequence: null, usage };
+  const reply = sayInBrand(CONNECTION_TEST_REPLY, brandOf(res));
+  const message = { id, type: "message", role: "assistant", model: probe.model, content: [{ type: "text", text: reply }], stop_reason: "end_turn", stop_sequence: null, usage };
   if (!probe.stream) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     return void res.end(JSON.stringify(message));
@@ -4179,7 +4183,7 @@ function answerConnectionTest(res: http.ServerResponse, probe: { model: string; 
   res.end(
     ev("message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } }) +
       ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
-      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: CONNECTION_TEST_REPLY } }) +
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: reply } }) +
       ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
       ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }) +
       ev("message_stop", { type: "message_stop" }),
