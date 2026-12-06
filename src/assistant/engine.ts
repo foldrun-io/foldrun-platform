@@ -348,8 +348,13 @@ export function readReadable(tenant: string, workspace: string, rel: string): st
 export function brandText(text: string, brand: Brand): string {
   if (brand === "foldrun") return text;
   const f = brandFacts(brand);
-  // A CLI verb after it is a command (`foldrun secrets set`); anything else the product.
-  return text.replace(/\bfoldrun (?=(secrets|check|deploy|run|eval|login|init|invoke|hook|agent|flow|keys|team)\b)/g, `${f.cli} `).replace(/\bfoldrun\b/g, f.name);
+  // Only the word standing alone: a file or name that holds it
+  // (`foldrun-helper.ts`, `foldrun.io`, `@foldrun/core`) is quoted as it is.
+  const word = (after: string) => new RegExp(`(?<![\\w./@-])foldrun${after}(?![\\w/-])(?!\\.[a-z])`, "g");
+  return text
+    .replace(word(" code"), f.coder)
+    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|eval|login|init|invoke|hook|agent|flow|keys|team)\\b)", "g"), f.cli)
+    .replace(word(""), f.name);
 }
 
 export function assistantSystem(workspace: string, brand: Brand = "foldrun"): string {
@@ -455,6 +460,8 @@ function assistantTools(
   sources: Map<string, AssistantSource>,
   status: (text: string) => void,
   newWorkspace: { current: ProposedWorkspace | null },
+  /** The page's brand: what a status line shows a person, never what a lookup uses. */
+  brand: Brand = "foldrun",
 ): AssistantTool[] {
   const cite = (doc: string, section: string, url: string) => {
     if (!sources.has(url)) sources.set(url, { doc, section, url });
@@ -492,7 +499,7 @@ function assistantTools(
         section: { max: 200, optional: true, description: "A heading on that page" },
       },
       run: ({ doc, section }) => {
-        status(`Reading ${String(doc)}${section ? ` › ${String(section)}` : ""}`);
+        status(`Reading ${String(doc)}${section ? ` › ${brandText(String(section), brand)}` : ""}`);
         const r = readDoc(String(doc), typeof section === "string" ? section : undefined, ASSISTANT_LIMITS.docRead);
         if (!r.ok) return r.error;
         cite(String(doc).replace(/\.md$/, ""), typeof section === "string" && section ? section : String(doc), r.url);
@@ -774,7 +781,7 @@ export async function askAssistant(
   const proposals = new Map((req.files ?? []).map((f) => [f.path, f.content]));
   const sources = new Map<string, AssistantSource>();
   const newWorkspace: { current: ProposedWorkspace | null } = { current: null };
-  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace);
+  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace, brand);
   const messages = trimHistory(req.messages);
 
   let out: Awaited<ReturnType<AssistantRunner>>;

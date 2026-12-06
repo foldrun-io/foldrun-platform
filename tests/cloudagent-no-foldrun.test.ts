@@ -95,7 +95,8 @@ test("the dashboard assistant on a CloudAgent team calls itself CloudAgent and i
   assert.match(c, /^You are the CloudAgent assistant, inside the CloudAgent dashboard/);
   assert.match(c, /`koder`/);
   // foldrun appears only where the prompt tells the model what the docs call it.
-  const outside = c.replace(/# This site's names[\s\S]*$/, "");
+  // The docs outline is read_doc's lookup keys, kept as written: only the fixed prose is branded.
+  const outside = c.replace(/# The docs: every page and its sections[\s\S]*$/, "");
   assert.doesNotMatch(outside, /foldrun/i);
 });
 
@@ -119,4 +120,7 @@ test("the assistant: the page's brand wins; names and doc headings put in as the
   assert.equal(brandText("name it in secrets: (Settings → Secrets, or foldrun secrets set)", "cloudagent"), "name it in secrets: (Settings → Secrets, or koder secrets set)");
   assert.equal(brandText("appears nowhere in the foldrun docs — foldrun does not read it", "cloudagent"), "appears nowhere in the CloudAgent docs — CloudAgent does not read it");
   assert.equal(brandText("foldrun's models", "foldrun"), "foldrun's models");
+  assert.equal(brandText("run: foldrun-helper.ts is missing; see foldrun.io and @foldrun/core", "cloudagent"), "run: foldrun-helper.ts is missing; see foldrun.io and @foldrun/core");
+  assert.equal(brandText("In `foldrun code`, on this computer", "cloudagent"), "In `koder`, on this computer");
+  assert.equal(brandText("what foldrun reads.", "cloudagent"), "what CloudAgent reads.");
 });
