@@ -3334,11 +3334,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   heldForRelease(lease.token, res);
   const host = hostOf(parsed.target);
   if (!host) return deny(400, "egress: target is not a URL");
-  // This door is for credentials: only a host a secret was granted to.
-  // Everything else goes through the forward door, under the site list.
+  // A host no secret was granted to (FOL-751: a keyless HTTP or GraphQL tool
+  // has none) goes out under the same site list as the forward door: nothing
+  // is filled for it (fillForHost is per host), and `network:` still refuses
+  // it. A held vendor's API stays only for the host its key is granted to.
   if (!grantedHost(lease.grant, host)) {
-    await store().append(lease.key, { kind: "line", text: `egress: ${req.method} ${host} refused — not a host this step's secrets were granted to` });
-    return deny(403, `egress: ${host} is not a host this step may send secrets to`);
+    if (lease.grant.vendorDoor && vendorForHost(host)) {
+      await store().append(lease.key, { kind: "line", text: `egress: ${req.method} ${host} refused — a vendor's API is reached with foldrun's own key, through the vendor rules` });
+      return deny(403, "egress: a vendor's API is reached with foldrun's own key, through the vendor rules");
+    }
+    const verdict = await siteVerdict(lease, host, forwardPort(parsed.target));
+    if (!verdict.ok) return deny(403, verdict.message);
   }
   // FOL-145: a held vendor browser's calls to its vendor — the session
   // rules first (vendor-session-policy.ts): the call that starts a browser

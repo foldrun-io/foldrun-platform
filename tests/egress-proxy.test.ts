@@ -104,7 +104,7 @@ test("end to end: the pod sends a placeholder through the lease, the upstream re
   const prevUrl = process.env.FOLDRUN_EGRESS_URL;
   process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
   try {
-    const grant = { secrets: { RESEND_API_KEY: { value: "re_live_123456", hosts: [up.host] } } } as import("../../foldrun-core/src/egress.ts").EgressGrant;
+    const grant = { secrets: { RESEND_API_KEY: { value: "re_live_123456", hosts: [up.host] } }, enforce: true } as import("../../foldrun-core/src/egress.ts").EgressGrant;
     const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-1", grant }))!;
     assert.ok(lease, "a lease when the url is set");
     assert.match(lease.url, new RegExp(`^http://127\\.0\\.0\\.1:${proxy.port}/e/[A-Za-z0-9_-]{32}$`));
@@ -146,8 +146,8 @@ test("end to end: the pod sends a placeholder through the lease, the upstream re
     const log = await lease.drainLog();
     // Refusals first, as they happened; then the calls that went through,
     // grouped by method, host, path and status.
-    assert.ok(log.some((l) => /api\.example\.net refused/.test(l)), "the not-yet-granted host was refused once");
-    assert.ok(log.some((l) => /api\.stripe\.com refused/.test(l)));
+    assert.ok(log.some((l) => /api\.example\.net is not a site this step may reach/.test(l)), "the not-yet-granted host was refused once");
+    assert.ok(log.some((l) => /api\.stripe\.com is not a site this step may reach/.test(l)));
     assert.ok(log.some((l) => /^egress: POST 127\.0\.0\.1:\d+\/emails → 201 \(\d+ms\) \[RESEND_API_KEY\]$/.test(l)));
 
     // After release the token is dead, and the values are gone with it.
@@ -160,6 +160,42 @@ test("end to end: the pod sends a placeholder through the lease, the upstream re
     // No url configured → no lease → the runner materialises as before.
     delete process.env.FOLDRUN_EGRESS_URL;
     assert.equal(await egressHooks.lease({ tenant: "acme", runId: "r", grant: { secrets: {} } }), null);
+  } finally {
+    if (prevUrl === undefined) delete process.env.FOLDRUN_EGRESS_URL;
+    else process.env.FOLDRUN_EGRESS_URL = prevUrl;
+    await stopEgressProxy();
+    up.close();
+  }
+});
+
+// FOL-751: a keyless HTTP or GraphQL tool holds no secret, so no host is
+// granted; the /e/ door still holds it to the step's network: list.
+test("end to end: the /e/ door sends a keyless call to a listed host, refuses an unlisted one, and fills nothing for it", async () => {
+  const up = await fakeUpstream();
+  const proxy = await startEgressProxy(0);
+  const prevUrl = process.env.FOLDRUN_EGRESS_URL;
+  process.env.FOLDRUN_EGRESS_URL = `http://127.0.0.1:${proxy.port}`;
+  try {
+    const grant = {
+      secrets: { OTHER: { value: "other-value-123", hosts: ["api.bound.example"] } },
+      network: { level: "trusted", hosts: ["127.0.0.1"] },
+      enforce: true,
+    } as import("../../foldrun-core/src/egress.ts").EgressGrant;
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-keyless", grant }))!;
+    const ok = await fetch(`${lease.url}/http://${up.host}/countries`, { method: "POST", body: "{}", headers: { authorization: "Bearer ${OTHER}" } });
+    assert.equal(ok.status, 201, "a listed host with no secret granted to it passes");
+    assert.equal(up.seen[0].headers.authorization, "Bearer ${OTHER}", "another host's secret is never filled here");
+    const off = await fetch(`${lease.url}/https://api.stripe.com/v1/charges`);
+    assert.equal(off.status, 403, "an unlisted host is still refused");
+    assert.match(await off.text(), /api\.stripe\.com is not a site this step may reach/);
+    assert.equal(up.seen.length, 1);
+    await lease.release();
+
+    // A grant with no network: list at all is as narrow as its secrets.
+    const bare = (await egressHooks.lease({ tenant: "acme", runId: "run-keyless2", grant: { secrets: {}, enforce: true } }))!;
+    assert.equal((await fetch(`${bare.url}/http://${up.host}/x`)).status, 403);
+    assert.equal(up.seen.length, 1);
+    await bare.release();
   } finally {
     if (prevUrl === undefined) delete process.env.FOLDRUN_EGRESS_URL;
     else process.env.FOLDRUN_EGRESS_URL = prevUrl;
