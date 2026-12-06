@@ -61,6 +61,8 @@ import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
+import { brandOfHost, sayInBrand } from "./brand-words.ts";
+import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
 import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
@@ -207,6 +209,10 @@ interface Caller {
   model?: string;
 }
 const callers = new WeakMap<http.ServerResponse, Caller>();
+/** The brand each answer is said in: its request's Host (CloudAgent's on a
+ *  host FOLDRUN_CLOUDAGENT_HOSTS lists; runbook step 0, 7 Dec 2026). */
+const answerBrands = new WeakMap<http.ServerResponse, Brand>();
+const brandOf = (res: http.ServerResponse): Brand => answerBrands.get(res) ?? "foldrun";
 function noteCaller(res: http.ServerResponse, c: Caller): void {
   callers.set(res, c);
 }
@@ -228,7 +234,7 @@ function refusalId(): string {
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
-function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>): void {
+function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
   const who = callers.get(res);
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
@@ -236,7 +242,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status), ...(fields ?? {}) }, request_id: requestId });
+  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -503,29 +509,31 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 
 /** One line for Claude Code's status line:
  *  `foldrun · $3.12 of $20.00 · today $1.10 of $5.00`. */
-export function usageLine(u: GatewayUsage): string {
+export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
+  const name = BRAND_NAMES[brand];
   if (!u.metered) {
     // A share that is kept: each window's part used, `limit reached` at 100%.
     const parts = (u.limits ?? []).filter((w) => w.percent !== null).map((w) => ({ name: w.name, pct: w.percent as number }));
-    if (!parts.length) return "foldrun · included in your plan";
-    return `foldrun · ${parts.map((x) => `${x.name} ${Math.min(x.pct, 100)}%`).join(" · ")}${parts.some((x) => x.pct >= 100) ? " · limit reached" : ""}`;
+    if (!parts.length) return `${name} · included in your plan`;
+    return `${name} · ${parts.map((x) => `${x.name} ${Math.min(x.pct, 100)}%`).join(" · ")}${parts.some((x) => x.pct >= 100) ? " · limit reached" : ""}`;
   }
   const all = u.capUsd === null ? `${usd(u.spentUsd)} spent` : `${usd(u.spentUsd)} of ${usd(u.capUsd)}`;
   const today = u.dailyUsd === null ? `today ${usd(u.todayUsd)}` : `today ${usd(u.todayUsd)} of ${usd(u.dailyUsd)}`;
   const reached = (u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd);
-  return `foldrun · ${all} · ${today}${reached ? " · limit reached" : ""}`;
+  return `${name} · ${all} · ${today}${reached ? " · limit reached" : ""}`;
 }
 
 /** A refused key, in a few words for the status line. */
-export function refusalLine(status: number, message: string): string {
-  if (status === 403 && /no model access/.test(message)) return "foldrun · key has no model access";
-  if (status === 403) return "foldrun · not a gateway key";
-  if (/revoked/.test(message)) return "foldrun · key revoked";
-  if (/expired/.test(message)) return "foldrun · key expired";
-  if (/^send your foldrun gateway key/.test(message)) return "foldrun · no key set";
-  if (status === 401) return "foldrun · key not valid";
-  if (status === 429) return "foldrun · usage asked too often";
-  return "foldrun · usage not available";
+export function refusalLine(status: number, message: string, brand: Brand = "foldrun"): string {
+  const name = BRAND_NAMES[brand];
+  if (status === 403 && /no model access/.test(message)) return `${name} · key has no model access`;
+  if (status === 403) return `${name} · not a gateway key`;
+  if (/revoked/.test(message)) return `${name} · key revoked`;
+  if (/expired/.test(message)) return `${name} · key expired`;
+  if (/^send your (foldrun|CloudAgent) gateway key/.test(message)) return `${name} · no key set`;
+  if (status === 401) return `${name} · key not valid`;
+  if (status === 429) return `${name} · usage asked too often`;
+  return `${name} · usage not available`;
 }
 
 /** The most usage answers one key gets a minute, apart from its call rate:
@@ -542,7 +550,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
     const who = callers.get(res);
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: "usage", status, reason: reason ?? REASONS[status] ?? "refused", tenant: who?.tenant, key: who?.key });
     res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...extra });
-    res.end(refusalLine(status, message) + "\n");
+    res.end(refusalLine(status, message, brandOf(res)) + "\n");
   };
   if (!keyLookupReplaced() && !databaseEnabled()) return refuse(503, "the gateway needs the platform's database");
   let u: GatewayUsage;
@@ -566,7 +574,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
   }
   if (line) {
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-    return void res.end(usageLine(u) + "\n");
+    return void res.end(usageLine(u, brandOf(res)) + "\n");
   }
   res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(u));
@@ -701,7 +709,8 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
     return fail(res, 400, "the body is JSON: {url, steps?, mode?}");
   }
   const checked = checkBrowseInput(body);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   // Idempotency-Key (Codex): a retry of a call already made gets that
   // call's answer, never a second browser and never a second charge.
   const rawIdem = req.headers["idempotency-key"];
@@ -1096,11 +1105,12 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   } catch {
     return fail(res, 400, 'the body is JSON: {"input": {"library": "next.js", "topic": "…", "tokens": 5000}}', {}, "invalid_tool_input");
   }
-  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a docs request: it takes input and options`, {}, "invalid_tool_input");
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a docs request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   const options = body.options === undefined ? {} : body.options;
   if (!options || typeof options !== "object" || Array.isArray(options) || Object.keys(options).length) return fail(res, 400, "options is an empty object: a docs read has none yet", {}, "invalid_tool_input");
   const checked = checkDocsInput(body.input);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   const rawIdem = req.headers["idempotency-key"];
   const invocation = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
   if (rawIdem !== undefined && (invocation === undefined || !/^[\x21-\x7e]{1,255}$/.test(invocation))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
@@ -1191,7 +1201,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
             ? 'foldrun\'s docs have no such page or part, and nothing for that topic: ask with no topic for the list of pages'
             : "foldrun's docs are not on this server: read them at https://docs.foldrun.io"
           : got.error === "library_not_found" ? "Context7 has no such library: try its name, another id, or read its docs site with web_fetch" : got.error === "no_results" ? "Context7 had nothing for that topic: ask another" : got.error === "too_many_requests" ? "Context7 is busy: try again in a minute" : "Context7 did not answer (it may still be indexing the library): try again later";
-        answer = { id, tool: "docs", status: "failed", error: { type: got.error, message }, usage: { requests: 0 } };
+        answer = { id, tool: "docs", status: "failed", error: { type: got.error, message: sayInBrand(message, brandOf(res)) }, usage: { requests: 0 } };
       } else {
         answer = { id, tool: "docs", status: "succeeded", result: got.result, usage: { requests: 1 } };
       }
@@ -1296,9 +1306,10 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
   } catch {
     return fail(res, 400, 'the body is JSON: {"input": {"command": "python3 -c \'print(2+2)\'"}, "options": {"size": "small", "timeout_s": 60}}', {}, "invalid_tool_input");
   }
-  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input");
+  for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
   const checked = checkCodeInput(body.input, body.options);
-  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error);
+  // A check's message may quote the caller's own names: kept as written (Codex r2).
+  if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
   const rawIdem = req.headers["idempotency-key"];
   const idem = typeof rawIdem === "string" ? rawIdem.trim() : undefined;
   if (rawIdem !== undefined && (idem === undefined || !/^[\x21-\x7e]{1,255}$/.test(idem))) return fail(res, 400, "Idempotency-Key is 1–255 visible characters");
@@ -2305,12 +2316,14 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>) => {
     const cap = new CaptureResponse();
+    // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
+    answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
     rounds.add(cap);
     cap.on("close", () => rounds.delete(cap));
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
-      cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "this step of the turn failed on foldrun's side" } }));
+      cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
     const head = await cap.head;
     // The latest round's payer pays for the tool calls it asked for.
@@ -3670,7 +3683,8 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
     const extra: Record<string, string> = { [UNSENT]: "1" };
     const ra = upstream.headers.get("retry-after");
     if (ra) extra["retry-after"] = ra;
-    return fail(res, upstream.status, message, extra);
+    // The provider's words, as it said them (never rebranded).
+    return fail(res, upstream.status, message, extra, undefined, undefined, undefined, { verbatim: true });
   }
   let complete = false;
   let beat: ReturnType<typeof sseKeepAlive> | null = null;
@@ -3688,7 +3702,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         const got = collectResponse(Buffer.concat(chunks).toString("utf8"));
         if ("error" in got) {
           if (got.cut) complete = false;
-          return fail(res, 502, got.error);
+          return fail(res, 502, got.error, {}, undefined, undefined, undefined, { verbatim: true });
         }
         parsed = got.response;
       } else parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
@@ -3699,7 +3713,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         // The provider did not finish the reply in a way Anthropic's format
         // can say (FOL-211): its own reason, as an error, never a 200. The
         // tokens it did produce are charged as for any reply.
-        if (err instanceof UnfinishedReply) return fail(res, 502, err.message);
+        if (err instanceof UnfinishedReply) return fail(res, 502, err.message, {}, undefined, undefined, undefined, { verbatim: true });
         throw err;
       }
       await saveExtras(tenant, t.extras);
@@ -4158,7 +4172,8 @@ export const CONNECTION_TEST_REPLY = "OK. On a foldrun plan, use Claude Code: th
 function answerConnectionTest(res: http.ServerResponse, probe: { model: string; stream: boolean }): void {
   const id = `msg_foldrun_${Date.now().toString(36)}`;
   const usage = { input_tokens: 0, output_tokens: 1 };
-  const message = { id, type: "message", role: "assistant", model: probe.model, content: [{ type: "text", text: CONNECTION_TEST_REPLY }], stop_reason: "end_turn", stop_sequence: null, usage };
+  const reply = sayInBrand(CONNECTION_TEST_REPLY, brandOf(res));
+  const message = { id, type: "message", role: "assistant", model: probe.model, content: [{ type: "text", text: reply }], stop_reason: "end_turn", stop_sequence: null, usage };
   if (!probe.stream) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     return void res.end(JSON.stringify(message));
@@ -4168,7 +4183,7 @@ function answerConnectionTest(res: http.ServerResponse, probe: { model: string; 
   res.end(
     ev("message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } }) +
       ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
-      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: CONNECTION_TEST_REPLY } }) +
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: reply } }) +
       ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
       ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }) +
       ev("message_stop", { type: "message_stop" }),
@@ -4548,6 +4563,9 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       // Draining: this response is the connection's last, said so, and the
       // CLIENT (nginx) retires the connection after it — no race (below).
       if (doorDraining) res.setHeader("connection", "close");
+      // The brand this answer speaks (runbook step 0): its Host's. nginx
+      // passes the Host on every route it sends here (api., llm., /gateway/).
+      answerBrands.set(res, brandOfHost(req.headers.host));
       // The operator's notice for callers in Iran (FOL-402), on every answer
       // to one: set here so a refusal, a stream and a usage line all carry it.
       // A bad notice never stops a model call (Codex, FOL-402).
