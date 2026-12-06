@@ -33,6 +33,11 @@ const BEFORE = String.raw`(?<![\w.\-/@$])`;
 const AFTER = String.raw`(?![\w\-/@]|\.\w)`;
 /** The CLI's verbs a message names as a command without backticks. */
 const VERBS = "login|logout|keys|billing|account|doctor|secrets|deploy|init|approve";
+/** A noun the platform puts before a name the caller chose ("flow foldrun
+ *  already exists", "customer foldrun is blocked"): what follows is that
+ *  name, kept as written. Not after an article: "a model foldrun offers"
+ *  is the platform's sentence. */
+const NAMED = "flow|flows|workspace|project|agent|team|account|customer|model|key|secret|tool|skill|eval|hook|file|library|script|session|run|step|named|called";
 
 /** `text` as the brand says it: foldrun's unchanged; CloudAgent's with its
  *  name, koder's commands and its own docs. */
@@ -55,7 +60,8 @@ export function sayInBrand(text: string, brand: Brand): string {
       .replace(new RegExp(`(?<=\\bupdate )foldrun${AFTER}`, "g"), f.cli)
       // Every other foldrun a person reads: the brand's name. Not a value
       // listed as an example, "(foldrun, next.js)": docs_read's library name;
-      // nor one the message quotes ("foldrun", `foldrun`): the caller's value.
-      .replace(new RegExp(String.raw`${BEFORE}(?!(?<=\()foldrun,|(?<=")foldrun"|(?<=')foldrun'|(?<=\x60)foldrun\x60)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
+      // nor one the message quotes ("foldrun", `foldrun`) or names after its
+      // noun (flow foldrun): the caller's value.
+      .replace(new RegExp(String.raw`${BEFORE}(?<!(?<!\b(?:a|an|the|any|every) )\b(?:${NAMED}) )(?!(?<=\()foldrun,|(?<=")foldrun"|(?<=')foldrun'|(?<=\x60)foldrun\x60)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
   );
 }

@@ -72,6 +72,9 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   assert.equal(ca("on foldrun, use Claude Code"), "on CloudAgent, use Claude Code");
   // A value the message quotes is the caller's, kept as written (Codex web r1).
   assert.equal(ca('no workspace "foldrun"'), 'no workspace "foldrun"');
+  // A name after the noun it names is the caller's too (Codex web r2, platform r3).
+  for (const kept of ["flow foldrun already exists", "customer foldrun is blocked by this account", "model foldrun is not one this key may use", "no project named foldrun"]) assert.equal(ca(kept), kept, kept);
+  assert.equal(ca("Pick a model foldrun offers"), "Pick a model CloudAgent offers");
   assert.equal(ca("no agent `foldrun` here, and foldrun's docs say so"), "no agent `foldrun` here, and CloudAgent's docs say so");
   assert.equal(ca("foldrun's docs are not on this server: read them at https://docs.foldrun.io"), "CloudAgent's docs are not on this server: read them at https://docs.cloudagent.example");
 });
