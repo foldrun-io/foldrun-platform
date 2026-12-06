@@ -70,6 +70,9 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   // Codex r2: docs_read's library name stays a value; prose with a comma still speaks the brand.
   assert.equal(ca("each a name (foldrun, next.js) or a Context7 id"), "each a name (foldrun, next.js) or a Context7 id");
   assert.equal(ca("on foldrun, use Claude Code"), "on CloudAgent, use Claude Code");
+  // A value the message quotes is the caller's, kept as written (Codex web r1).
+  assert.equal(ca('no workspace "foldrun"'), 'no workspace "foldrun"');
+  assert.equal(ca("no agent `foldrun` here, and foldrun's docs say so"), "no agent `foldrun` here, and CloudAgent's docs say so");
   assert.equal(ca("foldrun's docs are not on this server: read them at https://docs.foldrun.io"), "CloudAgent's docs are not on this server: read them at https://docs.cloudagent.example");
 });
 

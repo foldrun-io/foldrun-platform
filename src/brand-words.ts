@@ -54,7 +54,8 @@ export function sayInBrand(text: string, brand: Brand): string {
       // "update foldrun": the program a person updates is koder.
       .replace(new RegExp(`(?<=\\bupdate )foldrun${AFTER}`, "g"), f.cli)
       // Every other foldrun a person reads: the brand's name. Not a value
-      // listed as an example, "(foldrun, next.js)": docs_read's library name.
-      .replace(new RegExp(String.raw`${BEFORE}(?!(?<=\()foldrun,)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
+      // listed as an example, "(foldrun, next.js)": docs_read's library name;
+      // nor one the message quotes ("foldrun", `foldrun`): the caller's value.
+      .replace(new RegExp(String.raw`${BEFORE}(?!(?<=\()foldrun,|(?<=")foldrun"|(?<=')foldrun'|(?<=\x60)foldrun\x60)foldrun${AFTER}`, "gi"), BRAND_NAMES[brand])
   );
 }
