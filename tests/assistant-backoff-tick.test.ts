@@ -1,6 +1,6 @@
 // The assistant loop's tick against a failing database (prod alarm,
 // 5 Dec 2026: one staging pod failed 36,000 times in 3 hours at 3 a second).
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,12 @@ import fs from "node:fs";
 
 process.env.FOLDRUN_DATA ??= fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-backoff-tick-"));
 const { backoffTick } = await import("../src/assistant/jobs.ts");
+
+// The tick's deadline timer is unref'd on purpose (it must never hold a pod open). A test whose query never
+// answers has nothing else keeping the event loop alive: on Node 22 the file then ends with every test
+// "cancelled by parent" (CI, 6 Dec 2026), on newer Node it ran. This keeps the loop up for the file's length.
+const alive = setInterval(() => undefined, 1_000);
+after(() => clearInterval(alive));
 
 function recorder() {
   const log: string[] = [];
