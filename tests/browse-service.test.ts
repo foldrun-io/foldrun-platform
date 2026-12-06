@@ -21,7 +21,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { BROWSE_SERVICE_ENV, browseDoorUrl, browsePodName, browseServiceOn, leaseHash, leaseTokenOf, parseBrowsePath } from "../src/browse-door.ts";
-import { browseHeadlessService, browsePodManifest, browsePolicyManifest, deleteBrowsePod, ensureBrowsePod, galleryBrowseProgram, programConfigMap, sweepOrphanBrowsePods } from "../src/browse-service.ts";
+import { browseHeadlessService, browsePodManifest, browsePolicyManifest, deleteBrowsePod, ensureBrowseJobPod, ensureBrowsePod, galleryBrowseProgram, programConfigMap, sweepOrphanBrowsePods } from "../src/browse-service.ts";
 import { accountServiceEnv, BROWSE_SERVICE_LINE, BROWSE_SERVICE_UNAVAILABLE, runnerImageFor } from "../src/run-k8s.ts";
 import { egressHooks, startEgressProxy, stopEgressProxy } from "../src/egress-proxy.ts";
 import { GALLERY } from "../src/gallery.ts";
@@ -677,4 +677,53 @@ test("real Playwright: the browse action suite through shim → door → service
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+// FOL-720: a cancel or the start deadline stops the kubectl PROCESS, not only the
+// API request it is making, and a pod an interrupted apply may have made is deleted.
+async function stuckKubectl(hangOn: RegExp, run: (k: ReturnType<typeof fakeKubectl>, pids: string) => Promise<void>): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-kc-abort-"));
+  const pids = path.join(dir, "pids");
+  const k = fakeKubectl(dir, `
+const a = args.join(" ");
+if (a.includes("get configmap")) process.exit(0);
+if (${hangOn} .test(a)) { fs.appendFileSync(${JSON.stringify(pids)}, process.pid + "\\n"); setInterval(() => {}, 1000); } else process.exit(0);
+`);
+  try {
+    await withEnv({ FOLDRUN_KUBECTL: path.join(dir, "kubectl"), FOLDRUN_RUNNER_IMAGE: "runner:full", FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_EGRESS_URL: "http://egress:8090" }, () => run(k, pids));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitFor = async (ok: () => boolean) => { for (let i = 0; i < 60 && !ok(); i++) await new Promise((r) => setTimeout(r, 50)); };
+
+test("ensureBrowseJobPod: a cancel kills a stuck kubectl apply and deletes the pod it may have made", async () => {
+  await stuckKubectl(/^apply -f -$|^--request-timeout=\d+s apply -f -$/, async (k, pids) => {
+    const ac = new AbortController();
+    const first = ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-1", deadlineSec: 300, signal: ac.signal });
+    await waitFor(() => fs.existsSync(pids));
+    const t0 = Date.now();
+    ac.abort();
+    const r = await first;
+    assert.ok(Date.now() - t0 < 3000, "the answer does not wait for the stuck kubectl");
+    assert.equal("reason" in r && r.reason, "create_failed");
+    const pid = Number(fs.readFileSync(pids, "utf8").trim().split("\n")[0]);
+    await waitFor(() => !alive(pid));
+    assert.equal(alive(pid), false, "the kubectl process was killed");
+    await waitFor(() => k.calls().some((c) => c.args[0] === "delete"));
+    assert.ok(k.calls().some((c) => c.args.includes("delete") && c.args.includes(browsePodName(TOKEN))), "a pod the killed apply may have made is deleted");
+  });
+});
+
+test("ensureBrowseJobPod: the start deadline kills a stuck kubectl wait", async () => {
+  await stuckKubectl(/\bwait\b/, async (k, pids) => {
+    const t0 = Date.now();
+    const r = await ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-2", deadlineSec: 300, untilMs: Date.now() + 1500 });
+    assert.ok(Date.now() - t0 < 5000, "the answer comes at the deadline, not when kubectl ends");
+    assert.equal("reason" in r && r.reason, "never_ready");
+    const pid = Number(fs.readFileSync(pids, "utf8").trim().split("\n")[0]);
+    await waitFor(() => !alive(pid));
+    assert.equal(alive(pid), false, "the kubectl process was killed");
+  });
 });

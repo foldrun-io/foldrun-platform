@@ -364,11 +364,24 @@ export function policyManifests(k: AccountPodKind, seg: string): object[] {
 // with nothing to show prints "No resources found" on stderr, and a reaper
 // that read the two together took that sentence for a running pod and
 // judged every account busy forever. `out` is stdout; `err` is for messages.
-export function kc(args: string[], input?: string): Promise<{ status: number | null; out: string; err: string }> {
+//
+// `opts.signal` and `opts.timeoutMs` bound the PROCESS (FOL-720): kubectl's own
+// --request-timeout bounds one API request, and an apply or a wait makes
+// several. When either fires the child is killed and the call answers
+// status null — a caller that might have made something deletes it.
+export function kc(args: string[], input?: string, opts: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<{ status: number | null; out: string; err: string }> {
   return new Promise((resolve) => {
     const child = spawn(kubectl(), args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     let err = "";
+    const stop = () => child.kill("SIGKILL");
+    if (opts.signal?.aborted) stop();
+    opts.signal?.addEventListener("abort", stop, { once: true });
+    const timer = opts.timeoutMs !== undefined ? setTimeout(stop, Math.max(1, opts.timeoutMs)) : null;
+    child.on("exit", () => {
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", stop);
+    });
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (err += d));
     child.on("close", (status) => resolve({ status, out, err }));
