@@ -152,6 +152,8 @@ export type AssistantRunner = (req: {
   tenant: string;
   workspace: string;
   onText: (delta: string) => void;
+  /** The page's brand, for the runner's own refusals a person reads. */
+  brand?: Brand;
 }) => Promise<{ text: string; costUsd: number; supply: AssistantResult["supply"]; usage?: AssistantUsage | null }>;
 
 let override: AssistantRunner | null = null;
@@ -494,7 +496,7 @@ function assistantTools(
       description: "Search foldrun's docs. Returns the best-matching sections with their text. Use the words foldrun uses (`when:`, `each:`, `transport: script`, `SKILL.md`).",
       args: { query: { max: 300, description: "What to look for" } },
       run: ({ query: q }) => {
-        status(`Searching the docs: ${String(q).slice(0, 60)}`);
+        status(`Searching the docs: ${brandText(String(q).slice(0, 60), brand)}`);
         const hits = searchDocs(String(q));
         if (!hits.length) return "Nothing in the docs matches. Try other words, or read_doc a page from the outline.";
         for (const h of hits) cite(h.doc, h.section, h.url);
@@ -642,7 +644,7 @@ export function unreachableModelHost(env: Record<string, string | undefined>, ho
   return allowed.includes(host) ? null : host;
 }
 
-const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, onText }) => {
+const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, onText, brand = "foldrun" }) => {
   const m = draftModelEnv(tenant, workspace);
   const { env, supply, translator } = m;
   // The assistant's tool loop does not run through a translator; such a
@@ -654,7 +656,7 @@ const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, wor
   // meters each call: not a host of the tenant's choosing.
   const blocked = supply === "foldrun" ? null : unreachableModelHost(env);
   if (blocked) {
-    throw refuse(`the assistant can reach only foldrun's model API, and this workspace's provider is at ${blocked} — ask without the workspace's provider, or use the provider in your own runs`, 422);
+    throw refuse(`the assistant can reach only ${brand === "foldrun" ? "foldrun" : brandFacts(brand).name}'s model API, and this workspace's provider is at ${blocked} — ask without the workspace's provider, or use the provider in your own runs`, 422);
   }
   // The person going away (Stop, a closed tab) does NOT stop the model: the
   // SDK reports what a query cost only in its result, and a killed query has
@@ -802,6 +804,7 @@ export async function askAssistant(
       tools,
       tenant,
       workspace,
+      brand,
       onText: (text) => emit({ type: "text", text }),
     });
   } catch (err) {

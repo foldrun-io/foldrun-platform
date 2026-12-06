@@ -129,10 +129,15 @@ test("cited headings on CloudAgent drop foldrun's hosts; the check's own sentenc
   const { brandHeading, checkProposals } = await import("../src/assistant/engine.ts");
   assert.equal(brandHeading("Paying in Toman (foldrun.ir)", "cloudagent"), "Paying in Toman");
   assert.equal(brandHeading("Paying in Toman (foldrun.ir)", "foldrun"), "Paying in Toman (foldrun.ir)");
+  // A docs set that documents `name:` only, so the unknown-field finding is made.
+  const { registerDocsSource } = await import("../src/assistant/docs.ts");
+  registerDocsSource(() => ({ "agents.md": "# Agents\n\n`name: researcher` names the agent.\n" }));
   const issues = checkProposals("catest", "desk", [{ path: "agents/foldrun/agent.md", content: "---\nname: foldrun\nfoldrun_only_key: 1\n---\nkey sk-ant-api03-" + "a".repeat(90) + "\n" }], "cloudagent");
   const text = issues.map((i) => `${i.where} ${i.message}`).join("\n");
   assert.match(text, /agents\/foldrun\/agent\.md/, "the file's own path as it is");
   assert.match(text, /koder secrets set/);
+  assert.match(text, /`foldrun_only_key:` appears nowhere in the CloudAgent docs — CloudAgent does not read it/, "the key as written, the sentence branded");
+  registerDocsSource(null);
   assert.doesNotMatch(text.replace(/agents\/foldrun\/agent\.md/g, "").replace(/foldrun_only_key/g, ""), /\bfoldrun secrets|the foldrun docs|foldrun does not/);
 });
 
