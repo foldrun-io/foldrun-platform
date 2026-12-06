@@ -974,10 +974,16 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
   await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" } }, async () => {
     assert.ok("metered" in (await call(run)));
     assert.equal((await rowOf())?.covered, true);
-    // An automation's host job (judge, grade, draft) is under the plan too;
-    // the dashboard assistant is the wallet's.
+    // An automation's host job (judge, grade, draft) is under the plan too,
+    // and so is the dashboard's assistant (owner LOCK 2 Dec 2026, "one
+    // billing system": the plan's credit first, then the wallet, for the
+    // agents inside the platform too; FOL-752 — it was the wallet's).
     assert.ok("metered" in (await call({ tenant: "acme", kind: "draft", job: "x" })));
-    assert.ok("refuse" in (await call({ tenant: "acme", kind: "assistant", job: "x" })));
+    assert.ok("metered" in (await call({ tenant: "acme", kind: "assistant", job: "ask-1" })), "the assistant on an empty wallet: the plan pays");
+    const ask = (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((x) => x.job === "ask-1").at(-1);
+    assert.equal(ask?.covered, true, "the assistant's call is the plan's");
+    assert.equal(gw.isPlanKind("assistant"), true);
+    assert.equal(gw.isPlanKind("coding"), true);
   });
   // Past it, extra usage off: a new run waits, with the plan's own words...
   await atBalance({ balance: 5, spent: 0, cover: { kind: "refused", message: "this plan's usage is at its limit" } }, async () => {

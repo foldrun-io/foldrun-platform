@@ -1043,6 +1043,16 @@ export interface MeteredCall {
   freeEmptyStream?: boolean;
 }
 
+/** The kinds of call a plan's credit pays for before the wallet (one door,
+ *  owner LOCK 2 Dec 2026: the plan's credit first, then the wallet, for
+ *  model calls, the coding agent and the agents inside the platform): a
+ *  run, the coding agent, an automation's host jobs (judge, grade, draft)
+ *  and the dashboard's assistant (FOL-752; it was left out, so on foldrun's
+ *  key it went to the wallet with plan credit left). */
+export function isPlanKind(kind: UsageKind): boolean {
+  return kind === "run" || kind === "coding" || kind === "judge" || kind === "grade" || kind === "draft" || kind === "assistant";
+}
+
 export interface CallWho {
   tenant: string;
   kind: UsageKind;
@@ -1166,7 +1176,7 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
     return s.funded ? null : { status: 402, message: OUT_OF_CREDITS };
   }
   if (s.funded) return null;
-  if (who && (who.kind === "run" || who.kind === "coding") && who.planCover !== false) {
+  if (who && isPlanKind(who.kind) && who.planCover !== false) {
     const cover = await deps.planCover(tenant, provider);
     if (cover?.kind === "covered") return null;
     if (cover?.kind === "unreadable") return { status: 503, message: "foldrun's models: this account's plan could not be read just now — try again in a moment" };
@@ -1316,7 +1326,7 @@ export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, u
     if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
   };
-  const planKind = who.kind === "run" || who.kind === "coding" || who.kind === "judge" || who.kind === "grade" || who.kind === "draft";
+  const planKind = isPlanKind(who.kind);
   const room = planKind && who.planCover !== false ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
   const micro6 = (n: number) => Math.round(n * 1e6) / 1e6;
   const planPart = room !== null ? micro6(room) : 0;
@@ -1436,8 +1446,9 @@ export async function admitCall(
   // Decided here, once: the call settles on the payer it was admitted on.
   // A host job of an automation (an eval's judge, a grader, a draft) is the
   // automation's work, under the same plan (one door, 23 Nov 2026: an
-  // operator account's judges go through the door now; Codex review).
-  const planKind = who.kind === "run" || who.kind === "coding" || who.kind === "judge" || who.kind === "grade" || who.kind === "draft";
+  // operator account's judges go through the door now; Codex review); the
+  // dashboard's assistant too (isPlanKind, FOL-752).
+  const planKind = isPlanKind(who.kind);
   // A tool call's plan cover is the plan's for foldrun's tools ("foldrun").
   const coverProvider = fixed ? "foldrun" : provider;
   const cover = !pot && planKind && who.planCover !== false ? await deps.planCover(who.tenant, coverProvider) : null;
