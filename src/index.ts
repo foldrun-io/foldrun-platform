@@ -23,6 +23,7 @@ import { materialiseGallery } from "./gallery.ts";
 import { edition } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { registerPlatform, hostUrlProblem } from "../../foldrun-core/src/platform.ts";
+import { teamMailFace } from "./team-brand.ts";
 import { platformExtractHooks } from "./extract.ts";
 import { INSTALL_MARKER } from "../../foldrun-core/src/layout.ts";
 import { setSecretHealthStore } from "../../foldrun-core/src/secret-health.ts";
@@ -163,6 +164,10 @@ export function installPlatform(): void {
     // starts a move, but a workspace another process moved is rows here too.
     ...(databaseEnabled() ? { records: pgRecords({ stepStateOn: () => setting("runs.step_state_store") === true, callsStoreOn: () => setting("runs.calls_store") === true, docsOn: () => setting("records.docs_store") === true }) } : {}),
     galleryDir: () => galleryRoot,
+    // A CloudAgent team's mail wears CloudAgent's face (owner, 6 Dec 2026):
+    // its sender, links on CloudAgent's address, `koder` in a command. A
+    // foldrun team's: none, so core sends exactly what it always did.
+    mailFace: teamMailFace,
     // FOL-713 B3b: step executions funded by the billing that funds them;
     // registered only where it does (core changes nothing for a run when no
     // hook is there: self-hosting, an install without billing).

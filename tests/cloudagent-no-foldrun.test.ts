@@ -1,0 +1,100 @@
+// Nothing a CloudAgent team is sent says foldrun (owner, 6 Dec 2026: "peole
+// in dash, admin. doc. all shouldnt not see foldrun or any thing related to
+// that"; foldrun-infra docs/cloudagent-koder-plan.md §4). The brand's words
+// and hosts come from brandFacts (console settings, never written in code);
+// foldrun's own answer is exactly what it was.
+//
+//   node --test tests/cloudagent-no-foldrun.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-ca-mail-"));
+delete process.env.FOLDRUN_DATABASE_URL;
+const CA = {
+  FOLDRUN_CLOUDAGENT_HOSTS: "dash.cloudagent.example",
+  FOLDRUN_CLOUDAGENT_PUBLIC_URL: "https://dash.cloudagent.example",
+  FOLDRUN_CLOUDAGENT_API_URL: "https://api.cloudagent.example",
+  FOLDRUN_CLOUDAGENT_SITE_URL: "https://cloudagent.example",
+  FOLDRUN_CLOUDAGENT_DOCS_URL: "https://docs.cloudagent.example",
+  FOLDRUN_CLOUDAGENT_SUPPORT_URL: "https://cloudagent.example/contact",
+  FOLDRUN_CLOUDAGENT_STATUS_URL: "https://cloudagent.example/status",
+  FOLDRUN_CLOUDAGENT_EMAIL_FROM: "CloudAgent <hi@mail.cloudagent.example>",
+};
+Object.assign(process.env, CA);
+process.env.FOLDRUN_RESEND_API_KEY = "re_install";
+
+const tb = await import("../src/team-brand.ts");
+const { switchedOffMail } = await import("../src/webhook-deliveries.ts");
+
+/** Every "foldrun" a person could read, case-insensitive. */
+const leaks = (s: string) => [...s.matchAll(/.{0,30}foldrun.{0,30}/gi)].map((m) => m[0]);
+
+test("brandFacts: CloudAgent's words and hosts are its own; foldrun's as they were", () => {
+  const ca = tb.brandFacts("cloudagent");
+  assert.deepEqual(leaks(JSON.stringify(ca)), []);
+  assert.equal(ca.cli, "koder");
+  assert.equal(ca.coder, "koder");
+  assert.equal(ca.env, "KODER");
+  assert.equal(ca.api, "https://api.cloudagent.example");
+  assert.equal(ca.install, "curl -fsSL https://cloudagent.example/install.sh | bash");
+  assert.equal(ca.support, "https://cloudagent.example/contact");
+  const f = tb.brandFacts("foldrun");
+  assert.equal(f.cli, "foldrun");
+  assert.equal(f.coder, "foldrun code");
+  assert.equal(f.support, "hello@foldrun.io");
+  assert.equal(f.install, "npm i -g foldrun");
+});
+
+test("brandFacts: a CloudAgent setting left empty keeps what was said before, and links no status page", () => {
+  const was = { ...process.env };
+  for (const k of ["FOLDRUN_CLOUDAGENT_API_URL", "FOLDRUN_CLOUDAGENT_SITE_URL", "FOLDRUN_CLOUDAGENT_SUPPORT_URL", "FOLDRUN_CLOUDAGENT_STATUS_URL", "FOLDRUN_CLOUDAGENT_DOCS_URL"]) delete process.env[k];
+  try {
+    const ca = tb.brandFacts("cloudagent");
+    assert.equal(ca.api, null);
+    assert.equal(ca.support, "hello@foldrun.io");
+    assert.equal(ca.install, "npm i -g foldrun");
+    assert.equal(ca.status, null);
+    assert.equal(ca.docs, null);
+    assert.equal(ca.cli, "koder", "the CLI's word is the plan's, never a setting");
+  } finally {
+    Object.assign(process.env, was);
+  }
+});
+
+test("a CloudAgent team's mail face: CloudAgent's sender, its address, koder", async () => {
+  await tb.setNewTeamBrand("pars", "cloudagent");
+  const face = await tb.teamMailFace("pars");
+  assert.ok(face);
+  assert.equal(face.origin, "https://dash.cloudagent.example");
+  assert.equal(face.cli, "koder");
+  assert.deepEqual(face.sender({ key: "re_install", from: "foldrun <hello@foldrun.io>" }), { key: "re_install", from: "CloudAgent <hi@mail.cloudagent.example>" });
+  assert.equal(await tb.teamMailFace("acme"), null, "a foldrun team's mail is core's as always");
+});
+
+test("the webhook switched-off mails: nothing of foldrun for a CloudAgent team", () => {
+  const common = { workspace: "desk", description: "crm", origin: "https://hooks.example", shown: "https://hooks.example/…", reason: "every delivery failed for 3 days running", base: "https://dash.cloudagent.example" };
+  for (const subId of ["sub_1", null]) {
+    const m = switchedOffMail({ brand: "cloudagent", subId, ...common });
+    assert.deepEqual(leaks(m.subject + m.text), [], `${subId ?? "notify"}: ${m.text}`);
+    assert.match(m.text, /`koder /);
+    const f = switchedOffMail({ brand: "foldrun", subId, ...common, base: "https://dash.foldrun.io" });
+    assert.match(f.text, /`foldrun /, "foldrun's mail still names its own CLI");
+  }
+});
+
+test("the dashboard assistant on a CloudAgent team calls itself CloudAgent and its CLI koder", async () => {
+  const { assistantSystem } = await import("../src/assistant/engine.ts");
+  const f = assistantSystem("desk");
+  const c = assistantSystem("desk", "cloudagent");
+  assert.match(f, /^You are the foldrun assistant/, "foldrun's prompt as it was");
+  assert.equal(f, assistantSystem("desk", "foldrun"));
+  assert.match(c, /^You are the CloudAgent assistant, inside the CloudAgent dashboard/);
+  assert.match(c, /`koder`/);
+  // foldrun appears only where the prompt tells the model what the docs call it.
+  const outside = c.replace(/# This site's names[\s\S]*$/, "");
+  assert.doesNotMatch(outside, /foldrun/i);
+});

@@ -131,6 +131,9 @@ const SUPPLY_LIST = /^$|^(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|min
 const SECOND_MODELS = /^$|^(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|minimax|mimo)=[a-z0-9-]{2,32}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(,(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|minimax|mimo)=[a-z0-9-]{2,32}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79}){0,8}$/;
 const TIER_MAP = /^$|^(fast|default|max)=[A-Za-z0-9._\/:-]{1,80}(,(fast|default|max)=[A-Za-z0-9._\/:-]{1,80}){0,2}$/;
 
+/** A brand's own address: https, a host, an optional path; empty clears it. */
+const BRAND_URL = /^$|^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(\/[A-Za-z0-9._~\/-]*)?$/;
+
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */
 const FRONT_LIST = /^$|^https:\/\/[a-z0-9]{1,40}\.cloudfront\.net(,https:\/\/[a-z0-9]{1,40}\.cloudfront\.net){0,3}$/;
@@ -159,6 +162,16 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // name, never free text (network-front.ts reads and checks it again); the
   // CLI sends a key only to a front its own built-in list also holds.
   { key: "network.iran_api_url", env: "FOLDRUN_IRAN_API_URL", type: "string", pattern: FRONT_LIST, maxLength: 300, default: null, group: "access", label: "API front for Iran", help: "Where callers in Iran are told to call (urls.api, modelsUrl, a key's gatewayUrl): a CloudFront distribution in front of this API, https://<id>.cloudfront.net, or up to four separated by commas — the first is answered, the rest are named as other fronts. Empty: everyone is told this install's own address.", confirm: "always", owner: true },
+  // CloudAgent's own addresses (owner, 6 Dec 2026: nothing on CloudAgent
+  // says foldrun; foldrun-infra docs/cloudagent-koder-plan.md §4). A host
+  // that is not live yet is a setting, never written in code: each is read
+  // on CloudAgent's pages and in a CloudAgent team's mail only (team-brand.ts
+  // brandFacts), and empty keeps what those places said before.
+  { key: "brand.cloudagent_api_url", env: "FOLDRUN_CLOUDAGENT_API_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent API address", help: "The API address CloudAgent's pages, snippets and mail name, e.g. https://api.cloudagent.ir. Empty: the install's own API address.", confirm: "always", owner: true },
+  { key: "brand.cloudagent_site_url", env: "FOLDRUN_CLOUDAGENT_SITE_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent site", help: "CloudAgent's own site, e.g. https://cloudagent.ir: its install script (<site>/install.sh) is what CloudAgent's pages tell a person to run. Empty: no install line naming a site.", confirm: "always", owner: true },
+  { key: "brand.cloudagent_docs_url", env: "FOLDRUN_CLOUDAGENT_DOCS_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent docs", help: "CloudAgent's docs, e.g. https://docs.cloudagent.ir: docs links and the dashboard's docs pages go there on CloudAgent. Empty: the dashboard's own docs pages.", confirm: "always", owner: true },
+  { key: "brand.cloudagent_support_url", env: "FOLDRUN_CLOUDAGENT_SUPPORT_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent support", help: "Where CloudAgent's pages and mail send a person who needs help, e.g. https://cloudagent.ir/contact. Empty: the install's support address.", confirm: "always", owner: true },
+  { key: "brand.cloudagent_status_url", env: "FOLDRUN_CLOUDAGENT_STATUS_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent status page", help: "CloudAgent's public status page. Empty: CloudAgent's pages link to no status page.", confirm: "always", owner: true },
   { key: "network.iran_notice", env: "FOLDRUN_IRAN_NOTICE", type: "string", pattern: NOTICE_TEXT, maxLength: 400, default: null, group: "access", label: "Notice for callers in Iran", help: "One plain sentence or two, shown to callers in Iran wherever foldrun speaks: /v1/version and /v1/me (notice), a header on model calls, the CLI, koder, Claude Code's status line and the dashboard. Empty: none.", confirm: "always", owner: true },
   { key: "network.iran_notice_expires", env: "FOLDRUN_IRAN_NOTICE_EXPIRES", type: "string", pattern: /^$|^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?Z)?$/, maxLength: 20, default: null, group: "access", label: "Notice ends", help: "When the notice stops being shown (UTC; a date is its midnight). Empty: until it is cleared.", owner: true },
   { key: "network.iran_notice_action", env: "FOLDRUN_IRAN_NOTICE_ACTION", type: "string", pattern: /^$|^(restart_claude_code|run_doctor|sign_in_again)$/, maxLength: 40, default: null, group: "access", label: "Notice: what to do", help: "The one thing the notice asks, as a fixed command the clients show beside it: restart_claude_code, run_doctor (foldrun doctor) or sign_in_again (foldrun login). Empty: nothing to do.", owner: true },

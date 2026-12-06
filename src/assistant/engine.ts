@@ -45,6 +45,7 @@ import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.
 import { recordRunCost } from "../ledger.ts";
 import { billing } from "../billing.ts";
 import { requireSubscription } from "../entitlement.ts";
+import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
 
@@ -339,8 +340,8 @@ export function readReadable(tenant: string, workspace: string, rel: string): st
 
 // ---------------------------------------------------------------- the prompt
 
-export function assistantSystem(workspace: string): string {
-  return `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${workspace}".
+export function assistantSystem(workspace: string, brand: Brand = "foldrun"): string {
+  const prompt = `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${workspace}".
 
 You do two things and nothing else:
 1. Answer questions about foldrun — how to build, run, schedule, check and deploy agents, flows, tools and skills.
@@ -382,6 +383,15 @@ Never propose a verify that accepts BLOCKED or a failure as success, and never r
 
 # The docs: every page and its sections
 ${docsOutline()}`;
+  if (brand === "foldrun") return prompt;
+  // A CloudAgent team (owner, 6 Dec 2026: nothing on CloudAgent says
+  // foldrun): the same platform under its own name and CLI. The docs are
+  // foldrun's words, so the reply is told how to say them.
+  const f = brandFacts(brand);
+  return `${prompt.replaceAll("foldrun", f.name)}
+
+# This site's names
+This dashboard is ${f.name}. The docs you search call the product "foldrun" and its command \`foldrun\`; on ${f.name} the product is ${f.name} and the command a person types is \`${f.cli}\` (\`${f.cli} check\`, \`${f.cli} deploy\` — the same verbs and flags), and its coding agent is \`${f.coder}\`. Always say ${f.name} and \`${f.cli}\`. Never write "foldrun", a foldrun address (foldrun.io, foldrun.ir) or a FOLDRUN_ name the docs give for a command a person sets in their own shell; quote a file's own text as it is.`;
 }
 
 /** The message as the model sees it: where the person is, what was said, what is unsaved. */
@@ -752,7 +762,7 @@ export async function askAssistant(
   let out: Awaited<ReturnType<AssistantRunner>>;
   try {
     out = await run({
-      system: assistantSystem(workspace),
+      system: assistantSystem(workspace, await teamBrand(tenant)),
       prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page),
       tools,
       tenant,

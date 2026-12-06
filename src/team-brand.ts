@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { platform } from "../../foldrun-core/src/platform.ts";
+import { platform, type MailFace } from "../../foldrun-core/src/platform.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { teamBrands } from "./schema.ts";
 import { writeFileWhole } from "./data-lock.ts";
@@ -29,6 +29,83 @@ export const isBrand = (v: unknown): v is Brand => typeof v === "string" && (BRA
 
 /** The name a person reads, in every language (the brand's own spelling). */
 export const BRAND_NAMES: Record<Brand, string> = { foldrun: "foldrun", cloudagent: "CloudAgent" };
+
+/** What a brand's words and links are (owner, 6 Dec 2026: "peole in dash,
+ *  admin. doc. all shouldnt not see foldrun or any thing related to that";
+ *  foldrun-infra docs/cloudagent-koder-plan.md §4, the names table). The
+ *  CLI's words are fixed by the plan (CloudAgent's is `koder` only); every
+ *  host is a console setting (settings.ts brand.cloudagent_*), never
+ *  written here. foldrun's answer is exactly what its pages and mail said
+ *  before; a CloudAgent setting left empty keeps what was said before
+ *  (support, API, install, docs), except the status page, which is then
+ *  not linked. */
+export interface BrandFacts {
+  brand: Brand;
+  name: string;
+  /** The command a person types: `foldrun` / `koder`. */
+  cli: string;
+  /** The coding agent's command: `foldrun code` / `koder`. */
+  coder: string;
+  /** The prefix of the environment names a snippet shows: FOLDRUN / KODER. */
+  env: string;
+  /** Where a person writes for help: an address or a page. */
+  support: string;
+  /** The API's address the brand names, or null: the install's own. */
+  api: string | null;
+  /** The brand's site, or null. */
+  site: string | null;
+  /** The brand's docs, or null. */
+  docs: string | null;
+  /** The brand's status page, or null: none to link to. */
+  status: string | null;
+  /** The command that installs the CLI. */
+  install: string;
+}
+
+const FOLDRUN_SUPPORT = "hello@foldrun.io";
+const FOLDRUN_INSTALL = "npm i -g foldrun";
+
+const setting = (env: string): string | null => {
+  const v = platform.setting(env)?.trim().replace(/\/+$/, "");
+  if (!v) return null;
+  try {
+    return new URL(v).protocol === "https:" ? v : null;
+  } catch {
+    return null;
+  }
+};
+
+export function brandFacts(brand: Brand): BrandFacts {
+  if (brand !== "cloudagent") {
+    return {
+      brand: "foldrun", name: BRAND_NAMES.foldrun, cli: "foldrun", coder: "foldrun code", env: "FOLDRUN", support: FOLDRUN_SUPPORT,
+      api: null, site: "https://foldrun.io", docs: "https://docs.foldrun.io", status: null, install: FOLDRUN_INSTALL,
+    };
+  }
+  const site = setting("FOLDRUN_CLOUDAGENT_SITE_URL");
+  return {
+    brand: "cloudagent",
+    name: BRAND_NAMES.cloudagent,
+    cli: "koder",
+    coder: "koder",
+    env: "KODER",
+    support: setting("FOLDRUN_CLOUDAGENT_SUPPORT_URL") ?? FOLDRUN_SUPPORT,
+    api: setting("FOLDRUN_CLOUDAGENT_API_URL"),
+    site,
+    docs: setting("FOLDRUN_CLOUDAGENT_DOCS_URL"),
+    status: setting("FOLDRUN_CLOUDAGENT_STATUS_URL"),
+    install: site ? `curl -fsSL ${site}/install.sh | bash` : FOLDRUN_INSTALL,
+  };
+}
+
+/** A link to foldrun's docs, as a brand's mail names it: foldrun's as it
+ *  is; CloudAgent's docs (its setting) at the same page, or null when
+ *  CloudAgent names no docs site (the mail then leaves the link out). */
+export function brandDocsLink(url: string, brand: Brand): string | null {
+  if (brand !== "cloudagent" || !url.startsWith("https://docs.foldrun.io/")) return url;
+  const docs = brandFacts(brand).docs;
+  return docs ? `${docs}/${url.slice("https://docs.foldrun.io/".length)}` : null;
+}
 
 /** The install's own From for a brand. foldrun: mail.from, as always.
  *  CloudAgent: mail.from_cloudagent (FOLDRUN_CLOUDAGENT_EMAIL_FROM), else
@@ -69,6 +146,16 @@ export function cloudagentPublicUrl(): string | null {
   } catch {
     return null;
   }
+}
+
+/** core's platform.mailFace: a CloudAgent team's mail goes from CloudAgent's
+ *  sender, its links to CloudAgent's address, its commands say `koder`. A
+ *  foldrun team's: null, so core sends what it always did. Throws when the
+ *  team's brand cannot be read (core then sends nothing). */
+export async function teamMailFace(tenant: string): Promise<MailFace | null> {
+  const brand = await teamBrand(tenant);
+  if (brand === "foldrun") return null;
+  return { origin: cloudagentPublicUrl(), cli: brandFacts(brand).cli, sender: (m) => brandedMail(m, brand) ?? m };
 }
 
 const file = () => path.join(dataRoot(), ".team-brands.json");
