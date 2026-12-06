@@ -30,7 +30,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir } from "../../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../../foldrun-core/src/paths.ts";
-import { databaseEnabled, orm, tx } from "../db.ts";
+import { databaseEnabled, orm, tx, poolStats, resetPool } from "../db.ts";
 import { cache, cacheConnected } from "../cache.ts";
 import { askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
 import { saveConversation, type StoredMessage } from "./conversations.ts";
@@ -546,12 +546,83 @@ export async function runAssistantJob(job: AssistantJob): Promise<void> {
 let loop: { stop: () => Promise<void> } | null = null;
 
 /**
+ * One tick of a loop that polls the database, made safe for a database that
+ * is failing (prod, 5 Dec 2026: a staging assistant pod asked a broken
+ * database 3 times a second for 3 hours, 36,000 errors). One tick runs at a
+ * time; each failure in a row doubles the wait (300 ms × 2^n, up to 30 s);
+ * every 5th failure in a row calls `reset` (drop the pool). A pooled query has
+ * no server deadline (the transaction pooler takes no statement_timeout), so a
+ * tick that takes longer than `deadlineMs` is given up and counted as a
+ * failure: one stuck query must not stop the loop for good. `body` returns
+ * whether a database call answered; only then is recovery said.
+ */
+export function backoffTick(
+  body: (abandoned: () => boolean) => Promise<boolean>,
+  o: {
+    deadlineMs?: number;
+    skip?: () => boolean;
+    failed: (err: unknown, tries: number, ms: number) => void;
+    recovered: (tries: number) => void;
+    reset: (tries: number) => void;
+  },
+): { tick: () => Promise<void>; settled: () => Promise<void> } {
+  const deadlineMs = o.deadlineMs ?? 60_000;
+  let fails = 0;
+  let waitUntil = 0;
+  let ticking = false;
+  // Bodies still running, given up or not: a stop waits for them (up to the
+  // deadline), so a claim that answers late is not started after the stop.
+  const running = new Set<Promise<unknown>>();
+  const tick = async () => {
+    if (o.skip?.() || ticking || Date.now() < waitUntil) return;
+    ticking = true;
+    let timer: NodeJS.Timeout | undefined;
+    let given = false;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          given = true;
+          const e = Object.assign(new Error("tick timed out"), { opsReason: "tick_timeout" });
+          e.name = "TimeoutError"; // errorClass "timeout"
+          reject(e);
+        }, deadlineMs);
+        timer.unref?.();
+      });
+      const run = body(() => given);
+      const tracked = run.catch(() => undefined).finally(() => running.delete(tracked));
+      running.add(tracked);
+      const answered = await Promise.race([run, deadline]);
+      if (answered && fails) {
+        o.recovered(fails);
+        fails = 0;
+      }
+    } catch (err) {
+      fails += 1;
+      const wait = Math.min(30_000, 300 * 2 ** fails);
+      waitUntil = Date.now() + wait;
+      o.failed(err, fails, wait);
+      if (fails % 5 === 0) o.reset(fails);
+    } finally {
+      clearTimeout(timer);
+      ticking = false;
+    }
+  };
+  const settled = async () => {
+    if (!running.size) return;
+    let t: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled([...running]), new Promise<void>((res) => (t = setTimeout(res, deadlineMs)))]);
+    clearTimeout(t);
+  };
+  return { tick, settled };
+}
+
+/**
  * The worker's assistant loop: claim while there is room, heartbeat what it
  * holds, reap the dead, sweep old event files. One per process. On stop it
  * claims nothing more and waits (up to the wall clock) for what it holds —
  * a reply cut short is spent and uncharged.
  */
-export function startAssistantWorker(opts: { concurrency?: number; pollMs?: number } = {}): { stop: () => Promise<void> } {
+export function startAssistantWorker(opts: { concurrency?: number; pollMs?: number; tickDeadlineMs?: number } = {}): { stop: () => Promise<void> } {
   if (loop) return loop;
   const concurrency = opts.concurrency ?? WORKER_CONCURRENCY;
   const pollMs = opts.pollMs ?? 300;
@@ -559,30 +630,42 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
-
-  const tick = async () => {
-    if (stopping) return;
-    try {
-      if (Date.now() - lastReap > 30_000) {
-        lastReap = Date.now();
-        const n = await reapStaleAssistantJobs();
-        if (n) opsLog("info", "assistant.orphans_ended", { count: n });
-        await heartbeat([...held.keys()]);
-      }
-      if (Date.now() - lastSweep > 600_000) {
-        lastSweep = Date.now();
-        sweepAssistantEvents();
-      }
-      while (!stopping && held.size < concurrency) {
-        const job = await claimAssistantJob();
-        if (!job) break;
-        const p = runAssistantJob(job).finally(() => held.delete(job.id));
-        held.set(job.id, p);
-      }
-    } catch (err) {
-      opsError("assistant.worker_failed", err);
+  const body = async (abandoned: () => boolean): Promise<boolean> => {
+    let answered = false;
+    if (Date.now() - lastReap > 30_000) {
+      const n = await reapStaleAssistantJobs();
+      if (n) opsLog("info", "assistant.orphans_ended", { count: n });
+      await heartbeat([...held.keys()]);
+      lastReap = Date.now();
+      answered = true;
     }
+    if (Date.now() - lastSweep > 600_000) {
+      lastSweep = Date.now();
+      sweepAssistantEvents();
+    }
+    while (!stopping && !abandoned() && held.size < concurrency) {
+      const job = await claimAssistantJob();
+      answered = true;
+      if (!job) break;
+      // Claimed is claimed: it runs even if this tick was given up meanwhile
+      // (dropped, it would sit claimed until the reaper ended it as failed).
+      const p = runAssistantJob(job).finally(() => held.delete(job.id));
+      held.set(job.id, p);
+    }
+    return answered;
   };
+  const { tick, settled } = backoffTick(body, {
+    deadlineMs: opts.tickDeadlineMs,
+    skip: () => stopping,
+    failed: (err, tries, ms) => opsError("assistant.worker_failed", err, { tries, ms, count: held.size, ...poolStats() }),
+    recovered: (tries) => opsLog("info", "assistant.worker_recovered", { tries }),
+    reset: (tries) => {
+      opsLog("warn", "assistant.worker_pool_reset", { tries });
+      // Not awaited: end() waits for every lent client, and one held by a
+      // stalled query would keep this loop from trying the new pool.
+      void resetPool();
+    },
+  });
   const timer = setInterval(() => void tick(), pollMs);
   timer.unref?.();
   const beat = setInterval(() => void heartbeat([...held.keys()]).catch(() => undefined), 20_000);
@@ -592,6 +675,7 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
     async stop() {
       stopping = true;
       clearInterval(timer);
+      await settled();
       await Promise.allSettled([...held.values()]);
       clearInterval(beat);
       loop = null;

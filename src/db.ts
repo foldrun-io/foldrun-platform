@@ -469,6 +469,26 @@ export function db(): Pool | null {
   return pool;
 }
 
+/** The pool's size, idle connections and waiting callers, for a failure log
+ *  line (numbers only). Empty when there is no pool yet. */
+export function poolStats(): { total?: number; idle?: number; waiting?: number } {
+  return pool ? { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount } : {};
+}
+
+/**
+ * Drop the pool and its connections; the next db() makes a new one. For a
+ * loop that has failed many times in a row: whatever is wrong with its
+ * connections (a pooler that restarted, a half-dead socket) is not carried
+ * into the next try. Connections in use finish first (pg-pool's end()).
+ */
+export async function resetPool(): Promise<void> {
+  const old = pool;
+  if (!old) return;
+  pool = null;
+  ormInstance = null;
+  await old.end().catch((err) => opsError("db.pool_reset_failed", err));
+}
+
 /**
  * A pool's clients must never take the process down with a socket error.
  *
