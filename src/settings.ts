@@ -133,9 +133,10 @@ const TIER_MAP = /^$|^(fast|default|max)=[A-Za-z0-9._\/:-]{1,80}(,(fast|default|
 
 /** A brand's own address: https, a host, an optional path; empty clears it. */
 /** A brand address: https, a host and an optional plain path (no query,
- *  fragment, space or shell character). team-brand.ts holds environment
+ *  fragment, space or shell character), its last label a name (a URL
+ *  parser refuses https://api.123). team-brand.ts holds environment
  *  values to it too. */
-export const BRAND_URL = /^$|^https:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(\/[A-Za-z0-9._~\/-]*)?$/;
+export const BRAND_URL = /^$|^https:\/\/([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?(\/[A-Za-z0-9._~\/-]*)?$/;
 
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */

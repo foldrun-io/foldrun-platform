@@ -125,6 +125,7 @@ test("the assistant: the page's brand wins; names and doc headings put in as the
   assert.equal(brandText("what foldrun reads.", "cloudagent"), "what CloudAgent reads.");
   assert.equal(brandText("no active foldrun subscription (or `foldrun billing plan pro`)", "cloudagent"), "no active CloudAgent subscription (or `koder billing plan pro`)");
   assert.equal(brandText("foldrun notify test", "cloudagent"), "koder notify test");
+  assert.equal(brandText("foldrun status · foldrun pull", "cloudagent"), "koder status · koder pull");
 });
 
 test("cited headings on CloudAgent drop foldrun's hosts; the check's own sentences are branded, file values kept (Codex r3)", async () => {
@@ -148,4 +149,12 @@ test("the switched-off webhook mail's face is the brand already read (Codex r3)"
   const f = tb.mailFaceOf("cloudagent");
   assert.equal(f?.cli, "koder");
   assert.equal(f?.origin, "https://dash.cloudagent.example");
+});
+
+test("the console refuses a brand address the runtime could not use (Codex r6)", async () => {
+  const { BRAND_URL } = await import("../src/settings.ts");
+  assert.equal(BRAND_URL.test("https://api.123"), false);
+  assert.equal(BRAND_URL.test("https://dash-ir.foldrun.dev"), true);
+  assert.equal(BRAND_URL.test("https://cloudagent.ir/contact"), true);
+  assert.equal(BRAND_URL.test(""), true, "empty clears it");
 });

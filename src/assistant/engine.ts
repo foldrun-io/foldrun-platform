@@ -358,7 +358,7 @@ export function brandText(text: string, brand: Brand): string {
   const word = (after: string) => new RegExp(`(?<![\\w./@-])foldrun${after}(?![\\w/-])(?!\\.[a-z])`, "g");
   return text
     .replace(word(" code"), f.coder)
-    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|runs|eval|login|init|invoke|hook|agent|flow|keys|team|billing|notify|notifications|webhooks|api|mcp|sessions|gateway|doctor|me|usage|schedule|issues|approve|reject|answer|account|audit|storage|library|export|import|report)\\b)", "g"), f.cli)
+    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|runs|eval|login|init|invoke|hook|agent|flow|keys|team|billing|notify|notifications|webhooks|api|mcp|sessions|gateway|doctor|me|usage|schedule|issues|approve|reject|answer|account|audit|storage|library|export|import|report|status|pull|push|logs|version|update|browser|rerun|stop|connect|providers|customers|config|whoami|logout|workspaces|projects|evals|secret)\\b)", "g"), f.cli)
     .replace(word(""), f.name);
 }
 
@@ -818,6 +818,9 @@ export async function askAssistant(
       // Whatever it spent is not charged.
       opsLog("error", "assistant.reply_failed_before_cost", { tenant, workspace });
     }
+    // A refusal a person reads (a provider's unset token, a host out of
+    // reach), in the page's words; status and code kept.
+    if (err instanceof Error && brand !== "foldrun") err.message = brandText(err.message, brand);
     throw err;
   }
 
