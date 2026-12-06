@@ -89,6 +89,9 @@ export interface AssistantRequest {
   files?: { path: string; content: string }[];
   /** Where the person is in the dashboard: `flows`, `agents/researcher`, `edit?path=…`. */
   page?: string | null;
+  /** The brand of the page that asked (its host), set by the server, never
+   *  read from a body; unset: the team's own brand. */
+  brand?: Brand;
 }
 
 export interface AssistantSource {
@@ -340,8 +343,22 @@ export function readReadable(tenant: string, workspace: string, rel: string): st
 
 // ---------------------------------------------------------------- the prompt
 
+/** Text shown to a person of a CloudAgent page (a check's finding, a cited
+ *  heading): its CLI word in a command, its name for the product. foldrun's: as is. */
+export function brandText(text: string, brand: Brand): string {
+  if (brand === "foldrun") return text;
+  const f = brandFacts(brand);
+  // A CLI verb after it is a command (`foldrun secrets set`); anything else the product.
+  return text.replace(/\bfoldrun (?=(secrets|check|deploy|run|eval|login|init|invoke|hook|agent|flow|keys|team)\b)/g, `${f.cli} `).replace(/\bfoldrun\b/g, f.name);
+}
+
 export function assistantSystem(workspace: string, brand: Brand = "foldrun"): string {
-  const prompt = `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${workspace}".
+  // The brand goes on the fixed prose only: the workspace's name and the
+  // docs' headings (what read_doc looks up) are put in after, as they are.
+  const WS = "\u0001ws\u0001";
+  const OUTLINE = "\u0001outline\u0001";
+  const fill = (text: string) => text.replaceAll(WS, workspace).replace(OUTLINE, () => docsOutline());
+  const prompt = `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${WS}".
 
 You do two things and nothing else:
 1. Answer questions about foldrun — how to build, run, schedule, check and deploy agents, flows, tools and skills.
@@ -366,7 +383,7 @@ You do two things and nothing else:
 - Names are lower-case-with-dashes and match their folder or file name.
 - Never put a secret, key, token or password in a file. Name it in secrets: and tell the person to add the value under Settings → Secrets.
 - Nothing is saved until the person presses Save. Do not say a file was saved or deployed.
-- When the person asks for a new workspace, or what they describe is a separate desk or pipeline that does not belong in "${workspace}", call propose_workspace with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new workspace once it exists.
+- When the person asks for a new workspace, or what they describe is a separate desk or pipeline that does not belong in "${WS}", call propose_workspace with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new workspace once it exists.
 
 # When a run failed
 When the person asks why a run failed or how to fix it, read it with read_run (the overview, then the failing step in full) and the files it names. Then answer in this order:
@@ -382,13 +399,13 @@ Never propose a verify that accepts BLOCKED or a failure as success, and never r
 - After proposing files, say in a line each what they do and anything the person must still do (add a secret, approve a step).
 
 # The docs: every page and its sections
-${docsOutline()}`;
-  if (brand === "foldrun") return prompt;
+${OUTLINE}`;
+  if (brand === "foldrun") return fill(prompt);
   // A CloudAgent team (owner, 6 Dec 2026: nothing on CloudAgent says
   // foldrun): the same platform under its own name and CLI. The docs are
   // foldrun's words, so the reply is told how to say them.
   const f = brandFacts(brand);
-  return `${prompt.replaceAll("foldrun", f.name)}
+  return `${fill(prompt.replaceAll("foldrun", f.name))}
 
 # This site's names
 This dashboard is ${f.name}. The docs you search call the product "foldrun" and its command \`foldrun\`; on ${f.name} the product is ${f.name} and the command a person types is \`${f.cli}\` (\`${f.cli} check\`, \`${f.cli} deploy\` — the same verbs and flags), and its coding agent is \`${f.coder}\`. Always say ${f.name} and \`${f.cli}\`. Never write "foldrun", a foldrun address (foldrun.io, foldrun.ir) or a FOLDRUN_ name the docs give for a command a person sets in their own shell; quote a file's own text as it is.`;
@@ -753,6 +770,7 @@ export async function askAssistant(
     await billing().assertFunds(tenant);
   }
 
+  const brand: Brand = req.brand ?? (await teamBrand(tenant));
   const proposals = new Map((req.files ?? []).map((f) => [f.path, f.content]));
   const sources = new Map<string, AssistantSource>();
   const newWorkspace: { current: ProposedWorkspace | null } = { current: null };
@@ -762,7 +780,7 @@ export async function askAssistant(
   let out: Awaited<ReturnType<AssistantRunner>>;
   try {
     out = await run({
-      system: assistantSystem(workspace, await teamBrand(tenant)),
+      system: assistantSystem(workspace, brand),
       prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page),
       tools,
       tenant,
@@ -802,12 +820,12 @@ export async function askAssistant(
     if (before === content) continue;
     files.push({ path: p, content, before, sha256: before === null ? null : sha256(before) });
   }
-  const issues = checkProposals(tenant, workspace, files);
+  const issues = checkProposals(tenant, workspace, files).map((i) => ({ ...i, message: brandText(i.message, brand) }));
   const result: AssistantResult = {
     reply: out.text.trim(),
     files,
     issues,
-    sources: [...sources.values()].slice(0, 12),
+    sources: [...sources.values()].slice(0, 12).map((x) => ({ ...x, section: brandText(x.section, brand) })),
     supply: out.supply,
     workspace: newWorkspace.current,
     usage: out.usage ?? null,

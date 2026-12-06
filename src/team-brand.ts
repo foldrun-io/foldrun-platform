@@ -21,6 +21,7 @@ import { platform, type MailFace } from "../../foldrun-core/src/platform.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { teamBrands } from "./schema.ts";
 import { writeFileWhole } from "./data-lock.ts";
+import { BRAND_URL } from "./settings.ts";
 
 export const BRANDS = ["foldrun", "cloudagent"] as const;
 export type Brand = (typeof BRANDS)[number];
@@ -65,14 +66,11 @@ export interface BrandFacts {
 const FOLDRUN_SUPPORT = "hello@foldrun.io";
 const FOLDRUN_INSTALL = "npm i -g foldrun";
 
+// The console's check (BRAND_URL) on every value, the environment's too: an
+// address goes into a copied shell command (the install line) and links.
 const setting = (env: string): string | null => {
   const v = platform.setting(env)?.trim().replace(/\/+$/, "");
-  if (!v) return null;
-  try {
-    return new URL(v).protocol === "https:" ? v : null;
-  } catch {
-    return null;
-  }
+  return v && BRAND_URL.test(v) ? v : null;
 };
 
 export function brandFacts(brand: Brand): BrandFacts {

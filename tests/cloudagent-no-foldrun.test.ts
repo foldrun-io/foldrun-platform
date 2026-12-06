@@ -98,3 +98,25 @@ test("the dashboard assistant on a CloudAgent team calls itself CloudAgent and i
   const outside = c.replace(/# This site's names[\s\S]*$/, "");
   assert.doesNotMatch(outside, /foldrun/i);
 });
+
+test("an environment address is held to the console's check: no query, space or shell character (Codex)", () => {
+  const was = process.env.FOLDRUN_CLOUDAGENT_SITE_URL;
+  try {
+    for (const bad of ["https://cloudagent.example/?x=1", "https://cloudagent.example/a b", "https://cloudagent.example/$(id)", "https://cloudagent.example/#f", "http://cloudagent.example"]) {
+      process.env.FOLDRUN_CLOUDAGENT_SITE_URL = bad;
+      assert.equal(tb.brandFacts("cloudagent").site, null, bad);
+      assert.doesNotMatch(tb.brandFacts("cloudagent").install, /cloudagent\.example/, bad);
+    }
+  } finally {
+    process.env.FOLDRUN_CLOUDAGENT_SITE_URL = was;
+  }
+});
+
+test("the assistant: the page's brand wins; names and doc headings put in as they are; findings and headings branded (Codex)", async () => {
+  const { assistantSystem, brandText } = await import("../src/assistant/engine.ts");
+  const c = assistantSystem("foldrun-demo", "cloudagent");
+  assert.match(c, /workspace "foldrun-demo"/, "the workspace's own name is kept");
+  assert.equal(brandText("name it in secrets: (Settings → Secrets, or foldrun secrets set)", "cloudagent"), "name it in secrets: (Settings → Secrets, or koder secrets set)");
+  assert.equal(brandText("appears nowhere in the foldrun docs — foldrun does not read it", "cloudagent"), "appears nowhere in the CloudAgent docs — CloudAgent does not read it");
+  assert.equal(brandText("foldrun's models", "foldrun"), "foldrun's models");
+});
