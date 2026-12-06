@@ -329,7 +329,7 @@ function pgDocs(): NonNullable<RecordsPort["docs"]> {
       one("DELETE FROM workspace_docs WHERE tenant = $1 AND workspace = $2 AND kind = $3 AND starts_with(key, $4)", [tenant, workspace, kind, prefix]);
     },
     list(tenant, workspace, kind) {
-      const r = pgSyncOne("SELECT key, data FROM workspace_docs WHERE tenant = $1 AND workspace = $2 AND kind = $3 ORDER BY key", [tenant, workspace, kind]);
+      const r = pgSyncOne("SELECT key, data FROM workspace_docs WHERE tenant = $1 AND workspace = $2 AND kind = $3 ORDER BY key COLLATE \"C\"", [tenant, workspace, kind]);
       return r.rows.map((x) => ({ key: x.key as string, data: x.data }));
     },
     append(tenant, workspace, kind, data, keep) {
