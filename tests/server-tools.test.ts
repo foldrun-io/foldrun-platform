@@ -2860,3 +2860,65 @@ test("FOL-719: POST /v1/browse with Foldrun-Keepalive: json waits the whole star
     await d.close();
   }
 });
+
+test("POST /v1/docs, FOL-629: a library read with no price is not for sale on a billed install (Context7 never asked); a read that came back is charged even when the client left", async () => {
+  const { billing } = await import("../src/billing.ts");
+  const b = billing() as { enabled: () => boolean; toolPrice?: (t: string) => number };
+  const saved = { enabled: b.enabled, toolPrice: b.toolPrice };
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  const d = await door.startGatewayDoor(0);
+  gw.setGatewayDepsForTests({ balance: async () => 10, key: () => "real-anthropic-key-0000" });
+  door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? row : null));
+  door.setGatewayTouchForTests(async () => {});
+  const ran: string[] = [];
+  let gate: () => void = () => {};
+  const opened = new Promise<void>((r) => (gate = r));
+  door.setServerToolRunnersForTests(() => ({
+    ...fakeRunners(),
+    docs: async (i) => {
+      ran.push(i.library);
+      await opened;
+      return { result: { library: "/vercel/next.js", title: "Next.js", asked: "next.js", text: "### Metadata", truncated: false }, via: "context7" };
+    },
+  }));
+  const day = new Date().toISOString().slice(0, 10);
+  const docRows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:docs_read");
+  const url = `http://127.0.0.1:${d.port}/v1/docs`;
+  const headers = { "content-type": "application/json", "x-api-key": "mda_good" };
+  const body = JSON.stringify({ input: { library: "next.js", topic: "metadata" } });
+  try {
+    b.enabled = () => true;
+    b.toolPrice = () => 0;
+    const unpriced = await fetch(url, { method: "POST", headers, body });
+    assert.equal(unpriced.status, 503, "billed install, no price: refused");
+    assert.match(String(((await unpriced.json()) as { error: { message: string } }).error.message), /not priced/);
+    assert.deepEqual(ran, [], "Context7 was never asked");
+    assert.deepEqual(await docRows(), []);
+
+    b.toolPrice = () => 0.01;
+    const gone = new AbortController();
+    const pending = fetch(url, { method: "POST", headers, body, signal: gone.signal }).catch(() => null);
+    for (let i = 0; i < 100 && !ran.length; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran, ["next.js"], "the read is running");
+    gone.abort();
+    await pending;
+    await new Promise((r) => setTimeout(r, 100));
+    gate();
+    let rows = await docRows();
+    for (let i = 0; i < 100 && !(rows.length && rows[0]!.status === "closed"); i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      rows = await docRows();
+    }
+    assert.deepEqual(rows.map((r) => [r.costUsd, r.status]), [[0.01, "closed"]], "the read came back, so it is charged though nobody was left to answer");
+  } finally {
+    b.enabled = saved.enabled;
+    b.toolPrice = saved.toolPrice;
+    door.setServerToolRunnersForTests(null);
+    door.setGatewayTouchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+    await d.close();
+  }
+});

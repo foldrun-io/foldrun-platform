@@ -44,7 +44,7 @@ import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/sr
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
 import { fetchPublic } from "./ssrf.ts";
@@ -1156,6 +1156,11 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     // credit, then the wallet, under every limit a model call meets; charged only when the docs came back.
     // A meter that did not answer is a 503 to retry, never a payment refusal (Codex review). foldrun's own docs are
     // free (FOL-628): no hold, no ledger row, the meter never asked.
+    // Not for sale without a price (FOL-629): refused before the hold, so Context7 is never asked for free.
+    if (!own && docsNotPriced()) {
+      if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
+      return fail(res, 503, "foldrun's tools: library docs are not priced on this platform yet — nothing was read", {}, "unavailable");
+    }
     const held = own
       ? { ok: true as const, close: async (_charged: boolean) => {} }
       : await holdToolCall(await toolPayerOf(who, customer || undefined), "docs_read", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", unanswered: true as const }));
@@ -1167,7 +1172,11 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     let charge = false;
     try {
       const got = await runners.docs(checked.input, { maxChars: RESULT_TEXT_MAX, signal: cancel.signal }).catch(() => ({ error: "unavailable" as const }));
-      if (cancel.signal.aborted) return;
+      // The client left while it ran: a read that came back is still charged (FOL-629), the answer just has nobody to go to.
+      if (cancel.signal.aborted) {
+        charge = !own && !("error" in got);
+        return;
+      }
       // Refused by foldrun's own limits (the key's rate, the account's caps) before anything was asked: a 429 to retry.
       // Context7's own 429 is a read that was admitted and ran, so it is a failed answer, as any other (Codex review).
       if ("error" in got && got.error === "too_many_requests" && !got.vendor) {
@@ -1924,7 +1933,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // the docs came back (not found, nothing for the topic, Context7 busy or
     // silent: free), as POST /v1/docs is.
     // foldrun's own docs (FOL-628, library "foldrun") are free: no hold, the meter never asked.
-    ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
+    ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : docsNotPriced() ? Promise.resolve({ error: "unavailable" as const }) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
     // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
     // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
     ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
