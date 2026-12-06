@@ -1858,7 +1858,8 @@ export interface ModelCallOptions {
   /** With operatorRun: the step has sub-agents of their own sandbox to hand
    *  work to (the lease's `delegates`, written by the runner from the agent
    *  file, never by the sandbox), so it may sit waiting on one past five
-   *  minutes with its prompt cache still wanted (FOL-456). */
+   *  minutes with its prompt cache still wanted (FOL-456). Read no more since
+   *  6 Dec 2026: every cache point is five minutes (see serveModelCall). */
   waitsOnOthers?: boolean;
   /** A run's call from the egress proxy (foldrun's door): the provider its
    *  lease was granted for — a model of another is refused — and whether
@@ -2605,36 +2606,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // business (owner, 23 Nov 2026), and Anthropic refuses a login call
   // without it — the account's cloud step, Claude Code itself, sends it.
   const onLoginCredential = who.grant.credential === "login" || operator?.kind === "login";
-  // The body a meter reads has every cache point five minutes (shortCache),
-  // made only when a call is metered: a login's call goes from the body as
-  // sent, made an hour (routedBody); a waiting step's is made an hour after
-  // it is admitted (stepWaits). Not on an operator's call that is not
-  // metered: no price check reads it, and the hour it asked for is sent as
-  // asked (Codex review).
   const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin) ? withClaudeCodeIdentity(namedBody) : namedBody;
-  const unmeteredOperator = !!opts.operatorRun && operator !== null && !opts.operatorMetered;
-  const shortens = sp.format === "anthropic" && !unmeteredOperator && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens");
+  // Every cache point leaves the door five minutes long, on every key and every call (owner, 6 Dec 2026: "we have
+  // unified door every where … it should be 5 mins every where"). An hour asked for by the caller (Claude Code and
+  // Claude Desktop ask for it) is made five minutes; a point with no ttl is five minutes already. Replaces the hour
+  // a login key's calls had (14 Nov 2026) and the hour a run's step that waits on sub-agents had (FOL-456).
+  const shortens = sp.format === "anthropic" && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens");
   let meteredBody: Buffer | null | undefined;
   const customerBody = (): Buffer | null => (meteredBody === undefined ? (meteredBody = shortens ? shortCache(asSent) : asSent) : meteredBody);
-  // A Claude login is a subscription: its cache points are kept an hour, as
-  // Claude Code keeps them when it is signed in itself (see longCache).
-  // Not on the operator's login: that call is metered at the price list,
-  // which prices the caller's own cache points (Codex review, 23 Nov 2026).
-  // The one case on the operator's login (FOL-456): a run's step that hands
-  // work to sub-agents and waits for them (opts.waitsOnOthers: the lease's
-  // word, not the body's — a process in the sandbox writes the body and could
-  // name a tool to ask for the hour; Codex review). Measured on two real
-  // runs: a planner re-wrote 161k of its 218k cache tokens after waits of 5
-  // and 11 minutes; the hour made such steps cheaper (0.80-0.98 of the
-  // five-minute weight) and every other step dearer (1.07-1.40), so the
-  // others keep five minutes. The meter is unchanged: a cache write is
-  // counted as one figure whatever its life, at the price list's
-  // five-minute price, so the step is never charged more for the hour.
-  // It is admitted and priced as the caller sent it (an hour asked for by a
-  // caller is refused as unpriced: model-gateway.ts paidExtra) and made an
-  // hour only on the body that leaves, just before the send below.
-  const stepWaits = !!opts.operatorRun && opts.waitsOnOthers === true && operator?.kind === "login" && pathname === "/v1/messages";
-  const routedBody = who.grant.credential === "login" && pathname === "/v1/messages" ? longCache(asSent) : customerBody();
+  const routedBody = customerBody();
   // The model is known from here: every refusal below (a plan's share used,
   // the wallet, the provider's own answer) says which model it was for. Only
   // a caller the door noted gets it — the egress proxy's run calls have none,
@@ -2982,7 +2962,6 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let upstream: Response;
   const triedLogins = new Set<string>();
   // A step that waits on others, on the operator's login: the hour (FOL-456).
-  if (stepWaits) sendBody = longCache(sendBody);
   for (let tries = 0; ; tries++) {
     let reply: Response | null = null;
     let threw: unknown = null;
@@ -3992,22 +3971,6 @@ export function mapModel(body: Buffer | null, models: GatewayGrant["models"]): B
   return to ? Buffer.from(JSON.stringify({ ...json, model: to })) : body;
 }
 
-/** Every prompt-cache point in a Messages body, kept an hour (14 Nov 2026).
- *  Claude Code picks the cache's life itself: an hour when it is signed in to
- *  a Claude subscription, five minutes when it is handed a key — and through
- *  the gateway it only ever sees a key, so a login key's sessions went cold
- *  after five minutes away (proven on prod: every write `ephemeral_5m`). A
- *  login key IS a subscription, so its calls get the hour Claude Code would
- *  have asked for. Only the places a cache point may stand are touched — the
- *  body, tools, system blocks, message blocks and a tool result's blocks —
- *  never a tool's input; every point becomes 1h, so the API's rule that
- *  longer points come before shorter ones always holds. The same body in
- *  gives the same body out, so the cached prefix stays byte-stable turn to
- *  turn. Returned as it came when nothing changes or it is not JSON. */
-export function longCache(body: Buffer | null): Buffer | null {
-  return cacheTtl(body, "1h");
-}
-
 /** The body with every hour-long cache point made five minutes. A metered
  *  call is priced at the price list's cache-write figure, which is the
  *  five-minute one, and an hour asked for is refused there as unpriced
@@ -4022,7 +3985,7 @@ export function shortCache(body: Buffer | null): Buffer | null {
   return cacheTtl(body, "5m");
 }
 
-function cacheTtl(body: Buffer | null, ttl: "1h" | "5m"): Buffer | null {
+function cacheTtl(body: Buffer | null, ttl: "5m"): Buffer | null {
   if (!body) return body;
   let json: Record<string, unknown>;
   try {
