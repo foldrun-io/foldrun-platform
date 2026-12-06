@@ -919,7 +919,7 @@ test("Claude Code identity: a plan key's call from Claude Code opens with the li
   for (const ua of [undefined, "", "curl/8.4.0", "python-httpx/0.27", "anthropic-sdk-python/1.2", "my-claude-cli/1"]) assert.ok(!door.fromClaudeCode(ua), String(ua));
 });
 
-test("a run's step on the operator's Claude login: its cache points are kept an hour only when it waits on others (FOL-456)", async () => {
+test("a run's step on the operator's Claude login: its cache points are five minutes, waiting on others or not (owner, 6 Dec 2026; was FOL-456's hour)", async () => {
   const seenBodies: string[] = [];
   let cred: ReturnType<typeof door.operatorCredential> = { kind: "login", value: "sk-ant-oat01-operator" };
   door.setGatewayOperatorCredentialForTests(() => cred);
@@ -956,13 +956,12 @@ test("a run's step on the operator's Claude login: its cache points are kept an 
         return [...body.system.map((x: { cache_control?: unknown }) => x.cache_control), body.messages[0].content[0].cache_control].filter(Boolean);
       };
       const tool = (name: string) => ({ name, description: "d", input_schema: { type: "object" } });
-      const hour = { type: "ephemeral", ttl: "1h" };
       const five = { type: "ephemeral" };
-      assert.deepEqual(await send(step(true, true), [tool("Read")]), [hour, hour], "a step with sub-agents of their own sandbox: an hour");
+      assert.deepEqual(await send(step(true, true), [tool("Read")]), [five, five], "a step with sub-agents of their own sandbox: five minutes too");
       assert.equal(up.seen[up.seen.length - 1].headers.authorization, "Bearer sk-ant-oat01-operator");
-      assert.deepEqual(await send(step(true, true), [tool("Read")]), [hour, hour]);
+      assert.deepEqual(await send(step(true, true), [tool("Read")]), [five, five]);
       assert.equal(seenBodies[0], seenBodies[1], "the same body in, the same body out: the cached prefix holds");
-      assert.deepEqual(await send(step(true, true, false), [tool("Read")]), [hour, hour], "the same when the runtime, not the door, meters the step");
+      assert.deepEqual(await send(step(true, true, false), [tool("Read")]), [five, five], "the same when the runtime, not the door, meters the step");
       // The lease decides, never the body: a process in the sandbox may name any tool.
       assert.deepEqual(await send(step(true, false), [tool("mcp__foldrun_delegate__delegate_reader")]), [five, five], "a step with no sub-agents keeps five minutes, whatever tools its body names");
       assert.deepEqual(await send(step(true, false, false), []), [five, five]);
@@ -978,40 +977,7 @@ test("a run's step on the operator's Claude login: its cache points are kept an 
   }
 });
 
-test("longCache: every cache point a Messages body may hold becomes 1h; a tool's input and anything else is left alone", () => {
-  const eph = { type: "ephemeral" };
-  const body = {
-    model: "claude-x",
-    cache_control: eph,
-    tools: [{ name: "Bash", input_schema: {}, cache_control: eph }],
-    system: [{ type: "text", text: "s1" }, { type: "text", text: "s2", cache_control: { type: "ephemeral", ttl: "5m" } }],
-    messages: [
-      { role: "user", content: "plain" },
-      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "x", input: { cache_control: eph } }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "r", cache_control: eph }], cache_control: eph }, { type: "text", text: "next", cache_control: eph }] },
-    ],
-  };
-  const out = JSON.parse(door.longCache(Buffer.from(JSON.stringify(body)))!.toString());
-  const h1 = { type: "ephemeral", ttl: "1h" };
-  assert.deepEqual(out.cache_control, h1);
-  assert.deepEqual(out.tools[0].cache_control, h1);
-  assert.equal(out.system[0].cache_control, undefined);
-  assert.deepEqual(out.system[1].cache_control, h1, "an explicit 5m becomes 1h too, so longer points never follow shorter ones");
-  assert.deepEqual(out.messages[1].content[0].input, { cache_control: eph }, "a tool's input is the model's words, never touched");
-  assert.deepEqual(out.messages[2].content[0].cache_control, h1);
-  assert.deepEqual(out.messages[2].content[0].content[0].cache_control, h1);
-  assert.deepEqual(out.messages[2].content[1].cache_control, h1);
-  assert.equal(out.messages[0].content, "plain");
-  // Nothing to change, or not JSON: the very same buffer back.
-  const none = Buffer.from(JSON.stringify({ model: "claude-x", messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control: h1 }] }] }));
-  assert.equal(door.longCache(none), none);
-  const junk = Buffer.from("not json");
-  assert.equal(door.longCache(junk), junk);
-  // The same body in gives the same bytes out, so the cached prefix is stable turn to turn.
-  assert.equal(door.longCache(Buffer.from(JSON.stringify(body)))!.toString(), door.longCache(Buffer.from(JSON.stringify(body)))!.toString());
-});
-
-test("a login key's cache points go upstream as 1h; a metered key's go as the caller sent them", async () => {
+test("a login key's cache points go upstream five minutes long, as a metered key's do (owner, 6 Dec 2026)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
   add(table, "mda_metered");
@@ -1032,10 +998,11 @@ test("a login key's cache points go upstream as 1h; a metered key's go as the ca
       await r1.text();
       const b1 = JSON.parse(up.seen[0].body);
       // Claude Code's identity line opens it (withClaudeCodeIdentity); the
-      // caller's own block keeps its cache point, an hour long.
+      // caller's own block keeps its cache point, five minutes long.
       assert.equal(b1.system[0].text, door.CLAUDE_CODE_IDENTITY);
-      assert.deepEqual(b1.system.find((b: { text: string }) => b.text === "sys").cache_control, { type: "ephemeral", ttl: "1h" });
-      assert.deepEqual(b1.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
+      assert.deepEqual(b1.system.find((b: { text: string }) => b.text === "sys").cache_control, { type: "ephemeral" });
+      assert.deepEqual(b1.messages[0].content[0].cache_control, { type: "ephemeral" });
+      assert.doesNotMatch(up.seen[0].body, /"ttl":"1h"/);
       const r2 = await send(url, "mda_metered");
       assert.equal(r2.status, 200);
       await r2.text();
@@ -1108,9 +1075,9 @@ test("a login key's call from Claude Code goes upstream opening with Claude Code
       };
       // A background call: no system prompt at all.
       assert.deepEqual((await seen(await send(url, "mda_login", CC))).system, [{ type: "text", text: door.CLAUDE_CODE_IDENTITY }]);
-      // One with its own prompt: the line first, the prompt kept, its cache point an hour.
+      // One with its own prompt: the line first, the prompt kept, its cache point five minutes.
       const own = await seen(await send(url, "mda_login", CC, [{ type: "text", text: "Write a title.", cache_control: { type: "ephemeral" } }]));
-      assert.deepEqual(own.system, [{ type: "text", text: door.CLAUDE_CODE_IDENTITY }, { type: "text", text: "Write a title.", cache_control: { type: "ephemeral", ttl: "1h" } }]);
+      assert.deepEqual(own.system, [{ type: "text", text: door.CLAUDE_CODE_IDENTITY }, { type: "text", text: "Write a title.", cache_control: { type: "ephemeral" } }]);
       // The main conversation already opens with it: not added twice.
       const main = await seen(await send(url, "mda_login", CC, [{ type: "text", text: door.CLAUDE_CODE_IDENTITY }, { type: "text", text: "rest" }]));
       assert.deepEqual(main.system.map((b: { text: string }) => b.text), [door.CLAUDE_CODE_IDENTITY, "rest"]);
@@ -2701,7 +2668,7 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "the hold closed at nothing: the 529 was not billed");
       });
       // The share's window turned over while it waited: the plan covers the
-      // retry — nothing charged, the subscription's hour-long cache points back.
+      // retry — nothing charged; its cache points stay five minutes.
       cooled = false;
       then = "plan";
       await withDoor({}, table, async ({ url, up }) => {
@@ -2713,7 +2680,7 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
         await res.text();
         assert.equal(up.seen.length, 2);
         assert.doesNotMatch(up.seen[0].body, /"ttl":"1h"/, "the first try priced as the API");
-        assert.match(up.seen[1].body, /"ttl":"1h"/, "the retry on the subscription's body");
+        assert.doesNotMatch(up.seen[1].body, /"ttl":"1h"/, "the retry five minutes too (owner, 6 Dec 2026)");
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "nothing charged");
       });
     });
