@@ -54,11 +54,15 @@ test("the baseline migrates a fresh database once, and again is a no-op", opts, 
     FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() LOOP
       EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', t);
     END LOOP;
-    FOR f IN SELECT p.oid, p.prokind FROM pg_proc p
-      WHERE p.pronamespace = current_schema()::regnamespace AND p.prokind IN ('f', 'p', 'a')
+    FOR f IN SELECT p.oid, p.prokind, p.pronargs FROM pg_proc p
+      WHERE p.pronamespace = current_schema()::regnamespace AND p.prokind IN ('f', 'w', 'p', 'a')
         AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
       CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_proc WHERE oid = f.oid);
-      EXECUTE format('DROP %s %s CASCADE', CASE f.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END, f.oid::regprocedure);
+      IF f.prokind = 'a' AND f.pronargs = 0 THEN
+        EXECUTE format('DROP AGGREGATE %s(*) CASCADE', f.oid::regproc);
+      ELSE
+        EXECUTE format('DROP %s %s CASCADE', CASE f.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END, f.oid::regprocedure);
+      END IF;
     END LOOP;
     FOR t IN SELECT c.relname FROM pg_class c
       WHERE c.relkind = 'S' AND c.relnamespace = current_schema()::regnamespace
