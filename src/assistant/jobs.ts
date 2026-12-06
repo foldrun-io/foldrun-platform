@@ -30,7 +30,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir } from "../../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../../foldrun-core/src/paths.ts";
-import { databaseEnabled, orm, tx } from "../db.ts";
+import { databaseEnabled, orm, tx, poolStats, resetPool } from "../db.ts";
 import { cache, cacheConnected } from "../cache.ts";
 import { askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
 import { saveConversation, type StoredMessage } from "./conversations.ts";
@@ -559,9 +559,17 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
+  // A failing database is not asked again 3 times a second (prod,
+  // 5 Dec 2026, 36,000 errors from one pod in 3 hours): each failure in a row
+  // doubles the wait, up to 30 s; one tick runs at a time; every 5th failure
+  // in a row drops the pool, so a dead connection is not the one tried again.
+  let fails = 0;
+  let waitUntil = 0;
+  let ticking = false;
 
   const tick = async () => {
-    if (stopping) return;
+    if (stopping || ticking || Date.now() < waitUntil) return;
+    ticking = true;
     try {
       if (Date.now() - lastReap > 30_000) {
         lastReap = Date.now();
@@ -579,8 +587,21 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
         const p = runAssistantJob(job).finally(() => held.delete(job.id));
         held.set(job.id, p);
       }
+      if (fails) {
+        opsLog("info", "assistant.worker_recovered", { tries: fails });
+        fails = 0;
+      }
     } catch (err) {
-      opsError("assistant.worker_failed", err);
+      fails += 1;
+      const wait = Math.min(30_000, 300 * 2 ** fails);
+      waitUntil = Date.now() + wait;
+      opsError("assistant.worker_failed", err, { tries: fails, ms: wait, count: held.size, ...poolStats() });
+      if (fails % 5 === 0) {
+        opsLog("warn", "assistant.worker_pool_reset", { tries: fails });
+        await resetPool();
+      }
+    } finally {
+      ticking = false;
     }
   };
   const timer = setInterval(() => void tick(), pollMs);
