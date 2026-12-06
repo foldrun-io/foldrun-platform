@@ -99,6 +99,7 @@ test("CloudAgent's docs unset: the docs link is left out, never foldrun's", () =
   try {
     const e = cat.catalogError("authentication_error", "API key revoked", "key_revoked", 401, "cloudagent");
     assert.equal((e.foldrun as { docs?: string }).docs, undefined);
+    assert.equal(words.sayInBrand("foldrun's docs are not on this server: read them at https://docs.foldrun.io", "cloudagent"), "CloudAgent's docs are not on this server");
   } finally {
     process.env.FOLDRUN_CLOUDAGENT_DOCS_URL = was;
   }

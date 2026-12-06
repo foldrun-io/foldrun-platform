@@ -42,6 +42,8 @@ export function sayInBrand(text: string, brand: Brand): string {
   return (
     text
       // foldrun's docs: CloudAgent's at the same page, else no address of foldrun's.
+      // With no docs site of CloudAgent's, "read them at <foldrun's>" points nowhere: dropped (Codex r3).
+      .replace(/[:,;]? read (?:them|it) at https:\/\/docs\.foldrun\.io[^\s)`'"]*/g, (m) => (f.docs ? m : ""))
       .replace(/https:\/\/docs\.foldrun\.io(\/[^\s)`'"]*)?/g, (_url, rest: string | undefined) => (f.docs ? `${f.docs}${rest && rest !== "/" ? rest : ""}` : "the docs"))
       // The installer: CloudAgent's own (its site), never npm's foldrun package.
       .replace(/npm i(?:nstall)? -g foldrun(?:@[\w.-]+)?/g, f.site ? f.install : `the latest ${f.cli}`)
