@@ -1252,6 +1252,16 @@ export async function holdToolCall(
   };
 }
 
+/** FOL-629 (owner 1 Dec 2026: docs and extract are never free): on a billed install a library's docs read with no
+ *  price in the console (pricing.tool_docs unset or 0) is not for sale, refused before anything is asked of Context7.
+ *  An install without billing reads free, as every tool does there. */
+export function docsNotPriced(): boolean {
+  const b = billing();
+  if (!b.enabled()) return false;
+  const listed = b.toolPrice?.("docs_read");
+  return !(typeof listed === "number" && Number.isFinite(listed) && listed > 0);
+}
+
 /** extract's hold (FOL-569): what the work is held at, then settled at what the engine reported. */
 export type ExtractHold =
   | { ok: true; holdId: string | null; touch: () => Promise<void>; settle: (usd: number) => Promise<void> }
