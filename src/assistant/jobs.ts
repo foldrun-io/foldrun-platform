@@ -546,12 +546,64 @@ export async function runAssistantJob(job: AssistantJob): Promise<void> {
 let loop: { stop: () => Promise<void> } | null = null;
 
 /**
+ * One tick of a loop that polls the database, made safe for a database that
+ * is failing (prod, 5 Dec 2026: a staging assistant pod asked a broken
+ * database 3 times a second for 3 hours, 36,000 errors). One tick runs at a
+ * time; each failure in a row doubles the wait (300 ms × 2^n, up to 30 s);
+ * every 5th failure in a row calls `reset` (drop the pool). A pooled query has
+ * no server deadline (the transaction pooler takes no statement_timeout), so a
+ * tick that takes longer than `deadlineMs` is given up and counted as a
+ * failure: one stuck query must not stop the loop for good. `body` returns
+ * whether a database call answered; only then is recovery said.
+ */
+export function backoffTick(
+  body: () => Promise<boolean>,
+  o: {
+    deadlineMs?: number;
+    skip?: () => boolean;
+    failed: (err: unknown, tries: number, ms: number) => void;
+    recovered: (tries: number) => void;
+    reset: (tries: number) => void;
+  },
+): () => Promise<void> {
+  const deadlineMs = o.deadlineMs ?? 60_000;
+  let fails = 0;
+  let waitUntil = 0;
+  let ticking = false;
+  return async () => {
+    if (o.skip?.() || ticking || Date.now() < waitUntil) return;
+    ticking = true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("tick timed out"), { opsReason: "tick_timeout" })), deadlineMs);
+        timer.unref?.();
+      });
+      const answered = await Promise.race([body(), deadline]);
+      if (answered && fails) {
+        o.recovered(fails);
+        fails = 0;
+      }
+    } catch (err) {
+      fails += 1;
+      const wait = Math.min(30_000, 300 * 2 ** fails);
+      waitUntil = Date.now() + wait;
+      o.failed(err, fails, wait);
+      if (fails % 5 === 0) o.reset(fails);
+    } finally {
+      clearTimeout(timer);
+      ticking = false;
+    }
+  };
+}
+
+/**
  * The worker's assistant loop: claim while there is room, heartbeat what it
  * holds, reap the dead, sweep old event files. One per process. On stop it
  * claims nothing more and waits (up to the wall clock) for what it holds —
  * a reply cut short is spent and uncharged.
  */
-export function startAssistantWorker(opts: { concurrency?: number; pollMs?: number } = {}): { stop: () => Promise<void> } {
+export function startAssistantWorker(opts: { concurrency?: number; pollMs?: number; tickDeadlineMs?: number } = {}): { stop: () => Promise<void> } {
   if (loop) return loop;
   const concurrency = opts.concurrency ?? WORKER_CONCURRENCY;
   const pollMs = opts.pollMs ?? 300;
@@ -559,51 +611,40 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
-  // A failing database is not asked again 3 times a second (prod,
-  // 5 Dec 2026, 36,000 errors from one pod in 3 hours): each failure in a row
-  // doubles the wait, up to 30 s; one tick runs at a time; every 5th failure
-  // in a row drops the pool, so a dead connection is not the one tried again.
-  let fails = 0;
-  let waitUntil = 0;
-  let ticking = false;
-
-  const tick = async () => {
-    if (stopping || ticking || Date.now() < waitUntil) return;
-    ticking = true;
-    try {
-      if (Date.now() - lastReap > 30_000) {
-        lastReap = Date.now();
-        const n = await reapStaleAssistantJobs();
-        if (n) opsLog("info", "assistant.orphans_ended", { count: n });
-        await heartbeat([...held.keys()]);
-      }
-      if (Date.now() - lastSweep > 600_000) {
-        lastSweep = Date.now();
-        sweepAssistantEvents();
-      }
-      while (!stopping && held.size < concurrency) {
-        const job = await claimAssistantJob();
-        if (!job) break;
-        const p = runAssistantJob(job).finally(() => held.delete(job.id));
-        held.set(job.id, p);
-      }
-      if (fails) {
-        opsLog("info", "assistant.worker_recovered", { tries: fails });
-        fails = 0;
-      }
-    } catch (err) {
-      fails += 1;
-      const wait = Math.min(30_000, 300 * 2 ** fails);
-      waitUntil = Date.now() + wait;
-      opsError("assistant.worker_failed", err, { tries: fails, ms: wait, count: held.size, ...poolStats() });
-      if (fails % 5 === 0) {
-        opsLog("warn", "assistant.worker_pool_reset", { tries: fails });
-        await resetPool();
-      }
-    } finally {
-      ticking = false;
+  const body = async (): Promise<boolean> => {
+    let answered = false;
+    if (Date.now() - lastReap > 30_000) {
+      const n = await reapStaleAssistantJobs();
+      if (n) opsLog("info", "assistant.orphans_ended", { count: n });
+      await heartbeat([...held.keys()]);
+      lastReap = Date.now();
+      answered = true;
     }
+    if (Date.now() - lastSweep > 600_000) {
+      lastSweep = Date.now();
+      sweepAssistantEvents();
+    }
+    while (!stopping && held.size < concurrency) {
+      const job = await claimAssistantJob();
+      answered = true;
+      if (!job) break;
+      const p = runAssistantJob(job).finally(() => held.delete(job.id));
+      held.set(job.id, p);
+    }
+    return answered;
   };
+  const tick = backoffTick(body, {
+    deadlineMs: opts.tickDeadlineMs,
+    skip: () => stopping,
+    failed: (err, tries, ms) => opsError("assistant.worker_failed", err, { tries, ms, count: held.size, ...poolStats() }),
+    recovered: (tries) => opsLog("info", "assistant.worker_recovered", { tries }),
+    reset: (tries) => {
+      opsLog("warn", "assistant.worker_pool_reset", { tries });
+      // Not awaited: end() waits for every lent client, and one held by a
+      // stalled query would keep this loop from trying the new pool.
+      void resetPool();
+    },
+  });
   const timer = setInterval(() => void tick(), pollMs);
   timer.unref?.();
   const beat = setInterval(() => void heartbeat([...held.keys()]).catch(() => undefined), 20_000);
