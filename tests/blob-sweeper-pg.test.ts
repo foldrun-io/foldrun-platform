@@ -88,7 +88,8 @@ if (!url) {
   }
   const key = (text: string) => m.manifest.blobObjectKey(T, m.manifest.sha256Hex(Buffer.from(text)));
   const exists = async (d: ReturnType<typeof deps>, k: string) => (await d.blobs.head(k)) !== null;
-  const opts = (o: Partial<import("../../foldrun-core/src/blob-sweeper.ts").SweepOptions> = {}) => ({ dryRun: false, delayMs: 0, minAgeMs: 0, maxDeletes: 1000, tenants: [T], ...o });
+  // minAgeMs below zero: an object's age is the database's now() minus the store's modified time (two clocks; Docker's VM clock runs behind the host's on a laptop, FOL-624), so "no minimum age" must hold when the store's clock is ahead.
+  const opts = (o: Partial<import("../../foldrun-core/src/blob-sweeper.ts").SweepOptions> = {}) => ({ dryRun: false, delayMs: 0, minAgeMs: -3_600_000, maxDeletes: 1000, tenants: [T], ...o });
   const tick = () => new Promise((r) => setTimeout(r, 15));
 
   test("marks: first seen is kept by the database, an existing one keeps its time, clear removes", async () => {
