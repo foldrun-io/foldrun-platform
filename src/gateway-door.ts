@@ -61,6 +61,8 @@ import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
+import { brandOfHost } from "./brand-words.ts";
+import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
 import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
@@ -207,6 +209,10 @@ interface Caller {
   model?: string;
 }
 const callers = new WeakMap<http.ServerResponse, Caller>();
+/** The brand each answer is said in: its request's Host (CloudAgent's on a
+ *  host FOLDRUN_CLOUDAGENT_HOSTS lists; runbook step 0, 7 Dec 2026). */
+const answerBrands = new WeakMap<http.ServerResponse, Brand>();
+const brandOf = (res: http.ServerResponse): Brand => answerBrands.get(res) ?? "foldrun";
 function noteCaller(res: http.ServerResponse, c: Caller): void {
   callers.set(res, c);
 }
@@ -236,7 +242,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status), ...(fields ?? {}) }, request_id: requestId });
+  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res)), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -503,29 +509,31 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 
 /** One line for Claude Code's status line:
  *  `foldrun · $3.12 of $20.00 · today $1.10 of $5.00`. */
-export function usageLine(u: GatewayUsage): string {
+export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
+  const name = BRAND_NAMES[brand];
   if (!u.metered) {
     // A share that is kept: each window's part used, `limit reached` at 100%.
     const parts = (u.limits ?? []).filter((w) => w.percent !== null).map((w) => ({ name: w.name, pct: w.percent as number }));
-    if (!parts.length) return "foldrun · included in your plan";
-    return `foldrun · ${parts.map((x) => `${x.name} ${Math.min(x.pct, 100)}%`).join(" · ")}${parts.some((x) => x.pct >= 100) ? " · limit reached" : ""}`;
+    if (!parts.length) return `${name} · included in your plan`;
+    return `${name} · ${parts.map((x) => `${x.name} ${Math.min(x.pct, 100)}%`).join(" · ")}${parts.some((x) => x.pct >= 100) ? " · limit reached" : ""}`;
   }
   const all = u.capUsd === null ? `${usd(u.spentUsd)} spent` : `${usd(u.spentUsd)} of ${usd(u.capUsd)}`;
   const today = u.dailyUsd === null ? `today ${usd(u.todayUsd)}` : `today ${usd(u.todayUsd)} of ${usd(u.dailyUsd)}`;
   const reached = (u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd);
-  return `foldrun · ${all} · ${today}${reached ? " · limit reached" : ""}`;
+  return `${name} · ${all} · ${today}${reached ? " · limit reached" : ""}`;
 }
 
 /** A refused key, in a few words for the status line. */
-export function refusalLine(status: number, message: string): string {
-  if (status === 403 && /no model access/.test(message)) return "foldrun · key has no model access";
-  if (status === 403) return "foldrun · not a gateway key";
-  if (/revoked/.test(message)) return "foldrun · key revoked";
-  if (/expired/.test(message)) return "foldrun · key expired";
-  if (/^send your foldrun gateway key/.test(message)) return "foldrun · no key set";
-  if (status === 401) return "foldrun · key not valid";
-  if (status === 429) return "foldrun · usage asked too often";
-  return "foldrun · usage not available";
+export function refusalLine(status: number, message: string, brand: Brand = "foldrun"): string {
+  const name = BRAND_NAMES[brand];
+  if (status === 403 && /no model access/.test(message)) return `${name} · key has no model access`;
+  if (status === 403) return `${name} · not a gateway key`;
+  if (/revoked/.test(message)) return `${name} · key revoked`;
+  if (/expired/.test(message)) return `${name} · key expired`;
+  if (/^send your (foldrun|CloudAgent) gateway key/.test(message)) return `${name} · no key set`;
+  if (status === 401) return `${name} · key not valid`;
+  if (status === 429) return `${name} · usage asked too often`;
+  return `${name} · usage not available`;
 }
 
 /** The most usage answers one key gets a minute, apart from its call rate:
@@ -542,7 +550,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
     const who = callers.get(res);
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: "usage", status, reason: reason ?? REASONS[status] ?? "refused", tenant: who?.tenant, key: who?.key });
     res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...extra });
-    res.end(refusalLine(status, message) + "\n");
+    res.end(refusalLine(status, message, brandOf(res)) + "\n");
   };
   if (!keyLookupReplaced() && !databaseEnabled()) return refuse(503, "the gateway needs the platform's database");
   let u: GatewayUsage;
@@ -566,7 +574,7 @@ async function usageRoute(req: http.IncomingMessage, res: http.ServerResponse): 
   }
   if (line) {
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-    return void res.end(usageLine(u) + "\n");
+    return void res.end(usageLine(u, brandOf(res)) + "\n");
   }
   res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(u));
@@ -4548,6 +4556,9 @@ export function startGatewayDoor(listenPort = port()): Promise<{ port: number; c
       // Draining: this response is the connection's last, said so, and the
       // CLIENT (nginx) retires the connection after it — no race (below).
       if (doorDraining) res.setHeader("connection", "close");
+      // The brand this answer speaks (runbook step 0): its Host's. nginx
+      // passes the Host on every route it sends here (api., llm., /gateway/).
+      answerBrands.set(res, brandOfHost(req.headers.host));
       // The operator's notice for callers in Iran (FOL-402), on every answer
       // to one: set here so a refusal, a stream and a usage line all carry it.
       // A bad notice never stops a model call (Codex, FOL-402).

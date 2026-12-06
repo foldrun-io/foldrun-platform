@@ -16,6 +16,9 @@
 // (foldrun-web server/error-shape.ts) for the codes listed here; a code not
 // listed keeps its message as it was.
 
+import { sayInBrand } from "./brand-words.ts";
+import { brandDocsLink, type Brand } from "./team-brand.ts";
+
 export type CommandKind = "diagnose" | "repair";
 
 export interface CatalogEntry {
@@ -87,8 +90,20 @@ export function actionFirst(message: string, e: FoldrunError | null): string {
   return what ? `${fix}: ${what}` : fix;
 }
 
-/** Anthropic's `error` object for a refusal, with the catalog's fields. */
-export function catalogError(type: string, message: string, code: string | undefined, status: number): Record<string, unknown> {
-  const e = foldrunError(code, status);
-  return { type, message: actionFirst(message, e), ...(code ? { code } : {}), ...(e ? { foldrun: e } : {}) };
+/** A catalog entry as a brand says it (CloudAgent runbook step 0, 7 Dec
+ *  2026): foldrun's as it is; CloudAgent's with koder's command, its fix in
+ *  its words and its own docs (none when CloudAgent names no docs site).
+ *  The field keeps its name, `foldrun`: programs read it. */
+export function brandedError(e: FoldrunError | null, brand: Brand): FoldrunError | null {
+  if (!e || brand === "foldrun") return e;
+  const { docs, ...rest } = e;
+  const link = docs ? brandDocsLink(docs, brand) : null;
+  return { ...rest, fix: sayInBrand(e.fix, brand), ...(e.command ? { command: sayInBrand(`\`${e.command}\``, brand).slice(1, -1) } : {}), ...(link ? { docs: link } : {}) };
+}
+
+/** Anthropic's `error` object for a refusal, with the catalog's fields, in
+ *  the brand of the host it is answered on (foldrun unless told). */
+export function catalogError(type: string, message: string, code: string | undefined, status: number, brand: Brand = "foldrun"): Record<string, unknown> {
+  const e = brandedError(foldrunError(code, status), brand);
+  return { type, message: sayInBrand(actionFirst(message, e), brand), ...(code ? { code } : {}), ...(e ? { foldrun: e } : {}) };
 }
