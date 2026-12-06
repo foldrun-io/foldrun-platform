@@ -41,6 +41,11 @@ async function setup() {
   await q.execute(`DELETE FROM run_records WHERE tenant LIKE 'trk-%'`);
   await q.execute(`DELETE FROM platform_settings WHERE key LIKE 'plans.end_customers_%'`);
   await q.execute(`DELETE FROM memberships WHERE tenant LIKE 'trk-%'`);
+  // Its accounts keep their records in files: a records_routing row another
+  // live-DB file left (('*', '*') 'database') made every account read as
+  // moved to Postgres, so a folder without its tree no longer held pass 1
+  // open and two tests here failed in a full run with a database (6 Dec 2026).
+  await q.execute(`DELETE FROM records_routing WHERE tenant LIKE 'trk-%' OR (tenant = '*' AND workspace = '*')`);
   for (const d of fs.readdirSync(process.env.FOLDRUN_DATA!)) if (d.startsWith("trk-")) fs.rmSync(path.join(process.env.FOLDRUN_DATA!, d), { recursive: true, force: true });
   await q.execute(`DELETE FROM audit_log WHERE tenant LIKE 'trk-%'`);
   account(T);
