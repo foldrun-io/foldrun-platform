@@ -46,7 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
-import { teamBrand, brandedMail, cloudagentPublicUrl, BRAND_NAMES } from "./team-brand.ts";
+import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -589,7 +589,6 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
   const to = await ownerEmail(tenant);
   // The team's home brand (CloudAgent plan, 4 Dec 2026): its sender, name and address.
   const brand = await teamBrand(tenant);
-  const name = BRAND_NAMES[brand];
   const mail = brandedMail(platformMail(tenant), brand);
   if (!to || !mail) {
     opsLog("error", "webhooks.switched_off_untold", { tenant, workspace, reason: to ? "no_mail_credential" : "no_owner_address" });
@@ -597,40 +596,40 @@ async function mailDisabled(tenant: string, workspace: string, e: EndpointRow): 
   }
   const base = ((brand === "cloudagent" ? cloudagentPublicUrl() : "") || process.env.FOLDRUN_PUBLIC_URL || "").replace(/\/+$/, "");
   const subId = subOfKey(workspace);
+  const sub = subId ? await getSubscription(tenant, subId) : null;
+  const m = switchedOffMail({ brand, workspace, subId, description: sub?.description ?? null, origin: originOf(sub?.url ?? ""), shown: subId ? "" : webhookTarget(tenant, workspace).shown, reason: String(e.disabledReason), base });
+  await sendMail({ tenant, mail, face: mailFaceOf(brand), to, category: "account", ...(subId ? {} : { workspace }), subject: m.subject, text: m.text });
+}
+
+/** The mail that says a webhook was switched off, in the team's brand's
+ *  words: its name, its CLI's command (`koder` on CloudAgent), its address. */
+export function switchedOffMail(d: { brand: Brand; workspace: string; subId: string | null; description: string | null; origin: string; shown: string; reason: string; base: string }): { subject: string; text: string } {
+  const name = BRAND_NAMES[d.brand];
+  // The CLI's own word for the brand (`koder` on CloudAgent).
+  const cli = brandFacts(d.brand).cli;
+  const { workspace, subId, base } = d;
   if (subId) {
-    const sub = await getSubscription(tenant, subId);
-    await sendMail({
-      tenant,
-      mail,
-      to,
-      category: "account",
+    return {
       subject: `${name} switched off a webhook subscription (${subId})`,
       text:
-        `The account's webhook subscription ${subId}${sub?.description ? ` ("${sub.description}")` : ""} to ${originOf(sub?.url ?? "")} has been switched off: ${e.disabledReason}.\n\n` +
+        `The account's webhook subscription ${subId}${d.description ? ` ("${d.description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
         `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
-        `(Webhooks (Out), or \`foldrun webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
+        `(Webhooks (Out), or \`${cli} webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
         `Changing its URL starts it fresh.\n` +
         (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=api#webhook-subscriptions\n` : ""),
-    });
-    return;
+    };
   }
-  const shown = webhookTarget(tenant, workspace).shown;
-  await sendMail({
-    tenant,
-    mail,
-    to,
-    category: "account",
-    workspace,
+  return {
     subject: `${name} switched off ${workspace}'s notification webhook`,
     text:
-      `The notify: webhook for the workspace "${workspace}" (${shown}) has been switched off: ${e.disabledReason}.\n\n` +
+      `The notify: webhook for the workspace "${workspace}" (${d.shown}) has been switched off: ${d.reason}.\n\n` +
       `Until it is back on, run failures and approval requests from ${workspace} are recorded but not sent there.\n\n` +
       `To turn it back on, fix the receiver and then either press Redeliver on any delivery, or send a test notification ` +
-      `(Workspace settings → Notifications, or \`foldrun notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
+      `(Workspace settings → Notifications, or \`${cli} notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
       `Changing the URL in notify: starts it fresh.\n` +
       (base ? `\nThe deliveries: ${base}/dashboard/${workspace}/triggers#deliveries\n` : ""),
-  });
+  };
 }
 
 // ---------------------------------------------------------------- delivery

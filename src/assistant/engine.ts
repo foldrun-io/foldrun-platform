@@ -45,6 +45,7 @@ import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.
 import { recordRunCost } from "../ledger.ts";
 import { billing } from "../billing.ts";
 import { requireSubscription } from "../entitlement.ts";
+import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
 
@@ -88,6 +89,9 @@ export interface AssistantRequest {
   files?: { path: string; content: string }[];
   /** Where the person is in the dashboard: `flows`, `agents/researcher`, `edit?path=…`. */
   page?: string | null;
+  /** The brand of the page that asked (its host), set by the server, never
+   *  read from a body; unset: the team's own brand. */
+  brand?: Brand;
 }
 
 export interface AssistantSource {
@@ -148,6 +152,8 @@ export type AssistantRunner = (req: {
   tenant: string;
   workspace: string;
   onText: (delta: string) => void;
+  /** The page's brand, for the runner's own refusals a person reads. */
+  brand?: Brand;
 }) => Promise<{ text: string; costUsd: number; supply: AssistantResult["supply"]; usage?: AssistantUsage | null }>;
 
 let override: AssistantRunner | null = null;
@@ -194,7 +200,10 @@ const SECRET_SHAPES: [RegExp, string][] = [
 ];
 
 /** What is wrong with these proposals as files in this workspace. */
-export function checkProposals(tenant: string, workspace: string, files: { path: string; content: string }[]): DraftIssue[] {
+export function checkProposals(tenant: string, workspace: string, files: { path: string; content: string }[], brand: Brand = "foldrun"): DraftIssue[] {
+  // The product's name and CLI word in this check's own sentences (the page's brand); values from files go in as they are.
+  const product = brand === "foldrun" ? "foldrun" : brandFacts(brand).name;
+  const cli = brandFacts(brand).cli;
   const dir = workspaceDir(tenant, workspace);
   const issues: DraftIssue[] = [];
   const add = (where: string, message: string, level: DraftIssue["level"] = "error") => {
@@ -211,7 +220,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     }
     if (f.content.length > ASSISTANT_LIMITS.fileChars) add(f.path, `${f.content.length} characters — one file is at most ${ASSISTANT_LIMITS.fileChars}`);
     for (const [re, what] of SECRET_SHAPES) {
-      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets, or foldrun secrets set)`);
+      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets, or ${cli} secrets set)`);
     }
     if (!f.path.endsWith(".md") || kind === "skill-file") continue;
 
@@ -230,7 +239,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     // not read — a model's invention, which would sit there doing nothing.
     if (known.size) {
       for (const key of Object.keys(front)) {
-        if (!known.has(key)) add(f.path, `\`${key}:\` appears nowhere in the foldrun docs — foldrun does not read it. Use a documented field or leave it out`);
+        if (!known.has(key)) add(f.path, `\`${key}:\` appears nowhere in the ${product} docs — ${product} does not read it. Use a documented field or leave it out`);
       }
     }
     const folder = f.path.split("/")[1];
@@ -249,7 +258,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     if (kind === "tool") {
       const fallback = path.basename(f.path) === "tool.md" ? folder : path.basename(f.path, ".md");
       const def = parseToolDef(front, fallback, body);
-      if (!def) add(f.path, "foldrun cannot read this as a tool — see the tools doc for the HTTP, script, MCP, GraphQL and WebSocket shapes");
+      if (!def) add(f.path, `${product} cannot read this as a tool — see the tools doc for the HTTP, script, MCP, GraphQL and WebSocket shapes`);
       if (typeof front.run === "string") {
         const program = path.posix.join(path.posix.dirname(f.path), front.run);
         if (path.basename(f.path) !== "tool.md") add(f.path, "a tool with run: is a folder: write it as tools/<name>/tool.md with the program beside it");
@@ -339,8 +348,34 @@ export function readReadable(tenant: string, workspace: string, rel: string): st
 
 // ---------------------------------------------------------------- the prompt
 
-export function assistantSystem(workspace: string): string {
-  return `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${workspace}".
+/** Text shown to a person of a CloudAgent page (a check's finding, a cited
+ *  heading): its CLI word in a command, its name for the product. foldrun's: as is. */
+export function brandText(text: string, brand: Brand): string {
+  if (brand === "foldrun") return text;
+  const f = brandFacts(brand);
+  // Only the word standing alone: a file or name that holds it
+  // (`foldrun-helper.ts`, `foldrun.io`, `@foldrun/core`) is quoted as it is.
+  const word = (after: string) => new RegExp(`(?<![\\w./@-])foldrun${after}(?![\\w/-])(?!\\.[a-z])`, "g");
+  return text
+    .replace(word(" code"), f.coder)
+    .replace(new RegExp(word("").source + "(?= (secrets|check|deploy|run|runs|eval|login|init|invoke|hook|agent|flow|keys|team|billing|notify|notifications|webhooks|api|mcp|sessions|gateway|doctor|me|usage|schedule|issues|approve|reject|answer|account|audit|storage|library|export|import|report|status|pull|push|logs|version|update|browser|rerun|stop|connect|providers|customers|config|whoami|logout|workspaces|projects|evals|secret)\\b)", "g"), f.cli)
+    .replace(word(""), f.name);
+}
+
+/** A docs heading as a CloudAgent page shows it (display only; the lookup
+ *  keeps the heading as written): its words branded, a foldrun host dropped. */
+export function brandHeading(heading: string, brand: Brand): string {
+  if (brand === "foldrun") return heading;
+  return brandText(heading, brand).replace(/\s*\(\s*foldrun\.(?:io|ir|dev)\s*\)|\s*\bfoldrun\.(?:io|ir|dev)\b/g, "").trim();
+}
+
+export function assistantSystem(workspace: string, brand: Brand = "foldrun"): string {
+  // The brand goes on the fixed prose only: the workspace's name and the
+  // docs' headings (what read_doc looks up) are put in after, as they are.
+  const WS = "\u0001ws\u0001";
+  const OUTLINE = "\u0001outline\u0001";
+  const fill = (text: string) => text.replaceAll(WS, workspace).replace(OUTLINE, () => docsOutline());
+  const prompt = `You are the foldrun assistant, inside the foldrun dashboard, working in the workspace "${WS}".
 
 You do two things and nothing else:
 1. Answer questions about foldrun — how to build, run, schedule, check and deploy agents, flows, tools and skills.
@@ -365,7 +400,7 @@ You do two things and nothing else:
 - Names are lower-case-with-dashes and match their folder or file name.
 - Never put a secret, key, token or password in a file. Name it in secrets: and tell the person to add the value under Settings → Secrets.
 - Nothing is saved until the person presses Save. Do not say a file was saved or deployed.
-- When the person asks for a new workspace, or what they describe is a separate desk or pipeline that does not belong in "${workspace}", call propose_workspace with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new workspace once it exists.
+- When the person asks for a new workspace, or what they describe is a separate desk or pipeline that does not belong in "${WS}", call propose_workspace with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new workspace once it exists.
 
 # When a run failed
 When the person asks why a run failed or how to fix it, read it with read_run (the overview, then the failing step in full) and the files it names. Then answer in this order:
@@ -381,7 +416,16 @@ Never propose a verify that accepts BLOCKED or a failure as success, and never r
 - After proposing files, say in a line each what they do and anything the person must still do (add a secret, approve a step).
 
 # The docs: every page and its sections
-${docsOutline()}`;
+${OUTLINE}`;
+  if (brand === "foldrun") return fill(prompt);
+  // A CloudAgent team (owner, 6 Dec 2026: nothing on CloudAgent says
+  // foldrun): the same platform under its own name and CLI. The docs are
+  // foldrun's words, so the reply is told how to say them.
+  const f = brandFacts(brand);
+  return `${fill(prompt.replaceAll("foldrun", f.name))}
+
+# This site's names
+This dashboard is ${f.name}. The docs you search call the product "foldrun" and its command \`foldrun\`; on ${f.name} the product is ${f.name} and the command a person types is \`${f.cli}\` (\`${f.cli} check\`, \`${f.cli} deploy\` — the same verbs and flags), and its coding agent is \`${f.coder}\`. Always say ${f.name} and \`${f.cli}\`. Never write "foldrun", a foldrun address (foldrun.io, foldrun.ir) or a FOLDRUN_ name the docs give for a command a person sets in their own shell; quote a file's own text as it is.`;
 }
 
 /** The message as the model sees it: where the person is, what was said, what is unsaved. */
@@ -428,12 +472,14 @@ function assistantTools(
   sources: Map<string, AssistantSource>,
   status: (text: string) => void,
   newWorkspace: { current: ProposedWorkspace | null },
+  /** The page's brand: what a status line shows a person, never what a lookup uses. */
+  brand: Brand = "foldrun",
 ): AssistantTool[] {
   const cite = (doc: string, section: string, url: string) => {
     if (!sources.has(url)) sources.set(url, { doc, section, url });
   };
   const verdict = (p: string) => {
-    const mine = checkProposals(tenant, workspace, [...proposals].map(([path, content]) => ({ path, content })));
+    const mine = checkProposals(tenant, workspace, [...proposals].map(([path, content]) => ({ path, content })), brand);
     const own = mine.filter((i) => i.where === p || i.where.startsWith(`${p}:`));
     const elsewhere = mine.filter((i) => i.level === "error" && !own.includes(i));
     if (!own.length && !elsewhere.length) return `${p}: proposed. The check passes.`;
@@ -450,7 +496,7 @@ function assistantTools(
       description: "Search foldrun's docs. Returns the best-matching sections with their text. Use the words foldrun uses (`when:`, `each:`, `transport: script`, `SKILL.md`).",
       args: { query: { max: 300, description: "What to look for" } },
       run: ({ query: q }) => {
-        status(`Searching the docs: ${String(q).slice(0, 60)}`);
+        status(`Searching the docs: ${brandHeading(String(q).slice(0, 60), brand).replace(/\bFOLDRUN_/g, brand === "foldrun" ? "FOLDRUN_" : `${brandFacts(brand).env}_`)}`);
         const hits = searchDocs(String(q));
         if (!hits.length) return "Nothing in the docs matches. Try other words, or read_doc a page from the outline.";
         for (const h of hits) cite(h.doc, h.section, h.url);
@@ -465,7 +511,7 @@ function assistantTools(
         section: { max: 200, optional: true, description: "A heading on that page" },
       },
       run: ({ doc, section }) => {
-        status(`Reading ${String(doc)}${section ? ` › ${String(section)}` : ""}`);
+        status(`Reading ${String(doc)}${section ? ` › ${brandHeading(String(section), brand)}` : ""}`);
         const r = readDoc(String(doc), typeof section === "string" ? section : undefined, ASSISTANT_LIMITS.docRead);
         if (!r.ok) return r.error;
         cite(String(doc).replace(/\.md$/, ""), typeof section === "string" && section ? section : String(doc), r.url);
@@ -598,7 +644,7 @@ export function unreachableModelHost(env: Record<string, string | undefined>, ho
   return allowed.includes(host) ? null : host;
 }
 
-const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, onText }) => {
+const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, onText, brand = "foldrun" }) => {
   const m = draftModelEnv(tenant, workspace);
   const { env, supply, translator } = m;
   // The assistant's tool loop does not run through a translator; such a
@@ -610,7 +656,7 @@ const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, wor
   // meters each call: not a host of the tenant's choosing.
   const blocked = supply === "foldrun" ? null : unreachableModelHost(env);
   if (blocked) {
-    throw refuse(`the assistant can reach only foldrun's model API, and this workspace's provider is at ${blocked} — ask without the workspace's provider, or use the provider in your own runs`, 422);
+    throw refuse(`the assistant can reach only ${brand === "foldrun" ? "foldrun" : brandFacts(brand).name}'s model API, and this workspace's provider is at ${blocked} — ask without the workspace's provider, or use the provider in your own runs`, 422);
   }
   // The person going away (Stop, a closed tab) does NOT stop the model: the
   // SDK reports what a query cost only in its result, and a killed query has
@@ -738,25 +784,33 @@ export async function askAssistant(
   // The platform pays on its own credential, so the balance is asked first,
   // as a run's start asks. A provider of the account's own is its own bill.
   // A subscription first (23 Nov 2026): a balance alone does not pay.
+  const brand: Brand = req.brand ?? (await teamBrand(tenant));
   if (paidByPlatform(tenant, workspace)) {
-    await requireSubscription(tenant);
-    await billing().assertFunds(tenant);
+    try {
+      await requireSubscription(tenant);
+      await billing().assertFunds(tenant);
+    } catch (err) {
+      // The refusal a person reads, in the page's words (status and code kept).
+      if (err instanceof Error && brand !== "foldrun") err.message = brandText(err.message, brand);
+      throw err;
+    }
   }
 
   const proposals = new Map((req.files ?? []).map((f) => [f.path, f.content]));
   const sources = new Map<string, AssistantSource>();
   const newWorkspace: { current: ProposedWorkspace | null } = { current: null };
-  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace);
+  const tools = assistantTools(tenant, workspace, proposals, sources, (text) => emit({ type: "status", text }), newWorkspace, brand);
   const messages = trimHistory(req.messages);
 
   let out: Awaited<ReturnType<AssistantRunner>>;
   try {
     out = await run({
-      system: assistantSystem(workspace),
+      system: assistantSystem(workspace, brand),
       prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page),
       tools,
       tenant,
       workspace,
+      brand,
       onText: (text) => emit({ type: "text", text }),
     });
   } catch (err) {
@@ -764,6 +818,9 @@ export async function askAssistant(
       // Whatever it spent is not charged.
       opsLog("error", "assistant.reply_failed_before_cost", { tenant, workspace });
     }
+    // A refusal a person reads (a provider's unset token, a host out of
+    // reach), in the page's words; status and code kept.
+    if (err instanceof Error && brand !== "foldrun") err.message = brandText(err.message, brand);
     throw err;
   }
 
@@ -792,12 +849,12 @@ export async function askAssistant(
     if (before === content) continue;
     files.push({ path: p, content, before, sha256: before === null ? null : sha256(before) });
   }
-  const issues = checkProposals(tenant, workspace, files);
+  const issues = checkProposals(tenant, workspace, files, brand);
   const result: AssistantResult = {
     reply: out.text.trim(),
     files,
     issues,
-    sources: [...sources.values()].slice(0, 12),
+    sources: [...sources.values()].slice(0, 12).map((x) => ({ ...x, section: brandHeading(x.section, brand) })),
     supply: out.supply,
     workspace: newWorkspace.current,
     usage: out.usage ?? null,
