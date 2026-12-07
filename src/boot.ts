@@ -446,7 +446,13 @@ async function prepareOnce(): Promise<void> {
     } catch (err) {
       // Loud, and fatal: serving against a half-migrated schema is how a
       // platform corrupts the records it was given a database to protect.
-      opsError("db.migration_failed", err);
+      // A transient failure (the database not reachable yet: a new pod's
+      // first seconds, a restarting pooler) is retried by the caller
+      // (retryWhileTransient), which logs boot.database_unavailable; logged
+      // as an error here too, every deploy's pod starts filled the error
+      // alarm with failures that healed on the next try (7 Dec 2026).
+      if (transientReason(err)) opsLog("warn", "db.migration_deferred", { reason: transientReason(err) });
+      else opsError("db.migration_failed", err);
       throw err;
     }
     // Where each workspace's records live, followed and acknowledged every
