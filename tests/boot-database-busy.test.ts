@@ -120,3 +120,16 @@ test("the error a direct connection throws when it does not answer is the one bo
     silent.close();
   }
 });
+
+test("a migration that could not reach the database yet is a warning, not an error (7 Dec 2026)", async () => {
+  // Every deploy's new pod failed its first connection in its first seconds and
+  // healed on the retry; logged as db.migration_failed it filled the platform's
+  // error alarm. Only a failure the retry does not cover stays an error.
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/boot.ts", import.meta.url), "utf8");
+  const at = src.indexOf("const applied = await migrate();");
+  const block = src.slice(at, src.indexOf("throw err;", at));
+  assert.match(block, /if \(transientReason\(err\)\) opsLog\("warn", "db\.migration_deferred"/);
+  assert.match(block, /else opsError\("db\.migration_failed", err\)/);
+  assert.equal(transientReason(Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:5432"), { code: "ECONNREFUSED" })), "connect");
+});
