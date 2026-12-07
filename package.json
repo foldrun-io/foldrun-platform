@@ -17,12 +17,12 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@aws-sdk/client-kms": "^3.1178.0",
+    "@aws-sdk/client-kms": "^3.1184.0",
     "drizzle-orm": "^0.45.4",
     "gray-matter": "^4.0.3",
-    "ioredis": "^6.1.0",
+    "ioredis": "^6.1.1",
     "pg": "^8.23.1",
-    "undici": "^8.13.1"
+    "undici": "^8.14.0"
   },
   "devDependencies": {
     "@types/node": "^26",
