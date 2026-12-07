@@ -41,6 +41,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { listen, listening } from "./pg-listen.ts";
 import { platformSettings } from "./schema.ts";
+import { rangeListError } from "./ip-ranges.ts";
 
 export type SettingType = "number" | "integer" | "boolean" | "string";
 
@@ -76,6 +77,9 @@ export interface SettingDef {
   /** For strings: what a value must look like, and how long it may be. */
   pattern?: RegExp;
   maxLength?: number;
+  /** For strings: a check past what a pattern can say (a list of address
+   *  ranges, network.arvan_ranges): why the value is refused, or null. */
+  check?: (value: string) => string | null;
   /** What the code does when neither a row nor the environment says —
    *  shown, never written. null: off / no limit / not set. */
   default: string | number | boolean | null;
@@ -143,6 +147,10 @@ export const BRAND_URL = /^$|^https:\/\/([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z](
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */
 const FRONT_LIST = /^$|^https:\/\/[a-z0-9]{1,40}\.cloudfront\.net(,https:\/\/[a-z0-9]{1,40}\.cloudfront\.net){0,3}$/;
+/** A list of address ranges, by shape (ip-ranges.ts checks each entry):
+ *  comma-separated IPv4 or IPv6 addresses, each with an optional /prefix;
+ *  empty clears it. */
+const RANGE_LIST = /^$|^[0-9A-Fa-f.:]+(\/\d{1,3})?(\s*,\s*[0-9A-Fa-f.:]+(\/\d{1,3})?)*$/;
 /** A notice: printable text, no markup, no direction overrides or
  *  zero-width marks (it reaches terminals and headers). */
 const NOTICE_TEXT = /^[^<>\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]*$/;
@@ -181,6 +189,15 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // hosts while sign-in, invites and the links already sent keep working.
   { key: "signup.cloudagent_paused", env: "FOLDRUN_CLOUDAGENT_SIGNUP_PAUSED", type: "boolean", default: false, group: "access", label: "Pause CloudAgent sign-up", help: "On: no new team is made on CloudAgent's hosts (its sign-up page says registration is closed; GET /v1/signup there answers free: false). Signing in, invites and foldrun's sign-up are unchanged.", confirm: "always", owner: true },
   { key: "brand.cloudagent_status_url", env: "FOLDRUN_CLOUDAGENT_STATUS_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent status page", help: "CloudAgent's public status page. Empty: CloudAgent's pages link to no status page.", confirm: "always", owner: true },
+  // Who may tell the platform a CloudAgent visitor's address (7 Dec 2026,
+  // foldrun-infra docs/cloudagent-koder-plan.md step 8b): dash, api and
+  // admin.cloudagent.ir travel Arvan → Cloudflare → the platform, so
+  // CF-Connecting-IP is Arvan's server, and Arvan's ar-real-ip is believed only
+  // when that server is in Arvan's published ranges (web server/limits.ts, the
+  // console's code-gate.ts). The seed is Arvan's list as published at
+  // https://www.arvancloud.ir/fa/ips.txt (the same as /en/ips.txt), read
+  // 7 Dec 2026; when Arvan changes it, the operator changes this.
+  { key: "network.arvan_ranges", env: "FOLDRUN_ARVAN_RANGES", type: "string", pattern: RANGE_LIST, check: rangeListError, maxLength: 3000, default: "185.143.232.0/22,188.229.116.16/30,94.101.182.0/27,2.144.3.128/28,37.32.16.0/27,37.32.17.0/27,37.32.18.0/27,37.32.19.0/27,185.215.232.0/22,178.131.120.48/28,94.101.183.0/28,78.157.36.112/28,95.38.61.80/28,193.24.119.0/29", group: "access", label: "ArvanCloud's address ranges", help: "ArvanCloud's published ranges (https://www.arvancloud.ir/fa/ips.txt), comma-separated IPv4 or IPv6 ranges: only a request from one of them, on a CloudAgent host and through our Cloudflare zone, is believed about its visitor (Arvan's ar-real-ip) for sign-in limits. Keep it equal to Arvan's list. An IPv6 range may not cover IPv4-mapped addresses. An empty value (written through the admin API: the form, the variable and Reset all give the seed) believes nobody, and every visitor behind one Arvan server counts as one. Reset: Arvan's list as read on 7 Dec 2026.", confirm: "always", owner: true },
   { key: "network.iran_notice", env: "FOLDRUN_IRAN_NOTICE", type: "string", pattern: NOTICE_TEXT, maxLength: 400, default: null, group: "access", label: "Notice for callers in Iran", help: "One plain sentence or two, shown to callers in Iran wherever foldrun speaks: /v1/version and /v1/me (notice), a header on model calls, the CLI, koder, Claude Code's status line and the dashboard. Empty: none.", confirm: "always", owner: true },
   { key: "network.iran_notice_expires", env: "FOLDRUN_IRAN_NOTICE_EXPIRES", type: "string", pattern: /^$|^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?Z)?$/, maxLength: 20, default: null, group: "access", label: "Notice ends", help: "When the notice stops being shown (UTC; a date is its midnight). Empty: until it is cleared.", owner: true },
   { key: "network.iran_notice_action", env: "FOLDRUN_IRAN_NOTICE_ACTION", type: "string", pattern: /^$|^(restart_claude_code|run_doctor|sign_in_again)$/, maxLength: 40, default: null, group: "access", label: "Notice: what to do", help: "The one thing the notice asks, as a fixed command the clients show beside it: restart_claude_code, run_doctor (foldrun doctor) or sign_in_again (foldrun login). Empty: nothing to do.", owner: true },
@@ -556,6 +573,8 @@ export function parseSettingValue(def: SettingDef, raw: unknown): { value: Setti
   if (s.length > (def.maxLength ?? 500)) return { error: `${def.key} is at most ${def.maxLength ?? 500} characters` };
   if (/[\u0000-\u001f\u007f]/.test(s)) return { error: `${def.key} may not hold control characters` };
   if (def.pattern && !def.pattern.test(s)) return { error: `${def.key}: "${s}" is not in the expected form` };
+  const why = def.check?.(s);
+  if (why) return { error: `${def.key}: ${why}` };
   return { value: s };
 }
 
