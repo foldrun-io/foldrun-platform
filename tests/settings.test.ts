@@ -335,3 +335,9 @@ test("a grant holds through the longest gap between polls, and ends past the age
   s.ageSnapshotForTest(s.PLATFORM_KEY_MAX_AGE_MS + 1);
   assert.equal(s.platformKeyAllowedFor("acme", true, env), false, "past the limit: nothing granted");
 });
+
+test("a provider's tier map takes a Claude family's own id; foldrun code's tiers do not (FOL-753)", () => {
+  assert.equal(s.validateSettingChanges({ "models.supply.anthropic.tiers": "fast=claude-haiku-5-5,default=claude-sonnet-5-5,max=claude-opus-5-5,fable=claude-fable-5-2" }).ok, true);
+  assert.equal(s.validateSettingChanges({ "models.supply.anthropic.tiers": "max=claude-opus-5-5,huge=x" }).ok, false, "only tier words and family names");
+  assert.equal(s.validateSettingChanges({ "models.code.tiers": "fable=claude-fable-5-2" }).ok, false, "code tiers stay fast/default/max");
+});
