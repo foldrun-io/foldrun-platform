@@ -55,8 +55,9 @@ test("network.arvan_ranges: seeded with Arvan's published list, checked as a lis
   assert.equal(def.env, "FOLDRUN_ARVAN_RANGES");
   assert.equal(def.owner, true);
   assert.equal(def.confirm, "always");
-  // https://www.arvancloud.ir/fa/ips.txt (the same as /en/ips.txt), read 7 Dec 2026.
-  assert.equal(def.default, "185.143.232.0/22,188.229.116.16/30,94.101.182.0/27,2.144.3.128/28,37.32.16.0/27,37.32.17.0/27,37.32.18.0/27,37.32.19.0/27,185.215.232.0/22,178.131.120.48/28,94.101.183.0/28,78.157.36.112/28,95.38.61.80/28,193.24.119.0/29");
+  // https://www.arvancloud.ir/fa/ips.txt (the same as /en/ips.txt), read 7 Dec 2026, plus
+  // 104.167.26.0/23 (AS216067), where Arvan's Iranian servers reach Cloudflare from (owner, 7 Dec 2026).
+  assert.equal(def.default, "185.143.232.0/22,188.229.116.16/30,94.101.182.0/27,2.144.3.128/28,37.32.16.0/27,37.32.17.0/27,37.32.18.0/27,37.32.19.0/27,185.215.232.0/22,178.131.120.48/28,94.101.183.0/28,78.157.36.112/28,95.38.61.80/28,193.24.119.0/29,104.167.26.0/23");
   assert.equal(r.rangeListError(String(def.default)), null, "the seed is a valid list");
   assert.deepEqual(s.parseSettingValue(def, "185.143.232.0/22, 2a0b:4040::/32"), { value: "185.143.232.0/22, 2a0b:4040::/32" });
   assert.deepEqual(s.parseSettingValue(def, ""), { value: "" }, "empty: nobody is believed");
