@@ -133,3 +133,11 @@ test("transfer: the owner, to a member, never to themselves", () => {
   fails(() => assertCanTransfer(m, "acme", "own", "own"), 400, /already own/);
   fails(() => assertCanTransfer(m, "acme", "ghost", "own"), 404, /no such member/);
 });
+
+test("instructions:write (7 Dec 2026): the team's and a project's instructions and the shared library are an admin's, not an editor's", () => {
+  assert.equal(can("editor", "instructions:write"), false);
+  assert.equal(can("viewer", "instructions:write"), false);
+  assert.equal(can("admin", "instructions:write"), true);
+  assert.equal(can("owner", "instructions:write"), true);
+});
+
