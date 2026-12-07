@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
+import { SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
 import { SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
@@ -298,13 +298,15 @@ export function codeTierServedBy(tier: "fast" | "default" | "max"): { provider: 
   return v ? providerOfModel(v) : null;
 }
 
-/** A provider's tier map from its setting: `fast=a,default=b,max=c`. */
-export function supplyTiers(provider: SupplyProviderName): Partial<Record<"fast" | "default" | "max", string>> {
+/** A provider's tier map from its setting: `fast=a,default=b,max=c`, and a
+ *  family's own id (`fable=…`) where it is not its tier's (FOL-753). */
+const SUPPLY_TIER_KEYS: ReadonlySet<string> = new Set(["fast", "default", "max", "fable", "opus", "sonnet", "haiku"]);
+export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
   const raw = String(setting(`models.supply.${provider}.tiers`) ?? "");
-  const out: Partial<Record<"fast" | "default" | "max", string>> = {};
+  const out: SupplyTiers = {};
   for (const part of raw.split(",")) {
     const [k, v] = part.split("=").map((x) => x?.trim());
-    if ((k === "fast" || k === "default" || k === "max") && v) out[k] = v;
+    if (k && SUPPLY_TIER_KEYS.has(k) && v) out[k as keyof SupplyTiers] = v;
   }
   return out;
 }
@@ -570,7 +572,7 @@ export interface FoldrunModelsView {
   offered: boolean;
   /** Why this account cannot use them now, or null when it can. */
   refused: string | null;
-  providers: { name: SupplyProviderName; title: string; available: boolean; reason: string | null; tiers: Partial<Record<"fast" | "default" | "max", string>> }[];
+  providers: { name: SupplyProviderName; title: string; available: boolean; reason: string | null; tiers: SupplyTiers }[];
   prices: CustomerModelPrice[];
   /** The day's cap (UTC), in what the account pays; null: no cap. */
   dailyCapUsd: number | null;

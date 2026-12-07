@@ -94,6 +94,10 @@ test(
       assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "openai", tiers: { fast: "gpt-mini", default: "gpt-x" } });
       assert.deepEqual(mc.availableProviders().sort(), ["anthropic", "openai"], "gemini, deepseek and moonshot hold no key here");
     })();
+    // A Claude family's own id in the map (FOL-753): fable named apart from max's Opus.
+    await env({ FOLDRUN_MODEL_SUPPLY_ANTHROPIC_TIERS: "fast=claude-haiku-5-5,default=claude-sonnet-5-5,max=claude-opus-5-5,fable=claude-fable-5-2,bogus=x" }, () => {
+      assert.deepEqual(mc.supplyTiers("anthropic"), { fast: "claude-haiku-5-5", default: "claude-sonnet-5-5", max: "claude-opus-5-5", fable: "claude-fable-5-2" }, "a key that is no tier or family is dropped");
+    })();
 
     // The platform's key removed in the console: refused, not run on something else.
     await mc.setModelChoice("acme", { source: "foldrun", provider: "anthropic" }, "user:1");
