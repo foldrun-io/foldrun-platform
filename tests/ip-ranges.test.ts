@@ -36,7 +36,7 @@ test("anything not an address is in no list", () => {
 });
 
 test("a malformed or too wide entry: the whole list trusts nobody, and says why", () => {
-  for (const bad of ["185.143.232.0/", "185.143.232.0/x", "185.143.232.0/22/1", "/0", "185.143.232.0/33", "::/", "2a0b::/129", "0.0.0.0/0", "10.0.0.0/7", "::/0", "2a00::/15", "185.143.232.0/022", "1.2.3", "fe80::1%eth0/64", "185.143.232.0/22,,1.2.3.4", "abc"]) {
+  for (const bad of ["185.143.232.0/", "185.143.232.0/x", "185.143.232.0/22/1", "/0", "185.143.232.0/33", "::/", "2a0b::/129", "0.0.0.0/0", "10.0.0.0/7", "::/0", "2a00::/15", "185.143.232.0/022", "1.2.3", "fe80::1%eth0/64", "185.143.232.0/22,,1.2.3.4", "abc", "::ffff:0:0/96", "::/16", "::ffff:185.143.232.0/118", "0:0:0:0:0:ffff::/96"]) {
     const list = r.ipRanges(`1.2.3.0/24,${bad}`);
     assert.equal(list.has("1.2.3.4"), false, `${bad}: the good entry beside it is not believed either`);
     assert.deepEqual(list.entries, [], bad);

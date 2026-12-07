@@ -26,6 +26,9 @@ export interface IpRanges {
   has(ip: string): boolean;
 }
 
+const MAPPED = new net.BlockList();
+MAPPED.addSubnet("::ffff:0:0", 96, "ipv6");
+
 interface Range {
   addr: string;
   prefix: number;
@@ -49,6 +52,14 @@ function parseEntry(raw: string): Range | string {
     if (prefix > bits) return `"${e}": an IPv${family} prefix is at most /${bits}`;
   }
   if (prefix < WIDEST[family]) return `"${e}" is wider than /${WIDEST[family]}`;
+  // An IPv6 range over IPv4-mapped space (::ffff:0:0/96) matches plain IPv4
+  // peers too (BlockList maps them), so ::/16 would trust every IPv4 address:
+  // IPv4 is written as IPv4, held to its own /8.
+  if (family === 6) {
+    const one = new net.BlockList();
+    one.addSubnet(addr, prefix, "ipv6");
+    if (MAPPED.check(addr, "ipv6") || one.check("::ffff:0:0", "ipv6")) return `"${e}" covers IPv4-mapped addresses: write IPv4 ranges as IPv4`;
+  }
   return { addr, prefix, family };
 }
 
