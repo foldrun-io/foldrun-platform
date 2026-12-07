@@ -1488,7 +1488,9 @@ test("FOL-638: every login used up — foldrun's supply is said, with when it co
     assert.ok(Number(res.headers.get("retry-after")) >= 60);
     const text = await res.text();
     assert.match(text, /supply_busy/);
-    assert.match(text, /foldrun's own supply, not your plan or wallet/);
+    assert.match(text, /on foldrun's side, not your plan or wallet/);
+    assert.doesNotMatch(/"message":"([^"]*)"/.exec(text)?.[1] ?? "", /login|subscription|supply|Claude Code/i, "never how foldrun gets its models (FOL-769)");
+    assert.match(text, /"message":"foldrun's Claude models/);
     assert.match(text, /09:00/);
     assert.doesNotMatch(text, /your account's rate limit/);
     assert.equal(up.seen.length, 1);

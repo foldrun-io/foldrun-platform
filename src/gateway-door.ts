@@ -3813,10 +3813,12 @@ function drained(res: http.ServerResponse): Promise<void> {
 /** What a reply says about the provider's limits: the headers a login pool
  *  reads (login-pool usedUpUntil). */
 /** The refusal when every Claude login foldrun runs on is set aside
- *  (FOL-638): foldrun's supply, said so, with when it comes back — not the
- *  person's plan, wallet or "account's rate limit". */
+ *  (FOL-638): foldrun's side, said so, with when it comes back — not the
+ *  person's plan, wallet or "account's rate limit". It never names how
+ *  foldrun gets its models (owner, 8 Dec 2026, FOL-769: "user shouldnt know
+ *  we use claude code logins"): no login, subscription or supply. */
 export function supplyBusy(when: string | null, free = true): string {
-  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is foldrun's own supply, not your plan or wallet${free ? ": nothing was charged" : ""}. Try again then, or pick a model from another provider with /model`;
+  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is on foldrun's side, not your plan or wallet${free ? ": nothing was charged" : ""}. Try again then, or pick a model from another provider with /model`;
 }
 /** Whether Anthropic's reply says the login is used up: any of the plan's
  *  own ("unified") limits, not its overage, rejected — the pool's own rule

@@ -92,15 +92,17 @@ async function reach(url: string, label: string): Promise<Probe> {
 /** Errors that came from the model provider rather than from the agent's
  *  own work: the API's error types, its rate and overload answers, and a
  *  credential it refused. A tool failing or a verify not holding is not
- *  the provider and must not count. */
+ *  the provider and must not count. A run records a model error as the door
+ *  said it, "<sentence> (HTTP 503)" (FOL-769), older records as "API Error:
+ *  503 …": both are read. */
 export const PROVIDER_ERROR =
-  /overloaded|rate[_ ]?limit(ed)?_?error|authentication_error|permission_error|api_error|invalid x-api-key|oauth token (has )?expired|API Error: (401|403|429|5\d\d)|\b529\b/i;
+  /overloaded|rate[_ ]?limit(ed)?_?error|authentication_error|permission_error|api_error|invalid x-api-key|oauth token (has )?expired|API Error: (401|403|429|5\d\d)|\(HTTP (401|403|429|5\d\d)\)$|\b529\b/i;
 
 /** The provider refusing a CREDENTIAL, not being unwell. The credential may
  *  be the account's own (an agent's `provider:`, BYOK), and one customer's
  *  expired key is not an outage on the public page; the same refusal in two
  *  accounts within the hour is the platform's credential, and counts. */
-export const CREDENTIAL_ERROR = /authentication_error|permission_error|invalid x-api-key|oauth token (has )?expired|API Error: (401|403)\b/i;
+export const CREDENTIAL_ERROR = /authentication_error|permission_error|invalid x-api-key|oauth token (has )?expired|API Error: (401|403)\b|\(HTTP (401|403)\)$/i;
 
 /** Run ids are `run-<base36 ms>-<rand>`, so the files worth opening can be
  *  chosen from a directory listing alone — the scan never reads a run that
