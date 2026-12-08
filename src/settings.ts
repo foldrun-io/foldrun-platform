@@ -144,6 +144,10 @@ const SUPPLY_TIER_MAP = /^$|^(fast|default|max|fable|opus|sonnet|haiku)=[A-Za-z0
  *  values to it too. */
 export const BRAND_URL = /^$|^https:\/\/([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?(\/[A-Za-z0-9._~\/-]*)?$/;
 
+/** A GitHub App's client id (Iv1./Iv23…) or a GitLab application id (hex):
+ *  letters, digits, dots, dashes and underscores. */
+export const SIGNIN_CLIENT_ID = /^$|^[A-Za-z0-9._-]{1,100}$/;
+
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */
 const FRONT_LIST = /^$|^https:\/\/[a-z0-9]{1,40}\.cloudfront\.net(,https:\/\/[a-z0-9]{1,40}\.cloudfront\.net){0,3}$/;
@@ -185,6 +189,16 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "brand.cloudagent_site_url", env: "FOLDRUN_CLOUDAGENT_SITE_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent site", help: "CloudAgent's own site, e.g. https://cloudagent.ir: its install script (<site>/install.sh) is what CloudAgent's pages tell a person to run. Empty: no install line naming a site.", confirm: "always", owner: true },
   { key: "brand.cloudagent_docs_url", env: "FOLDRUN_CLOUDAGENT_DOCS_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent docs", help: "CloudAgent's docs, e.g. https://docs.cloudagent.ir: docs links and the dashboard's docs pages go there on CloudAgent. Empty: the dashboard's own docs pages.", confirm: "always", owner: true },
   { key: "brand.cloudagent_support_url", env: "FOLDRUN_CLOUDAGENT_SUPPORT_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: null, group: "access", label: "CloudAgent support", help: "Where CloudAgent's pages and mail send a person who needs help, e.g. https://cloudagent.ir/contact. Empty: the install's support address.", confirm: "always", owner: true },
+  // Sign-in with GitHub and GitLab (FOL-539, FOL-767; owner 8 Dec 2026: ONE
+  // registration per brand for sign-in and repos). The client ids here, the
+  // client secrets in the environment only (FOLDRUN_*_CLIENT_SECRET, never a
+  // setting): a provider whose id or secret is missing is not offered.
+  { key: "auth.github_client_id", env: "FOLDRUN_GITHUB_CLIENT_ID", type: "string", pattern: SIGNIN_CLIENT_ID, maxLength: 100, default: null, group: "access", label: "GitHub App client id (foldrun)", help: "The client id of foldrun's GitHub App, for sign-in with GitHub on foldrun's hosts (its secret is FOLDRUN_GITHUB_CLIENT_SECRET in the environment). Empty: no GitHub button.", confirm: "always", owner: true },
+  { key: "auth.github_client_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_CLIENT_ID", type: "string", pattern: SIGNIN_CLIENT_ID, maxLength: 100, default: null, group: "access", label: "GitHub App client id (CloudAgent)", help: "The client id of CloudAgent's GitHub App, for sign-in with GitHub on CloudAgent's hosts (its secret is FOLDRUN_CLOUDAGENT_GITHUB_CLIENT_SECRET in the environment). Empty: no GitHub button there.", confirm: "always", owner: true },
+  { key: "auth.gitlab_client_id", env: "FOLDRUN_GITLAB_CLIENT_ID", type: "string", pattern: SIGNIN_CLIENT_ID, maxLength: 100, default: null, group: "access", label: "GitLab application id (foldrun)", help: "The application id of foldrun's GitLab application, for sign-in with GitLab on foldrun's hosts (its secret is FOLDRUN_GITLAB_CLIENT_SECRET in the environment). Empty: no GitLab button.", confirm: "always", owner: true },
+  { key: "auth.gitlab_client_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITLAB_CLIENT_ID", type: "string", pattern: SIGNIN_CLIENT_ID, maxLength: 100, default: null, group: "access", label: "GitLab application id (CloudAgent)", help: "The application id of CloudAgent's GitLab application, for sign-in with GitLab on CloudAgent's hosts (its secret is FOLDRUN_CLOUDAGENT_GITLAB_CLIENT_SECRET in the environment). Empty: no GitLab button there.", confirm: "always", owner: true },
+  { key: "auth.gitlab_url", env: "FOLDRUN_GITLAB_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: "https://gitlab.com", group: "access", label: "GitLab address (foldrun)", help: "The GitLab that foldrun's GitLab application lives on.", confirm: "always", owner: true },
+  { key: "auth.gitlab_url_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITLAB_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: "https://gitlab.com", group: "access", label: "GitLab address (CloudAgent)", help: "The GitLab that CloudAgent's GitLab application lives on.", confirm: "always", owner: true },
   // CloudAgent runbook rollback (7 Dec 2026): refuse NEW teams on CloudAgent's
   // hosts while sign-in, invites and the links already sent keep working.
   { key: "signup.cloudagent_paused", env: "FOLDRUN_CLOUDAGENT_SIGNUP_PAUSED", type: "boolean", default: false, group: "access", label: "Pause CloudAgent sign-up", help: "On: no new team is made on CloudAgent's hosts (its sign-up page says registration is closed; GET /v1/signup there answers free: false). Signing in, invites and foldrun's sign-up are unchanged.", confirm: "always", owner: true },

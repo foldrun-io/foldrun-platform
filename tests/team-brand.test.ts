@@ -78,6 +78,47 @@ test("brandedMail: the install's sender takes the brand; an account's own sender
   else process.env.FOLDRUN_RESEND_API_KEY = was;
 });
 
+test("CloudAgent's own mail account: its key and its sender together, else the install's as before", () => {
+  const saved = ["FOLDRUN_RESEND_API_KEY", "FOLDRUN_CLOUDAGENT_RESEND_API_KEY", "FOLDRUN_CLOUDAGENT_EMAIL_FROM", "FOLDRUN_EMAIL_FROM"].map((k) => [k, process.env[k]] as const);
+  try {
+    delete process.env.FOLDRUN_EMAIL_FROM;
+    process.env.FOLDRUN_RESEND_API_KEY = "re_x";
+    const install = { key: "re_x", from: "foldrun <hello@foldrun.io>" };
+    const own = { key: "re_own", from: "Acme <ops@acme.example>" };
+
+    // The key alone (no CloudAgent sender): today's behaviour exactly.
+    process.env.FOLDRUN_CLOUDAGENT_RESEND_API_KEY = "re_ca";
+    delete process.env.FOLDRUN_CLOUDAGENT_EMAIL_FROM;
+    assert.deepEqual(tb.brandedMail(install, "cloudagent"), { key: "re_x", from: "CloudAgent <hello@foldrun.io>" });
+    assert.deepEqual(tb.installMailFor("cloudagent"), { key: "re_x", from: "CloudAgent <hello@foldrun.io>" });
+
+    // The sender alone (no CloudAgent key): the install's key with CloudAgent's sender, as before.
+    delete process.env.FOLDRUN_CLOUDAGENT_RESEND_API_KEY;
+    process.env.FOLDRUN_CLOUDAGENT_EMAIL_FROM = "CloudAgent <hello@cloudagent.example>";
+    assert.deepEqual(tb.brandedMail(install, "cloudagent"), { key: "re_x", from: "CloudAgent <hello@cloudagent.example>" });
+    assert.deepEqual(tb.installMailFor("cloudagent"), { key: "re_x", from: "CloudAgent <hello@cloudagent.example>" });
+
+    // Both: CloudAgent's own account sends, from its own address.
+    process.env.FOLDRUN_CLOUDAGENT_RESEND_API_KEY = " re_ca ";
+    assert.deepEqual(tb.brandedMail(install, "cloudagent"), { key: "re_ca", from: "CloudAgent <hello@cloudagent.example>" });
+    assert.deepEqual(tb.installMailFor("cloudagent"), { key: "re_ca", from: "CloudAgent <hello@cloudagent.example>" });
+    // foldrun's mail never takes CloudAgent's key, and a team's own sender stays the team's.
+    assert.equal(tb.brandedMail(install, "foldrun"), install);
+    assert.deepEqual(tb.installMailFor("foldrun"), install);
+    assert.equal(tb.brandedMail(own, "cloudagent"), own);
+
+    // An install with no key of its own still sends CloudAgent's through CloudAgent's, and foldrun's not at all.
+    delete process.env.FOLDRUN_RESEND_API_KEY;
+    assert.deepEqual(tb.installMailFor("cloudagent"), { key: "re_ca", from: "CloudAgent <hello@cloudagent.example>" });
+    assert.equal(tb.installMailFor("foldrun"), null);
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 test("Postgres: the table answers the same, and the migration made it", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async () => {
   const u = new URL(url!);
   process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;

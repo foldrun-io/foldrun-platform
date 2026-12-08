@@ -124,15 +124,45 @@ export function senderFor(brand: Brand): string {
   return `${BRAND_NAMES.cloudagent} <${address}>`;
 }
 
+/** CloudAgent's own mail account (owner, 8 Dec 2026: CloudAgent has a
+ *  Resend account of its own). The key is a secret, read from the
+ *  environment only (FOLDRUN_CLOUDAGENT_RESEND_API_KEY), never a console
+ *  setting; it is used only together with CloudAgent's own sender
+ *  (mail.from_cloudagent), the address verified on that account. Either
+ *  missing: null, and CloudAgent's mail goes through the install's key as
+ *  before. */
+function cloudagentOwnMail(): { key: string; from: string } | null {
+  const key = process.env.FOLDRUN_CLOUDAGENT_RESEND_API_KEY?.trim();
+  const from = platform.setting("FOLDRUN_CLOUDAGENT_EMAIL_FROM")?.trim();
+  return key && from ? { key, from } : null;
+}
+
+/** The install's own mail for a brand (its key and its From): sign-in,
+ *  recovery and notices the platform itself sends. CloudAgent's goes
+ *  through CloudAgent's own account when its key and sender are both set;
+ *  otherwise, and for foldrun, the install's key (FOLDRUN_RESEND_API_KEY)
+ *  with the brand's sender. Null: the install sends no mail of its own. */
+export function installMailFor(brand: Brand): { key: string; from: string } | null {
+  if (brand === "cloudagent") {
+    const own = cloudagentOwnMail();
+    if (own) return own;
+  }
+  const key = process.env.FOLDRUN_RESEND_API_KEY?.trim();
+  return key ? { key, from: senderFor(brand) } : null;
+}
+
 /** A sender core picked (platformMail: the account's own, else the
- *  install's), speaking for a brand: the install's own From becomes the
- *  brand's; an account's own sender is the account's and stays as it is. */
+ *  install's), speaking for a brand: the install's own mail becomes the
+ *  brand's (its From, and CloudAgent's own key when that is set); an
+ *  account's own sender is the account's and stays as it is. */
 export function brandedMail<M extends { key: string; from: string }>(mail: M | null, brand: Brand): M | null {
   if (!mail || brand === "foldrun") return mail;
   // Only the install's own mail (its key and its sender): a team whose own key sends from the same address keeps it,
   // since the brand's sender may not be verified on that team's mail account (Codex).
   const installKey = process.env.FOLDRUN_RESEND_API_KEY;
-  return installKey && mail.key === installKey && mail.from === senderFor("foldrun") ? { ...mail, from: senderFor(brand) } : mail;
+  if (!(installKey && mail.key === installKey && mail.from === senderFor("foldrun"))) return mail;
+  const own = brand === "cloudagent" ? cloudagentOwnMail() : null;
+  return own ? { ...mail, key: own.key, from: own.from } : { ...mail, from: senderFor(brand) };
 }
 
 /** CloudAgent's public address (FOLDRUN_CLOUDAGENT_PUBLIC_URL) as an origin,
