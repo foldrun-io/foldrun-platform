@@ -1326,7 +1326,7 @@ test("a run the wallet 'already paid for' counts closed wallet calls only — an
 
 /** A lease the runner now hands a step on foldrun's models (one door, 23 Nov
  *  2026): its calls go to foldrun's door, which the proxy answers itself. */
-async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>, opts: { allowed?: boolean; metered?: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string }; operator?: { kind: "key" | "bearer" | "login"; value: string } } = {}) {
+async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>, opts: { allowed?: boolean; metered?: boolean; secondModel?: { tools: ("debate" | "review")[]; model: string }; operator?: { kind: "key" | "bearer" | "login"; value: string } | null } = {}) {
   const door = await import("../src/gateway-door.ts");
   const up = await fakeProvider();
   const proxy = await startEgressProxy(0);
@@ -1338,7 +1338,7 @@ async function withDoorLease(via: "login" | "operator" | undefined, body: (ctx: 
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 10, key: (p) => `real-${p}-key-0000`, host: () => up.host, plainHttp: () => true });
   door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
-  door.setGatewayOperatorCredentialForTests(() => opts.operator ?? { kind: "key", value: "sk-ant-operator" });
+  door.setGatewayOperatorCredentialForTests(() => (opts.operator === undefined ? { kind: "key", value: "sk-ant-operator" } : opts.operator));
   const grant: EgressGrant = { secrets: {} };
   addSupplyGrant(grant, SUPPLY_KEY_NAME, "anthropic", "models.foldrun.internal", via, opts.metered);
   const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-door", grant, step: 3, ...(opts.secondModel ? { secondModel: opts.secondModel } : {}) } as Parameters<typeof egressHooks.lease>[0]))!;
@@ -1478,6 +1478,60 @@ test("FOL-638: the operator's Claude login is the pool's pick — a used-up logi
     const rows = await usage.callsOfRun("acme", "run-door");
     assert.equal(rows.length, 1, "metered once to the run, whatever login carried it");
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("FOL-776: no login file on this proxy, but the pool holds logins — a run's call goes on the pool's pick, not 'not set on this proxy'", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-pool" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 200, await res.clone().text());
+    await res.text();
+    assert.equal(up.seen.length, 1);
+    assert.equal(up.seen[0].headers.authorization, "Bearer tok-pool");
+    assert.deepEqual(p.picks, [[]]);
+  }, { metered: true, operator: null }));
+});
+
+test("FOL-776: no login file and the pool gives no login — 503 no_operator_credential, nothing sent", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-pool" }]);
+  const empty = { ...p, pool: { ...p.pool, operatorPick: async () => null } };
+  await withOperatorPool(empty as never, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    assert.match(await res.text(), /not set on this proxy/);
+    assert.equal(up.seen.length, 0);
+  }, { metered: true, operator: null }));
+  // A pool that cannot pick for the operator at all: the same refusal as before.
+  const none = operatorPool([], { noPick: true });
+  await withOperatorPool(none, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    assert.match(await res.text(), /not set on this proxy/);
+    assert.equal(up.seen.length, 0);
+  }, { metered: true, operator: null }));
+});
+
+test("FOL-776: ANTHROPIC_BASE_URL elsewhere — the pool is never asked for the operator either: 503, nothing sent", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-pool" }]);
+  const was = process.env.ANTHROPIC_BASE_URL;
+  process.env.ANTHROPIC_BASE_URL = "https://models.example.com";
+  try {
+    await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+      const res = await anthropicCall(url);
+      assert.equal(res.status, 503);
+      assert.match(await res.text(), /not set on this proxy/);
+      assert.equal(up.seen.length, 0);
+      assert.deepEqual(p.picks, [], "the pool is not asked");
+    }, { metered: true, operator: null }));
+  } finally {
+    if (was === undefined) delete process.env.ANTHROPIC_BASE_URL;
+    else process.env.ANTHROPIC_BASE_URL = was;
+  }
+  const door = await import("../src/gateway-door.ts");
+  assert.equal(door.operatorEndpointOk({}), true);
+  assert.equal(door.operatorEndpointOk({ ANTHROPIC_BASE_URL: "https://api.anthropic.com/" }), true);
+  assert.equal(door.operatorEndpointOk({ ANTHROPIC_BASE_URL: "https://models.example.com" }), false);
+  assert.equal(door.operatorEndpointOk({ ANTHROPIC_BASE_URL: "not a url" }), false);
 });
 
 test("FOL-638: every login used up — foldrun's supply is said, with when it comes back, never Anthropic's 'your account's rate limit'; nothing charged", async () => {

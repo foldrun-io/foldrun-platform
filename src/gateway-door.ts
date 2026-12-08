@@ -2537,7 +2537,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let operator: OperatorCredential | null = null;
   if (opts.operatorRun) {
     if (provider !== "anthropic") return fail(res, 403, `the operator's model credential is for Claude models only — ${provider} is not served on it`, { "x-should-retry": "false" });
-    operator = operatorCredentialFn();
+    operator = operatorOrPool();
     if (!operator) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
   } else if (!opts.fromLease && who.grant.credential !== "login" && provider === "anthropic" && !ownModelKeysOn()) {
     const askedName = namedModel(mapped);
@@ -2549,7 +2549,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // before that refusal — only on this path, which would fail anyway. The
     // route says "refused" there too, as no key is usable (Codex).
     if ((ar.kind === "supply" || ar.kind === "refused") && !supplyKeyOf(provider) && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
-    if (ar.kind === "operator") operator = operatorCredentialFn();
+    if (ar.kind === "operator") operator = operatorOrPool();
     else if (ar.kind === "login" && !opts.secondModel && !who.requireCustomer && !customer) {
       // The account's Claude subscription, as its cloud steps run on it (the
       // egress proxy's door, SupplyGrant.via "login"): a login from the pool,
@@ -2608,6 +2608,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         operator = { kind: "login", value: got.token };
         opLogin = got.login;
       }
+    }
+    // Still no token: the pool had no login to give and there is no login
+    // file either. A run's step has nothing else to go on; a direct call goes
+    // on as it did before the placeholder, to the supply key (Codex, 8 Dec).
+    if (!operator.value) {
+      if (opts.operatorRun) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
+      operator = null;
     }
   }
   // Strip SDK fingerprints and account/customer identifiers before translation
@@ -4460,14 +4467,7 @@ export function operatorCredential(env: NodeJS.ProcessEnv = process.env): Operat
   // A credential for another endpoint (ANTHROPIC_BASE_URL elsewhere) is
   // never sent to Anthropic: none here, and the call goes as any other
   // (Codex review, 23 Nov 2026).
-  const base = env.ANTHROPIC_BASE_URL?.trim();
-  if (base) {
-    try {
-      if (new URL(base).origin !== "https://api.anthropic.com") return null;
-    } catch {
-      return null;
-    }
-  }
+  if (!operatorEndpointOk(env)) return null;
   const key = env.ANTHROPIC_API_KEY?.trim();
   if (key) return { kind: "key", value: key };
   const bearer = env.ANTHROPIC_AUTH_TOKEN?.trim();
@@ -4488,6 +4488,26 @@ export function operatorCredential(env: NodeJS.ProcessEnv = process.env): Operat
   return login ? { kind: "login", value: login } : null;
 }
 let operatorCredentialFn: () => OperatorCredential | null = () => operatorCredential();
+/** True unless ANTHROPIC_BASE_URL names another endpoint: an operator
+ *  credential is never sent anywhere but Anthropic (Codex, 23 Nov 2026). */
+export function operatorEndpointOk(env: NodeJS.ProcessEnv = process.env): boolean {
+  const base = env.ANTHROPIC_BASE_URL?.trim();
+  if (!base) return true;
+  try {
+    return new URL(base).origin === "https://api.anthropic.com";
+  } catch {
+    return false;
+  }
+}
+/** The operator's credential; with none on this proxy (the login file empty
+ *  or being rotated) but a pool that picks for the operator, a placeholder
+ *  login the pool's one chooser fills before anything is sent (FOL-776, Codex
+ *  review 8 Dec 2026). Never past the endpoint check above. */
+function operatorOrPool(): OperatorCredential | null {
+  const own = operatorCredentialFn();
+  if (own) return own;
+  return operatorEndpointOk() && loginPoolFn()?.operatorPick ? { kind: "login", value: "" } : null;
+}
 export function setGatewayOperatorCredentialForTests(fn: (() => OperatorCredential | null) | null): void {
   operatorCredentialFn = fn ?? (() => operatorCredential());
 }

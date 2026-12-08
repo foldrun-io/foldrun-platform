@@ -3073,6 +3073,30 @@ test("the operator's credential a Claude login: Bearer with the OAuth beta and t
       const c = await callAs(url, "mda_acct", FOLDRUN_CLI);
       await c.text();
       assert.equal(up.seen[2].headers["x-api-key"], "real-anthropic-key-0000", "the platform's supply key, as before");
+      // FOL-776: no credential, but a pool that picks for the operator — the
+      // call goes on its pick; a pool with nothing to give falls back to the
+      // supply key as before (Codex, 8 Dec 2026).
+      const pool = (got: { login: string; token: string } | null) => ({
+        pick: async () => ({ refuse: { status: 503, message: "not used here" } }),
+        record: async () => {},
+        shareOf: async () => null,
+        operatorPick: async () => got,
+        operatorRecord: async () => {},
+      });
+      door.setGatewayLoginPoolForTests(() => pool({ login: "first", token: "tok-pool" }) as never);
+      try {
+        const d = await callAs(url, "mda_acct", FOLDRUN_CLI);
+        assert.equal(d.status, 200);
+        await d.text();
+        assert.equal(up.seen[3].headers.authorization, "Bearer tok-pool");
+        door.setGatewayLoginPoolForTests(() => pool(null) as never);
+        const e = await callAs(url, "mda_acct", FOLDRUN_CLI);
+        assert.equal(e.status, 200);
+        await e.text();
+        assert.equal(up.seen[4].headers["x-api-key"], "real-anthropic-key-0000", "an empty pool: the supply key, as before");
+      } finally {
+        door.setGatewayLoginPoolForTests(null);
+      }
     });
   } finally {
     door.setGatewayOperatorCredentialForTests(null);
