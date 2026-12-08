@@ -14,11 +14,11 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { signInIdentities } from "./schema.ts";
-import { writeFileWhole } from "./data-lock.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
 
 export interface SignInIdentity {
   /** "github", or "gitlab:<host>". */
@@ -105,6 +105,44 @@ export async function unlinkSignInIdentity(provider: string, subject: string): P
     return;
   }
   await ormRequired().delete(signInIdentities).where(and(eq(signInIdentities.provider, provider), eq(signInIdentities.subject, subject)));
+}
+
+/**
+ * A person removes one of their own links (Profile → Security, FOL-767).
+ * Only a row that is theirs goes. With `keepOne`, the last link a person has
+ * is kept (409): for an install that cannot mail a sign-in code, where the
+ * provider may be their only way in. The count and the delete hold one lock
+ * per person (an advisory lock with a database, the data lock without), so
+ * two removals at once cannot both see "one more left". Answers whether a
+ * row went.
+ */
+export async function unlinkOwnSignInIdentity(userId: string, provider: string, subject: string, o: { keepOne: boolean }): Promise<boolean> {
+  check(provider, subject);
+  const last = () => Object.assign(new Error("that is your only way to sign in here: this install cannot mail you a sign-in code"), { status: 409 });
+  if (!databaseEnabled()) {
+    return withDataLock(() => {
+      const all = readFile();
+      const k = keyOf(provider, subject);
+      if (!Object.hasOwn(all, k) || all[k].userId !== userId) return false;
+      if (o.keepOne && Object.values(all).filter((r) => r.userId === userId).length <= 1) throw last();
+      delete all[k];
+      writeFileWhole(file(), JSON.stringify(all));
+      return true;
+    });
+  }
+  return ormRequired().transaction(async (t) => {
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`sign-in-identities:${userId}`}))`);
+    if (o.keepOne) {
+      const [{ n }] = await t.select({ n: sql<number>`count(*)::int` }).from(signInIdentities).where(eq(signInIdentities.userId, userId));
+      const mine = await t.select({ p: signInIdentities.provider }).from(signInIdentities).where(and(eq(signInIdentities.provider, provider), eq(signInIdentities.subject, subject), eq(signInIdentities.userId, userId)));
+      if (mine.length && n <= 1) throw last();
+    }
+    const gone = await t
+      .delete(signInIdentities)
+      .where(and(eq(signInIdentities.provider, provider), eq(signInIdentities.subject, subject), eq(signInIdentities.userId, userId)))
+      .returning({ p: signInIdentities.provider });
+    return gone.length > 0;
+  });
 }
 
 /** Forget every link a person has (account recovery: a password reset ends
