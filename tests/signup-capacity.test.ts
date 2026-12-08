@@ -56,6 +56,11 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     assert.equal(sc.monthlyCapacity(brand), 0);
     assert.equal(await sc.refillIfDue(brand), null);
     assert.equal(await ss.seatsLeft(brand), null, "no limit appears out of nothing");
+    assert.equal(await sc.refillIfDue("cloudagent"), null);
+    if (pg) {
+      const { db } = await import("../src/db.ts");
+      for (const t of ["signup_refill", "signup_seats", "signup_waitlist"]) assert.equal((await db()!.query(`SELECT count(*)::int AS n FROM ${t}`)).rows[0].n, 0, `${t} stays empty`);
+    } else assert.equal(fs.existsSync(path.join(process.env.FOLDRUN_DATA!, ".signup-refill.json")), false, "no refill record is written");
   });
 
   await t.test(`${label}: a month refills once to the capacity, however many ask at once; a new month refills again, no more than capacity`, async () => {
