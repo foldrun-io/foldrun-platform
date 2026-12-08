@@ -152,6 +152,11 @@ export const SIGNIN_CLIENT_ID = /^$|^[A-Za-z0-9._-]{1,100}$/;
 export const GITHUB_APP_SLUG = /^$|^[a-z0-9][a-z0-9-]{0,99}$/;
 export const GITHUB_APP_ID = /^$|^[0-9]{1,20}$/;
 
+/** A Kavenegar verify template's name, as its panel allows (FOL-531). */
+const SMS_TEMPLATE = /^$|^[A-Za-z0-9_-]{1,60}$/;
+/** A Twilio Messaging Service SID or a sender number in E.164 (FOL-531). */
+const TWILIO_SENDER = /^$|^(MG[0-9a-f]{32}|\+[1-9][0-9]{6,14})$/;
+
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */
 const FRONT_LIST = /^$|^https:\/\/[a-z0-9]{1,40}\.cloudfront\.net(,https:\/\/[a-z0-9]{1,40}\.cloudfront\.net){0,3}$/;
@@ -212,6 +217,14 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "auth.github_app_slug_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_SLUG", type: "string", pattern: GITHUB_APP_SLUG, maxLength: 100, default: null, group: "access", label: "GitHub App name in its address (CloudAgent)", help: "The slug of CloudAgent's GitHub App (github.com/apps/<slug>). Needs auth.github_app_id_cloudagent, CloudAgent's client id and FOLDRUN_CLOUDAGENT_GITHUB_APP_PRIVATE_KEY and FOLDRUN_CLOUDAGENT_GITHUB_WEBHOOK_SECRET in the environment. Empty: no GitHub repositories there.", confirm: "always", owner: true },
   { key: "auth.github_app_id", env: "FOLDRUN_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (foldrun)", help: "The numeric App ID of foldrun's GitHub App (its settings page), the issuer of the tokens that read a team's repositories. Empty: no GitHub repositories.", confirm: "always", owner: true },
   { key: "auth.github_app_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (CloudAgent)", help: "The numeric App ID of CloudAgent's GitHub App. Empty: no GitHub repositories there.", confirm: "always", owner: true },
+  // Sign-in by mobile number (FOL-531, owner 8 Dec 2026: CloudAgent through
+  // Kavenegar as cloudhost, foldrun through Twilio). Which provider is the
+  // host's brand's, never the other's. Each needs its secret in the
+  // environment too (FOLDRUN_CLOUDAGENT_KAVENEGAR_API_KEY;
+  // FOLDRUN_TWILIO_ACCOUNT_SID and FOLDRUN_TWILIO_AUTH_TOKEN); a brand missing
+  // either offers no mobile number anywhere (sign-in, sign-up, profile).
+  { key: "sms.kavenegar_template_cloudagent", env: "FOLDRUN_CLOUDAGENT_KAVENEGAR_TEMPLATE", type: "string", pattern: SMS_TEMPLATE, maxLength: 60, default: null, group: "access", label: "Kavenegar code template (CloudAgent)", help: "The name of the verify template on CloudAgent's Kavenegar account that carries a sign-in code (its %token is the code). With FOLDRUN_CLOUDAGENT_KAVENEGAR_API_KEY in the environment, CloudAgent's hosts sign in and sign up by Iranian mobile number. Empty: no mobile number on CloudAgent.", confirm: "always", owner: true },
+  { key: "sms.twilio_sender", env: "FOLDRUN_TWILIO_SENDER", type: "string", pattern: TWILIO_SENDER, maxLength: 40, default: null, group: "access", label: "Twilio sender (foldrun)", help: "Who foldrun's code texts come from: a Twilio Messaging Service SID (MG…) or a Twilio number in E.164 (+1…). With FOLDRUN_TWILIO_ACCOUNT_SID and FOLDRUN_TWILIO_AUTH_TOKEN in the environment, foldrun's hosts sign in and sign up by mobile number. Empty: no mobile number on foldrun.", confirm: "always", owner: true },
   // CloudAgent runbook rollback (7 Dec 2026): refuse NEW teams on CloudAgent's
   // hosts while sign-in, invites and the links already sent keep working.
   { key: "signup.cloudagent_paused", env: "FOLDRUN_CLOUDAGENT_SIGNUP_PAUSED", type: "boolean", default: false, group: "access", label: "Pause CloudAgent sign-up", help: "On: no new team is made on CloudAgent's hosts (its sign-up page says registration is closed; GET /v1/signup there answers free: false). Signing in, invites and foldrun's sign-up are unchanged.", confirm: "always", owner: true },
