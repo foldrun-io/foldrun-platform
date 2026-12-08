@@ -7,6 +7,7 @@
 // of the one record that changed and a delete of the one that left.
 
 import { importTeamBrandsFile } from "./team-brand.ts";
+import { importSignInIdentitiesFile } from "./sign-in-identities.ts";
 import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Membership } from "./people.ts";
 import { orm, type Db } from "./db.ts";
@@ -309,6 +310,8 @@ export async function importUsersToDatabase(fromFile: UserRow[]): Promise<number
     // never retried after a team could have been made again under a name,
     // and the file stays as it was (a way back to files keeps it).
     await importTeamBrandsFile(t);
+    // Their GitHub / GitLab sign-in links (sign-in-identities.ts), the same way.
+    await importSignInIdentitiesFile(t);
     await t.insert(peopleImported).values({ id: IMPORT_ID }).onConflictDoNothing();
     return inserted;
   });

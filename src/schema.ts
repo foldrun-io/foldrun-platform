@@ -268,6 +268,26 @@ export const teamBrands = pgTable("team_brands", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
 });
 
+/** A person's sign-in with GitHub or GitLab (FOL-539, FOL-767): the
+ *  provider's own id for them, so a later change of address at the provider
+ *  still finds them. Written only once the person proved their address here
+ *  (a sign-up through the provider, or one emailed code in the same browser
+ *  for an address that already had a login). No provider token is kept. */
+export const signInIdentities = pgTable(
+  "sign_in_identities",
+  {
+    /** "github", or "gitlab:<host>" (each GitLab its own namespace of ids). */
+    provider: text("provider").notNull(),
+    /** The provider's id for the person (never their login name, which moves). */
+    subject: text("subject").notNull(),
+    userId: text("user_id").notNull(),
+    /** Their login name at the provider when linked, for the person's own pages. */
+    login: text("login"),
+    linkedAt: timestamp("linked_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [primaryKey({ columns: [t.provider, t.subject] }), index("sign_in_identities_user_idx").on(t.userId)],
+);
+
 /** People. Email is unique per install (one person, one sign-in); an
  *  invite to a second account is a membership, not a second person. */
 export const users = pgTable(
