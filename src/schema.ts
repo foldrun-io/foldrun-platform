@@ -278,6 +278,14 @@ export const signupSeats = pgTable("signup_seats", {
   updatedBy: text("updated_by"),
 });
 
+/** The month a brand's sign-up seats were last refilled to its monthly capacity (FOL-770):
+ *  "YYYY-MM", UTC. One conditional write per month decides who refills (signup-capacity.ts). */
+export const signupRefill = pgTable("signup_refill", {
+  brand: text("brand").primaryKey(),
+  month: text("month").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+});
+
 /** The sign-up waiting list (FOL-534): one row per brand and address, oldest
  *  first. status: waiting | invited | joined | expired | removed. */
 export const signupWaitlist = pgTable(
