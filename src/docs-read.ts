@@ -36,7 +36,7 @@
 // koder's old local `foldrun_docs` tool is gone with no alias.
 
 import { rateLimit } from "./cache.ts";
-import { assistantDocs, docSections, searchDocs, anchorOf } from "./assistant/docs.ts";
+import { assistantDocs, docSections, searchDocs, anchorOf, focusedText } from "./assistant/docs.ts";
 
 type Json = Record<string, unknown>;
 
@@ -320,7 +320,9 @@ export function readFoldrunDocs(input: DocsToolInput, maxChars: number): { resul
   }
   const parts = hits.map((h) => {
     const id = idOf.get(h.index) ?? "";
-    const body = cutClean(linked(h.text, h.doc), 2_000);
+    // A long section answers with the lines that matched (its heading and a table's header first), not its opening.
+    const focused = focusedText(h, 2_000, topic);
+    const body = focused ? { text: cutClean(linked(focused, h.doc), 2_000).text, cut: true } : cutClean(linked(h.text, h.doc), 2_000);
     if (body.cut) clipped = true;
     const more = body.cut ? `\n… (the rest: topic "${h.doc}${id ? `#${id}` : ""}")` : "";
     return `### ${h.docTitle} › ${linked(h.section, h.doc)}\n\nSource: ${pageUrl(h.doc)} · topic "${h.doc}${id ? `#${id}` : ""}"\n\n${body.text}${more}`;
