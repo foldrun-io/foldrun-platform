@@ -750,6 +750,13 @@
       "when": 1796711893960,
       "tag": "0106_phone_sign_in",
       "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1796716924584,
+      "tag": "0107_signup_seats",
+      "breakpoints": true
     }
   ]
 }

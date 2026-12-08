@@ -268,6 +268,32 @@ export const teamBrands = pgTable("team_brands", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
 });
 
+/** Sign-up seats (FOL-534, owner 8 Dec 2026): how many more new teams a
+ *  brand's sign-up admits through the free or paid door. No row: no limit.
+ *  A sign-up takes one inside the users transaction (signup-seats.ts). */
+export const signupSeats = pgTable("signup_seats", {
+  brand: text("brand").primaryKey(),
+  seatsLeft: integer("seats_left").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+  updatedBy: text("updated_by"),
+});
+
+/** The sign-up waiting list (FOL-534): one row per brand and address, oldest
+ *  first. status: waiting | invited | joined | expired | removed. */
+export const signupWaitlist = pgTable(
+  "signup_waitlist",
+  {
+    id: text("id").primaryKey(),
+    brand: text("brand").notNull(),
+    email: text("email").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    status: text("status").notNull().default("waiting"),
+    invitedAt: timestamp("invited_at", { withTimezone: true }),
+    joinedAt: timestamp("joined_at", { withTimezone: true }),
+  },
+  (t) => [uniqueIndex("signup_waitlist_brand_email_idx").on(t.brand, t.email), index("signup_waitlist_brand_created_idx").on(t.brand, t.createdAt)],
+);
+
 /** A person's sign-in with GitHub or GitLab (FOL-539, FOL-767): the
  *  provider's own id for them, so a later change of address at the provider
  *  still finds them. Written only once the person proved their address here
