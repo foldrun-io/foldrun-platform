@@ -174,6 +174,14 @@ export interface SharedAgentState {
   turns: SharedTurn[];
   /** The turns waiting for the agent, oldest (next) first. */
   waiting: SharedTurn[];
+  /** Who has joined the shared session (FOL-688), first first: users.id, shown as a name, never as the id. */
+  members: SharedMemberJoin[];
+}
+
+/** One person's join of a project's shared session (FOL-688). */
+export interface SharedMemberJoin {
+  author: string;
+  joinedAt: string;
 }
 
 /** What starting a turn's run needs to know (startSharedRun). */
@@ -983,10 +991,189 @@ export async function readSharedAgent(tenant: string, workspace: string, limit =
     )
   ).rows.map(turnOf);
   const waiting = (await waitingRows(pool, tenant, workspace)).map(turnOf);
-  if (!row) return { revision: 0, snapshot: null, busy: null, turns, waiting };
+  const members = await sharedJoins(pool, tenant, workspace);
+  if (!row) return { revision: 0, snapshot: null, busy: null, turns, waiting, members };
   const busy = busyOf(row);
   if (busy) busy.author = turns.find((t) => t.id === busy.turn)?.author ?? (await pool.query<{ author: string }>(`SELECT author FROM shared_turns WHERE id=$1`, [busy.turn])).rows[0]?.author ?? "";
-  return { revision: row.revision, snapshot: row.snapshot, busy, turns, waiting };
+  return { revision: row.revision, snapshot: row.snapshot, busy, turns, waiting, members };
+}
+
+/** The most joins a read returns, the latest; the rest stay in the table. */
+export const SHARED_MEMBERS_MAX = 200;
+
+async function sharedJoins(pool: NonNullable<ReturnType<typeof db>>, tenant: string, workspace: string): Promise<SharedMemberJoin[]> {
+  const rows = (
+    await pool.query<{ user_id: string; joined_at: Date }>(
+      `SELECT * FROM (SELECT user_id, joined_at FROM shared_members WHERE tenant=$1 AND workspace=$2 AND joined_at IS NOT NULL
+         ORDER BY joined_at DESC, user_id DESC LIMIT $3) x ORDER BY joined_at ASC, user_id ASC`,
+      [tenant, workspace, SHARED_MEMBERS_MAX],
+    )
+  ).rows;
+  return rows.map((r) => ({ author: r.user_id, joinedAt: new Date(r.joined_at).toISOString() }));
+}
+
+/** The project a look named is gone: deleted, or renamed while the look waited for the project's lock. */
+export class SharedProjectGone extends Error {
+  constructor(workspace: string) {
+    super(`no project ${workspace}`);
+  }
+}
+
+/**
+ * A person reads a project's shared session (FOL-688): `seen_at` moves to now (never back), and with `join` the
+ * first such read is their join, which every member is told of (the project's watchers are woken at commit).
+ *
+ * Under the project's shared lock, as every write to the shared session is: a delete or rename of the project holds
+ * it alone and removes or moves the rows and the folder together, so `stillThere` — asked under the lock — is false
+ * for a look that waited behind one, and nothing is written for a project that is gone (review: a look must not bring
+ * a deleted project's rows back for a new project of the name). The join is decided by the write itself: of two
+ * first entries at once, only the one whose insert set `joined_at` is the join. A join makes the project's
+ * shared-agent row too, so the project is listed (and deleted) like any shared session.
+ *
+ * Answers when they last looked before this one (null: never) and whether this was their join. The caller has
+ * checked the person may read the project.
+ */
+export async function markSharedSeen(
+  tenant: string,
+  workspace: string,
+  userId: string,
+  opts: { join?: boolean; stillThere?: () => boolean } = {},
+): Promise<{ seenBefore: string | null; joinedAt: string | null; joined: boolean }> {
+  return withClient(async (c) => {
+    await c.query("BEGIN");
+    try {
+      await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(tenant, workspace)]);
+      if (opts.stillThere && !opts.stillThere()) throw new SharedProjectGone(workspace);
+      const before = (await c.query<{ seen_at: Date | null }>(`SELECT seen_at FROM shared_members WHERE tenant=$1 AND workspace=$2 AND user_id=$3`, [tenant, workspace, userId])).rows[0];
+      const join = opts.join === true;
+      if (join) await c.query(`INSERT INTO shared_agents (tenant, workspace) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [tenant, workspace]);
+      // The look first, then the join as its own conditional write: the row lock re-checks `joined_at IS NULL`
+      // after waiting on any other entry, so of two at once exactly one sets it (review r2: a time taken before the
+      // wait could make two joins, or none).
+      await c.query(
+        `INSERT INTO shared_members (tenant, workspace, user_id, seen_at) VALUES ($1, $2, $3, clock_timestamp())
+         ON CONFLICT (tenant, workspace, user_id) DO UPDATE SET seen_at = GREATEST(shared_members.seen_at, EXCLUDED.seen_at)`,
+        [tenant, workspace, userId],
+      );
+      const joined =
+        join &&
+        ((await c.query(`UPDATE shared_members SET joined_at = clock_timestamp() WHERE tenant=$1 AND workspace=$2 AND user_id=$3 AND joined_at IS NULL RETURNING 1`, [tenant, workspace, userId])).rowCount ?? 0) > 0;
+      const row = (await c.query<{ joined_at: Date | null }>(`SELECT joined_at FROM shared_members WHERE tenant=$1 AND workspace=$2 AND user_id=$3`, [tenant, workspace, userId])).rows[0]!;
+      if (joined) await c.query(`SELECT pg_notify($1, $2)`, [SHARED_CHANNEL, sharedNotifyKey(tenant, workspace)]);
+      await c.query("COMMIT");
+      return {
+        seenBefore: before?.seen_at ? new Date(before.seen_at).toISOString() : null,
+        joinedAt: row.joined_at ? new Date(row.joined_at).toISOString() : null,
+        joined,
+      };
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  });
+}
+
+/** One project's shared session as a person's overview lists it (FOL-688). */
+export interface SharedOverviewRow {
+  tenant: string;
+  workspace: string;
+  revision: number;
+  /** users.id of the person running a turn now, else null. */
+  busyAuthor: string | null;
+  /** The newest thing that happened in it (a turn sent or ended, a revision published, someone joined). */
+  lastAt: string | null;
+  joinedAt: string | null;
+  seenAt: string | null;
+  /** What others did after `seenAt`, within the last SHARED_UNSEEN_DAYS days, each turn once, the newest SHARED_UNSEEN_MAX at most. */
+  unseen: number;
+  /** Who did it, the most recent first, at most five (users.id). */
+  unseenBy: string[];
+}
+
+/** How far back "since you last looked" reaches for a person who never looked, and the most it counts. */
+export const SHARED_UNSEEN_DAYS = 30;
+export const SHARED_UNSEEN_MAX = 100;
+/** The most projects one overview lists. */
+export const SHARED_OVERVIEW_MAX = 200;
+
+/**
+ * The shared sessions a person can reach (FOL-688), for `GET /v1/me/shared`: in each account they are in, every
+ * project with a shared session (a shared-agent row: made by a turn, a published revision or a join) that `reach`
+ * lets them read, with what others did since they last looked. `reach`: per account, the projects they may read
+ * (null: all of them). A person's own actions never count.
+ *
+ * Bounded by the indexes, not by the history (review): per project, the newest event is three index reads, and the
+ * count reads only what came after the person's last look and within the last SHARED_UNSEEN_DAYS days, the newest
+ * SHARED_UNSEEN_MAX rows, through `(tenant, workspace, created_at | ended_at | joined_at)`. A turn sent and ended
+ * after the look counts once.
+ */
+export async function sharedOverview(userId: string, reach: { tenant: string; workspaces: string[] | null }[]): Promise<SharedOverviewRow[]> {
+  const pool = db();
+  if (!pool) throw new SharedAgentUnavailable();
+  if (!reach.length) return [];
+  const rows = (
+    await pool.query<{
+      tenant: string;
+      workspace: string;
+      revision: number;
+      busy_author: string | null;
+      last_at: Date | null;
+      joined_at: Date | null;
+      seen_at: Date | null;
+      unseen: string;
+      unseen_by: string[] | null;
+    }>(
+      `WITH reach AS (SELECT * FROM jsonb_to_recordset($2::jsonb) AS r(tenant text, workspaces text[])),
+            projects AS (
+              SELECT a.tenant, a.workspace, a.revision, a.busy_turn FROM shared_agents a JOIN reach r ON r.tenant = a.tenant
+               WHERE r.workspaces IS NULL OR a.workspace = ANY(r.workspaces)
+               LIMIT ${SHARED_OVERVIEW_MAX * 5})
+       SELECT p.tenant, p.workspace, p.revision,
+              (SELECT author FROM shared_turns WHERE id = p.busy_turn) AS busy_author,
+              GREATEST(
+                (SELECT max(created_at) FROM shared_turns t WHERE t.tenant = p.tenant AND t.workspace = p.workspace),
+                (SELECT max(ended_at) FROM shared_turns t WHERE t.tenant = p.tenant AND t.workspace = p.workspace),
+                (SELECT max(joined_at) FROM shared_members m WHERE m.tenant = p.tenant AND m.workspace = p.workspace)) AS last_at,
+              me.joined_at, me.seen_at, n.unseen, n.unseen_by
+         FROM projects p
+         LEFT JOIN shared_members me ON me.tenant = p.tenant AND me.workspace = p.workspace AND me.user_id = $1
+         CROSS JOIN LATERAL (
+           WITH news AS (
+             SELECT * FROM (
+               SELECT t.id AS key, t.author AS who, GREATEST(t.created_at, COALESCE(t.ended_at, t.created_at)) AS at FROM shared_turns t
+                WHERE t.tenant = p.tenant AND t.workspace = p.workspace AND t.status <> 'waiting' AND t.author <> $1
+                  AND t.created_at > GREATEST(COALESCE(me.seen_at, '-infinity'), now() - make_interval(days => ${SHARED_UNSEEN_DAYS}))
+               UNION
+               SELECT t.id, t.author, GREATEST(t.created_at, t.ended_at) FROM shared_turns t
+                WHERE t.tenant = p.tenant AND t.workspace = p.workspace AND t.author <> $1
+                  AND t.ended_at > GREATEST(COALESCE(me.seen_at, '-infinity'), now() - make_interval(days => ${SHARED_UNSEEN_DAYS}))
+               UNION
+               SELECT 'join:' || m.user_id, m.user_id, m.joined_at FROM shared_members m
+                WHERE m.tenant = p.tenant AND m.workspace = p.workspace AND m.user_id <> $1
+                  AND m.joined_at > GREATEST(COALESCE(me.seen_at, '-infinity'), now() - make_interval(days => ${SHARED_UNSEEN_DAYS}))
+             ) e ORDER BY at DESC LIMIT ${SHARED_UNSEEN_MAX})
+           SELECT (SELECT count(*) FROM news) AS unseen,
+                  (SELECT array_agg(who ORDER BY at DESC) FROM (SELECT who, max(at) AS at FROM news GROUP BY who ORDER BY max(at) DESC LIMIT 5) w) AS unseen_by
+         ) n
+        WHERE p.revision > 0 OR EXISTS (SELECT 1 FROM shared_turns t WHERE t.tenant = p.tenant AND t.workspace = p.workspace)
+           OR EXISTS (SELECT 1 FROM shared_members m WHERE m.tenant = p.tenant AND m.workspace = p.workspace AND m.joined_at IS NOT NULL)
+        ORDER BY last_at DESC NULLS LAST, p.tenant, p.workspace
+        LIMIT ${SHARED_OVERVIEW_MAX}`,
+      [userId, JSON.stringify(reach.map((r) => ({ tenant: r.tenant, workspaces: r.workspaces })))],
+    )
+  ).rows;
+  const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
+  return rows.map((r) => ({
+    tenant: r.tenant,
+    workspace: r.workspace,
+    revision: r.revision,
+    busyAuthor: r.busy_author ?? null,
+    lastAt: iso(r.last_at),
+    joinedAt: iso(r.joined_at),
+    seenAt: iso(r.seen_at),
+    unseen: Number(r.unseen) || 0,
+    unseenBy: r.unseen_by ?? [],
+  }));
 }
 
 /** The turn a run belongs to, if it is a shared-agent turn of this project. */

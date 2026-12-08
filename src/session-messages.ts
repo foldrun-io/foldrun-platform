@@ -395,6 +395,8 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
       );
       await c.query(`UPDATE shared_agents SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE shared_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // Who joined it and when each last looked move with it too (FOL-688).
+      await c.query(`UPDATE shared_members SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
     },
     during,
   );
@@ -426,6 +428,7 @@ export async function deleteWorkspaceSessionMessages(tenant: string, workspace: 
       await lock.query(`DELETE FROM session_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // The shared agent goes with the project: a project made again under the name starts with none (FOL-550).
       await lock.query(`DELETE FROM shared_turns WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
+      await lock.query(`DELETE FROM shared_members WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // Kept answers of reuse: steps (FOL-668) are the project's: a project made again starts with none.
       await lock.query(`DELETE FROM step_reuse WHERE tenant=$1 AND workspace=$2`, [tenant, workspace]);
       // Its code is no longer held for years: the snapshot ends now, and the sweep takes it (as any unused one).
@@ -451,6 +454,7 @@ export async function deleteTenantSessionMessages(tenant: string): Promise<void>
     await c.query(`DELETE FROM session_trust WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM session_turns WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_turns WHERE tenant=$1`, [tenant]);
+    await c.query(`DELETE FROM shared_members WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM step_reuse WHERE tenant=$1`, [tenant]);
     await c.query(`DELETE FROM shared_agents WHERE tenant=$1`, [tenant]);
   });
