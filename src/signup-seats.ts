@@ -199,15 +199,17 @@ export async function liveOffer(brand: Brand, rawEmail: string, db?: Db, now = n
  * moment it was made), still `invited` and within its hold. False: removed,
  * passed on, past its hold, or made again since; the caller refuses the
  * account. A removal racing it updates the same row, so one of them wins.
+ * `offer` null: whatever live offer the address holds (a sign-up by the
+ * form; if none is taken, the caller charges a public seat).
  */
-export async function redeemOffer(brand: Brand, rawEmail: string, offer: OfferRef, db: Db, now = new Date()): Promise<boolean> {
+export async function redeemOffer(brand: Brand, rawEmail: string, offer: OfferRef | null, db: Db, now = new Date()): Promise<boolean> {
   const email = waitlistEmail(rawEmail);
   if (!isBrand(brand) || !email) return false;
   const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
   const done = await db
     .update(signupWaitlist)
     .set({ status: "joined", joinedAt: now })
-    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...offerMatch(offer), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
+    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...(offer ? offerMatch(offer) : []), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
     .returning({ id: signupWaitlist.id });
   return done.length === 1;
 }
@@ -505,45 +507,44 @@ export async function removeEntries(brand: Brand, ids: string[]): Promise<number
  * another door, joined a team by invite, or let the hold lapse and took a
  * public seat): that seat goes back to the public seats, once (Codex r2).
  * Called inside the users write where there is one, under the seats lock.
+ * True when a seat came back.
  */
-export async function markJoined(brand: Brand, rawEmail: string, db?: Db, opts: { usedOffer?: boolean } = {}): Promise<void> {
-  if (!isBrand(brand)) return;
+export async function markJoined(brand: Brand, rawEmail: string, db?: Db, opts: { usedOffer?: boolean } = {}): Promise<boolean> {
+  if (!isBrand(brand)) return false;
   const email = waitlistEmail(rawEmail);
-  if (!email) return;
+  if (!email) return false;
   if (!databaseEnabled()) {
-    await withDataLock(() => {
-      if (!fs.existsSync(file())) return;
+    return withDataLock(() => {
+      if (!fs.existsSync(file())) return false;
       const all = readFile();
       const e = all.waitlist.find((x) => x.brand === brand && x.email === email && x.status !== "joined");
-      if (!e) return;
+      if (!e) return false;
       const held = e.status === "invited" && !opts.usedOffer;
       e.status = "joined";
       e.joinedAt = new Date().toISOString();
       const n = own(all.seats, brand);
       if (held && n !== null) all.seats[brand] = n + 1;
       writeFile(all);
+      return held && n !== null;
     });
-    return;
   }
   // Alone (no caller's transaction): its own, under the brand's lock, so the mark and the seat it gives back
   // land together or not at all (Codex r3).
   if (!db) return tx(async (t) => {
     await lockSeats(brand, t);
-    await markJoined(brand, email, t, opts);
+    return markJoined(brand, email, t, opts);
   });
   const d = db;
+  // The row locked while it is decided: an offer made at the same moment waits, then sees it joined (Codex r4).
   const [was] = await d
     .select({ id: signupWaitlist.id, status: signupWaitlist.status })
     .from(signupWaitlist)
     .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), sql`${signupWaitlist.status} <> 'joined'`))
-    .limit(1);
-  if (!was) return;
-  const done = await d
-    .update(signupWaitlist)
-    .set({ status: "joined", joinedAt: new Date() })
-    .where(and(eq(signupWaitlist.id, was.id), eq(signupWaitlist.status, was.status)))
-    .returning({ id: signupWaitlist.id });
-  if (done.length && was.status === "invited" && !opts.usedOffer) {
-    await d.update(signupSeats).set({ seatsLeft: sql`${signupSeats.seatsLeft} + 1`, updatedAt: new Date() }).where(eq(signupSeats.brand, brand));
-  }
+    .limit(1)
+    .for("update");
+  if (!was) return false;
+  await d.update(signupWaitlist).set({ status: "joined", joinedAt: new Date() }).where(eq(signupWaitlist.id, was.id));
+  if (was.status !== "invited" || opts.usedOffer) return false;
+  const back = await d.update(signupSeats).set({ seatsLeft: sql`${signupSeats.seatsLeft} + 1`, updatedAt: new Date() }).where(eq(signupSeats.brand, brand)).returning({ n: signupSeats.seatsLeft });
+  return back.length > 0;
 }
