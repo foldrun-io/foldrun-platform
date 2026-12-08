@@ -82,11 +82,25 @@ function moveRows(tables: string[], tenant: string, from: string, to: string): v
  *  (SET LOCAL statement_timeout) without touching what the shared pool's
  *  other users see. Small on purpose: reads are short. */
 let readPool: Pool | null = null;
+
+/** How many connections the async-read pool keeps. This pool is POOLED
+ *  (connectionConfig() = FOLDRUN_DATABASE_URL, the pooler when one is in
+ *  front), so its size costs the database nothing behind a pooler and may be
+ *  larger than the direct pools. It takes its own env, FOLDRUN_RECORDS_READ_POOL,
+ *  so the hot read path is sized apart from the DIRECT sync bridge
+ *  (pg-sync.ts, FOLDRUN_RECORDS_POOL): one knob sizing both once starved the
+ *  reads to a single connection in production, where RECORDS_POOL was set to 1
+ *  to protect the direct budget (FOL-478, 28 Nov 2026 outage). Falls back to
+ *  FOLDRUN_RECORDS_POOL, then 4, so unset behaviour is unchanged. */
+export function recordsReadPoolSize(): number {
+  return Number(process.env.FOLDRUN_RECORDS_READ_POOL || process.env.FOLDRUN_RECORDS_POOL) || 4;
+}
+
 function reads(): Pool {
   if (!readPool) {
     readPool = new Pool({
       ...connectionConfig(),
-      max: Number(process.env.FOLDRUN_RECORDS_POOL) || 4,
+      max: recordsReadPoolSize(),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: timeoutDefault(),
       // No `statement_timeout` here (FOL-478): as a startup parameter it is a

@@ -31,9 +31,13 @@
 // takes a direct connection: directConnectionConfig() / withDirectClient().
 //
 // Direct connections per process are fixed, never one per caller (FOL-478):
-// LISTEN 1, the records bridge's pool (FOLDRUN_RECORDS_POOL, default 2), every
-// named lock on one lock connection, and at most one cancel at a time. A
-// migration's client exists only at boot, before LISTEN starts.
+// LISTEN 1, the records sync bridge's pool (pg-sync.ts, FOLDRUN_RECORDS_POOL,
+// default 2), every named lock on one lock connection, and at most one cancel
+// at a time. A migration's client exists only at boot, before LISTEN starts.
+// The async records READ pool (records-pg.ts) is POOLED, not direct — it goes
+// through FOLDRUN_DATABASE_URL (the pooler when one is in front) and is sized
+// by FOLDRUN_RECORDS_READ_POOL (falling back to FOLDRUN_RECORDS_POOL, then 4),
+// so the hot read path is sized apart from the direct sync bridge.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
