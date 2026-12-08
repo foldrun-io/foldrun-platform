@@ -12,7 +12,8 @@ CREATE TABLE "signup_waitlist" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"status" text DEFAULT 'waiting' NOT NULL,
 	"invited_at" timestamp with time zone,
-	"joined_at" timestamp with time zone
+	"joined_at" timestamp with time zone,
+	"locale" text DEFAULT 'en' NOT NULL
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX "signup_waitlist_brand_email_idx" ON "signup_waitlist" USING btree ("brand","email");--> statement-breakpoint

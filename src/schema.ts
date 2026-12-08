@@ -290,6 +290,8 @@ export const signupWaitlist = pgTable(
     status: text("status").notNull().default("waiting"),
     invitedAt: timestamp("invited_at", { withTimezone: true }),
     joinedAt: timestamp("joined_at", { withTimezone: true }),
+    /** The language its mail is written in: the sign-up page's when it joined (en | fa). */
+    locale: text("locale").notNull().default("en"),
   },
   (t) => [uniqueIndex("signup_waitlist_brand_email_idx").on(t.brand, t.email), index("signup_waitlist_brand_created_idx").on(t.brand, t.createdAt)],
 );

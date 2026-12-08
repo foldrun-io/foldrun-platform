@@ -95,7 +95,7 @@ async function suite(t: TestContext, label: string) {
     assert.deepEqual(r1.invited.map((e) => e.email.split("-")[0]), ["w1", "w2", "w3"]);
     assert.deepEqual([r1.opened, r1.seatsLeft, r1.expired], [0, 0, 0], "every new seat went to the list");
     // A week later: w1..w3 never used theirs; w2 joined. Add 0: the two unused pass to w4, w5.
-    await ss.markJoined(b, `w2-${label}@example.com`);
+    await ss.markJoined(b, `w2-${label}@example.com`, undefined, { usedOffer: true });
     const r2 = await ss.raiseSeats(b, 0, "op", { now: new Date(t0 + HOLD + 1000) });
     assert.equal(r2.expired, 2);
     assert.deepEqual(r2.invited.map((e) => e.email.split("-")[0]), ["w4", "w5"]);
@@ -128,6 +128,17 @@ async function suite(t: TestContext, label: string) {
     const w4e = (await ss.listWaitlist(b)).find((e) => e.email === w4)!;
     const again = await ss.inviteEntries(b, [w4e.id]);
     assert.deepEqual(again.map((e) => [e.id, e.invitedAt]), [[w4e.id, w4e.invitedAt]]);
+    assert.deepEqual(await ss.inviteEntries(b, [w4e.id], new Date(t0 + 2 * HOLD + 2000)), [], "past its hold: not again");
+    // Joined without using its offer (another door, an invite): the held seat comes back, once.
+    const left = (await ss.seatsLeft(b))!;
+    await ss.markJoined(b, w4);
+    assert.equal(await ss.seatsLeft(b), left + 1);
+    await ss.markJoined(b, w4);
+    assert.equal(await ss.seatsLeft(b), left + 1, "once");
+    // A language kept with the entry for its mail.
+    const { entry } = await ss.joinWaitlist(b, `fa-${label}@example.com`, "fa");
+    assert.equal(entry.locale, "fa");
+    assert.equal((await ss.listWaitlist(b)).find((e) => e.id === entry.id)!.locale, "fa");
   });
 }
 

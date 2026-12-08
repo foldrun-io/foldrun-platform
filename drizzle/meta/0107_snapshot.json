@@ -1,5 +1,5 @@
 {
-  "id": "aaf268e7-27b8-46ab-8bc9-f2fe48ac91fe",
+  "id": "8a24d296-1781-473e-a973-91dd70a4d3d2",
   "prevId": "fbe91851-302a-4e01-bb3a-7528b41006f6",
   "version": "7",
   "dialect": "postgresql",
@@ -8432,6 +8432,13 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "locale": {
+          "name": "locale",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'en'"
         }
       },
       "indexes": {

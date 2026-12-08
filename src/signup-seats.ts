@@ -46,7 +46,12 @@ export interface WaitlistEntry {
   status: WaitlistStatus;
   invitedAt: string | null;
   joinedAt: string | null;
+  /** The language its mail is written in: the sign-up page's when it joined. */
+  locale: WaitlistLocale;
 }
+
+export type WaitlistLocale = "en" | "fa";
+const localeOf = (x: unknown): WaitlistLocale => (x === "fa" ? "fa" : "en");
 
 type Db = Pick<ReturnType<typeof ormRequired>, "select" | "insert" | "update" | "delete" | "execute">;
 
@@ -88,7 +93,7 @@ function readFile(): SeatsFile {
   // open a full sign-up to everyone.
   const all = JSON.parse(raw) as Partial<SeatsFile>;
   if (!all || typeof all !== "object" || typeof all.seats !== "object" || !Array.isArray(all.waitlist)) throw new Error(`${file()} is not the sign-up seats file`);
-  return { seats: all.seats ?? {}, waitlist: all.waitlist };
+  return { seats: all.seats ?? {}, waitlist: all.waitlist.map((e) => ({ ...e, locale: localeOf(e.locale) })) };
 }
 
 const writeFile = (all: SeatsFile) => writeFileWhole(file(), JSON.stringify(all));
@@ -148,26 +153,31 @@ export async function lockSeats(brand: Brand, db?: Db): Promise<void> {
   await db.execute(sql`select pg_advisory_xact_lock(hashtext(${"signup-seats:" + brand}))`);
 }
 
+/** Both brands' seats locks, always in the same order: for a write that marks an address on every list. */
+export async function lockAllSeats(db?: Db): Promise<void> {
+  for (const b of ["foldrun", "cloudagent"] as const) await lockSeats(b, db);
+}
+
 /**
  * Does the address hold a live offer on the brand: an entry `invited` less
  * than INVITE_HOLD_MS ago (an older one has lost its seat, whether or not a
- * raise has marked it `expired` yet). An offer is its own seat: a sign-up by
+ * raise has marked it `expired` yet). `id`: that exact entry (a link names it). An offer is its own seat: a sign-up by
  * any door with one takes no public seat, and a waiting-list sign-up link
  * opens an account only while its offer is live, on the brand that made it.
  */
-export async function liveOffer(brand: Brand, rawEmail: string, db?: Db, now = new Date()): Promise<boolean> {
+export async function liveOffer(brand: Brand, rawEmail: string, db?: Db, now = new Date(), id?: string): Promise<boolean> {
   if (!isBrand(brand)) return false;
   const email = waitlistEmail(rawEmail);
   if (!email) return false;
   const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
   if (!databaseEnabled()) {
     if (!fs.existsSync(file())) return false;
-    return readFile().waitlist.some((e) => e.brand === brand && e.email === email && e.status === "invited" && !!e.invitedAt && new Date(e.invitedAt) > cutoff);
+    return readFile().waitlist.some((e) => e.brand === brand && e.email === email && (id === undefined || e.id === id) && e.status === "invited" && !!e.invitedAt && new Date(e.invitedAt) > cutoff);
   }
   const [row] = await (db ?? ormRequired())
     .select({ id: signupWaitlist.id })
     .from(signupWaitlist)
-    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
+    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...(id === undefined ? [] : [eq(signupWaitlist.id, id)]), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
     .limit(1);
   return !!row;
 }
@@ -302,6 +312,7 @@ function entryOf(row: typeof signupWaitlist.$inferSelect): WaitlistEntry {
     status: row.status as WaitlistStatus,
     invitedAt: row.invitedAt ? row.invitedAt.toISOString() : null,
     joinedAt: row.joinedAt ? row.joinedAt.toISOString() : null,
+    locale: localeOf(row.locale),
   };
 }
 
@@ -311,11 +322,11 @@ function entryOf(row: typeof signupWaitlist.$inferSelect): WaitlistEntry {
  * answer never says whether an address is listed). `place` counts the
  * entries still waiting ahead of it, from 1.
  */
-export async function joinWaitlist(brand: Brand, rawEmail: string): Promise<{ added: boolean; place: number; entry: WaitlistEntry }> {
+export async function joinWaitlist(brand: Brand, rawEmail: string, locale: WaitlistLocale = "en"): Promise<{ added: boolean; place: number; entry: WaitlistEntry }> {
   assertBrand(brand);
   const email = waitlistEmail(rawEmail);
   if (!email) throw Object.assign(new Error("that is not an email address"), { status: 400 });
-  const fresh: WaitlistEntry = { id: `wl_${crypto.randomBytes(9).toString("base64url")}`, brand, email, createdAt: new Date().toISOString(), status: "waiting", invitedAt: null, joinedAt: null };
+  const fresh: WaitlistEntry = { id: `wl_${crypto.randomBytes(9).toString("base64url")}`, brand, email, createdAt: new Date().toISOString(), status: "waiting", invitedAt: null, joinedAt: null, locale: localeOf(locale) };
   if (!databaseEnabled()) {
     return withDataLock(() => {
       const all = readFile();
@@ -326,13 +337,13 @@ export async function joinWaitlist(brand: Brand, rawEmail: string): Promise<{ ad
         writeFile(all);
       }
       const place = all.waitlist.filter((e) => e.brand === brand && e.status === "waiting" && byAge(e, entry) <= 0).length;
-      return { added: !had, place, entry: { ...entry } };
+      return { added: !had, place, entry: { ...entry, locale: localeOf(entry.locale) } };
     });
   }
   const d = ormRequired();
   const ins = await d
     .insert(signupWaitlist)
-    .values({ id: fresh.id, brand, email, createdAt: new Date(fresh.createdAt), status: "waiting" })
+    .values({ id: fresh.id, brand, email, createdAt: new Date(fresh.createdAt), status: "waiting", locale: fresh.locale })
     .onConflictDoNothing({ target: [signupWaitlist.brand, signupWaitlist.email] })
     .returning();
   const row = ins[0] ?? (await d.select().from(signupWaitlist).where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email))).limit(1))[0];
@@ -392,7 +403,8 @@ export async function inviteEntries(brand: Brand, ids: string[], now = new Date(
       for (const e of all.waitlist) {
         if (e.brand !== brand || !want.includes(e.id)) continue;
         if (e.status === "invited") {
-          out.push({ ...e });
+          // Again only while its hold lasts: past it the link would open nothing (Codex r2).
+          if (e.invitedAt && new Date(e.invitedAt).getTime() > now.getTime() - INVITE_HOLD_MS) out.push({ ...e });
           continue;
         }
         if (e.status !== "waiting" && e.status !== "expired") continue;
@@ -415,7 +427,11 @@ export async function inviteEntries(brand: Brand, ids: string[], now = new Date(
       out.push(entryOf(row));
       continue;
     }
-    const [held] = await ormRequired().select().from(signupWaitlist).where(and(eq(signupWaitlist.id, id), eq(signupWaitlist.brand, brand), eq(signupWaitlist.status, "invited"))).limit(1);
+    const [held] = await ormRequired()
+      .select()
+      .from(signupWaitlist)
+      .where(and(eq(signupWaitlist.id, id), eq(signupWaitlist.brand, brand), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${new Date(now.getTime() - INVITE_HOLD_MS)}`))
+      .limit(1);
     if (held) out.push(entryOf(held));
   }
   return out;
@@ -452,11 +468,15 @@ export async function removeEntries(brand: Brand, ids: string[]): Promise<number
 }
 
 /**
- * The address made a team on the brand: its entry, if any, is `joined`.
- * Called inside the users write that made the team, so a sign-up and its
- * mark land together.
+ * The address has an account now: its entry on the brand, if any, is
+ * `joined`. `usedOffer`: the account came in on this entry's live offer (its
+ * waiting-list link, or the form while the offer was live). Otherwise an
+ * entry still `invited` held a seat nobody will use (its holder came by
+ * another door, joined a team by invite, or let the hold lapse and took a
+ * public seat): that seat goes back to the public seats, once (Codex r2).
+ * Called inside the users write where there is one, under the seats lock.
  */
-export async function markJoined(brand: Brand, rawEmail: string, db?: Db): Promise<void> {
+export async function markJoined(brand: Brand, rawEmail: string, db?: Db, opts: { usedOffer?: boolean } = {}): Promise<void> {
   if (!isBrand(brand)) return;
   const email = waitlistEmail(rawEmail);
   if (!email) return;
@@ -466,14 +486,28 @@ export async function markJoined(brand: Brand, rawEmail: string, db?: Db): Promi
       const all = readFile();
       const e = all.waitlist.find((x) => x.brand === brand && x.email === email && x.status !== "joined");
       if (!e) return;
+      const held = e.status === "invited" && !opts.usedOffer;
       e.status = "joined";
       e.joinedAt = new Date().toISOString();
+      const n = own(all.seats, brand);
+      if (held && n !== null) all.seats[brand] = n + 1;
       writeFile(all);
     });
     return;
   }
-  await (db ?? ormRequired())
+  const d = db ?? ormRequired();
+  const [was] = await d
+    .select({ id: signupWaitlist.id, status: signupWaitlist.status })
+    .from(signupWaitlist)
+    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), sql`${signupWaitlist.status} <> 'joined'`))
+    .limit(1);
+  if (!was) return;
+  const done = await d
     .update(signupWaitlist)
     .set({ status: "joined", joinedAt: new Date() })
-    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), sql`${signupWaitlist.status} <> 'joined'`));
+    .where(and(eq(signupWaitlist.id, was.id), eq(signupWaitlist.status, was.status)))
+    .returning({ id: signupWaitlist.id });
+  if (done.length && was.status === "invited" && !opts.usedOffer) {
+    await d.update(signupSeats).set({ seatsLeft: sql`${signupSeats.seatsLeft} + 1`, updatedAt: new Date() }).where(eq(signupSeats.brand, brand));
+  }
 }
