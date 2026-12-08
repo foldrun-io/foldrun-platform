@@ -2438,8 +2438,32 @@ export const sharedTurns = pgTable(
     index("shared_turns_project_idx").on(t.tenant, t.workspace, t.createdAt),
     uniqueIndex("shared_turns_request_idx").on(t.tenant, t.workspace, t.request).where(sql`${t.request} IS NOT NULL`),
     index("shared_turns_run_idx").on(t.tenant, t.workspace, t.runId),
+    /** What ended after a person last looked (FOL-688, sharedOverview). */
+    index("shared_turns_ended_idx").on(t.tenant, t.workspace, t.endedAt),
     check("shared_turns_kind", sql`${t.kind} in ('turn','publish')`),
   ],
+);
+
+/**
+ * Who has joined a project's shared session, and when each last looked at it
+ * (FOL-688). One row per person per project: `joined_at` is set once, the
+ * first time they enter it (koder, the CLI's join, their first turn), and is
+ * shown to every member as "<name> joined"; `seen_at` moves forward each time
+ * they read it, so "since you last looked" is the same on every computer and
+ * in the dashboard. A row of a person who is no longer a member is never shown
+ * (every reader checks the person's access now).
+ */
+export const sharedMembers = pgTable(
+  "shared_members",
+  {
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    /** users.id; shown as the person's name, never as the id. */
+    userId: text("user_id").notNull(),
+    joinedAt: timestamp("joined_at", { withTimezone: true }),
+    seenAt: timestamp("seen_at", { withTimezone: true }),
+  },
+  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.userId] }), index("shared_members_user_idx").on(t.userId), index("shared_members_joined_idx").on(t.tenant, t.workspace, t.joinedAt)],
 );
 
 /**
