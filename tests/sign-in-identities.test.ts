@@ -32,6 +32,24 @@ async function behaves(tag: string) {
   assert.deepEqual((await ids.signInIdentitiesOf("u1")).map((r) => r.provider), ["github"]);
   await ids.unlinkSignInIdentity("github", subject);
   assert.equal(await ids.findSignInIdentity("github", subject), null);
+  // A person removes only their own (FOL-767): another's id is not theirs to remove.
+  const own = `${subject}o`;
+  await ids.linkSignInIdentity("github", own, "u3", "three");
+  await ids.linkSignInIdentity("gitlab:gitlab.com", own, "u3", "three");
+  assert.equal(await ids.unlinkOwnSignInIdentity("u1", "github", own, { keepOne: false }), false);
+  assert.equal((await ids.findSignInIdentity("github", own))?.userId, "u3");
+  // With keepOne, one goes while another is left, the last is kept (409).
+  assert.equal(await ids.unlinkOwnSignInIdentity("u3", "github", own, { keepOne: true }), true);
+  await assert.rejects(ids.unlinkOwnSignInIdentity("u3", "gitlab:gitlab.com", own, { keepOne: true }), (e: { status?: number }) => e.status === 409);
+  assert.equal((await ids.signInIdentitiesOf("u3")).filter((r) => r.subject === own).length, 1);
+  // Two removals at once with keepOne: one goes, one is refused, never both.
+  await ids.linkSignInIdentity("github", own, "u3", "three");
+  const both = await Promise.allSettled([ids.unlinkOwnSignInIdentity("u3", "github", own, { keepOne: true }), ids.unlinkOwnSignInIdentity("u3", "gitlab:gitlab.com", own, { keepOne: true })]);
+  assert.equal(both.filter((r) => r.status === "fulfilled" && r.value === true).length, 1, "exactly one removed");
+  assert.equal((await ids.signInIdentitiesOf("u3")).filter((r) => r.subject === own).length, 1, "one left");
+  // Without keepOne (codes can be mailed) the last one goes too.
+  const left = (await ids.signInIdentitiesOf("u3")).find((r) => r.subject === own)!;
+  assert.equal(await ids.unlinkOwnSignInIdentity("u3", left.provider, own, { keepOne: false }), true);
   // Anything not a provider or an id is refused before the store is touched.
   await assert.rejects(ids.findSignInIdentity("bitbucket", "1"));
   await assert.rejects(ids.findSignInIdentity("github", "../x"));
@@ -49,6 +67,10 @@ test("Postgres: the same, and the migration made the table", { skip: url ? false
   try {
     const { migrate } = await import("../src/db.ts");
     await migrate();
+    // A warm pool, so the two removals below really overlap (lessons, FOL-688).
+    const { ormRequired } = await import("../src/db.ts");
+    const { sql } = await import("drizzle-orm");
+    await Promise.all([1, 2, 3, 4].map(() => ormRequired().execute(sql`SELECT pg_sleep(0.05)`)));
     await behaves("p");
   } finally {
     delete process.env.FOLDRUN_DATABASE_URL;
