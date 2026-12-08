@@ -150,6 +150,7 @@ export async function recordRunEnded(tenant: string, workspace: string, run: Run
   try {
     const cols = recordColumns(runWideEvent(tenant, workspace, run));
     const traced = opsTraceUrl() !== null;
+    const counted: { outcome: string; errorClass: string }[] = [];
     await q.transaction(async (t) => {
       await t
         .insert(runEvents)
@@ -175,6 +176,7 @@ export async function recordRunEnded(tenant: string, workspace: string, run: Run
           .returning({ id: runEvents.runId });
         if (claimed.length) {
           const { outcome, errorClass } = counterLabels(run.status, cols.errorClass);
+          counted.push({ outcome, errorClass });
           await t
             .insert(runFinishCounts)
             .values({ outcome, errorClass, n: 1 })
@@ -182,6 +184,13 @@ export async function recordRunEnded(tenant: string, workspace: string, run: Run
         }
       }
     });
+    // One line per run, once (the counter's claim above), after the commit:
+    // what the CloudWatch alarm on failed runs counts (FOL-772). `verdict` is
+    // the SLO outcome (good, bad, excluded: a customer's own error is excluded)
+    // and `reason` its rule; ids and words of ours, nothing of the run.
+    for (const c of counted) {
+      opsLog("info", "run.finished", { tenant, runId: run.id, outcome: c.outcome, verdict: cols.slo ?? "none", reason: cols.sloReason ?? "none", ...(c.outcome === "failed" ? { errorClass: c.errorClass } : {}) });
+    }
     if (traced) void exportOpsTrace(tenant, workspace, run.id);
   } catch (err) {
     opsError("run_events.end_write_failed", err, { runId: run.id });

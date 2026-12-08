@@ -335,3 +335,33 @@ test("live: foldrun_runs_finished_total counts a run once, survives the prune, a
   await ev.pruneRunEvents(Date.now() + 1000);
   assert.equal(await count('outcome="completed",error_class="none"'), 1, "pruned history does not lower the counter");
 });
+
+test("live: run.finished is one ops line per run, with the SLO verdict and no content (FOL-772)", live, async () => {
+  const { orm } = await import("../src/db.ts");
+  await orm()!.execute("TRUNCATE run_events");
+  await orm()!.execute("TRUNCATE run_finish_counts");
+  const ev = await import("../src/run-events.ts");
+  const lines: string[] = [];
+  const saved = { log: console.log, warn: console.warn, error: console.error };
+  for (const k of ["log", "warn", "error"] as const) console[k] = (...a: unknown[]) => void lines.push(String(a[0]));
+  try {
+    const ok = record("run-f1");
+    await ev.recordRunEnded("acme", "desk", ok as never);
+    await ev.recordRunEnded("acme", "desk", ok as never); // written twice: still one line
+    await ev.recordRunEnded("acme", "desk", record("run-f2", { status: "failed" }, { status: "failed", events: [{ t: at(50), type: "error", text: "pod never became ready in 300s" }] }) as never);
+    await ev.recordRunEnded("acme", "desk", record("run-f3", { test: true }) as never); // a rehearsal is not a run
+  } finally {
+    Object.assign(console, saved);
+  }
+  const mine = lines.filter((l) => l.startsWith("[ops] run.finished"));
+  assert.equal(mine.length, 2, mine.join("\n"));
+  assert.match(mine[0]!, /runId=run-f1/);
+  assert.match(mine[0]!, /outcome=completed/);
+  assert.match(mine[0]!, /verdict=good/);
+  assert.doesNotMatch(mine[0]!, /errorClass/);
+  assert.match(mine[1]!, /runId=run-f2/);
+  assert.match(mine[1]!, /outcome=failed/);
+  assert.match(mine[1]!, /verdict=bad/);
+  assert.match(mine[1]!, /errorClass=platform_error/);
+  assert.doesNotMatch(mine.join("\n"), /pod never became ready/);
+});
