@@ -153,6 +153,14 @@ export async function lockSeats(brand: Brand, db?: Db): Promise<void> {
   await db.execute(sql`select pg_advisory_xact_lock(hashtext(${"signup-seats:" + brand}))`);
 }
 
+/** One offer: its entry, and when it was made (ms) — an entry offered again later is a new offer, and a link
+ *  from the first does not redeem it (Codex r3). */
+export interface OfferRef {
+  id: string;
+  at: number;
+}
+const offerMatch = (o: OfferRef) => [eq(signupWaitlist.id, o.id), sql`floor(extract(epoch from ${signupWaitlist.invitedAt}) * 1000)::bigint = ${o.at}`];
+
 /** Both brands' seats locks, always in the same order: for a write that marks an address on every list. */
 export async function lockAllSeats(db?: Db): Promise<void> {
   for (const b of ["foldrun", "cloudagent"] as const) await lockSeats(b, db);
@@ -165,21 +173,43 @@ export async function lockAllSeats(db?: Db): Promise<void> {
  * any door with one takes no public seat, and a waiting-list sign-up link
  * opens an account only while its offer is live, on the brand that made it.
  */
-export async function liveOffer(brand: Brand, rawEmail: string, db?: Db, now = new Date(), id?: string): Promise<boolean> {
+export async function liveOffer(brand: Brand, rawEmail: string, db?: Db, now = new Date(), offer?: OfferRef): Promise<boolean> {
+  const id = offer?.id;
   if (!isBrand(brand)) return false;
   const email = waitlistEmail(rawEmail);
   if (!email) return false;
   const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
   if (!databaseEnabled()) {
     if (!fs.existsSync(file())) return false;
-    return readFile().waitlist.some((e) => e.brand === brand && e.email === email && (id === undefined || e.id === id) && e.status === "invited" && !!e.invitedAt && new Date(e.invitedAt) > cutoff);
+    return readFile().waitlist.some(
+      (e) => e.brand === brand && e.email === email && (id === undefined || (e.id === id && !!e.invitedAt && Date.parse(e.invitedAt) === offer!.at)) && e.status === "invited" && !!e.invitedAt && new Date(e.invitedAt) > cutoff,
+    );
   }
   const [row] = await (db ?? ormRequired())
     .select({ id: signupWaitlist.id })
     .from(signupWaitlist)
-    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...(id === undefined ? [] : [eq(signupWaitlist.id, id)]), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
+    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...(offer ? offerMatch(offer) : []), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
     .limit(1);
   return !!row;
+}
+
+/**
+ * Use up one offer in the caller's transaction (Postgres): `joined` in one
+ * conditional statement, only while it is that same offer (entry and the
+ * moment it was made), still `invited` and within its hold. False: removed,
+ * passed on, past its hold, or made again since; the caller refuses the
+ * account. A removal racing it updates the same row, so one of them wins.
+ */
+export async function redeemOffer(brand: Brand, rawEmail: string, offer: OfferRef, db: Db, now = new Date()): Promise<boolean> {
+  const email = waitlistEmail(rawEmail);
+  if (!isBrand(brand) || !email) return false;
+  const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
+  const done = await db
+    .update(signupWaitlist)
+    .set({ status: "joined", joinedAt: now })
+    .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.email, email), ...offerMatch(offer), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} > ${cutoff}`))
+    .returning({ id: signupWaitlist.id });
+  return done.length === 1;
 }
 
 /** Set the seats left (a number), or lift the limit (null). An operator's
@@ -495,7 +525,13 @@ export async function markJoined(brand: Brand, rawEmail: string, db?: Db, opts: 
     });
     return;
   }
-  const d = db ?? ormRequired();
+  // Alone (no caller's transaction): its own, under the brand's lock, so the mark and the seat it gives back
+  // land together or not at all (Codex r3).
+  if (!db) return tx(async (t) => {
+    await lockSeats(brand, t);
+    await markJoined(brand, email, t, opts);
+  });
+  const d = db;
   const [was] = await d
     .select({ id: signupWaitlist.id, status: signupWaitlist.status })
     .from(signupWaitlist)

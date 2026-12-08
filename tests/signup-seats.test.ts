@@ -160,6 +160,29 @@ test("postgres", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run aga
   await db()!.query("DELETE FROM signup_waitlist; DELETE FROM signup_seats");
   try {
     await suite(t, "pg");
+    await t.test("pg: an offer is used up once, by its own link: a removal racing it, or a later offer, wins", async () => {
+      const { tx } = await import("../src/db.ts");
+      const b = "foldrun" as const;
+      const { entry } = await ss.joinWaitlist(b, "race@example.com");
+      const [first] = await ss.inviteEntries(b, [entry.id]);
+      const ref = { id: first.id, at: Date.parse(first.invitedAt!) };
+      // Removed between the link's check and the users write: the redeem finds nothing.
+      assert.equal(await ss.liveOffer(b, "race@example.com", undefined, new Date(), ref), true);
+      await ss.removeEntries(b, [entry.id]);
+      assert.equal(await tx((d) => ss.redeemOffer(b, "race@example.com", ref, d)), false);
+      // Offered again later (a new offer, the same entry): the first link does not redeem it; its own does, once.
+      await ss.joinWaitlist(b, "gen@example.com");
+      const e2 = (await ss.listWaitlist(b)).find((e) => e.email === "gen@example.com")!;
+      const old = await ss.inviteEntries(b, [e2.id], new Date(Date.now() - HOLD - 60_000));
+      await ss.raiseSeats(b, 0, "op"); // passes the lapsed offer on
+      const [fresh] = await ss.inviteEntries(b, [e2.id]);
+      const oldRef = { id: e2.id, at: Date.parse(old[0].invitedAt!) };
+      const newRef = { id: e2.id, at: Date.parse(fresh.invitedAt!) };
+      assert.notEqual(oldRef.at, newRef.at);
+      assert.equal(await tx((d) => ss.redeemOffer(b, "gen@example.com", oldRef, d)), false);
+      assert.equal(await tx((d) => ss.redeemOffer(b, "gen@example.com", newRef, d)), true);
+      assert.equal(await tx((d) => ss.redeemOffer(b, "gen@example.com", newRef, d)), false, "once");
+    });
   } finally {
     await db()!.query("DELETE FROM signup_waitlist; DELETE FROM signup_seats");
     await db()?.end();
