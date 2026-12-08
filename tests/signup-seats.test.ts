@@ -139,6 +139,27 @@ async function suite(t: TestContext, label: string) {
     const { entry } = await ss.joinWaitlist(b, `fa-${label}@example.com`, "fa");
     assert.equal(entry.locale, "fa");
     assert.equal((await ss.listWaitlist(b)).find((e) => e.id === entry.id)!.locale, "fa");
+  });  await t.test(`${label}: a raise asked only under a limit refuses a brand with none, changing nothing`, async () => {
+    const b = "cloudagent" as const;
+    await ss.setSeats(b, null, "op");
+    const { entry } = await ss.joinWaitlist(b, "nolimit@example.com");
+    await assert.rejects(ss.raiseSeats(b, 0, "op", { requireLimit: true }), ss.NoSeatLimitError);
+    assert.equal(await ss.seatsLeft(b), null, "still no limit: adding 0 never closes sign-up");
+    assert.equal((await ss.listWaitlist(b)).find((e) => e.id === entry.id)!.status, "waiting", "nobody offered");
+    await ss.setSeats(b, 1, "op");
+    const r = await ss.raiseSeats(b, 1, "op", { requireLimit: true });
+    assert.deepEqual([r.invited.length, r.seatsLeft], [1, 1]);
+    await ss.setSeats(b, null, "op");
+  });  await t.test(`${label}: a resend reads only live offers: never an expired, waiting or another brand's entry`, async () => {
+    const b = "cloudagent" as const;
+    const { entry: live } = await ss.joinWaitlist(b, "live@example.com");
+    const { entry: waiting } = await ss.joinWaitlist(b, "wait2@example.com");
+    const { entry: old } = await ss.joinWaitlist(b, "old@example.com");
+    await ss.inviteEntries(b, [live.id]);
+    await ss.inviteEntries(b, [old.id], new Date(Date.now() - ss.INVITE_HOLD_MS - 1000));
+    const got = await ss.liveOffersByIds(b, [live.id, waiting.id, old.id]);
+    assert.deepEqual(got.map((e) => e.id), [live.id]);
+    assert.deepEqual(await ss.liveOffersByIds("foldrun", [live.id]), []);
   });
 }
 
