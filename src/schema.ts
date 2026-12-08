@@ -431,8 +431,16 @@ export const users = pgTable(
     codeFailedRun: integer("code_failed_run").notNull().default(0),
     codeFailedAt: timestamp("code_failed_at", { withTimezone: true }),
     codeLockedUntil: timestamp("code_locked_until", { withTimezone: true }),
+    /** Their mobile number, E.164 (`+98912…`, `+1415…`), set only once an SMS
+     *  code sent to it was typed back (FOL-531): a number here is proved and
+     *  signs in. One number belongs to one person (the unique index). Written
+     *  only by the dashboard's phone module, never by a whole-row upsert
+     *  (users-db.ts upsertUserDb names its columns), and cleared by a
+     *  password reset, as passkeys are. */
+    phone: text("phone"),
+    phoneVerifiedAt: timestamp("phone_verified_at", { withTimezone: true }),
   },
-  (t) => [uniqueIndex("users_email_idx").on(sql`lower(${t.email})`), index("users_tenant_idx").on(t.tenant)],
+  (t) => [uniqueIndex("users_email_idx").on(sql`lower(${t.email})`), index("users_tenant_idx").on(t.tenant), uniqueIndex("users_phone_idx").on(t.phone)],
 );
 
 /** The one row that says the boot import of users.json has been decided
@@ -560,6 +568,36 @@ export const loginCodes = pgTable(
     sent: boolean("sent").notNull().default(false),
   },
   (t) => [uniqueIndex("login_codes_user_binding_idx").on(t.userId, t.binding), index("login_codes_expiry_idx").on(t.expiresAt)],
+);
+
+/** A code sent to prove an address or a number before it is anyone's
+ *  (FOL-531): a sign-up's emailed code and SMS code, or the SMS code that
+ *  adds a number to a signed-in person. Kept only as HMACs, as login_codes
+ *  are; `binding` is the sha256 of the browser's challenge cookie (sign-up)
+ *  or of the person's id (a number being added), so one browser or person
+ *  holds one pending row per purpose. `sent` is false until every message
+ *  was accepted: a code never sent is no code. */
+export const contactCodes = pgTable(
+  "contact_codes",
+  {
+    id: text("id").primaryKey(),
+    /** "signup" or "phone". */
+    purpose: text("purpose").notNull(),
+    binding: text("binding").notNull(),
+    /** phone: whose number it will be. */
+    userId: text("user_id"),
+    /** signup: the address the emailed code went to. */
+    email: text("email"),
+    /** E.164; null on a sign-up where this host sends no SMS. */
+    phone: text("phone"),
+    emailDigest: text("email_digest"),
+    phoneDigest: text("phone_digest"),
+    issuedAt: timestamp("issued_at", { withTimezone: true }).notNull().default(now()),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    wrong: integer("wrong").notNull().default(0),
+    sent: boolean("sent").notNull().default(false),
+  },
+  (t) => [uniqueIndex("contact_codes_purpose_binding_idx").on(t.purpose, t.binding), index("contact_codes_expiry_idx").on(t.expiresAt)],
 );
 
 /** An OAuth consent between "Connect" and the provider's callback. The
