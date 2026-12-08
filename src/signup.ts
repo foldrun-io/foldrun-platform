@@ -95,6 +95,10 @@ export interface SignupModeInputs {
   freeSetting: boolean;
   /** billing().signupOffer?.() — null without billing. */
   offer: SignupOffer | null;
+  /** Sign-up seats left for the brand (signup-seats.ts), or null / absent:
+   *  no limit. At 0 the stranger's doors (free, paid) are shut; the first
+   *  account's door is not (FOL-534). */
+  seatsLeft?: number | null;
 }
 
 /** Each door, effectively, now — and for the paid one, what the operator
@@ -106,6 +110,10 @@ export interface SignupModes {
   paidConfigured: boolean;
   /** null when `paid` is on; otherwise the reason it is off. */
   paidReason: string | null;
+  /** Seats left, or null: no limit (FOL-534). */
+  seatsLeft: number | null;
+  /** The seats are used up: a door the switches open is shut by it. */
+  full: boolean;
 }
 
 /** The doors as they stand. Pure: every input is passed in. */
@@ -118,12 +126,16 @@ export function signupModes(i: SignupModeInputs): SignupModes {
       : !i.offer.paidConfigured
         ? "paid sign-up is off"
         : i.offer.paidBlocked;
+  const seatsLeft = typeof i.seatsLeft === "number" ? Math.max(0, i.seatsLeft) : null;
+  const full = seatsLeft === 0;
   return {
     bootstrap: !i.usersExist,
-    free: i.freeSetting,
-    paid: paidReason === null,
+    free: i.freeSetting && !full,
+    paid: paidReason === null && !full,
     paidConfigured,
-    paidReason,
+    paidReason: full && paidReason === null ? "the sign-up seats are used up" : paidReason,
+    seatsLeft,
+    full,
   };
 }
 
