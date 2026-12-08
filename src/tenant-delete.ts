@@ -24,6 +24,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
 import { auditLog, ledger, queue, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
+import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
 import { deleteFlowState } from "./flow-state.ts";
 import { deleteNotices } from "./notices.ts";
@@ -274,6 +275,8 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   await deleteTenantMediaReads(tenant).catch(() => {});
   // What it chose to run its models on (foldrun's models or its own key).
   await deleteModelChoice(tenant).catch(() => {});
+  // Its GitHub / GitLab connections (repo-connections.ts): a name given again connects afresh.
+  await deleteTenantRepoConnections(tenant).catch((err) => opsError("tenant_delete.repo_connections_failed", err, { tenant }));
   // Its home brand (foldrun or CloudAgent): a name given again starts afresh.
   await deleteTeamBrand(tenant).catch(() => {});
   // Its A2A tasks: who called its published flows, and what they sent.

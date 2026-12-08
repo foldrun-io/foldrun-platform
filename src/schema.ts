@@ -324,6 +324,58 @@ export const passkeyChallenges = pgTable("passkey_challenges", {
   rpId: text("rp_id").notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
 });
+/** A team's connection to GitHub or GitLab, for its repositories (FOL-767,
+ *  repo-connections.ts). GitHub: the brand's App installed on an account;
+ *  one installation belongs to one team (the partial unique index). GitLab:
+ *  the brand's application authorised by a member; its rotating token pair
+ *  sealed here, refreshed under this row's lock. */
+export const repoConnections = pgTable(
+  "repo_connections",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    /** github | gitlab */
+    provider: text("provider").notNull(),
+    /** foldrun | cloudagent: whose App or application it went through. */
+    brand: text("brand").notNull(),
+    /** github.com, or the GitLab's host. */
+    host: text("host").notNull(),
+    /** GitHub: the installation id. GitLab: the person's id there. */
+    externalId: text("external_id").notNull(),
+    account: text("account"),
+    accountType: text("account_type"),
+    createdBy: text("created_by").notNull(),
+    /** GitLab's token pair, sealed (team key, else install key; bound to tenant and id). Null for GitHub. */
+    sealed: text("sealed"),
+    suspendedAt: timestamp("suspended_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [
+    index("repo_connections_tenant_idx").on(t.tenant),
+    uniqueIndex("repo_connections_github_installation_idx").on(t.brand, t.externalId).where(sql`${t.provider} = 'github'`),
+    uniqueIndex("repo_connections_gitlab_user_idx").on(t.tenant, t.brand, t.host, t.externalId).where(sql`${t.provider} = 'gitlab'`),
+  ],
+);
+
+/** Each GitHub / GitLab webhook delivery, once (FOL-767): a replay of a key
+ *  already here is ignored. What it said is kept for deploy on push (FOL-56). */
+export const repoDeliveries = pgTable(
+  "repo_deliveries",
+  {
+    /** <provider>:<brand>:<the provider's delivery id> */
+    key: text("key").primaryKey(),
+    tenant: text("tenant"),
+    connectionId: text("connection_id"),
+    event: text("event").notNull(),
+    action: text("action"),
+    repo: text("repo"),
+    ref: text("ref"),
+    sha: text("sha"),
+    receivedAt: timestamp("received_at", { withTimezone: true }).notNull().default(now()),
+  },
+  (t) => [index("repo_deliveries_received_idx").on(t.receivedAt), index("repo_deliveries_tenant_idx").on(t.tenant, t.receivedAt)],
+);
 
 /** People. Email is unique per install (one person, one sign-in); an
  *  invite to a second account is a membership, not a second person. */
