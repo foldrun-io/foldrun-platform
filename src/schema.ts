@@ -288,6 +288,43 @@ export const signInIdentities = pgTable(
   (t) => [primaryKey({ columns: [t.provider, t.subject] }), index("sign_in_identities_user_idx").on(t.userId)],
 );
 
+/** A person's passkeys (FOL-766; WebAuthn, discoverable). The credential id
+ *  is unique across the install: one authenticator answers for one person. */
+export const passkeys = pgTable(
+  "passkeys",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    /** base64url, as the browser hands it over. */
+    credentialId: text("credential_id").notNull(),
+    /** COSE public key, base64url. */
+    publicKey: text("public_key").notNull(),
+    /** The signature counter; it only moves forward (0 = the authenticator keeps none). */
+    counter: bigint("counter", { mode: "number" }).notNull().default(0),
+    transports: jsonb("transports").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    /** The relying party (the dashboard's host) it was made for. */
+    rpId: text("rp_id").notNull(),
+    name: text("name").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  },
+  (t) => [uniqueIndex("passkeys_credential_idx").on(t.credentialId), index("passkeys_user_idx").on(t.userId)],
+);
+
+/** One WebAuthn challenge, used once, for five minutes (FOL-766). */
+export const passkeyChallenges = pgTable("passkey_challenges", {
+  id: text("id").primaryKey(),
+  challenge: text("challenge").notNull(),
+  /** "register" or "signin". */
+  purpose: text("purpose").notNull(),
+  /** register: whose. */
+  userId: text("user_id"),
+  /** register: the session that asked; signin: a hash of the browser's own cookie. */
+  binding: text("binding").notNull(),
+  rpId: text("rp_id").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
 /** People. Email is unique per install (one person, one sign-in); an
  *  invite to a second account is a membership, not a second person. */
 export const users = pgTable(
