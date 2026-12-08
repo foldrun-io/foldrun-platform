@@ -22,7 +22,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
 import { signupSeats, signupWaitlist } from "./schema.ts";
@@ -421,6 +421,31 @@ export async function listWaitlist(brand: Brand, opts: { status?: WaitlistStatus
     .where(opts.status ? and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.status, opts.status)) : eq(signupWaitlist.brand, brand))
     .orderBy(asc(signupWaitlist.createdAt), asc(signupWaitlist.id))
     .limit(limit);
+  return rows.map(entryOf);
+}
+
+/**
+ * The chosen entries whose offer is still live (offered, inside its hold),
+ * unchanged: what "send the offer again" may mail. An expired, joined or
+ * removed one is left out, so a resend never makes a new offer (console
+ * review).
+ */
+export async function liveOffersByIds(brand: Brand, ids: string[], now = new Date()): Promise<WaitlistEntry[]> {
+  assertBrand(brand);
+  if (!ids.length) return [];
+  const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
+  const want = new Set(ids);
+  if (!databaseEnabled()) {
+    return readFile()
+      .waitlist.filter((e) => e.brand === brand && want.has(e.id) && e.status === "invited" && !!e.invitedAt && new Date(e.invitedAt) > cutoff)
+      .sort(byAge)
+      .map((e) => ({ ...e }));
+  }
+  const rows = await ormRequired()
+    .select()
+    .from(signupWaitlist)
+    .where(and(eq(signupWaitlist.brand, brand), inArray(signupWaitlist.id, [...want]), eq(signupWaitlist.status, "invited"), gt(signupWaitlist.invitedAt, cutoff)))
+    .orderBy(asc(signupWaitlist.createdAt), asc(signupWaitlist.id));
   return rows.map(entryOf);
 }
 
