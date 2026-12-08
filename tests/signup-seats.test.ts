@@ -139,6 +139,17 @@ async function suite(t: TestContext, label: string) {
     const { entry } = await ss.joinWaitlist(b, `fa-${label}@example.com`, "fa");
     assert.equal(entry.locale, "fa");
     assert.equal((await ss.listWaitlist(b)).find((e) => e.id === entry.id)!.locale, "fa");
+  });  await t.test(`${label}: a raise asked only under a limit refuses a brand with none, changing nothing`, async () => {
+    const b = "cloudagent" as const;
+    await ss.setSeats(b, null, "op");
+    const { entry } = await ss.joinWaitlist(b, "nolimit@example.com");
+    await assert.rejects(ss.raiseSeats(b, 0, "op", { requireLimit: true }), ss.NoSeatLimitError);
+    assert.equal(await ss.seatsLeft(b), null, "still no limit: adding 0 never closes sign-up");
+    assert.equal((await ss.listWaitlist(b)).find((e) => e.id === entry.id)!.status, "waiting", "nobody offered");
+    await ss.setSeats(b, 1, "op");
+    const r = await ss.raiseSeats(b, 1, "op", { requireLimit: true });
+    assert.deepEqual([r.invited.length, r.seatsLeft], [1, 1]);
+    await ss.setSeats(b, null, "op");
   });
 }
 

@@ -239,6 +239,14 @@ export async function setSeats(brand: Brand, n: number | null, by: string): Prom
     .onConflictDoUpdate({ target: signupSeats.brand, set: { seatsLeft: n, updatedAt: new Date(), updatedBy: by } });
 }
 
+/** A raise asked only under a limit (`requireLimit`) met a brand with none: nothing was changed. */
+export class NoSeatLimitError extends Error {
+  constructor(brand: Brand) {
+    super(`${brand}'s sign-up has no limit`);
+    this.name = "NoSeatLimitError";
+  }
+}
+
 export interface RaiseResult {
   /** Entries offered a seat now: the caller mails each a sign-up link. */
   invited: WaitlistEntry[];
@@ -257,9 +265,12 @@ export interface RaiseResult {
  * what is left past the end of the list opens to anyone. Without it, every
  * new seat opens to anyone and the list keeps its order. `add` may be 0: it
  * only passes on the offers that ran out. Brings a brand with no limit
- * under one (its seats start from what is added).
+ * under one (its seats start from what is added), unless `requireLimit`:
+ * then a brand with no limit is refused with NoSeatLimitError before
+ * anything changes, decided under the same lock as the write, so a limit
+ * lifted at the same moment is never put back (console review).
  */
-export async function raiseSeats(brand: Brand, add: number, by: string, opts: { waitlistFirst?: boolean; now?: Date } = {}): Promise<RaiseResult> {
+export async function raiseSeats(brand: Brand, add: number, by: string, opts: { waitlistFirst?: boolean; now?: Date; requireLimit?: boolean } = {}): Promise<RaiseResult> {
   assertBrand(brand);
   assertCount(add, "add");
   const now = opts.now ?? new Date();
@@ -268,6 +279,7 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
   if (!databaseEnabled()) {
     return withDataLock(() => {
       const all = readFile();
+      if (opts.requireLimit && own(all.seats, brand) === null) throw new NoSeatLimitError(brand);
       const mine = all.waitlist.filter((e) => e.brand === brand);
       let expired = 0;
       for (const e of mine) {
@@ -296,6 +308,11 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
   return tx(async (t) => {
     // One raise at a time per brand: two at once would offer the same entries.
     await t.execute(sql`select pg_advisory_xact_lock(hashtext(${"signup-seats:" + brand}))`);
+    if (opts.requireLimit) {
+      // The row locked: lifting the limit (a delete) waits for this raise, or has already happened and is seen.
+      const [lim] = await t.select({ n: signupSeats.seatsLeft }).from(signupSeats).where(eq(signupSeats.brand, brand)).for("update");
+      if (!lim) throw new NoSeatLimitError(brand);
+    }
     const gone = await t
       .update(signupWaitlist)
       .set({ status: "expired" })
