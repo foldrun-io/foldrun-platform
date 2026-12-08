@@ -148,6 +148,10 @@ export const BRAND_URL = /^$|^https:\/\/([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z](
  *  letters, digits, dots, dashes and underscores. */
 export const SIGNIN_CLIENT_ID = /^$|^[A-Za-z0-9._-]{1,100}$/;
 
+/** A GitHub App's slug (github.com/apps/<slug>) and its numeric id (FOL-767). */
+export const GITHUB_APP_SLUG = /^$|^[a-z0-9][a-z0-9-]{0,99}$/;
+export const GITHUB_APP_ID = /^$|^[0-9]{1,20}$/;
+
 /** The Iran front: CloudFront distributions' own names, comma-separated,
  *  at most four (network-front.ts). */
 const FRONT_LIST = /^$|^https:\/\/[a-z0-9]{1,40}\.cloudfront\.net(,https:\/\/[a-z0-9]{1,40}\.cloudfront\.net){0,3}$/;
@@ -199,6 +203,15 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "auth.gitlab_client_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITLAB_CLIENT_ID", type: "string", pattern: SIGNIN_CLIENT_ID, maxLength: 100, default: null, group: "access", label: "GitLab application id (CloudAgent)", help: "The application id of CloudAgent's GitLab application, for sign-in with GitLab on CloudAgent's hosts (its secret is FOLDRUN_CLOUDAGENT_GITLAB_CLIENT_SECRET in the environment). Empty: no GitLab button there.", confirm: "always", owner: true },
   { key: "auth.gitlab_url", env: "FOLDRUN_GITLAB_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: "https://gitlab.com", group: "access", label: "GitLab address (foldrun)", help: "The GitLab that foldrun's GitLab application lives on.", confirm: "always", owner: true },
   { key: "auth.gitlab_url_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITLAB_URL", type: "string", pattern: BRAND_URL, maxLength: 200, default: "https://gitlab.com", group: "access", label: "GitLab address (CloudAgent)", help: "The GitLab that CloudAgent's GitLab application lives on.", confirm: "always", owner: true },
+  // Repo connect (FOL-767): the same GitHub App installs on a team's account
+  // or organisation. Its public name (the slug in github.com/apps/<slug>) and
+  // id here; its private key and webhook secret in the environment only
+  // (FOLDRUN_[CLOUDAGENT_]GITHUB_APP_PRIVATE_KEY, …GITHUB_WEBHOOK_SECRET).
+  // Missing any of them (or the client id and secret above): no GitHub repos.
+  { key: "auth.github_app_slug", env: "FOLDRUN_GITHUB_APP_SLUG", type: "string", pattern: GITHUB_APP_SLUG, maxLength: 100, default: null, group: "access", label: "GitHub App name in its address (foldrun)", help: "The slug of foldrun's GitHub App, as in github.com/apps/<slug>: teams install it there to connect their repositories. Needs auth.github_app_id, the client id above and the environment's FOLDRUN_GITHUB_APP_PRIVATE_KEY and FOLDRUN_GITHUB_WEBHOOK_SECRET. Empty: no GitHub repositories.", confirm: "always", owner: true },
+  { key: "auth.github_app_slug_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_SLUG", type: "string", pattern: GITHUB_APP_SLUG, maxLength: 100, default: null, group: "access", label: "GitHub App name in its address (CloudAgent)", help: "The slug of CloudAgent's GitHub App (github.com/apps/<slug>). Needs auth.github_app_id_cloudagent, CloudAgent's client id and FOLDRUN_CLOUDAGENT_GITHUB_APP_PRIVATE_KEY and FOLDRUN_CLOUDAGENT_GITHUB_WEBHOOK_SECRET in the environment. Empty: no GitHub repositories there.", confirm: "always", owner: true },
+  { key: "auth.github_app_id", env: "FOLDRUN_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (foldrun)", help: "The numeric App ID of foldrun's GitHub App (its settings page), the issuer of the tokens that read a team's repositories. Empty: no GitHub repositories.", confirm: "always", owner: true },
+  { key: "auth.github_app_id_cloudagent", env: "FOLDRUN_CLOUDAGENT_GITHUB_APP_ID", type: "string", pattern: GITHUB_APP_ID, maxLength: 20, default: null, group: "access", label: "GitHub App id (CloudAgent)", help: "The numeric App ID of CloudAgent's GitHub App. Empty: no GitHub repositories there.", confirm: "always", owner: true },
   // CloudAgent runbook rollback (7 Dec 2026): refuse NEW teams on CloudAgent's
   // hosts while sign-in, invites and the links already sent keep working.
   { key: "signup.cloudagent_paused", env: "FOLDRUN_CLOUDAGENT_SIGNUP_PAUSED", type: "boolean", default: false, group: "access", label: "Pause CloudAgent sign-up", help: "On: no new team is made on CloudAgent's hosts (its sign-up page says registration is closed; GET /v1/signup there answers free: false). Signing in, invites and foldrun's sign-up are unchanged.", confirm: "always", owner: true },
