@@ -1087,3 +1087,10 @@ test("review: the ceiling is reserved on its own deadline, and asked again after
   assert.deepEqual(r.patches(), ["6Gi"]);
   r.g.stop();
 });
+
+test("review: the blind clock starts when the pod is registered", () => {
+  let armed = 0;
+  const p = new MemoryPoller("ns", { read: async () => ({ status: 0, out: "{}" }), setTimer: () => ({}), clearTimer: () => {} });
+  p.add("a", { report: async () => {}, grows: () => true, stop: () => {}, missed: () => {}, armBlind: () => armed++ } as unknown as RunGrower);
+  assert.equal(armed, 1);
+});

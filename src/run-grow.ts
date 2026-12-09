@@ -244,6 +244,9 @@ export class MemoryPoller {
 
   add(pod: string, g: RunGrower): () => void {
     this.pods.set(pod, g);
+    // Its blind deadline starts now, not at the shared poll's next read,
+    // which may be minutes out while metrics are down (Codex r32).
+    if (typeof g.armBlind === "function") g.armBlind();
     // One loop: none while a read is out (it schedules the next) or one is due (Codex).
     if (this.timer === null && !this.reading) this.timer = this.setTimer(() => void this.tick(), 0);
     return () => {
@@ -618,10 +621,13 @@ export class RunGrower {
     if (!ok || bytes === null || this.stopped || this.current === null) return;
     // A reading from before a miss may still raise, never start a quiet spell (Codex).
     if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= (this.asking ?? this.current)) return;
-    this.blindSince = null;
-    this.blind = false;
-    if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
-    this.blindTimer = null;
+    // Only a reading taken after the last miss shows the metrics are back (Codex r32).
+    if (!this.latestRaiseOnly) {
+      this.blindSince = null;
+      this.blind = false;
+      if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
+      this.blindTimer = null;
+    }
     this.decide(bytes, this.latestAt);
   }
 
@@ -675,16 +681,20 @@ export class RunGrower {
     // Unread for BLIND_MS: the sandbox reserves its ceiling, said once, until
     // readings come back (Codex r30: one node's metrics lost must not leave
     // a busy run at its start).
-    if (this.blindSince === null) {
-      this.blindSince = this.now();
-      // Its own deadline, not the next poll's (Codex r31): a poller backing
-      // off for minutes still reserves the ceiling on time.
-      this.blindTimer = this.setTimer(() => {
-        this.blindTimer = null;
-        this.checkBlind();
-      }, BLIND_MS);
-    }
+    this.armBlind();
     this.checkBlind();
+  }
+
+  /** Starts the unread clock if it is not running: on registration and on
+   *  each miss. Its own deadline, not the next poll's (Codex r31, r32). */
+  armBlind(): void {
+    if (this.blindSince !== null || this.stopped) return;
+    this.blindSince = this.now();
+    this.blindTimer = this.setTimer(() => {
+      this.blindTimer = null;
+      if (this.known) this.checkBlind();
+      else void this.prime().then(() => this.checkBlind());
+    }, BLIND_MS);
   }
 
   private blindTimer: unknown = null;
@@ -693,7 +703,8 @@ export class RunGrower {
     if (!this.known || this.current === null || (this.asking ?? this.current) >= this.ceiling) return;
     // Said once; asked again on every miss until it holds (ask() keeps the
     // refusal pause), so a failed patch is retried (Codex r31).
-    if (!this.blind) this.say(`room: this sandbox's use cannot be read; it reserves its ceiling of ${bytesWords(this.ceiling)} until it can`);
+    // The intent; the grant is said when the kubelet confirms it (Codex r32).
+    if (!this.blind) this.say(`room: this sandbox's use cannot be read; it asks to reserve its ceiling of ${bytesWords(this.ceiling)} until it can`);
     this.blind = true;
     this.ask(this.ceiling);
   }
