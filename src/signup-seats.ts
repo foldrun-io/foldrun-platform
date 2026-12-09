@@ -101,6 +101,18 @@ function readFile(): SeatsFile {
 
 const writeFile = (all: SeatsFile) => writeFileWhole(file(), JSON.stringify(all));
 
+/** The month FOL-770's first release marked in a file of its own (.signup-refill.json), read so an install that
+ *  refilled this month before the mark moved into the seats file does not refill it again (Codex r1). */
+function legacyRefill(brand: Brand): string | null {
+  try {
+    const all = JSON.parse(fs.readFileSync(path.join(dataRoot(), ".signup-refill.json"), "utf8")) as Record<string, unknown> | null;
+    return all && typeof all === "object" && typeof all[brand] === "string" ? all[brand] : null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
 const own = (o: Record<string, number>, k: string): number | null => (Object.hasOwn(o, k) && typeof o[k] === "number" ? o[k] : null);
 
 // ── Seats ─────────────────────────────────────────────────────────────────
@@ -310,7 +322,8 @@ async function raise(brand: Brand, add: number | { month: string; capacity: numb
       let n: number;
       if (typeof add === "number") n = add;
       else {
-        if (Object.hasOwn(all.refills, brand) && all.refills[brand] >= add.month) return null;
+        const last = [Object.hasOwn(all.refills, brand) ? all.refills[brand] : null, legacyRefill(brand)].filter((m): m is string => typeof m === "string");
+        if (last.some((m) => m >= add.month)) return null;
         all.refills[brand] = add.month;
         n = Math.max(0, add.capacity - (own(all.seats, brand) ?? 0));
       }

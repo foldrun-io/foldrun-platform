@@ -35,7 +35,7 @@ async function reset(pg: boolean) {
     await db()!.query("DELETE FROM signup_waitlist; DELETE FROM signup_seats; DELETE FROM signup_refill");
     return;
   }
-  fs.rmSync(path.join(process.env.FOLDRUN_DATA!, ".signup-seats.json"), { force: true });
+  for (const f of [".signup-seats.json", ".signup-refill.json"]) fs.rmSync(path.join(process.env.FOLDRUN_DATA!, f), { force: true });
 }
 
 test("the estimate: place p is offered a seat on the 1st of the ceil(p / capacity)-th month from now, as a range", () => {
@@ -75,10 +75,13 @@ async function holdSeatsLock(pg: boolean): Promise<{ release: () => Promise<void
   return { client, release: async () => void (await client.end()) };
 }
 
-/** The backend pid of the first session waiting for an advisory lock (Postgres), waiting until there is one. */
+/** The backend pid of the first session waiting for this brand's seats lock in this database, waiting until there is one. */
 async function waiterPid(client: import("pg").Client): Promise<number> {
   for (let i = 0; i < 200; i++) {
-    const r = await client.query("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1");
+    const r = await client.query(
+      "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND objid = (hashtext($1)::bigint & 4294967295)::oid LIMIT 1",
+      [`signup-seats:${brand}`],
+    );
     if (r.rows.length) return r.rows[0].pid as number;
     await sleep(25);
   }
@@ -156,6 +159,18 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     const again = await sc.refillIfDue(brand, new Date("2026-12-03T00:00:05Z"));
     assert.equal(again!.seatsLeft, 4, "the month was not lost");
   });
+
+  if (!pg) {
+    await t.test(`${label}: a month the first release marked in its own file is not refilled again (Codex r1, FOL-770)`, async () => {
+      await reset(pg);
+      process.env[CAP] = "5";
+      await ss.setSeats(brand, 0, "op");
+      fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, ".signup-refill.json"), JSON.stringify({ [brand]: "2026-12" }));
+      assert.equal(await sc.refillIfDue(brand, new Date("2026-12-20T00:00:00Z")), null, "December was refilled before the upgrade");
+      assert.equal(await ss.seatsLeft(brand), 0);
+      assert.equal((await sc.refillIfDue(brand, new Date("2027-01-01T00:00:00Z")))?.seatsLeft, 5, "January refills");
+    });
+  }
 
   await t.test(`${label}: a seat count set while the refill waits for the lock is not added on top of (Codex FOL-770 #5)`, async () => {
     await reset(pg);
