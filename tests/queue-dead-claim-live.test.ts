@@ -23,9 +23,14 @@ const opts = { skip: url && redis ? false : "set FOLDRUN_TEST_DATABASE_URL and F
 takeTurnsOnLiveDb(url && redis ? url : undefined);
 
 if (url && redis) {
+  // The password apart (db.ts passes it verbatim, so decoded), the URL's
+  // query (sslmode, sslrootcert) kept, and no inherited direct URL: migrate()
+  // would apply through it to some other database (Codex).
   const u = new URL(url);
-  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
-  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
+  u.password = "";
+  process.env.FOLDRUN_DATABASE_URL = u.toString();
+  delete process.env.FOLDRUN_DATABASE_DIRECT_URL;
   process.env.FOLDRUN_REDIS_URL = redis;
   process.env.FOLDRUN_SECRET_KEY ??= "test-install-key";
 }
@@ -47,20 +52,20 @@ after(async () => {
 test("a dead worker's claim is handed back and another worker takes it; a live worker's is kept", opts, async () => {
   const q = await import("../src/queue-db.ts");
   const { orm } = await import("../src/db.ts");
-  const { takeLease, cache } = await import("../src/cache.ts");
+  const { takeLease, cache, cacheConnected } = await import("../src/cache.ts");
   const { recoverDeadClaims } = await import("../src/queue.ts");
   await orm()!.execute("TRUNCATE queue");
   const tag = Math.random().toString(36).slice(2, 8);
   const dying = `dying-${tag}`;
   const alive = `alive-${tag}`;
+  assert.equal(await cacheConnected(5_000), true, "Redis answers");
   const c = cache()!;
-  if (c.status !== "ready") await new Promise((r) => c.once("ready", r));
   await c.del(`lease:worker:${dying}`, `lease:worker:${alive}`);
 
   // Two pods, each holding its worker lease (what startWorker takes) and one claim.
   const dyingOwner = `${dying}:11-aaa`;
   const aliveOwner = `${alive}:22-bbb`;
-  assert.equal((await takeLease(`worker:${dying}`, dyingOwner, 600)).held, true);
+  assert.equal((await takeLease(`worker:${dying}`, dyingOwner, 60_000)).held, true);
   assert.equal((await takeLease(`worker:${alive}`, aliveOwner, 60_000)).held, true);
   await q.enqueueDb({ tenant: "a", workspace: "w", runId: `r-dying-${tag}` });
   await q.enqueueDb({ tenant: "b", workspace: "w", runId: `r-alive-${tag}` });
@@ -73,8 +78,11 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   assert.deepEqual(await recoverDeadClaims(), []);
   assert.equal(await q.claimNextDb("survivor:33-ccc/1"), null);
 
-  // The dying pod is killed: no more renewals, so its lease lapses.
-  await new Promise((r) => setTimeout(r, 900));
+  // The dying pod is killed: no more renewals, so its lease lapses (made to
+  // lapse now, only after both were seen alive, so a slow machine cannot
+  // expire it early).
+  await c.pexpire(`lease:worker:${dying}`, 1);
+  await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(await recoverDeadClaims(), [`r-dying-${tag}`], "only the dead pod's claim goes back");
   assert.deepEqual(await recoverDeadClaims(), [], "and only once");
 
