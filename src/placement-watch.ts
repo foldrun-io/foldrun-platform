@@ -43,10 +43,14 @@ const PAUSE_MOST_MS = 30_000;
 /** kubectl's words for an answer that asking again will not change. */
 const REFUSED = /forbidden|unauthorized|NotFound|not found|unknown (flag|command)/i;
 
-const POD_FIELDS = `jsonpath={.metadata.uid}{"\\t"}{.status.phase}{"\\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{"/"}{.reason}{end}{"\\n"}`;
+/** Between fields: `kubectl get --watch` writes every row through a tab
+ *  writer, which turns a template's tabs into runs of spaces (seen on prod
+ *  9 Dec 2026), so a tab cannot separate them. */
+const SEP = "|#|";
+const POD_FIELDS = `jsonpath={.metadata.uid}{"${SEP}"}{.status.phase}{"${SEP}"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{"/"}{.reason}{end}{"\\n"}`;
 // Every time an event carries, as run-k8s.ts karpenterSays reads them: a
 // repeated event moves lastTimestamp or series.lastObservedTime, never eventTime.
-const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"\\t"}{.reason}{"\\t"}{.lastTimestamp}{"\\t"}{.eventTime}{"\\t"}{.series.lastObservedTime}{"\\t"}{.message}{"\\n"}`;
+const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"${SEP}"}{.reason}{"${SEP}"}{.lastTimestamp}{"${SEP}"}{.eventTime}{"${SEP}"}{.series.lastObservedTime}{"${SEP}"}{.message}{"\\n"}`;
 
 const LIMIT = /exceed limits for nodepool|node limits have been exhausted/i;
 
@@ -124,7 +128,7 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
       while ((nl = rest.indexOf("\n")) >= 0) {
         const l = rest.slice(0, nl);
         rest = rest.slice(nl + 1);
-        if (!stopped && l.trim()) line(l.split("\t"));
+        if (!stopped && l.trim()) line(l.split(SEP));
       }
       // A line with no end in sight is not one of ours (a message with a newline in it).
       if (rest.length > 64 * 1024) rest = "";
@@ -170,7 +174,7 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
   const onEvent = (f: string[]) => {
     if (f.length < 6) return;
     const [id, reason, last, eventTime, series] = f;
-    const message = f.slice(5).join("\t");
+    const message = f.slice(5).join(SEP);
     if (uid && id && id !== uid) return;
     const nominated = reason === "Nominated" && message.startsWith("Pod should schedule on");
     // On a machine being started (nodeclaim/…), or on one already running (node/…): only the first is "machine".

@@ -18,7 +18,8 @@ import "./gvisor-env.ts";
 
 const POD = "uid-1";
 
-/** A stub kubectl. `wait` blocks until the test writes `release` (or 4 s pass:
+/** A stub kubectl. Its watches write rows as the real one does, through a
+ *  tab writer (tabs become spaces: seen on prod, Codex r4). `wait` blocks until the test writes `release` (or 4 s pass:
  *  the readiness window ending, shortened). The pod watch prints `podLines`
  *  then stays open; the events watch prints `eventLines` then stays open. */
 function stub(o: { podLines: string[]; eventLines?: string[]; podExits?: boolean }) {
@@ -36,8 +37,8 @@ case "$1" in
         [ -f "${dir}/release" ] || touch "${dir}/timedout"
         echo "error: timed out waiting for the condition" >&2; exit 1 ;;
   get) case "$*" in
-    *events*--watch*) cat "${dir}/events"; exec sleep 30 ;;
-    *--watch*) cat "${dir}/pod"; ${o.podExits ? "exit 0" : "exec sleep 30"} ;;
+    *events*--watch*) tr '\\t' ' ' < "${dir}/events"; exec sleep 30 ;;
+    *--watch*) tr '\\t' ' ' < "${dir}/pod"; ${o.podExits ? "exit 0" : "exec sleep 30"} ;;
     *events*) echo '{"items":[]}' ;;
     *"pods -n"*) echo '{"items":[]}' ;;
     *) echo '{"metadata":{"uid":"${POD}"},"status":{"phase":"Running","conditions":[]}}' ;;
@@ -63,7 +64,7 @@ esac
 
 test("a fresh sandbox that cannot be placed says so at once, not when the 180 s readiness window ends", async () => {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
-  const s = stub({ podLines: [`${POD}\tPending\tFalse/Unschedulable`] });
+  const s = stub({ podLines: [`${POD}|#|Pending|#|False/Unschedulable`] });
   const said: { kind: PlacementKind | null; whileWaiting: boolean }[] = [];
   let waitReturned = false;
   try {
@@ -97,10 +98,10 @@ test("a fresh sandbox that cannot be placed says so at once, not when the 180 s 
 test("watchPlacement: unschedulable is 'placement'; a node nominated refines it to 'machine', a pool at its limit to 'capacity'; placed clears it and stops", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
   const s = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
     eventLines: [
-      `${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: nodeclaim/runners-abc`,
-      `other-uid\tFailedScheduling\t2026-12-09T02:09:09Z\t\t\tFailed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
+      `${POD}|#|Nominated|#|2026-12-09T02:09:05Z|#||#||#|Pod should schedule on: nodeclaim/runners-abc`,
+      `other-uid|#|FailedScheduling|#|2026-12-09T02:09:09Z|#||#||#|Failed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
     ],
   });
   try {
@@ -113,10 +114,10 @@ test("watchPlacement: unschedulable is 'placement'; a node nominated refines it 
     s.done();
   }
   const t = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
     eventLines: [
-      `${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: nodeclaim/runners-abc`,
-      `${POD}\tFailedScheduling\t2026-12-09T02:09:09Z\t\t\tFailed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
+      `${POD}|#|Nominated|#|2026-12-09T02:09:05Z|#||#||#|Pod should schedule on: nodeclaim/runners-abc`,
+      `${POD}|#|FailedScheduling|#|2026-12-09T02:09:09Z|#||#||#|Failed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
     ],
   });
   try {
@@ -132,7 +133,7 @@ test("watchPlacement: unschedulable is 'placement'; a node nominated refines it 
 
 test("watchPlacement: a pod placed at once says nothing; one placed after waiting says null once, and its watches end", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
-  const s = stub({ podLines: [`${POD}\tPending\t`, `${POD}\tPending\tTrue/`] });
+  const s = stub({ podLines: [`${POD}|#|Pending|#|`, `${POD}|#|Pending|#|True/`] });
   try {
     const seen: (PlacementKind | null)[] = [];
     const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
@@ -142,7 +143,7 @@ test("watchPlacement: a pod placed at once says nothing; one placed after waitin
   } finally {
     s.done();
   }
-  const t = stub({ podLines: [`${POD}\tPending\tFalse/Unschedulable`, `${POD}\tPending\tTrue/`] });
+  const t = stub({ podLines: [`${POD}|#|Pending|#|False/Unschedulable`, `${POD}|#|Pending|#|True/`] });
   try {
     const seen: (PlacementKind | null)[] = [];
     const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
@@ -155,10 +156,11 @@ test("watchPlacement: a pod placed at once says nothing; one placed after waitin
 
 test("watchPlacement: a watch refused at once (no permission to watch events) is not started again and again", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
-  const s = stub({ podLines: [`${POD}\tPending\tFalse/Unschedulable`] });
+  const s = stub({ podLines: [`${POD}|#|Pending|#|False/Unschedulable`] });
   // Events refused: replace the stub's events branch with a refusal.
   const fake = path.join(s.dir, "kubectl");
-  fs.writeFileSync(fake, fs.readFileSync(fake, "utf8").replace(`*events*--watch*) cat "${s.dir}/events"; exec sleep 30 ;;`, `*events*--watch*) echo 'Error from server (Forbidden): events is forbidden' >&2; exit 1 ;;`));
+  fs.writeFileSync(fake, fs.readFileSync(fake, "utf8").replace(`*events*--watch*) tr '\\t' ' ' < "${s.dir}/events"; exec sleep 30 ;;`, `*events*--watch*) echo 'Error from server (Forbidden): events is forbidden' >&2; exit 1 ;;`));
+  assert.match(fs.readFileSync(fake, "utf8"), /Forbidden/, "the stub now refuses the events watch");
   try {
     const seen: (PlacementKind | null)[] = [];
     const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
@@ -177,10 +179,10 @@ test("watchPlacement: a repeated event is as new as its last sighting, not its f
   const { watchPlacement } = await import("../src/placement-watch.ts");
   // The pool at its cap, first seen before the nomination and seen again after it (series.lastObservedTime).
   const s = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
     eventLines: [
-      `${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: nodeclaim/runners-abc`,
-      `${POD}\tFailedScheduling\t\t2026-12-09T02:09:01.000000Z\t2026-12-09T02:09:30.000000Z\tFailed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
+      `${POD}|#|Nominated|#|2026-12-09T02:09:05Z|#||#||#|Pod should schedule on: nodeclaim/runners-abc`,
+      `${POD}|#|FailedScheduling|#||#|2026-12-09T02:09:01.000000Z|#|2026-12-09T02:09:30.000000Z|#|Failed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
     ],
   });
   try {
@@ -198,12 +200,13 @@ test("watchPlacement: a repeated event is as new as its last sighting, not its f
 test("watchPlacement: a watch that fails at once for a reason asking again can cure is asked again (Codex r1)", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
   const s = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
-    eventLines: [`${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: nodeclaim/runners-abc`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
+    eventLines: [`${POD}|#|Nominated|#|2026-12-09T02:09:05Z|#||#||#|Pod should schedule on: nodeclaim/runners-abc`],
   });
   const fake = path.join(s.dir, "kubectl");
-  const flaky = `*events*--watch*) if [ ! -f "${s.dir}/once" ]; then touch "${s.dir}/once"; echo 'Unable to connect to the server: read: connection reset by peer' >&2; exit 1; fi; cat "${s.dir}/events"; exec sleep 30 ;;`;
-  fs.writeFileSync(fake, fs.readFileSync(fake, "utf8").replace(`*events*--watch*) cat "${s.dir}/events"; exec sleep 30 ;;`, flaky));
+  const flaky = `*events*--watch*) if [ ! -f "${s.dir}/once" ]; then touch "${s.dir}/once"; echo 'Unable to connect to the server: read: connection reset by peer' >&2; exit 1; fi; tr '\\t' ' ' < "${s.dir}/events"; exec sleep 30 ;;`;
+  fs.writeFileSync(fake, fs.readFileSync(fake, "utf8").replace(`*events*--watch*) tr '\\t' ' ' < "${s.dir}/events"; exec sleep 30 ;;`, flaky));
+  assert.match(fs.readFileSync(fake, "utf8"), /connection reset/, "the stub now fails the first events watch");
   try {
     const seen: (PlacementKind | null)[] = [];
     const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
@@ -218,8 +221,8 @@ test("watchPlacement: a watch that fails at once for a reason asking again can c
 test("watchPlacement: a pod nominated onto a machine already running is not 'starting a machine' (Codex r2)", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
   const s = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
-    eventLines: [`${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: node/ip-10-0-1-2.us-east-2.compute.internal`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
+    eventLines: [`${POD}|#|Nominated|#|2026-12-09T02:09:05Z|#||#||#|Pod should schedule on: node/ip-10-0-1-2.us-east-2.compute.internal`],
   });
   try {
     const seen: (PlacementKind | null)[] = [];
@@ -236,10 +239,10 @@ test("watchPlacement: a pod nominated onto a machine already running is not 'sta
 test("watchPlacement: two of the cluster's words in one millisecond are ordered by their microseconds, whatever order they arrive in (Codex r2)", async () => {
   const { watchPlacement } = await import("../src/placement-watch.ts");
   const s = stub({
-    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    podLines: [`${POD}|#|Pending|#|False/Unschedulable`],
     eventLines: [
-      `${POD}\tFailedScheduling\t\t2026-12-09T02:09:05.000900Z\t\tFailed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
-      `${POD}\tNominated\t\t2026-12-09T02:09:05.000100Z\t\tPod should schedule on: nodeclaim/runners-abc`,
+      `${POD}|#|FailedScheduling|#||#|2026-12-09T02:09:05.000900Z|#||#|Failed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
+      `${POD}|#|Nominated|#||#|2026-12-09T02:09:05.000100Z|#||#|Pod should schedule on: nodeclaim/runners-abc`,
     ],
   });
   try {
