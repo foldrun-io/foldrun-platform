@@ -46,7 +46,8 @@ after(async () => {
   const { resetPool } = await import("../src/db.ts");
   const { cache } = await import("../src/cache.ts");
   await resetPool().catch(() => {});
-  await cache()?.quit().catch(() => {});
+  // quit() is refused while disconnected (no offline queue), and the client would go on reconnecting (Codex r2).
+  cache()?.disconnect();
 });
 
 test("a dead worker's claim is handed back and another worker takes it; a live worker's is kept", opts, async () => {
@@ -96,6 +97,11 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   // The dead pod, had it come back, cannot let go of a run that is no longer its claim.
   await q.releaseDb(`r-dying-${tag}`, `${dyingOwner}/1`);
   assert.equal(await q.hasJobDb(`r-dying-${tag}`), true, "a late release by the dead owner leaves the survivor's job");
+  assert.deepEqual(
+    (await q.claimedRowsDb()).filter((r) => r.runId === `r-dying-${tag}`),
+    [{ runId: `r-dying-${tag}`, claimedBy: "survivor:33-ccc/1" }],
+    "still claimed by the survivor, so no third worker can take it",
+  );
   await orm()!.execute("TRUNCATE queue");
 });
 
