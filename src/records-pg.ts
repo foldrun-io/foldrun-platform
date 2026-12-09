@@ -134,7 +134,12 @@ export async function readWithDeadline(text: string, values: unknown[]): Promise
     await c.query(`BEGIN; ${setDeadline()}`);
     try {
       const r = await c.query(text, values);
-      await c.query("COMMIT");
+      // A COMMIT whose answer never came may have applied: said so on the
+      // error, so the caller is told to read it back (Codex r9).
+      await c.query("COMMIT").catch((e: unknown) => {
+        if (e && typeof e === "object") Object.assign(e, { atCommit: true });
+        throw e;
+      });
       return r;
     } catch (err) {
       await c.query("ROLLBACK").catch(() => {});
@@ -156,7 +161,7 @@ async function ask(text: string, values: unknown[]): Promise<{ rows: Record<stri
   } catch (err) {
     const m = err instanceof Error ? err.message : "";
     if (/statement timeout|Query read timeout|timeout exceeded when trying to connect/i.test(m)) {
-      const t = new RecordsTimeout(timeoutDefault());
+      const t = new RecordsTimeout(timeoutDefault(), (err as { atCommit?: unknown }).atCommit === true ? "unknown" : "not-applied");
       opsError("db.records_timeout", t, { ms: t.ms, op: (text.trim().split(/\s+/)[0] ?? "").toLowerCase().replace(/[^a-z]/g, "") || "query" });
       throw t;
     }
