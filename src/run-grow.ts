@@ -503,7 +503,15 @@ export class RunGrower {
     this.ns = ns;
     this.pod = pod;
     this.kc = deps.kc;
-    this.say = deps.say;
+    // A line the step's trace could not take must not end the worker or the
+    // resize it reports on (Codex r28).
+    this.say = (line) => {
+      try {
+        deps.say(line);
+      } catch {
+        opsLog("warn", "run.grow_say_failed");
+      }
+    };
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((t) => clearTimeout(t as NodeJS.Timeout));
     this.now = deps.now ?? Date.now;

@@ -1021,3 +1021,16 @@ test("review: sold memory is read unrounded, as admission reads a step's need", 
   const pod = (lim: string) => ({ metadata: { annotations: { [START_ANNOTATION]: "1Gi" }, labels: {} }, spec: { containers: [{ name: "runner", resources: { requests: { memory: "1Gi" }, limits: { memory: lim } } }] } });
   assert.equal(podSoldGiB(pod("2.1Gi")), 2.1);
 });
+
+test("review: a trace that cannot take a line does not throw out of the grower", async () => {
+  const ws: ReturnType<typeof fakeWatch>[] = [];
+  const g = new RunGrower("ns", "p", {
+    kc: async (args) => (args[0] === "get" ? { status: 0, out: JSON.stringify(growingPod()) } : { status: 0, out: "gen<2>gen" }),
+    watch: () => { const w = fakeWatch(); ws.push(w); return w as never; },
+    say: () => { throw new Error("disk full"); },
+  });
+  await g.report(2 * GiB);
+  await tick();
+  assert.doesNotThrow(() => ws.at(-1)!.stdout.emit("data", Buffer.from("2|#|2|#|2/Deferred/no room|#||#|1Gi\n")));
+  g.stop();
+});
