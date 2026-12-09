@@ -134,6 +134,9 @@ export function browserPodManifest(seg: string, now = new Date(), name = browser
       // Model-directed pages render in here. The token would be a bearer
       // credential the API server accepts; the pod has no business with it.
       automountServiceAccountToken: false,
+      // Each account's search/browser pod has a Service named from its tenant;
+      // without this a pod's env would list the other tenants' labels and IPs.
+      enableServiceLinks: false,
       runtimeClassName: runnerRuntime(),
       ...runnerPriority(),
       securityContext: {
