@@ -901,6 +901,10 @@ export class RunGrower {
             const o = resizeOutcome(s, target, gen);
             if (o.kind === "done" || (o.kind === "error" && !untilDone)) return finish(o);
             if (o.kind === "waiting") {
+              // Infeasible: what the pod holds is what it was allocated, so a
+              // smaller raise that fits is asked at once, not after a quiet spell (Codex r39).
+              const alloc = quantityBytes(s.allocated);
+              if (o.reason === "Infeasible" && Number.isFinite(alloc) && this.current === target) this.current = alloc;
               const why = `${o.reason}${o.message ? `: ${o.message.slice(0, 200)}` : ""}`;
               // Said once per resize: a reopened watch stays quiet, a new ask is told (Codex).
               const key = `${gen}:${why}`;

@@ -1173,3 +1173,15 @@ test("review: a pod answer with no runner is asked again; metrics with no items 
   await p.tick();
   assert.deepEqual(logs, ["run.grow_metrics_unreadable"]);
 });
+
+test("review: after an Infeasible raise, a smaller raise that may fit is asked at once", async () => {
+  const r = rig();
+  await r.g.report(4 * GiB, 0); // 5376Mi asked
+  await tick();
+  r.print(2, "Infeasible/Node didn't have enough capacity", "1Gi");
+  await tick();
+  await r.g.report(2 * GiB, 1_000); // 2816Mi: above the 1Gi held
+  await tick();
+  assert.deepEqual(r.patches(), ["5376Mi", "2816Mi"]);
+  r.g.stop();
+});
