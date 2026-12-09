@@ -1563,7 +1563,14 @@ export async function rerunFrom(
   }, source.customer, opts.payer ?? null);
   if (run.inputs?.length) await holdBeforeQueued(tenant, workspace, run.inputs, run.id);
   if (run.snapshot) await pinBeforeQueued(tenant, workspace, run.snapshot.id, run.id);
-  await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  try {
+    await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  } catch (err) {
+    // As every other start does (FOL-729): a run no worker touched is taken
+    // back; one that cannot be is named on the error (runLeft), so the API
+    // answers with it and a keyed retry does not start a second (Codex r11, r12).
+    await enqueueFailed(tenant, workspace, run.id, err);
+  }
   return run;
 }
 
