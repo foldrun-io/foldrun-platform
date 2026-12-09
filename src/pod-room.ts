@@ -75,9 +75,12 @@ export function cpuCores(q: string | undefined): number {
  *  (run-grow.ts, 9 Dec 2026), every cap here counts this: a pod can grow to
  *  its limit without passing this gate again. */
 const sold = (c: ContainerLike) => {
-  // The grower's own parser: a limit the API wrote back (2147591022182400u)
-  // counts here exactly as the grower reads it (Codex r22).
-  const b = quantityBytes(c.resources?.limits?.memory ?? c.resources?.requests?.memory);
+  // Read as admission reads a step's need (memGiB, unrounded, Codex r26); a
+  // form only the API writes back (2147591022182400u) by the grower's parser (Codex r22).
+  const q = c.resources?.limits?.memory ?? c.resources?.requests?.memory;
+  const g = memGiB(q);
+  if (Number.isFinite(g)) return g;
+  const b = quantityBytes(q);
   return Number.isFinite(b) ? b / 2 ** 30 : 0;
 };
 

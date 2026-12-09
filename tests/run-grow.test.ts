@@ -1016,3 +1016,8 @@ test("review: a first-answer deadline during a reopen clears that reopen", async
   assert.ok(cleared.includes(reopen));
   r.g.stop();
 });
+
+test("review: sold memory is read unrounded, as admission reads a step's need", () => {
+  const pod = (lim: string) => ({ metadata: { annotations: { [START_ANNOTATION]: "1Gi" }, labels: {} }, spec: { containers: [{ name: "runner", resources: { requests: { memory: "1Gi" }, limits: { memory: lim } } }] } });
+  assert.equal(podSoldGiB(pod("2.1Gi")), 2.1);
+});
