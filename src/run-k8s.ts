@@ -75,6 +75,7 @@ import { NETWORK_LABEL, parseNetDev, runnerPriority, runnerRuntime } from "./acc
 import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAliases, resumedDnsLine, walledDnsSpec, type HostAlias } from "./run-dns.ts";
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
+import { RunGrower, growsFrom, resumeGrower, watchMemory, withGrow } from "./run-grow.ts";
 
 /** A deadline outside the step (the pod's activeDeadlineSeconds, the
  *  worker's backstop): its `timeout:`, room for the paid waiting for
@@ -1838,6 +1839,9 @@ async function runStepInK8sOnce(
   let created = false;
   /** The watch on a fresh pod's placement (placement-watch.ts), until it is placed. */
   let placement: PlacementWatch | null = null;
+  let growing = false;
+  let unwatch: (() => void) | null = null;
+  let ended = false;
   let browseLease: { token: string; tenant: string } | null = null;
   /** What the workspace looked like going in — a directory for a fresh
    *  step, a hash manifest read back out of the pod for a resumed one. */
@@ -2162,7 +2166,9 @@ async function runStepInK8sOnce(
         args.emit("info", DNS_WALLED_LINE);
       } else if (filtered) args.emit("info", DNS_OPEN_LINE);
       await ensureAccountCache(args.tenant, kc);
-      let pod = runPodManifest(name, chosen.image, args.runId, args.size, deadlineSec, args.tenant, args.test === true, filtered, args.limits, podLabelValue(workspaceName), walledDns);
+      // A step's pod may start small and grow (run-grow.ts); no other pod built from runPodManifest does.
+      let pod = withGrow(runPodManifest(name, chosen.image, args.runId, args.size, deadlineSec, args.tenant, args.test === true, filtered, args.limits, podLabelValue(workspaceName), walledDns));
+      growing = growsFrom(pod);
       // The egress CA in the system store too (FOL-144), for a step that gets
       // it: built by an init container from a platform-owned ConfigMap,
       // mounted read-only — never read by root from the agent's job folder.
@@ -2243,6 +2249,8 @@ async function runStepInK8sOnce(
     // number: the one that decides whether a human can wait on a run.
     sandboxMs = Date.now() - t0;
     markNow("ready");
+    // From Ready on, its memory request follows its sandbox's use (run-grow.ts): stage-in and restores too (Codex).
+    if (growing) unwatch = watchMemory(ns, name, new RunGrower(ns, name, { kc, say: (line) => args.emit("info", line) }));
     {
       const stopped = stoppedHere("while its sandbox started");
       if (stopped) return stopped;
@@ -2355,6 +2363,11 @@ async function runStepInK8sOnce(
     // does, and the shim holds for the ack — so the `done` line, not the
     // stream's end, is the signal to move on.
     let firstOutputAt: number | null = null;
+    // A re-attached pod is read for whether it grows, grow on or off (Codex).
+    // Beside the log attach, never before it (Codex).
+    if (resuming && !unwatch) {
+      void resumeGrower(ns, name, { kc, say: (line: string) => args.emit("info", line) }).then((g) => (g && !ended ? (unwatch = watchMemory(ns, name, g)) : g?.stop()));
+    }
     const outcome = await new Promise<ContainerStepOutcome>((resolve) => {
       let settled = false;
       let reattaches = 0;
@@ -2938,6 +2951,8 @@ async function runStepInK8sOnce(
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
     placement?.stop();
+    ended = true;
+    unwatch?.();
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once
     // that goes. A resumed step's lease is read off its env. A detached step
