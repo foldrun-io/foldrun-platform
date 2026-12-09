@@ -66,13 +66,14 @@ async function holdSeatsLock(pg: boolean): Promise<{ release: () => Promise<void
       return new Promise<void>((r) => (let_go = r));
     });
     await taken;
-    return { release: async () => (let_go(), await held) };
+    return { release: async () => (let_go(), await held) }; // idempotent: a resolved promise resolves again
   }
   const { default: pgmod } = await import("pg");
   const client = new pgmod.Client({ connectionString: url });
   await client.connect();
   await client.query("SELECT pg_advisory_lock(hashtext($1))", [`signup-seats:${brand}`]);
-  return { client, release: async () => void (await client.end()) };
+  let ended: Promise<void> | null = null;
+  return { client, release: () => (ended ??= client.end()) };
 }
 
 /** The backend pid of the first session waiting for this brand's seats lock in this database, waiting until there is one. */
@@ -172,11 +173,12 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     });
   }
 
-  await t.test(`${label}: a seat count set while the refill waits for the lock is not added on top of (Codex FOL-770 #5)`, async () => {
+  await t.test(`${label}: a seat count set while the refill waits for the lock is not added on top of (Codex FOL-770 #5)`, async (st) => {
     await reset(pg);
     process.env[CAP] = "5";
     await ss.setSeats(brand, 0, "op");
     const lock = await holdSeatsLock(pg);
+    st.after(() => lock.release()); // a failed step never leaves the lock held for the tests after it
     const refill = sc.refillIfDue(brand, new Date("2026-12-01T00:00:00Z"));
     if (lock.client) await waiterPid(lock.client);
     else await sleep(100);
@@ -189,11 +191,12 @@ async function suite(t: TestContext, label: string, pg: boolean) {
   });
 
   if (pg) {
-    await t.test(`${label}: a process that dies mid-refill does not use up the month (Codex FOL-770 #3)`, async () => {
+    await t.test(`${label}: a process that dies mid-refill does not use up the month (Codex FOL-770 #3)`, async (st) => {
       await reset(pg);
       process.env[CAP] = "5";
       await ss.setSeats(brand, 0, "op");
       const lock = await holdSeatsLock(pg);
+      st.after(() => lock.release()); // a failed step never leaves the lock held for the tests after it
       // Another process starts the month's refill and is killed (a restart, a crash) while it waits for the lock.
       const code = `const sc = await import(${JSON.stringify(new URL("../src/signup-capacity.ts", import.meta.url).href)}); await sc.refillIfDue("foldrun", new Date("2026-12-01T00:00:00Z"));`;
       const child = spawn(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, [CAP]: "5" }, stdio: "ignore" });
@@ -207,11 +210,12 @@ async function suite(t: TestContext, label: string, pg: boolean) {
       assert.equal(await ss.seatsLeft(brand), 5);
     });
 
-    await t.test(`${label}: a late refill that fails never rewinds a later month's (Codex FOL-770 #4)`, async () => {
+    await t.test(`${label}: a late refill that fails never rewinds a later month's (Codex FOL-770 #4)`, async (st) => {
       await reset(pg);
       process.env[CAP] = "5";
       await ss.setSeats(brand, 0, "op");
       const lock = await holdSeatsLock(pg);
+      st.after(() => lock.release()); // a failed step never leaves the lock held for the tests after it
       const dec = sc.refillIfDue(brand, new Date("2026-12-31T23:59:59Z"));
       const pid = await waiterPid(lock.client!);
       // January's refill is done meanwhile (its month written, its seats given), then December's fails.
