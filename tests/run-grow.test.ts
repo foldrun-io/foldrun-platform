@@ -1142,3 +1142,13 @@ test("review: a sample measured before a miss does not count toward a quiet spel
   assert.deepEqual(r.patches(), []);
   r.g.stop();
 });
+
+test("review: a metrics answer that is not a list is a failed read", async () => {
+  const missed: string[] = [];
+  const timers: { ms: number }[] = [];
+  const p = new MemoryPoller("ns", { read: async () => ({ status: 0, out: '{"items":{}}' }), setTimer: (_f, ms) => (timers.push({ ms }), {}), clearTimer: () => {}, log: () => {} });
+  p.add("a", { report: async () => {}, grows: () => true, stop: () => {}, missed: () => missed.push("a") } as unknown as RunGrower);
+  await p.tick();
+  assert.deepEqual(missed, ["a"]);
+  assert.equal(timers.at(-1)!.ms, POLL_MS * 2);
+});

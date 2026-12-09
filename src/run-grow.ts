@@ -286,10 +286,13 @@ export class MemoryPoller {
     } finally {
       this.reading = false;
     }
-    let items: { metadata?: { name?: string }; timestamp?: string; containers?: { usage?: { memory?: string } }[] }[] | null = null;
+    type Item = { metadata?: { name?: string }; timestamp?: string; containers?: { name?: string; usage?: { memory?: string } }[] };
+    let items = null as Item[] | null;
     if (r.status === 0) {
       try {
-        items = (JSON.parse(r.out) as { items?: typeof items }).items ?? [];
+        const got = (JSON.parse(r.out) as { items?: unknown } | null)?.items ?? [];
+        // Not a list of objects: a failed read, never a throw out of the timer (Codex r36).
+        items = Array.isArray(got) && got.every((x) => x !== null && typeof x === "object") ? (got as Item[]) : null;
       } catch {
         items = null;
       }
