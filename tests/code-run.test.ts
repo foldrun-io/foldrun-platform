@@ -267,6 +267,9 @@ test("pod: gVisor is required — no runtime class, no pod", () => {
   assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img" } as NodeJS.ProcessEnv), "no_gvisor");
   assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img", FOLDRUN_RUNNER_RUNTIME: "gvisor" } as NodeJS.ProcessEnv), null);
   assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUNNER_RUNTIME: "gvisor", FOLDRUN_RUNNER_SLIM_IMAGE: "img" } as NodeJS.ProcessEnv), "no_cluster");
+  // Staging's own capped runner pool (infra runtimeclass-gvisor-staging.yaml, 9 Dec 2026): gVisor under another name.
+  assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img", FOLDRUN_RUNNER_RUNTIME: "gvisor-staging" } as NodeJS.ProcessEnv), null);
+  assert.equal(pods.codePodsUnavailable({ FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_RUNNER_SLIM_IMAGE: "img", FOLDRUN_RUNNER_RUNTIME: "runc" } as NodeJS.ProcessEnv), "no_gvisor");
 });
 
 test("pod: not root, no capabilities, read-only root, no token or service links, bounded life, requests = limits", () => {
