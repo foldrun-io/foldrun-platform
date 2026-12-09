@@ -1075,6 +1075,15 @@ export function stageInArgs(staging: string, ns: string, name: string): { create
   };
 }
 
+/** The most a copy-back stream may carry: the pod's disk limit and a tenth over
+ *  for tar's headers and padding, plus 64 MiB so a tiny limit is not tight.
+ *  An unreadable limit falls back to 20 GiB rather than to no cap. */
+export function copyBackCap(diskLimit: string): number {
+  const gib = memGiB(diskLimit);
+  const bytes = Number.isFinite(gib) && gib > 0 ? gib * 1024 ** 3 : 20 * 1024 ** 3;
+  return Math.ceil(bytes * 1.1) + 64 * 1024 ** 2;
+}
+
 /**
  * The copy-back as one tar out of the pod: `tar c --hard-dereference` there,
  * unpacked on this host (copyOutOfPod). kubectl cp ran the same tar but its
@@ -1095,11 +1104,17 @@ export function packArgs(ns: string, name: string): string[] {
  * target resolves outside `dest` is dropped, the rest are kept. Settles only
  * when both processes closed, so a pack that died mid-stream is a failure even
  * when the unpack read a clean EOF; the pod's stderr leads the message.
+ * The stream is counted: past `maxBytes` both processes are killed, what was
+ * written is removed and the copy-out fails with a message that says why. The
+ * pod's disk limit counts blocks used, so a sparse file (`truncate -s 50G`)
+ * is a few bytes to it and the whole size here, as zeros the worker would
+ * write into its own /tmp (C review, 9 Dec 2026).
  */
 export function copyOutOfPod(
   packArgv: string[],
   dest: string,
   timeoutMs = 300_000,
+  maxBytes = Infinity,
 ): Promise<{ status: number | null; out: string; droppedLinks?: number }> {
   return new Promise((resolve) => {
     const src = spawn(kubectl(), packArgv, { stdio: ["ignore", "pipe", "pipe"] });
@@ -1111,12 +1126,23 @@ export function copyOutOfPod(
     let srcStatus: number | null | undefined;
     let sinkStatus: number | null | undefined;
     let settled = false;
+    let bytes = 0;
+    let over = false;
     const finish = () => {
       if (settled || srcStatus === undefined || sinkStatus === undefined) return;
       settled = true;
       clearTimeout(timer);
       streams.delete(src);
       streams.delete(sink);
+      if (over) {
+        // what came in before the stop is of no use and is the very thing
+        // that filled the disk: take it back out now
+        try {
+          for (const e of fs.readdirSync(dest)) fs.rmSync(path.join(dest, e), { recursive: true, force: true });
+        } catch { /* the caller removes the folder as well */ }
+        resolve({ status: null, out: srcErr });
+        return;
+      }
       const status = srcStatus !== 0 ? srcStatus : sinkStatus;
       const droppedLinks = status === 0 ? dropEscapingLinks(dest) : 0;
       resolve({ status, out: srcErr + (sinkErr ? `tar: ${sinkErr}\n` : ""), ...(droppedLinks ? { droppedLinks } : {}) });
@@ -1129,6 +1155,15 @@ export function copyOutOfPod(
     src.stderr.on("data", (c: Buffer) => (srcErr += c.toString()));
     sink.stderr.on("data", (c: Buffer) => (sinkErr += c.toString()));
     sink.stdout.resume();
+    src.stdout.on("data", (c: Buffer) => {
+      bytes += c.length;
+      if (bytes > maxBytes && !over) {
+        over = true;
+        srcErr += `\ncopy-out stopped: the step's files are more than ${maxBytes} bytes (its disk limit and a margin), so none of them were copied back`;
+        src.kill("SIGKILL");
+        sink.kill("SIGKILL");
+      }
+    });
     src.stdout.pipe(sink.stdin);
     // tar gone while the pod still writes: its EPIPE only stops the pack.
     sink.stdin.on("error", () => src.kill("SIGKILL"));
@@ -2880,7 +2915,7 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    const back = await copyOutOfPod(packArgs(ns, name), wsOut);
+    const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(diskOf(args.size, (args.limits ?? resolveResources(args.size)).disk)));
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);
