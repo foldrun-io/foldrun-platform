@@ -222,23 +222,30 @@ test(`[${mode}] a real tar archive, GNU or pax, made with tar -C dir .: saved, t
   const { execFileSync } = await import("node:child_process");
   const gnu = /GNU tar/.test(execFileSync("tar", ["--version"], { encoding: "utf8" })) ? "gnu" : "gnutar";
   const long = `${"f".repeat(120)}.txt`;
-  for (const format of [gnu, "pax"]) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "snap-real-tar-"));
-    try {
-      const dir = path.join(root, "proj");
-      fs.mkdirSync(path.join(dir, "src"), { recursive: true });
-      fs.writeFileSync(path.join(dir, "src/index.ts"), `export const format = "${format}";\n`);
-      fs.writeFileSync(path.join(dir, long), "long name\n");
-      const out = path.join(root, "x.tgz");
-      execFileSync("tar", [`--format=${format}`, "-czf", out, "-C", dir, "."], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-      const archive = fs.readFileSync(out);
-      const saved = await snaps.saveSnapshot(tenant, "real-tar", archive);
-      assert.equal(saved.files, 2, format);
-      const entries = await snaps.snapshotEntries(tenant, "real-tar", saved.snapshotId);
-      assert.deepEqual(entries.map((e) => e.path).sort(), [long, "src/index.ts"].sort(), format);
-      assert.equal(entries.find((e) => e.path === "src/index.ts")!.content.toString(), `export const format = "${format}";\n`);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+  // Its own account, removed after, so the other tests' counts and quotas are untouched.
+  const realTenant = `${tenant}tar`;
+  try {
+    for (const format of [gnu, "pax"]) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "snap-real-tar-"));
+      try {
+        const dir = path.join(root, "proj");
+        fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "src/index.ts"), `export const format = "${format}";\n`);
+        fs.writeFileSync(path.join(dir, long), "long name\n");
+        const out = path.join(root, "x.tgz");
+        execFileSync("tar", [`--format=${format}`, "-czf", out, "-C", dir, "."], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+        const archive = fs.readFileSync(out);
+        const saved = await snaps.saveSnapshot(realTenant, "real-tar", archive);
+        assert.equal(saved.files, 2, format);
+        const entries = await snaps.snapshotEntries(realTenant, "real-tar", saved.snapshotId);
+        assert.deepEqual(entries.map((e) => e.path).sort(), [long, "src/index.ts"].sort(), format);
+        assert.equal(entries.find((e) => e.path === "src/index.ts")!.content.toString(), `export const format = "${format}";\n`);
+        assert.equal(entries.find((e) => e.path === long)!.content.toString(), "long name\n");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     }
+  } finally {
+    await snaps.deleteTenantSnapshots(realTenant);
   }
 });
