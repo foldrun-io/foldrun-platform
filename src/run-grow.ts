@@ -665,7 +665,7 @@ export class RunGrower {
     const submitted = this.asking ?? this.current!;
     if (target > submitted) {
       this.cancelLower();
-      if (this.infeasible === null || target < this.infeasible) this.ask(target);
+      this.ask(target);
       return;
     }
     // A queued lower stays while readings still support it (Codex); anything
@@ -760,6 +760,9 @@ export class RunGrower {
 
   private ask(target: number): void {
     if (this.now() < this.refusedUntil) return;
+    // Every path (readings, the blind ceiling, a queued raise) skips a size
+    // this node said it can never hold, or more (Codex r40, r41).
+    if (this.infeasible !== null && target >= this.infeasible) return;
     if (this.busy) {
       this.next = target;
       return;
@@ -820,8 +823,11 @@ export class RunGrower {
     } else if (first.kind === "waiting" || first.kind === "unknown") {
       const held = first.kind === "waiting";
       void this.result(target, gen, true).then((o) => {
-        if (this.stopped || this.current !== target) return;
+        // An Infeasible size granted after all (the node changed) is held now (Codex r41).
+        if (this.stopped || (this.current !== target && this.infeasible !== target)) return;
         if (o.kind === "done") {
+          this.current = target;
+          this.infeasible = null;
           this.succeeded();
           // Held if either watch told the step so (Codex).
           if (held || this.saidWaiting.startsWith(`${gen}:`)) this.say(`room: this machine had room — ${bytesWords(target)} reserved now`);

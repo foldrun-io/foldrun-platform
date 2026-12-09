@@ -1197,3 +1197,28 @@ test("review: after an Infeasible raise the same reading asks nothing again", as
   assert.deepEqual(r.patches(), ["5376Mi"]);
   r.g.stop();
 });
+
+test("review: an Infeasible size granted later is held, and the blind ceiling skips an Infeasible size", async () => {
+  const r = rig();
+  await r.g.report(4 * GiB, 0);
+  await tick();
+  r.clock.t = 61_000;
+  r.timers.filter((t) => t.ms === 60_000).forEach((t) => t.fn()); // first answer: none; follow in background
+  await tick();
+  r.print(2, "Infeasible/no capacity", "1Gi");
+  await tick();
+  r.print(2, "", "5376Mi"); // granted after all
+  await tick();
+  assert.equal((r.g as unknown as { current: number }).current, 5376 * MiB);
+  r.g.stop();
+  const r2 = rig();
+  await r2.g.report(5 * GiB, 0); // ceiling 6Gi asked
+  await tick();
+  r2.print(2, "Infeasible/no capacity", "1Gi");
+  await tick();
+  r2.clock.t = BLIND_MS + 1;
+  r2.g.missed();
+  await tick();
+  assert.deepEqual(r2.patches(), ["6Gi"], "the blind ceiling is not asked again");
+  r2.g.stop();
+});
