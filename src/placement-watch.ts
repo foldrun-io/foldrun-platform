@@ -50,7 +50,7 @@ const SEP = "|#|";
 const POD_FIELDS = `jsonpath={.metadata.uid}{"${SEP}"}{.status.phase}{"${SEP}"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{"/"}{.reason}{end}{"\\n"}`;
 // Every time an event carries, as run-k8s.ts karpenterSays reads them: a
 // repeated event moves lastTimestamp or series.lastObservedTime, never eventTime.
-const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"${SEP}"}{.reason}{"${SEP}"}{.lastTimestamp}{"${SEP}"}{.eventTime}{"${SEP}"}{.series.lastObservedTime}{"${SEP}"}{.message}{"\\n"}`;
+const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"${SEP}"}{.reason}{"${SEP}"}{.lastTimestamp}{"${SEP}"}{.eventTime}{"${SEP}"}{.series.lastObservedTime}{"${SEP}"}{.firstTimestamp}{"${SEP}"}{.message}{"\\n"}`;
 
 const LIMIT = /exceed limits for nodepool|node limits have been exhausted/i;
 
@@ -172,16 +172,16 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
   };
 
   const onEvent = (f: string[]) => {
-    if (f.length < 6) return;
-    const [id, reason, last, eventTime, series] = f;
-    const message = f.slice(5).join(SEP);
+    if (f.length < 7) return;
+    const [id, reason, last, eventTime, series, first] = f;
+    const message = f.slice(6).join(SEP);
     if (uid && id && id !== uid) return;
     const nominated = reason === "Nominated" && message.startsWith("Pod should schedule on");
     // On a machine being started (nodeclaim/…), or on one already running (node/…): only the first is "machine".
     const starting = nominated && /nodeclaim\//.test(message) && !/(^|[\s,:])node\//.test(message);
     const failed = reason === "FailedScheduling" && message.startsWith("Failed to schedule pod");
     if (!nominated && !failed) return;
-    const at = Math.max(...[series, last, eventTime].map(stamp).filter(Number.isFinite), 0);
+    const at = Math.max(...[series, last, eventTime, first].map(stamp).filter(Number.isFinite), 0);
     if (karpenter && at < karpenter.at) return;
     karpenter = { kind: starting ? "machine" : nominated ? "placement" : LIMIT.test(message) ? "capacity" : "placement", at };
     tell();
