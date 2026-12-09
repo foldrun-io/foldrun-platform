@@ -110,32 +110,48 @@ return 0
 `;
 
 /** TAKE for a start that may wait in the account's line. KEYS: the account's
- *  set, the install's set, the account's line. ARGV: now, ttl (ms), account
- *  limit, install cap (0 = none), permit id, the waiter's deadline (ms), the
- *  line's length (0 = no line). Taken (0) only when no older waiter is ahead
- *  of this one for the room there is; else, with room in the line, it stands
- *  in it (3, or 4 when the install is what is full); a full line or a waiter
- *  past its deadline answers 1 or 2 as TAKE does. One script, so a grant and
- *  a waiter's leaving can never both happen to one waiter. */
+ *  set, the install's set, the account's line, the line's arrival counter.
+ *  ARGV: now, ttl (ms), account limit, install cap (0 = none), permit id,
+ *  the waiter's deadline (ms), the line's length (0 = no line).
+ *  Answers 0 (taken), 3 or 4 (standing in the line: the account, or the
+ *  install, is what is full) or 1 or 2 as TAKE does (refused: the line is
+ *  full, or the waiter is past its deadline). One script per look, so a
+ *  grant and a waiter's leaving can never both happen to one waiter.
+ *  - Oldest first: a waiter goes in only when fewer stand ahead of it than
+ *    there is room, at the account and at the install (Codex r1 #6). A line
+ *    member's score is its deadline in ms × 1000 plus its place in the
+ *    arrival count, so two arrivals in one millisecond keep their order
+ *    (Codex r1 #5).
+ *  - A look past its deadline is never granted, whatever room there is now
+ *    (Codex r1 #4): the caller has been told, or is about to be, that it waited.
+ *  - A look whose answer was lost (the client resends it on reconnect) finds
+ *    its own permit and answers 0 again, never queues behind itself (Codex r1 #3). */
 const TAKE_OR_WAIT = `
 local now = tonumber(ARGV[1])
+local id = ARGV[5]
+if redis.call('ZSCORE', KEYS[1], id) then return 0 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
-redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
+redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now * 1000)
 local acct = tonumber(ARGV[3])
 local cap = tonumber(ARGV[4])
-local id = ARGV[5]
 local deadline = tonumber(ARGV[6])
 local line = tonumber(ARGV[7])
-local free = 1000000000
-if acct > 0 then free = acct - redis.call('ZCARD', KEYS[1]) end
-local ahead = 0
+local big = 1000000000
+local freeAcct = big
+if acct > 0 then freeAcct = acct - redis.call('ZCARD', KEYS[1]) end
+local freeCap = big
+if cap > 0 then freeCap = cap - redis.call('ZCARD', KEYS[2]) end
 local rank = redis.call('ZRANK', KEYS[3], id)
-if rank then ahead = rank else ahead = redis.call('ZCARD', KEYS[3]) end
-local scope = 0
-if free <= ahead then scope = 1
-elseif cap > 0 and redis.call('ZCARD', KEYS[2]) >= cap then scope = 2 end
-if scope == 0 then
+local ahead = rank
+if not ahead then ahead = redis.call('ZCARD', KEYS[3]) end
+local scope = 1
+if ahead < freeAcct then scope = 2 end
+if deadline < now then
+  redis.call('ZREM', KEYS[3], id)
+  return scope
+end
+if ahead < freeAcct and ahead < freeCap then
   local expiry = now + tonumber(ARGV[2])
   redis.call('ZREM', KEYS[3], id)
   redis.call('ZADD', KEYS[1], expiry, id)
@@ -144,14 +160,12 @@ if scope == 0 then
   redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) * 2)
   return 0
 end
-if deadline <= now then
-  redis.call('ZREM', KEYS[3], id)
-  return scope
-end
 if not rank then
   if line <= 0 or redis.call('ZCARD', KEYS[3]) >= line then return scope end
-  redis.call('ZADD', KEYS[3], deadline, id)
+  local seq = redis.call('INCR', KEYS[4]) % 1000
+  redis.call('ZADD', KEYS[3], deadline * 1000 + seq, id)
   redis.call('PEXPIRE', KEYS[3], 60000)
+  redis.call('PEXPIRE', KEYS[4], 60000)
 end
 return scope + 2
 `;
@@ -185,6 +199,7 @@ const num = (key: string, fallback: number): number => {
 
 const setKey = (tenant: string, door: Door) => `adm:${door}:${tenant}`;
 const lineKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line`;
+const lineSeqKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line:seq`;
 
 /** The doors whose full house is a short line before a refusal: a run start
  *  (a burst of starts is one program's, and each start is short). */
@@ -268,6 +283,20 @@ function nap(ms: number): Promise<void> {
   });
 }
 
+/** For tests: the line's script, to replay a look as a reconnecting client would. */
+export const TAKE_OR_WAIT_FOR_TESTS = TAKE_OR_WAIT;
+
+class LookTimeout extends Error {}
+/** `p`, or a LookTimeout after `ms`. */
+async function within<T>(ms: number, p: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LookTimeout("no answer from Valkey")), ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Waiters standing in a line now, across this process (the gauge, tests). */
 let standing = 0;
 /** For tests: how many starts are waiting in this process's lines. */
@@ -298,11 +327,17 @@ async function takeOrWait(
     for (let look = 0; ; look++) {
       let v: number;
       try {
-        v = Number(await c.eval(TAKE_OR_WAIT, 3, acctKey, installKey(), lk, String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(deadline), String(line)));
-      } catch {
-        // Valkey stopped answering mid-wait: leave the line (best effort; it
-        // lapses at the deadline anyway) and let the caller count locally.
-        if (waited) await c.zrem(lk, id).catch(() => undefined);
+        // A look that gets no answer is given up at the deadline (and a
+        // second more), never waited on past it (Codex r1 #4).
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 4, acctKey, installKey(), lk, lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(deadline), String(line))));
+      } catch (err) {
+        // Out of the line and out of the sets — a grant whose answer never
+        // came back is let go here, not held until its expiry (best effort).
+        await c.multi().zrem(lk, id).zrem(acctKey, id).zrem(installKey(), id).exec().catch(() => undefined);
+        // Valkey stopped answering mid-wait: the start is refused as a full
+        // door is (the line's state is unknown); refused before it waited,
+        // the caller counts locally as it always did.
+        if (err instanceof LookTimeout || waited) return 1;
         return null;
       }
       if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;

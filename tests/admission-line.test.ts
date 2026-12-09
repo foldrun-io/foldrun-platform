@@ -8,7 +8,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { cache, cacheClient } from "../src/cache.ts";
-import { admit, holding, resetLocalAdmission, waitingHere, Busy } from "../src/admission.ts";
+import { admit, holding, resetLocalAdmission, waitingHere, Busy, TAKE_OR_WAIT_FOR_TESTS } from "../src/admission.ts";
 
 const REDIS = process.env.FOLDRUN_TEST_REDIS_URL;
 if (REDIS) process.env.FOLDRUN_REDIS_URL = REDIS;
@@ -128,4 +128,50 @@ test("without Valkey the line is off: a full door refuses at once, as before", {
   await assert.rejects(admit("run_start", a), (e: Busy) => e instanceof Busy && e.status === 429);
   assert.ok(Date.now() - t0 < 200, "no wait in a line nobody else can see");
   await held.release();
+});
+
+// Codex r1 on the line's script (#3-#6), each against Valkey itself.
+const keys = (a: string) => [`adm:run_start:${a}`, "adm:install", `adm:run_start:${a}:line`, `adm:run_start:${a}:line:seq`];
+const look = (a: string, id: string, o: { limit?: number; cap?: number; deadline?: number; line?: number } = {}) =>
+  cache()!.eval(TAKE_OR_WAIT_FOR_TESTS, 4, ...keys(a), String(Date.now()), "60000", String(o.limit ?? 1), String(o.cap ?? 0), id, String(o.deadline ?? Date.now() + 3_000), String(o.line ?? 5)).then(Number);
+
+test("a look replayed after its answer was lost is granted again, never queued behind itself", live, async () => {
+  const a = who();
+  assert.equal(await look(a, "p1"), 0);
+  assert.equal(await look(a, "p1"), 0, "the same id: its own permit");
+  assert.equal(await cache()!.zcard(keys(a)[0]), 1, "one permit, not two");
+  await cache()!.del(...keys(a));
+});
+
+test("a look past its deadline is never granted, even with room", live, async () => {
+  const a = who();
+  assert.equal(await look(a, "late", { deadline: Date.now() - 2_000 }), 2, "refused (not the account's limit that held it)");
+  assert.equal(await cache()!.zcard(keys(a)[0]), 0);
+});
+
+test("two arrivals in one millisecond keep their order in the line", live, async () => {
+  const a = who();
+  const deadline = Date.now() + 3_000;
+  assert.equal(await look(a, "holder"), 0);
+  // Same deadline; "zz" first, "aa" second: by member alone "aa" would lead.
+  assert.equal(await look(a, "zz", { deadline }), 3);
+  assert.equal(await look(a, "aa", { deadline }), 3);
+  await cache()!.zrem(keys(a)[0], "holder");
+  assert.equal(await look(a, "aa", { deadline }), 3, "the later arrival waits");
+  assert.equal(await look(a, "zz", { deadline }), 0, "the first goes in");
+  await cache()!.del(...keys(a));
+});
+
+test("the install's last slot goes to the oldest waiter of the account, not a later one", live, async () => {
+  const a = who();
+  const other = `other-${a}`;
+  await cache()!.del("adm:install");
+  // Another account holds the install's only slot.
+  assert.equal(await look(other, "o1", { limit: 2, cap: 1 }), 0);
+  assert.equal(await look(a, "A", { limit: 2, cap: 1 }), 4, "standing: the install is full");
+  assert.equal(await look(a, "B", { limit: 2, cap: 1 }), 4);
+  await cache()!.zrem("adm:install", "o1");
+  assert.equal(await look(a, "B", { limit: 2, cap: 1 }), 4, "B is behind A for the one slot");
+  assert.equal(await look(a, "A", { limit: 2, cap: 1 }), 0);
+  await cache()!.del(...keys(a), ...keys(other), "adm:install");
 });

@@ -43,7 +43,7 @@ import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { Client, Pool, type ClientConfig } from "pg";
+import { Client, Pool, type ClientConfig, type PoolClient } from "pg";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./schema.ts";
 
@@ -526,37 +526,105 @@ export function orm(): NodePgDatabase<typeof schema> | null {
   // A caller holding a connection lent it to what it awaits (onConnection):
   // the ORM is that connection while the lend lasts.
   const lent = onHand.getStore();
-  if (lent?.live) return lent.t as NodePgDatabase<typeof schema>;
+  if (lent?.live) return lent.orm;
   if (!ormInstance) ormInstance = drizzle(p, { schema });
   return ormInstance;
 }
 
-/** A connection lent to what one caller awaits (onConnection); `live` goes
- *  false when the lend ends, so work it started that outlives it (a timer, a
- *  promise nobody awaited) goes back to the pool, never to a connection that
- *  has been handed back and may be someone else's by then. */
-const onHand = new AsyncLocalStorage<{ t: Db; live: boolean }>();
+/** A connection lent to what one caller awaits (onConnection). */
+const onHand = new AsyncLocalStorage<{ orm: NodePgDatabase<typeof schema>; live: boolean }>();
+
+/** A statement inside a lend that would end or start the holder's transaction. */
+const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|end|rollback|abort|savepoint|release|prepare\s+transaction)\b/i;
 
 /**
- * Run `fn` with every orm()/ormRequired() read and write on `t`, the
- * connection (a transaction) the caller already holds — one caller, one
- * connection. For code that holds a transaction and a lock while it calls
- * helpers that read through the pool (reserveAdmission's wallet gate,
- * foldrun-admin's assertFunds): each of those reads asked the pool for a
- * second connection while the first was held, so with a pool of P per
- * process, P starts of one account at once deadlocked until the pool's
+ * Run `fn` with every orm()/ormRequired() read and write on `c`, the
+ * connection the caller holds inside its transaction (txHolding) — one
+ * caller, one connection. For code that holds a transaction and a lock
+ * while it calls helpers that read through the pool (reserveAdmission's
+ * wallet gate, foldrun-admin's assertFunds): each of those reads asked the
+ * pool for a second connection while the first was held, so with a pool of
+ * P per process, P starts of one account at once deadlocked until the pool's
  * connect timeout — P-1 held a connection waiting for the account's lock,
  * the holder waited for a connection (9 Dec 2026, cloudhost's burst: 16 run
- * starts, 12 answered 500 after 5 s). A `tx()` inside is a savepoint of `t`.
- * db() — the raw pool — is not lent: a caller of it inside still takes its
- * own connection.
+ * starts, 12 answered 500 after 5 s).
+ *
+ * What is lent is a guard over `c`, never `c` itself:
+ *  - each statement runs in its own savepoint, one at a time, so a read the
+ *    helper fails and catches (a statement timeout it reads as "unreadable")
+ *    leaves the holder's transaction as it was, as it did on its own
+ *    connection (Codex r1 #1);
+ *  - a statement that would begin, end or savepoint the transaction is
+ *    refused (a `tx()` inside would COMMIT the holder's) — none of the
+ *    helpers lent to opens one;
+ *  - once the lend ends, a handle kept from it refuses every statement, so
+ *    work that outlives it (a timer, a promise nobody awaited) can never run
+ *    on the connection after it went back to the pool and became another
+ *    request's (Codex r1 #2); orm() asked after the end is the pool again.
+ * db() — the raw pool — is not lent: a caller of it inside takes its own.
  */
-export async function onConnection<T>(t: Db, fn: () => Promise<T>): Promise<T> {
-  const lend = { t, live: true };
+export async function onConnection<T>(c: PoolClient, fn: () => Promise<T>): Promise<T> {
+  const lend = { live: true } as { orm: NodePgDatabase<typeof schema>; live: boolean };
+  let line: Promise<unknown> = Promise.resolve();
+  let n = 0;
+  const guard = {
+    query(q: unknown, values?: unknown): Promise<unknown> {
+      const run = async () => {
+        if (!lend.live) throw new Error("this connection was lent for one call that has ended — the statement was not sent");
+        const text = typeof q === "string" ? q : String((q as { text?: unknown })?.text ?? "");
+        if (TX_CONTROL.test(text)) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
+        const sp = `foldrun_lend_${++n}`;
+        await c.query(`SAVEPOINT ${sp}`);
+        try {
+          const r = await (values === undefined ? c.query(q as never) : c.query(q as never, values as never));
+          await c.query(`RELEASE SAVEPOINT ${sp}`);
+          return r;
+        } catch (err) {
+          await c.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+          await c.query(`RELEASE SAVEPOINT ${sp}`);
+          throw err;
+        }
+      };
+      // One at a time: savepoints nest, and two in flight would release each other.
+      const out = line.then(run, run);
+      line = out.catch(() => undefined);
+      return out;
+    },
+  };
+  lend.orm = drizzle(guard as never, { schema });
   try {
     return await onHand.run(lend, fn);
   } finally {
     lend.live = false;
+    await line;
+  }
+}
+
+/**
+ * Run inside a transaction on one connection the caller can lend
+ * (onConnection), rolling back on any throw: tx() with the client in hand.
+ * A ROLLBACK that fails leaves the connection's state unknown: it is thrown
+ * away, not given back to the pool.
+ */
+export async function txHolding<T>(fn: (t: Db, c: PoolClient) => Promise<T>): Promise<T> {
+  const p = db();
+  if (!p) throw new Error("no database configured");
+  const c = await p.connect();
+  let broken: Error | undefined;
+  try {
+    await c.query("BEGIN");
+    try {
+      const out = await fn(ormOn(c), c);
+      await c.query("COMMIT");
+      return out;
+    } catch (err) {
+      await c.query("ROLLBACK").catch((e: Error) => {
+        broken = e;
+      });
+      throw err;
+    }
+  } finally {
+    c.release(broken);
   }
 }
 

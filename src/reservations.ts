@@ -31,7 +31,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { windowStartMs, windowName, windowTurnsHint, formatBudget, type Budget } from "../../foldrun-core/src/budget.ts";
-import { databaseEnabled, onConnection, tx, orm, type Db } from "./db.ts";
+import { databaseEnabled, onConnection, tx, txHolding, orm, type Db } from "./db.ts";
 import { reservations } from "./schema.ts";
 import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
@@ -180,7 +180,7 @@ export async function reserveAdmission(
     // What the pot's funding reads through the pool, before this admission
     // holds a connection of its own (FOL-713 B3b-4c).
     const facts = money ? await billing().runAdmissionFacts?.(tenant) : undefined;
-    await tx(async (t) => {
+    await txHolding(async (t, c) => {
       // The account's admissions are serialised here: the second worker
       // waits for the first's hold to be visible before it judges.
       await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
@@ -203,7 +203,7 @@ export async function reserveAdmission(
         // second one from the pool while this one and the account's lock are
         // held (db.ts onConnection; 9 Dec 2026, a burst of one account's
         // starts deadlocked a pool of 2 until its connect timeout).
-        await onConnection(t, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance }));
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance }));
       }
       onPot = pot;
       if (acBudget) {

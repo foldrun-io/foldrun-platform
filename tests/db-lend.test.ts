@@ -20,7 +20,7 @@ function inProcess(pool: number, body: string): { out: string; err: string } {
   const db = JSON.stringify(path.resolve("src/db.ts"));
   const code = `const D = await import(${db}); const { sql } = await import("drizzle-orm");\n${body}\nprocess.exit(0);`;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
-    env: { ...process.env, FOLDRUN_DATABASE_URL: `${u.protocol}//${u.username}@${u.host}${u.pathname}`, FOLDRUN_DATABASE_PASSWORD: u.password, FOLDRUN_DATABASE_POOL: String(pool) },
+    env: { ...process.env, FOLDRUN_DATABASE_URL: `${u.protocol}//${u.username}@${u.host}${u.pathname}${u.search}`, FOLDRUN_DATABASE_PASSWORD: decodeURIComponent(u.password), FOLDRUN_DATABASE_DIRECT_URL: "", FOLDRUN_DATABASE_POOL: String(pool) },
     timeout: 30_000,
     encoding: "utf8",
   });
@@ -34,28 +34,42 @@ test("a read inside a held transaction asks the pool for a second connection and
     const nested = await D.tx(async () => D.orm().execute(sql\`SELECT 1\`).then(() => "ok", (e) => (e.cause ?? e).message)).catch((e) => (e.cause ?? e).message);
     console.log("NESTED", JSON.stringify(nested), Date.now() - t0 >= 4_500 ? "slow" : "fast");
     const t1 = Date.now();
-    const lent = await D.tx(async (t) => D.onConnection(t, async () => {
+    const lent = await D.txHolding(async (t, c) => D.onConnection(c, async () => {
       const [pid] = (await D.orm().execute(sql\`SELECT pg_backend_pid() AS p\`)).rows;
       const [own] = (await t.execute(sql\`SELECT pg_backend_pid() AS p\`)).rows;
-      // A tx() inside is a savepoint of the lent one, not a second connection.
-      const inner = await D.tx(async (u) => (await u.execute(sql\`SELECT 2 AS n\`)).rows[0].n);
-      return pid.p === own.p && inner === 2 ? "same" : "other";
+      return pid.p === own.p ? "same" : "other";
     }));
     console.log("LENT", lent, Date.now() - t1 < 4_500 ? "fast" : "slow");`);
   assert.match(r.out, /NESTED "timeout exceeded when trying to connect" slow/, `the unlent read waits for the pool (stderr: ${r.err})`);
   assert.match(r.out, /LENT same fast/, `the lent read is on the held connection (stderr: ${r.err})`);
 });
 
-test("work that outlives the lend goes back to the pool, never to the handed-back connection", live, () => {
+test("work that outlives the lend goes back to the pool; a handle kept from it sends nothing", live, () => {
   const r = inProcess(2, `
-    let late;
-    await D.tx(async (t) => D.onConnection(t, async () => {
+    let late, kept;
+    await D.txHolding(async (t, c) => D.onConnection(c, async () => {
+      kept = D.orm();
       late = new Promise((res) => setTimeout(() => res(D.orm()), 50));
     }));
     const after = await late;
     console.log("AFTER", after === D.orm() ? "pool" : "lent");
     const [r] = (await after.execute(sql\`SELECT 3 AS n\`)).rows;
-    console.log("READ", r.n);`);
+    console.log("READ", r.n);
+    console.log("KEPT", await kept.execute(sql\`SELECT 4\`).then(() => "sent", (e) => (e.cause ?? e).message.includes("has ended") ? "refused" : e.message));`);
   assert.match(r.out, /AFTER pool/, `stderr: ${r.err}`);
   assert.match(r.out, /READ 3/, `stderr: ${r.err}`);
+  assert.match(r.out, /KEPT refused/, `stderr: ${r.err}`);
+});
+
+test("a lent read that fails and is caught leaves the holder's transaction usable; a tx() inside is refused", live, () => {
+  const r = inProcess(1, `
+    const out = await D.txHolding(async (t, c) => {
+      const caught = await D.onConnection(c, async () => D.orm().execute(sql\`SELECT 1/0\`).then(() => "no error", () => "caught"));
+      const [after] = (await t.execute(sql\`SELECT 5 AS n\`)).rows;
+      const nested = await D.onConnection(c, async () => D.tx(async (u) => u.execute(sql\`SELECT 1\`)).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
+      const [still] = (await t.execute(sql\`SELECT 6 AS n\`)).rows;
+      return [caught, after.n, nested, still.n].join(" ");
+    });
+    console.log("OUT", out);`);
+  assert.match(r.out, /OUT caught 5 refused 6/, `stderr: ${r.err}`);
 });
