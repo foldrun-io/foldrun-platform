@@ -39,9 +39,10 @@ import { ACCOUNT_LABEL } from "./search-k8s.ts";
 import { RUN_LABEL } from "../../foldrun-core/src/run-container.ts";
 import type { RoomLevel } from "../../foldrun-core/src/store.ts";
 import { settingsEnv } from "./settings.ts";
+import { START_ANNOTATION, quantityExact } from "./run-grow.ts";
 
 export interface PodLike {
-  metadata?: { labels?: Record<string, string>; deletionTimestamp?: string };
+  metadata?: { labels?: Record<string, string>; annotations?: Record<string, string>; deletionTimestamp?: string };
   status?: { phase?: string };
   spec?: { containers?: ContainerLike[]; initContainers?: ContainerLike[] };
 }
@@ -67,6 +68,28 @@ export function cpuCores(q: string | undefined): number {
   const m = /^(\d+(?:\.\d+)?)(m)?$/.exec(q.trim());
   if (!m) return NaN;
   return m[2] ? Number(m[1]) / 1000 : Number(m[1]);
+}
+
+/** One container's memory as the account is sold it: its limit, else its
+ *  request. Since run pods may reserve less than their limit and grow
+ *  (run-grow.ts, 9 Dec 2026), every cap here counts this: a pod can grow to
+ *  its limit without passing this gate again. */
+const sold = (c: ContainerLike) => {
+  // Read as admission reads a step's need (memGiB, unrounded, Codex r26); a
+  // form only the API writes back (2147591022182400u) by the grower's parser (Codex r22).
+  const q = c.resources?.limits?.memory ?? c.resources?.requests?.memory;
+  const g = memGiB(q);
+  if (Number.isFinite(g)) return g;
+  const b = quantityExact(q);
+  return Number.isFinite(b) ? b / 2 ** 30 : 0;
+};
+
+/** What a pod holds of its account's pool: its app containers' memory
+ *  limits, as the larger of their sum and its largest init container. */
+export function podSoldGiB(p: PodLike): number {
+  const app = (p.spec?.containers ?? []).reduce((sum, c) => sum + sold(c), 0);
+  const init = Math.max(0, ...(p.spec?.initContainers ?? []).map(sold));
+  return Math.max(app, init);
 }
 
 /** What a pod reserves the way the scheduler counts it: the larger of its
@@ -137,7 +160,10 @@ export function roomTaken(pods: PodLike[], account: string | null, workspace: st
   for (const p of pods) {
     const phase = p.status?.phase;
     if (phase === "Succeeded" || phase === "Failed" || p.metadata?.deletionTimestamp) continue;
-    const gib = podGiB(p);
+    // A run pod that grows (run-grow.ts) counts at its limit everywhere here:
+    // it can reach it without asking this gate again (Codex). Every other
+    // pod counts its reservation, as before.
+    const gib = p.metadata?.annotations?.[START_ANNOTATION] ? podSoldGiB(p) : podGiB(p);
     const disk = (p.spec?.containers ?? []).reduce((sum, c) => sum + diskOf(c), 0);
     t.usedGiB += gib;
     t.usedDiskGiB += disk;
