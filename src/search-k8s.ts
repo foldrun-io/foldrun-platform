@@ -117,6 +117,8 @@ export function searchPodManifest(seg: string, now = new Date(), name = searchNa
     spec: {
       restartPolicy: "Always",
       automountServiceAccountToken: false,
+      // No other tenant's <SVC>_SERVICE_HOST/PORT in this pod's env.
+      enableServiceLinks: false,
       // The same RuntimeClass a run pod and a browser pod ask for. SearXNG
       // fetches model-directed URLs, so it is the run's reach into the
       // world and belongs in the run's sandbox — and the RuntimeClass

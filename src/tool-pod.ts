@@ -66,7 +66,7 @@
 import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
-import { ACCOUNT_LABEL, LAST_USED, platformNamespace, accountSegment, kc, namespace } from "./account-pod.ts";
+import { ACCOUNT_LABEL, LAST_USED, platformNamespace, accountSegment, kc, namespace, runnerRuntime } from "./account-pod.ts";
 import { databaseEnabled, orm, tx } from "./db.ts";
 import { listen } from "./pg-listen.ts";
 
@@ -239,7 +239,7 @@ export function toolPodManifest(kind: ToolKind, seg: string, env: NodeJS.Process
     },
     spec: {
       restartPolicy: "Always",
-      runtimeClassName: env.FOLDRUN_RUNNER_RUNTIME,
+      runtimeClassName: runnerRuntime(env),
       automountServiceAccountToken: false,
       enableServiceLinks: false,
       terminationGracePeriodSeconds: 30,
