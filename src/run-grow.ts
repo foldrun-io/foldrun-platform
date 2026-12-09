@@ -762,7 +762,11 @@ export class RunGrower {
     if (this.now() < this.refusedUntil) return;
     // Every path (readings, the blind ceiling, a queued raise) skips a size
     // this node said it can never hold, or more (Codex r40, r41).
-    if (this.infeasible !== null && target >= this.infeasible) return;
+    if (this.infeasible !== null && target >= this.infeasible) {
+      // Still a raise: a lower queued earlier is out of date (Codex r42).
+      if (this.next !== null && this.next < target) this.next = null;
+      return;
+    }
     if (this.busy) {
       this.next = target;
       return;
@@ -827,7 +831,7 @@ export class RunGrower {
         if (this.stopped || (this.current !== target && this.infeasible !== target)) return;
         if (o.kind === "done") {
           this.current = target;
-          this.infeasible = null;
+          if (this.infeasible === target) this.infeasible = null; // a smaller grant says nothing of a bigger size (Codex r42)
           this.succeeded();
           // Held if either watch told the step so (Codex).
           if (held || this.saidWaiting.startsWith(`${gen}:`)) this.say(`room: this machine had room — ${bytesWords(target)} reserved now`);

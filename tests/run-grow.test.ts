@@ -1222,3 +1222,19 @@ test("review: an Infeasible size granted later is held, and the blind ceiling sk
   assert.deepEqual(r2.patches(), ["6Gi"], "the blind ceiling is not asked again");
   r2.g.stop();
 });
+
+test("review: a smaller grant keeps the Infeasible bound", async () => {
+  const r = rig();
+  await r.g.report(4 * GiB, 0); // 5376Mi
+  await tick();
+  r.print(2, "Infeasible/no capacity", "1Gi");
+  await tick();
+  await r.g.report(2 * GiB, 1_000); // 2816Mi, a smaller raise
+  await tick();
+  r.print(3, "", "2816Mi");
+  await tick();
+  await r.g.report(4 * GiB, 2_000); // the Infeasible size again
+  await tick();
+  assert.deepEqual(r.patches(), ["5376Mi", "2816Mi"]);
+  r.g.stop();
+});
