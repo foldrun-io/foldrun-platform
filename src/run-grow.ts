@@ -295,7 +295,8 @@ export class MemoryPoller {
     let items = null as Item[] | null;
     if (r.status === 0) {
       try {
-        const got = (JSON.parse(r.out) as { items?: unknown } | null)?.items ?? [];
+        // Only an explicit list is an answer, an empty one too (Codex r38).
+        const got = (JSON.parse(r.out) as { items?: unknown } | null)?.items;
         // Not a list of objects: a failed read, never a throw out of the timer (Codex r36).
         items = Array.isArray(got) && got.every((x) => x !== null && typeof x === "object") ? (got as Item[]) : null;
       } catch {
@@ -561,7 +562,9 @@ export class RunGrower {
         spec?: { containers?: { name: string; resources?: { requests?: Record<string, string>; limits?: Record<string, string> }; resizePolicy?: { resourceName: string }[] }[] };
       };
       const c = p.spec?.containers?.find((x) => x.name === "runner");
-      // An answer decides, grow or not; an unreadable one is asked again.
+      // An answer decides, grow or not; an unreadable one (no runner in it:
+      // not a pod at all) is asked again (Codex r38).
+      if (!c) return false;
       this.known = true;
       const startQ = p.metadata?.annotations?.[START_ANNOTATION] ?? "";
       const limQ = c?.resources?.limits?.memory ?? "";

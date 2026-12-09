@@ -1158,3 +1158,18 @@ test("review: malformed runner metrics are no reading, never a throw", () => {
   assert.equal(metricsBytes({ containers: [null] } as never), null);
   assert.equal(metricsBytes({ containers: [{ name: "runner", usage: { memory: 5 } }] } as never), null);
 });
+
+test("review: a pod answer with no runner is asked again; metrics with no items list stay failed", async () => {
+  const g = await resumeGrower("ns", "p", { kc: async () => ({ status: 0, out: "{}" }), watch: () => fakeWatch() as never, say: () => {} });
+  assert.ok(g);
+  assert.equal(g!.grows(), null);
+  g!.stop();
+  const logs: string[] = [];
+  let out = "not json";
+  const p = new MemoryPoller("ns", { read: async () => ({ status: 0, out }), setTimer: () => ({}), clearTimer: () => {}, log: (l) => logs.push(l) });
+  p.add("a", { report: async () => {}, grows: () => true, stop: () => {}, missed: () => {} } as unknown as RunGrower);
+  await p.tick();
+  out = '{"items":null}';
+  await p.tick();
+  assert.deepEqual(logs, ["run.grow_metrics_unreadable"]);
+});
