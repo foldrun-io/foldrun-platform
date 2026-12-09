@@ -50,6 +50,7 @@
 // asking faster returns the same sample), and only while this worker holds a
 // pod that grows: an idle worker asks nothing.
 
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 
 const MiB = 2 ** 20;
@@ -228,7 +229,8 @@ export class MemoryPoller {
     this.read = deps.read;
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((t) => clearTimeout(t as NodeJS.Timeout));
-    this.log = deps.log ?? ((line) => console.error(line));
+    // Ops events, never the text kubectl printed (FOL-121 log guard).
+    this.log = deps.log ?? ((event) => (event === "run.grow_metrics_back" ? opsLog("info", "run.grow_metrics_back") : opsLog("warn", "run.grow_metrics_unreadable")));
   }
 
   add(pod: string, g: RunGrower): () => void {
@@ -276,11 +278,11 @@ export class MemoryPoller {
       }
     }
     if (items === null) {
-      if (!this.failing) this.log(`grow: pod metrics in ${this.ns} could not be read (${r.out.trim().split("\n").pop()?.slice(0, 160)}); asking again with backoff`);
+      if (!this.failing) this.log("run.grow_metrics_unreadable");
       this.failing = true;
       this.pause = Math.min(300_000, this.pause * 2);
     } else {
-      if (this.failing) this.log(`grow: pod metrics in ${this.ns} read again`);
+      if (this.failing) this.log("run.grow_metrics_back");
       this.failing = false;
       this.pause = POLL_MS;
       const listed = new Set<string>();
@@ -701,7 +703,8 @@ export class RunGrower {
     if (r.status !== 0 || !genM) {
       // Refused, or no answer: whether it landed is unknown, so the pod is
       // read again before the next decision (Codex), after a pause.
-      console.warn(`grow: resize of ${this.ns}/${this.pod} to ${q} failed (${r.status}): ${r.out.trim().slice(0, 300)}`);
+      // An ops event: kubectl's own words may carry a pod's content (FOL-121).
+      opsLog("warn", "run.grow_resize_failed", { status: r.status ?? -1 });
       this.failed(`room: this sandbox's reservation could not be moved to ${bytesWords(target)}; it keeps running as it is`, target);
       return;
     }
