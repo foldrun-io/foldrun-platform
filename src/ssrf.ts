@@ -63,9 +63,23 @@ function embeddedV4(ip: string): string | null {
   return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
 }
 
+/** An IP literal without its brackets or zone, an IPv6 one in its one
+ *  canonical (compressed, lower-case) form. The same address has many
+ *  spellings (0064:ff9b::7f00:1, 64:ff9b:0:0:0:0:7f00:1) and a proxy request
+ *  line hands them over as written, so every check reads the canonical one. */
+function bareIp(ip: string): string {
+  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+  if (!net.isIPv6(bare)) return bare;
+  try {
+    return new URL(`http://[${bare}]/`).hostname.slice(1, -1);
+  } catch {
+    return bare.toLowerCase();
+  }
+}
+
 /** True when an IP literal is somewhere the platform must not be sent. */
 export function isPrivateAddress(ip: string): boolean {
-  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+  const bare = bareIp(ip);
   if (net.isIPv4(bare)) return blocked.check(bare, "ipv4");
   if (net.isIPv6(bare)) {
     const v4 = embeddedV4(bare);
@@ -107,7 +121,7 @@ export const guardedLookup: typeof dns.lookup = ((hostname: string, options: dns
  *  these are refused even on an install that allows private egress — at the
  *  proxy they are the platform's own services (fix-secret-binding-3). */
 export function isLoopbackAddress(ip: string): boolean {
-  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
+  const bare = bareIp(ip).toLowerCase();
   const v4 = net.isIPv4(bare) ? bare : net.isIPv6(bare) ? embeddedV4(bare) : null;
   if (v4) return v4.startsWith("127.") || v4 === "0.0.0.0";
   return bare === "::1" || bare === "::";
@@ -118,7 +132,7 @@ export function isLoopbackAddress(ip: string): boolean {
  *  address the machine gains later counts. */
 export function isOwnAddress(ip: string): boolean {
   if (isLoopbackAddress(ip)) return true;
-  const bare = ip.replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
+  const bare = bareIp(ip).toLowerCase();
   const v4 = net.isIPv6(bare) ? embeddedV4(bare) : null;
   for (const list of Object.values(os.networkInterfaces())) {
     for (const a of list ?? []) {
@@ -266,11 +280,14 @@ export function refuseInternalUrl(url: string): string | null {
   } catch {
     return "not a URL";
   }
-  const bare = host.replace(/^\[|\]$/g, "");
+  // A name may end in the root dot (localhost., svc.cluster.local.): the same name.
+  const bare = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (isPrivateAddress(bare)) return `${host} is a private or internal address`;
   if (bare === "localhost" || bare.endsWith(".localhost") || bare.endsWith(".internal") || bare.endsWith(".local")) {
     return `${host} is an internal name`;
   }
+  // An address that is not private (a public IPv6 literal has no dot) is not a name.
+  if (net.isIP(bare)) return null;
   // Cluster DNS: a bare service name, or *.svc / *.cluster.local.
   if (!bare.includes(".") || bare.endsWith(".svc") || bare.includes(".svc.")) return `${host} is an internal name`;
   return null;
