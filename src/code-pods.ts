@@ -45,8 +45,11 @@ export const codePodName = (token: string) => `${CODE_APP}-${codeTokenHash(token
 /** The image a code pod runs: the slim runner (no browsers), else the full one. */
 export const codeImage = (): string => process.env.FOLDRUN_RUNNER_SLIM_IMAGE || process.env.FOLDRUN_RUNNER_IMAGE || "";
 
-/** The RuntimeClass names a code pod may run under: gVisor's. */
-export const GVISOR_CLASSES = new Set(["gvisor", "runsc"]);
+/** The RuntimeClass names a code pod may run under: gVisor's. gvisor-staging
+ *  is staging's (infra prod/karpenter/runtimeclass-gvisor-staging.yaml, 9 Dec
+ *  2026): the same runsc handler, routed to staging's own capped runner pool.
+ *  The worker still checks the class's handler is runsc before serving. */
+export const GVISOR_CLASSES = new Set(["gvisor", "gvisor-staging", "runsc"]);
 
 /** What a pod can be made on: the k8s tier, an image, and gVisor. Null when it can; why not otherwise. */
 export function codePodsUnavailable(env: NodeJS.ProcessEnv = process.env): string | null {
