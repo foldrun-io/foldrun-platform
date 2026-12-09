@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
   FIRST_ANSWER_MS, MemoryPoller, POLL_MS, RunGrower, QUIET_MS, START_ANNOTATION, bytesQuantity, growsFrom, metricsBytes, parseResizeLine,
-  quantityBytes, resizeOutcome, resumeGrower, startRequest, targetBytes, withGrow,
+  quantityBytes, recordEnd, resizeOutcome, resumeGrower, startRequest, targetBytes, withGrow,
 } from "../src/run-grow.ts";
 import { SHIM, runPodManifest } from "../src/run-k8s.ts";
 import { podGiB, podSoldGiB, roomTaken, type PodLike } from "../src/pod-room.ts";
@@ -727,29 +727,40 @@ test("review: a refused resize is not asked again at once, and is said once per 
   g.stop();
 });
 
-test("review: a missed read drops a queued lower but keeps a queued raise", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((r) => (release = r));
-  const calls: string[][] = [];
-  const g = new RunGrower("ns", "p", {
-    kc: async (args) => {
-      calls.push(args);
-      if (args[0] === "get") return { status: 0, out: JSON.stringify(growingPod("4096Mi")) };
-      await gate;
-      return { status: 0, out: "gen<2>gen" };
-    },
-    watch: () => fakeWatch() as never,
-    say: () => {},
-  });
-  await g.report(5 * GiB, 0); // raise to 6Gi in flight
-  await g.report(100 * MiB, 1);
-  await g.report(100 * MiB, 1 + QUIET_MS); // the window ends while the raise is out: lower queued
-  g.missed();
-  release();
-  await tick();
-  await tick();
-  assert.deepEqual(calls.filter((c) => c[0] === "patch").map(patchedMemory), ["6Gi"]);
-  g.stop();
+test("review: a missed read drops a queued lower; without the miss it is sent", async () => {
+  const run = async (second: () => Promise<void>, miss: boolean) => {
+    const calls: string[][] = [];
+    const ws: ReturnType<typeof fakeWatch>[] = [];
+    let gen = 1;
+    const g = new RunGrower("ns", "p", {
+      kc: async (args) => (calls.push(args), args[0] === "get" ? { status: 0, out: JSON.stringify(growingPod("4096Mi")) } : { status: 0, out: `gen<${++gen}>gen` }),
+      watch: () => { const w = fakeWatch(); ws.push(w); return w as never; },
+      say: () => {},
+    });
+    await g.report(5 * GiB, 0); // a raise to 6Gi goes out
+    await tick();
+    await second.call(g);
+    if (miss) g.missed();
+    ws.at(-1)!.stdout.emit("data", Buffer.from("2|#|2|#||#||#|6Gi\n")); // granted: settle sends what is queued
+    await tick();
+    await tick();
+    g.stop();
+    return calls.filter((c) => c[0] === "patch").map(patchedMemory);
+  };
+  // a lower queued at the end of a quiet window, then a miss: dropped
+  let gr: RunGrower;
+  const lower = await run(async function (this: RunGrower) { gr = this; await gr.report(100 * MiB, 1); await gr.report(100 * MiB, 1 + QUIET_MS); }, true);
+  assert.deepEqual(lower, ["6Gi"]);
+  // the same lower and no miss: sent
+  const kept = await run(async function (this: RunGrower) { await this.report(100 * MiB, 1); await this.report(100 * MiB, 1 + QUIET_MS); }, false);
+  assert.deepEqual(kept, ["6Gi", "1Gi"]);
+});
+
+test("review: a condition message with newlines stays in its record", () => {
+  const buf = "4|#|4|#||#|4/Error/runtime said\nno, twice|#|1Gi\nrest";
+  const i = recordEnd(buf);
+  const s = parseResizeLine(buf.slice(0, i).replace(/\n/g, " "))!;
+  assert.deepEqual(resizeOutcome(s, 2 * GiB, 4), { kind: "error", message: "runtime said no, twice" });
 });
 
 test("review: a refused generation is not followed again, so a new target can go out after the pause", async () => {

@@ -395,6 +395,19 @@ export function resizeOutcome(s: ResizeState, wanted: number, gen = 0): ResizeOu
 const SEP = "|#|";
 /** The watch's fields, split by SEP (kubectl's watch printer turns tabs into
  *  spaces, placement-watch.ts). */
+/** Where the first whole watch record in `buf` ends: the newline after its
+ *  fourth separator, so a condition message with newlines in it stays in its
+ *  record (Codex r25); -1 while it is not all there. */
+export function recordEnd(buf: string): number {
+  let at = 0;
+  for (let k = 0; k < 4; k++) {
+    const j = buf.indexOf(SEP, at);
+    if (j < 0) return -1;
+    at = j + SEP.length;
+  }
+  return buf.indexOf("\n", at);
+}
+
 export const RESIZE_FIELDS =
   `jsonpath={.metadata.generation}{"${SEP}"}{.status.observedGeneration}{"${SEP}"}` +
   `{range .status.conditions[?(@.type=="PodResizePending")]}{.observedGeneration}{"/"}{.reason}{"/"}{.message}{end}{"${SEP}"}` +
@@ -789,8 +802,8 @@ export class RunGrower {
         c.stdout?.on("data", (chunk: Buffer) => {
           buf += chunk.toString();
           let i: number;
-          while ((i = buf.indexOf("\n")) >= 0) {
-            const line = buf.slice(0, i);
+          while ((i = recordEnd(buf)) >= 0) {
+            const line = buf.slice(0, i).replace(/\n/g, " ");
             buf = buf.slice(i + 1);
             const s = parseResizeLine(line);
             // Output already in the pipe of a watch that was replaced or stopped is not read (Codex).
