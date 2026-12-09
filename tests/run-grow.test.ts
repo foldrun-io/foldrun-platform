@@ -425,7 +425,7 @@ test("the poller reads only while a pod grows, one list for all, and backs off w
   const reads: string[] = [];
   let answer: { status: number | null; out: string } = { status: 0, out: "" };
   const logs: string[] = [];
-  const p = new MemoryPoller("ns", {
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"),
     read: async (ns) => (reads.push(ns), answer),
     setTimer: (fn, ms) => {
       const t = { fn, ms, live: true };
@@ -464,7 +464,7 @@ test("the poller reads only while a pod grows, one list for all, and backs off w
 
 test("an idle worker reads nothing: the last pod's stop ends the loop", () => {
   const timers: { live: boolean }[] = [];
-  const p = new MemoryPoller("ns", {
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"),
     read: async () => ({ status: 0, out: "{}" }),
     setTimer: () => {
       const t = { live: true };
@@ -483,7 +483,7 @@ test("review: a pod added while a read is out starts no second loop", async () =
   let release!: (v: { status: number; out: string }) => void;
   const timers: { fn: () => void; ms: number }[] = [];
   let reads = 0;
-  const p = new MemoryPoller("ns", {
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"),
     read: () => (reads++, new Promise((r) => (release = r))),
     setTimer: (fn, ms) => (timers.push({ fn, ms }), {}),
     clearTimer: () => {},
@@ -503,7 +503,7 @@ test("review: a pod added while a read is out starts no second loop", async () =
 test("review: the same metrics sample served twice is one reading, and the quiet spell is measured by sample time", async () => {
   const timers: { fn: () => void; ms: number }[] = [];
   let out = "";
-  const p = new MemoryPoller("ns", { read: async () => ({ status: 0, out }), setTimer: (fn, ms) => (timers.push({ fn, ms }), {}), clearTimer: () => {} });
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"), read: async () => ({ status: 0, out }), setTimer: (fn, ms) => (timers.push({ fn, ms }), {}), clearTimer: () => {} });
   const got: [number, number][] = [];
   const missed: number[] = [];
   p.add("a", { report: async (b: number, at: number) => void got.push([b, at]), grows: () => true, stop: () => {}, missed: () => missed.push(1) } as unknown as RunGrower);
@@ -870,7 +870,7 @@ test("review: output from a replaced watch is not read", async () => {
 test("review: an unknown re-attached pod the list leaves out is read again by the poller, and dropped once it does not grow", async () => {
   let state: boolean | null = null;
   let primes = 0;
-  const p = new MemoryPoller("ns", { read: async () => ({ status: 0, out: JSON.stringify({ items: [] }) }), setTimer: () => ({}), clearTimer: () => {} });
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"), read: async () => ({ status: 0, out: JSON.stringify({ items: [] }) }), setTimer: () => ({}), clearTimer: () => {} });
   p.add("a", { report: async () => {}, grows: () => state, prime: async () => (primes++, (state = false)), stop: () => {}, missed: () => {} } as unknown as RunGrower);
   await p.tick();
   assert.equal(primes, 1);
@@ -886,7 +886,7 @@ test("review: metrics read the runner, not the pod's other containers", () => {
 
 test("review: an unknown pod is read again when the metrics list fails too", async () => {
   let primes = 0;
-  const p = new MemoryPoller("ns", { read: async () => ({ status: 1, out: "forbidden" }), setTimer: () => ({}), clearTimer: () => {}, log: () => {} });
+  const p = new MemoryPoller("ns", { now: () => Date.parse("2026-12-09T05:43:00Z"), read: async () => ({ status: 1, out: "forbidden" }), setTimer: () => ({}), clearTimer: () => {}, log: () => {} });
   p.add("a", { report: async () => {}, grows: () => null, prime: async () => (primes++, false), stop: () => {}, missed: () => {} } as unknown as RunGrower);
   await p.tick();
   assert.equal(primes, 1);
@@ -1033,4 +1033,27 @@ test("review: a trace that cannot take a line does not throw out of the grower",
   await tick();
   assert.doesNotThrow(() => ws.at(-1)!.stdout.emit("data", Buffer.from("2|#|2|#|2/Deferred/no room|#||#|1Gi\n")));
   g.stop();
+});
+
+test("review: a read that throws is a failed read, and an old sample is a miss", async () => {
+  const timers: { ms: number }[] = [];
+  const missed: string[] = [];
+  let reads = 0;
+  const p = new MemoryPoller("ns", {
+    now: () => Date.parse("2026-12-09T06:00:00Z"),
+    read: async () => {
+      if (reads++ === 0) throw new Error("spawn failed");
+      return { status: 0, out: JSON.stringify({ items: [{ metadata: { name: "a" }, timestamp: "2026-12-09T05:50:00Z", containers: [{ name: "runner", usage: { memory: "1Gi" } }] }] }) };
+    },
+    setTimer: (_fn, ms) => (timers.push({ ms }), {}),
+    clearTimer: () => {},
+    log: () => {},
+  });
+  const seen: number[] = [];
+  p.add("a", { report: async (b: number) => void seen.push(b), grows: () => true, stop: () => {}, missed: () => missed.push("a") } as unknown as RunGrower);
+  await p.tick();
+  assert.equal(timers.at(-1)!.ms, POLL_MS * 2, "backed off, still polling");
+  await p.tick();
+  assert.deepEqual(seen, [], "a ten-minute-old sample is not a reading");
+  assert.equal(missed.length, 2);
 });

@@ -228,9 +228,11 @@ export class MemoryPoller {
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (t: unknown) => void;
   private readonly log: (line: string) => void;
+  private readonly now: () => number;
 
-  constructor(ns: string, deps: { read: Reader; setTimer?: (fn: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void; log?: (line: string) => void }) {
+  constructor(ns: string, deps: { read: Reader; setTimer?: (fn: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void; log?: (line: string) => void; now?: () => number }) {
     this.ns = ns;
+    this.now = deps.now ?? Date.now;
     this.read = deps.read;
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((t) => clearTimeout(t as NodeJS.Timeout));
@@ -271,6 +273,9 @@ export class MemoryPoller {
     let r: { status: number | null; out: string };
     try {
       r = await this.read(this.ns);
+    } catch {
+      // A read that threw fails like one kubectl refused (Codex r29).
+      r = { status: null, out: "" };
     } finally {
       this.reading = false;
     }
@@ -296,11 +301,13 @@ export class MemoryPoller {
         const g = this.pods.get(name);
         const b = g ? metricsBytes(it) : null;
         if (!g || b === null) continue;
+        const at = Date.parse(it.timestamp ?? "");
+        // A sample older than SAMPLE_GAP_MS says nothing about now: a miss (Codex r29).
+        if (Number.isFinite(at) && this.now() - at > SAMPLE_GAP_MS) continue;
         listed.add(name);
         // The same sample served again (metrics-server's own resolution is
         // coarser than POLL_MS) is no new reading: skipped, neither news nor
         // a miss (Codex).
-        const at = Date.parse(it.timestamp ?? "");
         if (!Number.isFinite(at) || at <= (this.seen.get(name) ?? -Infinity)) continue;
         this.seen.set(name, at);
         void g.report(b, at);
