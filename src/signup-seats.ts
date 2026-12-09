@@ -22,10 +22,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
-import { signupSeats, signupWaitlist } from "./schema.ts";
+import { signupRefill, signupSeats, signupWaitlist } from "./schema.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { isBrand, type Brand } from "./team-brand.ts";
 
@@ -77,6 +77,8 @@ function assertCount(n: unknown, what: string): asserts n is number {
 interface SeatsFile {
   seats: Record<string, number>;
   waitlist: WaitlistEntry[];
+  /** The last month each brand's monthly refill ran (refillSeats): in this file, so the mark and its seats are one write. */
+  refills: Record<string, string>;
 }
 
 const file = () => path.join(dataRoot(), ".signup-seats.json");
@@ -86,14 +88,15 @@ function readFile(): SeatsFile {
   try {
     raw = fs.readFileSync(file(), "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { seats: {}, waitlist: [] };
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { seats: {}, waitlist: [], refills: {} };
     throw err;
   }
   // A file that cannot be read is an error, never "no limit": that would
   // open a full sign-up to everyone.
   const all = JSON.parse(raw) as Partial<SeatsFile>;
   if (!all || typeof all !== "object" || typeof all.seats !== "object" || !Array.isArray(all.waitlist)) throw new Error(`${file()} is not the sign-up seats file`);
-  return { seats: all.seats ?? {}, waitlist: all.waitlist.map((e) => ({ ...e, locale: localeOf(e.locale) })) };
+  const refills = all.refills && typeof all.refills === "object" && !Array.isArray(all.refills) ? all.refills : {};
+  return { seats: all.seats ?? {}, waitlist: all.waitlist.map((e) => ({ ...e, locale: localeOf(e.locale) })), refills };
 }
 
 const writeFile = (all: SeatsFile) => writeFileWhole(file(), JSON.stringify(all));
@@ -228,15 +231,18 @@ export async function setSeats(brand: Brand, n: number | null, by: string): Prom
     });
     return;
   }
-  const d = ormRequired();
-  if (n === null) {
-    await d.delete(signupSeats).where(eq(signupSeats.brand, brand));
-    return;
-  }
-  await d
-    .insert(signupSeats)
-    .values({ brand, seatsLeft: n, updatedBy: by })
-    .onConflictDoUpdate({ target: signupSeats.brand, set: { seatsLeft: n, updatedAt: new Date(), updatedBy: by } });
+  // Under the seats lock, as every raise: a refill that read the count waits for this set, or this waits for it (Codex, FOL-770).
+  await tx(async (d) => {
+    await lockSeats(brand, d);
+    if (n === null) {
+      await d.delete(signupSeats).where(eq(signupSeats.brand, brand));
+      return;
+    }
+    await d
+      .insert(signupSeats)
+      .values({ brand, seatsLeft: n, updatedBy: by })
+      .onConflictDoUpdate({ target: signupSeats.brand, set: { seatsLeft: n, updatedAt: new Date(), updatedBy: by } });
+  });
 }
 
 /** A raise asked only under a limit (`requireLimit`) met a brand with none: nothing was changed. */
@@ -273,6 +279,27 @@ export interface RaiseResult {
 export async function raiseSeats(brand: Brand, add: number, by: string, opts: { waitlistFirst?: boolean; now?: Date; requireLimit?: boolean } = {}): Promise<RaiseResult> {
   assertBrand(brand);
   assertCount(add, "add");
+  return (await raise(brand, add, by, opts))!;
+}
+
+/**
+ * The monthly refill (signup-capacity.ts): once in `month`, raise the seats
+ * left up to `capacity`, the waiting list first. The month's mark, the count
+ * it is computed from and the raise are one write under the seats lock (one
+ * transaction, or one file write under the data lock): a process that dies
+ * part way leaves the month to the next request, and a seat count set
+ * meanwhile is read, never added on top of (Codex, FOL-770). Null: the month
+ * (or a later one) was refilled already; nothing was changed.
+ */
+export async function refillSeats(brand: Brand, capacity: number, month: string, by: string, now = new Date()): Promise<RaiseResult | null> {
+  assertBrand(brand);
+  assertCount(capacity, "capacity");
+  return raise(brand, { month, capacity }, by, { now });
+}
+
+/** raiseSeats, or with `add` a month and capacity, the monthly refill: then null when that month is done. */
+async function raise(brand: Brand, add: number | { month: string; capacity: number }, by: string, opts: { waitlistFirst?: boolean; now?: Date; requireLimit?: boolean }): Promise<RaiseResult | null> {
+  assertBrand(brand);
   const now = opts.now ?? new Date();
   const waitlistFirst = opts.waitlistFirst !== false;
   const cutoff = new Date(now.getTime() - INVITE_HOLD_MS);
@@ -280,6 +307,13 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
     return withDataLock(() => {
       const all = readFile();
       if (opts.requireLimit && own(all.seats, brand) === null) throw new NoSeatLimitError(brand);
+      let n: number;
+      if (typeof add === "number") n = add;
+      else {
+        if (Object.hasOwn(all.refills, brand) && all.refills[brand] >= add.month) return null;
+        all.refills[brand] = add.month;
+        n = Math.max(0, add.capacity - (own(all.seats, brand) ?? 0));
+      }
       const mine = all.waitlist.filter((e) => e.brand === brand);
       let expired = 0;
       for (const e of mine) {
@@ -288,7 +322,7 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
           expired++;
         }
       }
-      let toHand = waitlistFirst ? add + expired : 0;
+      let toHand = waitlistFirst ? n + expired : 0;
       const invited: WaitlistEntry[] = [];
       for (const e of [...mine].sort(byAge)) {
         if (toHand <= 0) break;
@@ -298,7 +332,7 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
         invited.push({ ...e });
         toHand--;
       }
-      const opened = waitlistFirst ? toHand : add + expired;
+      const opened = waitlistFirst ? toHand : n + expired;
       const left = (own(all.seats, brand) ?? 0) + opened;
       all.seats[brand] = left;
       writeFile(all);
@@ -313,13 +347,26 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
       const [lim] = await t.select({ n: signupSeats.seatsLeft }).from(signupSeats).where(eq(signupSeats.brand, brand)).for("update");
       if (!lim) throw new NoSeatLimitError(brand);
     }
+    let n: number;
+    if (typeof add === "number") n = add;
+    else {
+      // The month's mark in this same transaction: rolled back with the raise, and only ever moved forward.
+      const won = await t
+        .insert(signupRefill)
+        .values({ brand, month: add.month })
+        .onConflictDoUpdate({ target: signupRefill.brand, set: { month: add.month, updatedAt: new Date() }, setWhere: lt(signupRefill.month, add.month) })
+        .returning({ m: signupRefill.month });
+      if (!won.length) return null;
+      const [lim] = await t.select({ n: signupSeats.seatsLeft }).from(signupSeats).where(eq(signupSeats.brand, brand)).for("update");
+      n = Math.max(0, add.capacity - (lim ? lim.n : 0));
+    }
     const gone = await t
       .update(signupWaitlist)
       .set({ status: "expired" })
       .where(and(eq(signupWaitlist.brand, brand), eq(signupWaitlist.status, "invited"), sql`${signupWaitlist.invitedAt} <= ${cutoff}`))
       .returning({ id: signupWaitlist.id });
     const expired = gone.length;
-    let toHand = waitlistFirst ? add + expired : 0;
+    let toHand = waitlistFirst ? n + expired : 0;
     const invited: WaitlistEntry[] = [];
     if (toHand > 0) {
       const next = await t
@@ -338,7 +385,7 @@ export async function raiseSeats(brand: Brand, add: number, by: string, opts: { 
       }
       toHand -= invited.length;
     }
-    const opened = waitlistFirst ? toHand : add + expired;
+    const opened = waitlistFirst ? toHand : n + expired;
     const [row] = await t
       .insert(signupSeats)
       .values({ brand, seatsLeft: opened, updatedBy: by })

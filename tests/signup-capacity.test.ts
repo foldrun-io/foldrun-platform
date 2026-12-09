@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
@@ -22,6 +23,7 @@ delete process.env.FOLDRUN_DATABASE_URL;
 
 const ss = await import("../src/signup-seats.ts");
 const sc = await import("../src/signup-capacity.ts");
+const { withDataLock } = await import("../src/data-lock.ts");
 
 const CAP = "FOLDRUN_SIGNUP_MONTHLY_CAPACITY_FOLDRUN";
 const brand = "foldrun" as const;
@@ -33,7 +35,7 @@ async function reset(pg: boolean) {
     await db()!.query("DELETE FROM signup_waitlist; DELETE FROM signup_seats; DELETE FROM signup_refill");
     return;
   }
-  for (const f of [".signup-seats.json", ".signup-refill.json"]) fs.rmSync(path.join(process.env.FOLDRUN_DATA!, f), { force: true });
+  fs.rmSync(path.join(process.env.FOLDRUN_DATA!, ".signup-seats.json"), { force: true });
 }
 
 test("the estimate: place p is offered a seat on the 1st of the ceil(p / capacity)-th month from now, as a range", () => {
@@ -50,6 +52,39 @@ test("the estimate: place p is offered a seat on the 1st of the ceil(p / capacit
   assert.equal(sc.monthOf(new Date("2026-01-31T23:59:59Z")), "2026-01");
 });
 
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Hold the brand's seats lock from outside the code under test (another holder: a raise, a sign-up), until released. */
+async function holdSeatsLock(pg: boolean): Promise<{ release: () => Promise<void>; client?: import("pg").Client }> {
+  if (!pg) {
+    let let_go!: () => void;
+    let got!: () => void;
+    const taken = new Promise<void>((r) => (got = r));
+    const held = withDataLock(() => {
+      got();
+      return new Promise<void>((r) => (let_go = r));
+    });
+    await taken;
+    return { release: async () => (let_go(), await held) };
+  }
+  const { default: pgmod } = await import("pg");
+  const client = new pgmod.Client({ connectionString: url });
+  await client.connect();
+  await client.query("SELECT pg_advisory_lock(hashtext($1))", [`signup-seats:${brand}`]);
+  return { client, release: async () => void (await client.end()) };
+}
+
+/** The backend pid of the first session waiting for an advisory lock (Postgres), waiting until there is one. */
+async function waiterPid(client: import("pg").Client): Promise<number> {
+  for (let i = 0; i < 200; i++) {
+    const r = await client.query("SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1");
+    if (r.rows.length) return r.rows[0].pid as number;
+    await sleep(25);
+  }
+  throw new Error("nobody came to wait for the seats lock");
+}
+
 async function suite(t: TestContext, label: string, pg: boolean) {
   await t.test(`${label}: no capacity set: nothing is refilled and nothing is claimed`, async () => {
     await reset(pg);
@@ -60,7 +95,7 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     if (pg) {
       const { db } = await import("../src/db.ts");
       for (const t of ["signup_refill", "signup_seats", "signup_waitlist"]) assert.equal((await db()!.query(`SELECT count(*)::int AS n FROM ${t}`)).rows[0].n, 0, `${t} stays empty`);
-    } else assert.equal(fs.existsSync(path.join(process.env.FOLDRUN_DATA!, ".signup-refill.json")), false, "no refill record is written");
+    } else assert.equal(fs.existsSync(path.join(process.env.FOLDRUN_DATA!, ".signup-seats.json")), false, "no seats file, so no refill mark, is written");
   });
 
   await t.test(`${label}: a month refills once to the capacity, however many ask at once; a new month refills again, no more than capacity`, async () => {
@@ -121,6 +156,62 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     const again = await sc.refillIfDue(brand, new Date("2026-12-03T00:00:05Z"));
     assert.equal(again!.seatsLeft, 4, "the month was not lost");
   });
+
+  await t.test(`${label}: a seat count set while the refill waits for the lock is not added on top of (Codex FOL-770 #5)`, async () => {
+    await reset(pg);
+    process.env[CAP] = "5";
+    await ss.setSeats(brand, 0, "op");
+    const lock = await holdSeatsLock(pg);
+    const refill = sc.refillIfDue(brand, new Date("2026-12-01T00:00:00Z"));
+    if (lock.client) await waiterPid(lock.client);
+    else await sleep(100);
+    // The operator sets 5 meanwhile (the console's set); either order alone ends at 5.
+    const set = ss.setSeats(brand, 5, "op");
+    await sleep(100);
+    await lock.release();
+    await Promise.all([refill, set]);
+    assert.equal(await ss.seatsLeft(brand), 5, "never the refill's 5 on top of the operator's 5");
+  });
+
+  if (pg) {
+    await t.test(`${label}: a process that dies mid-refill does not use up the month (Codex FOL-770 #3)`, async () => {
+      await reset(pg);
+      process.env[CAP] = "5";
+      await ss.setSeats(brand, 0, "op");
+      const lock = await holdSeatsLock(pg);
+      // Another process starts the month's refill and is killed (a restart, a crash) while it waits for the lock.
+      const code = `const sc = await import(${JSON.stringify(new URL("../src/signup-capacity.ts", import.meta.url).href)}); await sc.refillIfDue("foldrun", new Date("2026-12-01T00:00:00Z"));`;
+      const child = spawn(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, [CAP]: "5" }, stdio: "ignore" });
+      const pid = await waiterPid(lock.client!);
+      child.kill("SIGKILL");
+      await new Promise((r) => child.once("exit", r));
+      for (let i = 0; i < 200 && (await lock.client!.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", [pid])).rows.length; i++) await sleep(25);
+      await lock.release();
+      const again = await sc.refillIfDue(brand, new Date("2026-12-01T00:05:00Z"));
+      assert.equal(again?.seatsLeft, 5, "the next request still refills the month");
+      assert.equal(await ss.seatsLeft(brand), 5);
+    });
+
+    await t.test(`${label}: a late refill that fails never rewinds a later month's (Codex FOL-770 #4)`, async () => {
+      await reset(pg);
+      process.env[CAP] = "5";
+      await ss.setSeats(brand, 0, "op");
+      const lock = await holdSeatsLock(pg);
+      const dec = sc.refillIfDue(brand, new Date("2026-12-31T23:59:59Z"));
+      const pid = await waiterPid(lock.client!);
+      // January's refill is done meanwhile (its month written, its seats given), then December's fails.
+      await lock.client!.query("INSERT INTO signup_refill (brand, month) VALUES ($1, '2027-01') ON CONFLICT (brand) DO UPDATE SET month = '2027-01'", [brand]);
+      await lock.client!.query("UPDATE signup_seats SET seats_left = 5 WHERE brand = $1", [brand]);
+      await lock.client!.query("SELECT pg_terminate_backend($1)", [pid]);
+      await assert.rejects(dec);
+      await lock.release();
+      const { db } = await import("../src/db.ts");
+      assert.deepEqual((await db()!.query("SELECT month FROM signup_refill WHERE brand = $1", [brand])).rows, [{ month: "2027-01" }], "January stays done");
+      for (let i = 0; i < 5; i++) assert.equal(await ss.takeSeat(brand), true);
+      assert.equal(await sc.refillIfDue(brand, new Date("2027-01-20T00:00:00Z")), null, "no second January");
+      assert.equal(await ss.seatsLeft(brand), 0);
+    });
+  }
 
   await t.test(`${label}: two claims for the last seat: exactly one gets it, the other is place 1 on the list (50 rounds)`, async () => {
     await reset(pg);
