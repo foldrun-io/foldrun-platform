@@ -31,6 +31,15 @@
 //
 // Limits are console settings (settings.ts, group limits), read on each call:
 // a change takes effect on the next request, without a deploy.
+//
+// A short line at the run-start door (9 Dec 2026, cloudhost's burst of 16
+// starts at once): a start that finds its account's permits taken waits in
+// a bounded line — at most `admission.run_start_waiting` per account, for at
+// most `admission.wait_seconds` — and goes in, oldest first, as permits come
+// back; only past that is it answered 429 (or 503) with Retry-After. It waits
+// before it touches the database, so a waiting start holds no connection.
+// The line is Valkey's (a sorted set per account, scored by each waiter's
+// deadline); without Valkey a full door refuses at once, as before.
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -100,6 +109,83 @@ redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) * 2)
 return 0
 `;
 
+/** TAKE for a start that may wait in the account's line. KEYS: the account's
+ *  set, the install's set, the account's line (scored by arrival), the line's
+ *  deadlines (scored by deadline), the line's arrival counter. ARGV: now (the
+ *  caller's clock, for the permit sets TAKE shares), ttl (ms), account limit,
+ *  install cap (0 = none), permit id, the wait (ms), the line's length
+ *  (0 = no line), 1 on the caller's first look.
+ *  Answers 0 (taken), 3 or 4 (standing in the line: the account, or the
+ *  install, is what is full) or 1 or 2 as TAKE does (refused: the line is
+ *  full, or the wait is over). One script per look, so a grant and a
+ *  waiter's leaving can never both happen to one waiter.
+ *  - Oldest first, by an arrival count that only grows (Codex r1 #5, r2 #3):
+ *    a waiter goes in only when fewer stand ahead of it than there is room,
+ *    at the account and at the install (r1 #6).
+ *  - The wait is measured on Valkey's clock alone (TIME): its deadline is set
+ *    there on the first look and read there after, so a look that sat in a
+ *    queue is judged when it runs (r2 #2) and no pod's clock skew shortens
+ *    it (r3 #2). A later look that is no longer in the line has waited its
+ *    time: refused, never granted.
+ *  - A look whose answer was lost (the client resends it on reconnect) finds
+ *    its own permit and answers 0 again, never queues behind itself (r1 #3). */
+const TAKE_OR_WAIT = `
+local t = redis.call('TIME')
+local vnow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local now = tonumber(ARGV[1])
+local id = ARGV[5]
+-- A replay of a granted look: its permit still in both sets (another
+-- account's cleanup may have taken it from the install's: then it is gone, r5 #1).
+if redis.call('ZSCORE', KEYS[1], id) and (tonumber(ARGV[4]) <= 0 or redis.call('ZSCORE', KEYS[2], id)) then return 0 end
+redis.call('ZREM', KEYS[1], id)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+local gone = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. vnow)
+for _, m in ipairs(gone) do
+  redis.call('ZREM', KEYS[3], m)
+  redis.call('ZREM', KEYS[4], m)
+end
+local acct = tonumber(ARGV[3])
+local cap = tonumber(ARGV[4])
+local wait = tonumber(ARGV[6])
+local line = tonumber(ARGV[7])
+local first = ARGV[8] == '1'
+local big = 1000000000
+local freeAcct = big
+if acct > 0 then freeAcct = acct - redis.call('ZCARD', KEYS[1]) end
+local freeCap = big
+if cap > 0 then freeCap = cap - redis.call('ZCARD', KEYS[2]) end
+local rank = redis.call('ZRANK', KEYS[3], id)
+if not rank and not first then
+  -- Its wait is over (it left the line at its deadline): what held it, by room alone.
+  if acct <= 0 or (freeAcct > 0 and freeCap <= 0) then return 2 end
+  return 1
+end
+local ahead = rank
+if not ahead then ahead = redis.call('ZCARD', KEYS[3]) end
+local scope = 1
+if ahead < freeAcct and ahead >= freeCap then scope = 2 end
+if ahead < freeAcct and ahead < freeCap then
+  local expiry = now + tonumber(ARGV[2])
+  redis.call('ZREM', KEYS[3], id)
+  redis.call('ZREM', KEYS[4], id)
+  redis.call('ZADD', KEYS[1], expiry, id)
+  redis.call('ZADD', KEYS[2], expiry, id)
+  redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]) * 2)
+  redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) * 2)
+  return 0
+end
+if not rank then
+  if line <= 0 or wait <= 0 or redis.call('ZCARD', KEYS[3]) >= line then return scope end
+  redis.call('ZADD', KEYS[3], redis.call('INCR', KEYS[5]), id)
+  redis.call('ZADD', KEYS[4], vnow + wait, id)
+  redis.call('PEXPIRE', KEYS[3], 60000)
+  redis.call('PEXPIRE', KEYS[4], 60000)
+  redis.call('PEXPIRE', KEYS[5], 60000)
+end
+return scope + 2
+`;
+
 /** The same limits without Valkey: permits held by this process, by expiry. */
 const held = new Map<string, Map<string, number>>();
 const INSTALL = "install";
@@ -128,6 +214,16 @@ const num = (key: string, fallback: number): number => {
 };
 
 const setKey = (tenant: string, door: Door) => `adm:${door}:${tenant}`;
+const lineKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line`;
+const lineSeqKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line:seq`;
+const lineDueKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line:due`;
+
+/** The doors whose full house is a short line before a refusal: a run start
+ *  (a burst of starts is one program's, and each start is short). */
+const LINE_KEY: Partial<Record<Door, string>> = { run_start: "admission.run_start_waiting" };
+
+/** Between two looks at the line: short at first, then less often. */
+const LOOK_MS = [25, 50, 100, 150, 200];
 const installKey = () => `adm:install`;
 
 /**
@@ -148,7 +244,11 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
 
   let verdict: 0 | 1 | 2 | null = null;
   const c = cache();
-  if (c) {
+  const line = LINE_KEY[door] ? Math.max(0, Math.round(num(LINE_KEY[door]!, 0))) : 0;
+  const waitMs = Math.max(0, num("admission.wait_seconds", 0)) * 1000;
+  if (c && line > 0 && waitMs > 0) {
+    verdict = await takeOrWait(c, door, tenant, acctKey, limit, cap, ttlMs, id, line, waitMs);
+  } else if (c) {
     try {
       verdict = Number(await c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id)) as 0 | 1 | 2;
     } catch {
@@ -177,8 +277,105 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
       } catch {
         // The permit lapses at its expiry; a failed release is a short wait.
       }
+      // A waiter in this process looks again now, not at its next look.
+      wake();
     },
   };
+}
+
+/** This process's waiters, woken when one of its permits comes back. */
+const sleepers = new Set<() => void>();
+function wake(): void {
+  for (const w of [...sleepers]) w();
+}
+function nap(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      sleepers.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    sleepers.add(done);
+  });
+}
+
+/** For tests: the line's script, to replay a look as a reconnecting client would. */
+export const TAKE_OR_WAIT_FOR_TESTS = TAKE_OR_WAIT;
+
+class LookTimeout extends Error {}
+/** `p`, or a LookTimeout after `ms`. */
+async function within<T>(ms: number, p: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LookTimeout("no answer from Valkey")), ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Waiters standing in a line now, across this process (the gauge, tests). */
+let standing = 0;
+/** For tests: how many starts are waiting in this process's lines. */
+export function waitingHere(): number {
+  return standing;
+}
+
+/** Take a permit, or wait for one in the account's line until `waitMs` has
+ *  passed. Null: Valkey did not answer (the caller counts locally: a full
+ *  door then refuses at once). Each look is one script call, which grants,
+ *  keeps waiting or ends the wait — exactly one of them. */
+async function takeOrWait(
+  c: NonNullable<ReturnType<typeof cache>>,
+  door: Door,
+  tenant: string,
+  acctKey: string,
+  limit: number,
+  cap: number,
+  ttlMs: number,
+  id: string,
+  line: number,
+  waitMs: number,
+): Promise<0 | 1 | 2 | null> {
+  // The wait is Valkey's (the script's deadline); this one is the caller's
+  // backstop for a Valkey that stops answering or whose clock runs slow.
+  const deadline = Date.now() + waitMs;
+  const lk = lineKey(tenant, door);
+  let waited = false;
+  // Until Valkey says which, what is configured to hold it (Codex r4 #2).
+  let holdBy: 1 | 2 = limit > 0 ? 1 : 2;
+  try {
+    for (let look = 0; ; look++) {
+      let v: number;
+      try {
+        // A look that gets no answer is given up at the deadline (and a
+        // second more), never waited on past it (Codex r1 #4).
+        if (look > 0 && Date.now() > deadline + 1_000) throw new LookTimeout("the line outlived its wait");
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+      } catch (err) {
+        // Out of the line and out of the sets — a grant whose answer never
+        // came back is let go here, not held until its expiry (best effort).
+        // Bounded too: a connection that answers nothing does not hold the request (r2 #1).
+        await within(500, c.multi().zrem(lk, id).zrem(lineDueKey(tenant, door), id).zrem(acctKey, id).zrem(installKey(), id).exec()).catch(() => undefined);
+        // Valkey stopped answering mid-wait: refused as what it was waiting
+        // for (r3 #4); refused before it waited, the caller counts locally
+        // as it always did.
+        if (err instanceof LookTimeout || waited) return holdBy;
+        return null;
+      }
+      if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;
+      holdBy = v === 4 ? 2 : 1;
+      if (!waited) {
+        waited = true;
+        standing += 1;
+      }
+      // Still in the line: look again, sooner after a permit comes back here;
+      // never in a tight loop when Valkey's clock says the wait is not over yet.
+      await nap(Math.max(LOOK_MS[0], Math.min(LOOK_MS[Math.min(look, LOOK_MS.length - 1)], deadline - Date.now())));
+    }
+  } finally {
+    if (waited) standing -= 1;
+  }
 }
 
 /** Run `work` holding a permit for `door`; the permit goes back however it ends. */

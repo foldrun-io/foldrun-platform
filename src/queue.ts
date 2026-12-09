@@ -791,7 +791,14 @@ async function enqueueFailed(tenant: string, workspace: string, runId: string, e
   // No job is not enough: a worker that took the job and finished (or
   // parked) the run has let its row go too. Only a run no worker has
   // touched — still queued, no step begun — is taken back (Codex r10).
-  if (untouched(readRun(tenant, workspace, runId))) {
+  // A record that cannot be read now is left as it is, and named (Codex r13).
+  let record: RunRecord | null;
+  try {
+    record = readRun(tenant, workspace, runId);
+  } catch {
+    throw leftRun(err, runId);
+  }
+  if (untouched(record)) {
     // Not queued: the record is taken back with its money, as a lost input
     // or snapshot does. A queued run with no job was lined up only by a
     // worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
@@ -1563,7 +1570,14 @@ export async function rerunFrom(
   }, source.customer, opts.payer ?? null);
   if (run.inputs?.length) await holdBeforeQueued(tenant, workspace, run.inputs, run.id);
   if (run.snapshot) await pinBeforeQueued(tenant, workspace, run.snapshot.id, run.id);
-  await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  try {
+    await enqueue({ tenant, workspace, runId: run.id }, { first: true });
+  } catch (err) {
+    // As every other start does (FOL-729): a run no worker touched is taken
+    // back; one that cannot be is named on the error (runLeft), so the API
+    // answers with it and a keyed retry does not start a second (Codex r11, r12).
+    await enqueueFailed(tenant, workspace, run.id, err);
+  }
   return run;
 }
 
