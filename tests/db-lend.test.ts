@@ -64,14 +64,16 @@ test("work that outlives the lend goes back to the pool; a handle kept from it s
 test("a lent read that fails and is caught leaves the holder's transaction usable; a tx() inside is refused", live, () => {
   const r = inProcess(1, `
     const out = await D.txHolding(async (t, c) => {
+      const [x] = (await t.execute(sql\`SELECT txid_current() AS x\`)).rows;
       const caught = await D.onConnection(c, async () => D.orm().execute(sql\`SELECT 1/0\`).then(() => "no error", () => "caught"));
       const [after] = (await t.execute(sql\`SELECT 5 AS n\`)).rows;
       const nested = await D.onConnection(c, async () => D.tx(async (u) => u.execute(sql\`SELECT 1\`)).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const hidden = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* x */ -- y\\n COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const two = await D.onConnection(c, async () => D.orm().execute(sql.raw("SELECT 1; COMMIT")).then(() => "ran", () => "refused"));
-      const [still] = (await t.execute(sql\`SELECT 6 AS n\`)).rows;
-      return [caught, after.n, nested, hidden, two, still.n].join(" ");
+      const [still] = (await t.execute(sql\`SELECT 6 AS n, txid_current_if_assigned() AS x\`)).rows;
+      // Still the holder's transaction: "SELECT 1; COMMIT" did not commit it (r3 #1).
+      return [caught, after.n, nested, hidden, two, still.n, String(still.x) === String(x.x) ? "same-tx" : "committed"].join(" ");
     });
     console.log("OUT", out);`);
-  assert.match(r.out, /OUT caught 5 refused refused refused 6/, `stderr: ${r.err}`);
+  assert.match(r.out, /OUT caught 5 refused refused refused 6 same-tx/, `stderr: ${r.err}`);
 });

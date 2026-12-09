@@ -574,13 +574,15 @@ export async function onConnection<T>(c: PoolClient, fn: () => Promise<T>): Prom
         if (!lend.live) throw new Error("this connection was lent for one call that has ended — the statement was not sent");
         const text = typeof q === "string" ? q : String((q as { text?: unknown })?.text ?? "");
         // Its first word after any comments (Codex r2 #5); and always the
-        // extended protocol (values, even none), where the server takes one
-        // statement only — no "SELECT 1; COMMIT" behind the first word.
+        // extended protocol, where the server takes one statement only — no
+        // "SELECT 1; COMMIT" behind the first word.
         if (TX_CONTROL.test(text.replace(LEADING_COMMENTS, ""))) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
         const sp = `foldrun_lend_${++n}`;
         await c.query(`SAVEPOINT ${sp}`);
         try {
-          const one = typeof q === "string" ? { text: q, values: (values as unknown[] | undefined) ?? [] } : { ...(q as object), values: (q as { values?: unknown[] }).values ?? (values as unknown[] | undefined) ?? [] };
+          // queryMode "extended": pg sends a query with no values over the
+          // simple protocol otherwise, which runs "SELECT 1; COMMIT" whole (Codex r3 #1).
+          const one = typeof q === "string" ? { text: q, values: (values as unknown[] | undefined) ?? [], queryMode: "extended" } : { ...(q as object), values: (q as { values?: unknown[] }).values ?? (values as unknown[] | undefined) ?? [], queryMode: "extended" };
           const r = await c.query(one as never);
           await c.query(`RELEASE SAVEPOINT ${sp}`);
           return r;

@@ -130,10 +130,14 @@ test("without Valkey the line is off: a full door refuses at once, as before", {
   await held.release();
 });
 
-// Codex r1 on the line's script (#3-#6), each against Valkey itself.
-const keys = (a: string) => [`adm:run_start:${a}`, "adm:install", `adm:run_start:${a}:line`, `adm:run_start:${a}:line:due`, `adm:run_start:${a}:line:seq`];
-const look = (a: string, id: string, o: { limit?: number; cap?: number; deadline?: number; line?: number } = {}) =>
-  cache()!.eval(TAKE_OR_WAIT_FOR_TESTS, 5, ...keys(a), String(Date.now()), "60000", String(o.limit ?? 1), String(o.cap ?? 0), id, String(o.deadline ?? Date.now() + 3_000), String(o.line ?? 5)).then(Number);
+// Codex r1 on the line's script (#3-#6), each against Valkey itself. Each
+// test has its own install set, never the shared adm:install another test
+// file's permits live in (r3 #7).
+const keys = (a: string, install = `adm:install:t:${a}`) => [`adm:run_start:${a}`, install, `adm:run_start:${a}:line`, `adm:run_start:${a}:line:due`, `adm:run_start:${a}:line:seq`];
+type Look = { limit?: number; cap?: number; wait?: number; line?: number; first?: boolean; now?: number; install?: string };
+const look = (a: string, id: string, o: Look = {}) =>
+  cache()!.eval(TAKE_OR_WAIT_FOR_TESTS, 5, ...keys(a, o.install), String(o.now ?? Date.now()), "60000", String(o.limit ?? 1), String(o.cap ?? 0), id, String(o.wait ?? 3_000), String(o.line ?? 5), o.first === false ? "0" : "1").then(Number);
+const again = (a: string, id: string, o: Look = {}) => look(a, id, { ...o, first: false });
 
 test("a look replayed after its answer was lost is granted again, never queued behind itself", live, async () => {
   const a = who();
@@ -146,45 +150,67 @@ test("a look replayed after its answer was lost is granted again, never queued b
 test("arrival order survives any counter value (r2 #3)", live, async () => {
   const a = who();
   await cache()!.set(keys(a)[4], "998");
-  const deadline = Date.now() + 3_000;
   assert.equal(await look(a, "holder"), 0);
-  assert.equal(await look(a, "first", { deadline }), 3);
-  assert.equal(await look(a, "second", { deadline }), 3);
+  assert.equal(await look(a, "first"), 3);
+  assert.equal(await look(a, "second"), 3);
   await cache()!.zrem(keys(a)[0], "holder");
-  assert.equal(await look(a, "second", { deadline }), 3);
-  assert.equal(await look(a, "first", { deadline }), 0);
+  assert.equal(await again(a, "second"), 3);
+  assert.equal(await again(a, "first"), 0);
   await cache()!.del(...keys(a));
 });
 
-test("a look past its deadline is never granted, even with room", live, async () => {
+test("a waiter whose wait is over is never granted, even with room", live, async () => {
   const a = who();
-  assert.equal(await look(a, "late", { deadline: Date.now() - 2_000 }), 1, "refused, as the account's wait (no install cap here: never a 503)");
+  assert.equal(await look(a, "holder"), 0);
+  assert.equal(await look(a, "late", { wait: 50 }), 3);
+  await cache()!.zrem(keys(a)[0], "holder");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(await again(a, "late"), 1, "refused, as the account's wait (no install cap here: never a 503)");
   assert.equal(await cache()!.zcard(keys(a)[0]), 0);
+  await cache()!.del(...keys(a));
+});
+
+test("the wait is Valkey's: a pod clock seconds behind does not refuse the first start (r3 #2)", live, async () => {
+  const a = who();
+  assert.equal(await look(a, "skewed", { now: Date.now() - 4_000 }), 0, "an empty account takes at once");
+  assert.equal(await look(a, "next", { now: Date.now() - 4_000 }), 3, "and the next one stands in the line, not refused");
+  await cache()!.del(...keys(a));
 });
 
 test("two arrivals in one millisecond keep their order in the line", live, async () => {
   const a = who();
-  const deadline = Date.now() + 3_000;
   assert.equal(await look(a, "holder"), 0);
-  // Same deadline; "zz" first, "aa" second: by member alone "aa" would lead.
-  assert.equal(await look(a, "zz", { deadline }), 3);
-  assert.equal(await look(a, "aa", { deadline }), 3);
+  // "zz" first, "aa" second: by member alone "aa" would lead.
+  assert.equal(await look(a, "zz"), 3);
+  assert.equal(await look(a, "aa"), 3);
   await cache()!.zrem(keys(a)[0], "holder");
-  assert.equal(await look(a, "aa", { deadline }), 3, "the later arrival waits");
-  assert.equal(await look(a, "zz", { deadline }), 0, "the first goes in");
+  assert.equal(await again(a, "aa"), 3, "the later arrival waits");
+  assert.equal(await again(a, "zz"), 0, "the first goes in");
   await cache()!.del(...keys(a));
 });
 
 test("the install's last slot goes to the oldest waiter of the account, not a later one", live, async () => {
   const a = who();
   const other = `other-${a}`;
-  await cache()!.del("adm:install");
+  const install = `adm:install:t:${a}`;
   // Another account holds the install's only slot.
-  assert.equal(await look(other, "o1", { limit: 2, cap: 1 }), 0);
-  assert.equal(await look(a, "A", { limit: 2, cap: 1 }), 4, "standing: the install is full");
-  assert.equal(await look(a, "B", { limit: 2, cap: 1 }), 4);
-  await cache()!.zrem("adm:install", "o1");
-  assert.equal(await look(a, "B", { limit: 2, cap: 1 }), 4, "B is behind A for the one slot");
-  assert.equal(await look(a, "A", { limit: 2, cap: 1 }), 0);
-  await cache()!.del(...keys(a), ...keys(other), "adm:install");
+  assert.equal(await look(other, "o1", { limit: 2, cap: 1, install }), 0);
+  assert.equal(await look(a, "A", { limit: 2, cap: 1, install }), 4, "standing: the install is full");
+  assert.equal(await look(a, "B", { limit: 2, cap: 1, install }), 4);
+  await cache()!.zrem(install, "o1");
+  assert.equal(await again(a, "B", { limit: 2, cap: 1, install }), 4, "B is behind A for the one slot");
+  assert.equal(await again(a, "A", { limit: 2, cap: 1, install }), 0);
+  await cache()!.del(...keys(a), ...keys(other, install));
+});
+
+test("a waiter that times out behind a full install is refused as the install, not its own account (r3 #3)", live, async () => {
+  const a = who();
+  const other = `other-${a}`;
+  const install = `adm:install:t:${a}`;
+  assert.equal(await look(other, "o1", { limit: 2, cap: 1, install }), 0);
+  assert.equal(await look(a, "A", { limit: 2, cap: 1, wait: 50, install }), 4);
+  assert.equal(await look(a, "B", { limit: 2, cap: 1, wait: 3_000, install }), 4);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(await again(a, "A", { limit: 2, cap: 1, install }), 2, "busy_install (503), not busy_account");
+  await cache()!.del(...keys(a), ...keys(other, install));
 });

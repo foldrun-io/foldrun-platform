@@ -111,53 +111,57 @@ return 0
 
 /** TAKE for a start that may wait in the account's line. KEYS: the account's
  *  set, the install's set, the account's line (scored by arrival), the line's
- *  deadlines (scored by deadline), the line's arrival counter. ARGV: now, ttl
- *  (ms), account limit, install cap (0 = none), permit id, the waiter's
- *  deadline (ms), the line's length (0 = no line).
+ *  deadlines (scored by deadline), the line's arrival counter. ARGV: now (the
+ *  caller's clock, for the permit sets TAKE shares), ttl (ms), account limit,
+ *  install cap (0 = none), permit id, the wait (ms), the line's length
+ *  (0 = no line), 1 on the caller's first look.
  *  Answers 0 (taken), 3 or 4 (standing in the line: the account, or the
  *  install, is what is full) or 1 or 2 as TAKE does (refused: the line is
- *  full, or the waiter is past its deadline). One script per look, so a
- *  grant and a waiter's leaving can never both happen to one waiter.
+ *  full, or the wait is over). One script per look, so a grant and a
+ *  waiter's leaving can never both happen to one waiter.
  *  - Oldest first, by an arrival count that only grows (Codex r1 #5, r2 #3):
  *    a waiter goes in only when fewer stand ahead of it than there is room,
  *    at the account and at the install (r1 #6).
- *  - Now is the later of the caller's clock and Valkey's own (TIME), so a
- *    look that sat in a queue is judged when it runs; one past its deadline
- *    is never granted (r1 #4, r2 #2).
+ *  - The wait is measured on Valkey's clock alone (TIME): its deadline is set
+ *    there on the first look and read there after, so a look that sat in a
+ *    queue is judged when it runs (r2 #2) and no pod's clock skew shortens
+ *    it (r3 #2). A later look that is no longer in the line has waited its
+ *    time: refused, never granted.
  *  - A look whose answer was lost (the client resends it on reconnect) finds
  *    its own permit and answers 0 again, never queues behind itself (r1 #3). */
 const TAKE_OR_WAIT = `
 local t = redis.call('TIME')
-local now = math.max(tonumber(ARGV[1]), tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000))
+local vnow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local now = tonumber(ARGV[1])
 local id = ARGV[5]
 if redis.call('ZSCORE', KEYS[1], id) then return 0 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
-local gone = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. now)
+local gone = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. vnow)
 for _, m in ipairs(gone) do
   redis.call('ZREM', KEYS[3], m)
   redis.call('ZREM', KEYS[4], m)
 end
 local acct = tonumber(ARGV[3])
 local cap = tonumber(ARGV[4])
-local deadline = tonumber(ARGV[6])
+local wait = tonumber(ARGV[6])
 local line = tonumber(ARGV[7])
+local first = ARGV[8] == '1'
 local big = 1000000000
 local freeAcct = big
 if acct > 0 then freeAcct = acct - redis.call('ZCARD', KEYS[1]) end
 local freeCap = big
 if cap > 0 then freeCap = cap - redis.call('ZCARD', KEYS[2]) end
 local rank = redis.call('ZRANK', KEYS[3], id)
+if not rank and not first then
+  -- Its wait is over (it left the line at its deadline): what held it, by room alone.
+  if freeAcct > 0 and freeCap <= 0 then return 2 end
+  return 1
+end
 local ahead = rank
 if not ahead then ahead = redis.call('ZCARD', KEYS[3]) end
--- What holds it: the install only when the account has room for it and the install has none.
 local scope = 1
 if ahead < freeAcct and ahead >= freeCap then scope = 2 end
-if deadline < now then
-  redis.call('ZREM', KEYS[3], id)
-  redis.call('ZREM', KEYS[4], id)
-  return scope
-end
 if ahead < freeAcct and ahead < freeCap then
   local expiry = now + tonumber(ARGV[2])
   redis.call('ZREM', KEYS[3], id)
@@ -169,9 +173,9 @@ if ahead < freeAcct and ahead < freeCap then
   return 0
 end
 if not rank then
-  if line <= 0 or redis.call('ZCARD', KEYS[3]) >= line then return scope end
+  if line <= 0 or wait <= 0 or redis.call('ZCARD', KEYS[3]) >= line then return scope end
   redis.call('ZADD', KEYS[3], redis.call('INCR', KEYS[5]), id)
-  redis.call('ZADD', KEYS[4], deadline, id)
+  redis.call('ZADD', KEYS[4], vnow + wait, id)
   redis.call('PEXPIRE', KEYS[3], 60000)
   redis.call('PEXPIRE', KEYS[4], 60000)
   redis.call('PEXPIRE', KEYS[5], 60000)
@@ -330,35 +334,40 @@ async function takeOrWait(
   line: number,
   waitMs: number,
 ): Promise<0 | 1 | 2 | null> {
+  // The wait is Valkey's (the script's deadline); this one is the caller's
+  // backstop for a Valkey that stops answering or whose clock runs slow.
   const deadline = Date.now() + waitMs;
   const lk = lineKey(tenant, door);
   let waited = false;
+  let holdBy: 1 | 2 = 1;
   try {
     for (let look = 0; ; look++) {
       let v: number;
       try {
         // A look that gets no answer is given up at the deadline (and a
         // second more), never waited on past it (Codex r1 #4).
-        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(deadline), String(line))));
+        if (look > 0 && Date.now() > deadline + 1_000) throw new LookTimeout("the line outlived its wait");
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
       } catch (err) {
         // Out of the line and out of the sets — a grant whose answer never
         // came back is let go here, not held until its expiry (best effort).
         // Bounded too: a connection that answers nothing does not hold the request (r2 #1).
         await within(500, c.multi().zrem(lk, id).zrem(lineDueKey(tenant, door), id).zrem(acctKey, id).zrem(installKey(), id).exec()).catch(() => undefined);
-        // Valkey stopped answering mid-wait: the start is refused as a full
-        // door is (the line's state is unknown); refused before it waited,
-        // the caller counts locally as it always did.
-        if (err instanceof LookTimeout || waited) return 1;
+        // Valkey stopped answering mid-wait: refused as what it was waiting
+        // for (r3 #4); refused before it waited, the caller counts locally
+        // as it always did.
+        if (err instanceof LookTimeout || waited) return holdBy;
         return null;
       }
       if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;
+      holdBy = v === 4 ? 2 : 1;
       if (!waited) {
         waited = true;
         standing += 1;
       }
-      // Still in the line: look again, sooner after a permit comes back here.
-      // The last look is at the deadline, where the script ends the wait.
-      await nap(Math.max(0, Math.min(LOOK_MS[Math.min(look, LOOK_MS.length - 1)], deadline - Date.now())));
+      // Still in the line: look again, sooner after a permit comes back here;
+      // never in a tight loop when Valkey's clock says the wait is not over yet.
+      await nap(Math.max(LOOK_MS[0], Math.min(LOOK_MS[Math.min(look, LOOK_MS.length - 1)], deadline - Date.now())));
     }
   } finally {
     if (waited) standing -= 1;
