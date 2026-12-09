@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
   FIRST_ANSWER_MS, MemoryPoller, POLL_MS, RunGrower, QUIET_MS, START_ANNOTATION, bytesQuantity, growsFrom, metricsBytes, parseResizeLine,
-  quantityBytes, recordEnd, resizeOutcome, resumeGrower, startRequest, targetBytes, withGrow,
+  BLIND_MS, quantityBytes, recordEnd, resizeOutcome, resumeGrower, startRequest, targetBytes, withGrow,
 } from "../src/run-grow.ts";
 import { SHIM, runPodManifest } from "../src/run-k8s.ts";
 import { podGiB, podSoldGiB, roomTaken, type PodLike } from "../src/pod-room.ts";
@@ -1072,5 +1072,18 @@ test("review: a pod unread for two minutes reserves its ceiling, said once", asy
   await tick();
   assert.deepEqual(r.patches(), ["6Gi"]);
   assert.equal(r.said.filter((l) => /cannot be read/.test(l)).length, 1);
+  r.g.stop();
+});
+
+test("review: the ceiling is reserved on its own deadline, and asked again after a failed patch", async () => {
+  const r = rig();
+  await r.g.prime();
+  r.g.missed();
+  const deadline = r.timers.find((t) => t.ms === BLIND_MS)!;
+  assert.ok(deadline, "a deadline of its own");
+  r.clock.t += BLIND_MS;
+  deadline.fn(); // no poll came
+  await tick();
+  assert.deepEqual(r.patches(), ["6Gi"]);
   r.g.stop();
 });

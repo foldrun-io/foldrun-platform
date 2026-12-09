@@ -304,8 +304,9 @@ export class MemoryPoller {
         const b = g ? metricsBytes(it) : null;
         if (!g || b === null) continue;
         const at = Date.parse(it.timestamp ?? "");
-        // A sample older than SAMPLE_GAP_MS says nothing about now: a miss (Codex r29).
-        if (Number.isFinite(at) && this.now() - at > SAMPLE_GAP_MS) continue;
+        // A sample with no time, or older than SAMPLE_GAP_MS, says nothing
+        // about now: a miss (Codex r29, r31).
+        if (!Number.isFinite(at) || this.now() - at > SAMPLE_GAP_MS) continue;
         listed.add(name);
         // The same sample served again (metrics-server's own resolution is
         // coarser than POLL_MS) is no new reading: skipped, neither news nor
@@ -619,6 +620,8 @@ export class RunGrower {
     if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= (this.asking ?? this.current)) return;
     this.blindSince = null;
     this.blind = false;
+    if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
+    this.blindTimer = null;
     this.decide(bytes, this.latestAt);
   }
 
@@ -672,12 +675,27 @@ export class RunGrower {
     // Unread for BLIND_MS: the sandbox reserves its ceiling, said once, until
     // readings come back (Codex r30: one node's metrics lost must not leave
     // a busy run at its start).
-    this.blindSince ??= this.now();
-    if (this.known && this.current !== null && !this.blind && this.now() - this.blindSince >= BLIND_MS && (this.asking ?? this.current) < this.ceiling) {
-      this.blind = true;
-      this.say(`room: this sandbox's use cannot be read; it reserves its ceiling of ${bytesWords(this.ceiling)} until it can`);
-      this.ask(this.ceiling);
+    if (this.blindSince === null) {
+      this.blindSince = this.now();
+      // Its own deadline, not the next poll's (Codex r31): a poller backing
+      // off for minutes still reserves the ceiling on time.
+      this.blindTimer = this.setTimer(() => {
+        this.blindTimer = null;
+        this.checkBlind();
+      }, BLIND_MS);
     }
+    this.checkBlind();
+  }
+
+  private blindTimer: unknown = null;
+  private checkBlind(): void {
+    if (this.stopped || this.blindSince === null || this.now() - this.blindSince < BLIND_MS) return;
+    if (!this.known || this.current === null || (this.asking ?? this.current) >= this.ceiling) return;
+    // Said once; asked again on every miss until it holds (ask() keeps the
+    // refusal pause), so a failed patch is retried (Codex r31).
+    if (!this.blind) this.say(`room: this sandbox's use cannot be read; it reserves its ceiling of ${bytesWords(this.ceiling)} until it can`);
+    this.blind = true;
+    this.ask(this.ceiling);
   }
 
   /** A resize refused or unanswered: the next is not asked before this
@@ -907,6 +925,8 @@ export class RunGrower {
     this.stopped = true;
     this.cancelLower();
     this.endWatch();
+    if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
+    this.blindTimer = null;
   }
 }
 
