@@ -1156,17 +1156,46 @@ export function copyOutOfPod(
   });
 }
 
-/** kubectl cp's symlink rule: a link resolving outside the copy-back folder is not kept. */
-/** Removes links that point outside `root`; returns how many (FOL-668: a pinned step that made one changed its tree). */
+/**
+ * Where `rel` leads from the real directory `from`, following every link on the
+ * way one name at a time: a `..` after a link goes up from where that link
+ * really is, not from where its text sits (`sub/q -> ..` then `sub/q/..` is
+ * the folder ABOVE the root, though written inside it). Null for a loop.
+ */
+function resolveReal(from: string, rel: string, hops: { n: number }): string | null {
+  let cur = path.isAbsolute(rel) ? path.parse(rel).root : from;
+  for (const part of rel.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, part);
+    let target: string;
+    try {
+      target = fs.readlinkSync(next);
+    } catch {
+      cur = next; // not a link, or not there yet: a plain name
+      continue;
+    }
+    if (++hops.n > 40) return null;
+    const there = resolveReal(cur, target, hops);
+    if (there === null) return null;
+    cur = there;
+  }
+  return cur;
+}
+
+/** Removes links that lead outside `root` — by where they really lead, not by their text — and loops; returns how many (FOL-668: a pinned step that made one changed its tree). kubectl cp's rule, kept. */
 function dropEscapingLinks(root: string): number {
-  const base = path.resolve(root);
+  const base = fs.realpathSync(root);
   let dropped = 0;
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
-        const target = path.resolve(dir, fs.readlinkSync(abs));
-        if (target !== base && !target.startsWith(base + path.sep)) {
+        const target = resolveReal(dir, fs.readlinkSync(abs), { n: 0 });
+        if (target === null || (target !== base && !target.startsWith(base + path.sep))) {
           fs.rmSync(abs, { force: true });
           dropped++;
         }
