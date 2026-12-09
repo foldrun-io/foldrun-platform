@@ -134,6 +134,8 @@ export function targetBytes(usage: number, floor: number, ceiling: number): numb
 /** The most two distinct samples may be apart and still count as one
  *  unbroken quiet spell (metrics-server samples every 15-30 s). */
 export const SAMPLE_GAP_MS = 90_000;
+/** How long a growing pod may go unread before it reserves its ceiling. */
+export const BLIND_MS = 120_000;
 /** How often the run namespace's pod metrics are read while a pod grows. */
 export const POLL_MS = 15_000;
 
@@ -490,6 +492,8 @@ export class RunGrower {
   private readonly now: () => number;
   private latestAt = 0;
   private latestRaiseOnly = false;
+  private blindSince: number | null = null;
+  private blind = false;
   private lastAt: number | null = null;
   private lowMax = 0;
   private watching: ChildProcess | null = null;
@@ -613,6 +617,8 @@ export class RunGrower {
     if (!ok || bytes === null || this.stopped || this.current === null) return;
     // A reading from before a miss may still raise, never start a quiet spell (Codex).
     if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= (this.asking ?? this.current)) return;
+    this.blindSince = null;
+    this.blind = false;
     this.decide(bytes, this.latestAt);
   }
 
@@ -663,6 +669,15 @@ export class RunGrower {
     this.cancelLower();
     if (this.latest !== null) this.latestRaiseOnly = true;
     if (this.next !== null && this.next < (this.asking ?? this.current ?? 0)) this.next = null;
+    // Unread for BLIND_MS: the sandbox reserves its ceiling, said once, until
+    // readings come back (Codex r30: one node's metrics lost must not leave
+    // a busy run at its start).
+    this.blindSince ??= this.now();
+    if (this.known && this.current !== null && !this.blind && this.now() - this.blindSince >= BLIND_MS && (this.asking ?? this.current) < this.ceiling) {
+      this.blind = true;
+      this.say(`room: this sandbox's use cannot be read; it reserves its ceiling of ${bytesWords(this.ceiling)} until it can`);
+      this.ask(this.ceiling);
+    }
   }
 
   /** A resize refused or unanswered: the next is not asked before this

@@ -1057,3 +1057,20 @@ test("review: a read that throws is a failed read, and an old sample is a miss",
   assert.deepEqual(seen, [], "a ten-minute-old sample is not a reading");
   assert.equal(missed.length, 2);
 });
+
+test("review: a pod unread for two minutes reserves its ceiling, said once", async () => {
+  const r = rig();
+  await r.g.prime();
+  r.g.missed();
+  r.clock.t += 60_000;
+  r.g.missed();
+  assert.deepEqual(r.patches(), []);
+  r.clock.t += 60_000;
+  r.g.missed();
+  await tick();
+  r.g.missed();
+  await tick();
+  assert.deepEqual(r.patches(), ["6Gi"]);
+  assert.equal(r.said.filter((l) => /cannot be read/.test(l)).length, 1);
+  r.g.stop();
+});
