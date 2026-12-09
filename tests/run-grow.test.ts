@@ -1185,3 +1185,15 @@ test("review: after an Infeasible raise, a smaller raise that may fit is asked a
   assert.deepEqual(r.patches(), ["5376Mi", "2816Mi"]);
   r.g.stop();
 });
+
+test("review: after an Infeasible raise the same reading asks nothing again", async () => {
+  const r = rig();
+  await r.g.report(4 * GiB, 0);
+  await tick();
+  r.print(2, "Infeasible/Node didn't have enough capacity", "1Gi");
+  await tick();
+  await r.g.report(4 * GiB, 15_000);
+  await tick();
+  assert.deepEqual(r.patches(), ["5376Mi"]);
+  r.g.stop();
+});

@@ -511,6 +511,8 @@ export class RunGrower {
   private latestRaiseOnly = false;
   private blindSince: number | null = null;
   private lastMissAt: number | null = null;
+  /** A raise this node said it can never hold: what is at or above it is not asked. */
+  private infeasible: number | null = null;
   private blind = false;
   private lastAt: number | null = null;
   private lowMax = 0;
@@ -663,7 +665,7 @@ export class RunGrower {
     const submitted = this.asking ?? this.current!;
     if (target > submitted) {
       this.cancelLower();
-      this.ask(target);
+      if (this.infeasible === null || target < this.infeasible) this.ask(target);
       return;
     }
     // A queued lower stays while readings still support it (Codex); anything
@@ -904,7 +906,10 @@ export class RunGrower {
               // Infeasible: what the pod holds is what it was allocated, so a
               // smaller raise that fits is asked at once, not after a quiet spell (Codex r39).
               const alloc = quantityBytes(s.allocated);
-              if (o.reason === "Infeasible" && Number.isFinite(alloc) && this.current === target) this.current = alloc;
+              if (o.reason === "Infeasible" && Number.isFinite(alloc) && this.current === target) {
+                this.current = alloc;
+                this.infeasible = target; // not asked again, nor anything above it (Codex r40)
+              }
               const why = `${o.reason}${o.message ? `: ${o.message.slice(0, 200)}` : ""}`;
               // Said once per resize: a reopened watch stays quiet, a new ask is told (Codex).
               const key = `${gen}:${why}`;
