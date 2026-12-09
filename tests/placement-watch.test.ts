@@ -33,6 +33,7 @@ case "$1" in
   apply) cat > /dev/null; echo "pod/x created" ;;
   delete) exit 0 ;;
   wait) i=0; while [ ! -f "${dir}/release" ] && [ $i -lt 80 ]; do sleep 0.05; i=$((i+1)); done
+        [ -f "${dir}/release" ] || touch "${dir}/timedout"
         echo "error: timed out waiting for the condition" >&2; exit 1 ;;
   get) case "$*" in
     *events*--watch*) cat "${dir}/events"; exec sleep 30 ;;
@@ -77,7 +78,8 @@ test("a fresh sandbox that cannot be placed says so at once, not when the 180 s 
         waiting: () => {},
         mayDefer: () => false,
         placing: (kind) => {
-          said.push({ kind, whileWaiting: !waitReturned && !fs.existsSync(path.join(s.dir, "release")) });
+          // Said while the stub's readiness wait still blocks: it has neither been released nor timed out.
+          said.push({ kind, whileWaiting: !waitReturned && !fs.existsSync(path.join(s.dir, "release")) && !fs.existsSync(path.join(s.dir, "timedout")) });
           s.release();
         },
       },
@@ -85,6 +87,7 @@ test("a fresh sandbox that cannot be placed says so at once, not when the 180 s 
     waitReturned = true;
     assert.equal(out.status, "failed", "the stub pod never becomes Ready");
     assert.deepEqual(said[0], { kind: "placement", whileWaiting: true }, `said during the readiness wait, not after it: ${JSON.stringify(said)}`);
+    assert.ok(!fs.existsSync(path.join(s.dir, "timedout")), "the readiness wait was ended by the word, not by its own timeout");
     assert.match(s.calls(), /get pod \S+ -n \S+ --watch/, "a watch, not a poll");
   } finally {
     s.done();
