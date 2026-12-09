@@ -23,22 +23,30 @@
 //    newest of Karpenter's events decides; one of an earlier pod with the same
 //    name (another uid) is not this pod's.
 //
-// A watch the API server ends (its request timeout) is opened again; one that
-// ends at once (a refusal: an install whose role may not watch events) is
-// not, and the pod's own word stands. Where no Karpenter runs there are no
-// such events, and the word is the pod's alone.
+// A watch that ends for any other reason than a refusal (the API server's
+// request timeout, a reset connection, a 503) is opened again, after a pause
+// that doubles from 1 s to 30 s while it keeps failing — never on a timer
+// while it is open. A refusal (an install whose role may not watch events,
+// a pod already gone) is not asked again, and the pod's own word stands.
+// Where no Karpenter runs there are no such events, and the word is the
+// pod's alone.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import type { PlacementKind } from "../../foldrun-core/src/store.ts";
 
 const kubectl = () => process.env.FOLDRUN_KUBECTL ?? "kubectl";
 
-/** A watch that lived at least this long before it ended was ended by the
- *  server, not refused: it is opened again. */
-const LIVED_MS = 5_000;
+/** The pause before a watch that failed is opened again: doubling from the
+ *  first to the most, back to the first once one has stayed open a while. */
+const PAUSE_FIRST_MS = 1_000;
+const PAUSE_MOST_MS = 30_000;
+/** kubectl's words for an answer that asking again will not change. */
+const REFUSED = /forbidden|unauthorized|NotFound|not found|unknown (flag|command)/i;
 
 const POD_FIELDS = `jsonpath={.metadata.uid}{"\\t"}{.status.phase}{"\\t"}{range .status.conditions[?(@.type=="PodScheduled")]}{.status}{"/"}{.reason}{end}{"\\n"}`;
-const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"\\t"}{.reason}{"\\t"}{.lastTimestamp}{"\\t"}{.eventTime}{"\\t"}{.message}{"\\n"}`;
+// Every time an event carries, as run-k8s.ts karpenterSays reads them: a
+// repeated event moves lastTimestamp or series.lastObservedTime, never eventTime.
+const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"\\t"}{.reason}{"\\t"}{.lastTimestamp}{"\\t"}{.eventTime}{"\\t"}{.series.lastObservedTime}{"\\t"}{.message}{"\\n"}`;
 
 const LIMIT = /exceed limits for nodepool|node limits have been exhausted/i;
 
@@ -61,6 +69,7 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
   let karpenter: { kind: PlacementKind; at: number } | null = null;
   let said: PlacementKind | null = null;
   const children = new Set<ChildProcess>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
   let eventsOpen = false;
   let settle: () => void = () => {};
   const settled = new Promise<void>((r) => (settle = r));
@@ -87,10 +96,12 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
     stopped = true;
     for (const c of children) c.kill("SIGKILL");
     children.clear();
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
     settle();
   };
 
-  const open = (args: string[], line: (fields: string[]) => void) => {
+  const open = (args: string[], line: (fields: string[]) => void, pause = PAUSE_FIRST_MS) => {
     if (stopped) return;
     const started = Date.now();
     const child = spawn(kubectl(), args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -107,10 +118,16 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
       // A line with no end in sight is not one of ours (a message with a newline in it).
       if (rest.length > 64 * 1024) rest = "";
     });
-    child.stderr!.resume();
+    let err = "";
+    child.stderr!.on("data", (c: Buffer) => (err = (err + c.toString()).slice(-2000)));
     const ended = () => {
       if (!children.delete(child) || stopped) return;
-      if (Date.now() - started >= LIVED_MS) open(args, line);
+      if (REFUSED.test(err)) return;
+      // Open a while: the server ended it, start again at the first pause.
+      const next = Date.now() - started >= PAUSE_MOST_MS ? PAUSE_FIRST_MS : pause;
+      const t = setTimeout(() => open(args, line, Math.min(next * 2, PAUSE_MOST_MS)), next);
+      t.unref?.();
+      timers.add(t);
     };
     child.on("error", ended);
     child.on("close", ended);
@@ -137,14 +154,14 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
   };
 
   const onEvent = (f: string[]) => {
-    if (f.length < 5) return;
-    const [id, reason, last, eventTime] = f;
-    const message = f.slice(4).join("\t");
+    if (f.length < 6) return;
+    const [id, reason, last, eventTime, series] = f;
+    const message = f.slice(5).join("\t");
     if (uid && id && id !== uid) return;
     const nominated = reason === "Nominated" && message.startsWith("Pod should schedule on");
     const failed = reason === "FailedScheduling" && message.startsWith("Failed to schedule pod");
     if (!nominated && !failed) return;
-    const at = Math.max(...[last, eventTime].map((t) => (t ? Date.parse(t) : NaN)).filter(Number.isFinite), 0);
+    const at = Math.max(...[series, last, eventTime].map((t) => (t ? Date.parse(t) : NaN)).filter(Number.isFinite), 0);
     if (karpenter && at < karpenter.at) return;
     karpenter = { kind: nominated ? "machine" : LIMIT.test(message) ? "capacity" : "placement", at };
     tell();
