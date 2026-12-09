@@ -20,16 +20,19 @@ import { isPrivate } from "./billing-boundary-lists.ts";
 const SRC = path.join(import.meta.dirname, "..", "src");
 
 /** A call, not a method of something else (`hop_.fetch(`), nor a longer
- *  name (`fetchPublic(`). */
-const RAW = /(^|[^.\w$])(fetch|undiciFetch)\(|\bhttps?\.(request|get)\(/g;
+ *  name (`fetchPublic(`). Raw sockets count too (net/tls/http2 connect, a
+ *  WebSocket): a tenant's host:port that skips fetch still has to meet the
+ *  guard (C-3 audit, 9 Dec). */
+const RAW = /(^|[^.\w$])(fetch|undiciFetch)\(|\bhttps?\.(request|get)\(|\b(net|tls)\.connect\(|\bhttp2\.connect\(|new WebSocket\(/g;
 
 const ALLOWED: Record<string, { count: number; why: string }> = {
   "code-jobs.ts": { count: 1, why: "postCodeCall: the one call to a code job's own pod, at the address the worker's kubectl wait gave it (FOL-303), never a tenant's URL" },
-  "browse-service.mjs": { count: 1, why: "the browse relay (C4): plain HTTP to the egress proxy only, FOLDRUN_BROWSE_EGRESS from the pod spec; the tenant's URL is the proxy's request line, which the forward door holds to the lease" },
-  "ssrf.ts": { count: 6, why: "the guard itself: one hop on its public-only (or client-certificate) dispatcher, plain fetch only when FOLDRUN_EGRESS_ALLOW_PRIVATE=1 (or, counted for a traffic receipt, undici's fetch on a plain agent, under that same setting) — or, for a request carrying a site-bound secret, on the bound dispatcher that refuses this machine (fix-secret-binding-3) — and upgradePublic — a WebSocket handshake on the same lookup guard" },
+  "browse-service.mjs": { count: 2, why: "the browse relay (C4): plain HTTP, and the CONNECT tunnel's socket, to the egress proxy only, FOLDRUN_BROWSE_EGRESS from the pod spec; the tenant's URL is the proxy's request line, which the forward door holds to the lease" },
+  "vendor-egress.ts": { count: 1, why: "the vendor door's default connect: net.connect to an address the same file resolved and checked with isPrivateAddress (every answer) — never to a name; the vendor host itself is on the vendor's list" },
+  "ssrf.ts": { count: 9, why: "the guard itself: one hop on its public-only (or client-certificate) dispatcher, plain fetch only when FOLDRUN_EGRESS_ALLOW_PRIVATE=1 (or, counted for a traffic receipt, undici's fetch on a plain agent, under that same setting) — or, for a request carrying a site-bound secret, on the bound dispatcher that refuses this machine (fix-secret-binding-3) — and upgradePublic — a WebSocket handshake on the same lookup guard; the raw sockets (connectPublic's net.connect, http2Public's tls.connect and http2.connect) take the same lookup guard and IP-literal check" },
   "gallery.ts": { count: 26, why: "the gallery's web tools, as text: scripts written into a workspace and run inside a step's sandbox (the 23rd is browse-remote.mjs's call to its own door on the egress proxy); the 24th is the docs tool's call to Context7, also in the sandbox; the 25th is prose in the cloudhost-deploy skill (`fetch(request, env, ctx)` handlers); the 26th is browse.mjs's live session reading its own Chrome's tab list (/json/list on 127.0.0.1, the DevTools address it wrote into live.json itself)" },
   "search-door.ts": { count: 1, why: "the account's own search pod, an in-cluster address the door computes from the lease's tenant (search-k8s.ts searchUrl) — nothing of the caller's names it; no redirect is followed" },
-  "egress-proxy.ts": { count: 1, why: "the /browse door (FOL-128 phase 2): to the step's own browse pod, whose host is a function of the lease (browse-door.ts browseTarget), never of the request" },
+  "egress-proxy.ts": { count: 2, why: "the /browse door (FOL-128 phase 2): to the step's own browse pod, whose host is a function of the lease (browse-door.ts browseTarget), never of the request; and the CONNECT tunnel's net.connect, behind an IP-literal check and guardedLookup unless the install allows private egress (tests/ssrf-matrix.test.ts holds every spelling to it)" },
   "status.ts": { count: 2, why: "FOLDRUN_STATUS_WEB_URL and FOLDRUN_PUBLIC_URL, operator env" },
   "stripe-api.ts": { count: 1, why: "Stripe, a fixed host (api.stripe.com)" },
   "codex-logins.ts": { count: 1, why: "the operator's Codex logins (FOL-549, hosted only): fixed hosts (auth.openai.com's token refresh, chatgpt.com's models list), redirects refused — the default of the test seam CodexDeps.fetch" },
@@ -81,5 +84,6 @@ test("the scan sees a call and ignores a method or a longer name", () => {
   assert.equal(count("const r = await fetch(url)"), 1);
   assert.equal(count("return (await undiciFetch(url, init))"), 1);
   assert.equal(count("http.get(u)"), 1);
+  assert.equal(count("net.connect(p, h); tls.connect(o); http2.connect(u); new WebSocket(u)"), 4);
   assert.equal(count("hop_.fetch(u); await fetchPublic(u); platform.fetchUntrusted(u)"), 0);
 });
