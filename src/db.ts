@@ -42,6 +42,7 @@
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Client, Pool, type ClientConfig } from "pg";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import * as schema from "./schema.ts";
@@ -522,8 +523,41 @@ export function guardPool(p: Pool): void {
 export function orm(): NodePgDatabase<typeof schema> | null {
   const p = db();
   if (!p) return null;
+  // A caller holding a connection lent it to what it awaits (onConnection):
+  // the ORM is that connection while the lend lasts.
+  const lent = onHand.getStore();
+  if (lent?.live) return lent.t as NodePgDatabase<typeof schema>;
   if (!ormInstance) ormInstance = drizzle(p, { schema });
   return ormInstance;
+}
+
+/** A connection lent to what one caller awaits (onConnection); `live` goes
+ *  false when the lend ends, so work it started that outlives it (a timer, a
+ *  promise nobody awaited) goes back to the pool, never to a connection that
+ *  has been handed back and may be someone else's by then. */
+const onHand = new AsyncLocalStorage<{ t: Db; live: boolean }>();
+
+/**
+ * Run `fn` with every orm()/ormRequired() read and write on `t`, the
+ * connection (a transaction) the caller already holds — one caller, one
+ * connection. For code that holds a transaction and a lock while it calls
+ * helpers that read through the pool (reserveAdmission's wallet gate,
+ * foldrun-admin's assertFunds): each of those reads asked the pool for a
+ * second connection while the first was held, so with a pool of P per
+ * process, P starts of one account at once deadlocked until the pool's
+ * connect timeout — P-1 held a connection waiting for the account's lock,
+ * the holder waited for a connection (9 Dec 2026, cloudhost's burst: 16 run
+ * starts, 12 answered 500 after 5 s). A `tx()` inside is a savepoint of `t`.
+ * db() — the raw pool — is not lent: a caller of it inside still takes its
+ * own connection.
+ */
+export async function onConnection<T>(t: Db, fn: () => Promise<T>): Promise<T> {
+  const lend = { t, live: true };
+  try {
+    return await onHand.run(lend, fn);
+  } finally {
+    lend.live = false;
+  }
 }
 
 /** The ORM over one client the caller holds (its transaction, its locks): the same statements, on that connection. */

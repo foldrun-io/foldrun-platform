@@ -22,6 +22,7 @@
 // operator charges nothing. A billing state that cannot be read is said as
 // that — a 503 to try again — never as "no subscription" and never as room.
 
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { billing, type Entitlement } from "./billing.ts";
 
 export type { Entitlement };
@@ -38,13 +39,21 @@ export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not
 export class BillingRefusal extends Error {
   status: number;
   code: string;
-  constructor(message: string, status: number, code: string) {
+  /** Seconds to wait before asking again, for a refusal that is true only
+   *  now (billing_unreadable): the API sends it as Retry-After. */
+  retryAfter?: number;
+  constructor(message: string, status: number, code: string, retryAfter?: number) {
     super(message);
     this.name = "BillingRefusal";
     this.status = status;
     this.code = code;
+    if (retryAfter !== undefined) this.retryAfter = retryAfter;
   }
 }
+
+/** What a billing_unreadable refusal tells the caller to wait (s): a read
+ *  that failed under load (9 Dec 2026, a pool timeout) is worth a retry soon. */
+export const BILLING_UNREADABLE_RETRY_AFTER = 3;
 
 /** The account's standing now. A build without billing, or with billing off,
  *  is exempt; a throw from the billing module reads as unreadable. */
@@ -60,7 +69,10 @@ export async function entitlementOf(tenant: string, opts: { fresh?: boolean; doo
   if (!b.enabled() || !b.entitlement) return { kind: "exempt", reason: "self-hosted" };
   try {
     return await b.entitlement(tenant, opts);
-  } catch {
+  } catch (err) {
+    // Said to the caller as "could not be read, try again"; why, for the
+    // operator (9 Dec 2026: a pool's connect timeout, logged nowhere).
+    opsError("billing.entitlement_unreadable", err, { tenant });
     return { kind: "unreadable" };
   }
 }
@@ -68,7 +80,7 @@ export async function entitlementOf(tenant: string, opts: { fresh?: boolean; doo
 /** The refusal an entitlement gives new paid work, or null when it may go. */
 export function refusalOf(e: Entitlement): BillingRefusal | null {
   if (e.kind === "none") return new BillingRefusal(SUBSCRIPTION_REQUIRED_MESSAGE, 402, SUBSCRIPTION_REQUIRED);
-  if (e.kind === "unreadable") return new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE);
+  if (e.kind === "unreadable") return new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
   if (e.kind === "held") return new BillingRefusal(e.message, 409, e.code);
   return null;
 }

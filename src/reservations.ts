@@ -31,7 +31,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { windowStartMs, windowName, windowTurnsHint, formatBudget, type Budget } from "../../foldrun-core/src/budget.ts";
-import { databaseEnabled, tx, orm, type Db } from "./db.ts";
+import { databaseEnabled, onConnection, tx, orm, type Db } from "./db.ts";
 import { reservations } from "./schema.ts";
 import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
@@ -198,7 +198,12 @@ export async function reserveAdmission(
       const pot = funded !== false;
       if (money && !pot) {
         const balance = await billing().balanceUsd(tenant, t);
-        await billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance });
+        // The wallet's gate reads the account's plan, waiver, switch and
+        // month through the ORM: on this transaction's connection, never a
+        // second one from the pool while this one and the account's lock are
+        // held (db.ts onConnection; 9 Dec 2026, a burst of one account's
+        // starts deadlocked a pool of 2 until its connect timeout).
+        await onConnection(t, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance }));
       }
       onPot = pot;
       if (acBudget) {
