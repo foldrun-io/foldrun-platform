@@ -17,9 +17,10 @@ else delete process.env.FOLDRUN_REDIS_URL;
 const MODE = REDIS ? "in Valkey" : "in this process";
 
 function limits(over: Record<string, string>) {
-  const keys = ["FOLDRUN_ADMISSION", "FOLDRUN_ADMISSION_DEPLOY", "FOLDRUN_ADMISSION_RUN_START", "FOLDRUN_ADMISSION_UPLOAD", "FOLDRUN_ADMISSION_INSTALL_CAP", "FOLDRUN_ADMISSION_RETRY_AFTER", "FOLDRUN_ADMISSION_PERMIT_SECONDS"];
+  const keys = ["FOLDRUN_ADMISSION", "FOLDRUN_ADMISSION_DEPLOY", "FOLDRUN_ADMISSION_RUN_START", "FOLDRUN_ADMISSION_UPLOAD", "FOLDRUN_ADMISSION_INSTALL_CAP", "FOLDRUN_ADMISSION_RETRY_AFTER", "FOLDRUN_ADMISSION_PERMIT_SECONDS", "FOLDRUN_ADMISSION_RUN_START_WAITING", "FOLDRUN_ADMISSION_WAIT_SECONDS"];
   for (const k of keys) delete process.env[k];
-  Object.assign(process.env, over);
+  // These cases are of the door itself; the start line has its own (admission-line.test.ts).
+  Object.assign(process.env, { FOLDRUN_ADMISSION_WAIT_SECONDS: "0" }, over);
   resetLocalAdmission();
 }
 
