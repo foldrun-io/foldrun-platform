@@ -791,7 +791,14 @@ async function enqueueFailed(tenant: string, workspace: string, runId: string, e
   // No job is not enough: a worker that took the job and finished (or
   // parked) the run has let its row go too. Only a run no worker has
   // touched — still queued, no step begun — is taken back (Codex r10).
-  if (untouched(readRun(tenant, workspace, runId))) {
+  // A record that cannot be read now is left as it is, and named (Codex r13).
+  let record: RunRecord | null;
+  try {
+    record = readRun(tenant, workspace, runId);
+  } catch {
+    throw leftRun(err, runId);
+  }
+  if (untouched(record)) {
     // Not queued: the record is taken back with its money, as a lost input
     // or snapshot does. A queued run with no job was lined up only by a
     // worker's boot, so a failed start must not leave one (FOL-686, Codex r8).
