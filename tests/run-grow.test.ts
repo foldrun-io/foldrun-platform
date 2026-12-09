@@ -1130,3 +1130,15 @@ test("review: a sample ahead of the clock is a miss; the blind deadline counts f
   assert.ok(r.timers.some((t) => t.live && t.ms === BLIND_MS - 80_000), JSON.stringify(r.timers.map((t) => t.ms)));
   r.g.stop();
 });
+
+test("review: a sample measured before a miss does not count toward a quiet spell", async () => {
+  const r = rig(growingPod("4096Mi"));
+  await r.g.prime();
+  r.clock.t = 100_000;
+  r.g.missed();
+  await r.g.report(100 * MiB, 30_000); // measured before the miss
+  await r.g.report(100 * MiB, 100_000 + QUIET_MS - 1_000);
+  await tick();
+  assert.deepEqual(r.patches(), []);
+  r.g.stop();
+});

@@ -501,6 +501,7 @@ export class RunGrower {
   private latestAt = 0;
   private latestRaiseOnly = false;
   private blindSince: number | null = null;
+  private lastMissAt: number | null = null;
   private blind = false;
   private lastAt: number | null = null;
   private lowMax = 0;
@@ -611,7 +612,8 @@ export class RunGrower {
     if (this.stopped) return Promise.resolve();
     this.latest = bytes;
     this.latestAt = at;
-    this.latestRaiseOnly = false;
+    // Measured before the last miss: it may raise, never count toward a quiet spell (Codex r35).
+    this.latestRaiseOnly = this.lastMissAt !== null && at < this.lastMissAt;
     if (!this.known) {
       this.learning ??= this.learn().finally(() => (this.learning = null));
       return this.learning.then((ok) => this.take(ok));
@@ -682,6 +684,7 @@ export class RunGrower {
   /** A read that failed or did not list this pod: no evidence it is quiet,
    *  so a queued lower is dropped too; a queued raise stays (Codex). */
   missed(): void {
+    this.lastMissAt = this.now();
     this.cancelLower();
     if (this.latest !== null) this.latestRaiseOnly = true;
     if (this.next !== null && this.next < (this.asking ?? this.current ?? 0)) this.next = null;
@@ -931,7 +934,8 @@ export class RunGrower {
   prime(): Promise<boolean> {
     if (this.known) return Promise.resolve(this.ceiling > 0);
     this.learning ??= this.learn().finally(() => (this.learning = null));
-    return this.learning;
+    // Once the pod is read, a blind deadline that ran out meanwhile acts now (Codex r35).
+    return this.learning.then((ok) => (ok && this.checkBlind(), ok));
   }
 
   /** Whether its pod grows: null until the pod has been read. */
