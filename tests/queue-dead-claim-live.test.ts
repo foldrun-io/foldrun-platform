@@ -56,6 +56,10 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   const { takeLease, cache, cacheConnected } = await import("../src/cache.ts");
   const { recoverDeadClaims } = await import("../src/queue.ts");
   await orm()!.execute("TRUNCATE queue");
+  // Emptied after, pass or fail, so no fake job is left in the shared test database (Codex r5).
+  t.after(async () => {
+    await orm()!.execute("TRUNCATE queue").catch(() => {});
+  });
   const tag = Math.random().toString(36).slice(2, 8);
   const dying = `dying-${tag}`;
   const alive = `alive-${tag}`;
@@ -111,14 +115,17 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
     [{ runId: `r-dying-${tag}`, claimedBy: survivorOwner }],
     "still claimed by the survivor, so no third worker can take it",
   );
-  await orm()!.execute("TRUNCATE queue");
 });
 
-test("no Redis: the live pass judges no claim dead (the stale window at boot still applies)", opts, async () => {
+test("no Redis: the live pass judges no claim dead (the stale window at boot still applies)", opts, async (t) => {
   const q = await import("../src/queue-db.ts");
   const { orm } = await import("../src/db.ts");
   const { recoverDeadClaims } = await import("../src/queue.ts");
   await orm()!.execute("TRUNCATE queue");
+  // Emptied after, pass or fail, so no fake job is left in the shared test database (Codex r5).
+  t.after(async () => {
+    await orm()!.execute("TRUNCATE queue").catch(() => {});
+  });
   await q.enqueueDb({ tenant: "a", workspace: "w", runId: "r-x" });
   assert.equal((await q.claimNextDb("nolease:44-ddd/1"))?.runId, "r-x");
   const saved = process.env.FOLDRUN_REDIS_URL;
@@ -131,5 +138,4 @@ test("no Redis: the live pass judges no claim dead (the stale window at boot sti
     process.env.FOLDRUN_REDIS_URL = saved;
   }
   assert.deepEqual((await q.claimedRowsDb()).filter((r) => r.runId === "r-x"), [{ runId: "r-x", claimedBy: "nolease:44-ddd/1" }], "still claimed by its owner, not dropped");
-  await orm()!.execute("TRUNCATE queue");
 });
