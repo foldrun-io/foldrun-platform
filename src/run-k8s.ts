@@ -20,6 +20,7 @@
 //   FOLDRUN_RUNNER_RUNTIME    a RuntimeClass name, e.g. gvisor
 
 import { startTicker } from "./start-ticker.ts";
+import { watchPlacement, type PlacementWatch } from "./placement-watch.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -1783,6 +1784,8 @@ export async function runStepInK8s(
   const first = await runStepInK8sOnce(args, hooks);
   if (NOT_STARTED_AGAIN.has(first)) {
     // Not the same pod: a new one, from the start, as the first driver would have made it.
+    // The old pod's wait for a machine went with it (Codex r8).
+    args.room?.placing?.(null);
     return runStepInK8s({ ...args, resume: null }, hooks);
   }
   if (!BROWSER_AGAIN.has(first)) return first;
@@ -1833,6 +1836,8 @@ async function runStepInK8sOnce(
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-k8s-"));
   let runtimeState: RestoreState | null = null;
   let created = false;
+  /** The watch on a fresh pod's placement (placement-watch.ts), until it is placed. */
+  let placement: PlacementWatch | null = null;
   let browseLease: { token: string; tenant: string } | null = null;
   /** What the workspace looked like going in — a directory for a fresh
    *  step, a hash manifest read back out of the pod for a resumed one. */
@@ -2185,6 +2190,10 @@ async function runStepInK8sOnce(
     // and the first output line still knows which pod to come back to.
     args.checkpoint?.(name, 0);
 
+    // Why it is not placed yet, said the moment the cluster says it (9 Dec
+    // 2026): this used to wait for the readiness window below to run out.
+    const placing = args.room?.placing;
+    if (placing) placement = watchPlacement({ ns, name, on: placing });
     // Said while it waits: a cold start can take a minute (FOL-641).
     const stopTicker = startTicker(args.emit);
     let ready = await kc(["wait", "--for=condition=Ready", podRef, "-n", ns, `--timeout=${START_WINDOW_SEC}s`]);
@@ -2201,6 +2210,7 @@ async function runStepInK8sOnce(
         const stopped = stoppedHere("while it waited for a node with room");
         if (stopped) {
           stopTicker();
+          placement?.stop();
           return stopped;
         }
         if (why !== unplaced) args.emit("info", `room: no node has room for this sandbox yet — ${why}; waiting, not charged`);
@@ -2220,6 +2230,7 @@ async function runStepInK8sOnce(
       ready = await kc(["wait", "--for=condition=Ready", podRef, "-n", ns, `--timeout=${Math.ceil(left / 1000)}s`]);
     }
     stopTicker();
+    placement?.stop(ready.status === 0);
     if (ready.status !== 0) throw new Error(`pod never became ready:\n${ready.out.slice(0, 800)}`);
     if (unplaced) {
       // Credited like a wait for our services: from apply to the moment
@@ -2926,6 +2937,7 @@ async function runStepInK8sOnce(
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
+    placement?.stop();
     // The step's browse pod goes first, billed while it still exists — it is
     // owned by the run pod, so the cluster would collect it, unbilled, once
     // that goes. A resumed step's lease is read off its env. A detached step
