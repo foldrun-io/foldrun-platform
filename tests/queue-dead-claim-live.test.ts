@@ -50,7 +50,7 @@ after(async () => {
   cache()?.disconnect();
 });
 
-test("a dead worker's claim is handed back and another worker takes it; a live worker's is kept", opts, async () => {
+test("a dead worker's claim is handed back and another worker takes it; a live worker's is kept", opts, async (t) => {
   const q = await import("../src/queue-db.ts");
   const { orm } = await import("../src/db.ts");
   const { takeLease, cache, cacheConnected } = await import("../src/cache.ts");
@@ -63,7 +63,12 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   const c = cache()!;
   const survivor = `survivor-${tag}`;
   const survivorOwner = `${survivor}:33-ccc/1`;
-  await c.del(`lease:worker:${dying}`, `lease:worker:${alive}`, `lease:worker:${survivor}`);
+  const leases = [`lease:worker:${dying}`, `lease:worker:${alive}`, `lease:worker:${survivor}`];
+  await c.del(...leases);
+  // Gone after, pass or fail: a status check reads any worker: lease as a live worker (Codex r4).
+  t.after(async () => {
+    await c.del(...leases).catch(() => {});
+  });
   assert.equal((await takeLease(`worker:${survivor}`, `${survivor}:33-ccc`, 60_000)).held, true);
 
   // Two pods, each holding its worker lease (what startWorker takes) and one claim.
