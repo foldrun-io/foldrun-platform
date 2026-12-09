@@ -11,7 +11,10 @@ import { cache, cacheClient } from "../src/cache.ts";
 import { admit, holding, resetLocalAdmission, waitingHere, Busy, TAKE_OR_WAIT_FOR_TESTS } from "../src/admission.ts";
 
 const REDIS = process.env.FOLDRUN_TEST_REDIS_URL;
-if (REDIS) process.env.FOLDRUN_REDIS_URL = REDIS;
+// A database of its own on that Valkey: the install's permits these tests
+// hold never count against admission.test.ts's install cap when the files
+// run at once (Codex r4 #6).
+if (REDIS) process.env.FOLDRUN_REDIS_URL = Object.assign(new URL(REDIS), { pathname: "/1" }).href;
 else delete process.env.FOLDRUN_REDIS_URL;
 const live = { skip: REDIS ? false : "set FOLDRUN_TEST_REDIS_URL to run against Valkey" };
 

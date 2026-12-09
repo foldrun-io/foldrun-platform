@@ -339,7 +339,8 @@ async function takeOrWait(
   const deadline = Date.now() + waitMs;
   const lk = lineKey(tenant, door);
   let waited = false;
-  let holdBy: 1 | 2 = 1;
+  // Until Valkey says which, what is configured to hold it (Codex r4 #2).
+  let holdBy: 1 | 2 = limit > 0 ? 1 : 2;
   try {
     for (let look = 0; ; look++) {
       let v: number;

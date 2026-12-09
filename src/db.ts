@@ -534,8 +534,29 @@ export function orm(): NodePgDatabase<typeof schema> | null {
 /** A connection lent to what one caller awaits (onConnection). */
 const onHand = new AsyncLocalStorage<{ orm: NodePgDatabase<typeof schema>; live: boolean }>();
 
+/** The text after any leading space and comments; block comments nest, as
+ *  the server reads them (Codex r4 #3). An unclosed comment leaves nothing. */
+function afterLeadingComments(text: string): string {
+  let i = 0;
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (text.startsWith("--", i)) {
+      const nl = text.indexOf("\n", i);
+      if (nl < 0) return "";
+      i = nl + 1;
+    } else if (text.startsWith("/*", i)) {
+      let depth = 0;
+      while (i < text.length) {
+        if (text.startsWith("/*", i)) { depth++; i += 2; }
+        else if (text.startsWith("*/", i)) { depth--; i += 2; if (depth === 0) break; }
+        else i++;
+      }
+      if (depth > 0) return "";
+    } else return text.slice(i);
+  }
+}
+
 /** A statement inside a lend that would end or start the holder's transaction. */
-const LEADING_COMMENTS = /^(\s+|--[^\n]*(\n|$)|\/\*[\s\S]*?\*\/)*/;
 const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|end|rollback|abort|savepoint|release|prepare\s+transaction)\b/i;
 
 /**
@@ -576,7 +597,7 @@ export async function onConnection<T>(c: PoolClient, fn: () => Promise<T>): Prom
         // Its first word after any comments (Codex r2 #5); and always the
         // extended protocol, where the server takes one statement only — no
         // "SELECT 1; COMMIT" behind the first word.
-        if (TX_CONTROL.test(text.replace(LEADING_COMMENTS, ""))) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
+        if (TX_CONTROL.test(afterLeadingComments(text))) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
         const sp = `foldrun_lend_${++n}`;
         await c.query(`SAVEPOINT ${sp}`);
         try {
@@ -616,13 +637,19 @@ export async function onConnection<T>(c: PoolClient, fn: () => Promise<T>): Prom
 export async function txHolding<T>(fn: (t: Db, c: PoolClient) => Promise<T>): Promise<T> {
   const p = db();
   if (!p) throw new Error("no database configured");
-  const c = await p.connect();
+  // Its own statements are the database layer's, marked so (they have no
+  // ORM wrapper): a refused or lost connection here is busy, not a 500 (Codex r4 #4).
+  const own = (err: unknown): never => {
+    if (err && typeof err === "object" && !("database" in err)) Object.assign(err, { database: true });
+    throw err;
+  };
+  const c = await p.connect().catch(own);
   let broken: Error | undefined;
   try {
-    await c.query("BEGIN");
+    await c.query("BEGIN").catch(own);
     try {
       const out = await fn(ormOn(c), c);
-      await c.query("COMMIT");
+      await c.query("COMMIT").catch(own);
       return out;
     } catch (err) {
       await c.query("ROLLBACK").catch((e: Error) => {

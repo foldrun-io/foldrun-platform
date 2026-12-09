@@ -69,11 +69,24 @@ test("a lent read that fails and is caught leaves the holder's transaction usabl
       const [after] = (await t.execute(sql\`SELECT 5 AS n\`)).rows;
       const nested = await D.onConnection(c, async () => D.tx(async (u) => u.execute(sql\`SELECT 1\`)).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const hidden = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* x */ -- y\\n COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
+      const nestedComment = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* a /* b */ c */ COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const two = await D.onConnection(c, async () => D.orm().execute(sql.raw("SELECT 1; COMMIT")).then(() => "ran", () => "refused"));
       const [still] = (await t.execute(sql\`SELECT 6 AS n, txid_current_if_assigned() AS x\`)).rows;
       // Still the holder's transaction: "SELECT 1; COMMIT" did not commit it (r3 #1).
-      return [caught, after.n, nested, hidden, two, still.n, String(still.x) === String(x.x) ? "same-tx" : "committed"].join(" ");
+      return [caught, after.n, nested, hidden, nestedComment, two, still.n, String(still.x) === String(x.x) ? "same-tx" : "committed"].join(" ");
     });
     console.log("OUT", out);`);
-  assert.match(r.out, /OUT caught 5 refused refused refused 6 same-tx/, `stderr: ${r.err}`);
+  assert.match(r.out, /OUT caught 5 refused refused refused refused 6 same-tx/, `stderr: ${r.err}`);
+});
+
+test("a connection the database refuses when a held transaction opens is the database layer's fault, marked so (Codex r4 #4)", live, () => {
+  const u = new URL(url!);
+  const db = JSON.stringify(path.resolve("src/db.ts"));
+  const code = `const D = await import(${db});\nconst e = await D.txHolding(async () => 1).then(() => null, (e) => e);\nconsole.log("ERR", e?.code, e?.database === true ? "marked" : "bare");\nprocess.exit(0);`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], {
+    env: { ...process.env, FOLDRUN_DATABASE_URL: `postgres://${u.username}@127.0.0.1:1${u.pathname}`, FOLDRUN_DATABASE_PASSWORD: "x", FOLDRUN_DATABASE_DIRECT_URL: "", FOLDRUN_DATABASE_POOL: "1" },
+    timeout: 30_000,
+    encoding: "utf8",
+  });
+  assert.match(r.stdout ?? "", /ERR ECONNREFUSED marked/, `stderr: ${(r.stderr ?? "").slice(-400)}`);
 });
