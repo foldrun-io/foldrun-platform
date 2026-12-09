@@ -70,13 +70,14 @@ test("a lent read that fails and is caught leaves the holder's transaction usabl
       const nested = await D.onConnection(c, async () => D.tx(async (u) => u.execute(sql\`SELECT 1\`)).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const hidden = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* x */ -- y\\n COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const nestedComment = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* a /* b */ c */ COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
+      const crComment = await D.onConnection(c, async () => D.orm().execute(sql.raw("-- x\\r COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
       const two = await D.onConnection(c, async () => D.orm().execute(sql.raw("SELECT 1; COMMIT")).then(() => "ran", () => "refused"));
       const [still] = (await t.execute(sql\`SELECT 6 AS n, txid_current_if_assigned() AS x\`)).rows;
       // Still the holder's transaction: "SELECT 1; COMMIT" did not commit it (r3 #1).
-      return [caught, after.n, nested, hidden, nestedComment, two, still.n, String(still.x) === String(x.x) ? "same-tx" : "committed"].join(" ");
+      return [caught, after.n, nested, hidden, nestedComment, crComment, two, still.n, String(still.x) === String(x.x) ? "same-tx" : "committed"].join(" ");
     });
     console.log("OUT", out);`);
-  assert.match(r.out, /OUT caught 5 refused refused refused refused 6 same-tx/, `stderr: ${r.err}`);
+  assert.match(r.out, /OUT caught 5 refused refused refused refused refused 6 same-tx/, `stderr: ${r.err}`);
 });
 
 test("a connection the database refuses when a held transaction opens is the database layer's fault, marked so (Codex r4 #4)", live, () => {

@@ -541,9 +541,10 @@ function afterLeadingComments(text: string): string {
   for (;;) {
     while (i < text.length && /\s/.test(text[i])) i++;
     if (text.startsWith("--", i)) {
-      const nl = text.indexOf("\n", i);
+      // The server ends a line comment at either line break (Codex r5 #2).
+      const nl = text.slice(i).search(/[\n\r]/);
       if (nl < 0) return "";
-      i = nl + 1;
+      i += nl + 1;
     } else if (text.startsWith("/*", i)) {
       let depth = 0;
       while (i < text.length) {

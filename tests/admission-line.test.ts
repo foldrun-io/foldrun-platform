@@ -217,3 +217,28 @@ test("a waiter that times out behind a full install is refused as the install, n
   assert.equal(await again(a, "A", { limit: 2, cap: 1, install }), 2, "busy_install (503), not busy_account");
   await cache()!.del(...keys(a), ...keys(other, install));
 });
+
+test("a replayed grant whose install slot another account's cleanup took is not granted twice (r5 #1)", live, async () => {
+  const a = who();
+  const other = `other-${a}`;
+  const install = `adm:install:t:${a}`;
+  assert.equal(await look(a, "A", { limit: 1, cap: 1, install }), 0);
+  // As another account's look does once A's permit has lapsed: out of the install's set.
+  await cache()!.zrem(install, "A");
+  assert.equal(await look(other, "B", { limit: 1, cap: 1, install }), 0);
+  assert.notEqual(await look(a, "A", { limit: 1, cap: 1, install }), 0, "the replay finds its slot gone");
+  assert.equal(await cache()!.zcard(install), 1, "one start under a cap of one");
+  await cache()!.del(...keys(a), ...keys(other, install));
+});
+
+test("with no account cap, a wait that ends behind the install is the install's refusal (r5 #3)", live, async () => {
+  const a = who();
+  const other = `other-${a}`;
+  const install = `adm:install:t:${a}`;
+  assert.equal(await look(other, "o1", { limit: 0, cap: 1, install }), 0);
+  assert.equal(await look(a, "A", { limit: 0, cap: 1, wait: 50, install }), 4);
+  await cache()!.zrem(install, "o1");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(await again(a, "A", { limit: 0, cap: 1, install }), 2);
+  await cache()!.del(...keys(a), ...keys(other, install));
+});

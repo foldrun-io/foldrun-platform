@@ -134,7 +134,10 @@ local t = redis.call('TIME')
 local vnow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local now = tonumber(ARGV[1])
 local id = ARGV[5]
-if redis.call('ZSCORE', KEYS[1], id) then return 0 end
+-- A replay of a granted look: its permit still in both sets (another
+-- account's cleanup may have taken it from the install's: then it is gone, r5 #1).
+if redis.call('ZSCORE', KEYS[1], id) and (tonumber(ARGV[4]) <= 0 or redis.call('ZSCORE', KEYS[2], id)) then return 0 end
+redis.call('ZREM', KEYS[1], id)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
 local gone = redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', '(' .. vnow)
@@ -155,7 +158,7 @@ if cap > 0 then freeCap = cap - redis.call('ZCARD', KEYS[2]) end
 local rank = redis.call('ZRANK', KEYS[3], id)
 if not rank and not first then
   -- Its wait is over (it left the line at its deadline): what held it, by room alone.
-  if freeAcct > 0 and freeCap <= 0 then return 2 end
+  if acct <= 0 or (freeAcct > 0 and freeCap <= 0) then return 2 end
   return 1
 end
 local ahead = rank
