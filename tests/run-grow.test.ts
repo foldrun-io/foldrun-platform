@@ -1094,3 +1094,21 @@ test("review: the blind clock starts when the pod is registered", () => {
   p.add("a", { report: async () => {}, grows: () => true, stop: () => {}, missed: () => {}, armBlind: () => armed++ } as unknown as RunGrower);
   assert.equal(armed, 1);
 });
+
+test("review: the blind clock restarts at each fresh reading; a future sample is a miss", async () => {
+  const r = rig();
+  await r.g.report(GiB, 0);
+  await tick();
+  const armed = r.timers.filter((t) => t.ms === BLIND_MS && t.live);
+  assert.ok(armed.length >= 1, "armed from the fresh reading");
+  const missed: string[] = [];
+  const p = new MemoryPoller("ns", {
+    now: () => Date.parse("2026-12-09T06:00:00Z"),
+    read: async () => ({ status: 0, out: JSON.stringify({ items: [{ metadata: { name: "a" }, timestamp: "2026-12-09T07:00:00Z", containers: [{ name: "runner", usage: { memory: "1Gi" } }] }] }) }),
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  p.add("a", { report: async () => assert.fail("not a reading"), grows: () => true, stop: () => {}, missed: () => missed.push("a") } as unknown as RunGrower);
+  await p.tick();
+  assert.deepEqual(missed, ["a"]);
+  r.g.stop();
+});

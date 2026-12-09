@@ -309,7 +309,9 @@ export class MemoryPoller {
         const at = Date.parse(it.timestamp ?? "");
         // A sample with no time, or older than SAMPLE_GAP_MS, says nothing
         // about now: a miss (Codex r29, r31).
-        if (!Number.isFinite(at) || this.now() - at > SAMPLE_GAP_MS) continue;
+        // One from the future (a clock set back later) is a miss too, before it
+        // can hold the watermark ahead (Codex r33).
+        if (!Number.isFinite(at) || Math.abs(this.now() - at) > SAMPLE_GAP_MS) continue;
         listed.add(name);
         // The same sample served again (metrics-server's own resolution is
         // coarser than POLL_MS) is no new reading: skipped, neither news nor
@@ -622,11 +624,14 @@ export class RunGrower {
     // A reading from before a miss may still raise, never start a quiet spell (Codex).
     if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= (this.asking ?? this.current)) return;
     // Only a reading taken after the last miss shows the metrics are back (Codex r32).
+    // and the clock restarts from it, so a feed frozen on this sample
+    // reaches the ceiling BLIND_MS after it (Codex r33).
     if (!this.latestRaiseOnly) {
       this.blindSince = null;
       this.blind = false;
       if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
       this.blindTimer = null;
+      this.armBlind();
     }
     this.decide(bytes, this.latestAt);
   }
