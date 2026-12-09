@@ -535,6 +535,7 @@ export function orm(): NodePgDatabase<typeof schema> | null {
 const onHand = new AsyncLocalStorage<{ orm: NodePgDatabase<typeof schema>; live: boolean }>();
 
 /** A statement inside a lend that would end or start the holder's transaction. */
+const LEADING_COMMENTS = /^(\s+|--[^\n]*(\n|$)|\/\*[\s\S]*?\*\/)*/;
 const TX_CONTROL = /^\s*(begin|start\s+transaction|commit|end|rollback|abort|savepoint|release|prepare\s+transaction)\b/i;
 
 /**
@@ -572,11 +573,15 @@ export async function onConnection<T>(c: PoolClient, fn: () => Promise<T>): Prom
       const run = async () => {
         if (!lend.live) throw new Error("this connection was lent for one call that has ended — the statement was not sent");
         const text = typeof q === "string" ? q : String((q as { text?: unknown })?.text ?? "");
-        if (TX_CONTROL.test(text)) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
+        // Its first word after any comments (Codex r2 #5); and always the
+        // extended protocol (values, even none), where the server takes one
+        // statement only — no "SELECT 1; COMMIT" behind the first word.
+        if (TX_CONTROL.test(text.replace(LEADING_COMMENTS, ""))) throw new Error("no transaction control inside a lent connection — the holder owns its transaction");
         const sp = `foldrun_lend_${++n}`;
         await c.query(`SAVEPOINT ${sp}`);
         try {
-          const r = await (values === undefined ? c.query(q as never) : c.query(q as never, values as never));
+          const one = typeof q === "string" ? { text: q, values: (values as unknown[] | undefined) ?? [] } : { ...(q as object), values: (q as { values?: unknown[] }).values ?? (values as unknown[] | undefined) ?? [] };
+          const r = await c.query(one as never);
           await c.query(`RELEASE SAVEPOINT ${sp}`);
           return r;
         } catch (err) {

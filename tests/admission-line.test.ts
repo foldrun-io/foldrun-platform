@@ -131,9 +131,9 @@ test("without Valkey the line is off: a full door refuses at once, as before", {
 });
 
 // Codex r1 on the line's script (#3-#6), each against Valkey itself.
-const keys = (a: string) => [`adm:run_start:${a}`, "adm:install", `adm:run_start:${a}:line`, `adm:run_start:${a}:line:seq`];
+const keys = (a: string) => [`adm:run_start:${a}`, "adm:install", `adm:run_start:${a}:line`, `adm:run_start:${a}:line:due`, `adm:run_start:${a}:line:seq`];
 const look = (a: string, id: string, o: { limit?: number; cap?: number; deadline?: number; line?: number } = {}) =>
-  cache()!.eval(TAKE_OR_WAIT_FOR_TESTS, 4, ...keys(a), String(Date.now()), "60000", String(o.limit ?? 1), String(o.cap ?? 0), id, String(o.deadline ?? Date.now() + 3_000), String(o.line ?? 5)).then(Number);
+  cache()!.eval(TAKE_OR_WAIT_FOR_TESTS, 5, ...keys(a), String(Date.now()), "60000", String(o.limit ?? 1), String(o.cap ?? 0), id, String(o.deadline ?? Date.now() + 3_000), String(o.line ?? 5)).then(Number);
 
 test("a look replayed after its answer was lost is granted again, never queued behind itself", live, async () => {
   const a = who();
@@ -143,9 +143,22 @@ test("a look replayed after its answer was lost is granted again, never queued b
   await cache()!.del(...keys(a));
 });
 
+test("arrival order survives any counter value (r2 #3)", live, async () => {
+  const a = who();
+  await cache()!.set(keys(a)[4], "998");
+  const deadline = Date.now() + 3_000;
+  assert.equal(await look(a, "holder"), 0);
+  assert.equal(await look(a, "first", { deadline }), 3);
+  assert.equal(await look(a, "second", { deadline }), 3);
+  await cache()!.zrem(keys(a)[0], "holder");
+  assert.equal(await look(a, "second", { deadline }), 3);
+  assert.equal(await look(a, "first", { deadline }), 0);
+  await cache()!.del(...keys(a));
+});
+
 test("a look past its deadline is never granted, even with room", live, async () => {
   const a = who();
-  assert.equal(await look(a, "late", { deadline: Date.now() - 2_000 }), 2, "refused (not the account's limit that held it)");
+  assert.equal(await look(a, "late", { deadline: Date.now() - 2_000 }), 1, "refused, as the account's wait (no install cap here: never a 503)");
   assert.equal(await cache()!.zcard(keys(a)[0]), 0);
 });
 

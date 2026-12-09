@@ -67,9 +67,11 @@ test("a lent read that fails and is caught leaves the holder's transaction usabl
       const caught = await D.onConnection(c, async () => D.orm().execute(sql\`SELECT 1/0\`).then(() => "no error", () => "caught"));
       const [after] = (await t.execute(sql\`SELECT 5 AS n\`)).rows;
       const nested = await D.onConnection(c, async () => D.tx(async (u) => u.execute(sql\`SELECT 1\`)).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
+      const hidden = await D.onConnection(c, async () => D.orm().execute(sql.raw("/* x */ -- y\\n COMMIT")).then(() => "ran", (e) => (e.cause ?? e).message.includes("transaction control") ? "refused" : e.message));
+      const two = await D.onConnection(c, async () => D.orm().execute(sql.raw("SELECT 1; COMMIT")).then(() => "ran", () => "refused"));
       const [still] = (await t.execute(sql\`SELECT 6 AS n\`)).rows;
-      return [caught, after.n, nested, still.n].join(" ");
+      return [caught, after.n, nested, hidden, two, still.n].join(" ");
     });
     console.log("OUT", out);`);
-  assert.match(r.out, /OUT caught 5 refused 6/, `stderr: ${r.err}`);
+  assert.match(r.out, /OUT caught 5 refused refused refused 6/, `stderr: ${r.err}`);
 });
