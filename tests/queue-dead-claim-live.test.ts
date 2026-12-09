@@ -61,7 +61,10 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   const alive = `alive-${tag}`;
   assert.equal(await cacheConnected(5_000), true, "Redis answers");
   const c = cache()!;
-  await c.del(`lease:worker:${dying}`, `lease:worker:${alive}`);
+  const survivor = `survivor-${tag}`;
+  const survivorOwner = `${survivor}:33-ccc/1`;
+  await c.del(`lease:worker:${dying}`, `lease:worker:${alive}`, `lease:worker:${survivor}`);
+  assert.equal((await takeLease(`worker:${survivor}`, `${survivor}:33-ccc`, 60_000)).held, true);
 
   // Two pods, each holding its worker lease (what startWorker takes) and one claim.
   const dyingOwner = `${dying}:11-aaa`;
@@ -77,7 +80,7 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
 
   // Both alive: nothing is handed back, and a third worker finds nothing to take.
   assert.deepEqual(await recoverDeadClaims(), []);
-  assert.equal(await q.claimNextDb("survivor:33-ccc/1"), null);
+  assert.equal(await q.claimNextDb(survivorOwner), null);
 
   // The dying pod is killed: no more renewals, so its lease lapses (made to
   // lapse now, only after both were seen alive, so a slow machine cannot
@@ -88,10 +91,11 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   assert.deepEqual(await recoverDeadClaims(), [], "and only once");
 
   // The surviving worker takes it; the live pod's run stays with it.
-  const taken = await q.claimNextDb("survivor:33-ccc/1");
+  const taken = await q.claimNextDb(survivorOwner);
   assert.equal(taken?.runId, `r-dying-${tag}`, "the dead pod's run is driven again, not lost");
-  assert.equal(await q.claimNextDb("survivor:33-ccc/1"), null, "the live pod's run was never offered");
+  assert.equal(await q.claimNextDb(survivorOwner), null, "the live pod's run was never offered");
   assert.equal((await q.statsDb()).pending, 0);
+  assert.deepEqual(await recoverDeadClaims(), [], "the survivor holds its lease: its new claim is not handed back again");
   assert.equal(await q.hasJobDb(`r-alive-${tag}`), true);
 
   // The dead pod, had it come back, cannot let go of a run that is no longer its claim.
@@ -99,7 +103,7 @@ test("a dead worker's claim is handed back and another worker takes it; a live w
   assert.equal(await q.hasJobDb(`r-dying-${tag}`), true, "a late release by the dead owner leaves the survivor's job");
   assert.deepEqual(
     (await q.claimedRowsDb()).filter((r) => r.runId === `r-dying-${tag}`),
-    [{ runId: `r-dying-${tag}`, claimedBy: "survivor:33-ccc/1" }],
+    [{ runId: `r-dying-${tag}`, claimedBy: survivorOwner }],
     "still claimed by the survivor, so no third worker can take it",
   );
   await orm()!.execute("TRUNCATE queue");
@@ -121,6 +125,6 @@ test("no Redis: the live pass judges no claim dead (the stale window at boot sti
   } finally {
     process.env.FOLDRUN_REDIS_URL = saved;
   }
-  assert.equal(await q.claimNextDb("survivor:33-ccc/1"), null, "still claimed");
+  assert.deepEqual((await q.claimedRowsDb()).filter((r) => r.runId === "r-x"), [{ runId: "r-x", claimedBy: "nolease:44-ddd/1" }], "still claimed by its owner, not dropped");
   await orm()!.execute("TRUNCATE queue");
 });
