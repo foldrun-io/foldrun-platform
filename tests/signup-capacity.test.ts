@@ -173,6 +173,21 @@ async function suite(t: TestContext, label: string, pg: boolean) {
     });
   }
 
+  if (!pg) {
+    await t.test(`${label}: a process of an earlier release rewriting the seats file does not undo the month's mark (Codex r3, FOL-770)`, async () => {
+      await reset(pg);
+      process.env[CAP] = "5";
+      await ss.setSeats(brand, 0, "op");
+      assert.equal((await sc.refillIfDue(brand, new Date("2026-12-01T00:00:00Z")))?.seatsLeft, 5);
+      // An earlier release admits one: it writes the seats file as it knows it, without the marks.
+      const f = path.join(process.env.FOLDRUN_DATA!, ".signup-seats.json");
+      const was = JSON.parse(fs.readFileSync(f, "utf8"));
+      fs.writeFileSync(f, JSON.stringify({ seats: { ...was.seats, [brand]: 4 }, waitlist: was.waitlist }));
+      assert.equal(await sc.refillIfDue(brand, new Date("2026-12-02T00:00:00Z")), null, "December stays done");
+      assert.equal(await ss.seatsLeft(brand), 4);
+    });
+  }
+
   await t.test(`${label}: a seat count set while the refill waits for the lock is not added on top of (Codex FOL-770 #5)`, async (st) => {
     await reset(pg);
     process.env[CAP] = "5";
@@ -218,11 +233,12 @@ async function suite(t: TestContext, label: string, pg: boolean) {
       st.after(() => lock.release()); // a failed step never leaves the lock held for the tests after it
       const dec = sc.refillIfDue(brand, new Date("2026-12-31T23:59:59Z"));
       const pid = await waiterPid(lock.client!);
+      const rejected = assert.rejects(dec); // listening before the kill, so its rejection is never unhandled (Codex r3)
       // January's refill is done meanwhile (its month written, its seats given), then December's fails.
       await lock.client!.query("INSERT INTO signup_refill (brand, month) VALUES ($1, '2027-01') ON CONFLICT (brand) DO UPDATE SET month = '2027-01'", [brand]);
       await lock.client!.query("UPDATE signup_seats SET seats_left = 5 WHERE brand = $1", [brand]);
       await lock.client!.query("SELECT pg_terminate_backend($1)", [pid]);
-      await assert.rejects(dec);
+      await rejected;
       await lock.release();
       const { db } = await import("../src/db.ts");
       assert.deepEqual((await db()!.query("SELECT month FROM signup_refill WHERE brand = $1", [brand])).rows, [{ month: "2027-01" }], "January stays done");

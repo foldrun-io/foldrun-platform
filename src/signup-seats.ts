@@ -101,17 +101,24 @@ function readFile(): SeatsFile {
 
 const writeFile = (all: SeatsFile) => writeFileWhole(file(), JSON.stringify(all));
 
-/** The month FOL-770's first release marked in a file of its own (.signup-refill.json), read so an install that
- *  refilled this month before the mark moved into the seats file does not refill it again (Codex r1). */
-function legacyRefill(brand: Brand): string | null {
+/** The months FOL-770's first release marked in a file of its own (.signup-refill.json). Read as a floor, so an
+ *  install that refilled this month before the mark moved into the seats file does not refill it again (Codex r1);
+ *  and still written after the seats file, so a process of an earlier release, which rewrites the seats file
+ *  without the marks, cannot undo one (Codex r3). */
+const legacyFile = () => path.join(dataRoot(), ".signup-refill.json");
+function legacyRefills(): Record<string, unknown> {
   try {
-    const all = JSON.parse(fs.readFileSync(path.join(dataRoot(), ".signup-refill.json"), "utf8")) as Record<string, unknown> | null;
-    return all && typeof all === "object" && typeof all[brand] === "string" ? all[brand] : null;
+    const all = JSON.parse(fs.readFileSync(legacyFile(), "utf8")) as unknown;
+    return all && typeof all === "object" && !Array.isArray(all) ? (all as Record<string, unknown>) : {};
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw err;
   }
 }
+const legacyRefill = (brand: Brand): string | null => {
+  const m = legacyRefills()[brand];
+  return typeof m === "string" ? m : null;
+};
 
 const own = (o: Record<string, number>, k: string): number | null => (Object.hasOwn(o, k) && typeof o[k] === "number" ? o[k] : null);
 
@@ -349,6 +356,14 @@ async function raise(brand: Brand, add: number | { month: string; capacity: numb
       const left = (own(all.seats, brand) ?? 0) + opened;
       all.seats[brand] = left;
       writeFile(all);
+      if (typeof add !== "number") {
+        // The copy for an earlier release's writers, after the write that counts: it may not fail the refill made.
+        try {
+          writeFileWhole(legacyFile(), JSON.stringify({ ...legacyRefills(), [brand]: add.month }));
+        } catch {
+          /* the seats file holds the mark */
+        }
+      }
       return { invited, expired, opened, seatsLeft: left };
     });
   }
