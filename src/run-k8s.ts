@@ -1784,6 +1784,8 @@ export async function runStepInK8s(
   const first = await runStepInK8sOnce(args, hooks);
   if (NOT_STARTED_AGAIN.has(first)) {
     // Not the same pod: a new one, from the start, as the first driver would have made it.
+    // The old pod's wait for a machine went with it (Codex r8).
+    args.room?.placing?.(null);
     return runStepInK8s({ ...args, resume: null }, hooks);
   }
   if (!BROWSER_AGAIN.has(first)) return first;
