@@ -136,6 +136,8 @@ export function targetBytes(usage: number, floor: number, ceiling: number): numb
 export const SAMPLE_GAP_MS = 90_000;
 /** How long a growing pod may go unread before it reserves its ceiling. */
 export const BLIND_MS = 120_000;
+/** How far ahead of the worker's clock a sample may be (clock skew) and still count. */
+export const FUTURE_SKEW_MS = 5_000;
 /** How often the run namespace's pod metrics are read while a pod grows. */
 export const POLL_MS = 15_000;
 
@@ -311,7 +313,7 @@ export class MemoryPoller {
         // about now: a miss (Codex r29, r31).
         // One from the future (a clock set back later) is a miss too, before it
         // can hold the watermark ahead (Codex r33).
-        if (!Number.isFinite(at) || Math.abs(this.now() - at) > SAMPLE_GAP_MS) continue;
+        if (!Number.isFinite(at) || this.now() - at > SAMPLE_GAP_MS || at - this.now() > FUTURE_SKEW_MS) continue;
         listed.add(name);
         // The same sample served again (metrics-server's own resolution is
         // coarser than POLL_MS) is no new reading: skipped, neither news nor
@@ -631,7 +633,7 @@ export class RunGrower {
       this.blind = false;
       if (this.blindTimer !== null) this.clearTimer(this.blindTimer);
       this.blindTimer = null;
-      this.armBlind();
+      this.armBlind(this.latestAt);
     }
     this.decide(bytes, this.latestAt);
   }
@@ -692,14 +694,15 @@ export class RunGrower {
 
   /** Starts the unread clock if it is not running: on registration and on
    *  each miss. Its own deadline, not the next poll's (Codex r31, r32). */
-  armBlind(): void {
+  armBlind(from: number = this.now()): void {
     if (this.blindSince !== null || this.stopped) return;
-    this.blindSince = this.now();
+    // From the sample's own time: an old sample leaves less of the deadline (Codex r34).
+    this.blindSince = Math.min(from, this.now());
     this.blindTimer = this.setTimer(() => {
       this.blindTimer = null;
       if (this.known) this.checkBlind();
       else void this.prime().then(() => this.checkBlind());
-    }, BLIND_MS);
+    }, Math.max(0, this.blindSince + BLIND_MS - this.now()));
   }
 
   private blindTimer: unknown = null;

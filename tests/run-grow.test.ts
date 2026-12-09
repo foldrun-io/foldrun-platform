@@ -1112,3 +1112,21 @@ test("review: the blind clock restarts at each fresh reading; a future sample is
   assert.deepEqual(missed, ["a"]);
   r.g.stop();
 });
+
+test("review: a sample ahead of the clock is a miss; the blind deadline counts from the sample's time", async () => {
+  const missed: string[] = [];
+  const p = new MemoryPoller("ns", {
+    now: () => Date.parse("2026-12-09T06:00:00Z"),
+    read: async () => ({ status: 0, out: JSON.stringify({ items: [{ metadata: { name: "a" }, timestamp: "2026-12-09T06:01:00Z", containers: [{ name: "runner", usage: { memory: "1Gi" } }] }] }) }),
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  p.add("a", { report: async () => assert.fail("not a reading"), grows: () => true, stop: () => {}, missed: () => missed.push("a") } as unknown as RunGrower);
+  await p.tick();
+  assert.deepEqual(missed, ["a"]);
+  const r = rig();
+  r.clock.t = 80_000;
+  await r.g.report(GiB, 0); // an 80 s old sample
+  await tick();
+  assert.ok(r.timers.some((t) => t.live && t.ms === BLIND_MS - 80_000), JSON.stringify(r.timers.map((t) => t.ms)));
+  r.g.stop();
+});
