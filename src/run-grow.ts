@@ -79,6 +79,14 @@ export function growOn(env: NodeJS.ProcessEnv = process.env): boolean {
 /** Bytes in a Kubernetes memory quantity (6Gi, 512Mi, 1G, 1073741824); NaN
  *  when it is not one. */
 export function quantityBytes(q: string | undefined): number {
+  const b = quantityExact(q);
+  // Whole bytes, rounded up as Kubernetes does, so one size written two ways
+  // (2.3Gi, 2469606195200m) reads as one number (Codex r21).
+  return Number.isFinite(b) ? Math.ceil(b - 1e-6) : b;
+}
+
+/** The same, unrounded: for sums that are compared with unrounded needs (Codex r27). */
+export function quantityExact(q: string | undefined): number {
   if (!q) return NaN;
   const m = /^(\d+(?:\.\d+)?)([KMGTPE]i?|[kmgtpenu])?$/.exec(q.trim());
   if (!m) return NaN;
@@ -88,10 +96,7 @@ export function quantityBytes(q: string | undefined): number {
   // m is milli: the API writes a fractional binary limit (2.1Gi) back as
   // 2254857830400m (Codex).
   const dec: Record<string, number> = { n: 1e-9, u: 1e-6, m: 1e-3, P: 1e15, k: 1e3, K: 1e3, M: 1e6, G: 1e9, g: 1e9, T: 1e12, t: 1e12, E: 1e18, e: 1e18 };
-  // Whole bytes, rounded up as Kubernetes does, so one size written two ways
-  // (2.3Gi, 2469606195200m) reads as one number (Codex r21).
-  const b = unit in bin ? n * bin[unit] : unit in dec ? n * dec[unit] : n;
-  return Math.ceil(b - 1e-6);
+  return unit in bin ? n * bin[unit] : unit in dec ? n * dec[unit] : n;
 }
 
 /** A byte count as a request: whole MiB. */

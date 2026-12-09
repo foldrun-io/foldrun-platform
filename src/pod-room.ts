@@ -39,7 +39,7 @@ import { ACCOUNT_LABEL } from "./search-k8s.ts";
 import { RUN_LABEL } from "../../foldrun-core/src/run-container.ts";
 import type { RoomLevel } from "../../foldrun-core/src/store.ts";
 import { settingsEnv } from "./settings.ts";
-import { START_ANNOTATION, quantityBytes } from "./run-grow.ts";
+import { START_ANNOTATION, quantityExact } from "./run-grow.ts";
 
 export interface PodLike {
   metadata?: { labels?: Record<string, string>; annotations?: Record<string, string>; deletionTimestamp?: string };
@@ -80,7 +80,7 @@ const sold = (c: ContainerLike) => {
   const q = c.resources?.limits?.memory ?? c.resources?.requests?.memory;
   const g = memGiB(q);
   if (Number.isFinite(g)) return g;
-  const b = quantityBytes(q);
+  const b = quantityExact(q);
   return Number.isFinite(b) ? b / 2 ** 30 : 0;
 };
 
