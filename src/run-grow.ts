@@ -87,7 +87,7 @@ export function quantityBytes(q: string | undefined): number {
 
 /** The same, unrounded: for sums that are compared with unrounded needs (Codex r27). */
 export function quantityExact(q: string | undefined): number {
-  if (!q) return NaN;
+  if (typeof q !== "string" || !q) return NaN;
   const m = /^(\d+(?:\.\d+)?)([KMGTPE]i?|[kmgtpenu])?$/.exec(q.trim());
   if (!m) return NaN;
   const n = Number(m[1]);
@@ -210,7 +210,12 @@ export function metricsBytes(item: { containers?: { name?: string; usage?: { mem
   // The runner's own reading: only its request moves, and under gVisor it
   // carries the sandbox's whole accounting (measured on dev). No runner, no
   // reading (Codex).
-  const b = quantityBytes(item.containers?.find((c) => c.name === "runner")?.usage?.memory);
+  // Any shape the API should not send is no reading, never a throw (Codex r37).
+  const cs = item?.containers;
+  if (!Array.isArray(cs)) return null;
+  const m = cs.find((c) => c !== null && typeof c === "object" && c.name === "runner")?.usage?.memory;
+  if (typeof m !== "string") return null;
+  const b = quantityBytes(m);
   return Number.isFinite(b) ? b : null;
 }
 
@@ -629,7 +634,8 @@ export class RunGrower {
     this.latest = null;
     if (!ok || bytes === null || this.stopped || this.current === null) return;
     // A reading from before a miss may still raise, never start a quiet spell (Codex).
-    if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= (this.asking ?? this.current)) return;
+    // Nor lower a raise already queued (the blind ceiling, Codex r37).
+    if (this.latestRaiseOnly && targetBytes(bytes, this.floor, this.ceiling) <= Math.max(this.next ?? 0, this.asking ?? this.current)) return;
     // Only a reading taken after the last miss shows the metrics are back (Codex r32).
     // and the clock restarts from it, so a feed frozen on this sample
     // reaches the ceiling BLIND_MS after it (Codex r33).

@@ -1152,3 +1152,9 @@ test("review: a metrics answer that is not a list is a failed read", async () =>
   assert.deepEqual(missed, ["a"]);
   assert.equal(timers.at(-1)!.ms, POLL_MS * 2);
 });
+
+test("review: malformed runner metrics are no reading, never a throw", () => {
+  assert.equal(metricsBytes({ containers: {} } as never), null);
+  assert.equal(metricsBytes({ containers: [null] } as never), null);
+  assert.equal(metricsBytes({ containers: [{ name: "runner", usage: { memory: 5 } }] } as never), null);
+});
