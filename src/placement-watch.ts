@@ -50,6 +50,17 @@ const EVENT_FIELDS = `jsonpath={.involvedObject.uid}{"\\t"}{.reason}{"\\t"}{.las
 
 const LIMIT = /exceed limits for nodepool|node limits have been exhausted/i;
 
+/** An event's time in microseconds, at the precision it was written with
+ *  (eventTime and series.lastObservedTime carry microseconds, which
+ *  Date.parse drops); NaN for none. */
+function stamp(t: string | undefined): number {
+  if (!t) return NaN;
+  const ms = Date.parse(t);
+  if (!Number.isFinite(ms)) return NaN;
+  const frac = /\.(\d+)/.exec(t)?.[1] ?? "";
+  return ms * 1000 + Number(`${frac}000000`.slice(3, 6));
+}
+
 export interface PlacementWatch {
   /** Ends both watches. Safe to call more than once. `placed`: the caller
    *  knows it is placed (it is Ready) before the watch said so — a word
@@ -125,7 +136,10 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
       if (REFUSED.test(err)) return;
       // Open a while: the server ended it, start again at the first pause.
       const next = Date.now() - started >= PAUSE_MOST_MS ? PAUSE_FIRST_MS : pause;
-      const t = setTimeout(() => open(args, line, Math.min(next * 2, PAUSE_MOST_MS)), next);
+      const t = setTimeout(() => {
+        timers.delete(t);
+        open(args, line, Math.min(next * 2, PAUSE_MOST_MS));
+      }, next);
       t.unref?.();
       timers.add(t);
     };
@@ -159,11 +173,13 @@ export function watchPlacement(o: { ns: string; name: string; on: (kind: Placeme
     const message = f.slice(5).join("\t");
     if (uid && id && id !== uid) return;
     const nominated = reason === "Nominated" && message.startsWith("Pod should schedule on");
+    // On a machine being started (nodeclaim/…), or on one already running (node/…): only the first is "machine".
+    const starting = nominated && /nodeclaim\//.test(message) && !/(^|[\s,:])node\//.test(message);
     const failed = reason === "FailedScheduling" && message.startsWith("Failed to schedule pod");
     if (!nominated && !failed) return;
-    const at = Math.max(...[series, last, eventTime].map((t) => (t ? Date.parse(t) : NaN)).filter(Number.isFinite), 0);
+    const at = Math.max(...[series, last, eventTime].map(stamp).filter(Number.isFinite), 0);
     if (karpenter && at < karpenter.at) return;
-    karpenter = { kind: nominated ? "machine" : LIMIT.test(message) ? "capacity" : "placement", at };
+    karpenter = { kind: starting ? "machine" : nominated ? "placement" : LIMIT.test(message) ? "capacity" : "placement", at };
     tell();
   };
 

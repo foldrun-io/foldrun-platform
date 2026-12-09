@@ -212,6 +212,45 @@ test("watchPlacement: a watch that fails at once for a reason asking again can c
   }
 });
 
+test("watchPlacement: a pod nominated onto a machine already running is not 'starting a machine' (Codex r2)", async () => {
+  const { watchPlacement } = await import("../src/placement-watch.ts");
+  const s = stub({
+    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    eventLines: [`${POD}\tNominated\t2026-12-09T02:09:05Z\t\t\tPod should schedule on: node/ip-10-0-1-2.us-east-2.compute.internal`],
+  });
+  try {
+    const seen: (PlacementKind | null)[] = [];
+    const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
+    await until(() => seen.length > 0);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(seen, ["placement"]);
+    w.stop();
+  } finally {
+    s.done();
+  }
+});
+
+test("watchPlacement: two of the cluster's words in one millisecond are ordered by their microseconds, whatever order they arrive in (Codex r2)", async () => {
+  const { watchPlacement } = await import("../src/placement-watch.ts");
+  const s = stub({
+    podLines: [`${POD}\tPending\tFalse/Unschedulable`],
+    eventLines: [
+      `${POD}\tFailedScheduling\t\t2026-12-09T02:09:05.000900Z\t\tFailed to schedule pod, all available instance types exceed limits for nodepool: "runners"`,
+      `${POD}\tNominated\t\t2026-12-09T02:09:05.000100Z\t\tPod should schedule on: nodeclaim/runners-abc`,
+    ],
+  });
+  try {
+    const seen: (PlacementKind | null)[] = [];
+    const w = watchPlacement({ ns: "ns", name: "foldrun-run-x", on: (k) => seen.push(k) });
+    await until(() => seen.includes("capacity"));
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(seen.at(-1), "capacity", JSON.stringify(seen));
+    w.stop();
+  } finally {
+    s.done();
+  }
+});
+
 async function until(ok: () => boolean, ms = 5000) {
   const end = Date.now() + ms;
   while (!ok()) {
