@@ -759,10 +759,34 @@ async function readFingerprint(): Promise<string> {
   return `${r?.n ?? 0}:${r?.s ?? 0}`;
 }
 
+/** Without a database, the accounts' doors from their state files
+ *  (admin.ts writes <data>/operator/accounts/<tenant>.json): read with the
+ *  settings, never per request. A file that does not read is no door. */
+function readDoorFiles(): Map<string, AccountDoor> {
+  const doors = new Map<string, AccountDoor>();
+  const dir = path.join(dataRoot(), "operator", "accounts");
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return doors;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const door = parseAccountDoor((JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) as { plan?: { door?: unknown } }).plan?.door);
+      if (door !== null) doors.set(name.slice(0, -5), door);
+    } catch {
+      // a torn or unreadable file: no override for that account
+    }
+  }
+  return doors;
+}
+
 /** The accounts whose operator record grants (or refuses) the platform's
  *  model key. Without a database there is no operator console to set it. */
 async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; doors: Map<string, AccountDoor> }> {
-  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map() };
+  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: readDoorFiles() };
   const res = await ormRequired().execute(
     sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused, state->'plan'->'door' AS door FROM operator_accounts
         WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused' OR state->'plan' ? 'door'`,

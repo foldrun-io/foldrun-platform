@@ -163,10 +163,13 @@ export async function adminState<S extends AdminState = AdminState>(tenant: stri
 const auditAction = (action: string) => `operator.${action.replaceAll("-", "_")}`;
 
 /** Merge `patch` into the account's admin state and write the audit
- *  line for it — one transaction, so a change without its audit cannot exist. */
+ *  line for it — one transaction, so a change without its audit cannot exist.
+ *  `patch` may be a function of the state as it stands under the row's lock,
+ *  for a change that keeps part of what is there (a plan write that keeps a
+ *  field its caller did not name) without a read another write can overtake. */
 export async function updateAdminState<S extends AdminState = AdminState>(
   tenant: string,
-  patch: Partial<S>,
+  patchOrFn: Partial<S> | ((current: S) => Partial<S>),
   by: string,
   action: string,
   detail?: Record<string, unknown>,
@@ -174,7 +177,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   if (!SAFE.test(tenant)) throw new Error(`bad tenant name: ${tenant}`);
   const at = new Date().toISOString();
   if (!databaseEnabled()) {
-    const next = { ...readStateFile(tenant), ...patch, updatedAt: at, updatedBy: by } as S;
+    const current = readStateFile(tenant) as S;
+    const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
+    const next = { ...current, ...patch, updatedAt: at, updatedBy: by } as S;
     const file = stateFile(tenant);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
@@ -184,7 +189,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   return tx(async (t) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
-    const next = { ...((row?.state as S | undefined) ?? {}), ...patch, updatedAt: at, updatedBy: by } as S;
+    const current = ((row?.state as S | undefined) ?? {}) as S;
+    const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
+    const next = { ...current, ...patch, updatedAt: at, updatedBy: by } as S;
     // JSON drops undefined keys; a jsonb write must drop them the same way,
     // or `{ suspended: undefined }` would not lift a suspension.
     const stored = JSON.parse(JSON.stringify(next)) as S;

@@ -9,11 +9,12 @@
 // through the script every web pod shares:
 //   FOLDRUN_TEST_REDIS_URL=redis://127.0.0.1:6379 node --test tests/admission-door.test.ts
 
-import { test, after, beforeEach } from "node:test";
+import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { cache } from "../src/cache.ts";
+import { cache, cacheClient } from "../src/cache.ts";
 import { admit, accountLimit, resetLocalAdmission, Busy, type Permit } from "../src/admission.ts";
-import { accountDoor, ageSnapshotForTest, parseAccountDoor, PLATFORM_KEY_MAX_AGE_MS, resetSettingsSnapshot, setAccountDoorsForTest } from "../src/settings.ts";
+import { accountDoor, ageSnapshotForTest, loadSettings, parseAccountDoor, PLATFORM_KEY_MAX_AGE_MS, resetSettingsSnapshot, setAccountDoorsForTest } from "../src/settings.ts";
+import { deleteAdminState, updateAdminState } from "../src/admin.ts";
 
 const REDIS = process.env.FOLDRUN_TEST_REDIS_URL;
 // A database of its own on that Valkey, so this file's install permits never
@@ -29,6 +30,13 @@ function limits(over: Record<string, string>) {
   resetLocalAdmission();
 }
 
+// "in Valkey" must mean it (Codex): a client still connecting answers
+// nothing, and the door then counts locally, so connect first and say so.
+before(async () => {
+  if (!REDIS) return;
+  const c = await cacheClient();
+  assert.equal(c?.status, "ready", "Valkey answers");
+});
 beforeEach(() => resetSettingsSnapshot());
 after(() => {
   resetSettingsSnapshot();
@@ -46,16 +54,16 @@ const giveBack = async (ps: Permit[]) => {
 };
 
 test(`${MODE}: door off gets past the account's limit at every door, and still hits the install's cap`, async () => {
-  limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_DEPLOY: "2", FOLDRUN_ADMISSION_UPLOAD: "2", FOLDRUN_ADMISSION_INSTALL_CAP: "8" });
+  limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_DEPLOY: "2", FOLDRUN_ADMISSION_UPLOAD: "2", FOLDRUN_ADMISSION_INSTALL_CAP: "11" });
   const special = who();
   const other = who();
   setAccountDoorsForTest({ [special]: "off" });
   // Five starts at once, past the setting's 2: no 429.
   const starts = await take(5, "run_start", special);
-  // Past the deploy and upload settings too.
-  const deploys = await take(2, "deploy", special);
-  const uploads = await take(1, "upload", special);
-  // Eight held: the install's cap. The ninth is a 503 for this account too.
+  // Past the deploy and upload settings too, with room left at the install (Codex).
+  const deploys = await take(3, "deploy", special);
+  const uploads = await take(3, "upload", special);
+  // Eleven held: the install's cap. The next is a 503 for this account too.
   await assert.rejects(admit("run_start", special), (e: Busy) => e instanceof Busy && e.status === 503 && e.code === "busy_install");
   await assert.rejects(admit("upload", special), (e: Busy) => e.status === 503);
   // And for everyone else.
@@ -74,7 +82,8 @@ test(`${MODE}: door off with no install cap admits the burst`, async () => {
 });
 
 test(`${MODE}: door off with the start line on: ten at once, none waits for its own account and none is refused`, async () => {
-  limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_RUN_START_WAITING: "3", FOLDRUN_ADMISSION_WAIT_SECONDS: "1" });
+  // An install cap above the burst, so every start goes through the line's script (Codex).
+  limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_RUN_START_WAITING: "3", FOLDRUN_ADMISSION_WAIT_SECONDS: "1", FOLDRUN_ADMISSION_INSTALL_CAP: "50" });
   const special = who();
   setAccountDoorsForTest({ [special]: "off" });
   const t0 = Date.now();
@@ -138,4 +147,23 @@ test("a door is a whole number from 1 or \"off\"; anything else is no override",
   assert.equal(parseAccountDoor(7), 7);
   assert.equal(parseAccountDoor("7"), 7);
   for (const bad of [0, -1, 1.5, "on", "", null, undefined, true, {}, 100_001, "OFF"]) assert.equal(parseAccountDoor(bad), null, String(bad));
+});
+
+test("without a database, the door set in the account's state file is read with the settings (Codex)", async () => {
+  limits({ FOLDRUN_ADMISSION_RUN_START: "2" });
+  const a = `door-file-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await updateAdminState(a, { plan: { name: "unlimited", door: "off" } }, "op", "plan");
+    await loadSettings();
+    assert.equal(accountDoor(a), "off");
+    assert.equal(accountLimit("run_start", a), 0);
+    await updateAdminState(a, { plan: { name: "unlimited", door: 4 } }, "op", "plan");
+    await loadSettings();
+    assert.equal(accountLimit("run_start", a), 4);
+    await updateAdminState(a, { plan: { name: "unlimited" } }, "op", "plan");
+    await loadSettings();
+    assert.equal(accountLimit("run_start", a), 2);
+  } finally {
+    await deleteAdminState(a);
+  }
 });

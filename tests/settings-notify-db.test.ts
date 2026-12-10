@@ -114,6 +114,9 @@ test("an account's door set on its plan is heard at once, and lifted with the pl
     await A.updateAdminState(tenant, { plan: { name: "unlimited", concurrency: 1000, door: 6 } }, "op", "plan");
     assert.ok(await until(() => S.accountDoor(tenant) === 6), "a number");
     assert.equal(accountLimit("run_start", tenant), 6);
+    // A write given as a function of the locked row keeps what it does not name.
+    await A.updateAdminState(tenant, (cur) => ({ plan: { ...cur.plan, concurrency: 7 } }), "op", "plan");
+    assert.deepEqual((await A.adminState(tenant)).plan, { name: "unlimited", concurrency: 7, door: 6 });
     // A plan without a door (or a door that is not one) is the setting again.
     await A.updateAdminState(tenant, { plan: { name: "unlimited", concurrency: 1000 } }, "op", "plan");
     assert.ok(await until(() => S.accountDoor(tenant) === null), "and its removal");
