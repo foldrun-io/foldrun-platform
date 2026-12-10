@@ -412,7 +412,18 @@ async function takeOrWait(
       // "The install" with no install cap is a waiter whose account limit was
       // lifted as its wait ended: nothing refuses it now, so the caller
       // counts it with the limit as it stands (Codex).
-      if (v === 2 && cap <= 0) return null;
+      if (v === 2 && cap <= 0) {
+        // Taken in Valkey, where every pod counts it; counted here only if
+        // Valkey does not answer (Codex).
+        try {
+          const lim = limitOf();
+          const got = Number(await within(1_000, c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(lim), String(cap), id))) as 0 | 1 | 2;
+          seen.limit = lim;
+          return got;
+        } catch {
+          return null;
+        }
+      }
       if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;
       holdBy = v === 4 ? 2 : 1;
       if (!waited) {
