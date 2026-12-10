@@ -268,8 +268,13 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   const c = cache();
   const line = LINE_KEY[door] ? Math.max(0, Math.round(num(LINE_KEY[door]!, 0))) : 0;
   const waitMs = Math.max(0, num("admission.wait_seconds", 0)) * 1000;
-  if (c && line > 0 && waitMs > 0) {
-    verdict = await takeOrWait(c, door, tenant, acctKey, limit, cap, ttlMs, id, line, waitMs);
+  // Only counted (a lifted door, no install cap): nothing can refuse it, so no
+  // line — a Valkey that stops answering mid-wait must not turn it away (Codex).
+  const countOnly = limit <= 0 && cap <= 0;
+  if (c && line > 0 && waitMs > 0 && !countOnly) {
+    // The account's limit is read again on every look: a door put back, or a
+    // snapshot gone stale, while a start waits holds it (Codex).
+    verdict = await takeOrWait(c, door, tenant, acctKey, () => accountLimit(door, tenant), cap, ttlMs, id, line, waitMs);
   } else if (c) {
     try {
       verdict = Number(await c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id)) as 0 | 1 | 2;
@@ -281,8 +286,10 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
 
   if (verdict !== 0) {
     const scope = verdict === 1 ? "account" : "install";
-    noteRefused(door, scope, tenant, scope === "account" ? limit : cap);
-    throw new Busy(door, scope, scope === "account" ? limit : cap, retryAfter);
+    // The limit as it stands now: a start that waited may have seen it change.
+    const held = scope === "account" ? accountLimit(door, tenant) : cap;
+    noteRefused(door, scope, tenant, held);
+    throw new Busy(door, scope, held, retryAfter);
   }
 
   let given = false;
@@ -352,7 +359,7 @@ async function takeOrWait(
   door: Door,
   tenant: string,
   acctKey: string,
-  limit: number,
+  limitOf: () => number,
   cap: number,
   ttlMs: number,
   id: string,
@@ -365,7 +372,7 @@ async function takeOrWait(
   const lk = lineKey(tenant, door);
   let waited = false;
   // Until Valkey says which, what is configured to hold it (Codex r4 #2).
-  let holdBy: 1 | 2 = limit > 0 ? 1 : 2;
+  let holdBy: 1 | 2 = limitOf() > 0 ? 1 : 2;
   try {
     for (let look = 0; ; look++) {
       let v: number;
@@ -373,7 +380,7 @@ async function takeOrWait(
         // A look that gets no answer is given up at the deadline (and a
         // second more), never waited on past it (Codex r1 #4).
         if (look > 0 && Date.now() > deadline + 1_000) throw new LookTimeout("the line outlived its wait");
-        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limitOf()), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
       } catch (err) {
         // Out of the line and out of the sets — a grant whose answer never
         // came back is let go here, not held until its expiry (best effort).

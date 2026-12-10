@@ -110,6 +110,23 @@ test(`${MODE}: what was started with the door off still counts when the door com
   await next.release();
 });
 
+test("in Valkey: a start waiting for the install while its door comes back is held by the door, not granted (Codex)", { skip: REDIS ? false : "set FOLDRUN_TEST_REDIS_URL to run against Valkey" }, async () => {
+  limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_RUN_START_WAITING: "3", FOLDRUN_ADMISSION_WAIT_SECONDS: "1", FOLDRUN_ADMISSION_INSTALL_CAP: "4" });
+  const special = who();
+  const other = who();
+  setAccountDoorsForTest({ [special]: "off" });
+  const mine = await take(3, "run_start", special);
+  const theirs = await admit("run_start", other);
+  // The install is full: this start waits in the line.
+  const waiting = admit("run_start", special);
+  await new Promise((r) => setTimeout(r, 100));
+  // The operator puts the door back (2, and three are held); then room opens at the install.
+  setAccountDoorsForTest({});
+  await theirs.release();
+  await assert.rejects(waiting, (e: Busy) => e instanceof Busy && e.status === 429 && e.code === "busy_account" && e.limit === 2);
+  await giveBack(mine);
+});
+
 test(`${MODE}: a numeric door is that account's run starts at once; its other doors keep the settings`, async () => {
   limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_DEPLOY: "1" });
   const a = who();
