@@ -271,25 +271,32 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   // Only counted (a lifted door, no install cap): nothing can refuse it, so no
   // line — a Valkey that stops answering mid-wait must not turn it away (Codex).
   const countOnly = limit <= 0 && cap <= 0;
+  // The account limit each decision was made with, for the refusal's words.
+  const seen = { limit };
   if (c && line > 0 && waitMs > 0 && !countOnly) {
     // The account's limit is read again on every look: a door put back, or a
     // snapshot gone stale, while a start waits holds it (Codex).
-    verdict = await takeOrWait(c, door, tenant, acctKey, () => accountLimit(door, tenant), cap, ttlMs, id, line, waitMs);
+    verdict = await takeOrWait(c, door, tenant, acctKey, () => (seen.limit = accountLimit(door, tenant)), cap, ttlMs, id, line, waitMs);
   } else if (c) {
     try {
-      verdict = Number(await c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id)) as 0 | 1 | 2;
+      const take = c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id);
+      // Only counted, it is bounded: a Valkey that takes the call and never
+      // answers must not hold a start nothing can refuse (Codex). Given up,
+      // it is counted here, and the permit lapses there if it landed.
+      verdict = Number(await (countOnly ? within(1_000, take) : take)) as 0 | 1 | 2;
     } catch {
       // Valkey did not answer: this process's own count, below.
     }
   }
-  if (verdict === null) verdict = takeLocal(acctKey, limit, cap, ttlMs, id);
+  // Counted here, with the limit as it stands now (a door put back while
+  // Valkey failed holds it, Codex).
+  if (verdict === null) verdict = takeLocal(acctKey, (seen.limit = accountLimit(door, tenant)), cap, ttlMs, id);
 
   if (verdict !== 0) {
     const scope = verdict === 1 ? "account" : "install";
-    // The limit as it stands now: a start that waited may have seen it change.
-    const held = scope === "account" ? accountLimit(door, tenant) : cap;
-    noteRefused(door, scope, tenant, held);
-    throw new Busy(door, scope, held, retryAfter);
+    const hit = scope === "account" ? seen.limit : cap;
+    noteRefused(door, scope, tenant, hit);
+    throw new Busy(door, scope, hit, retryAfter);
   }
 
   let given = false;
