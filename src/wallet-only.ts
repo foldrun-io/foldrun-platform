@@ -102,14 +102,24 @@ function refresh(tenant: string, entry: { usd: number | null; at: number; readin
  * the same reason). Only asked when a step or a door names a wallet-only
  * model, so no account is read for nothing; no timer.
  */
-export function knownUnfunded(tenant: string): boolean {
-  // Bounded: accounts not asked about for half an hour are let go (Codex review).
-  if (known.size > 1000) for (const [t, e] of known) if (Date.now() - e.at > 30 * 60_000 && !e.reading) known.delete(t);
+let swept = 0;
+function reading(tenant: string): { usd: number | null; at: number; reading: boolean } {
+  // Bounded: accounts not asked about for half an hour are let go, looked
+  // for at most once a minute (Codex review).
+  if (known.size > 1000 && Date.now() - swept > 60_000) {
+    swept = Date.now();
+    for (const [t, e] of known) if (Date.now() - e.at > 30 * 60_000 && !e.reading) known.delete(t);
+  }
   let entry = known.get(tenant);
   if (!entry) {
     entry = { usd: null, at: 0, reading: false };
     known.set(tenant, entry);
   }
+  return entry;
+}
+
+export function knownUnfunded(tenant: string): boolean {
+  const entry = reading(tenant);
   // Only a fresh zero blocks: an older one is being read again, and until
   // it is back the answer is "not known" (Codex review).
   if (Date.now() - entry.at > FRESH_MS) {
@@ -117,6 +127,17 @@ export function knownUnfunded(tenant: string): boolean {
     return false;
   }
   return entry.usd !== null && !(entry.usd > 0);
+}
+
+/** Is it known, from a fresh reading, that the account HAS top-ups? For a
+ *  default the account did not choose: unknown is a no (Codex review). */
+export function knownFunded(tenant: string): boolean {
+  const entry = reading(tenant);
+  if (Date.now() - entry.at > FRESH_MS) {
+    refresh(tenant, entry);
+    return false;
+  }
+  return entry.usd !== null && entry.usd > 0;
 }
 
 /** Tests: the reading behind knownUnfunded, and wait for it for `tenant`. */

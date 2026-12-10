@@ -1771,7 +1771,9 @@ export async function admitCall(
           // cannot all fit the last cent (Codex review). Held at its true
           // bound where a limit binds, as extra usage is.
           await deps.planLock(who.tenant, async (): Promise<Outcome> => {
-            const bound = (await deps.extraUsage(who.tenant))?.capUsd != null ? Math.max(walletBound, trueBound) : walletBound;
+            // Held at its true bound: the top-ups are a prepaid limit, so a
+            // call must not be able to settle past them (Codex review).
+            const bound = Math.max(walletBound, trueBound);
             const over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound));
             if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's models:") ? over.message : `foldrun's models: ${over.message}` } };
             return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
