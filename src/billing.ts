@@ -114,7 +114,7 @@ export interface PlanTerms {
 /** The plan's allowance as an account sees it: one bar per window, a
  *  percentage and when it resets, never the figures behind it. */
 export interface PlanAllowanceBars {
-  windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string }[];
+  windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string; /** A cap holds this window below the plan's credit. */ capped?: boolean }[];
   /** The GB of stored files the plan includes. */
   storageGb: number;
   extraUsage: boolean;

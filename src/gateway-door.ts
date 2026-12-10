@@ -291,6 +291,9 @@ export interface GatewayWho {
   requireCustomer?: boolean;
   /** An API key's model grant (one key), not a gateway key. */
   apiKey?: boolean;
+  /** The key sees the whole account (no project scope): its usage answer may
+   *  carry the account's wallet, as the dashboard shows it to such a member. */
+  wide?: true;
   tenant: string;
   grant: GatewayGrant;
   /** FOL-595: the member who pays for this key's calls (a user id): the
@@ -377,7 +380,7 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
   if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
-  return { who: { keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(payer ? { payer } : {}) } };
+  return { who: { keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(!record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
 async function readBody(req: http.IncomingMessage): Promise<Buffer | "too-large"> {
@@ -406,6 +409,19 @@ export interface GatewayUsage {
    *  window, the part used (null: counted, no limit) and when it starts
    *  again. Percentages only: what stands behind them is the operator's. */
   limits?: { name: string; percent: number | null; resetsAt: string }[];
+  /** The account's live plan by name ("Pro"), for a key that sees the whole account. */
+  plan?: string;
+  /** What the account may still spend, as the wallet shows it: top-ups plus
+   *  the plan's credit left. Only for a key that sees the whole account (a
+   *  project-scoped one is not shown the account's money, as on the dashboard). */
+  leftUsd?: number;
+  /** The plan's windows: with a plan credit, only the caps that hold it
+   *  (`capped`); without one, the plan's own allowance per window. */
+  caps?: { name: string; percent: number; resetsAt: string; capped?: true }[];
+  /** False when the plan has no room now and the wallet does not carry on. */
+  room?: boolean;
+  /** billing.credits_per_usd: amounts on the line are in credits when set. */
+  creditsPerUsd?: number;
 }
 
 /** Usage answers are kept this long per key and pod: Claude Code redraws its
@@ -415,6 +431,7 @@ const usageCache = new Map<string, { at: number; usage: GatewayUsage }>();
 /** For tests: forget every cached answer. */
 export function resetGatewayUsageCacheForTests(): void {
   usageCache.clear();
+  accountLineCache.clear();
 }
 
 /** One key, whatever made it (owner, 2 Dec 2026: "one api key to every
@@ -484,7 +501,61 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
   return { ...base, jobLimits: writtenLimitsOf(who) };
 }
 
+/** The account's figures for the status line, kept per account this long:
+ *  they read the ledger, and the line needs no fresher number. */
+const ACCOUNT_LINE_MS = 30_000;
+const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
+type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room">;
+
+/** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
+function creditsRate(): number | undefined {
+  const v = setting("billing.credits_per_usd");
+  if (typeof v === "number" && v > 0) return v;
+  const c = billing().meterRates?.()?.creditUsd;
+  return typeof c === "number" && c > 0 ? Math.round((1 / c) * 1e6) / 1e6 : undefined;
+}
+
+/** The plan, the money left and the caps, as the wallet and the plan page
+ *  show them; null where billing does not give them or they cannot be read
+ *  (the line then says what it said before). */
+async function accountLineOf(tenant: string, now: number): Promise<AccountLine | null> {
+  const hit = accountLineCache.get(tenant);
+  if (hit && now - hit.at < ACCOUNT_LINE_MS) return hit.v;
+  const b = billing();
+  let v: AccountLine | null = null;
+  if (b.accountCredits && b.enabled()) {
+    try {
+      const [credits, balance] = await Promise.all([b.accountCredits(tenant), b.balanceUsd(tenant)]);
+      const a = credits?.allowance ?? null;
+      const live = credits?.plan?.status === "active" ? credits.plan.name : undefined;
+      const caps = (a?.windows ?? [])
+        .filter((w) => (a?.credit ? w.capped === true : true) && typeof w.usedPct === "number")
+        .map((w) => ({ name: w.name, percent: Math.min(100, w.usedPct as number), resetsAt: w.resetsAt, ...(w.capped ? { capped: true as const } : {}) }));
+      v = {
+        ...(live ? { plan: live } : {}),
+        leftUsd: Math.max(0, Number((Math.max(0, balance) + (a?.credit?.leftUsd ?? 0)).toFixed(6))),
+        ...(caps.length ? { caps } : {}),
+        ...(a ? { room: a.room || a.extraUsage } : {}),
+      };
+    } catch (err) {
+      opsError("gateway.usage_account_not_read", err);
+    }
+  }
+  if (accountLineCache.size >= 10_000) accountLineCache.clear();
+  accountLineCache.set(tenant, { at: now, v });
+  return v;
+}
+
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
+  const own = await keyUsageOf(who, now);
+  if (!who.wide) return own;
+  const acct = await accountLineOf(who.tenant, now.getTime());
+  if (!acct) return own;
+  const rate = creditsRate();
+  return { ...own, ...acct, ...(rate ? { creditsPerUsd: rate } : {}) };
+}
+
+async function keyUsageOf(who: GatewayWho, now: Date): Promise<GatewayUsage> {
   const day = dayOf(now);
   // A login key runs on the operator's Claude login: nothing is metered.
   // So does any key of an account on its subscription (onPlanKey).
@@ -508,19 +579,44 @@ export async function usageOf(who: GatewayWho, now = new Date()): Promise<Gatewa
 }
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
+/** An amount as the line shows it: credits when the console sets a rate, else dollars. */
+const amountOf = (n: number, rate: number | undefined, down = false) => {
+  if (!rate) return usd(n);
+  const c = n * rate;
+  return `${(down ? Math.floor(c + 1e-9) : Math.round(c)).toLocaleString("en-US")} credits`;
+};
+/** "312 of 2,000 credits", or "$3.12 of $20.00" with no rate. */
+const amountOfMost = (n: number, most: number, rate: number | undefined) =>
+  rate ? `${Math.round(n * rate).toLocaleString("en-US")} of ${amountOf(most, rate)}` : `${usd(n)} of ${usd(most)}`;
+const WINDOW_WORD: Record<string, string> = { week: "weekly cap", month: "monthly cap" };
 
-/** One line for Claude Code's status line:
- *  `foldrun · $3.12 of $20.00 · today $1.10 of $5.00`. */
+/** One line for Claude Code's status line. A key that sees the whole account:
+ *  `foldrun · Pro · 12,400 credits left · weekly cap 40%`; else what the key
+ *  itself may spend: `foldrun · 312 credits of 2,000 · today 110 of 500`. */
 export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
   const name = BRAND_NAMES[brand];
+  const rate = u.creditsPerUsd;
+  if (u.leftUsd !== undefined) {
+    const parts = [name];
+    if (u.plan) parts.push(u.plan);
+    parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
+    if (u.metered) {
+      if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
+      if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);
+    }
+    const keyReached = u.metered && ((u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd));
+    const reached = keyReached || u.room === false || (u.caps ?? []).some((w) => w.percent >= 100);
+    return `${parts.join(" · ")}${reached ? " · limit reached" : ""}`;
+  }
   if (!u.metered) {
     // A share that is kept: each window's part used, `limit reached` at 100%.
     const parts = (u.limits ?? []).filter((w) => w.percent !== null).map((w) => ({ name: w.name, pct: w.percent as number }));
     if (!parts.length) return `${name} · included in your plan`;
     return `${name} · ${parts.map((x) => `${x.name} ${Math.min(x.pct, 100)}%`).join(" · ")}${parts.some((x) => x.pct >= 100) ? " · limit reached" : ""}`;
   }
-  const all = u.capUsd === null ? `${usd(u.spentUsd)} spent` : `${usd(u.spentUsd)} of ${usd(u.capUsd)}`;
-  const today = u.dailyUsd === null ? `today ${usd(u.todayUsd)}` : `today ${usd(u.todayUsd)} of ${usd(u.dailyUsd)}`;
+  const all = u.capUsd === null ? `${amountOf(u.spentUsd, rate)} spent` : amountOfMost(u.spentUsd, u.capUsd, rate);
+  const today = u.dailyUsd === null ? `today ${amountOf(u.todayUsd, rate)}` : `today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`;
   const reached = (u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd);
   return `${name} · ${all} · ${today}${reached ? " · limit reached" : ""}`;
 }

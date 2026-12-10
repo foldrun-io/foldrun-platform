@@ -32,7 +32,7 @@ export const SUBSCRIPTION_REQUIRED = "subscription_required";
 export const BILLING_UNREADABLE = "billing_unreadable";
 
 export const SUBSCRIPTION_REQUIRED_MESSAGE =
-  "this account has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `foldrun billing plan pro`) to start new work; your balance, billing and history stay as they are";
+  "this account has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `koder billing plan pro`) to start new work; your balance, billing and history stay as they are";
 export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not be read just now — nothing was started or charged; try again in a moment";
 
 /** A refusal before any work or money: an HTTP status and a code. */

@@ -2202,6 +2202,33 @@ test("usage lines: a login key is not metered; a spent limit says so", () => {
   assert.equal(door.usageLine({ ...u, metered: false }), "foldrun · included in your plan");
 });
 
+test("usage lines in credits: the plan, what is left and the caps for a key that sees the account", () => {
+  const plan = { metered: false, capUsd: null, dailyUsd: null, spentUsd: 0, todayUsd: 0, day: "2026-12-11", creditsPerUsd: 100 };
+  // The plan's credit and the top-ups, rounded down: never more than there is.
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 124.009 }), "foldrun · Pro · 12,400 credits left");
+  assert.equal(
+    door.usageLine({ ...plan, plan: "Pro", leftUsd: 124, caps: [{ name: "week", percent: 40, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }),
+    "foldrun · Pro · 12,400 credits left · weekly cap 40%",
+  );
+  // A plan with no credit set: its own windows, not called caps.
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, caps: [{ name: "month", percent: 42, resetsAt: "2027-01-01T00:00:00Z" }] }), "foldrun · Pro · 0 credits left · month 42%");
+  // A cap used up, or no room the wallet carries on from.
+  assert.equal(
+    door.usageLine({ ...plan, plan: "Max", leftUsd: 10, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }),
+    "foldrun · Max · 1,000 credits left · weekly cap 100% · limit reached",
+  );
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, room: false }), "foldrun · Pro · 0 credits left · limit reached");
+  // No plan (the wallet alone) and a key with its own limits: the key's in credits too.
+  const key = { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 3.12, todayUsd: 1.1, day: "2026-12-11", creditsPerUsd: 100 };
+  assert.equal(door.usageLine({ ...key, leftUsd: 12.4 }), "foldrun · 1,240 credits left · this key 312 of 2,000 credits · today 110 of 500 credits");
+  assert.equal(door.usageLine({ ...key, capUsd: null, dailyUsd: null, leftUsd: 12.4 }), "foldrun · 1,240 credits left");
+  // A key that does not see the account: what the key spent, in credits.
+  assert.equal(door.usageLine(key), "foldrun · 312 of 2,000 credits · today 110 of 500 credits");
+  // No rate set: dollars, as before.
+  assert.equal(door.usageLine({ ...plan, creditsPerUsd: undefined, plan: "Pro", leftUsd: 124 }), "foldrun · Pro · $124.00 left");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 124 }, "cloudagent"), "CloudAgent · Pro · 12,400 credits left");
+});
+
 test("usage asks have their own rate: a busy status line never uses up the key's call rate", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", { id: "kusage-rate" });
