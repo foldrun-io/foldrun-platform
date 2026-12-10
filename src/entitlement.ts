@@ -119,6 +119,18 @@ export async function dispatchRefusal(tenant: string, runId?: string): Promise<B
       return "retry";
     }
   }
+  // Plan credit pays Claude only (billing().planClaudeOnly): the run's
+  // compute is the top-ups', judged again here with its own hold in.
+  if (b.planClaudeOnly?.() === true && b.walletOnlyRoom) {
+    try {
+      // A compute waiver keeps the older gate (credits.ts assertFunds).
+      if ((await b.waive(tenant))?.compute) return null;
+      const over = await b.walletOnlyRoom(tenant, 0, "run");
+      return over ? new BillingRefusal(over.message, over.status, over.code) : null;
+    } catch {
+      return "retry";
+    }
+  }
   let cover;
   try {
     cover = (await b.computeCover?.(tenant)) ?? null;

@@ -326,7 +326,9 @@ const realDeps: SocketDeps = {
   },
   funds: async (tenant) => {
     try {
-      await billing().assertFunds(tenant);
+      // A socket's open time is compute: paid from top-ups once plan credit
+      // pays Claude only (billing().planClaudeOnly).
+      await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true });
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : String(err);

@@ -25,7 +25,7 @@
 // count, so a pure-subscription account with an empty top-up balance cannot
 // use these models.
 
-import { isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
+import { isSupplyProvider, SUPPLY_PROVIDER_NAMES, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing } from "./billing.ts";
 import { setting } from "./settings.ts";
 import { entitlementOf } from "./entitlement.ts";
@@ -35,6 +35,11 @@ export const WALLET_ONLY_UNFUNDED = "wallet_only_unfunded";
 
 /** The providers paid from top-ups only, from the console. */
 export function walletOnlyProviders(): SupplyProviderName[] {
+  // Once plan credit pays Claude only (billing().planClaudeOnly, owner 8 and
+  // 10 Dec 2026), every provider but Anthropic is, whatever the list says:
+  // one left off it would otherwise reach the wallet as extra usage, by the
+  // switch, and draw a plan grant (Codex design review).
+  if (billing().enabled() && billing().planClaudeOnly?.() === true) return SUPPLY_PROVIDER_NAMES.filter((p) => p !== "anthropic");
   const raw = String(setting("models.supply.wallet_only") ?? "");
   // Never Anthropic: Claude is the subscription's, on the login pool, which
   // no wallet-only admission stands in front of (the setting refuses it too;
@@ -81,6 +86,13 @@ export async function toppedUpUsd(tenant: string): Promise<number | null> {
   if (b.toppedUpUsd) return b.toppedUpUsd(tenant);
   // An install with one pot: what pays for tokens is what it holds.
   return b.boughtBalanceUsd ? b.boughtBalanceUsd(tenant) : b.balanceUsd(tenant);
+}
+
+/** The refusal of one of foldrun's tools with nothing topped up, once plan
+ *  credit pays Claude only (billing().planClaudeOnly). */
+export function toolTopUpRefusal(model: string): { status: number; message: string; code: string } {
+  const tool = model.startsWith("tool:") ? model.slice(5) : model;
+  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up from $5 under Billing (\`foldrun billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
 // ---------------------------------------------- the runner's synchronous ask
