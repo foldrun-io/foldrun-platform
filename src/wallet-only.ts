@@ -62,7 +62,8 @@ export function walletOnlyRefusal(provider: string, model?: string): { status: n
  *  the top-ups, or no limit for an account the operator charges nothing
  *  (admitCall admits it the same way: Codex review). */
 export async function walletOnlyFunds(tenant: string): Promise<number | null> {
-  const e = await entitlementOf(tenant);
+  // At the model door, as admitCall asks it (Codex review).
+  const e = await entitlementOf(tenant, { door: "model" });
   if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
   return toppedUpUsd(tenant);
 }
@@ -102,6 +103,8 @@ function refresh(tenant: string, entry: { usd: number | null; at: number; readin
  * model, so no account is read for nothing; no timer.
  */
 export function knownUnfunded(tenant: string): boolean {
+  // Bounded: accounts not asked about for half an hour are let go (Codex review).
+  if (known.size > 1000) for (const [t, e] of known) if (Date.now() - e.at > 30 * 60_000 && !e.reading) known.delete(t);
   let entry = known.get(tenant);
   if (!entry) {
     entry = { usd: null, at: 0, reading: false };

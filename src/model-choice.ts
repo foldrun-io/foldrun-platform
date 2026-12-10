@@ -558,6 +558,8 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model?: stri
   // Paid from top-ups only (wallet-only.ts): known to have none, the step is
   // refused with the reason up front; not known yet, it goes ahead and the
   // gateway decides its first call.
+  // Bedrock is spoken only at foldrun's door: a step must go there (Codex review).
+  if (provider === "bedrock" && process.env.FOLDRUN_MODEL_DOOR !== "1") return { kind: "refused", reason: `${SUPPLY_TITLES.bedrock}'s models run only through foldrun's model door, which this platform has not turned on` };
   if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
   const choice = { provider };
   const tiers = supplyTiers(choice.provider);
@@ -624,6 +626,8 @@ export interface CatalogModel {
   /** Why it is not available to this account now, where that is the
    *  account's to change (a wallet-only model with no top-up balance). */
   reason?: string;
+  /** A top-up would make it available (the dashboard links to Billing). */
+  topUp?: true;
   /** Through foldrun's API with an account key — `foldrun code` on a
    *  computer, your own programs: the provider's key, plan cover by provider. */
   api: { available: boolean; covered: boolean; payer?: string; reason?: string };
@@ -660,8 +664,10 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
   // never covered, whatever the plan. Read once, only when one is listed.
   const anyWalletOnly = hosted && prices.some((p) => walletOnlyProvider(p.provider));
-  const topped = anyWalletOnly ? await walletOnlyFunds(tenant).catch(() => null) : null;
-  const unfunded = !(topped !== null && topped > 0);
+  // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
+  const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
+  const unfunded = !(typeof topped === "number" && topped > 0);
+  const whyNot = topped === undefined ? "this account's wallet could not be read just now — try again in a moment" : walletOnlyReason();
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const wo = walletOnlyProvider(p.provider);
@@ -679,8 +685,8 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       available: ready.has(p.provider) && !blocked,
       covered: wo ? false : (covers[i] ?? false),
       ...(wo ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER } : {}),
-      ...(blocked && ready.has(p.provider) ? { reason: walletOnlyReason() } : {}),
-      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: walletOnlyReason() } : {}) },
+      ...(blocked && ready.has(p.provider) ? { reason: whyNot, ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
+      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};

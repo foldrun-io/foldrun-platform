@@ -221,7 +221,12 @@ const realDeps: GatewayDeps = {
   meterPot: async (tenant) => (await billing().meterPot?.(tenant)) ?? null,
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
-  walletOnlyRoom: async (tenant, usd) => (await billing().walletOnlyRoom?.(tenant, usd)) ?? null,
+  // A billing that cannot check the money is a wait, never a yes (Codex review).
+  walletOnlyRoom: async (tenant, usd) => {
+    const b = billing();
+    if (!b.walletOnlyRoom) return b.enabled() ? { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } : null;
+    return b.walletOnlyRoom(tenant, usd);
+  },
   extraUsageRoom: async (tenant, usd, opts) => (await billing().extraUsageRoom?.(tenant, usd, opts)) ?? null,
 };
 
