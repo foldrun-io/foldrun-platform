@@ -291,8 +291,10 @@ export interface GatewayWho {
   requireCustomer?: boolean;
   /** An API key's model grant (one key), not a gateway key. */
   apiKey?: boolean;
-  /** The key sees the whole account (no project scope): its usage answer may
-   *  carry the account's wallet, as the dashboard shows it to such a member. */
+  /** An API key with no project scope: it reads GET /v1/billing's whole
+   *  wallet already, so its usage answer may carry the same figures. A
+   *  gateway-only key never does: it opens the model door alone, and its
+   *  holder (a delegated machine) is not shown the account's money (Codex). */
   wide?: true;
   tenant: string;
   grant: GatewayGrant;
@@ -380,7 +382,7 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
   if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
-  return { who: { keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(!record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
+  return { who: { keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
 async function readBody(req: http.IncomingMessage): Promise<Buffer | "too-large"> {
@@ -418,8 +420,10 @@ export interface GatewayUsage {
   /** The plan's windows: with a plan credit, only the caps that hold it
    *  (`capped`); without one, the plan's own allowance per window. */
   caps?: { name: string; percent: number; resetsAt: string; capped?: true }[];
-  /** False when the plan has no room now and the wallet does not carry on. */
+  /** False when the plan has no room now. */
   room?: boolean;
+  /** With no room: pay as you go is on, so the wallet may carry on. */
+  extraUsage?: boolean;
   /** billing.credits_per_usd: amounts on the line are in credits when set. */
   creditsPerUsd?: number;
 }
@@ -505,7 +509,7 @@ async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promis
  *  they read the ledger, and the line needs no fresher number. */
 const ACCOUNT_LINE_MS = 30_000;
 const accountLineCache = new Map<string, { at: number; v: AccountLine | null }>();
-type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room">;
+type AccountLine = Pick<GatewayUsage, "plan" | "leftUsd" | "caps" | "room" | "extraUsage">;
 
 /** The console's credits rate, as every other surface reads it (index.ts creditsPerUsd). */
 function creditsRate(): number | undefined {
@@ -514,6 +518,9 @@ function creditsRate(): number | undefined {
   const c = billing().meterRates?.()?.creditUsd;
   return typeof c === "number" && c > 0 ? Math.round((1 / c) * 1e6) / 1e6 : undefined;
 }
+
+/** Tests: the rate the line uses here (the hosted build has one, the public none). */
+export const usageCreditsRateForTests = (): number | undefined => creditsRate();
 
 /** The plan, the money left and the caps, as the wallet and the plan page
  *  show them; null where billing does not give them or they cannot be read
@@ -528,6 +535,9 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
       const [credits, balance] = await Promise.all([b.accountCredits(tenant), b.balanceUsd(tenant)]);
       const a = credits?.allowance ?? null;
       const live = credits?.plan?.status === "active" ? credits.plan.name : undefined;
+      // A live plan whose allowance was not read: its credit is unknown, so
+      // no total is said rather than the top-ups alone (Codex).
+      if (live && !a) throw new Error("the plan's allowance was not read");
       const caps = (a?.windows ?? [])
         .filter((w) => (a?.credit ? w.capped === true : true) && typeof w.usedPct === "number")
         .map((w) => ({ name: w.name, percent: Math.min(100, w.usedPct as number), resetsAt: w.resetsAt, ...(w.capped ? { capped: true as const } : {}) }));
@@ -535,7 +545,7 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
         ...(live ? { plan: live } : {}),
         leftUsd: Math.max(0, Number((Math.max(0, balance) + (a?.credit?.leftUsd ?? 0)).toFixed(6))),
         ...(caps.length ? { caps } : {}),
-        ...(a ? { room: a.room || a.extraUsage } : {}),
+        ...(a ? { room: a.room, extraUsage: a.extraUsage } : {}),
       };
     } catch (err) {
       opsError("gateway.usage_account_not_read", err);
@@ -547,12 +557,11 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
 }
 
 export async function usageOf(who: GatewayWho, now = new Date()): Promise<GatewayUsage> {
-  const own = await keyUsageOf(who, now);
+  const rate = creditsRate();
+  const own = { ...(await keyUsageOf(who, now)), ...(rate ? { creditsPerUsd: rate } : {}) };
   if (!who.wide) return own;
   const acct = await accountLineOf(who.tenant, now.getTime());
-  if (!acct) return own;
-  const rate = creditsRate();
-  return { ...own, ...acct, ...(rate ? { creditsPerUsd: rate } : {}) };
+  return acct ? { ...own, ...acct } : own;
 }
 
 async function keyUsageOf(who: GatewayWho, now: Date): Promise<GatewayUsage> {
@@ -599,6 +608,11 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
   if (u.leftUsd !== undefined) {
     const parts = [name];
     if (u.plan) parts.push(u.plan);
+    // No room in the plan, said first (a narrow status line cuts the end): a
+    // stop, or the wallet carrying on with pay as you go (Codex).
+    const planStop = u.room === false && !u.extraUsage;
+    if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
+    if (planStop) parts.push("limit reached");
     parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
     for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
     if (u.metered) {
@@ -606,7 +620,10 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
       if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);
     }
     const keyReached = u.metered && ((u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd));
-    const reached = keyReached || u.room === false || (u.caps ?? []).some((w) => w.percent >= 100);
+    // Whether the plan binds is billing's own answer (room), never a rounded
+    // percentage; a login key's own share counts too (Codex).
+    const shareReached = !u.metered && (u.limits ?? []).some((w) => w.percent !== null && w.percent >= 100);
+    const reached = !planStop && (keyReached || shareReached);
     return `${parts.join(" · ")}${reached ? " · limit reached" : ""}`;
   }
   if (!u.metered) {
