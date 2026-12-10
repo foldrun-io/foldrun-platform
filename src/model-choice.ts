@@ -574,6 +574,9 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model?: stri
  *  each provider and why one is not available, the price list and the day's
  *  spend against the cap — the money in what the account pays (the margin
  *  applied). Never a key. */
+/** Who pays a wallet-only model, as the catalogue says it. */
+const WALLET_ONLY_PAYER = "wallet top-ups";
+
 export interface FoldrunModelsView {
   /** The platform offers foldrun's models at all: hosted, switched on, and
    *  at least one provider ready. */
@@ -613,12 +616,15 @@ export interface CatalogModel {
   covered: boolean;
   /** Paid from wallet top-ups only, never by a plan (wallet-only.ts). */
   walletOnly?: true;
+  /** Who pays, where it is not the plan-or-pay-as-you-go `covered` says
+   *  (koder's /model shows it): "wallet top-ups" for a wallet-only model. */
+  payer?: string;
   /** Why it is not available to this account now, where that is the
    *  account's to change (a wallet-only model with no top-up balance). */
   reason?: string;
   /** Through foldrun's API with an account key — `foldrun code` on a
    *  computer, your own programs: the provider's key, plan cover by provider. */
-  api: { available: boolean; covered: boolean };
+  api: { available: boolean; covered: boolean; payer?: string; reason?: string };
 }
 
 export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsView> {
@@ -670,9 +676,9 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       ...(p.over ? { over: p.over } : {}),
       available: ready.has(p.provider) && !blocked,
       covered: wo ? false : (covers[i] ?? false),
-      ...(wo ? { walletOnly: true as const } : {}),
-      ...(blocked && (ready.has(p.provider) || apiReady.has(p.provider)) ? { reason: walletOnlyReason() } : {}),
-      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false) },
+      ...(wo ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER } : {}),
+      ...(blocked && ready.has(p.provider) ? { reason: walletOnlyReason() } : {}),
+      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: walletOnlyReason() } : {}) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};
