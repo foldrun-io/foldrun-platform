@@ -28,6 +28,7 @@
 import { isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing } from "./billing.ts";
 import { setting } from "./settings.ts";
+import { entitlementOf } from "./entitlement.ts";
 
 /** The answer's code where the refusal is "top up first". */
 export const WALLET_ONLY_UNFUNDED = "wallet_only_unfunded";
@@ -35,7 +36,10 @@ export const WALLET_ONLY_UNFUNDED = "wallet_only_unfunded";
 /** The providers paid from top-ups only, from the console. */
 export function walletOnlyProviders(): SupplyProviderName[] {
   const raw = String(setting("models.supply.wallet_only") ?? "");
-  return raw.split(",").map((x) => x.trim()).filter(isSupplyProvider);
+  // Never Anthropic: Claude is the subscription's, on the login pool, which
+  // no wallet-only admission stands in front of (the setting refuses it too;
+  // Codex review).
+  return raw.split(",").map((x) => x.trim()).filter((p): p is SupplyProviderName => isSupplyProvider(p) && p !== "anthropic");
 }
 
 /** Is this provider's every model paid from top-ups only? */
@@ -52,6 +56,15 @@ export function walletOnlyReason(): string {
 /** The refusal of a call to a wallet-only model with nothing topped up. */
 export function walletOnlyRefusal(provider: string, model?: string): { status: number; message: string; code: string } {
   return { status: 402, message: `foldrun's models: ${model ? `${provider}/${model}` : `${provider}'s models`} ${walletOnlyReason().replace("this account has", "your wallet has")}`, code: WALLET_ONLY_UNFUNDED };
+}
+
+/** What may pay a wallet-only model, for the catalogue and a step's supply:
+ *  the top-ups, or no limit for an account the operator charges nothing
+ *  (admitCall admits it the same way: Codex review). */
+export async function walletOnlyFunds(tenant: string): Promise<number | null> {
+  const e = await entitlementOf(tenant);
+  if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
+  return toppedUpUsd(tenant);
 }
 
 /** What the account's top-ups hold now, in dollars; null where nothing is
@@ -73,7 +86,7 @@ let readerForTests: ((tenant: string) => Promise<number | null>) | null = null;
 function refresh(tenant: string, entry: { usd: number | null; at: number; reading: boolean }): void {
   if (entry.reading) return;
   entry.reading = true;
-  void (readerForTests ?? toppedUpUsd)(tenant)
+  void (readerForTests ?? walletOnlyFunds)(tenant)
     .then((usd) => Object.assign(entry, { usd, at: Date.now(), reading: false }))
     // Unknown stays unknown: the gateway decides each call anyway.
     .catch(() => Object.assign(entry, { reading: false }));
@@ -94,8 +107,12 @@ export function knownUnfunded(tenant: string): boolean {
     entry = { usd: null, at: 0, reading: false };
     known.set(tenant, entry);
   }
-  if (Date.now() - entry.at > FRESH_MS) refresh(tenant, entry);
-  if (entry.at === 0) return false;
+  // Only a fresh zero blocks: an older one is being read again, and until
+  // it is back the answer is "not known" (Codex review).
+  if (Date.now() - entry.at > FRESH_MS) {
+    refresh(tenant, entry);
+    return false;
+  }
   return entry.usd !== null && !(entry.usd > 0);
 }
 

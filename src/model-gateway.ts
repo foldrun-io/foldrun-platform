@@ -137,6 +137,9 @@ export interface GatewayDeps {
   /** What the account's wallet top-ups hold (wallet-only.ts), null where
    *  nothing is billed: what pays a wallet-only model, never plan credit. */
   toppedUp(tenant: string): Promise<number | null>;
+  /** Whether a wallet-only call's charge fits the top-ups beside what is
+   *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
+  walletOnlyRoom(tenant: string, usd: number): Promise<Refusal | null>;
   /** Whether `usd` more of extra usage fits under the monthly limit. */
   extraUsageRoom(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean }): Promise<Refusal | null>;
 }
@@ -218,6 +221,7 @@ const realDeps: GatewayDeps = {
   meterPot: async (tenant) => (await billing().meterPot?.(tenant)) ?? null,
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
+  walletOnlyRoom: async (tenant, usd) => (await billing().walletOnlyRoom?.(tenant, usd)) ?? null,
   extraUsageRoom: async (tenant, usd, opts) => (await billing().extraUsageRoom?.(tenant, usd, opts)) ?? null,
 };
 
@@ -247,7 +251,7 @@ export function listedPrice(provider: SupplyProviderName, model: string): ModelP
 export function setGatewayDepsForTests(d: Partial<GatewayDeps> | null): void {
   // A test that gives a balance and no top-ups reads its balance as top-ups:
   // an install with one pot, as billing().toppedUpUsd absent is.
-  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance } : {}), ...d } : realDeps;
+  deps = d ? { ...realDeps, ...(d.balance ? { toppedUp: d.balance, walletOnlyRoom: async () => null } : {}), ...d } : realDeps;
   balances.clear();
 }
 
@@ -1756,7 +1760,18 @@ export async function admitCall(
       })
     : extraOnly && !onPlan
       ? await deps.planLock(who.tenant, () => onExtra(reasonOf(false, false, cover)))
-      : { held: await reserve(walletOnlyCall ? false : onPlan) };
+      : walletOnlyCall && !exempt
+        ? // Top-ups only: the money and the monthly limit read under the
+          // account's lock with this call's charge in, so calls at once
+          // cannot all fit the last cent (Codex review). Held at its true
+          // bound where a limit binds, as extra usage is.
+          await deps.planLock(who.tenant, async (): Promise<Outcome> => {
+            const bound = (await deps.extraUsage(who.tenant))?.capUsd != null ? Math.max(walletBound, trueBound) : walletBound;
+            const over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound));
+            if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's models:") ? over.message : `foldrun's models: ${over.message}` } };
+            return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
+          })
+        : { held: await reserve(walletOnlyCall ? false : onPlan) };
   if ("refuse" in outcome) return { refuse: outcome.refuse };
   const held = outcome.held;
   // The pot's own refusal is said as it is (its status and code).

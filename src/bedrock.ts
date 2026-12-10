@@ -161,17 +161,25 @@ export function fromEventStream(reply: Response): Response {
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
+        // Read until a whole event is out (a chunk may hold part of a frame
+        // only), the reply ends, or it fails: a pull that enqueues nothing
+        // is never asked again (Codex review).
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          let text = "";
+          for (const f of decoder.feed(value)) {
+            const ev = converseEventOf(f);
+            if (ev) text += converseSseLine(ev);
+          }
+          if (text) {
+            controller.enqueue(enc.encode(text));
+            return;
+          }
         }
-        let text = "";
-        for (const f of decoder.feed(value)) {
-          const ev = converseEventOf(f);
-          if (ev) text += converseSseLine(ev);
-        }
-        if (text) controller.enqueue(enc.encode(text));
       } catch (err) {
         // A frame that cannot be trusted ends the stream as an error the
         // translator says (and the meter reads as no final usage).

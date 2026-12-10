@@ -97,3 +97,50 @@ test("a Bedrock model whose price list names no cache-write price is sent no cac
   assert.ok(!stripped.body.toString().includes("cachePoint"), stripped.body.toString());
   assert.equal(stripped.maxTokens, 10);
 });
+
+test("a frame split across many chunks is read whole, not stalled (Codex review)", async () => {
+  const bytes = Buffer.concat([converseFrame("messageStart", { role: "assistant" }), converseFrame("metadata", { usage: { inputTokens: 1, outputTokens: 2 } })]);
+  let i = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (i >= bytes.length) return c.close();
+      c.enqueue(bytes.subarray(i, i + 3));
+      i += 3;
+    },
+  });
+  const r = fromEventStream(new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  const text = await Promise.race([r.text(), new Promise<string>((_, no) => setTimeout(() => no(new Error("stalled")), 2000))]);
+  assert.match(text, /"metadata"/);
+});
+
+test("Bedrock takes no key: setting or removing one is refused", async () => {
+  const { setModelKey } = await import("../src/model-keys.ts");
+  await assert.rejects(setModelKey("bedrock", "AKIAxxxxxxxxxxxxxxxxxxxx", "op"), /takes no key/);
+  await assert.rejects(setModelKey("bedrock", null, "op"), /takes no key/);
+});
+
+test("wallet-only: never Anthropic; only a fresh zero blocks a step, an older one is read again (Codex review)", async () => {
+  const wo = await import("../src/wallet-only.ts");
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY;
+  process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY = "anthropic,openai";
+  try {
+    assert.deepEqual(wo.walletOnlyProviders(), ["openai"]);
+  } finally {
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY = prev;
+  }
+  let usd = 0;
+  await wo.setToppedUpForTests(async () => usd, "acme");
+  assert.equal(wo.knownUnfunded("acme"), true, "a fresh zero");
+  usd = 5;
+  const real = Date.now;
+  Date.now = () => real() + 60_000;
+  try {
+    assert.equal(wo.knownUnfunded("acme"), false, "stale: not known, read again");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(wo.knownUnfunded("acme"), false, "the new reading has money");
+  } finally {
+    Date.now = real;
+    await wo.setToppedUpForTests(null);
+  }
+});

@@ -588,6 +588,11 @@ export interface Billing {
    *  model (wallet-only.ts, owner 10 Dec 2026). Can be negative. Absent: the
    *  install has one pot, and boughtBalanceUsd/balanceUsd is asked. */
   toppedUpUsd?(tenant: string): Promise<number>;
+  /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
+   *  the top-ups less what is already held on them, and the account's
+   *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
+   *  the account's plan lock (model-gateway.ts admitCall). */
+  walletOnlyRoom?(tenant: string, usd: number): Promise<{ status: number; code: string; message: string } | null>;
   /** One wallet pays tokens and compute (FOL-384, owner 27 Nov 2026): when
    *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
    *  plan's credit pays its tokens too. Absent or false: no stamp. */

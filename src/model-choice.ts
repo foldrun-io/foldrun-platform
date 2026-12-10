@@ -27,8 +27,7 @@ import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
-import { bedrockReady } from "./bedrock.ts";
-import { knownUnfunded, toppedUpUsd, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { knownUnfunded, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -318,8 +317,11 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
  *  for it (billing().providerLogins, FOL-549). Either is admitted, priced and
  *  metered the same way at the door. */
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
-  // Bedrock: no key, the gateway pod's own AWS role (bedrock.ts).
-  if (provider === "bedrock") return bedrockReady();
+  // Bedrock: no key — the gateway and egress pods sign with their own AWS
+  // role (bedrock.ts), which this process (web, the runner) cannot see. The
+  // operator's tier map (providerUnavailable) is what offers it; the door
+  // says "not available" (503) where it has no role (Codex review).
+  if (provider === "bedrock") return true;
   if (supplyKeySet(provider)) return true;
   try {
     return billing().providerLogins?.()?.has(provider) === true;
@@ -658,7 +660,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
   // never covered, whatever the plan. Read once, only when one is listed.
   const anyWalletOnly = hosted && prices.some((p) => walletOnlyProvider(p.provider));
-  const topped = anyWalletOnly ? await toppedUpUsd(tenant).catch(() => null) : null;
+  const topped = anyWalletOnly ? await walletOnlyFunds(tenant).catch(() => null) : null;
   const unfunded = !(topped !== null && topped > 0);
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
