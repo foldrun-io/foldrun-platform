@@ -1777,7 +1777,13 @@ export async function admitCall(
             // Held at its true bound: the top-ups are a prepaid limit, so a
             // call must not be able to settle past them (Codex review).
             const bound = Math.max(walletBound, trueBound);
-            const over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound));
+            let over: Refusal | null;
+            try {
+              over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound));
+            } catch {
+              // A read that failed: a wait, nothing sent or held (Codex review).
+              return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+            }
             if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's models:") ? over.message : `foldrun's models: ${over.message}` } };
             return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
           })

@@ -66,7 +66,7 @@ import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel } from "./model-choice.ts";
+import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
 import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError } from "./transcribe.ts";
@@ -2241,7 +2241,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady()) && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
+  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -2843,7 +2843,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (provider === "bedrock") {
         // No key and no login: the gateway's own AWS role signs each try
         // (bedrock.ts). Without one here, Bedrock cannot be served.
-        if (!bedrockReady() || !xlate || !sendBody) {
+        // The same rule the catalogue offers it by (its tier map), and this pod's role.
+        if (!bedrockReady() || !supplyCredentialSet("bedrock") || !xlate || !sendBody) {
           await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
           return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/account/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
         }
@@ -3038,7 +3039,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         Object.assign(headers, signed);
       }
       reply = await fetchPublic(target, { method, headers, ...(sendBody ? { body: sendBody, duplex: "half" } : {}), redirect: "manual", signal: abort.signal } as RequestInit, { maxBytes: Infinity });
-      if (bedrockCall && reply) reply = fromEventStream(reply);
+      if (bedrockCall && reply) reply = await fromEventStream(reply);
     } catch (err) {
       threw = err;
     }

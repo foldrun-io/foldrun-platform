@@ -146,20 +146,61 @@ export function bedrockRequest(body: Buffer, base?: string): { url: string; body
   return { url: converseStreamUrl(model, base), body: Buffer.from(JSON.stringify(json)), model };
 }
 
+/** The HTTP status an exception that opens a stream stands for. */
+function exceptionStatus(type: string): number {
+  if (/throttl|toomany/i.test(type)) return 429;
+  if (/validation/i.test(type)) return 400;
+  if (/accessdenied/i.test(type)) return 403;
+  if (/unavailable|overload/i.test(type)) return 503;
+  return 502;
+}
+
 /**
  * Bedrock's reply as one the door reads: a 2xx event stream becomes
  * server-sent events, one `data:` line per Converse event (an exception
- * frame as `{ error }`). Any other reply is passed as it came (Bedrock's
- * errors are JSON with a `message`).
+ * frame as `{ error }`). An exception before any event (throttled, the
+ * model unavailable) is answered as the HTTP refusal it is — nothing was
+ * produced, so the meter charges nothing and the door may retry (Codex
+ * review). Any other reply is passed as it came (Bedrock's errors are JSON
+ * with a `message`).
  */
-export function fromEventStream(reply: Response): Response {
+export async function fromEventStream(reply: Response): Promise<Response> {
   const ct = reply.headers.get("content-type") ?? "";
   if (reply.status < 200 || reply.status >= 300 || !/vnd\.amazon\.eventstream/i.test(ct) || !reply.body) return reply;
   const decoder = new EventStreamDecoder();
   const enc = new TextEncoder();
   const reader = reply.body.getReader();
+  // The first events, read now: an exception first is a refusal.
+  let first = "";
+  try {
+    while (!first) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const f of decoder.feed(value)) {
+        const ev = converseEventOf(f);
+        if (!ev) continue;
+        if (!first && ev.error) {
+          await reader.cancel().catch(() => {});
+          const e = ev.error as { type?: string; message?: string };
+          return new Response(JSON.stringify({ message: e.message ?? "the provider refused the call" }), { status: exceptionStatus(String(e.type ?? "")), headers: { "content-type": "application/json" } });
+        }
+        first += converseSseLine(ev);
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    return new Response(JSON.stringify({ message: err instanceof Error ? err.message : "the reply could not be read" }), { status: 502, headers: { "content-type": "application/json" } });
+  }
+  let sentFirst = false;
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      if (!sentFirst) {
+        sentFirst = true;
+        if (first) {
+          controller.enqueue(enc.encode(first));
+          return;
+        }
+      }
       try {
         // Read until a whole event is out (a chunk may hold part of a frame
         // only), the reply ends, or it fails: a pull that enqueues nothing

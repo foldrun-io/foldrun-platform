@@ -1431,6 +1431,8 @@ test("a Bedrock model (10 Dec 2026): Converse, signed with the gateway's role, i
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_br", { id: "kbr" });
   setBedrockCredentialsForTests(async () => ({ accessKeyId: "ASIAROLE", secretAccessKey: "secret", sessionToken: "tok", expiresAt: Date.now() + 3600_000 }));
+  const tiersBefore = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+  process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
   try {
     await withDoor({}, table, async ({ url, up }) => {
       const res = await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0");
@@ -1469,6 +1471,19 @@ test("a Bedrock model (10 Dec 2026): Converse, signed with the gateway's role, i
   } finally {
     setBedrockCredentialsForTests(undefined);
   }
+  // No tier map: not offered, even with the role.
+  delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "A", secretAccessKey: "s", expiresAt: Date.now() + 3600_000 }));
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      assert.equal((await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0")).status, 503);
+    });
+  } finally {
+    setBedrockCredentialsForTests(undefined);
+    if (tiersBefore === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+    else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = tiersBefore;
+  }
+  process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
   // No role on this gateway: not available, and said so.
   setBedrockCredentialsForTests(null);
   try {
@@ -1479,6 +1494,7 @@ test("a Bedrock model (10 Dec 2026): Converse, signed with the gateway's role, i
   } finally {
     setBedrockCredentialsForTests(undefined);
   }
+  delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
 });
 
 test("FOL-508: a call translated for OpenAI or Gemini carries none of Anthropic's query parameters", async () => {

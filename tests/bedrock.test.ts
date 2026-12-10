@@ -69,18 +69,19 @@ function frame(headers: Record<string, string>, payload: object): Buffer {
   out.writeUInt32BE(crc32(out.subarray(0, total - 4)), total - 4);
   return out;
 }
+export const frameOf = frame;
 export const converseFrame = (type: string, payload: object) => frame({ ":event-type": type, ":message-type": "event", ":content-type": "application/json" }, payload);
 
 test("Bedrock's event stream becomes one SSE line per Converse event; a broken frame ends it as an error", async () => {
   const bytes = Buffer.concat([converseFrame("messageStart", { role: "assistant" }), converseFrame("metadata", { usage: { inputTokens: 1, outputTokens: 2 } })]);
-  const r = fromEventStream(new Response(bytes, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  const r = await fromEventStream(new Response(bytes, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
   assert.equal(r.headers.get("content-type"), "text/event-stream");
   assert.equal(await r.text(), `data: {"messageStart":{"role":"assistant"}}\n\ndata: {"metadata":{"usage":{"inputTokens":1,"outputTokens":2}}}\n\n`);
   const bad = Buffer.from(bytes);
   bad[bad.length - 1] ^= 0xff;
-  const t = await fromEventStream(new Response(bad, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } })).text();
-  assert.match(t, /"error":\{"type":"streamError"/);
-  const err = fromEventStream(new Response('{"message":"no"}', { status: 400, headers: { "content-type": "application/json" } }));
+  const t = await (await fromEventStream(new Response(bad, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }))).text();
+  assert.match(t, /could not be read|failed its check/);
+  const err = await fromEventStream(new Response('{"message":"no"}', { status: 400, headers: { "content-type": "application/json" } }));
   assert.equal(await err.text(), '{"message":"no"}', "an error reply passes as it came");
 });
 
@@ -108,7 +109,7 @@ test("a frame split across many chunks is read whole, not stalled (Codex review)
       i += 3;
     },
   });
-  const r = fromEventStream(new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  const r = await fromEventStream(new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
   const text = await Promise.race([r.text(), new Promise<string>((_, no) => setTimeout(() => no(new Error("stalled")), 2000))]);
   assert.match(text, /"metadata"/);
 });
@@ -145,3 +146,10 @@ test("wallet-only: never Anthropic; only a fresh zero blocks a step, an older on
   }
 });
 
+
+test("an exception before any event is the refusal it is — a 429 the door may retry, charged nothing (Codex review)", async () => {
+  const exc = Buffer.concat([frameOf({ ":message-type": "exception", ":exception-type": "throttlingException", ":content-type": "application/json" }, { message: "Too many requests" })]);
+  const r = await fromEventStream(new Response(exc, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  assert.equal(r.status, 429);
+  assert.deepEqual(await r.json(), { message: "Too many requests" });
+});
