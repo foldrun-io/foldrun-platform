@@ -288,6 +288,11 @@ export interface FundsHold {
   inFlight: number;
   expectedUsd: number;
   balance: number;
+  /** The work is compute (a run, a trigger socket's time): once plan credit
+   *  pays Claude only it must fit the top-ups. Absent with a numeric hold
+   *  (the assistant, a draft: Claude tokens) it does not. A run's object
+   *  hold is compute whatever this says. */
+  compute?: boolean;
 }
 
 /** Whether an account may start new paid work (23 Nov 2026,
@@ -592,11 +597,20 @@ export interface Billing {
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
    *  the account's plan lock (model-gateway.ts admitCall). */
-  walletOnlyRoom?(tenant: string, usd: number): Promise<{ status: number; code: string; message: string } | null>;
+  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run"): Promise<{ status: number; code: string; message: string } | null>;
+  /** Plan credit pays Claude only (owner, 8 and 10 Dec 2026; FOL-753 M3):
+   *  foldrun's tools, code_run and compute are paid from top-ups alone, with
+   *  no pay-as-you-go switch. Absent or false: the older rule. */
+  planClaudeOnly?(): boolean;
   /** One wallet pays tokens and compute (FOL-384, owner 27 Nov 2026): when
    *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
    *  plan's credit pays its tokens too. Absent or false: no stamp. */
   oneWallet?(): boolean;
+  /** A debit that only top-up (bought) credit may pay, whatever the plan
+   *  pot holds (owner, 8 and 10 Dec 2026: plan credit pays Claude only;
+   *  FOL-753 M3): stampBucket writes `bucket: "bought"` on it. Absent: no
+   *  such rule (the public edition has one pot). */
+  boughtOnlyLine?(e: LedgerEntry): boolean;
   /** FOL-713 (rollover B): work out what each line about to be written
    *  draws from the pots, and the pots after it, onto the lines
    *  (`draw`, `pots`). Called under the account's ledger lock, after the

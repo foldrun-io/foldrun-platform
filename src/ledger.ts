@@ -261,6 +261,9 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
     // A debit with no pot of its own is drawn under one wallet (FOL-384),
     // once the operator has turned it on: the stamp is what tells the
     // replay this line came after the change.
+    // Compute, tools and storage are top-up credit's alone once plan credit
+    // pays Claude only (billing().boughtOnlyLine): never drawn from a plan pot.
+    else if (e.usd < 0 && e.kind !== "expire" && billing().boughtOnlyLine?.(e) === true) e.bucket = "bought";
     else if (e.usd < 0 && e.kind !== "expire" && billing().oneWallet?.() === true) e.bucket = "any";
   }
   return e;

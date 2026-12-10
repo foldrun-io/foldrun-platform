@@ -39,7 +39,7 @@ import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { POT_KEY_REASON, POT_REASON, callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -139,7 +139,7 @@ export interface GatewayDeps {
   toppedUp(tenant: string): Promise<number | null>;
   /** Whether a wallet-only call's charge fits the top-ups beside what is
    *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
-  walletOnlyRoom(tenant: string, usd: number): Promise<Refusal | null>;
+  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run"): Promise<Refusal | null>;
   /** Whether `usd` more of extra usage fits under the monthly limit. */
   extraUsageRoom(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean }): Promise<Refusal | null>;
 }
@@ -225,10 +225,10 @@ const realDeps: GatewayDeps = {
   extraUsage: async (tenant) => (await billing().extraUsage?.(tenant)) ?? null,
   toppedUp: (tenant) => toppedUpUsd(tenant),
   // A billing that cannot check the money is a wait, never a yes (Codex review).
-  walletOnlyRoom: async (tenant, usd) => {
+  walletOnlyRoom: async (tenant, usd, what) => {
     const b = billing();
     if (!b.walletOnlyRoom) return b.enabled() ? { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } : null;
-    return b.walletOnlyRoom(tenant, usd);
+    return b.walletOnlyRoom(tenant, usd, what);
   },
   extraUsageRoom: async (tenant, usd, opts) => (await billing().extraUsageRoom?.(tenant, usd, opts)) ?? null,
 };
@@ -1535,7 +1535,11 @@ export async function admitCall(
   // here, before any hold, the free routes too. On the plan pot its hold is
   // funded from bought credit only (billing().fundMeter). An account the
   // operator charges nothing is not refused, as for any model.
-  const walletOnlyCall = !fixed && walletOnlyProvider(provider);
+  // And foldrun's own tools (code_run among them) once plan credit pays
+  // Claude only (owner, 8 and 10 Dec 2026; billing().planClaudeOnly): the
+  // same top-ups-only rule, no switch — topping up is the consent.
+  const toolTopUp = !!fixed && billing().planClaudeOnly?.() === true;
+  const walletOnlyCall = toolTopUp || (!fixed && walletOnlyProvider(provider));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
   let toppedUp: number | null = null;
   if (walletOnlyCall && !exemptAccount) {
@@ -1544,7 +1548,7 @@ export async function admitCall(
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
-    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: walletOnlyRefusal(provider, readModelName(body)) };
+    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: toolTopUp ? toolTopUpRefusal(fixed!.model) : walletOnlyRefusal(provider, readModelName(body)) };
   }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and
@@ -1779,12 +1783,12 @@ export async function admitCall(
             const bound = Math.max(walletBound, trueBound);
             let over: Refusal | null;
             try {
-              over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound));
+              over = await deps.walletOnlyRoom(who.tenant, chargeOf(bound), toolTopUp ? "tool" : undefined);
             } catch {
               // A read that failed: a wait, nothing sent or held (Codex review).
               return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
             }
-            if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's models:") ? over.message : `foldrun's models: ${over.message}` } };
+            if (over) return { refuse: { ...over, message: over.message.startsWith("foldrun's ") ? over.message : `foldrun's models: ${over.message}` } };
             return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
           })
         : { held: await reserve(walletOnlyCall ? false : onPlan) };

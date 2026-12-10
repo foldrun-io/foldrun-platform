@@ -719,8 +719,11 @@ test("ensureBrowseJobPod: a cancel kills a stuck kubectl apply and deletes the p
 test("ensureBrowseJobPod: the start deadline kills a stuck kubectl wait", async () => {
   await stuckKubectl(/\bwait\b/, async (k, pids) => {
     const t0 = Date.now();
-    const r = await ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-2", deadlineSec: 300, untilMs: Date.now() + 1500 });
-    assert.ok(Date.now() - t0 < 5000, "the answer comes at the deadline, not when kubectl ends");
+    // 3 s: under the whole suite's load the fake apply alone took over 1.5 s,
+    // so the deadline came before the pod existed (deadline_before_pod) and
+    // the stuck wait was never reached (10 Dec 2026).
+    const r = await ensureBrowseJobPod({ token: TOKEN, tenant: "acme", job: "job-2", deadlineSec: 300, untilMs: Date.now() + 3000 });
+    assert.ok(Date.now() - t0 < 8000, "the answer comes at the deadline, not when kubectl ends");
     assert.equal("reason" in r && r.reason, "never_ready");
     const pid = Number(fs.readFileSync(pids, "utf8").trim().split("\n")[0]);
     await waitFor(() => !alive(pid));
