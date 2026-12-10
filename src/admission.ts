@@ -53,7 +53,7 @@
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { cache } from "./cache.ts";
-import { accountDoor, setting } from "./settings.ts";
+import { accountDoor, setting, type AccountDoor } from "./settings.ts";
 
 /** The doors that take a permit. */
 export type Door = "deploy" | "run_start" | "upload";
@@ -225,8 +225,7 @@ const num = (key: string, fallback: number): number => {
 /** The account's limit at `door` (0 = none): its own door if its operator
  *  plan sets one (accountDoor: "off" lifts every door, a number is its run
  *  starts at once), else the install's setting. */
-export function accountLimit(door: Door, tenant: string): number {
-  const own = accountDoor(tenant);
+export function accountLimit(door: Door, tenant: string, own: AccountDoor | null = accountDoor(tenant)): number {
   if (own === "off") return 0;
   if (door === "run_start" && typeof own === "number") return own;
   return num(LIMIT_KEY[door], 0);
@@ -253,12 +252,14 @@ const installKey = () => `adm:install`;
  */
 export async function admit(door: Door, tenant: string): Promise<Permit> {
   if (setting("admission.enabled") === false) return NO_PERMIT;
-  const limit = accountLimit(door, tenant);
+  // One read of the account's door for both decisions below (Codex).
+  const own = accountDoor(tenant);
+  const limit = accountLimit(door, tenant, own);
   const cap = num("admission.install_cap", 0);
   // An account whose own door lifts its limit still takes (and counts) its
   // permits: when the door comes back, or the snapshot goes stale, what it
   // already has in progress counts against the limit (Codex).
-  if (limit <= 0 && cap <= 0 && accountDoor(tenant) !== "off") return NO_PERMIT;
+  if (limit <= 0 && cap <= 0 && own !== "off") return NO_PERMIT;
   const retryAfter = Math.max(1, Math.round(num("admission.retry_after_seconds", 3)));
   const ttlMs = Math.max(5, num("admission.permit_seconds", 120)) * 1000;
   const id = crypto.randomUUID();
@@ -402,6 +403,9 @@ async function takeOrWait(
         // Valkey stopped answering mid-wait: refused as what it was waiting
         // for (r3 #4); refused before it waited, the caller counts locally
         // as it always did.
+        // Nothing can refuse it any more (its door lifted while it waited,
+        // no install cap): counted by the caller, never refused (Codex).
+        if (limitOf() <= 0 && cap <= 0) return null;
         if (err instanceof LookTimeout || waited) return holdBy;
         return null;
       }
