@@ -197,8 +197,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   });
 }
 
-/** The state keys settings.ts reads for every account. */
-const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspended", "paused"];
+/** The state keys settings.ts reads for every account (`plan` for its
+ *  admission door, OperatorPlan.door). */
+const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspended", "paused", "plan"];
 
 /** Pause or resume runs in the account (`workspace` absent) or one
  *  workspace — the customer's own switch. Read-merge-write in one

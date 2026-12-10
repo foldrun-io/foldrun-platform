@@ -40,11 +40,20 @@
 // before it touches the database, so a waiting start holds no connection.
 // The line is Valkey's (a sorted set per account, scored by each waiter's
 // deadline); without Valkey a full door refuses at once, as before.
+//
+// An account's own door (11 Dec 2026, owner: "cloudhost is a special
+// customer, we can remove any limits it has"): the operator's plan for an
+// account may set `door` (OperatorPlan, the console's Lane and limits) — a
+// number of run starts at once in place of the setting, or "off": no
+// per-account limit at any door. The install's cap holds for every account,
+// that one included. It is read from the snapshot of operator records every
+// pod keeps (settings.ts accountDoor), never from the database per call, and
+// a snapshot the store has not confirmed lately is no override: the settings.
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { cache } from "./cache.ts";
-import { setting } from "./settings.ts";
+import { accountDoor, setting } from "./settings.ts";
 
 /** The doors that take a permit. */
 export type Door = "deploy" | "run_start" | "upload";
@@ -213,6 +222,16 @@ const num = (key: string, fallback: number): number => {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 };
 
+/** The account's limit at `door` (0 = none): its own door if its operator
+ *  plan sets one (accountDoor: "off" lifts every door, a number is its run
+ *  starts at once), else the install's setting. */
+export function accountLimit(door: Door, tenant: string): number {
+  const own = accountDoor(tenant);
+  if (own === "off") return 0;
+  if (door === "run_start" && typeof own === "number") return own;
+  return num(LIMIT_KEY[door], 0);
+}
+
 const setKey = (tenant: string, door: Door) => `adm:${door}:${tenant}`;
 const lineKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line`;
 const lineSeqKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line:seq`;
@@ -234,7 +253,7 @@ const installKey = () => `adm:install`;
  */
 export async function admit(door: Door, tenant: string): Promise<Permit> {
   if (setting("admission.enabled") === false) return NO_PERMIT;
-  const limit = num(LIMIT_KEY[door], 0);
+  const limit = accountLimit(door, tenant);
   const cap = num("admission.install_cap", 0);
   if (limit <= 0 && cap <= 0) return NO_PERMIT;
   const retryAfter = Math.max(1, Math.round(num("admission.retry_after_seconds", 3)));
