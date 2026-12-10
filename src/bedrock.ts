@@ -187,6 +187,8 @@ export async function fromEventStream(reply: Response): Promise<Response> {
         first += converseSseLine(ev);
       }
     }
+    // Ended before any event: nothing was produced, a failed call (Codex review).
+    if (!first) return new Response(JSON.stringify({ message: "the provider's reply ended before it began — retry" }), { status: 502, headers: { "content-type": "application/json" } });
   } catch (err) {
     await reader.cancel().catch(() => {});
     return new Response(JSON.stringify({ message: err instanceof Error ? err.message : "the reply could not be read" }), { status: 502, headers: { "content-type": "application/json" } });

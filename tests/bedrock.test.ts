@@ -153,3 +153,8 @@ test("an exception before any event is the refusal it is — a 429 the door may 
   assert.equal(r.status, 429);
   assert.deepEqual(await r.json(), { message: "Too many requests" });
 });
+
+test("a 200 that ends before any event is a failed call, not an empty answer (Codex review)", async () => {
+  const r = await fromEventStream(new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  assert.equal(r.status, 502);
+});

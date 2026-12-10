@@ -67,6 +67,9 @@ export async function walletOnlyFunds(tenant: string): Promise<number | null> {
   // Unreadable is not a decision: thrown, so callers keep "not known" (Codex review).
   if (e.kind === "unreadable") throw new Error("the account's billing could not be read");
   if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
+  // No plan or wallet standing, or held: the door refuses before the money,
+  // so nothing here is usable either (Codex review).
+  if (e.kind === "none" || e.kind === "held") return 0;
   return toppedUpUsd(tenant);
 }
 
