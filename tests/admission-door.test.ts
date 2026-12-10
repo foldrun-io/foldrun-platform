@@ -15,7 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { cache, cacheClient } from "../src/cache.ts";
-import { admit, accountLimit, resetLocalAdmission, Busy, type Permit } from "../src/admission.ts";
+import { admit, accountLimit, holding, resetLocalAdmission, Busy, type Permit } from "../src/admission.ts";
 import { accountDoor, ageSnapshotForTest, loadSettings, parseAccountDoor, PLATFORM_KEY_MAX_AGE_MS, resetSettingsSnapshot, setAccountDoorsForTest } from "../src/settings.ts";
 import { deleteAdminState, updateAdminState } from "../src/admin.ts";
 
@@ -142,6 +142,15 @@ test(`${MODE}: a numeric door is that account's run starts at once; its other do
   const d = await admit("deploy", a);
   await assert.rejects(admit("deploy", a), (e: Busy) => e.status === 429 && e.limit === 1);
   await giveBack([...held, one, d]);
+});
+
+test(`${MODE}: a numeric door counts nothing at a door it does not hold (Codex)`, async () => {
+  limits({ FOLDRUN_ADMISSION_DEPLOY: "0" });
+  const a = who();
+  setAccountDoorsForTest({ [a]: 3 });
+  const p = await admit("deploy", a);
+  assert.equal(await holding("deploy", a), 0, "no limit and no cap at deploys: no permit taken");
+  await p.release();
 });
 
 test(`${MODE}: no override uses the settings`, async () => {

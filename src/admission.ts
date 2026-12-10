@@ -258,7 +258,7 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   // An account whose own door lifts its limit still takes (and counts) its
   // permits: when the door comes back, or the snapshot goes stale, what it
   // already has in progress counts against the limit (Codex).
-  if (limit <= 0 && cap <= 0 && accountDoor(tenant) === null) return NO_PERMIT;
+  if (limit <= 0 && cap <= 0 && accountDoor(tenant) !== "off") return NO_PERMIT;
   const retryAfter = Math.max(1, Math.round(num("admission.retry_after_seconds", 3)));
   const ttlMs = Math.max(5, num("admission.permit_seconds", 120)) * 1000;
   const id = crypto.randomUUID();
@@ -276,7 +276,7 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   if (c && line > 0 && waitMs > 0 && !countOnly) {
     // The account's limit is read again on every look: a door put back, or a
     // snapshot gone stale, while a start waits holds it (Codex).
-    verdict = await takeOrWait(c, door, tenant, acctKey, () => (seen.limit = accountLimit(door, tenant)), cap, ttlMs, id, line, waitMs);
+    verdict = await takeOrWait(c, door, tenant, acctKey, () => accountLimit(door, tenant), seen, cap, ttlMs, id, line, waitMs);
   } else if (c) {
     try {
       const take = c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id);
@@ -309,7 +309,9 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
       const r = cache();
       if (!r) return;
       try {
-        await r.multi().zrem(acctKey, id).zrem(installKey(), id).exec();
+        // Bounded: a Valkey that stops answering must not hold the request
+        // after its work is done (Codex); the permit lapses at its expiry.
+        await within(1_000, r.multi().zrem(acctKey, id).zrem(installKey(), id).exec());
       } catch {
         // The permit lapses at its expiry; a failed release is a short wait.
       }
@@ -367,6 +369,8 @@ async function takeOrWait(
   tenant: string,
   acctKey: string,
   limitOf: () => number,
+  /** The limit of the last look Valkey answered: what a refusal names. */
+  seen: { limit: number },
   cap: number,
   ttlMs: number,
   id: string,
@@ -379,7 +383,7 @@ async function takeOrWait(
   const lk = lineKey(tenant, door);
   let waited = false;
   // Until Valkey says which, what is configured to hold it (Codex r4 #2).
-  let holdBy: 1 | 2 = limitOf() > 0 ? 1 : 2;
+  let holdBy: 1 | 2 = seen.limit > 0 ? 1 : 2;
   try {
     for (let look = 0; ; look++) {
       let v: number;
@@ -387,7 +391,9 @@ async function takeOrWait(
         // A look that gets no answer is given up at the deadline (and a
         // second more), never waited on past it (Codex r1 #4).
         if (look > 0 && Date.now() > deadline + 1_000) throw new LookTimeout("the line outlived its wait");
-        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limitOf()), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+        const lim = limitOf();
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(lim), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+        seen.limit = lim;
       } catch (err) {
         // Out of the line and out of the sets — a grant whose answer never
         // came back is let go here, not held until its expiry (best effort).
