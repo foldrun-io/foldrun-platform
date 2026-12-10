@@ -64,6 +64,8 @@ export function walletOnlyRefusal(provider: string, model?: string): { status: n
 export async function walletOnlyFunds(tenant: string): Promise<number | null> {
   // At the model door, as admitCall asks it (Codex review).
   const e = await entitlementOf(tenant, { door: "model" });
+  // Unreadable is not a decision: thrown, so callers keep "not known" (Codex review).
+  if (e.kind === "unreadable") throw new Error("the account's billing could not be read");
   if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
   return toppedUpUsd(tenant);
 }
@@ -133,10 +135,12 @@ export function knownUnfunded(tenant: string): boolean {
  *  default the account did not choose: unknown is a no (Codex review). */
 export function knownFunded(tenant: string): boolean {
   const entry = reading(tenant);
-  if (Date.now() - entry.at > FRESH_MS) {
-    refresh(tenant, entry);
-    return false;
-  }
+  const age = Date.now() - entry.at;
+  // Read again once it is stale, while the last yes still answers for a few
+  // minutes — the gateway checks the money on every call anyway; a default
+  // asked once a minute must not always find it stale (Codex review).
+  if (age > FRESH_MS) refresh(tenant, entry);
+  if (age > 5 * 60_000) return false;
   return entry.usd !== null && entry.usd > 0;
 }
 

@@ -206,7 +206,10 @@ const realDeps: GatewayDeps = {
     // it never makes a run one the wallet "already paid for" (Codex review).
     // Each call at the margin it was held at (a tool's is 1); rows from
     // before margins were kept, at today's (Codex review, FOL-313).
-    const rows = (await callsOfRun(tenant, runId)).filter((r) => !walletOnly || (r.covered !== true && r.status !== "open"));
+    // A wallet-only model's calls (top-ups) never make a run one the wallet
+    // "already paid for": naming that model authorizes it alone, not the
+    // pay-as-you-go grace for other providers (Codex review).
+    const rows = (await callsOfRun(tenant, runId)).filter((r) => !walletOnly || (r.covered !== true && r.status !== "open" && r.payerReason !== WALLET_TOPUP_REASON));
     const live = chargeMargin();
     return rows.reduce((n, r) => n + r.costUsd * (typeof r.margin === "number" ? r.margin : live), 0);
   },

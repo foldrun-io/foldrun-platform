@@ -483,7 +483,12 @@ export function modelSupplyFor(tenant: string, want?: { provider: SupplyProvider
     // account's standing is asked again in supplyAnswer (Codex review). Not
     // before the choices are read, and not for an account that never chose.
     const chosen = modelChoiceOf(tenant);
-    if ((!snap && databaseEnabled()) || chosen.source !== "foldrun" || !chosen.provider) return base;
+    if (!snap && databaseEnabled()) return base;
+    // Own keys off and no choice: the refusal was the forced default's (a
+    // wallet-only one with no top-ups, say); a step naming another provider
+    // is answered for that one (Codex review).
+    if (!ownModelKeysOn() && (chosen.source !== "foldrun" || !chosen.provider)) return supplyAnswer(tenant, want.provider, want.model);
+    if (chosen.source !== "foldrun" || !chosen.provider) return base;
     return supplyAnswer(tenant, want.provider, want.model);
   }
   // Claude on the account's subscription stays on its login.
