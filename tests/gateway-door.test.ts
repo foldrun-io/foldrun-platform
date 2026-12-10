@@ -2225,9 +2225,8 @@ test("usage lines in credits: the plan, what is left and the caps for a key that
   );
   // A rounded 100% is not a stop: only billing's own room says so (Codex).
   assert.equal(door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: true, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }), "foldrun · Max · 1,000 credits left · weekly cap 100%");
-  // A login key's own share used up still says so beside the wallet (Codex).
-  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left · this key week 100% · limit reached");
-  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 95, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left · this key week 95%", "the key's share shows before it runs out (Codex)");
+  // The pool's windows are the account's own (a bought plan): billing's room decides, not them (Codex).
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left");
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, room: false }), "foldrun · Pro · limit reached · 0 credits left");
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: false, extraUsage: true }), "foldrun · Pro · plan used up · pay as you go · 500 credits left", "the wallet may carry on");
   // No plan (the wallet alone) and a key with its own limits: the key's in credits too.

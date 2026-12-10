@@ -616,17 +616,15 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     if (planStop) parts.push("limit reached");
     parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
     for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
-    // A login key's own share of the pool, as the line showed it before (Codex).
-    if (!u.metered) for (const w of u.limits ?? []) if (w.percent !== null) parts.push(`this key ${w.name} ${Math.min(w.percent, 100)}%`);
     if (u.metered) {
       if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
       if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);
     }
     const keyReached = u.metered && ((u.capUsd !== null && u.spentUsd >= u.capUsd) || (u.dailyUsd !== null && u.todayUsd >= u.dailyUsd));
-    // Whether the plan binds is billing's own answer (room), never a rounded
-    // percentage; a login key's own share counts too (Codex).
-    const shareReached = !u.metered && (u.limits ?? []).some((w) => w.percent !== null && w.percent >= 100);
-    const reached = !planStop && (keyReached || shareReached);
+    // Whether the plan binds is billing's own answer (room, pay as you go),
+    // never a rounded percentage, nor the pool's windows: for a bought plan
+    // they are the whole account's, which caps already shows (Codex).
+    const reached = !planStop && keyReached;
     return `${parts.join(" · ")}${reached ? " · limit reached" : ""}`;
   }
   if (!u.metered) {
