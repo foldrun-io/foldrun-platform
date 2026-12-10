@@ -422,7 +422,7 @@ export interface GatewayUsage {
   caps?: { name: string; percent: number; resetsAt: string; capped?: true }[];
   /** False when the plan has no room now. */
   room?: boolean;
-  /** With no room: pay as you go is on, so the wallet may carry on. */
+  /** With no room: pay as you go is on and would pay a call now. */
   extraUsage?: boolean;
   /** billing.credits_per_usd: amounts on the line are in credits when set. */
   creditsPerUsd?: number;
@@ -530,23 +530,22 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
   if (hit && now - hit.at < ACCOUNT_LINE_MS) return hit.v;
   const b = billing();
   let v: AccountLine | null = null;
-  if (b.accountCredits && b.enabled()) {
+  // The light read made for this (no ledger; Codex): the database's balance
+  // sum, the live plan and its allowance.
+  if (b.walletLine && b.enabled()) {
     try {
-      const [credits, balance] = await Promise.all([b.accountCredits(tenant), b.balanceUsd(tenant)]);
-      const a = credits?.allowance ?? null;
-      const live = credits?.plan?.status === "active" ? credits.plan.name : undefined;
-      // A live plan whose allowance was not read: its credit is unknown, so
-      // no total is said rather than the top-ups alone (Codex).
-      if (live && !a) throw new Error("the plan's allowance was not read");
-      const caps = (a?.windows ?? [])
-        .filter((w) => (a?.credit ? w.capped === true : true) && typeof w.usedPct === "number")
-        .map((w) => ({ name: w.name, percent: Math.min(100, w.usedPct as number), resetsAt: w.resetsAt, ...(w.capped ? { capped: true as const } : {}) }));
-      v = {
-        ...(live ? { plan: live } : {}),
-        leftUsd: Math.max(0, Number((Math.max(0, balance) + (a?.credit?.leftUsd ?? 0)).toFixed(6))),
-        ...(caps.length ? { caps } : {}),
-        ...(a ? { room: a.room, extraUsage: a.extraUsage } : {}),
-      };
+      const w = await b.walletLine(tenant);
+      if (w) {
+        const caps = w.windows
+          .filter((x) => (w.creditSet ? x.capped === true : true) && typeof x.usedPct === "number")
+          .map((x) => ({ name: x.name, percent: Math.min(100, x.usedPct as number), resetsAt: x.resetsAt, ...(x.capped ? { capped: true as const } : {}) }));
+        v = {
+          ...(w.plan ? { plan: w.plan } : {}),
+          leftUsd: Math.max(0, w.totalUsd),
+          ...(caps.length ? { caps } : {}),
+          ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
+        };
+      }
     } catch (err) {
       opsError("gateway.usage_account_not_read", err);
     }
@@ -561,7 +560,9 @@ export async function usageOf(who: GatewayWho, now = new Date()): Promise<Gatewa
   const own = { ...(await keyUsageOf(who, now)), ...(rate ? { creditsPerUsd: rate } : {}) };
   if (!who.wide) return own;
   const acct = await accountLineOf(who.tenant, now.getTime());
-  return acct ? { ...own, ...acct } : own;
+  if (!acct) return own;
+  // A key set to the plan alone (walletUsd 0) is not carried by the wallet.
+  return { ...own, ...acct, ...(acct.extraUsage && who.grant.walletUsd === 0 ? { extraUsage: false } : {}) };
 }
 
 async function keyUsageOf(who: GatewayWho, now: Date): Promise<GatewayUsage> {
@@ -615,6 +616,8 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     if (planStop) parts.push("limit reached");
     parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
     for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
+    // A login key's own share of the pool, as the line showed it before (Codex).
+    if (!u.metered) for (const w of u.limits ?? []) if (w.percent !== null) parts.push(`this key ${w.name} ${Math.min(w.percent, 100)}%`);
     if (u.metered) {
       if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
       if (u.dailyUsd !== null) parts.push(`today ${amountOfMost(u.todayUsd, u.dailyUsd, rate)}`);

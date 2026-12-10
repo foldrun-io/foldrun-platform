@@ -743,6 +743,18 @@ export interface Billing {
   meterRates?(): MeterRates;
   /** The account's credits as the Usage page shows them. Absent: none. */
   accountCredits?(tenant: string): Promise<AccountCredits | null>;
+  /** The few figures a status line shows (GET /v1/usage's line), read
+   *  without the ledger: the plan, the wallet's total (an overdraft
+   *  included), the allowance's windows, room, and whether pay as you go
+   *  would pay now. Null: a live plan whose allowance was not read. */
+  walletLine?(tenant: string): Promise<{
+    plan: string | null;
+    totalUsd: number;
+    windows: { name: "week" | "month"; usedPct: number | null; resetsAt: string; capped?: boolean }[];
+    creditSet: boolean;
+    room: boolean | null;
+    payg: boolean;
+  } | null>;
   /** The public catalogue of plans and rates. Absent: nothing is sold. */
   catalogue?(): PricingCatalogue;
 
