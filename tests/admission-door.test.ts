@@ -11,6 +11,9 @@
 
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { cache, cacheClient } from "../src/cache.ts";
 import { admit, accountLimit, resetLocalAdmission, Busy, type Permit } from "../src/admission.ts";
 import { accountDoor, ageSnapshotForTest, loadSettings, parseAccountDoor, PLATFORM_KEY_MAX_AGE_MS, resetSettingsSnapshot, setAccountDoorsForTest } from "../src/settings.ts";
@@ -86,12 +89,25 @@ test(`${MODE}: door off with the start line on: ten at once, none waits for its 
   limits({ FOLDRUN_ADMISSION_RUN_START: "2", FOLDRUN_ADMISSION_RUN_START_WAITING: "3", FOLDRUN_ADMISSION_WAIT_SECONDS: "1", FOLDRUN_ADMISSION_INSTALL_CAP: "50" });
   const special = who();
   setAccountDoorsForTest({ [special]: "off" });
-  const t0 = Date.now();
+  // Ten held at once with an account door of 2 and a line of 3 would leave
+  // five refused and three timed out: ten admitted is no account door.
   const results = await Promise.allSettled(Array.from({ length: 10 }, () => admit("run_start", special)));
   const got = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   assert.equal(got.length, 10);
-  assert.ok(Date.now() - t0 < 500, "admitted at once, not after a wait in the line");
   await giveBack(got);
+});
+
+test(`${MODE}: what was started with the door off still counts when the door comes back (Codex)`, async () => {
+  limits({ FOLDRUN_ADMISSION_RUN_START: "2" });
+  const special = who();
+  setAccountDoorsForTest({ [special]: "off" });
+  const held = await take(5, "run_start", special);
+  // The operator puts the door back (or the snapshot goes stale) while the five are still starting.
+  setAccountDoorsForTest({});
+  await assert.rejects(admit("run_start", special), (e: Busy) => e.status === 429 && e.limit === 2);
+  await giveBack(held);
+  const next = await admit("run_start", special);
+  await next.release();
 });
 
 test(`${MODE}: a numeric door is that account's run starts at once; its other doors keep the settings`, async () => {
@@ -152,6 +168,11 @@ test("a door is a whole number from 1 or \"off\"; anything else is no override",
 test("without a database, the door set in the account's state file is read with the settings (Codex)", async () => {
   limits({ FOLDRUN_ADMISSION_RUN_START: "2" });
   const a = `door-file-${Math.random().toString(36).slice(2, 8)}`;
+  // Files only, in a folder of its own: never a configured database, never the developer's data.
+  const was = { db: process.env.FOLDRUN_DATABASE_URL, data: process.env.FOLDRUN_DATA };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-door-files-"));
+  delete process.env.FOLDRUN_DATABASE_URL;
+  process.env.FOLDRUN_DATA = dir;
   try {
     await updateAdminState(a, { plan: { name: "unlimited", door: "off" } }, "op", "plan");
     await loadSettings();
@@ -165,5 +186,10 @@ test("without a database, the door set in the account's state file is read with 
     assert.equal(accountLimit("run_start", a), 2);
   } finally {
     await deleteAdminState(a);
+    if (was.db === undefined) delete process.env.FOLDRUN_DATABASE_URL;
+    else process.env.FOLDRUN_DATABASE_URL = was.db;
+    if (was.data === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = was.data;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

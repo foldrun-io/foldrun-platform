@@ -255,7 +255,10 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   if (setting("admission.enabled") === false) return NO_PERMIT;
   const limit = accountLimit(door, tenant);
   const cap = num("admission.install_cap", 0);
-  if (limit <= 0 && cap <= 0) return NO_PERMIT;
+  // An account whose own door lifts its limit still takes (and counts) its
+  // permits: when the door comes back, or the snapshot goes stale, what it
+  // already has in progress counts against the limit (Codex).
+  if (limit <= 0 && cap <= 0 && accountDoor(tenant) === null) return NO_PERMIT;
   const retryAfter = Math.max(1, Math.round(num("admission.retry_after_seconds", 3)));
   const ttlMs = Math.max(5, num("admission.permit_seconds", 120)) * 1000;
   const id = crypto.randomUUID();
