@@ -353,7 +353,7 @@ export function placementProblem(p: SupplyProvider, name: string, headers: Recor
 
 /** What a call's body asks for, read before it is sent; for an
  *  OpenAI-format stream, the body is rewritten to ask for its usage. */
-export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: string) => number | null): { model: string; maxTokens: number | null; stream: boolean; body: Buffer; mediaTokens: number; inline?: { documents: boolean; images: number } } | Refusal {
+export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: string) => number | null, cacheWrites?: (model: string) => boolean): { model: string; maxTokens: number | null; stream: boolean; body: Buffer; mediaTokens: number; inline?: { documents: boolean; images: number } } | Refusal {
   let json: Record<string, unknown>;
   try {
     const parsed = JSON.parse(body.toString("utf8"));
@@ -403,6 +403,17 @@ export function readCall(p: SupplyProvider, body: Buffer, ceiling?: (model: stri
     } else if (p.format === "responses") json.max_output_tokens = max;
     else if (p.format === "converse") json.inferenceConfig = { ...inference, maxTokens: max };
     else json.max_tokens = max;
+    changed = true;
+  }
+  // Converse: a model whose price list names no cache-write price is sent no
+  // cache point — a write it would bill could not be priced, and a model
+  // without prompt caching refuses one (core toConverse adds them).
+  if (p.format === "converse" && cacheWrites && !cacheWrites(model) && JSON.stringify(json).includes('"cachePoint"')) {
+    const strip = (list: unknown) => (Array.isArray(list) ? list.filter((b) => !(b && typeof b === "object" && "cachePoint" in (b as object))) : list);
+    if (Array.isArray(json.system)) json.system = strip(json.system);
+    for (const m of Array.isArray(json.messages) ? (json.messages as Record<string, unknown>[]) : []) if (m && typeof m === "object") m.content = strip(m.content);
+    const tc = json.toolConfig as Record<string, unknown> | undefined;
+    if (tc && Array.isArray(tc.tools)) tc.tools = strip(tc.tools);
     changed = true;
   }
   const stream = json.stream === true;
@@ -732,10 +743,10 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): Bod
  *  input price, never less). */
 export function priceProblem(p: SupplyProvider, price: ModelPrice): string | null {
   if (!(price.inputPerMTok >= 0) || !(price.outputPerMTok >= 0) || !(price.maxOutputTokens > 0)) return "its price list entry is incomplete";
-  if ((p.format === "anthropic" || p.format === "converse") && (price.cacheReadPerMTok === null || price.cacheWritePerMTok === null)) return "its price list entry has no cache prices";
+  if (p.format === "anthropic" && (price.cacheReadPerMTok === null || price.cacheWritePerMTok === null)) return "its price list entry has no cache prices";
   const o = price.over;
   if (o && (!(o.overPromptTokens > 0) || !(o.inputPerMTok >= 0) || !(o.outputPerMTok >= 0))) return "its longer-prompt prices are incomplete";
-  if (o && (p.format === "anthropic" || p.format === "converse") && (o.cacheReadPerMTok === null || o.cacheWritePerMTok === null)) return "its longer-prompt prices have no cache prices";
+  if (o && p.format === "anthropic" && (o.cacheReadPerMTok === null || o.cacheWritePerMTok === null)) return "its longer-prompt prices have no cache prices";
   return null;
 }
 
@@ -1587,7 +1598,7 @@ export async function admitCall(
   // read above only says whether there is a plan.
   const planned = cover !== null;
   if (planRefusal && !planned) return { refuse: planRefusal };
-  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), (model) => deps.price(provider, model)?.maxOutputTokens ?? null);
+  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), (model) => deps.price(provider, model)?.maxOutputTokens ?? null, (model) => deps.price(provider, model)?.cacheWritePerMTok != null);
   if ("status" in read) return { refuse: read };
   const modelPrice = fixed ? null : deps.price(provider, read.model);
   // A model the console's price list does not name is not for sale. Its

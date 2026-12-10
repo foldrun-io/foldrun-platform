@@ -83,3 +83,17 @@ test("Bedrock's event stream becomes one SSE line per Converse event; a broken f
   const err = fromEventStream(new Response('{"message":"no"}', { status: 400, headers: { "content-type": "application/json" } }));
   assert.equal(await err.text(), '{"message":"no"}', "an error reply passes as it came");
 });
+
+test("a Bedrock model whose price list names no cache-write price is sent no cache point", async () => {
+  const { readCall } = await import("../src/model-gateway.ts");
+  const { SUPPLY_PROVIDERS } = await import("../../foldrun-core/src/model-supply.ts");
+  const { toConverse } = await import("../../foldrun-core/src/converse.ts");
+  const marked = { type: "text", text: "x", cache_control: { type: "ephemeral" } };
+  const body = Buffer.from(JSON.stringify(toConverse({ model: "us.xai.grok-4.7", max_tokens: 10, system: [marked], tools: [{ name: "A", input_schema: { type: "object" }, cache_control: { type: "ephemeral" } }], messages: [{ role: "user", content: [marked] }] })));
+  const kept = readCall(SUPPLY_PROVIDERS.bedrock, body, () => 100, () => true);
+  assert.ok(!("status" in kept) && kept.body.toString().includes("cachePoint"));
+  const stripped = readCall(SUPPLY_PROVIDERS.bedrock, body, () => 100, () => false);
+  assert.ok(!("status" in stripped));
+  assert.ok(!stripped.body.toString().includes("cachePoint"), stripped.body.toString());
+  assert.equal(stripped.maxTokens, 10);
+});
