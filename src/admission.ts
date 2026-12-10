@@ -409,6 +409,10 @@ async function takeOrWait(
         if (err instanceof LookTimeout || waited) return holdBy;
         return null;
       }
+      // "The install" with no install cap is a waiter whose account limit was
+      // lifted as its wait ended: nothing refuses it now, so the caller
+      // counts it with the limit as it stands (Codex).
+      if (v === 2 && cap <= 0) return null;
       if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;
       holdBy = v === 4 ? 2 : 1;
       if (!waited) {
