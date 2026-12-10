@@ -2208,6 +2208,26 @@ test("usage lines: a login key is not metered; a spent limit says so", () => {
   assert.equal(door.usageLine({ ...u, metered: false }), "foldrun · included in your plan");
 });
 
+test("only an API key with no project scope is account-wide: a scoped key and a gateway-only key are never shown the account's money (Codex)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  // An API key's model grant is its gateway block with credential "account" (modelGrantOf).
+  const grant = { capUsd: null, dailyUsd: null, credential: "account" as const };
+  add(table, "mda_wide", { id: "kw", purpose: undefined, gateway: grant });
+  add(table, "mda_ws", { id: "ks", purpose: undefined, gateway: grant, workspaces: ["one"] });
+  add(table, "mda_scope", { id: "kp", purpose: undefined, gateway: grant, scope: { workspace: "one", access: "write" } });
+  add(table, "mda_gw", { id: "kg" });
+  keys(table);
+  const wide = async (k: string) => {
+    const got = await door.authenticate({ "x-api-key": k });
+    assert.ok("who" in got, `${k} opens the door`);
+    return (got as { who: { wide?: true } }).who.wide === true;
+  };
+  assert.equal(await wide("mda_wide"), true);
+  assert.equal(await wide("mda_ws"), false, "a key held to some projects");
+  assert.equal("who" in (await door.authenticate({ "x-api-key": "mda_scope" })), false, "a one-project key has no model grant at all");
+  assert.equal(await wide("mda_gw"), false, "a gateway-only key never reads the wallet");
+});
+
 test("usage lines in credits: the plan, what is left and the caps for a key that sees the account", () => {
   const plan = { metered: false, capUsd: null, dailyUsd: null, spentUsd: 0, todayUsd: 0, day: "2026-12-11", creditsPerUsd: 100 };
   // The plan's credit and the top-ups, rounded down: never more than there is.
@@ -2221,13 +2241,15 @@ test("usage lines in credits: the plan, what is left and the caps for a key that
   // A cap used up, or no room the wallet carries on from.
   assert.equal(
     door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: false, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }),
-    "foldrun · Max · limit reached · 1,000 credits left · weekly cap 100%",
+    "foldrun · Max · plan limit reached · 1,000 credits left · weekly cap 100%",
   );
   // A rounded 100% is not a stop: only billing's own room says so (Codex).
   assert.equal(door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: true, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }), "foldrun · Max · 1,000 credits left · weekly cap 100%");
+  assert.equal(door.usageLine({ ...plan, leftUsd: 5, room: false, extraUsage: false }), "foldrun · limit reached · 500 credits left", "the wallet alone, pay as you go off or at its limit");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: true, walletOff: true }), "foldrun · Pro · 500 credits left · this key: plan only");
   // The pool's windows are the account's own (a bought plan): billing's room decides, not them (Codex).
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left");
-  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, room: false }), "foldrun · Pro · limit reached · 0 credits left");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, room: false }), "foldrun · Pro · plan limit reached · 0 credits left");
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: false, extraUsage: true }), "foldrun · Pro · plan used up · pay as you go · 500 credits left", "the wallet may carry on");
   // No plan (the wallet alone) and a key with its own limits: the key's in credits too.
   const key = { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 3.12, todayUsd: 1.1, day: "2026-12-11", creditsPerUsd: 100 };

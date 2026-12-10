@@ -424,6 +424,8 @@ export interface GatewayUsage {
   room?: boolean;
   /** With no room: pay as you go is on and would pay a call now. */
   extraUsage?: boolean;
+  /** This key is set to the plan alone: the wallet does not pay its calls. */
+  walletOff?: true;
   /** billing.credits_per_usd: amounts on the line are in credits when set. */
   creditsPerUsd?: number;
 }
@@ -543,7 +545,8 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           ...(w.plan ? { plan: w.plan } : {}),
           leftUsd: Math.max(0, w.totalUsd),
           ...(caps.length ? { caps } : {}),
-          ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
+          // The wallet alone: whether anything paid runs is pay as you go's own room.
+          ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : { room: w.payg, extraUsage: false }),
         };
       }
     } catch (err) {
@@ -561,8 +564,10 @@ export async function usageOf(who: GatewayWho, now = new Date()): Promise<Gatewa
   if (!who.wide) return own;
   const acct = await accountLineOf(who.tenant, now.getTime());
   if (!acct) return own;
-  // A key set to the plan alone (walletUsd 0) is not carried by the wallet.
-  return { ...own, ...acct, ...(acct.extraUsage && who.grant.walletUsd === 0 ? { extraUsage: false } : {}) };
+  // A key set to the plan alone (walletUsd 0) is not carried by the wallet:
+  // the money is shown, and that this key does not spend it (Codex).
+  const planOnly = who.grant.walletUsd === 0;
+  return { ...own, ...acct, ...(planOnly ? { extraUsage: false, walletOff: true } : {}) };
 }
 
 async function keyUsageOf(who: GatewayWho, now: Date): Promise<GatewayUsage> {
@@ -613,8 +618,10 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     // stop, or the wallet carrying on with pay as you go (Codex).
     const planStop = u.room === false && !u.extraUsage;
     if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
-    if (planStop) parts.push("limit reached");
+    // Which limit: the plan's (a wallet-only model may still run on top-ups), or nothing paid at all (Codex).
+    if (planStop) parts.push(u.plan ? "plan limit reached" : "limit reached");
     parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
+    if (u.walletOff) parts.push("this key: plan only");
     for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);
     if (u.metered) {
       if (u.capUsd !== null || u.dailyUsd !== null) parts.push(`this key ${u.capUsd !== null ? amountOfMost(u.spentUsd, u.capUsd, rate) : `${amountOf(u.spentUsd, rate)} spent`}`);
