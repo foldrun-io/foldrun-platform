@@ -43,6 +43,8 @@ import { cachedKeyByHash, databaseDown, keyLookupReplaced, noteKeyTouch, resetKe
 import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
+import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
+import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
 import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
@@ -2239,7 +2241,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
+  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady()) && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -2674,6 +2676,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // A login key past its plan's share whose account turned on extra usage
   // goes on as a metered call, paid from the wallet (LoginPool.pick).
   let onWallet: { message: string } | null = null;
+  // A Bedrock call: its address (the model in the path) and the body sent,
+  // signed with the gateway's AWS role on every try (bedrock.ts).
+  let bedrockCall: { url: string; body: Buffer; model: string } | null = null;
   // Past the share with extra usage on while a login has room (owner,
   // 15 Nov 2026): still on the login, metered — the wallet pays Anthropic's
   // API price for it. The limit it is past, for a refusal.
@@ -2835,11 +2840,28 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // one with room for the model; the key when none has (FOL-549).
       // Not for a test run: a login's address is not a read-safe host, and
       // the run was cleared for the provider's own (Codex review).
-      if (xlate && sendBody && opts.fromLease?.test !== true && opts.testRun !== true) {
+      if (provider === "bedrock") {
+        // No key and no login: the gateway's own AWS role signs each try
+        // (bedrock.ts). Without one here, Bedrock cannot be served.
+        if (!bedrockReady() || !xlate || !sendBody) {
+          await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/account/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+        }
+        try {
+          const bh = supplyHostOf(provider);
+          bedrockCall = bedrockRequest(sendBody, `${supplySchemeOk(`http://${bh}`) ? "http" : "https"}://${bh}`);
+        } catch {
+          await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
+          return fail(res, 400, `foldrun's models: ${xlate.model} is not a model id this provider takes`, { [UNSENT]: "1" }, "model_unavailable");
+        }
+        sendBody = bedrockCall.body;
+      } else if (xlate && sendBody && opts.fromLease?.test !== true && opts.testRun !== true) {
         loginModel = xlate.model;
         onLogin = await pickProviderLogin(provider, loginModel, who.keyId);
       }
-      if (onLogin) {
+      if (bedrockCall) {
+        // signed per try, below
+      } else if (onLogin) {
         credential = onLogin.headers;
         sendBody = forLogin(sendBody!, onLogin.streamOnly && !xlate!.stream);
         if (onLogin.streamOnly && !xlate!.stream) xlate!.collect = true;
@@ -2878,7 +2900,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
   const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
   const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable ? wholeListQuery(search) : search}`;
-  let target = onLogin ? onLogin.url : keyTarget;
+  let target = onLogin ? onLogin.url : bedrockCall ? bedrockCall.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
     return fail(res, 503, "foldrun's models are unavailable for a moment");
@@ -3009,7 +3031,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (headers["x-api-key"]) sendBody = standardTier(sendBody);
     }
     try {
+      if (bedrockCall) {
+        // Signed now: a signature is good for minutes, and a retry waits.
+        const signed = signBedrock(target, sendBody ?? Buffer.alloc(0), await bedrockCredentials());
+        for (const h of Object.keys(headers)) delete headers[h];
+        Object.assign(headers, signed);
+      }
       reply = await fetchPublic(target, { method, headers, ...(sendBody ? { body: sendBody, duplex: "half" } : {}), redirect: "manual", signal: abort.signal } as RequestInit, { maxBytes: Infinity });
+      if (bedrockCall && reply) reply = fromEventStream(reply);
     } catch (err) {
       threw = err;
     }
@@ -3474,7 +3503,7 @@ function logUpstreamRefusal(status: number, body: string, who: { provider: strin
 }
 
 interface Translated {
-  wire: "responses" | "chat";
+  wire: "responses" | "chat" | "converse";
   body: Buffer;
   stream: boolean;
   /** Sent as a stream though the caller asked for a whole reply (a login
@@ -3641,6 +3670,11 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
   const preset = providerPreset(SUPPLY_PROVIDERS[provider].preset);
   const stream = json.stream === true;
   const extras = new ToolCallExtras();
+  // Bedrock: Converse, always asked as a stream (one shape for the meter);
+  // a caller that did not ask for one is answered whole (collect).
+  if (SUPPLY_PROVIDERS[provider].format === "converse") {
+    return { wire: "converse", body: Buffer.from(JSON.stringify(toConverse(json))), stream, collect: !stream, model: String(json.model ?? ""), stops: json.stop_sequences, extras };
+  }
   const wire = SUPPLY_PROVIDERS[provider].format === "responses" ? "responses" : "chat";
   if (wire === "chat") {
     // The tool calls this request carries back: their kept extras.
@@ -3705,6 +3739,26 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
       }
       complete = true;
       let parsed: Record<string, unknown>;
+      if (t.wire === "converse") {
+        // Bedrock's events, collected: a whole message (core converse.ts).
+        const events: Record<string, unknown>[] = [];
+        for (const raw of Buffer.concat(chunks).toString("utf8").split("\n")) {
+          const line = raw.trim();
+          if (!line.startsWith("data:")) continue;
+          try {
+            events.push(JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+          } catch {
+            // not an event
+          }
+        }
+        const got = fromConverseEvents(events, t.model);
+        if ("error" in got) {
+          if (got.cut) complete = false;
+          return fail(res, 502, got.error, {}, undefined, undefined, undefined, { verbatim: true });
+        }
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
+        return void res.end(JSON.stringify(got.message));
+      }
       if (t.collect) {
         const got = collectResponse(Buffer.concat(chunks).toString("utf8"));
         if ("error" in got) {
@@ -3730,7 +3784,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
       // The call's own id, as on a reply in Anthropic's format (6 Dec 2026).
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       beat = sseKeepAlive(res);
-      const machine = t.wire === "responses" ? new ResponsesStreamTranslator(t.model) : new StreamTranslator(t.model, t.stops, t.extras);
+      const machine = t.wire === "converse" ? new ConverseStreamTranslator(t.model) : t.wire === "responses" ? new ResponsesStreamTranslator(t.model) : new StreamTranslator(t.model, t.stops, t.extras);
       const decoder = new TextDecoder();
       let buffer = "";
       // Whether the provider said it was done — `[DONE]`, a finish reason,
@@ -3791,6 +3845,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
  *  chat chunk with a finish reason, or a Responses end event (an `error`
  *  event too: the translator holds the provider's words and says them). */
 export function upstreamEnded(wire: string, ev: Record<string, unknown>): boolean {
+  if (wire === "converse") return converseEnded(ev);
   if (wire === "responses") return ev.type === "response.completed" || ev.type === "response.incomplete" || ev.type === "response.failed" || ev.type === "error";
   const choices = ev.choices;
   return Array.isArray(choices) && choices.some((c) => !!c && typeof c === "object" && (c as { finish_reason?: unknown }).finish_reason != null);
@@ -4268,7 +4323,7 @@ export function withClaudeCodeIdentity(body: Buffer | null): Buffer | null {
  *  (Responses) and Gemini (Chat Completions) through core's translator
  *  (Part A2, 10 Nov 2026); Z.ai, Qwen, MiniMax and MiMo on their own
  *  Anthropic-format endpoints (10 Nov 2026). */
-const SERVED = new Set<SupplyProviderName>(["anthropic", "deepseek", "moonshot", "openai", "gemini", "zai", "qwen", "minimax", "mimo"]);
+const SERVED = new Set<SupplyProviderName>(["anthropic", "deepseek", "moonshot", "openai", "gemini", "zai", "qwen", "minimax", "mimo", "bedrock"]);
 
 type Route =
   | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number }
@@ -4403,7 +4458,7 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
   if (tier === "") return { error: `${named}: foldrun's tiers are fast, default and max`, status: 400 };
   const leaseNamed = leaseProvider && tier == null && !named.includes("/") ? `${leaseProvider}/${named}` : null;
   const r = providerOfModel(tier ?? leaseNamed ?? named);
-  if (!r) return { code: "model_unavailable", error: `${named}: no provider of that name — write anthropic/, openai/, gemini/, deepseek/, kimi/, zai/, qwen/, minimax/ or mimo/ before the model, or a model name with a known prefix (claude-, gpt-, gemini-, deepseek-, kimi-, glm-, qwen, minimax-, mimo-)`, status: 400 };
+  if (!r) return { code: "model_unavailable", error: `${named}: no provider of that name — write anthropic/, openai/, gemini/, deepseek/, kimi/, zai/, qwen/, minimax/, mimo/ or bedrock/ before the model, or a model name with a known prefix (claude-, gpt-, gemini-, deepseek-, kimi-, glm-, qwen, minimax-, mimo-)`, status: 400 };
   if (!SERVED.has(r.provider)) return { code: "model_unavailable", error: `${r.provider}'s models are not offered through the gateway`, status: 400 };
   const sp = SUPPLY_PROVIDERS[r.provider];
   if (pathname === "/v1/messages/count_tokens") {

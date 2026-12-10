@@ -27,6 +27,8 @@ import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
+import { bedrockReady } from "./bedrock.ts";
+import { knownUnfunded, toppedUpUsd, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -316,6 +318,8 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
  *  for it (billing().providerLogins, FOL-549). Either is admitted, priced and
  *  metered the same way at the door. */
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
+  // Bedrock: no key, the gateway pod's own AWS role (bedrock.ts).
+  if (provider === "bedrock") return bedrockReady();
   if (supplyKeySet(provider)) return true;
   try {
     return billing().providerLogins?.()?.has(provider) === true;
@@ -549,6 +553,10 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model?: stri
   if (!standing.ok) return { kind: "refused", reason: standing.reason };
   const gone = providerUnavailable(provider);
   if (gone) return { kind: "refused", reason: gone };
+  // Paid from top-ups only (wallet-only.ts): known to have none, the step is
+  // refused with the reason up front; not known yet, it goes ahead and the
+  // gateway decides its first call.
+  if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
   const choice = { provider };
   const tiers = supplyTiers(choice.provider);
   // Each tier model's output ceiling from the price list, so the runner
@@ -603,6 +611,11 @@ export interface CatalogModel {
   /** On the account's cloud steps (a subscriber's Claude goes on its logins). */
   available: boolean;
   covered: boolean;
+  /** Paid from wallet top-ups only, never by a plan (wallet-only.ts). */
+  walletOnly?: true;
+  /** Why it is not available to this account now, where that is the
+   *  account's to change (a wallet-only model with no top-up balance). */
+  reason?: string;
   /** Through foldrun's API with an account key — `foldrun code` on a
    *  computer, your own programs: the provider's key, plan cover by provider. */
   api: { available: boolean; covered: boolean };
@@ -636,8 +649,15 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const coverOf = (via: "steps" | "api") =>
     Promise.all(prices.map((p) => (coveredOf && isSupplyProvider(p.provider) ? coveredOf(tenant, p.provider, p.model, via).catch(() => false) : Promise.resolve(false))));
   const [covers, apiCovers] = await Promise.all([coverOf("steps"), coverOf("api")]);
+  // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
+  // never covered, whatever the plan. Read once, only when one is listed.
+  const anyWalletOnly = hosted && prices.some((p) => walletOnlyProvider(p.provider));
+  const topped = anyWalletOnly ? await toppedUpUsd(tenant).catch(() => null) : null;
+  const unfunded = !(topped !== null && topped > 0);
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
+    const wo = walletOnlyProvider(p.provider);
+    const blocked = wo && unfunded;
     return [{
       id: `${p.provider}/${p.model}`,
       provider: p.provider,
@@ -648,9 +668,11 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: ready.has(p.provider),
-      covered: covers[i] ?? false,
-      api: { available: apiReady.has(p.provider), covered: apiCovers[i] ?? false },
+      available: ready.has(p.provider) && !blocked,
+      covered: wo ? false : (covers[i] ?? false),
+      ...(wo ? { walletOnly: true as const } : {}),
+      ...(blocked && (ready.has(p.provider) || apiReady.has(p.provider)) ? { reason: walletOnlyReason() } : {}),
+      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};

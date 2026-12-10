@@ -582,6 +582,12 @@ export interface Billing {
    *  can be negative (a run finishing past zero). Absent: the install has
    *  one pot, and the total is what the gateway asks. */
   boughtBalanceUsd?(tenant: string): Promise<number>;
+  /** What the account's wallet TOP-UPS hold now (bought credit: top-ups and
+   *  money handed over), never a plan's credit — even once one wallet is on
+   *  (boughtBalanceUsd is then the whole wallet). What pays a wallet-only
+   *  model (wallet-only.ts, owner 10 Dec 2026). Can be negative. Absent: the
+   *  install has one pot, and boughtBalanceUsd/balanceUsd is asked. */
+  toppedUpUsd?(tenant: string): Promise<number>;
   /** One wallet pays tokens and compute (FOL-384, owner 27 Nov 2026): when
    *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
    *  plan's credit pays its tokens too. Absent or false: no stamp. */
@@ -670,7 +676,7 @@ export interface Billing {
    *  transaction `t`, before its counters and the row (plan-admit, then the
    *  ledger lock). `costUsd` × `margin`: what it is held at, charged. Null: funded;
    *  else the refusal, and the transaction is rolled back. */
-  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
+  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; /** A wallet-only model (wallet-only.ts): funded from bought credit only, no pay-as-you-go switch needed. */ walletOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
   /** FOL-713 B3c: before a pot call's close transaction (its row says
    *  payer_reason 'pot', whatever the switch says now): its account and the
    *  waiver, read once; null when the row is not the pot's. */

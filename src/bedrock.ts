@@ -1,0 +1,188 @@
+// Amazon Bedrock behind foldrun's door (owner, 10 Dec 2026).
+//
+// No key is ever stored for Bedrock: the gateway's pod runs under an IAM
+// role (EKS Pod Identity, foldrun-infra terraform), whose short-lived
+// credentials the pod's identity agent hands out at
+// AWS_CONTAINER_CREDENTIALS_FULL_URI. Each call is signed with them (SigV4,
+// service "bedrock") and sent to ConverseStream; the reply — AWS's binary
+// event stream — is turned into server-sent events of Converse events
+// (core converse.ts), which the meter (model-gateway.ts UsageReader) and the
+// door's translator read like any other provider's stream.
+//
+// Without that identity (a laptop, a self-hosted install) Bedrock is simply
+// not available: there is no static-key fallback, and the node's own role
+// (the instance metadata service) is never asked.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { EventStreamDecoder, converseEventOf, converseSseLine } from "../../foldrun-core/src/converse.ts";
+import { SUPPLY_PROVIDERS } from "../../foldrun-core/src/model-supply.ts";
+
+export interface AwsCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  /** When they stop working, ms since the epoch. */
+  expiresAt: number;
+}
+
+const REGION = "us-east-2";
+const SERVICE = "bedrock";
+/** Credentials are fetched again this long before they expire. */
+const REFRESH_EARLY_MS = 5 * 60_000;
+
+type CredentialSource = () => Promise<AwsCredentials>;
+let sourceForTests: CredentialSource | null | undefined;
+let cached: AwsCredentials | null = null;
+let inflight: Promise<AwsCredentials> | null = null;
+
+/** The pod identity agent's address and its token, or null outside a pod
+ *  that has one. Only a link-local or loopback agent is trusted. */
+function podIdentity(): { url: string; tokenFile: string } | null {
+  const url = process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+  const tokenFile = process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE;
+  if (!url || !tokenFile) return null;
+  try {
+    const u = new URL(url);
+    const local = u.hostname === "169.254.170.23" || u.hostname === "[fd00:ec2::23]" || u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    if (!local || (u.protocol !== "http:" && u.protocol !== "https:")) return null;
+  } catch {
+    return null;
+  }
+  return { url, tokenFile };
+}
+
+async function fromPodIdentity(): Promise<AwsCredentials> {
+  const p = podIdentity();
+  if (!p) throw new Error("no pod identity");
+  const token = fs.readFileSync(p.tokenFile, "utf8").trim();
+  const r = await fetch(p.url, { headers: { authorization: token }, signal: AbortSignal.timeout(5_000), redirect: "error" });
+  if (!r.ok) throw new Error(`the pod identity agent answered ${r.status}`);
+  const j = (await r.json()) as { AccessKeyId?: string; SecretAccessKey?: string; Token?: string; Expiration?: string };
+  if (!j.AccessKeyId || !j.SecretAccessKey) throw new Error("the pod identity agent sent no credentials");
+  const exp = j.Expiration ? Date.parse(j.Expiration) : NaN;
+  return { accessKeyId: j.AccessKeyId, secretAccessKey: j.SecretAccessKey, ...(j.Token ? { sessionToken: j.Token } : {}), expiresAt: Number.isFinite(exp) ? exp : Date.now() + 15 * 60_000 };
+}
+
+/** Whether this process can call Bedrock at all: it runs under a pod
+ *  identity (or a test gave it credentials). */
+export function bedrockReady(): boolean {
+  if (sourceForTests !== undefined) return sourceForTests !== null;
+  return podIdentity() !== null;
+}
+
+/** Fresh credentials, shared by the calls at once. */
+export async function bedrockCredentials(now = Date.now()): Promise<AwsCredentials> {
+  if (cached && cached.expiresAt - REFRESH_EARLY_MS > now) return cached;
+  if (!inflight) {
+    const src = sourceForTests ?? (sourceForTests === null ? null : fromPodIdentity);
+    if (!src) throw new Error("Amazon Bedrock is not available on this platform");
+    inflight = src()
+      .then((c) => (cached = c))
+      .finally(() => (inflight = null));
+  }
+  return inflight;
+}
+
+/** Tests: where credentials come from (null: none at all; undefined: the pod's). */
+export function setBedrockCredentialsForTests(src: CredentialSource | null | undefined): void {
+  sourceForTests = src;
+  cached = null;
+  inflight = null;
+}
+
+// ------------------------------------------------------------ SigV4
+
+const sha256 = (data: string | Buffer) => crypto.createHash("sha256").update(data).digest("hex");
+const hmac = (key: Buffer | string, data: string) => crypto.createHmac("sha256", key).update(data).digest();
+/** RFC 3986: encodeURIComponent leaves !'()* alone, SigV4 does not. */
+const rfc3986 = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+/** The ConverseStream address for a model id, its path segment encoded.
+ *  `base`: the provider's (tests: a local fake's). */
+export function converseStreamUrl(model: string, base = `https://${SUPPLY_PROVIDERS.bedrock.host}`): string {
+  return `${base}/model/${rfc3986(model)}/converse-stream`;
+}
+
+/**
+ * The headers of one signed POST (AWS Signature Version 4). The canonical
+ * path encodes each segment of the request's (already encoded) path once
+ * more, as every service but S3 requires.
+ */
+export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, now = new Date()): Record<string, string> {
+  const u = new URL(url);
+  const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  const day = amzDate.slice(0, 8);
+  const payloadHash = sha256(body);
+  const headers: Record<string, string> = {
+    accept: "application/vnd.amazon.eventstream",
+    "content-type": "application/json",
+    host: u.host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+    ...(creds.sessionToken ? { "x-amz-security-token": creds.sessionToken } : {}),
+  };
+  const names = Object.keys(headers).sort();
+  const canonicalPath = u.pathname.split("/").map((seg) => rfc3986(seg)).join("/");
+  const canonical = ["POST", canonicalPath, "", names.map((n) => `${n}:${headers[n].trim()}\n`).join(""), names.join(";"), payloadHash].join("\n");
+  const scope = `${day}/${REGION}/${SERVICE}/aws4_request`;
+  const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256(canonical)].join("\n");
+  const key = hmac(hmac(hmac(hmac(`AWS4${creds.secretAccessKey}`, day), REGION), SERVICE), "aws4_request");
+  const signature = crypto.createHmac("sha256", key).update(toSign).digest("hex");
+  const out: Record<string, string> = { ...headers, authorization: `AWS4-HMAC-SHA256 Credential=${creds.accessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}` };
+  delete out.host; // fetch sets it, from the URL signed
+  return out;
+}
+
+/**
+ * A translated Converse request (core toConverse: `model` in the body) as
+ * what is sent: the model moved to the address, the body without it.
+ */
+export function bedrockRequest(body: Buffer, base?: string): { url: string; body: Buffer; model: string } {
+  const json = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
+  const model = String(json.model ?? "");
+  if (!/^[A-Za-z0-9][\w.:-]{0,199}$/.test(model)) throw new Error("not a Bedrock model id");
+  delete json.model;
+  return { url: converseStreamUrl(model, base), body: Buffer.from(JSON.stringify(json)), model };
+}
+
+/**
+ * Bedrock's reply as one the door reads: a 2xx event stream becomes
+ * server-sent events, one `data:` line per Converse event (an exception
+ * frame as `{ error }`). Any other reply is passed as it came (Bedrock's
+ * errors are JSON with a `message`).
+ */
+export function fromEventStream(reply: Response): Response {
+  const ct = reply.headers.get("content-type") ?? "";
+  if (reply.status < 200 || reply.status >= 300 || !/vnd\.amazon\.eventstream/i.test(ct) || !reply.body) return reply;
+  const decoder = new EventStreamDecoder();
+  const enc = new TextEncoder();
+  const reader = reply.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        let text = "";
+        for (const f of decoder.feed(value)) {
+          const ev = converseEventOf(f);
+          if (ev) text += converseSseLine(ev);
+        }
+        if (text) controller.enqueue(enc.encode(text));
+      } catch (err) {
+        // A frame that cannot be trusted ends the stream as an error the
+        // translator says (and the meter reads as no final usage).
+        controller.enqueue(enc.encode(converseSseLine({ error: { type: "streamError", message: err instanceof Error ? err.message : "the reply could not be read" } })));
+        controller.close();
+        await reader.cancel().catch(() => {});
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: reply.status, headers: { "content-type": "text/event-stream" } });
+}

@@ -1,0 +1,85 @@
+// Amazon Bedrock behind foldrun's door (10 Dec 2026): SigV4 with the
+// gateway's own role, AWS's event stream read as the door's SSE.
+//
+//   node --test tests/bedrock.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { bedrockReady, bedrockRequest, converseStreamUrl, fromEventStream, setBedrockCredentialsForTests, signBedrock, bedrockCredentials } from "../src/bedrock.ts";
+import { crc32 } from "../../foldrun-core/src/converse.ts";
+
+/** What botocore's SigV4Auth signs this request with, AWS's example credentials (not a secret), 10 Dec 2026. */
+const SIGNED = ["e3b12120566ca2e8", "8027a5e6f0d7329e", "2b7b70a5fabe9a90", "8582c1e45adb44a7"].join("");
+
+test("SigV4: the signature AWS's own SDK makes for the same request (botocore, 10 Dec 2026)", () => {
+  const url = converseStreamUrl("us.amazon.nova-pro-v1:0");
+  assert.equal(url, "https://bedrock-runtime.us-east-2.amazonaws.com/model/us.amazon.nova-pro-v1%3A0/converse-stream");
+  const h = signBedrock(url, Buffer.from('{"messages":[]}'), { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", sessionToken: "SESSIONTOKEN", expiresAt: 0 }, new Date("2026-12-10T02:30:50Z"));
+  assert.equal(h.authorization, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261210/us-east-2/bedrock/aws4_request, SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=" + SIGNED);
+  assert.equal(h["x-amz-security-token"], "SESSIONTOKEN");
+  assert.equal(h.host, undefined, "fetch sets the host from the URL signed");
+});
+
+test("the model goes in the address, not the body; a strange id is refused", () => {
+  const r = bedrockRequest(Buffer.from(JSON.stringify({ model: "us.amazon.ergo-1.0", messages: [] })));
+  assert.equal(r.url, "https://bedrock-runtime.us-east-2.amazonaws.com/model/us.amazon.ergo-1.0/converse-stream");
+  assert.deepEqual(JSON.parse(r.body.toString()), { messages: [] });
+  assert.throws(() => bedrockRequest(Buffer.from(JSON.stringify({ model: "../x", messages: [] }))));
+});
+
+test("no pod identity, no Bedrock: never a static key, never the node's own role", async () => {
+  setBedrockCredentialsForTests(undefined);
+  const prev = { u: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI, f: process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE, k: process.env.AWS_ACCESS_KEY_ID };
+  delete process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+  process.env.AWS_ACCESS_KEY_ID = "AKIASTATIC";
+  try {
+    assert.equal(bedrockReady(), false, "a static key in the environment is not an identity");
+    await assert.rejects(bedrockCredentials());
+    process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = "http://evil.example.com/creds";
+    process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE = "/dev/null";
+    assert.equal(bedrockReady(), false, "only the pod identity agent's own address");
+    process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = "http://169.254.170.23/v1/credentials";
+    assert.equal(bedrockReady(), true);
+  } finally {
+    for (const [k, v] of [["AWS_CONTAINER_CREDENTIALS_FULL_URI", prev.u], ["AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", prev.f], ["AWS_ACCESS_KEY_ID", prev.k]] as const) (v === undefined ? delete process.env[k] : (process.env[k] = v));
+  }
+});
+
+function frame(headers: Record<string, string>, payload: object): Buffer {
+  const hs = Object.entries(headers).map(([k, v]) => {
+    const n = Buffer.from(k);
+    const val = Buffer.from(v);
+    const h = Buffer.alloc(4 + n.length + val.length);
+    h.writeUInt8(n.length, 0);
+    n.copy(h, 1);
+    h.writeUInt8(7, 1 + n.length);
+    h.writeUInt16BE(val.length, 2 + n.length);
+    val.copy(h, 4 + n.length);
+    return h;
+  });
+  const head = Buffer.concat(hs);
+  const body = Buffer.from(JSON.stringify(payload));
+  const total = 16 + head.length + body.length;
+  const out = Buffer.alloc(total);
+  out.writeUInt32BE(total, 0);
+  out.writeUInt32BE(head.length, 4);
+  out.writeUInt32BE(crc32(out.subarray(0, 8)), 8);
+  head.copy(out, 12);
+  body.copy(out, 12 + head.length);
+  out.writeUInt32BE(crc32(out.subarray(0, total - 4)), total - 4);
+  return out;
+}
+export const converseFrame = (type: string, payload: object) => frame({ ":event-type": type, ":message-type": "event", ":content-type": "application/json" }, payload);
+
+test("Bedrock's event stream becomes one SSE line per Converse event; a broken frame ends it as an error", async () => {
+  const bytes = Buffer.concat([converseFrame("messageStart", { role: "assistant" }), converseFrame("metadata", { usage: { inputTokens: 1, outputTokens: 2 } })]);
+  const r = fromEventStream(new Response(bytes, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
+  assert.equal(r.headers.get("content-type"), "text/event-stream");
+  assert.equal(await r.text(), `data: {"messageStart":{"role":"assistant"}}\n\ndata: {"metadata":{"usage":{"inputTokens":1,"outputTokens":2}}}\n\n`);
+  const bad = Buffer.from(bytes);
+  bad[bad.length - 1] ^= 0xff;
+  const t = await fromEventStream(new Response(bad, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } })).text();
+  assert.match(t, /"error":\{"type":"streamError"/);
+  const err = fromEventStream(new Response('{"message":"no"}', { status: 400, headers: { "content-type": "application/json" } }));
+  assert.equal(await err.text(), '{"message":"no"}', "an error reply passes as it came");
+});
