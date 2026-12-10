@@ -545,8 +545,8 @@ async function accountLineOf(tenant: string, now: number): Promise<AccountLine |
           ...(w.plan ? { plan: w.plan } : {}),
           leftUsd: Math.max(0, w.totalUsd),
           ...(caps.length ? { caps } : {}),
-          // The wallet alone: whether anything paid runs is pay as you go's own room.
-          ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : { room: w.payg, extraUsage: false }),
+          // Room only where billing said it (a plan account off the pot); else nothing claimed (Codex).
+          ...(w.room !== null ? { room: w.room, extraUsage: w.payg } : {}),
         };
       }
     } catch (err) {
@@ -618,8 +618,8 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
     // stop, or the wallet carrying on with pay as you go (Codex).
     const planStop = u.room === false && !u.extraUsage;
     if (u.room === false && u.extraUsage) parts.push("plan used up · pay as you go");
-    // Which limit: the plan's (a wallet-only model may still run on top-ups), or nothing paid at all (Codex).
-    if (planStop) parts.push(u.plan ? "plan limit reached" : "limit reached");
+    // The plan's limit (a wallet-only model may still run on top-ups) (Codex).
+    if (planStop) parts.push("plan limit reached");
     parts.push(`${amountOf(u.leftUsd, rate, true)} left`);
     if (u.walletOff) parts.push("this key: plan only");
     for (const w of u.caps ?? []) parts.push(`${w.capped ? WINDOW_WORD[w.name] ?? w.name : w.name} ${w.percent}%`);

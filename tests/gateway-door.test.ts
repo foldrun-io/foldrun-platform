@@ -2245,7 +2245,7 @@ test("usage lines in credits: the plan, what is left and the caps for a key that
   );
   // A rounded 100% is not a stop: only billing's own room says so (Codex).
   assert.equal(door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: true, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }), "foldrun · Max · 1,000 credits left · weekly cap 100%");
-  assert.equal(door.usageLine({ ...plan, leftUsd: 5, room: false, extraUsage: false }), "foldrun · limit reached · 500 credits left", "the wallet alone, pay as you go off or at its limit");
+  assert.equal(door.usageLine({ ...plan, leftUsd: 5 }), "foldrun · 500 credits left", "the wallet alone: no limit claimed, admission decides");
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: true, walletOff: true }), "foldrun · Pro · 500 credits left · this key: plan only");
   // The pool's windows are the account's own (a bought plan): billing's room decides, not them (Codex).
   assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left");
