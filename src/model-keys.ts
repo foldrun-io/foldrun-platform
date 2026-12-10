@@ -195,7 +195,8 @@ export function supplyKey(provider: SupplyProviderName): string | null {
 
 /** Every provider's status, for the console. */
 export function modelKeyStatuses(): ModelKeyStatus[] {
-  return (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).map((provider) => {
+  // Bedrock takes no key (its calls are signed with the gateway's own AWS role, bedrock.ts): not listed.
+  return (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).filter((p) => SUPPLY_PROVIDERS[p].auth !== "sigv4").map((provider) => {
     const r = rowOf(provider);
     return {
       provider,
@@ -250,6 +251,8 @@ export async function setModelKey(
   audit?: (change: ModelKeyChange, t: Db | null) => Promise<void>,
 ): Promise<ModelKeyStatus> {
   if (!isSupplyProvider(provider)) throw new Error(`provider is one of ${Object.keys(SUPPLY_PROVIDERS).join(", ")}`);
+  // Never a static key for Bedrock: the gateway's AWS role signs its calls.
+  if (SUPPLY_PROVIDERS[provider].auth === "sigv4") throw new Error(`${provider} takes no key: its calls are signed with the gateway's own AWS role`);
   if (value !== null) {
     const bad = modelKeyProblem(value);
     if (bad) throw new Error(bad);

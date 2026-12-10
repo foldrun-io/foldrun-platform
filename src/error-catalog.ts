@@ -54,6 +54,7 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   allowance_used: { fix: "Upgrade your plan, or turn on extra usage to carry on from the wallet", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   model_not_in_plan: { fix: "Pick a model your plan includes, or turn on extra usage", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up the wallet, or raise the extra-usage limit", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
+  wallet_only_unfunded: { fix: "Top up the wallet: this model is paid from top-ups only, never a plan", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   pay_as_you_go_off: { fix: "Turn pay as you go on, or choose a plan", command: "foldrun billing pay-as-you-go on", command_kind: "repair", docs: DOCS },
   login_share: { fix: "Wait for the plan's window to reset, or upgrade", command: "foldrun billing plans", command_kind: "diagnose", docs: DOCS },
   payment_required: { fix: "Check your plan and wallet", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },

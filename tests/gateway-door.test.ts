@@ -17,6 +17,8 @@ process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-gatewa
 process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
 delete process.env.FOLDRUN_DATABASE_URL;
 
+const { converseFrame } = await import("./bedrock.test.ts");
+const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
 const door = await import("../src/gateway-door.ts");
 // These tests are about foldrun's models: every account is served on them
 // here (the account's own route has its own tests below).
@@ -211,6 +213,12 @@ function fakeAnthropic() {
         ev({ type: "response.completed", response: { id: "resp_c", status: "completed", model: j.model, output: [], usage: { input_tokens: 1000, output_tokens: 2000, input_tokens_details: { cached_tokens: 0 } } } });
         return void res.end();
       }
+      if (req.url?.startsWith("/model/") && req.url.endsWith("/converse-stream")) {
+        // Amazon Bedrock's ConverseStream (10 Dec 2026): AWS's event stream.
+        res.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
+        for (const [t, p] of [["messageStart", { role: "assistant" }], ["contentBlockDelta", { contentBlockIndex: 0, delta: { text: "pong" }, p: "ab" }], ["contentBlockStop", { contentBlockIndex: 0 }], ["messageStop", { stopReason: "end_turn" }], ["metadata", { usage: { inputTokens: 1000, outputTokens: 2000, cacheReadInputTokens: 500, cacheWriteInputTokens: 100, totalTokens: 3600 } }]] as const) res.write(converseFrame(t, p));
+        return void res.end();
+      }
       if (req.url === "/v1/responses") {
         const model = JSON.parse(body).model;
         if (model === "gpt-busy") {
@@ -275,7 +283,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -1417,6 +1425,76 @@ test("a GPT model: Claude Code's request becomes a Responses request, its stream
     assert.ok(Array.isArray(sent.input), "the Responses shape");
     assert.equal(await usage.spentByJob("acme", "gateway:kgpt"), Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)), "metered on OpenAI's own usage");
   });
+});
+
+test("a Bedrock model (10 Dec 2026): Converse, signed with the gateway's role, its event stream back as Anthropic's, metered with its cache", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_br", { id: "kbr" });
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "ASIAROLE", secretAccessKey: "secret", sessionToken: "tok", expiresAt: Date.now() + 3600_000 }));
+  const tiersBefore = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+  process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
+  try {
+    await withDoor({}, table, async ({ url, up }) => {
+      const res = await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0");
+      assert.equal(res.status, 200, await res.clone().text());
+      const text = await res.text();
+      assert.match(text, /"text_delta","text":"pong"/);
+      assert.match(text, /event: message_stop/);
+      assert.match(text, /"cache_read_input_tokens":500/);
+      const seen = up.seen.at(-1)!;
+      assert.equal(seen.path, "/model/us.amazon.ergo-1.0/converse-stream");
+      assert.match(String(seen.headers.authorization), /^AWS4-HMAC-SHA256 Credential=ASIAROLE\/\d{8}\/us-east-2\/bedrock\/aws4_request, SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=[0-9a-f]{64}$/);
+      assert.equal(seen.headers["x-amz-security-token"], "tok");
+      assert.equal(seen.headers["x-api-key"], undefined, "no key of any kind goes to Bedrock");
+      const sent = JSON.parse(seen.body);
+      assert.equal(sent.model, undefined, "the model is in the address");
+      assert.deepEqual(sent.messages, [{ role: "user", content: [{ text: "hi" }] }]);
+      assert.equal(sent.inferenceConfig.maxTokens, 4000);
+      // 1000 in at 3, 2000 out at 15, 500 cache read at 0.3, 100 cache write at 3.75 (per million).
+      assert.equal(await usage.spentByJob("acme", "gateway:kbr"), Number(((1000 * 3 + 2000 * 15 + 500 * 0.3 + 100 * 3.75) / 1e6).toFixed(6)));
+      // A caller that asked for a whole reply gets one.
+      const whole = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_br" }, body: JSON.stringify({ model: "bedrock/us.amazon.ergo-1.0", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }) });
+      assert.equal(whole.status, 200);
+      const msg = (await whole.json()) as { content: unknown; usage: { input_tokens: number } };
+      assert.deepEqual(msg.content, [{ type: "text", text: "pong" }]);
+      assert.equal(msg.usage.input_tokens, 1000);
+    });
+    // Nothing topped up: refused before anything is sent, with the way to top up.
+    await withDoor({ balance: 0 }, table, async ({ url, up }) => {
+      const before = up.seen.length;
+      const res = await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0");
+      assert.equal(res.status, 402);
+      const err = (await res.json()) as { error: { message: string } };
+      assert.match(err.error.message, /top-ups only, never from a plan/);
+      assert.equal(up.seen.length, before, "nothing reached the provider");
+    });
+  } finally {
+    setBedrockCredentialsForTests(undefined);
+  }
+  // No tier map: not offered, even with the role.
+  delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "A", secretAccessKey: "s", expiresAt: Date.now() + 3600_000 }));
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      assert.equal((await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0")).status, 503);
+    });
+  } finally {
+    setBedrockCredentialsForTests(undefined);
+    if (tiersBefore === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+    else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = tiersBefore;
+  }
+  process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
+  // No role on this gateway: not available, and said so.
+  setBedrockCredentialsForTests(null);
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      const res = await call(url, { "x-api-key": "mda_br" }, "bedrock/us.amazon.ergo-1.0");
+      assert.equal(res.status, 503);
+    });
+  } finally {
+    setBedrockCredentialsForTests(undefined);
+  }
+  delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
 });
 
 test("FOL-508: a call translated for OpenAI or Gemini carries none of Anthropic's query parameters", async () => {
