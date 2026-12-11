@@ -368,18 +368,22 @@ export async function importOperatorFiles(): Promise<{ accounts: number; audit: 
 
 /** The operator's state about a deleted account goes; its audit stays. */
 export async function deleteAdminState(tenant: string): Promise<boolean> {
-  // Its admission door goes from this pod's snapshot now; others re-read on the notice (or their next poll).
-  forgetAccountDoor(tenant);
+  // Once it is gone, its admission door leaves this pod's snapshot at once;
+  // other pods re-read on the notice (or their next poll).
   if (!databaseEnabled()) {
     // Its file too (FOL-574): a new account given its name must not inherit its plan or model-key lever.
     const file = stateFile(tenant);
     if (!fs.existsSync(file)) return false;
     fs.rmSync(file, { force: true });
+    forgetAccountDoor(tenant);
     return true;
   }
   return tx(async (t) => {
     const gone = (await t.delete(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).returning({ tenant: operatorAccounts.tenant })).length === 1;
     if (gone) await announceSettings(t, "grants");
+    return gone;
+  }).then((gone) => {
+    if (gone) forgetAccountDoor(tenant);
     return gone;
   });
 }
