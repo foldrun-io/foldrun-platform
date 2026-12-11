@@ -1060,4 +1060,11 @@ test("In/Out S3: a stream message's door fingerprint is the connection it came i
   const moved = flowOf("trigger: websocket\nurl: wss://other.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}");
   assert.notEqual(await socketRevisionNow(tenant, "desk", moved), at, "another stream");
   assert.equal(typeof socketDeliveryRevision(flow, "print"), "string");
+  setSecret(tenant, "FEED_KEY", "k-value");
+  const ab = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}', x-key: '${FEED_KEY}'}");
+  const ba = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {x-key: '${FEED_KEY}', authorization: 'Bearer ${FEED_TOKEN}'}");
+  assert.equal(await socketRevisionNow(tenant, "desk", ab), await socketRevisionNow(tenant, "desk", ba), "headers reordered: the same stream");
+  const bound = await socketRevisionNow(tenant, "desk", flow);
+  setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com"]);
+  assert.notEqual(await socketRevisionNow(tenant, "desk", flow), bound, "where a credential may go is part of it");
 });

@@ -37,7 +37,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { openWebSocket, type WsConnection, type CloseInfo } from "../../foldrun-core/src/websocket-client.ts";
 import { SOCKET_TRIGGER_LIMITS, socketTriggerProblems, shownSocketUrl, type SocketTriggerSpec } from "../../foldrun-core/src/socket-trigger.ts";
-import { getSecret, secretSites, materializeSecrets, isRecipeValue, isTokenExchangeValue } from "../../foldrun-core/src/secrets.ts";
+import { getSecret, secretSites, materializeSecrets, isRecipeValue, isTokenExchangeValue, credentialIdentity } from "../../foldrun-core/src/secrets.ts";
 import { siteCovers } from "../../foldrun-core/src/network.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { flowHasLiveRun, listFlows, type FlowInfo } from "../../foldrun-core/src/store.ts";
@@ -389,7 +389,7 @@ export async function deliverSocketMessage(
   msg: SocketMessage,
   conn: string,
   stillHeld: () => boolean = () => true,
-  /** specPrint() of the connection the message came in on: a debounced burst keeps it (In/Out S3). */
+  /** Who the connection the message came in on was opened as: a debounced burst keeps it (In/Out S3). */
   print?: string,
 ): Promise<"started" | "dropped" | "lost"> {
   const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused, unwrittenFailure } = await import("./trigger-gate.ts");
@@ -428,7 +428,7 @@ export async function deliverSocketMessage(
       fence: stillHeld,
       // What this message passed: the flow's door settings and the stream it came from (address,
       // headers, the credentials it was opened with). A held burst is dropped at fire if they differ.
-      ...(flow.debounce && print ? { deliveryRevision: socketDeliveryRevision(flow, print) } : {}),
+      ...(flow.debounce && print !== undefined ? { deliveryRevision: socketDeliveryRevision(flow, print) } : {}),
       // A throttled flow's window starts with its run (FOL-729).
       startsThroughGate: true,
       ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
@@ -649,7 +649,7 @@ export class SseParser {
  *  values and one fingerprint of them, a token exchange's subject included,
  *  so another account's subject is another stream (Codex). A secret not set
  *  or not bound to the stream's host refuses. */
-function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string } | { refuse: string } {
+function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string; delivery: string } | { refuse: string } {
   const stored: Record<string, string> = {};
   for (const name of spec.secrets) {
     const s = getSecret(tenant, name, workspace);
@@ -660,7 +660,7 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   for (const [name, list] of Object.entries(sites)) {
     if (!list.some((site) => siteCovers(site, host))) return { refuse: `${name} is bound to ${list.join(", ")}, not to ${host} — the vault's sites are where a secret may go` };
   }
-  const subjects: [string, string | null][] = [];
+  const subjects: [string, string | null, string[] | null][] = [];
   for (const [name, v] of Object.entries(stored)) {
     if (!isTokenExchangeValue(v)) continue;
     let subject: unknown;
@@ -669,19 +669,30 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
     } catch {
       subject = null;
     }
-    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? getSecret(tenant, subject, workspace)?.value ?? null]);
+    // The subject, and where it may be sent: a narrowed binding refuses the
+    // exchange, so it is another stream (Codex).
+    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? getSecret(tenant, subject, workspace)?.value ?? null, secretSites(tenant, [subject], workspace)[subject] ?? null]);
   }
   // A changed stored value (a rotation) is a changed fingerprint: the
   // connection is replaced. Live tokens refresh under it without one.
   // (Without a token exchange, the form it always had: no held connection is replaced by this change.)
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify(subjects.length ? [Object.entries(stored).sort(), subjects.sort()] : Object.entries(stored).sort())).digest("hex");
-  return { stored, fingerprint };
+  const byName = (a: readonly unknown[], b: readonly unknown[]) => (String(a[0]) < String(b[0]) ? -1 : String(a[0]) > String(b[0]) ? 1 : 0);
+  subjects.sort(byName);
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify(subjects.length ? [Object.entries(stored).sort(), subjects] : Object.entries(stored).sort())).digest("hex");
+  // Who the stream is opened as, for a held message (In/Out S3): each
+  // credential by identity (a provider's refresh-token rotation is the same
+  // one), each exchange's subject and its binding, the sites each may go to.
+  const delivery = crypto
+    .createHash("sha256")
+    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v, where]) => [k, v === null ? null : credentialIdentity(v), where]), Object.entries(sites).sort(byName)]))
+    .digest("hex");
+  return { stored, fingerprint, delivery };
 }
 
 /** The secrets a spec names, made live, or why not. A secret bound to sites
  *  is filled only for a url: on one of them. */
-export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string } | { refuse: string }> {
-  if (!spec.secrets.length) return { values: {}, fingerprint: "" };
+export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string; delivery: string } | { refuse: string }> {
+  if (!spec.secrets.length) return { values: {}, fingerprint: "", delivery: "" };
   let host: string;
   try {
     host = new URL(spec.url).hostname.replace(/^\[|\]$/g, "");
@@ -690,7 +701,7 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
   }
   const inputs = storedSocketInputs(tenant, workspace, spec, host);
   if ("refuse" in inputs) return inputs;
-  const { stored, fingerprint } = inputs;
+  const { stored, fingerprint, delivery } = inputs;
   let live: Record<string, string>;
   try {
     live = await materializeSecrets(stored, { tenant, workspace });
@@ -705,7 +716,7 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
     if (v.length < 4) return { refuse: `${name} is shorter than 4 characters — too short for a socket trigger to keep out of its messages` };
     if (isRecipeValue(v)) return { refuse: `${name} is a file, SSH, API or certificate secret — a socket trigger fills a value or a token only` };
   }
-  return { values: live, fingerprint };
+  return { values: live, fingerprint, delivery };
 }
 
 /** `${NAME}` filled from `values`. */
@@ -846,9 +857,9 @@ const leaseDeadline = (r: boolean | number, asked: number): number | null => (r 
 const keyOfFlow = (tenant: string, workspace: string, flow: string) => `${tenant}/${workspace}/${flow}`;
 
 /** What one held connection is, to compare with what the flow file says now. */
-/** The door fingerprint of a message from a stream, by the print of the connection it came in on. */
-export function socketDeliveryRevision(flow: FlowInfo, print: string): string {
-  return deliveryRevision(flow, [], [], { socket: print });
+/** The door fingerprint of a message from a stream, by who the connection it came in on was opened as. */
+export function socketDeliveryRevision(flow: FlowInfo, credentials: string): string {
+  return deliveryRevision(flow, [], [], { socket: credentials });
 }
 
 /** What a message to `flow` would be checked against now: the stream it
@@ -863,9 +874,11 @@ export async function socketRevisionNow(tenant: string, workspace: string, flow:
   } catch {
     return "refused:url";
   }
-  const inputs = flow.socket.secrets.length ? storedSocketInputs(tenant, workspace, flow.socket, host) : { fingerprint: "" };
+  const inputs = flow.socket.secrets.length ? storedSocketInputs(tenant, workspace, flow.socket, host) : { delivery: "" };
   if ("refuse" in inputs) return `refused:${inputs.refuse}`;
-  return socketDeliveryRevision(flow, specPrint(flow.socket, inputs.fingerprint));
+  // The stream itself is in the flow's settings, compared in one order; its
+  // credentials by who they open it as.
+  return socketDeliveryRevision(flow, inputs.delivery);
 }
 
 function specPrint(spec: SocketTriggerSpec, secretsPrint: string): string {
@@ -940,8 +953,8 @@ class Held {
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
   private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string; print?: string }[] = [];
-  /** specPrint() of the connection open now: what a message it receives came in on (In/Out S3). */
-  private openPrint: string;
+  /** Who the connection open now was opened as: what a message it receives came in on (In/Out S3). */
+  private openDelivery: string;
   private draining: Promise<void> | null = null;
   /** Slices cut and not yet taken by the ledger, oldest first; one write at a time. */
   private slices: Slice[] = [];
@@ -953,7 +966,7 @@ class Held {
   leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined) {
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "") {
     this.tenant = tenant;
     this.workspace = workspace;
     this.flow = flow;
@@ -961,7 +974,7 @@ class Held {
     this.values = values;
     this.mask = masker(values);
     this.print = print;
-    this.openPrint = print;
+    this.openDelivery = delivery;
     this.perHour = perHour;
     this.lastEventId = resumable(cursor) ? cursor : undefined;
     this.handledId = this.lastEventId;
@@ -1016,7 +1029,7 @@ class Held {
         if ("refuse" in fresh) throw new Error(fresh.refuse);
         this.values = fresh.values;
         this.mask = masker(fresh.values);
-        this.openPrint = specPrint(this.spec, fresh.fingerprint);
+        this.openDelivery = fresh.delivery;
       }
       if (attempt.signal.aborted) return;
       const opened = this.spec.protocol === "sse" ? await this.openSse(attempt) : await this.openWs(attempt);
@@ -1192,7 +1205,7 @@ class Held {
     };
     const window = this.window;
     window.starts++;
-    this.pending.push({ msg: safe, window, print: this.openPrint, ...(cursor !== undefined ? { cursor } : {}) });
+    this.pending.push({ msg: safe, window, print: this.openDelivery, ...(cursor !== undefined ? { cursor } : {}) });
     this.kick();
   }
 
@@ -1234,7 +1247,7 @@ class Held {
       this.active = next;
       let handled = true;
       try {
-        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.print);
+        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.openDelivery);
         if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
         else next.window!.starts--;
         if (r === "lost") handled = false;
@@ -1731,7 +1744,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       install();
     }
     refused.delete(k);
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor);
+    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery);
     h.leaseUntil = until;
     held.set(k, h);
     ensureRenewal();

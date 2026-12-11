@@ -277,6 +277,23 @@ test("In/Out S3: a held burst whose delivery never passed the deployed flow's do
   }
 });
 
+test("In/Out S3: a delivery checked against a door a deploy has since changed is refused at the gate (503, send again), and does not replace the held one", async () => {
+  const v = (extra = "") => `---\nname: gated\ntrigger: webhook\ndebounce: 1\n${extra}---\n1. [[a]] — go\n`;
+  const w = workspace({ gated: v() });
+  try {
+    const old = await checked(parseFlow("gated.md", v()));
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows/gated.md"), v("filter: {action: [opened]}\n"));
+    const now = await checked(parseFlow("gated.md", v("filter: {action: [opened]}\n")));
+    await admitTrigger("acme", "desk", parseFlow("gated.md", v("filter: {action: [opened]}\n")), { body: "new", tag: "webhook_payload", ...now });
+    await assert.rejects(admitTrigger("acme", "desk", parseFlow("gated.md", v()), { body: "stale", tag: "webhook_payload", ...old }), (e: { status?: number; code?: string }) => e.status === 503 && e.code === "door_changed");
+    const due = await dueDebounced(Date.now() + 120_000);
+    assert.equal(due.length, 1);
+    assert.equal(due[0]!.body, "new", "the held delivery is the one that passed the door as it is");
+  } finally {
+    w.done();
+  }
+});
+
 test("In/Out S3: a held storage burst whose path: moved, or a chained one whose on: changed, is dropped; one unchanged runs", async () => {
   const st = (p: string) => `---\nname: files\ntrigger: storage\npath: ${p}\ndebounce: 1\n---\n1. [[a]] — go\n`;
   const keep = "---\nname: kept\ntrigger: storage\npath: in/\ndebounce: 1\n---\n1. [[a]] — go\n";

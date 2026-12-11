@@ -28,7 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { records } from "../../foldrun-core/src/records.ts";
-import { markerPresent, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { markerPresent, readFlow, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
@@ -289,6 +289,9 @@ export type Admission =
 
 const UNWRITTEN = Symbol("unwritten");
 
+/** The doors whose held events carry a fingerprint of what they passed. */
+const DOOR_TAGS = new Set(["webhook_payload", "email", "socket_message", "previous_run", "storage_event"]);
+
 /** A read admitTrigger makes before it writes anything: its failure is
  *  marked, so a caller that can read the delivery again knows nothing was
  *  remembered of it. */
@@ -493,6 +496,24 @@ export async function admitTrigger(
     // does not debounce (config/idempotency-with-debounce, refused above).
     // A held connection's holder that let go writes no burst (FOL-686): its
     // fence is asked by the write itself, after every await (FOL-729).
+    // A delivery checked against a door a deploy (or a rotation) has since
+    // changed must not join the burst: as the newest event it would replace
+    // a delivery that passed the new door, and the scheduler would drop both
+    // (Codex). The sender is asked to send it again, to the door as it is now.
+    if (opts.deliveryRevision && DOOR_TAGS.has(opts.tag ?? "")) {
+      let current: Awaited<ReturnType<typeof doorRevisionNow>> | null = null;
+      try {
+        const deployed = readFlow(tenant, workspace, flow.name);
+        current = deployed ? await doorRevisionNow(tenant, workspace, deployed, opts.tag!) : null;
+      } catch {
+        current = null;
+      }
+      if (!current || !("revision" in current) || current.revision !== opts.deliveryRevision) {
+        const err = Object.assign(new Error(`${flow.name}: the flow's door changed while this delivery was checked — send it again`), { status: 503, code: "door_changed" });
+        (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+        throw err;
+      }
+    }
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
       body: (opts.body ?? "").slice(0, 20_000),
