@@ -1033,10 +1033,13 @@ test("a stream holder that lets go while its start hooks are busy says lost, so 
   const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
   const was = DOOR_LIMITS.perKey;
   (DOOR_LIMITS as { perKey: number }).perKey = 0;
-  let held = true;
-  setTimeout(() => { held = false; }, 200);
+  // Held through the first admission (its fence asks once, before the hook);
+  // let go when the busy answer reaches the retry, which asks next. Without
+  // the fix the busy error is rethrown and the message is "dropped".
+  let asks = 0;
+  const stillHeld = () => ++asks <= 1;
   try {
-    assert.equal(await deliverSocketMessage(tenant, "desk", { ...flow, sse: true } as never, { text: "tick", sse: true } as never, "c", () => held), "lost");
+    assert.equal(await deliverSocketMessage(tenant, "desk", { ...flow, sse: true } as never, { text: "tick", sse: true } as never, "c", stillHeld), "lost");
     assert.equal(listRunSummaries(tenant, "desk").length, 0);
   } finally {
     (DOOR_LIMITS as { perKey: number }).perKey = was;

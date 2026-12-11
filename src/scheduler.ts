@@ -23,7 +23,7 @@ import { enqueueFlowRun, liveClaimedRunsOrThrow, afterReconciled } from "./queue
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
-import { flowHasLiveRun } from "../../foldrun-core/src/store.ts";
+import { flowHasLiveRun, readFlow } from "../../foldrun-core/src/store.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
 
@@ -1104,7 +1104,11 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
           ? async () => {
               const t0 = Date.now();
               try {
-                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
+                // A burst that recorded its classification is checked against the flow as it is on disk,
+                // never the catalogue's copy, which a missed refresh can leave behind a deploy: a change
+                // found here refuses the burst for good (Codex S3 r6).
+                const current = door === "webhook" && Array.isArray(burst.startHooks) ? (readFlow(b.tenant, b.workspace, flow.name) ?? flow) : flow;
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(current), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);
