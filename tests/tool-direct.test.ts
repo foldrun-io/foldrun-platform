@@ -33,7 +33,7 @@ const KEYS = [keyA, keyB, keyOther, keyStrict];
 
 /** The meter, as a ledger: every hold taken, and how each was closed. */
 type Hold = { id: string; tool: string; tenant: string; closed: boolean | null };
-function meter(refuse: () => string | { message: string; status: number } | null = () => null) {
+function meter(refuse: () => string | { message: string; status: number; code?: string } | null = () => null) {
   const holds: Hold[] = [];
   const hold: typeof gw.holdToolCall = async (who, tool) => {
     const why = refuse();
@@ -52,7 +52,7 @@ function gate() {
   return { p, open };
 }
 
-async function withDoor(runners: (calls: string[]) => Json, fn: (ctx: { port: number; calls: string[]; holds: Hold[]; post: (tool: string, body: unknown, o?: { key?: string; idem?: string; wait?: number; headers?: Record<string, string> }) => Promise<Response>; get: (p: string, key?: string, headers?: Record<string, string>) => Promise<Response> }) => Promise<void>, refuse?: () => string | { message: string; status: number } | null) {
+async function withDoor(runners: (calls: string[]) => Json, fn: (ctx: { port: number; calls: string[]; holds: Hold[]; post: (tool: string, body: unknown, o?: { key?: string; idem?: string; wait?: number; headers?: Record<string, string> }) => Promise<Response>; get: (p: string, key?: string, headers?: Record<string, string>) => Promise<Response> }) => Promise<void>, refuse?: () => string | { message: string; status: number; code?: string } | null) {
   const d = await door.startGatewayDoor(0);
   gw.setGatewayDepsForTests({ balance: async () => 10, key: () => "real-anthropic-key-0000" });
   door.setGatewayKeyLookupForTests(async (h) => KEYS.find((k) => k.hash === h) ?? null);
@@ -159,6 +159,17 @@ test("the meter refuses: 402 before anything runs, and the Idempotency-Key is fr
     await again.text();
     assert.equal(holds.length, 1);
   }, () => (broke ? "the plan and the wallet do not cover it" : null));
+});
+
+test("a wallet refusal of a tool says \"foldrun's tools:\" once and keeps its wallet_only_unfunded code (plan_claude_only)", async () => {
+  await withDoor(searchRunners(), async ({ post, calls }) => {
+    const r = await post("search", { input: { query: "x" } });
+    assert.equal(r.status, 402);
+    const e = ((await r.json()) as { error: { code?: string; message: string } }).error;
+    assert.equal(e.code, "wallet_only_unfunded", "not tool_refused");
+    assert.equal(e.message.split("foldrun's tools:").length - 1, 1, e.message);
+    assert.deepEqual(calls, []);
+  }, () => ({ status: 402, code: "wallet_only_unfunded", message: "foldrun's tools: web_search is paid from wallet top-ups, not from a plan's credit" }));
 });
 
 test("wait=0: 202 with Location, the poll answers 202 then the envelope; only the key that started it reads it", async () => {

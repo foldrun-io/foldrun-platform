@@ -1296,14 +1296,14 @@ export async function holdToolCall(
   who: CallWho,
   tool: PricedTool,
   provider: SupplyProviderName,
-): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number }> {
+): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number; /** The meter's refusal code, where it has one (wallet_only_unfunded). */ code?: string }> {
   const listed = billing().toolPrice?.(tool);
   // Rounded once to the meter's six places: what the row holds, what its
   // owner (a direct tool call) settles at, and what is funded agree.
   const price = typeof listed === "number" && Number.isFinite(listed) ? Math.round(listed * 1e6) / 1e6 : NaN;
   if (!(price > 0)) return { ok: true, close: async () => {} };
   const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: `tool:${tool}`, usd: price });
-  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
+  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status, code: admitted.refuse.code };
   if (!("metered" in admitted)) return { ok: true, close: async () => {} };
   const call = admitted.call;
   return {
@@ -1354,7 +1354,7 @@ export function docsNotPriced(): boolean {
 /** extract's hold (FOL-569): what the work is held at, then settled at what the engine reported. */
 export type ExtractHold =
   | { ok: true; holdId: string | null; touch: () => Promise<void>; settle: (usd: number) => Promise<void> }
-  | { ok: false; message: string; status?: number };
+  | { ok: false; message: string; status?: number; code?: string };
 
 /**
  * extract (FOL-569): hold the most one file's reading can cost — the parser's
@@ -1419,10 +1419,10 @@ export type CodeHold =
  *  (code-jobs.ts settleCodeJob). */
 export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0, model = "tool:code_run"): Promise<CodeHold> {
   if (!(usd > 0) || !Number.isFinite(usd)) return { ok: true, holdId: null, release: async () => {} };
-  const one = async (amount: number): Promise<{ ok: true; call: MeteredCall | null } | { ok: false; message: string; status?: number }> => {
+  const one = async (amount: number): Promise<{ ok: true; call: MeteredCall | null } | { ok: false; message: string; status?: number; code?: string }> => {
     const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model, usd: amount, priceVersion });
     // The meter's own status kept (a key limit 429, a billing read 503, money 402), never all shown as payment.
-    if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status };
+    if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status, code: admitted.refuse.code };
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
   };
   const planKind = isPlanKind(who.kind);

@@ -95,6 +95,18 @@ export function toolTopUpRefusal(model: string): { status: number; message: stri
   return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
+/** A tool refusal's message under "foldrun's tools:" once: the wallet refusals
+ *  (toolTopUpRefusal, the meter's) already carry it. */
+export function toolsMessage(message: string): string {
+  return message.startsWith("foldrun's tools:") ? message : `foldrun's tools: ${message}`;
+}
+
+/** A tool refusal's code: the wallet one is kept (a client tells "top up" from
+ *  "refused"), every other meter refusal stays tool_refused. */
+export function toolRefusalCode(code?: string): string {
+  return code === WALLET_ONLY_UNFUNDED ? code : "tool_refused";
+}
+
 // ---------------------------------------------- the runner's synchronous ask
 
 const FRESH_MS = 30_000;

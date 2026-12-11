@@ -27,6 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
+import { toolsMessage, toolRefusalCode } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
@@ -915,7 +916,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   if (!rate.allowed) return fail(res, 429, "this key may open 30 pages a minute in the cloud browser — wait a moment", { "retry-after": String(rate.retryAfter) });
   if (signal.aborted) return;
   const held = await holdToolCall(await toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
-  if (!held.ok) return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
+  if (!held.ok) return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode((held as { code?: string }).code));
   let ok = false;
   try {
     // A JSON reply sends nothing until the end: unless the caller reads a
@@ -1300,7 +1301,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     if (!held.ok) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
       if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
-      return fail(res, 402, `foldrun's tools: ${held.message}`, {}, "tool_refused");
+      return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode((held as { code?: string }).code));
     }
     let charge = false;
     try {
@@ -1667,8 +1668,8 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
       const h = await directHold(payer, tool === "search" ? "web_search" : "web_fetch", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
       if (!h.ok) {
         const status = h.status === 503 || h.status === 429 ? h.status : 402;
-        if (status === 402) return fail(res, 402, `foldrun's tools: ${h.message}`, {}, "tool_refused");
-        return fail(res, status, `foldrun's tools: ${h.message} — try again in a moment`, { "retry-after": "5" }, status === 429 ? "too_many_requests" : "unavailable");
+        if (status === 402) return fail(res, 402, toolsMessage(h.message), {}, toolRefusalCode((h as { code?: string }).code));
+        return fail(res, status, `${toolsMessage(h.message)} — try again in a moment`, { "retry-after": "5" }, status === 429 ? "too_many_requests" : "unavailable");
       }
       hold = h;
       if (idem && h.hold) {
