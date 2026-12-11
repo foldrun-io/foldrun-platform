@@ -85,6 +85,14 @@ if (!url) {
     const late = (await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 900_000, arrivedAt: t1 + 500, body: "stale", tag: "webhook_payload", deliveryRevision: "rev-old" }))!;
     assert.equal(late.pending.body, "new", "an event that arrived earlier, written late, is counted only");
     assert.equal(late.pending.count, 3);
+
+    // A held payload from before fingerprints does not stand over a checked one, even with the later deadline.
+    const u = `${s}-legacy`;
+    await fsx.mergeBurst(u, "desk", "orders", { firesAt: t1 + 600_000, body: "unchecked", tag: "webhook_payload" });
+    const checkedIn = (await fsx.mergeBurst(u, "desk", "orders", { firesAt: t1 + 60_000, arrivedAt: t1, body: "checked", tag: "webhook_payload", deliveryRevision: "rev" }))!;
+    assert.equal(checkedIn.pending.body, "checked");
+    assert.equal(checkedIn.pending.deliveryRevision, "rev");
+    assert.equal(Number(checkedIn.pending.firesAt), t1 + 600_000);
   });
 
   test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {

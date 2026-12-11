@@ -608,6 +608,7 @@ test("an SSE flow with headers keeps the checkpoint the version before FOL-729 s
     assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
     await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
     assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
+    assert.equal((f.cursors.get("desk/feed") as { k?: number } | undefined)?.k, undefined, "resumed from a cursor of the older event keys: those keys are kept (an upgrade changes no stream's keys)");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
@@ -1071,4 +1072,23 @@ test("In/Out S3: a stream message's door fingerprint is the connection it came i
   const two = await socketRevisionNow(tenant, "desk", flow);
   setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com", "a.example.com"]);
   assert.equal(await socketRevisionNow(tenant, "desk", flow), two, "the same sites in another order: the same binding");
+});
+
+test("In/Out S3: a stream started afresh scopes its event keys to who opened it (cursor k: 2)", async () => {
+  const server = http.createServer((_q, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('id: 7\ndata: {}\n\n');
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the checkpoint", () => f.cursors.get("desk/feed")?.id === "7", 3_000);
+    assert.equal((f.cursors.get("desk/feed") as { k?: number } | undefined)?.k, 2);
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
 });

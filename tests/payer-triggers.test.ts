@@ -320,6 +320,24 @@ test("In/Out S3: a burst's newest event is the one that arrived last, not the on
     const read = { ...late.pending };
     await fsx.mergeBurst(s, "desk", "arrivals", { firesAt: t1 + 2_000 + 60_000, arrivedAt: t1 + 2_000, body: "newest", tag: "storage_event", deliveryRevision: "rev-storage" });
     assert.equal(await fsx.takeBurst(s, "desk", "arrivals", read), false, "it gained an event: left for the next tick");
+
+    // A held payload from before fingerprints does not stand over a checked one, even with the later deadline.
+    const u = "acme";
+    await fsx.mergeBurst(u, "desk", "legacy", { firesAt: t1 + 600_000, body: "unchecked", tag: "webhook_payload" });
+    const checkedIn = (await fsx.mergeBurst(u, "desk", "legacy", { firesAt: t1 + 60_000, arrivedAt: t1, body: "checked", tag: "webhook_payload", deliveryRevision: "rev" }))!;
+    assert.equal(checkedIn.pending.body, "checked");
+    assert.equal(checkedIn.pending.deliveryRevision, "rev");
+    assert.equal(Number(checkedIn.pending.firesAt), t1 + 600_000);
+
+    // And the whole drop path: a burst read due, then grown (and due again by the drop), is not dropped.
+    const { dropBurst } = await import("../src/trigger-gate.ts");
+    const t2 = Date.now();
+    await fsx.mergeBurst("acme", "desk", "grown", { firesAt: t2 - 5_000, arrivedAt: t2 - 70_000, body: "first", tag: "email", deliveryRevision: "r1" });
+    const seen = (await dueDebounced(t2)).find((d) => d.flow === "grown")!;
+    await fsx.mergeBurst("acme", "desk", "grown", { firesAt: t2 - 1_000, arrivedAt: t2 - 61_000, body: "second", tag: "storage_event", deliveryRevision: "r2" });
+    await dropBurst(seen);
+    const still = (await dueDebounced(t2)).find((d) => d.flow === "grown");
+    assert.equal(still?.body, "second", "the event that joined after the read is still held");
   } finally {
     w.done();
   }

@@ -524,7 +524,8 @@ export async function admitTrigger(
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
       // When the door received it, before its own checks awaited (Codex).
-      arrivedAt: typeof opts.arrivedAt === "number" && Number.isFinite(opts.arrivedAt) ? Math.min(opts.arrivedAt, now) : now,
+      // (A reading from the future is a broken clock: now instead.)
+      arrivedAt: typeof opts.arrivedAt === "number" && Number.isFinite(opts.arrivedAt) && opts.arrivedAt <= now + 1000 ? opts.arrivedAt : now,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
@@ -956,7 +957,8 @@ export async function dropBurst(b: DueBurst, taken?: Pending): Promise<void> {
   // Taken by this tick's fireBurst (the refusal carries it) or an earlier one: let go by its id.
   if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return;
   if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return;
-  const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending);
+  // Only the burst as read: one that gained an event since waits a tick.
+  const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending, Date.now(), true);
   if (sealed) await takeBurst(b.tenant, b.workspace, b.flow, sealed);
 }
 

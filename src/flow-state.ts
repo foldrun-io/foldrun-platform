@@ -451,7 +451,12 @@ export async function mergeBurst(
     // The newest event wins, by when it arrived (else, for a burst from
     // before arrivedAt, its deadline), not by when its write landed (FOL-729).
     // The burst fires at the later deadline.
-    const newer = !live || (next.arrivedAt !== undefined && live.arrivedAt !== undefined ? next.arrivedAt >= live.arrivedAt : next.firesAt >= live.firesAt);
+    // A held payload with no record of its checks (from before fingerprints)
+    // never stands over one that has a record: it would be dropped at fire.
+    const newer =
+      !live ||
+      (next.deliveryRevision && !live.deliveryRevision) ||
+      (next.arrivedAt !== undefined && live.arrivedAt !== undefined ? next.arrivedAt >= live.arrivedAt : next.firesAt >= live.firesAt);
     const newest = newer ? next.arrivedAt : live.arrivedAt;
     const pending: Pending = {
       firesAt: live ? Math.max(next.firesAt, live.firesAt) : next.firesAt,
@@ -478,7 +483,7 @@ export async function mergeBurst(
   const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
-      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'arrivedAt', ${arrived}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
+      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'arrivedAt', ${arrived}::double precision, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
       pending = CASE
@@ -486,11 +491,11 @@ export async function mergeBurst(
           -- from before arrivedAt, an earlier deadline) is counted, but the
           -- newer event's body, tag and revision stand (FOL-729). The burst
           -- fires at the later deadline either way.
-          WHEN (flow_state.pending->>'count')::int > 0 AND (CASE
-              WHEN flow_state.pending ? 'arrivedAt' AND ${arrived}::bigint IS NOT NULL THEN (flow_state.pending->>'arrivedAt')::bigint > ${arrived}::bigint
+          WHEN (flow_state.pending->>'count')::int > 0 AND NOT (${revision}::text IS NOT NULL AND NOT (flow_state.pending ? 'deliveryRevision')) AND (CASE
+              WHEN flow_state.pending ? 'arrivedAt' AND ${arrived}::double precision IS NOT NULL THEN (flow_state.pending->>'arrivedAt')::double precision > ${arrived}::double precision
               ELSE (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint END)
             THEN jsonb_strip_nulls(jsonb_build_object('firesAt', GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint), 'arrivedAt', flow_state.pending->'arrivedAt', 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks', 'deliveryRevision', flow_state.pending->'deliveryRevision'))
-          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', CASE WHEN (flow_state.pending->>'count')::int > 0 THEN GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint) ELSE ${next.firesAt}::bigint END, 'arrivedAt', ${arrived}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text))
+          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', CASE WHEN (flow_state.pending->>'count')::int > 0 THEN GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint) ELSE ${next.firesAt}::bigint END, 'arrivedAt', ${arrived}::double precision, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text))
         END
         || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),
@@ -508,11 +513,12 @@ export async function mergeBurst(
  * Answers what was taken, or null when it is not stored any more, or another
  * is still being started. The run is made from the answer alone.
  */
-export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now()): Promise<Pending | null> {
+export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now(), exact = false): Promise<Pending | null> {
   // Still due as stored now: an event folded in since the tick read it moved
-  // its deadline, and it waits for that (Codex r12).
+  // its deadline, and it waits for that (Codex r12). `exact`: only the burst
+  // as read, no event folded in since (a drop, never a start).
   const same = (cur: Pending | null | undefined): cur is Pending =>
-    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
+    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id && (!exact || cur.count === expected.count) : JSON.stringify(cur) === JSON.stringify(expected));
   // (A burst being started is let go before the next is taken: one at a time.)
   const seal = (cur: Pending): { firing: Pending } => {
     const { firing: _f, ...taken } = cur;
