@@ -399,9 +399,8 @@ export function sweepPeopleFiles(tenant: string): { keysRevoked: number; peopleR
   const keptKeys = keys.filter((k) => k.tenant !== tenant);
   if (keptKeys.length !== keys.length) writeRoot("keys.json", keptKeys);
   // Its service accounts (In/Out S2), tombstones included: they name their makers and partners.
-  const accounts = readRoot<Array<{ tenant: string }>>("service-accounts.json", []);
-  const keptAccounts = accounts.filter((s) => s.tenant !== tenant);
-  if (keptAccounts.length !== accounts.length) writeRoot("service-accounts.json", keptAccounts);
+  // The file and any .imported-<date> archives of an install that once ran on Postgres (Codex r8).
+  scrubImportedServiceAccounts(tenant);
 
   const tokens = readRoot<Record<string, { tenant?: string }>>(".mcp-oauth-tokens.json", {});
   let oauthRemoved = 0;
