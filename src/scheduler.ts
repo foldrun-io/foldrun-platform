@@ -1145,7 +1145,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               // Admission may have waited: the revision read above must still be
               // the deployed one, or this burst waits a tick and fires from the new.
               // Asked again after the hooks: a deploy while one ran is caught too.
-              const sameRevision = () => {
+              const sameRevision = async () => {
                 if (!fromDisk) return;
                 let again: FlowInfo | undefined;
                 try {
@@ -1163,9 +1163,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                 // Held by a copy from before fingerprints (a rollout): what it
                 // passed cannot be confirmed, so it is not run (Codex).
                 if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
-                let now: ReturnType<typeof doorRevisionNow>;
+                let now: Awaited<ReturnType<typeof doorRevisionNow>>;
                 try {
-                  now = doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
+                  now = await doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
                 } catch {
                   throw startError({ allow: false, busy: true });
                 }
@@ -1179,14 +1179,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                   throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the stream, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
                 }
               };
-              sameRevision();
+              await sameRevision();
               try {
                 // A webhook burst's flow was read from disk above, so the hooks
                 // compared here are the ones of the steps that will run; a
                 // classification that differs refuses the burst for good.
                 const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
                 // A deploy while the hooks ran makes their answer stale, allow or refuse alike.
-                sameRevision();
+                await sameRevision();
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);

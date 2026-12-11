@@ -1045,3 +1045,19 @@ test("a stream holder that lets go while its start hooks are busy says lost, so 
     (DOOR_LIMITS as { perKey: number }).perKey = was;
   }
 });
+
+test("In/Out S3: a stream message's door fingerprint is the connection it came in on: a rotated credential or a moved stream is another door", async () => {
+  const { socketRevisionNow, socketDeliveryRevision } = await import("../src/socket-triggers.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
+  setSecret(tenant, "FEED_TOKEN", "first");
+  const flow = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}");
+  const at = await socketRevisionNow(tenant, "desk", flow);
+  assert.equal(await socketRevisionNow(tenant, "desk", flow), at);
+  setSecret(tenant, "FEED_TOKEN", "second");
+  assert.notEqual(await socketRevisionNow(tenant, "desk", flow), at, "a rotated credential: maybe another account's stream");
+  setSecret(tenant, "FEED_TOKEN", "first");
+  const moved = flowOf("trigger: websocket\nurl: wss://other.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}");
+  assert.notEqual(await socketRevisionNow(tenant, "desk", moved), at, "another stream");
+  assert.equal(typeof socketDeliveryRevision(flow, "print"), "string");
+});

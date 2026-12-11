@@ -32,6 +32,7 @@
 import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
+import { deliveryRevision } from "../../foldrun-core/src/delivery-revision.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { openWebSocket, type WsConnection, type CloseInfo } from "../../foldrun-core/src/websocket-client.ts";
@@ -294,7 +295,7 @@ export interface SocketDeps {
   renewLease(key: string): Promise<boolean | number>;
   releaseLease(key: string): Promise<void>;
   /** A message became (or did not become) a run. */
-  deliver(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld?: () => boolean): Promise<"started" | "dropped" | "lost">;
+  deliver(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld?: () => boolean, print?: string): Promise<"started" | "dropped" | "lost">;
   /** The socket to the url's host: SSRF-guarded on the platform. */
   connect(url: string, opts: { timeoutMs: number; bound: boolean }): Promise<import("node:net").Socket>;
   /** fetch for an event stream: SSRF-guarded on the platform. */
@@ -349,7 +350,7 @@ const realDeps: SocketDeps = {
   takeLease: async (key) => (cacheEnabled() ? (await takeLease(key, OWNER, deps.leaseMs)).held : (await import("./scheduler.ts")).schedulerFileLeaseUntil() ?? false),
   renewLease: async (key) => (cacheEnabled() ? renewLease(key, OWNER, deps.leaseMs) : (await import("./scheduler.ts")).schedulerFileLeaseUntil() ?? false),
   releaseLease: async (key) => (cacheEnabled() ? releaseLease(key, OWNER) : undefined),
-  deliver: (tenant, workspace, flow, msg, conn, stillHeld) => deliverSocketMessage(tenant, workspace, flow, msg, conn, stillHeld),
+  deliver: (tenant, workspace, flow, msg, conn, stillHeld, print) => deliverSocketMessage(tenant, workspace, flow, msg, conn, stillHeld, print),
   connect: (url, opts) => connectPublic(url, opts),
   fetch: (url, init, opts) => fetchPublic(url, init, { maxBytes: Infinity, bound: opts.bound }),
   writeState,
@@ -381,7 +382,16 @@ export const SOCKET_TAG = "socket_message";
  * event's id is its `last-event-id` —, throttle:, debounce:,
  * disable_after:), then a run whose first step is handed the message.
  */
-export async function deliverSocketMessage(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld: () => boolean = () => true): Promise<"started" | "dropped" | "lost"> {
+export async function deliverSocketMessage(
+  tenant: string,
+  workspace: string,
+  flow: FlowInfo,
+  msg: SocketMessage,
+  conn: string,
+  stillHeld: () => boolean = () => true,
+  /** specPrint() of the connection the message came in on: a debounced burst keeps it (In/Out S3). */
+  print?: string,
+): Promise<"started" | "dropped" | "lost"> {
   const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused, unwrittenFailure } = await import("./trigger-gate.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
   const overlapSkipped = () =>
@@ -416,6 +426,9 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       body: msg.text,
       tag: SOCKET_TAG,
       fence: stillHeld,
+      // What this message passed: the flow's door settings and the stream it came from (address,
+      // headers, the credentials it was opened with). A held burst is dropped at fire if they differ.
+      ...(flow.debounce && print ? { deliveryRevision: socketDeliveryRevision(flow, print) } : {}),
       // A throttled flow's window starts with its run (FOL-729).
       startsThroughGate: true,
       ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
@@ -810,6 +823,20 @@ const leaseDeadline = (r: boolean | number, asked: number): number | null => (r 
 const keyOfFlow = (tenant: string, workspace: string, flow: string) => `${tenant}/${workspace}/${flow}`;
 
 /** What one held connection is, to compare with what the flow file says now. */
+/** The door fingerprint of a message from a stream, by the print of the connection it came in on. */
+export function socketDeliveryRevision(flow: FlowInfo, print: string): string {
+  return deliveryRevision(flow, [], [], { socket: print });
+}
+
+/** What a message to `flow` would be checked against now: the stream it
+ *  would come in on, with the credentials as stored now. */
+export async function socketRevisionNow(tenant: string, workspace: string, flow: FlowInfo): Promise<string> {
+  if (!flow.socket) return "no-stream";
+  const secrets = await socketSecrets(tenant, workspace, flow.socket);
+  if ("refuse" in secrets) return `refused:${secrets.refuse}`;
+  return socketDeliveryRevision(flow, specPrint(flow.socket, secrets.fingerprint));
+}
+
 function specPrint(spec: SocketTriggerSpec, secretsPrint: string): string {
   return crypto.createHash("sha256").update(JSON.stringify([spec, secretsPrint])).digest("hex");
 }
@@ -1172,7 +1199,7 @@ class Held {
       this.active = next;
       let handled = true;
       try {
-        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk());
+        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), this.print);
         if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
         else next.window!.starts--;
         if (r === "lost") handled = false;

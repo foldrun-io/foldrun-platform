@@ -24,8 +24,8 @@ const { fireChainedFlows, fireStorageTriggers } = await import("../../foldrun-co
 await import("../src/index.ts"); // the platform installed: triggered flows go to the queue
 const { admitTrigger, dueDebounced, doorRevisionNow } = await import("../src/trigger-gate.ts");
 /** What the webhook door hands with a delivery: the fingerprint of the checks it ran (here, as deployed now). */
-const checked = (flow: ReturnType<typeof parseFlow>) => {
-  const r = doorRevisionNow("acme", "desk", flow, "webhook_payload");
+const checked = async (flow: ReturnType<typeof parseFlow>, tag = "webhook_payload") => {
+  const r = await doorRevisionNow("acme", "desk", flow, tag);
   if (!("revision" in r)) throw new Error(r.unreadable);
   return { deliveryRevision: r.revision };
 };
@@ -122,7 +122,7 @@ test("a debounced burst of an overlap: skip flow does not start beside a live ru
   const w = workspace({ lone: body });
   try {
     writeRun("acme", "desk", { ...ran("run-live-1", "lone"), status: "running" } as RunRecord);
-    await admitTrigger("acme", "desk", parseFlow("lone.md", body), { body: "c", tag: "webhook_payload", ...checked(parseFlow("lone.md", body)) });
+    await admitTrigger("acme", "desk", parseFlow("lone.md", body), { body: "c", tag: "webhook_payload", ...(await checked(parseFlow("lone.md", body))) });
     await tick(new Date(Date.now() + 60_000));
     assert.equal(runsOf("lone").length, 1, JSON.stringify(runsOf("lone").map((r) => [r.id, r.status, r.tags])));
     assert.deepEqual(await dueDebounced(Date.now() + 120_000), [], "the burst is dropped, as an immediate start would be");
@@ -162,8 +162,8 @@ test("In/Out S3: a debounced webhook burst asks the flow's start hooks when it f
     // Allowed only from the webhook door, unattributed, with the collapsed count, and no "forbidden" in the task.
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "webhook" && s.caller.kind === "unattributed" && s.collapsed >= 1 && !s.task.includes("forbidden") ? { allow: true } : { refuse: "not this burst" }`);
     (await import("../src/scheduler.ts")).resetCatalogue();
-    await admitTrigger("acme", "desk", parseFlow("gated.md", body), { body: "forbidden", tag: "webhook_payload", ...checked(parseFlow("gated.md", body)) });
-    await admitTrigger("acme", "desk", parseFlow("open.md", body.replace("gated", "open")), { body: "fine", tag: "webhook_payload", ...checked(parseFlow("open.md", body.replace("gated", "open"))) });
+    await admitTrigger("acme", "desk", parseFlow("gated.md", body), { body: "forbidden", tag: "webhook_payload", ...(await checked(parseFlow("gated.md", body))) });
+    await admitTrigger("acme", "desk", parseFlow("open.md", body.replace("gated", "open")), { body: "fine", tag: "webhook_payload", ...(await checked(parseFlow("open.md", body.replace("gated", "open")))) });
     await tick(new Date(Date.now() + 60_000));
     assert.equal(runsOf("gated").length, 0, "the refused burst made nothing");
     assert.equal(runsOf("open").length, 1, "the allowed burst made its run");
@@ -188,7 +188,7 @@ test("In/Out S3: a debounced stream message is asked at fire, as door stream", a
     fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "stream" ? { refuse: "streams wait" } : { allow: true }`);
     (await import("../src/scheduler.ts")).resetCatalogue();
-    await admitTrigger("acme", "desk", parseFlow("streamed.md", body), { body: "tick", tag: "socket_message" });
+    await admitTrigger("acme", "desk", parseFlow("streamed.md", body), { body: "tick", tag: "socket_message", ...(await checked(parseFlow("streamed.md", body), "socket_message")) });
     await tick(new Date(Date.now() + 60_000));
     assert.equal(runsOf("streamed").length, 0, "the stream's burst was refused at fire");
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
@@ -208,12 +208,12 @@ test("In/Out S3: a debounced webhook burst whose hooks changed kind since it arr
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
     (await import("../src/scheduler.ts")).resetCatalogue();
     // The door took gate as a delivery hook (it ran it there): none as a start hook.
-    await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "x", tag: "webhook_payload", startHooks: [], ...checked(parseFlow("shifted.md", body)) });
+    await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "x", tag: "webhook_payload", startHooks: [], ...(await checked(parseFlow("shifted.md", body))) });
     await tick(new Date(Date.now() + 60_000));
     assert.equal(runsOf("shifted").length, 0, "now a start hook: neither stage ran it, so it never runs unchecked");
     assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0, "refused for good, never held in firing");
     // A delivery under the new configuration starts.
-    await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "y", tag: "webhook_payload", startHooks: ["gate"], ...checked(parseFlow("shifted.md", body)) });
+    await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "y", tag: "webhook_payload", startHooks: ["gate"], ...(await checked(parseFlow("shifted.md", body))) });
     await tick(new Date(Date.now() + 120_000));
     assert.equal(runsOf("shifted").length, 1, "the next burst is not blocked");
   } finally {
@@ -230,9 +230,9 @@ test("In/Out S3: a webhook burst runs the flow as deployed on disk, not a stale 
     resetCatalogue();
     await tick(new Date()); // the catalogue now holds v1 of both
     const flows = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
-    await admitTrigger("acme", "desk", parseFlow("moved.md", v1), { body: "x", tag: "webhook_payload", startHooks: [], ...checked(parseFlow("moved.md", v1)) });
-    await admitTrigger("acme", "desk", parseFlow("gone.md", v1), { body: "x", tag: "webhook_payload", startHooks: [], ...checked(parseFlow("gone.md", v1)) });
-    await admitTrigger("acme", "desk", parseFlow("manual.md", v1.replace("moved", "manual")), { body: "x", tag: "webhook_payload", startHooks: [], ...checked(parseFlow("manual.md", v1.replace("moved", "manual"))) });
+    await admitTrigger("acme", "desk", parseFlow("moved.md", v1), { body: "x", tag: "webhook_payload", startHooks: [], ...(await checked(parseFlow("moved.md", v1))) });
+    await admitTrigger("acme", "desk", parseFlow("gone.md", v1), { body: "x", tag: "webhook_payload", startHooks: [], ...(await checked(parseFlow("gone.md", v1))) });
+    await admitTrigger("acme", "desk", parseFlow("manual.md", v1.replace("moved", "manual")), { body: "x", tag: "webhook_payload", startHooks: [], ...(await checked(parseFlow("manual.md", v1.replace("moved", "manual")))) });
     // A deploy the catalogue has not heard of: new steps for one, the other removed.
     fs.writeFileSync(path.join(flows, "moved.md"), v1.replace("the old step", "the new step"));
     fs.rmSync(path.join(flows, "gone.md"));
@@ -259,9 +259,9 @@ test("In/Out S3: a held burst whose delivery never passed the deployed flow's do
     resetCatalogue();
     await tick(new Date());
     const flows = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
-    await admitTrigger("acme", "desk", parseFlow("same.md", v("same", "webhook")), { body: "x", tag: "webhook_payload", ...checked(parseFlow("same.md", v("same", "webhook"))) });
-    await admitTrigger("acme", "desk", parseFlow("filtered.md", v("filtered", "webhook")), { body: "x", tag: "webhook_payload", ...checked(parseFlow("filtered.md", v("filtered", "webhook"))) });
-    await admitTrigger("acme", "desk", parseFlow("mail.md", v("mail", "email")), { body: "x", tag: "email", fields: { from: "a@b.c" } });
+    await admitTrigger("acme", "desk", parseFlow("same.md", v("same", "webhook")), { body: "x", tag: "webhook_payload", ...(await checked(parseFlow("same.md", v("same", "webhook")))) });
+    await admitTrigger("acme", "desk", parseFlow("filtered.md", v("filtered", "webhook")), { body: "x", tag: "webhook_payload", ...(await checked(parseFlow("filtered.md", v("filtered", "webhook")))) });
+    await admitTrigger("acme", "desk", parseFlow("mail.md", v("mail", "email")), { body: "x", tag: "email", fields: { from: "a@b.c" }, ...(await checked(parseFlow("mail.md", v("mail", "email")), "email")) });
     // A deploy while they were held: a filter on two of them, which these deliveries never met.
     fs.writeFileSync(path.join(flows, "filtered.md"), v("filtered", "webhook", "filter: {action: [opened]}\n"));
     fs.writeFileSync(path.join(flows, "mail.md"), v("mail", "email", "filter: {from: [boss@x.y]}\n"));
@@ -288,7 +288,7 @@ test("In/Out S3: a webhook burst held with no record of its door checks is refus
     const { mergeBurst } = await import("../src/flow-state.ts");
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
     (await import("../src/scheduler.ts")).resetCatalogue();
-    const rev = checked(parseFlow("broken.md", body("broken"))).deliveryRevision;
+    const rev = (await checked(parseFlow("broken.md", body("broken")))).deliveryRevision;
     await mergeBurst("acme", "desk", "bare", { firesAt: Date.now() - 1000, body: "x", tag: "webhook_payload" });
     await mergeBurst("acme", "desk", "broken", { firesAt: Date.now() - 1000, body: "x", tag: "webhook_payload", deliveryRevision: rev });
     await mergeBurst("acme", "desk", "late", { firesAt: Date.now() - 11 * 60_000, body: "x", tag: "webhook_payload", deliveryRevision: rev });
