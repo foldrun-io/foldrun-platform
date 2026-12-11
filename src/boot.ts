@@ -294,7 +294,7 @@ export async function boot(role: Role = roleOf()): Promise<void> {
     startAssistantWorker();
     return;
   }
-  if (role !== "web" && role !== "egress") await startLoopsWhenDatabaseAnswers();
+  if (role !== "web" && role !== "egress") await startLoops();
 }
 
 /** FOLDRUN_EGRESS_MINIMAL_BOOT=1: an egress pod that holds no install key
@@ -428,15 +428,7 @@ async function poolAnswers(): Promise<void> {
   await db()?.query(probe);
 }
 
-/** `startLoops()` that waits out a database or pooler that is not answering:
- *  the queue recovery reads the database before any loop starts, and a
- *  refusal there exited the worker (11 Dec 2026). Every step before
- *  startWorker() is one each boot already runs, so a fresh pass is safe. */
-export function startLoopsWhenDatabaseAnswers(pause: (attempt: number) => number = databaseRetryPause): Promise<void> {
-  return retryWhileTransient(startLoops, pause, () => {
-    started = null;
-  });
-}
+
 
 let lastDatabaseWait = 0;
 
@@ -709,9 +701,15 @@ async function prepareOnce(): Promise<void> {
 
 }
 
-/** The worker's half: gallery, reconcile, queue recovery, then the loops. Once. */
+/** The worker's half: gallery, reconcile, queue recovery, then the loops.
+ *  Once, waiting out a database or pooler that is not answering: the queue
+ *  recovery reads the database before any loop starts, and a refusal there
+ *  exited the worker (11 Dec 2026). Here rather than in boot() so every
+ *  caller gets it (foldrun-web instrumentation.ts calls this directly for the
+ *  one-process shape; Codex r5). Every step before startWorker() is one each
+ *  boot already runs, so a fresh pass is safe. */
 export function startLoops(): Promise<void> {
-  started ??= startLoopsOnce();
+  started ??= retryWhileTransient(startLoopsOnce, databaseRetryPause);
   return started;
 }
 
@@ -739,7 +737,7 @@ async function startLoopsOnce(): Promise<void> {
   // out of here and the worker never came up for anyone. A run left
   // `running` is closed on the next boot, or by the person who stops it.
   // The live claims first, outside the try: a database that cannot be read
-  // is thrown to startLoopsWhenDatabaseAnswers, which waits it out and tries
+  // is thrown to startLoops' retry, which waits it out and tries
   // again. Never reconciled against an empty set read off a failed query: that
   // closes runs another worker is driving.
   const live = await liveClaimedRunsOrThrow();

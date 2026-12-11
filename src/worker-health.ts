@@ -145,13 +145,15 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   const v = healthVerdict(s, now, limits);
   // A pool whose check fails while the database answers a connection of its
   // own is this process's trouble: counted as answering (Codex r3), and
-  // replaced once it has lasted `staleMs` even while ticks finish (with every
-  // run slot stuck on the pool, a tick claims nothing and still finishes,
-  // Codex r4).
+  // replaced once it has lasted `blockedMs` (ten minutes) even while ticks
+  // finish: with every run slot stuck on the pool a tick claims nothing and
+  // still finishes (Codex r4). Ten minutes, not the tick's three: a pool
+  // merely busy with long transactions is readiness's matter, and no healthy
+  // transaction holds every pooled client that long (Codex r5).
   const wedged = s.poolWedgedSince > 0;
   const storesAnswer = (s.database !== false || wedged) && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
-  if (wedged && now - s.poolWedgedSince > limits.staleMs) return { ...v, alive: false, reason: "pool_wedged" };
+  if (wedged && now - s.poolWedgedSince > limits.blockedMs) return { ...v, alive: false, reason: "pool_wedged" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
   if (!s.ready && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };

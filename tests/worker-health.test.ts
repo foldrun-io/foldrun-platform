@@ -73,8 +73,10 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   assert.deepEqual([wedged.alive, wedged.reason], [false, "stale"], "a wedged pool with stale ticks is replaced");
   const brief = { ...fresh, database: false, databaseUpSince: 0, poolWedgedSince: now - 30_000 };
   assert.equal(livenessVerdict(brief, now, limits).alive, true, "wedged for 30 s but still ticking: busy, not yet");
-  // Codex r4: every run slot stuck on the pool, so ticks claim nothing and still finish: replaced after staleMs.
-  const long = livenessVerdict({ ...brief, poolWedgedSince: now - 181_000 }, now, limits);
+  // Codex r4/r5: every run slot stuck on the pool, so ticks claim nothing and still finish: replaced after
+  // blockedMs, not before (a pool busy with long transactions for minutes is readiness's matter).
+  assert.equal(livenessVerdict({ ...brief, poolWedgedSince: now - 300_000 }, now, limits).alive, true, "five minutes busy: not yet");
+  const long = livenessVerdict({ ...brief, poolWedgedSince: now - 601_000 }, now, limits);
   assert.deepEqual([long.alive, long.reason], [false, "pool_wedged"]);
 });
 
