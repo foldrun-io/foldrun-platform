@@ -93,6 +93,8 @@ export interface TrustFacts {
   tenants: string[] | null;
   /** Why they could not be read (the read's own error), when tenants is null. */
   tenantsError?: unknown;
+  /** Why the sign-up door could not be read, when openSignup is true for that reason. */
+  openSignupError?: unknown;
   /** May a stranger open an account now (free door, or an effective paid one)? */
   openSignup: boolean;
   /** People who may write agents (editor, admin) besides the owner, in the one account. */
@@ -213,13 +215,15 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
     tenantsError = err;
   }
   let openSignup: boolean;
+  let openSignupError: unknown;
   try {
     openSignup = Boolean(await (i.openSignup ?? openSignupNow)());
-  } catch {
+  } catch (err) {
     // Unknown is not closed: the settings or the offer could not be read.
     openSignup = true;
+    openSignupError = err;
   }
-  return { isolated, declared: env.FOLDRUN_MULTI_TENANT === "1", tenants, ...(tenants === null ? { tenantsError } : {}), openSignup, extraWriters, ack: (i.ack ?? ackNow)() };
+  return { isolated, declared: env.FOLDRUN_MULTI_TENANT === "1", tenants, ...(tenants === null ? { tenantsError } : {}), openSignup, ...(openSignupError !== undefined ? { openSignupError } : {}), extraWriters, ack: (i.ack ?? ackNow)() };
 }
 
 /** signup.open, or a paid door a billing build makes effective. */
@@ -272,9 +276,12 @@ export async function assertInProcessTrust(
     // 11 Dec 2026). A refusal on facts that were read stays fatal.
     // boot.ts imports this module: its classifier is fetched when needed, not at load.
     const { transientReason } = await import("./boot.ts");
-    if (facts.tenants === null && facts.tenantsError !== undefined && transientReason(facts.tenantsError)) {
-      opsLog("warn", "isolation.in_process_facts_unreadable", { reason: transientReason(facts.tenantsError) });
-      throw new Error(`refusing to start yet: ${v.why}`, { cause: facts.tenantsError });
+    // Either read (the accounts, the sign-up door) failing for now: refused
+    // until it reads, but waited out rather than fatal (Codex r6, r7).
+    const unread = [facts.tenantsError, facts.openSignupError].find((e) => e !== undefined && transientReason(e));
+    if (unread !== undefined) {
+      opsLog("warn", "isolation.in_process_facts_unreadable", { reason: transientReason(unread) });
+      throw new Error(`refusing to start yet: ${v.why}`, { cause: unread });
     }
     // The reason as a word the log keeps (worker.boot_failed carries no message): an operator, or a
     // test that spawns a worker, sees why it stopped instead of a worker that never became ready.

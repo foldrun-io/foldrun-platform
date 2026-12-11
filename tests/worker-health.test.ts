@@ -78,6 +78,10 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   assert.equal(livenessVerdict({ ...brief, poolWedgedSince: now - 300_000 }, now, limits).alive, true, "five minutes busy: not yet");
   const long = livenessVerdict({ ...brief, poolWedgedSince: now - 601_000 }, now, limits);
   assert.deepEqual([long.alive, long.reason], [false, "pool_wedged"]);
+  // Codex r7: checks that stopped publishing are no evidence the stores answer.
+  assert.equal(livenessVerdict({ ...brief, poolWedgedSince: now - 601_000, checkedAt: now - 120_000 }, now, limits).alive, true, "a stale wedge sample does not kill");
+  assert.equal(livenessVerdict({ ...fresh, tickAt: now - 181_000, checkedAt: now - 120_000 }, now, limits).alive, true, "a stale tick with old checks: the stores are unknown");
+  assert.equal(livenessVerdict({ ...fresh, tickAt: now - 181_000, checkedAt: 0, database: null }, now, limits).alive, true, "no check yet");
 });
 
 test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck with the database up still kill", () => {

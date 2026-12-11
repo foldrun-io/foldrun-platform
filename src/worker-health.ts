@@ -150,8 +150,11 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   // still finishes (Codex r4). Ten minutes, not the tick's three: a pool
   // merely busy with long transactions is readiness's matter, and no healthy
   // transaction holds every pooled client that long (Codex r5).
-  const wedged = s.poolWedgedSince > 0;
-  const storesAnswer = (s.database !== false || wedged) && s.redis !== false;
+  // Store-dependent reasons need a recent check (Codex r7): a check that has
+  // stopped publishing leaves its last good answer, or none, in the slots.
+  const checkedRecently = v.checkedAgeMs !== null && v.checkedAgeMs <= 60_000;
+  const wedged = checkedRecently && s.poolWedgedSince > 0;
+  const storesAnswer = checkedRecently && (s.database !== false || wedged) && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
   if (wedged && now - s.poolWedgedSince > limits.blockedMs) return { ...v, alive: false, reason: "pool_wedged" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };

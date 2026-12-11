@@ -78,6 +78,9 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   assert.equal(transientReason(out), "pooler", "boot's retry recognises it");
   const eio = await assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }).then(() => null, (e: unknown) => e);
   assert.equal(transientReason(eio), null, "a disk error is not waited out");
+  // The sign-up door unreadable for now (Codex r7): refused, and waited out.
+  const door = await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.equal(transientReason(door), "pooler");
   const warned: string[] = [];
   await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => false, ack: () => false }, (t) => warned.push(t));
   assert.deepEqual(warned, [IN_PROCESS_WARNING]);
