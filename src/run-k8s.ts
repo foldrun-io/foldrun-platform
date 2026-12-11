@@ -84,8 +84,8 @@ import { RunGrower, growsFrom, resumeGrower, watchMemory, withGrow } from "./run
  *  and `marginSec`. Whole seconds, rounded up: activeDeadlineSeconds takes an
  *  integer, and `ask: {timeout: 30.5}` is a valid duration. No `timeout:`,
  *  no deadline. */
-export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number; waitLeftSec?: number } | null }, marginSec: number): number | undefined {
-  return input.timeoutSec ? Math.ceil(input.timeoutSec + askAllowanceSec(input.ask) + marginSec) : undefined;
+export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number; waitLeftSec?: number } | null; hookAsk?: { timeoutSec: number; waitLeftSec?: number } | null }, marginSec: number): number | undefined {
+  return input.timeoutSec ? Math.ceil(input.timeoutSec + askAllowanceSec(input.ask ?? input.hookAsk) + marginSec) : undefined;
 }
 
 /** On a test run's pod; the label the run namespace's deny-world policy selects on. */
