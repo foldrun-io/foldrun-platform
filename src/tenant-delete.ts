@@ -168,6 +168,11 @@ function asideFolders(tenant: string): string[] {
 }
 
 async function deleteTenantRest(tenant: string, opts: { confirm: string; by: string }): Promise<DeletionReport> {
+  // First: an install that moved to Postgres keeps service-accounts.json (an import pending) or its archives.
+  // Their rows for this account go BEFORE its database rows, under the data lock the importer holds across
+  // read, insert and archive, so an import cannot bring them back. Only when there is such a file: a
+  // database-only install never needs the file lock (Codex r6).
+  if (serviceAccountFiles().length) await withDataLock(() => scrubImportedServiceAccounts(tenant));
   const report: DeletionReport = {
     tenant,
     keyDestroyed: false,
@@ -355,18 +360,15 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   }
   // Without a database, last: its keys, people and OAuth codes and tokens (see above).
   if (!databaseEnabled()) Object.assign(report, sweepPeopleFiles(tenant));
-  // Either way: an install that moved to Postgres keeps service-accounts.json as
-  // an archive (.imported-<date>); its rows for this account go too (Codex).
-  await withDataLock(() => scrubImportedServiceAccounts(tenant));
   return report;
 }
+
+const serviceAccountFiles = () => (fs.existsSync(dataRoot()) ? fs.readdirSync(dataRoot()).filter((n) => /^service-accounts\.json(\.imported-.*)?$/.test(n)) : []);
 
 /** service-accounts.json (an import not done yet) and its .imported-<date> archives, without this account's
  *  rows (they name makers and partners): a later import must not bring them back (Codex r5). */
 export function scrubImportedServiceAccounts(tenant: string): void {
-  if (!fs.existsSync(dataRoot())) return;
-  for (const name of fs.readdirSync(dataRoot())) {
-    if (!/^service-accounts\.json(\.imported-.*)?$/.test(name)) continue;
+  for (const name of serviceAccountFiles()) {
     const rows = readRoot<Array<{ tenant: string }>>(name, []);
     const kept = rows.filter((s) => s.tenant !== tenant);
     if (kept.length !== rows.length) writeRoot(name, kept);

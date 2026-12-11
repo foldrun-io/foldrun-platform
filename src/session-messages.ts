@@ -378,6 +378,9 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
       await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // The new name's lock too, held to the end: no service account is made under it while the folder may still
+      // go back (Codex r6).
+      await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [projectLock(tenant, to)]);
       // Its service accounts (In/Out S2) move in the same step as the folder, under the lock their making takes:
       // a project made again under the old name never gets one of them, and a failed move rolls them back.
       await c.query(`UPDATE service_accounts SET workspace=$3 WHERE tenant=$1 AND workspace=$2 AND deleted_at IS NULL`, [tenant, from, to]);
