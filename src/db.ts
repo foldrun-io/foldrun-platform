@@ -474,6 +474,30 @@ export function db(): Pool | null {
   return pool;
 }
 
+/**
+ * True when the database answers a connection of its own through the same
+ * address as the pool (the pooler where there is one), bounded by `ms`. Asked
+ * only while the pool's own check fails, to tell this process's pool wedged
+ * (every client stuck on a query, so checkout times out) from the database
+ * or pooler out of reach: the first is a reason to restart, the second is not
+ * (worker-health.ts livenessVerdict; Codex review, 11 Dec 2026). One short
+ * connection every ten seconds, and only then.
+ */
+export async function databaseAnswersOutsidePool(ms = 5_000): Promise<boolean> {
+  if (!databaseEnabled()) return false;
+  const client = new Client({ ...connectionConfig(), connectionTimeoutMillis: ms, query_timeout: ms });
+  client.on("error", () => {});
+  try {
+    await client.connect();
+    await client.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 /** The pool's size, idle connections and waiting callers, for a failure log
  *  line (numbers only). Empty when there is no pool yet. */
 export function poolStats(): { total?: number; idle?: number; waiting?: number } {

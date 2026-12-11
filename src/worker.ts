@@ -17,7 +17,7 @@
 import "./ops-boot.ts";
 import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.ts";
 import { boot, databaseWaitAt } from "./boot.ts";
-import { databaseEnabled, databaseReady } from "./db.ts";
+import { databaseEnabled, databaseReady, databaseAnswersOutsidePool } from "./db.ts";
 import { cacheEnabled, cacheReady } from "./cache.ts";
 import { workerTickAge } from "./queue.ts";
 import { startHealth, withDeadline } from "./worker-health.ts";
@@ -40,7 +40,10 @@ function serveHealth() {
         databaseEnabled() ? withDeadline(databaseReady()) : Promise.resolve(null),
         cacheEnabled() ? withDeadline(cacheReady()) : Promise.resolve(null),
       ]);
-      return { database, redis };
+      // Only while the pool's check fails: does the database answer a
+      // connection of its own? Then the pool is stuck, and liveness may act.
+      const poolWedged = database === false ? await withDeadline(databaseAnswersOutsidePool(), 6_000) : false;
+      return { database, redis, poolWedged };
     },
   });
 }

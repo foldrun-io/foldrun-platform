@@ -12,7 +12,7 @@ import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthS
 
 const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000 };
 const now = 10_000_000;
-const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0 };
+const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0, poolWedged: false };
 
 test("the verdict: ready and fresh is ok; before boot is not", () => {
   const v = healthVerdict(fresh, now, limits);
@@ -68,6 +68,10 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   assert.equal(l.reason, null);
   assert.equal(livenessVerdict({ ...fresh, redis: false, tickAt: now - 400_000 }, now, limits).alive, true, "Redis down, the same");
   assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits).alive, true, "checks that hang are a store's trouble, not the process's");
+  // Codex r3: the pool's check fails but the database answers a connection of its own: this process's pool is stuck.
+  const wedged = livenessVerdict({ ...dbDown, poolWedged: true }, now, limits);
+  assert.deepEqual([wedged.alive, wedged.reason], [false, "stale"], "a wedged pool with stale ticks is replaced");
+  assert.equal(livenessVerdict({ ...fresh, database: false, databaseUpSince: 0, poolWedged: true }, now, limits).alive, true, "wedged but still ticking: not yet");
 });
 
 test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck with the database up still kill", () => {
