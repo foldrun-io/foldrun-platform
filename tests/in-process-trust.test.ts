@@ -85,6 +85,10 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   const two = await assertInProcessTrust({ env, tenants: () => ["acme", "beta"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
   assert.match(String((two as Error).message), /^refusing to start: /);
   assert.equal(transientReason(two), null);
+  // The account folders unreadable for a disk error and the door for the pooler (Codex r9): the disk error stays fatal.
+  const both = await assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.match(String((both as Error).message), /^refusing to start: /);
+  assert.equal(transientReason(both), null);
   const warned: string[] = [];
   await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => false, ack: () => false }, (t) => warned.push(t));
   assert.deepEqual(warned, [IN_PROCESS_WARNING]);

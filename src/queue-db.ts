@@ -20,7 +20,7 @@
 // to be checked against the SQL anyway. Drizzle's `sql` template keeps it
 // typed at the edges and verbatim in the middle.
 
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { queue } from "./schema.ts";
 
@@ -303,14 +303,21 @@ export async function takeJobDb(runId: string, scope?: { tenant: string; workspa
  * time — which is what lets a second worker pick up after a first is killed
  * rather than the run waiting for someone to restart the platform.
  */
-export async function recoverStaleDb(olderThanMs: number): Promise<number> {
+export async function recoverStaleDb(olderThanMs: number, keep: string[] = []): Promise<number> {
   const q = orm();
   if (!q) return 0;
   const ms = Math.max(1, Math.floor(olderThanMs));
   const rows = await q
     .update(queue)
     .set({ claimedAt: null, claimedBy: null })
-    .where(and(isNotNull(queue.claimedAt), sql`${queue.claimedAt} < now() - (${ms}::bigint * interval '1 millisecond')`))
+    .where(and(
+      isNotNull(queue.claimedAt),
+      sql`${queue.claimedAt} < now() - (${ms}::bigint * interval '1 millisecond')`,
+      // Claims whose driver is known alive (its worker lease is held) are kept
+      // however old: a worker that rode out a long database outage could not
+      // renew them, and is still driving (Codex review, 11 Dec 2026).
+      ...(keep.length ? [notInArray(queue.claimedBy, keep)] : []),
+    ))
     .returning({ id: queue.id });
   return rows.length;
 }

@@ -1810,7 +1810,12 @@ export async function recoverQueue(): Promise<QueueRecovery> {
     // this yet", and the record is still the source of truth for the rest.
     const dead = await recoverDeadClaims();
     if (dead.length) requeued.push(`${dead.length} claim(s) of dead worker(s)`);
-    const stale = await recoverStaleDb(CLAIM_STALE_MS);
+    // Old claims go back, except those whose driver still holds its lease:
+    // a worker kept alive through a database outage longer than the stale
+    // window could not renew its claims and is still driving them. Redis
+    // unreadable: decide nothing this boot, as recoverDeadClaims does.
+    const owners = await claimsWithLiveOwner(await claimedRowsDb(), leaseOwnerOf);
+    const stale = owners.unknown ? 0 : await recoverStaleDb(CLAIM_STALE_MS, owners.keep);
     if (stale) requeued.push(`${stale} stale claim(s)`);
     const q = orm();
     if (q) {
@@ -2224,6 +2229,35 @@ export function claimOwnerDead(claimedBy: string | null, holder: string | null, 
   const host = worker.split(":")[0];
   if (!host || host === worker) return false;
   return holder !== worker;
+}
+
+/** Who holds `worker:<host>`'s lease now: null nobody, undefined Redis unreadable. No Redis: nobody knowable. */
+async function leaseOwnerOf(host: string): Promise<string | null | undefined> {
+  if (!cacheEnabled()) return null;
+  return leaseOwner(`worker:${host}`);
+}
+
+/**
+ * The claims whose driver is alive — the very holder of its host's worker
+ * lease (claimOwnerDead's rule) — to be kept by the stale pass; `unknown`
+ * when a lease could not be read, so the caller decides nothing. Pure over
+ * `holderOf`, so the rule is testable.
+ */
+export async function claimsWithLiveOwner(
+  rows: Array<{ claimedBy: string | null }>,
+  holderOf: (host: string) => Promise<string | null | undefined>,
+): Promise<{ keep: string[]; unknown: boolean }> {
+  const keep: string[] = [];
+  for (const row of rows) {
+    if (!row.claimedBy) continue;
+    const worker = row.claimedBy.split("/")[0];
+    const host = worker.split(":")[0];
+    if (!host || host === worker) continue;
+    const holder = await holderOf(host);
+    if (holder === undefined) return { keep: [], unknown: true };
+    if (holder === worker) keep.push(row.claimedBy);
+  }
+  return { keep, unknown: false };
 }
 
 /**

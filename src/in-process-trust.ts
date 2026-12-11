@@ -281,8 +281,12 @@ export async function assertInProcessTrust(
     // Only when the unread fact is what stops a decision (Codex r8): read as
     // the most permissive answer (no accounts, the door closed), a refusal
     // that still stands is a real one and stays fatal.
-    const unread = [facts.tenantsError, facts.openSignupError].find((e) => e !== undefined && transientReason(e));
-    const standsAnyway = inProcessVerdict({ ...facts, tenants: facts.tenants ?? [], openSignup: facts.openSignupError !== undefined ? false : facts.openSignup }).kind === "refuse";
+    // Only facts whose own failure is transient are read permissively; one
+    // unreadable for another reason (a disk error) stays in the verdict (Codex r9).
+    const tenantsTransient = facts.tenantsError !== undefined && transientReason(facts.tenantsError) !== null;
+    const signupTransient = facts.openSignupError !== undefined && transientReason(facts.openSignupError) !== null;
+    const unread = tenantsTransient ? facts.tenantsError : signupTransient ? facts.openSignupError : undefined;
+    const standsAnyway = inProcessVerdict({ ...facts, tenants: tenantsTransient ? [] : facts.tenants, openSignup: signupTransient ? false : facts.openSignup }).kind === "refuse";
     if (unread !== undefined && !standsAnyway) {
       opsLog("warn", "isolation.in_process_facts_unreadable", { reason: transientReason(unread) });
       throw new Error(`refusing to start yet: ${v.why}`, { cause: unread });
