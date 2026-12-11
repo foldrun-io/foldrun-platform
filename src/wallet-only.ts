@@ -88,11 +88,26 @@ export async function toppedUpUsd(tenant: string): Promise<number | null> {
   return b.boughtBalanceUsd ? b.boughtBalanceUsd(tenant) : b.balanceUsd(tenant);
 }
 
+/** An amount as the customer reads it: credits at the console's rate
+ *  (billing.credits_per_usd, else the meter's own credit), else dollars. */
+export function sayAmount(usd: number): string {
+  let rate = Number(setting("billing.credits_per_usd"));
+  if (!(Number.isFinite(rate) && rate > 0)) {
+    const c = billing().meterRates?.()?.creditUsd;
+    rate = typeof c === "number" && c > 0 ? 1 / c : NaN;
+  }
+  if (!(Number.isFinite(rate) && rate > 0)) return `$${usd.toFixed(usd < 0.01 ? 4 : 2)}`;
+  const n = usd * rate < 10 ? Math.round(usd * rate * 10) / 10 : Math.round(usd * rate);
+  if (n === 0) return `${Math.max(0.01, Math.round(usd * rate * 100) / 100)} credits`;
+  return `${n.toLocaleString("en-US")} ${n === 1 ? "credit" : "credits"}`;
+}
+
 /** The refusal of one of foldrun's tools with nothing topped up, once plan
  *  credit pays Claude only (billing().planClaudeOnly). */
-export function toolTopUpRefusal(model: string): { status: number; message: string; code: string } {
+export function toolTopUpRefusal(model: string, needUsd?: number): { status: number; message: string; code: string } {
   const tool = model.startsWith("tool:") ? model.slice(5) : model;
-  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
+  const need = needUsd !== undefined && needUsd > 0 ? ` (this call needs up to ${sayAmount(needUsd)})` : "";
+  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance${need} — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
 /** A tool refusal's message under "foldrun's tools:" once: the wallet refusals
