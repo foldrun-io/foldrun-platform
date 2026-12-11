@@ -327,7 +327,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** The same delivery's key as an older version made it: handled under that is a duplicate too (read only, never claimed). */ handledAs?: string } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -390,7 +390,9 @@ export async function admitTrigger(
   // lock with the run, never at admission before the run exists (FOL-729).
   const request = keyed ?? (flow.throttle && !flow.debounce && opts.startsThroughGate ? `thr.${crypto.randomBytes(12).toString("hex")}` : undefined);
   if (keyed) {
-    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed);
+    const handled =
+      (await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed)) ||
+      (opts.handledAs ? await deliveryHandled(tenant, workspace, flow.name, opts.handledAs, deliveryRequest(flow.name, opts.handledAs)) : null);
     if (handled) {
       const detail = `already handled this ${flow.idempotency}${handled !== true ? ` (run ${handled})` : ""} — no run started`;
       note("duplicate", detail);
@@ -592,6 +594,10 @@ export async function startDelivery(
   request: string,
   create: (id: string) => Promise<RunRecord>,
   deliveryKey?: string | null,
+  /** The same delivery's key as an older version made it (admitTrigger's
+   *  handledAs): a run made under it is this delivery's, asked again under
+   *  the lock (without the database admission cannot see it). */
+  handledAs?: string | null,
 ): Promise<import("./run-requests.ts").StartOnce> {
   // A throttled start with no key of its own (`thr.<random>`): no copy of it
   // can come again under this id, so there is nothing to look up — its run
@@ -616,6 +622,10 @@ export async function startDelivery(
       // so one that asks while this run is being made is told it is taken
       // (FOL-729: it could win its SET NX after this check).
       async () => {
+        if (handledAs && handledAs !== deliveryKey) {
+          const older = await handledUnder(tenant, workspace, flow.name, handledAs);
+          if (older !== null) return { gone: older };
+        }
         if (deliveryKey) {
           const legacy = await holdLegacy(tenant, workspace, flow.name, deliveryKey, request);
           if (legacy !== null) return { gone: legacy };
@@ -636,6 +646,23 @@ export async function startDelivery(
   }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
   return r;
+}
+
+/** A run made for this key (its id, or "" when none is named), read only:
+ *  the gate's older claim, the request row, or without the database the
+ *  run records (one deleted since included). Null: none. */
+async function handledUnder(tenant: string, workspace: string, flow: string, key: string): Promise<string | null> {
+  const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${key}`), Date.now());
+  if (legacy !== null && !legacy.startsWith("making:")) return legacy;
+  const request = deliveryRequest(flow, key);
+  const { requestRowsKept, requestRow } = await import("./run-requests.ts");
+  if (requestRowsKept()) {
+    const row = await requestRow(tenant, workspace, request);
+    return row ? row.runId : null;
+  }
+  const { runOfRequest } = await import("./run-lookup.ts");
+  const { deletedRequestRun } = await import("../../foldrun-core/src/store.ts");
+  return runOfRequest(tenant, workspace, request)?.id ?? deletedRequestRun(tenant, workspace, request) ?? null;
 }
 
 /** The `idem:` value a start in progress holds: not a run id, and its own

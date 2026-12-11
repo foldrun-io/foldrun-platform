@@ -110,6 +110,27 @@ test("the same delivery id is one run; a different one is another", async () => 
   }
 });
 
+test("handledAs: a delivery handled under its older key is a duplicate, and that key is only read, never claimed", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    assert.ok("made" in (await start(f, "older-1")));
+    // Without the database admission cannot see runs: the start, under its lock, does.
+    const again = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:new-1", handledAs: "older-1" });
+    if (again.admit) {
+      const r = await startDelivery("acme", "desk", f, again.request!, async () => assert.fail("made again"), "s2:new-1", "older-1");
+      assert.ok("gone" in r, "handled under the older key: nothing made");
+    } else assert.equal((again as { reason: string }).reason, "duplicate");
+    assert.equal(runsOf(f), 1);
+    // Not handled under either: admitted; and its older key stays free.
+    const fresh = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:new-2", handledAs: "older-2" });
+    assert.equal(fresh.admit, true);
+    assert.ok("made" in (await start(f, "older-2")), "the older key was not claimed by the read");
+  } finally {
+    w.done();
+  }
+});
+
 // FOL-686 (Codex r8): the run is the claim — no separate claim to expire,
 // take over, release or settle.
 test("copies of one delivery at once make one run: the others are told it was made", async () => {

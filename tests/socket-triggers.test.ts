@@ -608,8 +608,7 @@ test("an SSE flow with headers keeps the checkpoint the version before FOL-729 s
     assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
     await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
     assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
-    const written = f.cursors.get("desk/feed") as { stream: string; owners?: Record<string, string> } | undefined;
-    assert.equal(written?.owners?.[written.stream], "", "resumed from a cursor from before identities: this account keeps the older event keys");
+    assert.equal((f.cursors.get("desk/feed") as { who?: string } | undefined)?.who, "", "written again with who it was opened as");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
@@ -1075,40 +1074,33 @@ test("In/Out S3: a stream message's door fingerprint is the connection it came i
   assert.equal(await socketRevisionNow(tenant, "desk", flow), two, "the same sites in another order: the same binding");
 });
 
-test("In/Out S3: the account that had a stream's older event keys keeps them; another starts afresh (no Last-Event-ID) with keys scoped to it; A → B → A finds A's own keys again", async () => {
+test("In/Out S3: a cursor written as another account is not resumed (no Last-Event-ID); one from before identities is", async () => {
   const asks: http.IncomingHttpHeaders[] = [];
   const server = http.createServer((req, res) => {
     asks.push(req.headers);
     res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write('id: 7\ndata: {}\n\n');
+    res.write("id: 7\ndata: {}\n\n");
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
   const f = fake();
-  const cur = () => f.cursors.get("desk/feed") as { who?: string; owners?: Record<string, string>; stream: string; id: string } | undefined;
-  const ownerHere = () => cur()?.owners?.[cur()!.stream];
-  const again = async (stored: object) => {
+  const cur = () => f.cursors.get("desk/feed") as { who?: string; stream: string; id: string } | undefined;
+  const again = async (stored: object, replace = false) => {
     await closeAllSocketTriggers("done");
-    f.cursors.set("desk/feed", { ...(cur() as object), ...stored } as never);
+    f.cursors.set("desk/feed", (replace ? stored : { ...(cur() as object), ...stored }) as never);
     const before = asks.length;
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
     await until("the ask", () => asks.length > before, 3_000);
-    await until("a checkpoint", () => cur()?.id === "7" && asks.length > before, 3_000);
+    await until("a checkpoint", () => cur()?.id === "7" && cur()?.who === "", 3_000);
   };
   try {
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
     await until("the checkpoint", () => cur()?.id === "7", 3_000);
-    assert.equal(ownerHere(), "", "the first account seen keeps the older keys");
-    const sid = cur()!.stream;
-    // The older keys are account A's: this account is scoped, and not resumed from A's cursor.
-    await again({ who: "account-a", owners: { [sid]: "account-a" }, id: "3" });
+    const stream = cur()!.stream;
+    await again({ who: "account-a", id: "3" });
     assert.equal(asks.at(-1)!["last-event-id"], undefined, "another account: not resumed from its cursor");
-    await until("owner kept", () => ownerHere() === "account-a", 3_000);
-    // The flow moved to another stream and back: the cursor is that stream's, and this one's owner is still known.
-    await again({ stream: "another-stream", who: "", owners: { [sid]: "account-a", "another-stream": "" }, id: "9" });
-    assert.equal(asks.at(-1)!["last-event-id"], undefined, "another stream's cursor is not this one's");
-    await until("owner kept across the move", () => cur()?.stream === sid && ownerHere() === "account-a", 3_000);
-    assert.equal(cur()?.owners?.["another-stream"], "", "and the other stream's kept too");
+    await again({ stream, id: "3", v: 2 }, true);
+    assert.equal(asks.at(-1)!["last-event-id"], "3", "a cursor from before identities: resumed");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
