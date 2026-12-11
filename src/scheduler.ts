@@ -1064,14 +1064,19 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // In/Out S3: what this tick has spent in debounced bursts' start hooks (bounded below).
   let burstHookMs = 0;
   for (const b of await dueDebounced(now.getTime())) {
-    const flow = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
+    const listed = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
+    // In/Out S3: a webhook burst is fired from the flow as it is on disk, the
+    // one whose start hooks are asked and whose steps run — never the
+    // catalogue's copy, which a missed refresh can leave a deploy behind
+    // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
+    const flow = listed && b.tag === "webhook_payload" ? (readFlow(b.tenant, b.workspace, b.flow) ?? undefined) : listed;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
       recordTriggerEvent(b.tenant, b.workspace, { t: now.toISOString(), flow: b.flow, trigger: flow?.trigger ?? b.tag, outcome, detail });
     if (!flow || flow.steps.length === 0) {
       // The burst was held and its flow is gone, or is somewhere the
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
-      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
       await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }
@@ -1104,11 +1109,10 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
           ? async () => {
               const t0 = Date.now();
               try {
-                // A burst that recorded its classification is checked against the flow as it is on disk,
-                // never the catalogue's copy, which a missed refresh can leave behind a deploy: a change
-                // found here refuses the burst for good (Codex S3 r6).
-                const current = door === "webhook" && Array.isArray(burst.startHooks) ? (readFlow(b.tenant, b.workspace, flow.name) ?? flow) : flow;
-                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(current), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
+                // A webhook burst's flow was read from disk above, so the hooks
+                // compared here are the ones of the steps that will run; a
+                // classification that differs refuses the burst for good.
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);
