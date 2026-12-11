@@ -1133,6 +1133,11 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // burst as taken, which may hold events folded in after this read.
       let count = b.count;
       const fired = await fireBurst(b, async (id, request, burst) => {
+        // Sealed with a newer event of another kind than the tick read (a
+        // redeploy changed the flow's trigger): which flow and which checks
+        // apply were chosen for the other. It waits a tick, and is judged
+        // then by the tag it was sealed with (Codex).
+        if (burst.tag !== b.tag) throw startError({ allow: false, busy: true });
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
         // In/Out S3: a debounced webhook's, email's or stream's start hooks are
