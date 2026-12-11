@@ -168,11 +168,6 @@ function asideFolders(tenant: string): string[] {
 }
 
 async function deleteTenantRest(tenant: string, opts: { confirm: string; by: string }): Promise<DeletionReport> {
-  // First: an install that moved to Postgres keeps service-accounts.json (an import pending) or its archives.
-  // Their rows for this account go BEFORE its database rows, under the data lock the importer holds across
-  // read, insert and archive, so an import cannot bring them back. Only when there is such a file: a
-  // database-only install never needs the file lock (Codex r6).
-  if (serviceAccountFiles().length) await withDataLock(() => scrubImportedServiceAccounts(tenant));
   const report: DeletionReport = {
     tenant,
     keyDestroyed: false,
@@ -188,6 +183,11 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // Audited BEFORE anything is destroyed, so the record of who did this
     // survives even if a later step fails halfway.
     await q.insert(auditLog).values({ tenant, actor: opts.by, action: "tenant.deleted", subject: tenant, detail: {} });
+    // Then, before its rows: an install that moved to Postgres keeps service-accounts.json (an import pending)
+    // or its archives. Their rows for this account go under the data lock the importer holds across read,
+    // insert and archive, so an import cannot bring them back; only when there is such a file, so a
+    // database-only install never needs the file lock (Codex r6, r7).
+    if (serviceAccountFiles().length) await withDataLock(() => scrubImportedServiceAccounts(tenant));
 
 
     // The account's queue, its sessions and its people go together or not at
