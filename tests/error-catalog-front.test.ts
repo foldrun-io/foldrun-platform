@@ -61,9 +61,11 @@ test("every command in the catalog is one the CLI has, written as a fixed templa
   for (const [code, e] of Object.entries(cat.ERROR_CATALOG)) {
     assert.ok(e.fix.length > 5 && !/\.$/.test(e.fix), `${code}: a short fix, no full stop`);
     if (!e.command) continue;
-    assert.match(e.command, /^foldrun( [a-z][a-z-]*){1,3}$/, `${code}: a plain command, no placeholders or shell`);
+    assert.match(e.command, /^(?:foldrun|koder)( [a-z][a-z-]*){1,3}$/, `${code}: a plain command, no placeholders or shell`);
     assert.ok(e.command_kind === "diagnose" || e.command_kind === "repair", `${code}: says what the command does`);
-    if (known) assert.ok(known.includes(e.command) || known.includes(`\`${e.command.split(" ").slice(0, 3).join(" ")}`), `${code}: ${e.command} is in foldrun-cli's docs`);
+    // koder is the same program as foldrun (one CLI, owner 4 Dec 2026): its docs may spell the verb either way.
+    const said = [e.command, e.command.replace(/^koder /, "foldrun ")];
+    if (known) assert.ok(said.some((c) => known.includes(c) || known.includes(`\`${c.split(" ").slice(0, 3).join(" ")}`)), `${code}: ${e.command} is in foldrun-cli's docs`);
   }
 });
 

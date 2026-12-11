@@ -55,7 +55,7 @@ export function walletOnlyProvider(provider: string): boolean {
 /** Why a wallet-only model cannot be used now: the reason the catalogue and
  *  a step's refusal show (no prefix). */
 export function walletOnlyReason(): string {
-  return "paid from wallet top-ups only, never from a plan, and this account has no top-up balance — top up under Billing (`foldrun billing top-up <usd>`) to use it";
+  return "paid from wallet top-ups only, never from a plan, and this account has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to use it";
 }
 
 /** The refusal of a call to a wallet-only model with nothing topped up. */
@@ -92,7 +92,7 @@ export async function toppedUpUsd(tenant: string): Promise<number | null> {
  *  credit pays Claude only (billing().planClaudeOnly). */
 export function toolTopUpRefusal(model: string): { status: number; message: string; code: string } {
   const tool = model.startsWith("tool:") ? model.slice(5) : model;
-  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (\`foldrun billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
+  return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
 // ---------------------------------------------- the runner's synchronous ask

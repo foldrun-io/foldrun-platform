@@ -15,6 +15,9 @@ import { holdLiveDb } from "./live-db-lock.ts";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-gatewaydoor-"));
 process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+// The console's credits rate, pinned: the usage lines read the same in the
+// public build (no billing) and the hosted one (Codex).
+process.env.FOLDRUN_CREDITS_PER_USD = "100";
 delete process.env.FOLDRUN_DATABASE_URL;
 
 const { converseFrame } = await import("./bedrock.test.ts");
@@ -2004,7 +2007,10 @@ test("GET /v1/usage: the key's spend and limits, as JSON or one status line; it 
     const before = await fetch(`${url}/v1/usage`, { headers: { authorization: "Bearer mda_good" } });
     assert.equal(before.status, 200);
     const b = (await before.json()) as Record<string, unknown>;
-    assert.deepEqual({ ...b, day: undefined }, { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 0, todayUsd: 0, day: undefined });
+    // The rate pinned (the console's billing.credits_per_usd): credits on the line (Codex).
+    const rate = door.usageCreditsRateForTests();
+    assert.equal(rate, 100);
+    assert.deepEqual({ ...b, day: undefined }, { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 0, todayUsd: 0, day: undefined, ...(rate ? { creditsPerUsd: rate } : {}) });
     assert.match(String(b.day), /^\d{4}-\d{2}-\d{2}$/);
     const res = await call(url, { "x-api-key": "mda_good" });
     await res.text();
@@ -2016,9 +2022,9 @@ test("GET /v1/usage: the key's spend and limits, as JSON or one status line; it 
     const line = await fetch(`${url}/v1/usage?format=line`, { headers: { authorization: "Bearer mda_good" } });
     assert.equal(line.status, 200);
     assert.match(line.headers.get("content-type") ?? "", /^text\/plain/);
-    assert.equal(await line.text(), "foldrun · $0.03 of $20.00 · today $0.03 of $5.00\n");
+    assert.equal(await line.text(), "foldrun · 3 of 2,000 credits · today 3 of 500 credits\n");
     const open = await fetch(`${url}/v1/usage?format=line`, { headers: { authorization: "Bearer mda_open" } });
-    assert.equal(await open.text(), "foldrun · $0.00 spent · today $0.00\n", "no limits of its own");
+    assert.equal(await open.text(), "foldrun · 0 credits spent · today 0 credits\n", "no limits of its own");
     assert.equal(up.seen.length, 1, "only the one model call went upstream");
     assert.equal(await usage.spentByJob("acme", "gateway:k1"), spent, "asking cost nothing");
   });
@@ -2036,7 +2042,7 @@ test("GET /v1/usage counts finished calls only: a call in flight is not shown at
     const during = (await (await fetch(`${url}/v1/usage`, { headers: { "x-api-key": "mda_good" } })).json()) as { spentUsd: number; todayUsd: number };
     assert.deepEqual([during.spentUsd, during.todayUsd], [0, 0], "the hold is not spent");
     door.resetGatewayUsageCacheForTests();
-    assert.equal(await (await fetch(`${url}/v1/usage?format=line`, { headers: { "x-api-key": "mda_good" } })).text(), "foldrun · $0.00 of $20.00 · today $0.00 of $5.00\n");
+    assert.equal(await (await fetch(`${url}/v1/usage?format=line`, { headers: { "x-api-key": "mda_good" } })).text(), "foldrun · 0 of 2,000 credits · today 0 of 500 credits\n");
     await (await inflight).text();
     door.resetGatewayUsageCacheForTests();
     const after = (await (await fetch(`${url}/v1/usage`, { headers: { "x-api-key": "mda_good" } })).json()) as { spentUsd: number; todayUsd: number };
@@ -2200,6 +2206,60 @@ test("usage lines: a login key is not metered; a spent limit says so", () => {
   assert.equal(door.usageLine({ ...u, todayUsd: 5 }), "foldrun · $3.12 of $20.00 · today $5.00 of $5.00 · limit reached");
   assert.equal(door.usageLine({ ...u, capUsd: null, spentUsd: 9 }), "foldrun · $9.00 spent · today $1.10 of $5.00");
   assert.equal(door.usageLine({ ...u, metered: false }), "foldrun · included in your plan");
+});
+
+test("only an API key with no project scope is account-wide: a scoped key and a gateway-only key are never shown the account's money (Codex)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  // An API key's model grant is its gateway block with credential "account" (modelGrantOf).
+  const grant = { capUsd: null, dailyUsd: null, credential: "account" as const };
+  add(table, "mda_wide", { id: "kw", purpose: undefined, gateway: grant });
+  add(table, "mda_ws", { id: "ks", purpose: undefined, gateway: grant, workspaces: ["one"] });
+  add(table, "mda_scope", { id: "kp", purpose: undefined, gateway: grant, scope: { workspace: "one", access: "write" } });
+  add(table, "mda_gw", { id: "kg" });
+  keys(table);
+  const wide = async (k: string) => {
+    const got = await door.authenticate({ "x-api-key": k });
+    assert.ok("who" in got, `${k} opens the door`);
+    return (got as { who: { wide?: true } }).who.wide === true;
+  };
+  assert.equal(await wide("mda_wide"), true);
+  assert.equal(await wide("mda_ws"), false, "a key held to some projects");
+  assert.equal("who" in (await door.authenticate({ "x-api-key": "mda_scope" })), false, "a one-project key has no model grant at all");
+  assert.equal(await wide("mda_gw"), false, "a gateway-only key never reads the wallet");
+});
+
+test("usage lines in credits: the plan, what is left and the caps for a key that sees the account", () => {
+  const plan = { metered: false, capUsd: null, dailyUsd: null, spentUsd: 0, todayUsd: 0, day: "2026-12-11", creditsPerUsd: 100 };
+  // The plan's credit and the top-ups, rounded down: never more than there is.
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 124.009 }), "foldrun · Pro · 12,400 credits left");
+  assert.equal(
+    door.usageLine({ ...plan, plan: "Pro", leftUsd: 124, caps: [{ name: "week", percent: 40, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }),
+    "foldrun · Pro · 12,400 credits left · weekly cap 40%",
+  );
+  // A plan with no credit set: its own windows, not called caps.
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, caps: [{ name: "month", percent: 42, resetsAt: "2027-01-01T00:00:00Z" }] }), "foldrun · Pro · 0 credits left · month 42%");
+  // A cap used up, or no room the wallet carries on from.
+  assert.equal(
+    door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: false, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }),
+    "foldrun · Max · plan limit reached · 1,000 credits left · weekly cap 100%",
+  );
+  // A rounded 100% is not a stop: only billing's own room says so (Codex).
+  assert.equal(door.usageLine({ ...plan, plan: "Max", leftUsd: 10, room: true, caps: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z", capped: true }] }), "foldrun · Max · 1,000 credits left · weekly cap 100%");
+  assert.equal(door.usageLine({ ...plan, leftUsd: 5 }), "foldrun · 500 credits left", "the wallet alone: no limit claimed, admission decides");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: true, walletOff: true }), "foldrun · Pro · 500 credits left · this key: plan only");
+  // The pool's windows are the account's own (a bought plan): billing's room decides, not them (Codex).
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 10, room: true, limits: [{ name: "week", percent: 100, resetsAt: "2026-12-14T00:00:00Z" }] }), "foldrun · Pro · 1,000 credits left");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 0, room: false }), "foldrun · Pro · plan limit reached · 0 credits left");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 5, room: false, extraUsage: true }), "foldrun · Pro · plan used up · pay as you go · 500 credits left", "the wallet may carry on");
+  // No plan (the wallet alone) and a key with its own limits: the key's in credits too.
+  const key = { metered: true, capUsd: 20, dailyUsd: 5, spentUsd: 3.12, todayUsd: 1.1, day: "2026-12-11", creditsPerUsd: 100 };
+  assert.equal(door.usageLine({ ...key, leftUsd: 12.4 }), "foldrun · 1,240 credits left · this key 312 of 2,000 credits · today 110 of 500 credits");
+  assert.equal(door.usageLine({ ...key, capUsd: null, dailyUsd: null, leftUsd: 12.4 }), "foldrun · 1,240 credits left");
+  // A key that does not see the account: what the key spent, in credits.
+  assert.equal(door.usageLine(key), "foldrun · 312 of 2,000 credits · today 110 of 500 credits");
+  // No rate set: dollars, as before.
+  assert.equal(door.usageLine({ ...plan, creditsPerUsd: undefined, plan: "Pro", leftUsd: 124 }), "foldrun · Pro · $124.00 left");
+  assert.equal(door.usageLine({ ...plan, plan: "Pro", leftUsd: 124 }, "cloudagent"), "CloudAgent · Pro · 12,400 credits left");
 });
 
 test("usage asks have their own rate: a busy status line never uses up the key's call rate", async () => {

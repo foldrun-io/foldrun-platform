@@ -1193,7 +1193,7 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
 }
 
 /** A wallet-only account with pay as you go off (FOL-385): nothing pays. */
-const PAYG_OFF: Refusal = { status: 402, message: "foldrun's models: pay as you go is off for this account — turn it on under Billing → Plans (`foldrun billing pay-as-you-go on`), or choose a plan", code: "pay_as_you_go_off" };
+const PAYG_OFF: Refusal = { status: 402, message: "foldrun's models: pay as you go is off for this account — turn it on under Billing → Plans (`koder billing pay-as-you-go on`), or choose a plan", code: "pay_as_you_go_off" };
 
 /** A provider outside the subscriber's plan: extra usage only, which the
  *  account turns on itself; otherwise said plainly, before any spend. */
