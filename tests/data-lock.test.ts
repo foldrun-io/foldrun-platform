@@ -62,6 +62,11 @@ test("processes on the same data folder take turns: no increment is lost", async
 test("a holder that runs past the wait still runs to its end: the deadline bounds only the wait", async () => {
   await withRoot(async () => {
     const prev = process.env.FOLDRUN_DATA_LOCK_WAIT_MS;
+    // The first take in a process loads node:sqlite and makes the lock file,
+    // which on a busy machine alone outlasts a 100 ms wait (pre-push under
+    // load, 11 Dec 2026): taken once before the short wait is set, so the
+    // take under test is the holder's, not the module's first.
+    await withDataLock(() => undefined);
     process.env.FOLDRUN_DATA_LOCK_WAIT_MS = "100";
     try {
       assert.equal(await withDataLock(() => new Promise((r) => setTimeout(() => r("done"), 300))), "done");
