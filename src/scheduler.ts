@@ -927,7 +927,13 @@ const flowRevision = (f: FlowInfo) =>
  *  there and the flow is not in it; a folder that cannot be read throws, so
  *  the burst waits instead of being dropped as undeployed (Codex S3 r9). */
 function deployedFlow(tenant: string, workspace: string, name: string): FlowInfo | undefined {
-  fs.readdirSync(path.join(workspaceDir(tenant, workspace), "flows")); // ENOENT, EACCES… throw
+  try {
+    fs.readdirSync(path.join(workspaceDir(tenant, workspace), "flows"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; // the project is gone
+    throw err; // EACCES, EIO…: not an answer
+  }
+  // Any error here (a file a deploy removed mid-read) throws: the burst waits.
   return readFlow(tenant, workspace, name) ?? undefined;
 }
 
@@ -1088,12 +1094,8 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     try {
       flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
     } catch (err) {
-      // A flows folder that is gone is a removed project: dropped below. Anything else waits.
-      if (fromDisk && (err as NodeJS.ErrnoException).code === "ENOENT") flow = undefined;
-      else {
-        opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
-        continue;
-      }
+      opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+      continue;
     }
     if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
@@ -1153,6 +1155,8 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                 // compared here are the ones of the steps that will run; a
                 // classification that differs refuses the burst for good.
                 const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
+                // A deploy while the hooks ran makes their answer stale, allow or refuse alike.
+                sameRevision();
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);
@@ -1160,7 +1164,6 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               } finally {
                 burstHookMs += Date.now() - t0;
               }
-              sameRevision();
             }
           : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
