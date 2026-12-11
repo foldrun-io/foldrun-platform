@@ -184,6 +184,13 @@ export interface A2aGrant {
   flows: string[];
   principal: string;
   maxTasks: number;
+  /** In/Out S2 (FOL-787): the service account that owns this key, when a
+   *  project owns it rather than a person. Kept inside the grant so every
+   *  copy of the grant (rotation, a project rename) carries it, even in a
+   *  process from before S2. Absent on a person's A2A key. */
+  serviceAccount?: string;
+  /** Who issued it, by id, for the trail: immutable, unlike an address. */
+  issuedById?: string;
 }
 
 const toRow = (r: typeof apiKeys.$inferSelect): ApiKeyRow => ({
@@ -305,6 +312,21 @@ export async function revokeApiKeyDb(tenant: string, id: string, on?: Db): Promi
       .returning({ id: apiKeys.id });
     await announceKeys(d, got.map((x) => x.id));
     return got.length === 1;
+  });
+}
+
+/** Revoke every live key a service account owns (its `a2a` grant names it),
+ *  announced in the same transaction: a disabled or deleted account's keys end
+ *  with it. Returns the keys revoked. */
+export async function revokeServiceAccountKeysDb(tenant: string, serviceAccount: string, on?: Db): Promise<string[]> {
+  return inTx(on, async (d) => {
+    const got = await d
+      .update(apiKeys)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' = ${serviceAccount}::text`))
+      .returning({ id: apiKeys.id });
+    await announceKeys(d, got.map((x) => x.id));
+    return got.map((x) => x.id);
   });
 }
 

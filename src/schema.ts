@@ -669,6 +669,33 @@ export const secretHealth = pgTable(
   (t) => [uniqueIndex("secret_health_pk").on(t.tenant, t.key)],
 );
 
+/** Service accounts (In/Out S2, FOL-787): a project's own identity for a
+ *  partner's keys, so they do not end with the person who made them. Today a
+ *  service account owns A2A keys only (the key's `a2a` grant names it as
+ *  `serviceAccount`). A disabled account's keys are revoked with it and never
+ *  come back; a deleted one is kept as a tombstone so its keys and the audit
+ *  trail still resolve, and its name is free again. */
+export const serviceAccounts = pgTable(
+  "service_accounts",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    workspace: text("workspace").notNull(),
+    name: text("name").notNull(),
+    description: text("description"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`now()`),
+    /** The person who made it, by id (immutable) and the address they had then. */
+    createdById: text("created_by_id"),
+    createdByEmail: text("created_by_email"),
+    disabledAt: timestamp("disabled_at", { withTimezone: true }),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("service_accounts_name_idx").on(t.tenant, t.workspace, t.name).where(sql`${t.deletedAt} IS NULL`),
+    index("service_accounts_ws_idx").on(t.tenant, t.workspace),
+  ],
+);
+
 /** API keys. Only the SHA-256 of a key is stored, never the key. It was
  *  keys.json at the data root, rewritten whole on every create and revoke
  *  and read in full on every authenticated request; now a lookup by the
