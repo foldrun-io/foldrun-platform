@@ -215,7 +215,7 @@ test("In/Out S3: a debounced webhook burst whose hooks changed kind since it arr
 
 test("In/Out S3: a webhook burst runs the flow as deployed on disk, not a stale catalogue copy; a flow gone from disk is dropped", async () => {
   const v1 = "---\nname: moved\ntrigger: webhook\ndebounce: 1\n---\n1. [[a]] — the old step\n";
-  const w = workspace({ moved: v1, gone: v1.replace("moved", "gone") });
+  const w = workspace({ moved: v1, gone: v1.replace("moved", "gone"), manual: v1.replace("moved", "manual") });
   try {
     const { resetCatalogue } = await import("../src/scheduler.ts");
     const { readRun } = await import("../../foldrun-core/src/store.ts");
@@ -224,15 +224,18 @@ test("In/Out S3: a webhook burst runs the flow as deployed on disk, not a stale 
     const flows = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
     await admitTrigger("acme", "desk", parseFlow("moved.md", v1), { body: "x", tag: "webhook_payload", startHooks: [] });
     await admitTrigger("acme", "desk", parseFlow("gone.md", v1), { body: "x", tag: "webhook_payload", startHooks: [] });
+    await admitTrigger("acme", "desk", parseFlow("manual.md", v1.replace("moved", "manual")), { body: "x", tag: "webhook_payload", startHooks: [] });
     // A deploy the catalogue has not heard of: new steps for one, the other removed.
     fs.writeFileSync(path.join(flows, "moved.md"), v1.replace("the old step", "the new step"));
     fs.rmSync(path.join(flows, "gone.md"));
+    fs.writeFileSync(path.join(flows, "manual.md"), v1.replace("moved", "manual").replace("trigger: webhook", "trigger: manual"));
     await tick(new Date(Date.now() + 60_000));
     const [run] = runsOf("moved");
     assert.ok(run, "the burst ran");
     assert.match(JSON.stringify(readRun("acme", "desk", run!.id)?.steps ?? []), /the new step/);
     assert.equal(runsOf("gone").length, 0, "never the cached steps of a flow no longer deployed");
-    assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0, "the gone one is dropped, not held");
+    assert.equal(runsOf("manual").length, 0, "a flow redeployed without a webhook is not started by one");
+    assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0, "both are dropped, not held");
   } finally {
     w.done();
   }

@@ -919,6 +919,9 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
 /** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
 const BURST_HOOK_BUDGET_MS = 10_000;
 
+/** What a webhook burst's run depends on: a changed one is a different deploy. */
+const flowRevision = (f: FlowInfo) => JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null });
+
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   if (!(await holdsSchedulerLease(now.getTime()))) {
     // trigger: websocket (FOL-686): the connections go with the scheduler.
@@ -1069,7 +1072,17 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     // one whose start hooks are asked and whose steps run — never the
     // catalogue's copy, which a missed refresh can leave a deploy behind
     // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
-    const flow = listed && b.tag === "webhook_payload" ? (readFlow(b.tenant, b.workspace, b.flow) ?? undefined) : listed;
+    // Gone from disk, or no longer a webhook flow: dropped. A read that fails
+    // leaves only this burst for the next tick (Codex S3 r8).
+    const fromDisk = listed && b.tag === "webhook_payload";
+    let flow: FlowInfo | undefined;
+    try {
+      flow = fromDisk ? (readFlow(b.tenant, b.workspace, b.flow) ?? undefined) : listed;
+    } catch (err) {
+      opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+      continue;
+    }
+    if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
       recordTriggerEvent(b.tenant, b.workspace, { t: now.toISOString(), flow: b.flow, trigger: flow?.trigger ?? b.tag, outcome, detail });
     if (!flow || flow.steps.length === 0) {
@@ -1108,6 +1121,17 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         const beforeAdmit = door
           ? async () => {
               const t0 = Date.now();
+              // Admission may have waited: the revision read above must still be
+              // the deployed one, or this burst waits a tick and fires from the new.
+              if (fromDisk) {
+                let again: FlowInfo | null = null;
+                try {
+                  again = readFlow(b.tenant, b.workspace, flow.name);
+                } catch {
+                  again = null;
+                }
+                if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
+              }
               try {
                 // A webhook burst's flow was read from disk above, so the hooks
                 // compared here are the ones of the steps that will run; a
