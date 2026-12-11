@@ -81,6 +81,10 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   // The sign-up door unreadable for now (Codex r7): refused, and waited out.
   const door = await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
   assert.equal(transientReason(door), "pooler");
+  // Two accounts read and the door unreadable (Codex r8): refused for the accounts, fatal, not waited out.
+  const two = await assertInProcessTrust({ env, tenants: () => ["acme", "beta"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.match(String((two as Error).message), /^refusing to start: /);
+  assert.equal(transientReason(two), null);
   const warned: string[] = [];
   await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => false, ack: () => false }, (t) => warned.push(t));
   assert.deepEqual(warned, [IN_PROCESS_WARNING]);

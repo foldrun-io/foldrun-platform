@@ -97,6 +97,8 @@ test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck 
   assert.equal(livenessVerdict({ ...booting, databaseUpSince: 0, database: null, checkedAt: 0 }, now, limits).alive, true, "no check yet");
   // Codex r2: the pool answers but boot keeps retrying (the migration lock, the direct connection): waiting, not stuck.
   assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 3_600_000, bootWaitAt: now - 20_000 }, now, limits).alive, true, "boot retried 20 s ago");
+  // Codex r8: an old good sample with checks that stopped publishing is no evidence.
+  assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 901_000, checkedAt: now - 120_000 }, now, limits).alive, true);
   const stuck = livenessVerdict({ ...booting, databaseUpSince: now - 901_000, bootWaitAt: now - 1_000_000 }, now, limits);
   assert.deepEqual([stuck.alive, stuck.reason], [false, "boot_stuck"]);
 });

@@ -278,8 +278,12 @@ export async function assertInProcessTrust(
     const { transientReason } = await import("./boot.ts");
     // Either read (the accounts, the sign-up door) failing for now: refused
     // until it reads, but waited out rather than fatal (Codex r6, r7).
+    // Only when the unread fact is what stops a decision (Codex r8): read as
+    // the most permissive answer (no accounts, the door closed), a refusal
+    // that still stands is a real one and stays fatal.
     const unread = [facts.tenantsError, facts.openSignupError].find((e) => e !== undefined && transientReason(e));
-    if (unread !== undefined) {
+    const standsAnyway = inProcessVerdict({ ...facts, tenants: facts.tenants ?? [], openSignup: facts.openSignupError !== undefined ? false : facts.openSignup }).kind === "refuse";
+    if (unread !== undefined && !standsAnyway) {
       opsLog("warn", "isolation.in_process_facts_unreadable", { reason: transientReason(unread) });
       throw new Error(`refusing to start yet: ${v.why}`, { cause: unread });
     }

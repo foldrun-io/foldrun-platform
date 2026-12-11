@@ -158,7 +158,7 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
   if (wedged && now - s.poolWedgedSince > limits.blockedMs) return { ...v, alive: false, reason: "pool_wedged" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
-  if (!s.ready && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
+  if (!s.ready && checkedRecently && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
 }
 
