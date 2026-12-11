@@ -8,9 +8,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
-import { healthVerdict, startHealth, withDeadline, type HealthSnapshot } from "../src/worker-health.ts";
+import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthSnapshot } from "../src/worker-health.ts";
 
-const limits = { staleMs: 180_000, blockedMs: 600_000 };
+const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000 };
 const now = 10_000_000;
 const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000 };
 
@@ -57,6 +57,30 @@ test("checks that stop answering are not read as fine", async () => {
   assert.equal(await withDeadline(new Promise<boolean>(() => {}), 50), false, "a check that hangs is down");
   assert.equal(await withDeadline(Promise.reject(new Error("refused")), 50), false);
   assert.equal(await withDeadline(Promise.resolve(true), 50), true);
+});
+
+test("liveness: a database or Redis that does not answer never kills the worker (11 Dec 2026)", () => {
+  const startedAt = now - 3_600_000;
+  // RDS restarting: the database check fails, the ticks fail with it and go stale.
+  const dbDown = { ...fresh, database: false, tickAt: now - 400_000 };
+  assert.equal(healthVerdict(dbDown, now, limits).ok, false, "readiness takes it out of service");
+  const l = livenessVerdict(dbDown, now, limits, startedAt);
+  assert.equal(l.alive, true, "liveness leaves it running");
+  assert.equal(l.reason, null);
+  assert.equal(livenessVerdict({ ...fresh, redis: false, tickAt: now - 400_000 }, now, limits, startedAt).alive, true, "Redis down, the same");
+  assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits, startedAt).alive, true, "checks that hang are a store's trouble, not the process's");
+});
+
+test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck with the database up still kill", () => {
+  const startedAt = now - 3_600_000;
+  const blocked = livenessVerdict({ ...fresh, loopBeatAt: now - 601_000 }, now, limits, startedAt);
+  assert.deepEqual([blocked.alive, blocked.reason], [false, "blocked"]);
+  const stale = livenessVerdict({ ...fresh, tickAt: now - 181_000 }, now, limits, startedAt);
+  assert.deepEqual([stale.alive, stale.reason], [false, "stale"]);
+  assert.equal(livenessVerdict({ ...fresh, ready: false, tickAt: 0 }, now, limits, now - 60_000).alive, true, "a boot in progress is alive");
+  assert.equal(livenessVerdict({ ...fresh, ready: false, tickAt: 0, database: false }, now, limits, startedAt).alive, true, "a boot waiting out the database is alive however long");
+  const stuck = livenessVerdict({ ...fresh, ready: false, tickAt: 0 }, now, limits, startedAt);
+  assert.deepEqual([stuck.alive, stuck.reason], [false, "boot_stuck"]);
 });
 
 const freePort = () =>
@@ -114,5 +138,29 @@ test("the thread answers while the main thread is blocked, and says 503 once it 
     await h.close();
     if (prev === undefined) delete process.env.FOLDRUN_WORKER_BLOCKED_MS;
     else process.env.FOLDRUN_WORKER_BLOCKED_MS = prev;
+  }
+});
+
+test("the probe header picks liveness on the same port: database down is 503 for readiness, 200 for liveness", async () => {
+  const port = await freePort();
+  const h = startHealth({ port, version: "vtest", tickAge: () => 0, checks: async () => ({ database: false, redis: null }) });
+  try {
+    let first: Response | null = null;
+    for (let i = 0; i < 50 && !first; i++) {
+      first = await fetch(`http://127.0.0.1:${port}/healthz`).catch(() => null);
+      if (!first) await new Promise((r) => setTimeout(r, 100));
+    }
+    const live = () => fetch(`http://127.0.0.1:${port}/healthz`, { headers: { "x-foldrun-probe": "live" } });
+    assert.equal((await live()).status, 200, "booting with the database down: alive");
+    h.setReady();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 503, "readiness: the database does not answer");
+    const l = await live();
+    assert.equal(l.status, 200, "liveness: not a reason to restart");
+    const body = (await l.json()) as Record<string, unknown>;
+    assert.equal(body.alive, true);
+    assert.equal(body.database, false);
+  } finally {
+    await h.close();
   }
 });

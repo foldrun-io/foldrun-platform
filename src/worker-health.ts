@@ -59,12 +59,15 @@ export interface HealthLimits {
   staleMs: number;
   /** The loop held this long: stuck, not busy. */
   blockedMs: number;
+  /** A boot this long while the database answers: stuck, not waiting. */
+  bootMs: number;
 }
 
 export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits {
   return {
     staleMs: Number(env.FOLDRUN_WORKER_STALE_MS) || 3 * 60_000,
     blockedMs: Number(env.FOLDRUN_WORKER_BLOCKED_MS) || 10 * 60_000,
+    bootMs: Number(env.FOLDRUN_WORKER_BOOT_MS) || 15 * 60_000,
   };
 }
 
@@ -113,6 +116,32 @@ export function healthVerdict(s: HealthSnapshot, now: number, limits: HealthLimi
   };
 }
 
+/**
+ * What the liveness probe answers: should this process be killed and started
+ * again? Only when a restart would help — the loop held past `blockedMs`, a
+ * tick gone stale while the database and Redis both answer (the old "up and
+ * doing nothing"), or a boot that has gone on past `bootMs` while the
+ * database answers. A database or Redis that does not answer is never a
+ * reason by itself: a restart cannot bring it back, and on 11 Dec 2026 an RDS
+ * restart had every worker killed by this probe and then fail its boot on the
+ * same refusal. Readiness (healthVerdict) is the one that says "not now".
+ * `startedAt`: when this process started its health endpoint.
+ */
+export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits, startedAt: number): { alive: boolean; reason: "blocked" | "stale" | "boot_stuck" | null } & HealthVerdict {
+  const v = healthVerdict(s, now, limits);
+  const storesAnswer = s.database !== false && s.redis !== false;
+  if (v.blocked) return { ...v, alive: false, reason: "blocked" };
+  if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
+  if (!s.ready && now - startedAt > limits.bootMs && s.database !== false) return { ...v, alive: false, reason: "boot_stuck" };
+  return { ...v, alive: true, reason: null };
+}
+
+/** The request header a liveness or startup probe sends (`live`) to be
+ *  answered by livenessVerdict on /healthz. A header rather than a path: an
+ *  image from before it answers /healthz as it always did, so the manifest
+ *  and the image can change in either order. */
+export const PROBE_HEADER = "x-foldrun-probe";
+
 const toCheck = (v: boolean | null) => BigInt(v === null ? CHECK.none : v ? CHECK.ok : CHECK.down);
 export const fromCheck = (v: bigint): boolean | null => (Number(v) === CHECK.none ? null : Number(v) === CHECK.ok);
 
@@ -149,6 +178,7 @@ export function startHealth(opts: {
   checks: () => Promise<{ database: boolean | null; redis: boolean | null }>;
 }): HealthHandle {
   const slots = new BigInt64Array(new SharedArrayBuffer(SLOTS * 8));
+  const startedAt = Date.now();
   const beat = () => {
     const now = Date.now();
     Atomics.store(slots, SLOT.loopBeatAt, BigInt(now));
@@ -181,7 +211,7 @@ export function startHealth(opts: {
   let thread: Worker;
   const spawn = () => {
     thread = new Worker(new URL("./worker-health-thread.ts", import.meta.url), {
-      workerData: { slots, port: opts.port, version: opts.version, limits: healthLimits() },
+      workerData: { slots, port: opts.port, version: opts.version, limits: healthLimits(), startedAt },
     });
     thread.on("error", (err: Error) => opsError("worker.health_thread_error", err));
     thread.on("exit", (code) => {
