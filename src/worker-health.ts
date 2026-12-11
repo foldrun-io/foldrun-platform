@@ -36,8 +36,8 @@ export function withDeadline(p: Promise<boolean>, ms = CHECK_DEADLINE_MS): Promi
 }
 
 /** The shared slots, as indexes into a BigInt64Array. */
-export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedgedSince: 8 } as const;
-export const SLOTS = 9;
+export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedgedSince: 8, databaseDownSince: 9 } as const;
+export const SLOTS = 10;
 
 /** A check's answer in one slot: not configured, answered, or did not. */
 export const CHECK = { none: 0, ok: 1, down: 2 } as const;
@@ -61,6 +61,8 @@ export interface HealthSnapshot {
   /** Since when the pool's check has failed while a connection of its own
    *  answered (this process's pool stuck, not the database); 0 when not. */
   poolWedgedSince: number;
+  /** Since when the database has failed every check; 0 while it answers. */
+  databaseDownSince: number;
 }
 
 export interface HealthLimits {
@@ -72,6 +74,10 @@ export interface HealthLimits {
   bootMs: number;
   /** The database not answering this long is logged as an error (worker.database_unreachable). */
   databaseDownMs: number;
+  /** A running worker restarts once the database has been out this long: the
+   *  claims it drives cannot be renewed, and past the claim stale window a
+   *  booting worker hands them out again (stale window less five minutes). */
+  outageMs: number;
 }
 
 export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits {
@@ -80,6 +86,7 @@ export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits
     blockedMs: Number(env.FOLDRUN_WORKER_BLOCKED_MS) || 10 * 60_000,
     bootMs: Number(env.FOLDRUN_WORKER_BOOT_MS) || 15 * 60_000,
     databaseDownMs: Number(env.FOLDRUN_WORKER_DATABASE_DOWN_MS) || 2 * 60_000,
+    outageMs: Math.max(60_000, (Number(env.FOLDRUN_CLAIM_STALE_MS) || 30 * 60_000) - 5 * 60_000),
   };
 }
 
@@ -141,7 +148,7 @@ export function healthVerdict(s: HealthSnapshot, now: number, limits: HealthLimi
  * probe and then fail its boot on the same refusal. Readiness (healthVerdict)
  * is the one that says "not now".
  */
-export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits): { alive: boolean; reason: "blocked" | "stale" | "pool_wedged" | "boot_stuck" | null } & HealthVerdict {
+export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits): { alive: boolean; reason: "blocked" | "stale" | "pool_wedged" | "outage_past_claims" | "boot_stuck" | null } & HealthVerdict {
   const v = healthVerdict(s, now, limits);
   // A pool whose check fails while the database answers a connection of its
   // own is this process's trouble: counted as answering (Codex r3), and
@@ -157,6 +164,12 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   const storesAnswer = checkedRecently && (s.database !== false || wedged) && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
   if (wedged && now - s.poolWedgedSince > limits.blockedMs) return { ...v, alive: false, reason: "pool_wedged" };
+  // A booted worker rides out a database outage only while the claims it
+  // drives are safe: they cannot be renewed, and past the stale window
+  // (FOLDRUN_CLAIM_STALE_MS) a booting worker hands them out by age, and two
+  // would drive one run (Codex r9). Before that, it restarts: its claims are
+  // then a dead owner's, handed back by lease once the database answers.
+  if (s.ready && checkedRecently && s.database === false && s.databaseDownSince > 0 && now - s.databaseDownSince > limits.outageMs) return { ...v, alive: false, reason: "outage_past_claims" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
   if (!s.ready && checkedRecently && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
@@ -183,6 +196,7 @@ export function readSnapshot(slots: BigInt64Array): HealthSnapshot {
     databaseUpSince: at(SLOT.databaseUpSince),
     bootWaitAt: at(SLOT.bootWaitAt),
     poolWedgedSince: at(SLOT.poolWedgedSince),
+    databaseDownSince: at(SLOT.databaseDownSince),
   };
 }
 
@@ -221,6 +235,7 @@ export function startHealth(opts: {
     if (database === false) {
       Atomics.store(slots, SLOT.databaseUpSince, 0n);
       if (!downSince) downSince = now;
+      Atomics.store(slots, SLOT.databaseDownSince, BigInt(downSince));
       // Once it has lasted databaseDownMs, then once a minute while it lasts:
       // a line per outage left an alarm window empty (back to OK) while the
       // database was still out (Codex review).
@@ -232,6 +247,7 @@ export function startHealth(opts: {
       return;
     }
     if (Atomics.load(slots, SLOT.databaseUpSince) === 0n) Atomics.store(slots, SLOT.databaseUpSince, BigInt(now));
+    Atomics.store(slots, SLOT.databaseDownSince, 0n);
     if (saidDown) opsLog("info", "worker.database_back", { forMs: now - downSince });
     downSince = 0;
     saidDown = false;

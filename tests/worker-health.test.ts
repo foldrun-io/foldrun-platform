@@ -10,9 +10,9 @@ import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthSnapshot } from "../src/worker-health.ts";
 
-const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000 };
+const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000, outageMs: 1_500_000 };
 const now = 10_000_000;
-const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0, poolWedgedSince: 0 };
+const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0, poolWedgedSince: 0, databaseDownSince: 0 };
 
 test("the verdict: ready and fresh is ok; before boot is not", () => {
   const v = healthVerdict(fresh, now, limits);
@@ -68,6 +68,12 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   assert.equal(l.reason, null);
   assert.equal(livenessVerdict({ ...fresh, redis: false, tickAt: now - 400_000 }, now, limits).alive, true, "Redis down, the same");
   assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits).alive, true, "checks that hang are a store's trouble, not the process's");
+  // Codex r9: past the claim stale window less five minutes, a running worker restarts, so no booting worker
+  // hands its unrenewed claims out by age while it still drives them.
+  assert.equal(livenessVerdict({ ...dbDown, databaseDownSince: now - 1_400_000 }, now, limits).alive, true, "23 minutes out: ridden out");
+  const past = livenessVerdict({ ...dbDown, databaseDownSince: now - 1_501_000 }, now, limits);
+  assert.deepEqual([past.alive, past.reason], [false, "outage_past_claims"]);
+  assert.equal(livenessVerdict({ ...dbDown, ready: false, tickAt: 0, databaseDownSince: now - 3_600_000 }, now, limits).alive, true, "a booting worker drives nothing: it waits however long");
   // Codex r3: the pool's check fails but the database answers a connection of its own: this process's pool is stuck.
   const wedged = livenessVerdict({ ...dbDown, poolWedgedSince: now - 30_000 }, now, limits);
   assert.deepEqual([wedged.alive, wedged.reason], [false, "stale"], "a wedged pool with stale ticks is replaced");

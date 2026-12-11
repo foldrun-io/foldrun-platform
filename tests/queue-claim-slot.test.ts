@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claimInSlot, claimsWithLiveOwner } from "../src/queue.ts";
+import { claimInSlot } from "../src/queue.ts";
 
 test("a refused claim gives its slot back; the same worker claims once the database answers", async () => {
   let inFlight = 0;
@@ -27,19 +27,4 @@ test("the slot is taken before the claim is awaited, so two ticks cannot claim p
   let seen = -1;
   await claimInSlot(slot, async () => { seen = inFlight; return null; });
   assert.equal(seen, 1);
-});
-
-test("the stale pass keeps a claim whose driver still holds its lease, however old (Codex r9)", async () => {
-  // A worker that rode out a database outage past the stale window could not renew its claims, and still drives them.
-  const rows = [
-    { claimedBy: "pod-a:7-abc/3" }, // pod-a's lease holder is this very worker: alive
-    { claimedBy: "pod-b:9-old/1" }, // pod-b's lease is held by a newer process: the old driver is dead
-    { claimedBy: "pod-c:4-xyz/2" }, // nobody holds pod-c's lease
-    { claimedBy: null },
-    { claimedBy: "legacy-no-host" },
-  ];
-  const holders: Record<string, string | null> = { "pod-a": "pod-a:7-abc", "pod-b": "pod-b:12-new", "pod-c": null };
-  assert.deepEqual(await claimsWithLiveOwner(rows, async (h) => holders[h] ?? null), { keep: ["pod-a:7-abc/3"], unknown: false });
-  // Redis unreadable: decide nothing.
-  assert.deepEqual(await claimsWithLiveOwner(rows, async () => undefined), { keep: [], unknown: true });
 });
