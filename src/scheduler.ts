@@ -919,6 +919,9 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
 /** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
 const BURST_HOOK_BUDGET_MS = 10_000;
 
+/** How long a held burst whose delivery hooks cannot be read waits past its due time before it is refused. */
+const UNREADABLE_DOOR_WAIT_MS = 10 * 60_000;
+
 /** What a webhook burst's run depends on: a changed one is a different deploy. */
 const flowRevision = (f: FlowInfo) =>
   JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
@@ -1155,16 +1158,25 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                 // flow checks now (signature and its secret, filter:, idempotency:,
                 // delivery hooks and their code, the start/delivery split): if not,
                 // the delivery never passed this flow's door, and never will.
-                if (burst.deliveryRevision) {
-                  let now: string;
-                  try {
-                    now = doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
-                  } catch {
-                    throw startError({ allow: false, busy: true });
-                  }
-                  if (now !== burst.deliveryRevision) {
-                    throw Object.assign(new Error(`${flow.name}: the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature, filter, idempotency or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones — nothing was started`), { status: 409, code: "door_changed" });
-                  }
+                const doorChanged = (why: string) =>
+                  Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
+                // Held by a copy from before fingerprints (a rollout): what it
+                // passed cannot be confirmed, so it is not run (Codex).
+                if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
+                let now: ReturnType<typeof doorRevisionNow>;
+                try {
+                  now = doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
+                } catch {
+                  throw startError({ allow: false, busy: true });
+                }
+                if ("unreadable" in now) {
+                  // Maybe a passing fault: waited for, but not for ever (a broken
+                  // hook would hold the firing slot): refused once well past due.
+                  if (Date.now() - b.pending.firesAt < UNREADABLE_DOOR_WAIT_MS) throw startError({ allow: false, busy: true });
+                  throw doorChanged(`its delivery hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
+                }
+                if (now.revision !== burst.deliveryRevision) {
+                  throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the stream, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
                 }
               };
               sameRevision();

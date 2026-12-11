@@ -32,7 +32,7 @@ import { markerPresent, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_P
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
-import { deliveryRevision, deliverySecretsDigest, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
+import { deliveryRevision, doorSecretNames, doorSecretValues, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
 import { libraryDir } from "../../foldrun-core/src/library.ts";
 import { cacheClient } from "./cache.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -498,7 +498,14 @@ export async function admitTrigger(
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
-      deliveryRevision: opts.deliveryRevision ?? doorRevisionNow(tenant, workspace, flow, opts.tag ?? "event"),
+      // The webhook door hands the fingerprint of the checks it ran; never
+      // worked out here for it, after them (Codex). The email and stream
+      // doors have no hooks: their fingerprint is of the flow they checked.
+      ...(opts.deliveryRevision
+        ? { deliveryRevision: opts.deliveryRevision }
+        : opts.tag === "email" || opts.tag === "socket_message"
+          ? { deliveryRevision: settingsRevision(tenant, workspace, flow) }
+          : {}),
     }, opts.fence);
     if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
@@ -857,9 +864,14 @@ export interface DueBurst {
  *  against now (In/Out S3): the webhook door's full fingerprint, delivery
  *  hooks and start/delivery split included; the email and stream doors'
  *  own settings. Compared at fire with what a burst's delivery passed. */
-export function doorRevisionNow(tenant: string, workspace: string, flow: FlowInfo, tag: string): string {
+export function doorRevisionNow(tenant: string, workspace: string, flow: FlowInfo, tag: string): { revision: string } | { unreadable: string } {
   if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);
-  return deliveryRevision(flow, [], [], deliverySecretsDigest(tenant, workspace, flow));
+  return { revision: settingsRevision(tenant, workspace, flow) };
+}
+
+/** A door with no hooks of its own (email, a stream): its settings and secrets. */
+function settingsRevision(tenant: string, workspace: string, flow: FlowInfo): string {
+  return deliveryRevision(flow, [], [], doorSecretValues(tenant, workspace, doorSecretNames(flow)));
 }
 
 export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
