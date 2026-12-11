@@ -1102,10 +1102,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
         const beforeAdmit = door
           ? async () => {
-              if (burstHookMs >= BURST_HOOK_BUDGET_MS) throw Object.assign(new Error("this tick's time for start hooks is spent — tried again on the next"), { status: 503, code: "start_hooks_busy" });
               const t0 = Date.now();
               try {
-                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count });
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, mayRun: () => burstHookMs < BURST_HOOK_BUDGET_MS });
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);

@@ -33,6 +33,8 @@ export interface StartCheck {
    *  differently now (a deploy mid-request), the start is asked again later
    *  (busy) rather than run past a hook neither side ran (Codex S3 r2). */
   expectTargetStart?: string[];
+  /** Asked only when a start hook will run: false answers busy without running it (the scheduler's per-tick budget). */
+  mayRun?: () => boolean;
 }
 
 export type StartVerdict =
@@ -60,6 +62,10 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
     }
   }
   if (!hooks.length) return { allow: true };
+  if (c.mayRun && !c.mayRun()) {
+    opsLog("info", "run.start_hooks_busy", { ...where, reason: "tick_budget" });
+    return { allow: false, busy: true };
+  }
   const { task, taskTruncated } = startTask(c.task ?? "");
   let caller: StartCaller;
   try {
@@ -114,7 +120,7 @@ export function startError(v: Exclude<StartVerdict, { allow: true }>): Error & {
  *  refused whether or not its line is written. */
 export async function auditStartRefused(c: Pick<StartCheck, "tenant" | "workspace" | "door" | "target">, v: Exclude<StartVerdict, { allow: true }>): Promise<void> {
   if (v.busy) return;
-  const row = { actor: "unattributed", action: "run.start_refused", subject: `${c.workspace}/${c.target.kind}:${c.target.name}`, detail: { door: c.door, project: c.workspace, target: c.target, hook: v.hook, reason: v.reason, failed: v.failed } };
+  const row = { actor: "unattributed", action: "run.start_refused", subject: `${c.workspace}/${c.target.kind}:${c.target.name}`, detail: { door: c.door, workspace: c.workspace, project: c.workspace, target: c.target, hook: v.hook, reason: v.reason, failed: v.failed } };
   try {
     const q = orm();
     if (q) {

@@ -240,11 +240,6 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // re-run; a run already admitted coming back to the queue (a resume, a
   // hand-back) never does.
   await assertWaitingRoom(tenant, databaseEnabled() ? () => jobCountDb(tenant) : undefined);
-  // In/Out S3: the start hooks, after every refusal of foldrun's own (a
-  // suspended account, a paused project, a full waiting room, overlap) and
-  // before any money is held or record written — customer code never runs
-  // for a start that could not go, and a refusal leaves nothing to undo.
-  if (beforeAdmit) await beforeAdmit();
   // FOL-595: the member it is admitted for, on the hold (recorded only).
   const hold = await reserveAdmission(tenant, workspace, flow, payer);
   // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
@@ -254,6 +249,12 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   let run: T;
   let firstStamp: string | null = null;
   try {
+    // In/Out S3: the start hooks, after every refusal of foldrun's own (a
+    // suspended account, a paused project, a full waiting room, overlap, no
+    // funds or a spent budget — the hold just taken) and before the record
+    // is written: customer code never runs for a start that could not go,
+    // and a refusal lets the hold go below (Codex S3 r3).
+    if (beforeAdmit) await beforeAdmit();
     run = create();
     // A pot run's admission is stamped on its record only while that record
     // is still the queued one create() wrote: the stamp is read first, then
@@ -1230,11 +1231,11 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the start hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void> } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the start hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void>; /** The flow as the caller read it (and asked its start hooks about): run as is, never read again (Codex S3 r3). */ flow?: ReturnType<typeof listWorkspaceFlows>[number] } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
-  const flow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
+  const flow = opts.flow?.name === flowName ? opts.flow : listWorkspaceFlows(tenant, workspace).find((f) => f.name === flowName);
   if (!flow) throw new Error(`flow ${flowName} not found`);
   const maxGroup = Math.max(...flow.steps.map((s) => s.group));
   if (fromStep < 1 || fromStep > maxGroup) {
@@ -1440,7 +1441,11 @@ export async function rerunFrom(
     test: source.test === true,
     ...(source.customer ? { customer: source.customer } : {}),
   };
-  const beforeAdmit = opts.beforeCreate ? () => opts.beforeCreate!(rerunStart) : undefined;
+  // Asked once the new run's steps are built (inside admit): the task is the first step that will run, as
+  // built — never an edit or an instance that the rebuild skipped (Codex S3 r3).
+  const beforeAdmit = opts.beforeCreate
+    ? () => opts.beforeCreate!({ ...rerunStart, task: steps.find((st) => st.status === "pending")?.instruction ?? rerunStart.task })
+    : undefined;
   const now = new Date().toISOString();
   const steps: RunRecord["steps"] = [];
   // sandbox: own jobs sit at the end of the record, whatever step asked for

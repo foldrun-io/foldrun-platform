@@ -159,7 +159,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       if (start.inputs?.length) throw new AdmissionRefused("inputs and from can't be combined: the inputs go to the first step, which from skips", 400, "bad-from");
     }
     if (from > 1) {
-      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}), ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}) });
+      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}), ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}), flow });
     }
     return enqueueFlowRun(tenant, workspace, start.steps ?? flow.steps, flow.name, flow.model, start.tags ?? [], start.startedBy ?? null, {
       test: start.test,
