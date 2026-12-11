@@ -318,12 +318,15 @@ export async function revokeApiKeyDb(tenant: string, id: string, on?: Db): Promi
 /** Revoke every live key a service account owns (its `a2a` grant names it),
  *  announced in the same transaction: a disabled or deleted account's keys end
  *  with it. Returns the keys revoked. */
-export async function revokeServiceAccountKeysDb(tenant: string, serviceAccount: string, on?: Db): Promise<string[]> {
-  return inTx(on, async (d) => {
+export async function revokeServiceAccountKeysDb(tenant: string, serviceAccount: string | string[], on?: Db): Promise<string[]> {
+  const ids = Array.isArray(serviceAccount) ? serviceAccount : [serviceAccount];
+  // Its own transaction (a savepoint inside the caller's): the revocations and
+  // their announcement commit together even when handed the pool (Codex).
+  return (on ?? ormRequired()).transaction(async (d) => {
     const got = await d
       .update(apiKeys)
       .set({ revokedAt: new Date() })
-      .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' = ${serviceAccount}::text`))
+      .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' = ANY(${sql.raw("ARRAY[")}${sql.join(ids.map((i) => sql`${i}`), sql`, `)}${sql.raw("]::text[]")})`))
       .returning({ id: apiKeys.id });
     await announceKeys(d, got.map((x) => x.id));
     return got.map((x) => x.id);

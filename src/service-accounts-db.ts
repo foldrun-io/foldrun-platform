@@ -39,6 +39,9 @@ const toRow = (r: typeof serviceAccounts.$inferSelect): ServiceAccountRow => ({
 /** Always a transaction: inside the caller's, a savepoint; given the pool
  *  handle or nothing, a transaction of its own — never statements that commit
  *  one by one, so a tombstone never lands without its keys' revocation (Codex). */
+/** A transaction, never the pool: a row lock taken on the pool ends with its statement (Codex). */
+export type DbTx = Parameters<Parameters<ReturnType<typeof ormRequired>["transaction"]>[0]>[0];
+
 function inTx<T>(on: Db | undefined, fn: (d: Db) => Promise<T>): Promise<T> {
   return (on ?? ormRequired()).transaction((t) => fn(t as unknown as Db));
 }
@@ -65,7 +68,7 @@ export async function getServiceAccountDb(tenant: string, id: string, on?: Db): 
  *  key is minted or rotated under, so a disable or delete (which updates this
  *  row) cannot land between the check and the key's write. Null when it is
  *  gone, disabled or not of this tenant. */
-export async function lockActiveServiceAccountDb(tenant: string, id: string, on: Db): Promise<ServiceAccountRow | null> {
+export async function lockActiveServiceAccountDb(tenant: string, id: string, on: DbTx): Promise<ServiceAccountRow | null> {
   const got = await on.execute(sql`SELECT id FROM service_accounts WHERE tenant = ${tenant} AND id = ${id} AND disabled_at IS NULL AND deleted_at IS NULL FOR UPDATE`);
   if (got.rows.length === 0) return null;
   return getServiceAccountDb(tenant, id, on);
@@ -169,7 +172,8 @@ export async function retargetServiceAccountsDb(tenant: string, from: string, to
       .set({ deletedAt: new Date(), disabledAt: sql`coalesce(${serviceAccounts.disabledAt}, now())` })
       .where(and(eq(serviceAccounts.tenant, tenant), eq(serviceAccounts.workspace, from), isNull(serviceAccounts.deletedAt)))
       .returning({ id: serviceAccounts.id });
-    for (const g of gone) await revokeServiceAccountKeysDb(tenant, g.id, d);
+    // One update for all of them, not one per account (Codex).
+    if (gone.length) await revokeServiceAccountKeysDb(tenant, gone.map((g) => g.id), d);
     return gone.map((x) => x.id);
   });
 }
