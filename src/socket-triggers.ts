@@ -660,7 +660,7 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   for (const [name, list] of Object.entries(sites)) {
     if (!list.some((site) => siteCovers(site, host))) return { refuse: `${name} is bound to ${list.join(", ")}, not to ${host} — the vault's sites are where a secret may go` };
   }
-  const subjects: [string, string | null, string[] | null][] = [];
+  const subjects: [string, string | null, string[]][] = [];
   for (const [name, v] of Object.entries(stored)) {
     if (!isTokenExchangeValue(v)) continue;
     let subject: unknown;
@@ -671,20 +671,28 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
     }
     // The subject, and where it may be sent: a narrowed binding refuses the
     // exchange, so it is another stream (Codex).
-    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? getSecret(tenant, subject, workspace)?.value ?? null, secretSites(tenant, [subject], workspace)[subject] ?? null]);
+    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? getSecret(tenant, subject, workspace)?.value ?? null, [...(secretSites(tenant, [subject], workspace)[subject] ?? [])].sort()]);
   }
   // A changed stored value (a rotation) is a changed fingerprint: the
   // connection is replaced. Live tokens refresh under it without one.
   // (Without a token exchange, the form it always had: no held connection is replaced by this change.)
   const byName = (a: readonly unknown[], b: readonly unknown[]) => (String(a[0]) < String(b[0]) ? -1 : String(a[0]) > String(b[0]) ? 1 : 0);
   subjects.sort(byName);
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify(subjects.length ? [Object.entries(stored).sort(), subjects] : Object.entries(stored).sort())).digest("hex");
+  // Where each may go, in one order (any site that matches allows it).
+  const bound = Object.entries(sites).map(([n, list]) => [n, [...list].sort()] as const).sort(byName);
+  // A changed binding is a changed connection too: a held message carries
+  // who it was opened as, so the connection is opened again (Codex).
+  // (Without a token exchange or a binding, the form it always had.)
+  const fingerprint = crypto
+    .createHash("sha256")
+    .update(JSON.stringify(subjects.length || bound.length ? [Object.entries(stored).sort(), subjects, bound] : Object.entries(stored).sort()))
+    .digest("hex");
   // Who the stream is opened as, for a held message (In/Out S3): each
   // credential by identity (a provider's refresh-token rotation is the same
   // one), each exchange's subject and its binding, the sites each may go to.
   const delivery = crypto
     .createHash("sha256")
-    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v, where]) => [k, v === null ? null : credentialIdentity(v), where]), Object.entries(sites).sort(byName)]))
+    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v, where]) => [k, v === null ? null : credentialIdentity(v), where]), bound]))
     .digest("hex");
   return { stored, fingerprint, delivery };
 }

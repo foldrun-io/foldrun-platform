@@ -73,6 +73,18 @@ if (!url) {
     const newer = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 70_000, body: "B", tag: "webhook_payload" }))!;
     assert.equal(newer.pending.startHooks, undefined, "an event that named none carries none");
     assert.equal(newer.pending.deliveryRevision, undefined);
+    const s = tenant();
+    const t1 = Date.now();
+    // Held under a 10-minute debounce, then a deploy shortened it to one: the
+    // newer event has the earlier deadline, and still is the one that stands.
+    await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 600_000, arrivedAt: t1, body: "old", tag: "webhook_payload", deliveryRevision: "rev-old" });
+    const later = (await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 1_000 + 60_000, arrivedAt: t1 + 1_000, body: "new", tag: "webhook_payload", deliveryRevision: "rev-new" }))!;
+    assert.equal(later.pending.body, "new", "by arrival, not by deadline");
+    assert.equal(later.pending.deliveryRevision, "rev-new");
+    assert.equal(Number(later.pending.firesAt), t1 + 600_000, "fires at the later deadline");
+    const late = (await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 900_000, arrivedAt: t1 + 500, body: "stale", tag: "webhook_payload", deliveryRevision: "rev-old" }))!;
+    assert.equal(late.pending.body, "new", "an event that arrived earlier, written late, is counted only");
+    assert.equal(late.pending.count, 3);
   });
 
   test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {

@@ -126,6 +126,9 @@ export interface Pending {
   /** deliveryRevision() of the newest event's door checks: at fire, a flow
    *  whose own differs drops the burst (its delivery never passed them). */
   deliveryRevision?: string | null;
+  /** When the newest event arrived (ms): body, tag and revision follow it,
+   *  not the deadline, which a shortened debounce: can move earlier (Codex). */
+  arrivedAt?: number;
   /** How many events collapsed into this one. */
   count: number;
   /** This burst's own id, given when its first event is folded in: the run
@@ -433,7 +436,7 @@ export async function mergeBurst(
   tenant: string,
   workspace: string,
   flow: string,
-  next: { firesAt: number; body: string; tag: string; startHooks?: string[]; deliveryRevision?: string },
+  next: { firesAt: number; body: string; tag: string; startHooks?: string[]; deliveryRevision?: string; arrivedAt?: number },
   /** Asked just before the write, after every await: false writes nothing
    *  and answers null (a held connection's holder that let go, FOL-729). */
   fence?: () => boolean,
@@ -445,10 +448,14 @@ export async function mergeBurst(
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
-    // The newest event wins, by its deadline, not by when its write landed (FOL-729).
-    const newer = !live || next.firesAt >= live.firesAt;
+    // The newest event wins, by when it arrived (else, for a burst from
+    // before arrivedAt, its deadline), not by when its write landed (FOL-729).
+    // The burst fires at the later deadline.
+    const newer = !live || (next.arrivedAt !== undefined && live.arrivedAt !== undefined ? next.arrivedAt >= live.arrivedAt : next.firesAt >= live.firesAt);
+    const newest = newer ? next.arrivedAt : live.arrivedAt;
     const pending: Pending = {
-      firesAt: newer ? next.firesAt : live.firesAt,
+      firesAt: live ? Math.max(next.firesAt, live.firesAt) : next.firesAt,
+      ...(newest !== undefined ? { arrivedAt: newest } : {}),
       body: newer ? next.body : live.body,
       tag: newer ? next.tag : live.tag,
       ...((newer ? next.startHooks : live.startHooks) ? { startHooks: newer ? next.startHooks : live.startHooks } : {}),
@@ -465,20 +472,25 @@ export async function mergeBurst(
   const id = newBurstId();
   const hooksJson = next.startHooks ? JSON.stringify(next.startHooks) : null;
   const revision = next.deliveryRevision ?? null;
+  const arrived = next.arrivedAt ?? null;
   const orm = ormRequired();
   if (fence && !fence()) return null;
   const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
-      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
+      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'arrivedAt', ${arrived}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
       pending = CASE
-          -- A late write of an older event (an earlier deadline) is counted,
-          -- but the newer event's deadline, body and tag stand (FOL-729).
-          WHEN (flow_state.pending->>'count')::int > 0 AND (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint
-            THEN jsonb_strip_nulls(jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks', 'deliveryRevision', flow_state.pending->'deliveryRevision'))
-          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text))
+          -- A late write of an older event (it arrived earlier; for a burst
+          -- from before arrivedAt, an earlier deadline) is counted, but the
+          -- newer event's body, tag and revision stand (FOL-729). The burst
+          -- fires at the later deadline either way.
+          WHEN (flow_state.pending->>'count')::int > 0 AND (CASE
+              WHEN flow_state.pending ? 'arrivedAt' AND ${arrived}::bigint IS NOT NULL THEN (flow_state.pending->>'arrivedAt')::bigint > ${arrived}::bigint
+              ELSE (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint END)
+            THEN jsonb_strip_nulls(jsonb_build_object('firesAt', GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint), 'arrivedAt', flow_state.pending->'arrivedAt', 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks', 'deliveryRevision', flow_state.pending->'deliveryRevision'))
+          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', CASE WHEN (flow_state.pending->>'count')::int > 0 THEN GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint) ELSE ${next.firesAt}::bigint END, 'arrivedAt', ${arrived}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text))
         END
         || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),

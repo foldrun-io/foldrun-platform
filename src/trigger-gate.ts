@@ -516,6 +516,7 @@ export async function admitTrigger(
     }
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
+      arrivedAt: now,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),

@@ -1067,4 +1067,8 @@ test("In/Out S3: a stream message's door fingerprint is the connection it came i
   const bound = await socketRevisionNow(tenant, "desk", flow);
   setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com"]);
   assert.notEqual(await socketRevisionNow(tenant, "desk", flow), bound, "where a credential may go is part of it");
+  setSecretSites(tenant, "FEED_TOKEN", ["a.example.com", "stream.example.com"]);
+  const two = await socketRevisionNow(tenant, "desk", flow);
+  setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com", "a.example.com"]);
+  assert.equal(await socketRevisionNow(tenant, "desk", flow), two, "the same sites in another order: the same binding");
 });
