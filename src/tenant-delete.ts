@@ -22,7 +22,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
-import { auditLog, ledger, queue, sessions } from "./schema.ts";
+import { auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
@@ -183,6 +183,11 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // Audited BEFORE anything is destroyed, so the record of who did this
     // survives even if a later step fails halfway.
     await q.insert(auditLog).values({ tenant, actor: opts.by, action: "tenant.deleted", subject: tenant, detail: {} });
+    // Then, before its rows: an install that moved to Postgres keeps service-accounts.json (an import pending)
+    // or its archives. Their rows for this account go under the data lock the importer holds across read,
+    // insert and archive, so an import cannot bring them back; only when there is such a file, so a
+    // database-only install never needs the file lock (Codex r6, r7).
+    if (serviceAccountFiles().length) await withDataLock(() => scrubImportedServiceAccounts(tenant));
 
 
     // The account's queue, its sessions and its people go together or not at
@@ -205,6 +210,10 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
 
       // Its API keys too: the funnel finds a key by its hash and never asks
       // whether the account is still there (FOL-490).
+      // Its service accounts (In/Out S2) hold their makers' addresses and partners' descriptions: they go,
+      // tombstones included — before the keys, the order a disable takes its locks in (account row, then
+      // keys), so the two never deadlock (Codex). Their keys are revoked just below.
+      await t.delete(serviceAccounts).where(eq(serviceAccounts.tenant, tenant));
       report.keysRevoked = await revokeTenantKeysDb(tenant, t);
 
       // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
@@ -354,6 +363,18 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   return report;
 }
 
+const serviceAccountFiles = () => (fs.existsSync(dataRoot()) ? fs.readdirSync(dataRoot()).filter((n) => /^service-accounts\.json(\.imported-.*)?$/.test(n)) : []);
+
+/** service-accounts.json (an import not done yet) and its .imported-<date> archives, without this account's
+ *  rows (they name makers and partners): a later import must not bring them back (Codex r5). */
+export function scrubImportedServiceAccounts(tenant: string): void {
+  for (const name of serviceAccountFiles()) {
+    const rows = readRoot<Array<{ tenant: string }>>(name, []);
+    const kept = rows.filter((s) => s.tenant !== tenant);
+    if (kept.length !== rows.length) writeRoot(name, kept);
+  }
+}
+
 /** The install's people files, read whole and written back only when they changed. Absent is empty. */
 function readRoot<T>(name: string, empty: T): T {
   const file = path.join(dataRoot(), name);
@@ -377,6 +398,9 @@ export function sweepPeopleFiles(tenant: string): { keysRevoked: number; peopleR
   const keys = readRoot<Array<{ tenant: string; revokedAt?: string | null }>>("keys.json", []);
   const keptKeys = keys.filter((k) => k.tenant !== tenant);
   if (keptKeys.length !== keys.length) writeRoot("keys.json", keptKeys);
+  // Its service accounts (In/Out S2), tombstones included: they name their makers and partners.
+  // The file and any .imported-<date> archives of an install that once ran on Postgres (Codex r8).
+  scrubImportedServiceAccounts(tenant);
 
   const tokens = readRoot<Record<string, { tenant?: string }>>(".mcp-oauth-tokens.json", {});
   let oauthRemoved = 0;

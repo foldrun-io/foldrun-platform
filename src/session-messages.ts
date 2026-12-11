@@ -344,7 +344,7 @@ export async function claimedRunOf(tenant: string, token: string): Promise<strin
  * wait, and none passes its folder check after; `during` (the folder's own
  * change) failing rolls the messages back. Without a database, only during.
  */
-async function underProjectLock(tenant: string, workspace: string, sql: (c: PoolClient) => Promise<unknown>, during?: () => Promise<void>): Promise<void> {
+async function underProjectLock(tenant: string, workspace: string | string[], sql: (c: PoolClient) => Promise<unknown>, during?: () => Promise<void>): Promise<void> {
   if (!db()) {
     await during?.();
     return;
@@ -352,7 +352,8 @@ async function underProjectLock(tenant: string, workspace: string, sql: (c: Pool
   await withClient(async (c) => {
     await c.query("BEGIN");
     try {
-      await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [projectLock(tenant, workspace)]);
+      // Several names in sorted order, as every holder of more than one takes them (lockNamesInTx): no inversion (Codex r7).
+      for (const w of [...new Set([workspace].flat())].sort()) await c.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [projectLock(tenant, w)]);
       await sql(c);
       await during?.();
       await c.query("COMMIT");
@@ -368,9 +369,10 @@ async function underProjectLock(tenant: string, workspace: string, sql: (c: Pool
  * same step as the folder (`during`) — one fails, neither moved.
  */
 export async function renameWorkspaceSessionMessages(tenant: string, from: string, to: string, during?: () => Promise<void>): Promise<void> {
+  // Both names, held to the end: no service account is made under the new one while the folder may still go back (Codex r6).
   await underProjectLock(
     tenant,
-    from,
+    [from, to],
     async (c) => {
       await c.query(`UPDATE session_messages SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       // Its sessions' owners, their grants and the cloud turns admitted as theirs move with it (FOL-466): a project
@@ -378,6 +380,17 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
       await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // Its service accounts (In/Out S2) move in the same step as the folder, under the lock their making takes:
+      // a project made again under the old name never gets one of them, and a failed move rolls them back.
+      await c.query(`UPDATE service_accounts SET workspace=$3 WHERE tenant=$1 AND workspace=$2 AND deleted_at IS NULL`, [tenant, from, to]);
+      // And their keys' grants in the same step, announced, so a partner's call never sees the account and its
+      // key in two projects, even if the rename's later sweeps never run (Codex r8).
+      const moved = await c.query<{ id: string }>(
+        `UPDATE api_keys SET a2a = jsonb_set(a2a, '{workspace}', to_jsonb($3::text)) WHERE tenant=$1 AND a2a->>'workspace'=$2 AND a2a->>'serviceAccount' IS NOT NULL RETURNING id`,
+        [tenant, from, to],
+      );
+      const { API_KEY_CHANNEL } = await import("./api-keys-db.ts");
+      for (const k of moved.rows) await c.query(`SELECT pg_notify($1, $2)`, [API_KEY_CHANNEL, k.id]);
       // The shared agent's revision and history move with the project (FOL-550), and so does the snapshot that
       // holds its code: snapshot rows are per project, the blob per account, so the row moves (kept as long as it was).
       await c.query(

@@ -184,6 +184,13 @@ export interface A2aGrant {
   flows: string[];
   principal: string;
   maxTasks: number;
+  /** In/Out S2 (FOL-787): the service account that owns this key, when a
+   *  project owns it rather than a person. Kept inside the grant so every
+   *  copy of the grant (rotation, a project rename) carries it, even in a
+   *  process from before S2. Absent on a person's A2A key. */
+  serviceAccount?: string;
+  /** Who issued it, by id, for the trail: immutable, unlike an address. */
+  issuedById?: string;
 }
 
 const toRow = (r: typeof apiKeys.$inferSelect): ApiKeyRow => ({
@@ -308,6 +315,30 @@ export async function revokeApiKeyDb(tenant: string, id: string, on?: Db): Promi
   });
 }
 
+/** Revoke every live key a service account owns (its `a2a` grant names it),
+ *  announced in the same transaction: a disabled or deleted account's keys end
+ *  with it. Returns the keys revoked. */
+export async function revokeServiceAccountKeysDb(tenant: string, serviceAccount: string | string[], on?: Db): Promise<string[]> {
+  const ids = Array.isArray(serviceAccount) ? serviceAccount : [serviceAccount];
+  // Its own transaction (a savepoint inside the caller's): the revocations and
+  // their announcement commit together even when handed the pool (Codex).
+  return (on ?? ormRequired()).transaction(async (d) => {
+    const revoked: string[] = [];
+    // In batches, one transaction: a bind parameter per account, and Postgres takes 65,535 (Codex r5).
+    for (let i = 0; i < ids.length; i += 1000) {
+      const batch = ids.slice(i, i + 1000);
+      const got = await d
+        .update(apiKeys)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' IN (${sql.join(batch.map((x) => sql`${x}`), sql`, `)})`))
+        .returning({ id: apiKeys.id });
+      revoked.push(...got.map((x) => x.id));
+    }
+    await announceKeys(d, revoked);
+    return revoked;
+  });
+}
+
 /** Revoke every key of an account that is not revoked yet (FOL-490: deleting
  *  an account left its keys working). The rows stay, as for a deleted key. The
  *  revocations are announced in the caller's transaction. Returns how many. */
@@ -386,7 +417,9 @@ export async function renameKeyOwnerDb(tenant: string, from: string, to: string,
     const got = await d
       .update(apiKeys)
       .set({ createdBy: to })
-      .where(and(eq(apiKeys.tenant, tenant), sql`lower(${apiKeys.createdBy}) = ${from.toLowerCase()}`))
+      // A service key keeps its issuer's address as it was when issued: it is the project's, not theirs, and a
+      // later holder of that address is not its issuer (Codex r5).
+      .where(and(eq(apiKeys.tenant, tenant), sql`lower(${apiKeys.createdBy}) = ${from.toLowerCase()}`, sql`(${apiKeys.a2a}->>'serviceAccount') IS NULL`))
       .returning({ id: apiKeys.id });
     await announceKeys(d, got.map((x) => x.id));
     return got.length;
