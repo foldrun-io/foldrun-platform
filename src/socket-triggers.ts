@@ -163,10 +163,21 @@ export interface StreamCursor {
    *  credentials' identity): a stream opened as someone else starts afresh,
    *  its event ids may be another account's (In/Out S3). */
   who?: string;
-  /** The account whose events keep the stream's older keys (the first one
-   *  seen, or the one from before identities): any other account's event
-   *  keys are scoped to it, so A → B → A finds A's own runs again (Codex). */
-  owner?: string;
+  /** By stream: the account whose events keep that stream's older keys
+   *  (the first one seen there, or the one from before identities); any
+   *  other account's event keys are scoped to it, so A → B → A finds A's own
+   *  runs again. Kept across a move to another stream and back: run claims
+   *  outlive the cursor (Codex). */
+  owners?: Record<string, string>;
+}
+
+/** How many streams' key owners a cursor keeps. */
+const OWNERS_KEPT = 16;
+
+function ownersOf(v: unknown): Record<string, string> | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const out = Object.entries(v as Record<string, unknown>).filter(([, x]) => typeof x === "string") as [string, string][];
+  return out.length ? Object.fromEntries(out.slice(-OWNERS_KEPT)) : null;
 }
 
 async function readCursor(tenant: string, workspace: string, flow: string): Promise<StreamCursor | null> {
@@ -181,9 +192,9 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
-    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown; owner?: unknown } | null;
+    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown; owners?: unknown } | null;
     if (o === null) return null; // removed on purpose (written null), or none yet
-    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}), ...(typeof o.owner === "string" ? { owner: o.owner } : {}) };
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}), ...(ownersOf(o.owners) ? { owners: ownersOf(o.owners)! } : {}) };
     throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
     // No cursor yet (no folder) is a first connection; a store that did not
@@ -672,12 +683,16 @@ export class SseParser {
  *  values and one fingerprint of them, a token exchange's subject included,
  *  so another account's subject is another stream (Codex). A secret not set
  *  or not bound to the stream's host refuses. */
-function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string; delivery: string; who: string; subjectValues: Record<string, string> } | { refuse: string } {
+function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string; delivery: string; who: string; subjectValues: Record<string, { value: string; sites: string[] }> } | { refuse: string } {
   const stored: Record<string, string> = {};
+  // Where each value is stored: a grant from before consent ids is told
+  // apart by its record (credentialIdentity).
+  const scopeOf: Record<string, string> = {};
   for (const name of spec.secrets) {
     const s = getSecret(tenant, name, workspace);
     if (!s) return { refuse: `${name} is not set — \`foldrun secrets set ${name}\`` };
     stored[name] = s.value;
+    scopeOf[name] = s.scope;
   }
   const sites = secretSites(tenant, spec.secrets, workspace);
   for (const [name, list] of Object.entries(sites)) {
@@ -686,7 +701,7 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   const subjects: [string, string | null, string[]][] = [];
   // Each vault-only subject as read for the fingerprint: the exchange is
   // made with this same value, never a second read (Codex).
-  const subjectValues: Record<string, string> = {};
+  const subjectValues: Record<string, { value: string; sites: string[] }> = {};
   for (const [name, v] of Object.entries(stored)) {
     if (!isTokenExchangeValue(v)) continue;
     let subject: unknown;
@@ -697,11 +712,22 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
     }
     // The subject, and where it may be sent: a narrowed binding refuses the
     // exchange, so it is another stream (Codex).
-    if (typeof subject === "string" && !(subject in stored)) {
-      const sv = getSecret(tenant, subject, workspace)?.value;
-      if (sv !== undefined) subjectValues[subject] = sv;
+    if (typeof subject === "string") {
+      // Every subject, declared beside it or not, with its record's bindings
+      // from this one read: the exchange takes these alone (Codex).
+      let value = stored[subject];
+      if (value === undefined) {
+        const sv = getSecret(tenant, subject, workspace);
+        // Missing at this read: refused here, never filled in by a later read
+        // the fingerprint did not see (Codex).
+        if (!sv) return { refuse: `${name}: its subject ${subject} is not set — \`foldrun secrets set ${subject}\`` };
+        value = sv.value;
+        scopeOf[subject] = sv.scope;
+      }
+      const where = [...(secretSites(tenant, [subject], workspace)[subject] ?? [])].sort();
+      subjectValues[subject] = { value, sites: where };
+      subjects.push([`${name}>${subject}`, value, where]);
     }
-    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? subjectValues[subject] ?? null, [...(secretSites(tenant, [subject], workspace)[subject] ?? [])].sort()]);
   }
   // A changed stored value (a rotation) is a changed fingerprint: the
   // connection is replaced. Live tokens refresh under it without one.
@@ -728,7 +754,7 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   const who = crypto
     .createHmac("sha256", installKey())
     .update("foldrun socket account v1\0")
-    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v]) => [k, v === null ? null : credentialIdentity(v)])]))
+    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v, scopeOf[n])]).sort(byName), subjects.map(([k, v]) => [k, v === null ? null : credentialIdentity(v, scopeOf[k.slice(k.indexOf(">") + 1)])])]))
     .digest("hex");
   const delivery = crypto
     .createHmac("sha256", installKey())
@@ -753,10 +779,9 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
   const { stored, fingerprint, delivery, who, subjectValues } = inputs;
   let live: Record<string, string>;
   try {
-    // The subjects ride along as declared beside their exchange (that is
-    // where the exchange looks first), and are not values of the stream.
-    live = await materializeSecrets({ ...subjectValues, ...stored }, { tenant, workspace });
-    for (const n of Object.keys(subjectValues)) delete live[n];
+    // The subjects as read above: looked up by their exchange only, never
+    // read again nor made live on their own (Codex).
+    live = await materializeSecrets(stored, { tenant, workspace, subjects: subjectValues });
   } catch (err) {
     // A token refresh's own error text can carry what it was sent: only its
     // class goes on the page and in the log.
@@ -1012,8 +1037,16 @@ class Held {
   /** Event keys scoped to who opened the stream: any account but the one
    *  that keeps the older keys (Codex). */
   private readonly scoped: boolean;
-  /** The account whose events keep the stream's older keys (cursor `owner`). */
+  /** The account whose events keep the stream's older keys (cursor `owners`). */
   private readonly keysOwner: string;
+  /** Every other stream's key owner, as the cursor held them: written back with this one's. */
+  private readonly otherOwners: Record<string, string>;
+
+  private ownersToWrite(): Record<string, string> {
+    const sid = streamOf(this.spec);
+    const rest = Object.entries(this.otherOwners).filter(([k]) => k !== sid).slice(-(OWNERS_KEPT - 1));
+    return { ...Object.fromEntries(rest), [sid]: this.keysOwner };
+  }
   private draining: Promise<void> | null = null;
   /** Slices cut and not yet taken by the ledger, oldest first; one write at a time. */
   private slices: Slice[] = [];
@@ -1025,8 +1058,9 @@ class Held {
   leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", keysOwner = "", who = "") {
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", keysOwner = "", who = "", otherOwners: Record<string, string> = {}) {
     this.keysOwner = keysOwner;
+    this.otherOwners = otherOwners;
     this.scoped = keysOwner !== who;
     this.openWho = who;
     this.tenant = tenant;
@@ -1178,7 +1212,9 @@ class Held {
 
   private async openSse(attempt: AbortController): Promise<Opened> {
     const url = addressOf(this.spec, this.values);
-    const headers: Record<string, string> = Object.fromEntries(Object.entries(this.spec.headers).map(([k, v]) => [k, fill(v, this.values)]));
+    // Names without case before the defaults go in: a configured Accept is
+    // replaced as accept is, never sent beside it (Codex).
+    const headers: Record<string, string> = Object.fromEntries(Object.entries(this.spec.headers).map(([k, v]) => [k.toLowerCase(), fill(v, this.values)]));
     headers.accept = "text/event-stream";
     headers["cache-control"] = "no-cache";
     if (resumable(this.lastEventId) && this.lastEventId !== "") headers["last-event-id"] = this.lastEventId;
@@ -1381,7 +1417,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, ...(this.openWho ? { who: this.openWho } : {}), owner: this.keysOwner });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, ...(this.openWho ? { who: this.openWho } : {}), owners: this.ownersToWrite() });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1777,8 +1813,10 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     }
     // An event stream resumes where the last holder stopped, if it is the same stream.
     let cursor: string | undefined;
-    // Which account keeps the stream's older event keys: the first one seen.
+    // Which account keeps this stream's older event keys: the one recorded
+    // for it, else the first one seen.
     let owner = secrets.who;
+    let owners: Record<string, string> = {};
     if (spec.protocol === "sse") {
       let c: Awaited<ReturnType<typeof deps.readCursor>>;
       try {
@@ -1792,14 +1830,13 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // A cursor from before identities (no `who`) is still resumed: not
       // resuming would replay every credentialed stream's history into runs
       // at the upgrade, a certain harm against an unlikely one. The older
-      // event keys stay with the account that had them (the cursor's owner;
-      // before owners, its writer; before identities, this one); any other
-      // account's are scoped to it (Codex). A stream with no cursor yet may
-      // have made runs under the older keys: this account keeps them.
-      if (c && sameStream(c, spec)) {
-        if (c.who === undefined || c.who === secrets.who) cursor = c.id;
-        owner = c.owner ?? c.who ?? secrets.who;
-      }
+      // event keys stay with the account that had them on that stream (from
+      // before identities, this one); any other account's are scoped to it
+      // (Codex). A stream with no cursor yet may have made runs under the
+      // older keys: this account keeps them.
+      if (c?.owners) owners = c.owners;
+      owner = owners[streamOf(spec)] ?? secrets.who;
+      if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.who)) cursor = c.id;
     }
     if (moved()) {
       await deps.releaseLease(LEASE_PREFIX + k);
@@ -1823,7 +1860,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       install();
     }
     refused.delete(k);
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, owner, secrets.who);
+    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, owner, secrets.who, owners);
     h.leaseUntil = until;
     held.set(k, h);
     ensureRenewal();
