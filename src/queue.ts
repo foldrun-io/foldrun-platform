@@ -2411,6 +2411,25 @@ export function assertIsolationSafe(): void {
   );
 }
 
+/**
+ * Take a slot, then claim; give the slot back when nothing was claimed or
+ * the claim threw. A claim that threw (the database or its pooler refusing,
+ * 11 Dec 2026) kept its slot for good, so a worker that rode out an outage
+ * came back with every slot taken and never claimed again.
+ */
+export async function claimInSlot<T>(slot: { take(): void; give(): void }, claim: () => Promise<T | null>): Promise<T | null> {
+  slot.take();
+  let got: T | null;
+  try {
+    got = await claim();
+  } catch (err) {
+    slot.give();
+    throw err;
+  }
+  if (!got) slot.give();
+  return got;
+}
+
 /** When this process last finished a queue tick. A worker whose event
  *  loop is blocked — a stalled NFS read inside a sync fs call, on
  *  2026-09-25 — keeps its lease and its health endpoint's "ok" while
@@ -2460,12 +2479,14 @@ export function startWorker() {
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this
       // because its claim was synchronous.
-      inFlight += 1;
-      const claim = await claimNext();
-      if (!claim) {
-        inFlight -= 1;
-        return;
-      }
+      const claim = await claimInSlot(
+        {
+          take: () => void (inFlight += 1),
+          give: () => void (inFlight -= 1),
+        },
+        claimNext,
+      );
+      if (!claim) return;
 
       driving.set(claim.job.runId, { job: claim.job, token: claim.token });
       void (async () => {

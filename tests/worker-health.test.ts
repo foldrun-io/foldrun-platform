@@ -12,7 +12,7 @@ import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthS
 
 const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000 };
 const now = 10_000_000;
-const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000 };
+const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0 };
 
 test("the verdict: ready and fresh is ok; before boot is not", () => {
   const v = healthVerdict(fresh, now, limits);
@@ -81,7 +81,9 @@ test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck 
   // Codex r1: an hour spent waiting for the database, then the database back a minute ago: boot is recovering, not stuck.
   assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 60_000 }, now, limits).alive, true, "the wait does not count against the boot");
   assert.equal(livenessVerdict({ ...booting, databaseUpSince: 0, database: null, checkedAt: 0 }, now, limits).alive, true, "no check yet");
-  const stuck = livenessVerdict({ ...booting, databaseUpSince: now - 901_000 }, now, limits);
+  // Codex r2: the pool answers but boot keeps retrying (the migration lock, the direct connection): waiting, not stuck.
+  assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 3_600_000, bootWaitAt: now - 20_000 }, now, limits).alive, true, "boot retried 20 s ago");
+  const stuck = livenessVerdict({ ...booting, databaseUpSince: now - 901_000, bootWaitAt: now - 1_000_000 }, now, limits);
   assert.deepEqual([stuck.alive, stuck.reason], [false, "boot_stuck"]);
 });
 

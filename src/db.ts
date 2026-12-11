@@ -848,12 +848,18 @@ export async function migrate(): Promise<string[]> {
   return applied;
 }
 
-/** True when the database answers. Used by healthz, never to gate a request. */
-export async function databaseReady(): Promise<boolean> {
+/** True when the database answers. Used by healthz, never to gate a request.
+ *  Within `ms` once it has a connection (pg's query_timeout): a pooler that
+ *  takes the connection and never answers fails the query, and pg-pool drops
+ *  that connection, so checks every ten seconds cannot pile up checked-out
+ *  clients (Codex review, 11 Dec 2026). */
+export async function databaseReady(ms = 5_000): Promise<boolean> {
   const p = db();
   if (!p) return false;
   try {
-    await p.query("SELECT 1");
+    // query_timeout is pg's per-query read deadline; its types leave it out of QueryConfig.
+    const probe: import("pg").QueryConfig & { query_timeout: number } = { text: "SELECT 1", query_timeout: ms };
+    await p.query(probe);
     return true;
   } catch {
     return false;

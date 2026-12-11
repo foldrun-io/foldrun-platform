@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { transientDatabaseError, transientReason, retryWhileTransient, bootComplete, markBooted } from "../src/boot.ts";
+import { transientDatabaseError, transientReason, retryWhileTransient, bootComplete, markBooted, databaseWaitAt } from "../src/boot.ts";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 
 const pgError = (code: string, message = "boom") => Object.assign(new Error(message), { code });
@@ -72,6 +72,7 @@ test("the worker's boot waits out a drizzle-wrapped pooler refusal instead of ex
   );
   assert.equal(got, "loops started");
   assert.equal(calls, 3);
+  assert.ok(Date.now() - databaseWaitAt() < 5_000, "the wait is recorded, for liveness's stuck-boot clock");
 });
 
 test("a failure that is not about reaching the database stays fatal", () => {

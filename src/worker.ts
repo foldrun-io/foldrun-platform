@@ -16,7 +16,7 @@
 // First: the log boundary (FOL-121), before anything that might print.
 import "./ops-boot.ts";
 import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.ts";
-import { boot } from "./boot.ts";
+import { boot, databaseWaitAt } from "./boot.ts";
 import { databaseEnabled, databaseReady } from "./db.ts";
 import { cacheEnabled, cacheReady } from "./cache.ts";
 import { workerTickAge } from "./queue.ts";
@@ -34,6 +34,7 @@ function serveHealth() {
     port: PORT,
     version: process.env.FOLDRUN_VERSION ?? null,
     tickAge: () => workerTickAge(),
+    bootWaitAt: databaseWaitAt,
     checks: async () => {
       const [database, redis] = await Promise.all([
         databaseEnabled() ? withDeadline(databaseReady()) : Promise.resolve(null),

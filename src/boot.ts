@@ -438,6 +438,17 @@ export function startLoopsWhenDatabaseAnswers(pause: (attempt: number) => number
   });
 }
 
+let lastDatabaseWait = 0;
+
+/** When boot last failed on, or finished a pause for, a transient database
+ *  error (0: never). The worker's liveness counts a stuck boot from the later
+ *  of this and the database answering its health check, so a boot that keeps
+ *  retrying (a migration lock another copy holds, the direct connection not
+ *  open yet) is waiting, not stuck. */
+export function databaseWaitAt(): number {
+  return lastDatabaseWait;
+}
+
 /** Run `attempt` until it stops failing with a transient database error. Any
  *  other error is thrown at once. `reset` runs before each new try. */
 export async function retryWhileTransient<T>(attempt: () => Promise<T>, pause: (attempt: number) => number, reset: () => void = () => {}): Promise<T> {
@@ -447,11 +458,13 @@ export async function retryWhileTransient<T>(attempt: () => Promise<T>, pause: (
     } catch (err) {
       const reason = transientReason(err);
       if (!reason) throw err;
+      lastDatabaseWait = Date.now();
       reset();
       const ms = pause(n);
       // Every attempt says why, so a copy that stays not ready has a trail (FOL-742).
       opsLog("warn", "boot.database_unavailable", { attempt: n, ms, reason });
       await new Promise((r) => setTimeout(r, ms));
+      lastDatabaseWait = Date.now();
     }
   }
 }

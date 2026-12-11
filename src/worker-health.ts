@@ -36,8 +36,8 @@ export function withDeadline(p: Promise<boolean>, ms = CHECK_DEADLINE_MS): Promi
 }
 
 /** The shared slots, as indexes into a BigInt64Array. */
-export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6 } as const;
-export const SLOTS = 7;
+export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7 } as const;
+export const SLOTS = 8;
 
 /** A check's answer in one slot: not configured, answered, or did not. */
 export const CHECK = { none: 0, ok: 1, down: 2 } as const;
@@ -55,6 +55,9 @@ export interface HealthSnapshot {
   /** Since when the database has answered every check (or is not
    *  configured); 0 while it does not answer, and before the first check. */
   databaseUpSince: number;
+  /** When boot last waited on a transient database error (boot.ts
+   *  databaseWaitAt); 0 if it never did. */
+  bootWaitAt: number;
 }
 
 export interface HealthLimits {
@@ -127,8 +130,9 @@ export function healthVerdict(s: HealthSnapshot, now: number, limits: HealthLimi
  * again? Only when a restart would help — the loop held past `blockedMs`, a
  * tick gone stale while the database and Redis both answer (the old "up and
  * doing nothing"), or still not booted `bootMs` after the database last
- * came back (counted from then, not from the start, so the time boot spent
- * waiting the database out never counts against it). A database or Redis
+ * came back and boot last waited on it (counted from the later of the two,
+ * not from the start, so time spent waiting the database out — the pool, the
+ * direct connection, the migration lock — never counts against it). A database or Redis
  * that does not answer is never a reason by itself: a restart cannot bring it
  * back, and on 11 Dec 2026 an RDS restart had every worker killed by this
  * probe and then fail its boot on the same refusal. Readiness (healthVerdict)
@@ -139,7 +143,7 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   const storesAnswer = s.database !== false && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
-  if (!s.ready && s.databaseUpSince > 0 && now - s.databaseUpSince > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
+  if (!s.ready && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
 }
 
@@ -162,6 +166,7 @@ export function readSnapshot(slots: BigInt64Array): HealthSnapshot {
     redis: fromCheck(Atomics.load(slots, SLOT.redis)),
     checkedAt: at(SLOT.checkedAt),
     databaseUpSince: at(SLOT.databaseUpSince),
+    bootWaitAt: at(SLOT.bootWaitAt),
   };
 }
 
@@ -184,6 +189,8 @@ export function startHealth(opts: {
   version: string | null;
   tickAge: () => number;
   checks: () => Promise<{ database: boolean | null; redis: boolean | null }>;
+  /** When boot last waited on the database (boot.ts databaseWaitAt). */
+  bootWaitAt?: () => number;
 }): HealthHandle {
   const slots = new BigInt64Array(new SharedArrayBuffer(SLOTS * 8));
   const limits = healthLimits();
@@ -213,6 +220,7 @@ export function startHealth(opts: {
     Atomics.store(slots, SLOT.loopBeatAt, BigInt(now));
     const age = opts.tickAge();
     Atomics.store(slots, SLOT.tickAt, BigInt(age > 0 ? now - age : 0));
+    Atomics.store(slots, SLOT.bootWaitAt, BigInt(opts.bootWaitAt?.() ?? 0));
   };
   beat();
   let checking = false;
