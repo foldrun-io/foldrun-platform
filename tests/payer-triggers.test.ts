@@ -145,3 +145,27 @@ test("a burst held before the upgrade for a flow that now dedupes and debounces 
     w.done();
   }
 });
+
+test("In/Out S3: a debounced webhook burst asks the flow's start hooks when it fires — refused, nothing made and the burst let go", async () => {
+  const body = "---\nname: gated\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n";
+  const w = workspace({ gated: body, open: "---\nname: open\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n" });
+  try {
+    const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    // Allowed only from the webhook door, unattributed, with the collapsed count, and no "forbidden" in the task.
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "webhook" && s.caller.kind === "unattributed" && s.collapsed >= 1 && !s.task.includes("forbidden") ? { allow: true } : { refuse: "not this burst" }`);
+    (await import("../src/scheduler.ts")).resetCatalogue();
+    await admitTrigger("acme", "desk", parseFlow("gated.md", body), { body: "forbidden", tag: "webhook_payload" });
+    await admitTrigger("acme", "desk", parseFlow("open.md", body.replace("gated", "open")), { body: "fine", tag: "webhook_payload" });
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("gated").length, 0, "the refused burst made nothing");
+    assert.equal(runsOf("open").length, 1, "the allowed burst made its run");
+    assert.deepEqual(await dueDebounced(Date.now() + 120_000), [], "the refused burst is let go, not tried again");
+    const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
+    const said = readTriggerEvents("acme", "desk").filter((e) => e.flow === "gated");
+    assert.ok(said.some((e) => /start hook gate: not this burst/.test(e.detail ?? "")), JSON.stringify(said));
+  } finally {
+    w.done();
+  }
+});

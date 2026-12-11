@@ -29,6 +29,7 @@
 // sale, nothing is opened, and the flow's page says so. Open time is put on
 // the ledger in slices (billing().socketSession), the runs as any run.
 
+import { startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -436,7 +437,15 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // read and the run written under one lock, so no other start races it;
     // and the holder's ownership is asked under that lock, just before the
     // run is written, so a holder that let go while it waited starts nothing.
-    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, ...(id && gate.request ? { id, request: gate.request } : {}) });
+    // In/Out S3: the start hooks, under admission's lock once this is a new
+    // run (a keyed copy already made is answered by startDelivery first).
+    // A refusal is final for the message (403); busy (503) is tried again
+    // where the stream can replay it.
+    const beforeCreate = async () => {
+      const v = await startVerdict({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name }, targetHooks: flow.hooks, caller: { kind: "unattributed" }, task: msg.text });
+      if (!v.allow) throw startError(v);
+    };
+    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && gate.request ? { id, request: gate.request } : {}) });
     if (gate.request) {
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it

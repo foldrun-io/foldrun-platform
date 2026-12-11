@@ -1280,6 +1280,20 @@ function withoutCompaction(c: RunContext): RunContext {
  * Fan-out instances in the reset range are dropped and their template step
  * restored, so the fan-out re-expands against the fresh result.
  */
+/** What a re-run's start check is told (rerunFrom's beforeCreate). */
+export interface RerunStart {
+  target: { kind: "flow" | "agent"; name: string };
+  /** The flow's `hooks:` as the flow reads now (undefined for an agent's run, or a flow deleted since). */
+  flowHooks?: unknown;
+  rerunOf: string;
+  /** The step (1-based, in the trace) it starts from. */
+  from: number;
+  /** The edited instruction for that step, when one was given. */
+  instruction: string | null;
+  test: boolean;
+  customer?: string;
+}
+
 export async function rerunFrom(
   tenant: string,
   workspace: string,
@@ -1295,6 +1309,10 @@ export async function rerunFrom(
     payer?: string | null;
     /** Plan limits slice 1b: when the request that re-runs it was let in. */
     authorizedAt?: number;
+    /** In/Out S3: asked once the re-run is resolved and every native check
+     *  passed, before anything is written — the door's start hooks. Throws
+     *  to refuse; nothing is made. */
+    beforeCreate?: (start: RerunStart) => Promise<void>;
   } = {},
 ): Promise<RunRecord> {
   const edited = typeof opts.instruction === "string" && opts.instruction.trim() ? opts.instruction.trim().slice(0, 20_000) : null;
@@ -1358,6 +1376,19 @@ export async function rerunFrom(
   // recorded step, because guessing at alignment would rewrite the wrong
   // step's orders. Carried steps keep their history either way — they ran.
   const currentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
+  if (opts.beforeCreate) {
+    const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
+    await opts.beforeCreate({
+      target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
+      // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
+      flowHooks: adhoc ? undefined : currentFlow?.hooks,
+      rerunOf: source.id,
+      from: idx + 1,
+      instruction: edited,
+      test: source.test === true,
+      ...(source.customer ? { customer: source.customer } : {}),
+    });
+  }
   const freshStep = (runIdx: number) => {
     if (!currentFlow) return null;
     const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);

@@ -83,6 +83,11 @@ export interface FlowStart {
   id?: string;
   /** FOL-686: the delivery's request id (run-requests.ts), with `id`. */
   request?: string;
+  /** In/Out S3: the door's start hooks, asked once admission knows this is a
+   *  NEW run (an A2A task already served by a run is answered with that run
+   *  first, under the same lock) and before the run is written. Throws to
+   *  refuse; nothing is made. */
+  beforeCreate?: () => Promise<void>;
 }
 
 const LIVE = new Set<RunRecord["status"]>(["running", "queued", "awaiting-approval"]);
@@ -140,6 +145,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       const existing = runOfA2aTask(tenant, workspace, start.a2a.task);
       if (existing) return existing;
     }
+    if (start.beforeCreate) await start.beforeCreate();
     if (flow.overlap === "skip") {
       // A second start while one is live is almost always a double click
       // or a retried command, and two copies bill twice and write the same

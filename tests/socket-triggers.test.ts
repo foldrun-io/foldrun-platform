@@ -977,3 +977,22 @@ test("a stored cursor this platform did not write is not a first connection (Cod
   fs.writeFileSync(path.join(dir, `${String(2).padStart(16, "0")}.json`), "null");
   assert.equal(await readSocketCursorForTest(tenant, "desk", "feed"), null, "removed on purpose");
 });
+
+// ---- In/Out S3: a held stream's message asks the flow's start hooks
+
+test("a held stream's message asks the start hooks (door: stream): refused, nothing made and it is dropped", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const ws = path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "stream" && s.caller.kind === "unattributed" && !s.task.includes("forbidden") ? { allow: true } : { refuse: "no" }`);
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
+  assert.deepEqual(flow.hooks, ["gate"]);
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "forbidden" }, "c"), "dropped");
+  assert.equal(listRunSummaries(tenant, "desk").length, 0);
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "fine" }, "c"), "started");
+  assert.equal(listRunSummaries(tenant, "desk").length, 1);
+});
