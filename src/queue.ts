@@ -2431,6 +2431,20 @@ export async function claimInSlot<T>(slot: { take(): void; give(): void }, claim
   return got;
 }
 
+/** When each claim this process drives was last renewed (or taken). */
+const claimRenewedAt = new Map<string, number>();
+
+/** How long ago the least recently renewed claim this process drives was
+ *  last renewed; 0 when it drives none. A database out of reach stops the
+ *  renewals, and past FOLDRUN_CLAIM_STALE_MS a booting worker hands such a
+ *  claim out by age, so liveness restarts this worker before that (Codex
+ *  review, 11 Dec 2026: the claims' own clock, not the health check's). */
+export function oldestClaimRenewalAge(now = Date.now()): number {
+  let oldest = Infinity;
+  for (const at of claimRenewedAt.values()) oldest = Math.min(oldest, at);
+  return oldest === Infinity ? 0 : Math.max(0, now - oldest);
+}
+
 /** When this process last finished a queue tick. A worker whose event
  *  loop is blocked — a stalled NFS read inside a sync fs call, on
  *  2026-09-25 — keeps its lease and its health endpoint's "ok" while
@@ -2518,8 +2532,10 @@ export function startWorker() {
         // The same beat renews the run's egress leases: a step's
         // credentials stay reachable for exactly as long as it is driven,
         // however long that is — the platform sets no clock on user work.
+        claimRenewedAt.set(claim.job.runId, Date.now());
         const heartbeat = setInterval(() => {
-          void claim.touch().catch(() => {});
+          // Only a renewal that landed counts (liveness reads the oldest).
+          void claim.touch().then(() => void claimRenewedAt.set(claim.job.runId, Date.now())).catch(() => {});
           void renewEgressLeases(claim.job.runId).catch(() => {});
         }, CLAIM_RENEW_MS);
         heartbeat.unref?.();
@@ -2717,6 +2733,7 @@ export function startWorker() {
           opsError("worker.run_threw", err, { runId: claim.job.runId });
         } finally {
           driving.delete(claim.job.runId);
+          claimRenewedAt.delete(claim.job.runId);
           clearInterval(heartbeat);
           // A detached run was handed back already; releasing it here would
           // delete the job the next driver is about to claim (release is by

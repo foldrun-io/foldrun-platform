@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claimInSlot } from "../src/queue.ts";
+import { claimInSlot, oldestClaimRenewalAge } from "../src/queue.ts";
 
 test("a refused claim gives its slot back; the same worker claims once the database answers", async () => {
   let inFlight = 0;
@@ -27,4 +27,8 @@ test("the slot is taken before the claim is awaited, so two ticks cannot claim p
   let seen = -1;
   await claimInSlot(slot, async () => { seen = inFlight; return null; });
   assert.equal(seen, 1);
+});
+
+test("a worker driving no claim reports no claim age", () => {
+  assert.equal(oldestClaimRenewalAge(), 0);
 });
