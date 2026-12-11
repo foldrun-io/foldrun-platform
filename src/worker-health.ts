@@ -36,7 +36,7 @@ export function withDeadline(p: Promise<boolean>, ms = CHECK_DEADLINE_MS): Promi
 }
 
 /** The shared slots, as indexes into a BigInt64Array. */
-export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedged: 8 } as const;
+export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedgedSince: 8 } as const;
 export const SLOTS = 9;
 
 /** A check's answer in one slot: not configured, answered, or did not. */
@@ -58,9 +58,9 @@ export interface HealthSnapshot {
   /** When boot last waited on a transient database error (boot.ts
    *  databaseWaitAt); 0 if it never did. */
   bootWaitAt: number;
-  /** The pool's check failed while a connection of its own answered: this
-   *  process's pool is stuck, not the database. */
-  poolWedged: boolean;
+  /** Since when the pool's check has failed while a connection of its own
+   *  answered (this process's pool stuck, not the database); 0 when not. */
+  poolWedgedSince: number;
 }
 
 export interface HealthLimits {
@@ -141,12 +141,17 @@ export function healthVerdict(s: HealthSnapshot, now: number, limits: HealthLimi
  * probe and then fail its boot on the same refusal. Readiness (healthVerdict)
  * is the one that says "not now".
  */
-export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits): { alive: boolean; reason: "blocked" | "stale" | "boot_stuck" | null } & HealthVerdict {
+export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits): { alive: boolean; reason: "blocked" | "stale" | "pool_wedged" | "boot_stuck" | null } & HealthVerdict {
   const v = healthVerdict(s, now, limits);
   // A pool whose check fails while the database answers a connection of its
-  // own is this process's trouble: counted as answering (Codex r3).
-  const storesAnswer = (s.database !== false || s.poolWedged) && s.redis !== false;
+  // own is this process's trouble: counted as answering (Codex r3), and
+  // replaced once it has lasted `staleMs` even while ticks finish (with every
+  // run slot stuck on the pool, a tick claims nothing and still finishes,
+  // Codex r4).
+  const wedged = s.poolWedgedSince > 0;
+  const storesAnswer = (s.database !== false || wedged) && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
+  if (wedged && now - s.poolWedgedSince > limits.staleMs) return { ...v, alive: false, reason: "pool_wedged" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
   if (!s.ready && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
@@ -172,7 +177,7 @@ export function readSnapshot(slots: BigInt64Array): HealthSnapshot {
     checkedAt: at(SLOT.checkedAt),
     databaseUpSince: at(SLOT.databaseUpSince),
     bootWaitAt: at(SLOT.bootWaitAt),
-    poolWedged: at(SLOT.poolWedged) === 1,
+    poolWedgedSince: at(SLOT.poolWedgedSince),
   };
 }
 
@@ -206,12 +211,17 @@ export function startHealth(opts: {
   // noticed here — its own readiness no longer asks the database.
   let downSince = 0;
   let saidDown = false;
+  let saidDownAt = 0;
   const track = (database: boolean | null, now: number) => {
     if (database === false) {
       Atomics.store(slots, SLOT.databaseUpSince, 0n);
       if (!downSince) downSince = now;
-      if (!saidDown && now - downSince >= limits.databaseDownMs) {
+      // Once it has lasted databaseDownMs, then once a minute while it lasts:
+      // a line per outage left an alarm window empty (back to OK) while the
+      // database was still out (Codex review).
+      if (now - downSince >= limits.databaseDownMs && now - saidDownAt >= 60_000) {
         saidDown = true;
+        saidDownAt = now;
         opsLog("error", "worker.database_unreachable", { forMs: now - downSince, effect: "not ready; runs wait in the queue" });
       }
       return;
@@ -220,6 +230,7 @@ export function startHealth(opts: {
     if (saidDown) opsLog("info", "worker.database_back", { forMs: now - downSince });
     downSince = 0;
     saidDown = false;
+    saidDownAt = 0;
   };
   const beat = () => {
     const now = Date.now();
@@ -235,7 +246,8 @@ export function startHealth(opts: {
     checking = true;
     try {
       const { database, redis, poolWedged } = await opts.checks();
-      Atomics.store(slots, SLOT.poolWedged, poolWedged ? 1n : 0n);
+      if (!poolWedged) Atomics.store(slots, SLOT.poolWedgedSince, 0n);
+      else if (Atomics.load(slots, SLOT.poolWedgedSince) === 0n) Atomics.store(slots, SLOT.poolWedgedSince, BigInt(Date.now()));
       Atomics.store(slots, SLOT.database, toCheck(database));
       Atomics.store(slots, SLOT.redis, toCheck(redis));
       Atomics.store(slots, SLOT.checkedAt, BigInt(Date.now()));

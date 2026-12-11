@@ -2313,13 +2313,14 @@ export async function holdsWorkerLease(now = Date.now()): Promise<boolean> {
  * file queue there is one worker, whose own drivingRuns set says what it
  * holds; its pending files are read the same way.
  */
-export async function liveClaimedRuns(): Promise<Set<string>> {
+// A read that failed is thrown, never an empty set: a reconcile closes every
+// run not in this set, so "the database did not answer" read as "nothing is
+// live" would fail runs other workers are driving (Codex review, 11 Dec 2026:
+// boot retries while the database is out and the scheduler ticks through an
+// outage now that liveness leaves the worker running).
+export async function liveClaimedRunsOrThrow(): Promise<Set<string>> {
   if (!databaseEnabled()) return new Set();
-  try {
-    return await queuedRunIdsDb();
-  } catch {
-    return new Set();
-  }
+  return queuedRunIdsDb();
 }
 
 /** Hand the lease back on a clean shutdown, so the next worker starts driving

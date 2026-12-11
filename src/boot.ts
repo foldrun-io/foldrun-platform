@@ -41,7 +41,7 @@ import { importOperatorFiles } from "./admin.ts";
 import { syncAllGalleryCopies } from "./gallery.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { assertInProcessTrust } from "./in-process-trust.ts";
-import { liveClaimedRuns, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
+import { liveClaimedRunsOrThrow, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
 import { startScheduler } from "./scheduler.ts";
 import { startAssistantWorker } from "./assistant/jobs.ts";
 import { startEgressRotationRecovery } from "./egress-proxy.ts";
@@ -738,8 +738,13 @@ async function startLoopsOnce(): Promise<void> {
   // Loud, not fatal: on 20 Oct 2026 one account's unreadable agent file threw
   // out of here and the worker never came up for anyone. A run left
   // `running` is closed on the next boot, or by the person who stops it.
+  // The live claims first, outside the try: a database that cannot be read
+  // is thrown to startLoopsWhenDatabaseAnswers, which waits it out and tries
+  // again. Never reconciled against an empty set read off a failed query: that
+  // closes runs another worker is driving.
+  const live = await liveClaimedRunsOrThrow();
   try {
-    for (const closed of reconcileAllRuns(Date.now(), await liveClaimedRuns(), afterReconciled)) {
+    for (const closed of reconcileAllRuns(Date.now(), live, afterReconciled)) {
       opsLog("info", "reconcile.closed_abandoned_run", { tenant: closed.tenant, workspace: closed.workspace, runId: closed.runId, count: closed.interrupted.length });
     }
   } catch (err) {
