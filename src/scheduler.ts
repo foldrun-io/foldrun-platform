@@ -70,7 +70,7 @@ import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
@@ -1089,7 +1089,10 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
     // Gone from disk, or no longer a webhook flow: dropped. A read that fails
     // leaves only this burst for the next tick (Codex S3 r8).
-    const fromDisk = listed && b.tag === "webhook_payload";
+    // Every door's burst (webhook, email, stream) is fired from disk: its
+    // delivery's door checks are compared with the flow's as deployed (below).
+    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket" } as Record<string, string>)[b.tag];
+    const fromDisk = Boolean(listed && doorTrigger);
     let flow: FlowInfo | undefined;
     try {
       flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
@@ -1097,7 +1100,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
       continue;
     }
-    if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
+    if (fromDisk && flow && flow.trigger !== doorTrigger) flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
       recordTriggerEvent(b.tenant, b.workspace, { t: now.toISOString(), flow: b.flow, trigger: flow?.trigger ?? b.tag, outcome, detail });
     if (!flow || flow.steps.length === 0) {
@@ -1148,6 +1151,21 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                   again = undefined;
                 }
                 if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
+                // What the burst's delivery passed at its door must be what this
+                // flow checks now (signature and its secret, filter:, idempotency:,
+                // delivery hooks and their code, the start/delivery split): if not,
+                // the delivery never passed this flow's door, and never will.
+                if (burst.deliveryRevision) {
+                  let now: string;
+                  try {
+                    now = doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
+                  } catch {
+                    throw startError({ allow: false, busy: true });
+                  }
+                  if (now !== burst.deliveryRevision) {
+                    throw Object.assign(new Error(`${flow.name}: the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature, filter, idempotency or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones — nothing was started`), { status: 409, code: "door_changed" });
+                  }
+                }
               };
               sameRevision();
               try {

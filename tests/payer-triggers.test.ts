@@ -240,3 +240,31 @@ test("In/Out S3: a webhook burst runs the flow as deployed on disk, not a stale 
     w.done();
   }
 });
+
+test("In/Out S3: a held burst whose delivery never passed the deployed flow's door checks is dropped, with the reason; an unchanged one runs", async () => {
+  const hook = "---\nname: NAME\ntrigger: TRIG\ndebounce: 1\n---\n1. [[a]] — go\n";
+  const v = (name: string, trig: string, extra = "") => hook.replace("NAME", name).replace("TRIG", trig).replace("debounce: 1\n", `debounce: 1\n${extra}`);
+  const w = workspace({ same: v("same", "webhook"), filtered: v("filtered", "webhook"), mail: v("mail", "email") });
+  try {
+    const { resetCatalogue } = await import("../src/scheduler.ts");
+    const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
+    resetCatalogue();
+    await tick(new Date());
+    const flows = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
+    await admitTrigger("acme", "desk", parseFlow("same.md", v("same", "webhook")), { body: "x", tag: "webhook_payload" });
+    await admitTrigger("acme", "desk", parseFlow("filtered.md", v("filtered", "webhook")), { body: "x", tag: "webhook_payload" });
+    await admitTrigger("acme", "desk", parseFlow("mail.md", v("mail", "email")), { body: "x", tag: "email", fields: { from: "a@b.c" } });
+    // A deploy while they were held: a filter on two of them, which these deliveries never met.
+    fs.writeFileSync(path.join(flows, "filtered.md"), v("filtered", "webhook", "filter: {action: [opened]}\n"));
+    fs.writeFileSync(path.join(flows, "mail.md"), v("mail", "email", "filter: {from: [boss@x.y]}\n"));
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("same").length, 1, "nothing changed: it runs");
+    assert.equal(runsOf("filtered").length, 0);
+    assert.equal(runsOf("mail").length, 0);
+    assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0, "dropped, not held");
+    const said = JSON.stringify(readTriggerEvents("acme", "desk"));
+    assert.match(said, /door checks changed since this delivery arrived/);
+  } finally {
+    w.done();
+  }
+});

@@ -32,6 +32,8 @@ import { markerPresent, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_P
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
+import { deliveryRevision, deliverySecretsDigest, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
+import { libraryDir } from "../../foldrun-core/src/library.ts";
 import { cacheClient } from "./cache.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled } from "./db.ts";
@@ -322,7 +324,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[] } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; unset, worked out here from `flow`. */ deliveryRevision?: string } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -496,6 +498,7 @@ export async function admitTrigger(
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
+      deliveryRevision: opts.deliveryRevision ?? doorRevisionNow(tenant, workspace, flow, opts.tag ?? "event"),
     }, opts.fence);
     if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
@@ -850,6 +853,15 @@ export interface DueBurst {
  * stopped part way), then those whose quiet window has passed. Read only:
  * the scheduler starts each with fireBurst().
  */
+/** What a delivery to `flow` through the door named by `tag` is checked
+ *  against now (In/Out S3): the webhook door's full fingerprint, delivery
+ *  hooks and start/delivery split included; the email and stream doors'
+ *  own settings. Compared at fire with what a burst's delivery passed. */
+export function doorRevisionNow(tenant: string, workspace: string, flow: FlowInfo, tag: string): string {
+  if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);
+  return deliveryRevision(flow, [], [], deliverySecretsDigest(tenant, workspace, flow));
+}
+
 export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
   const out: DueBurst[] = [];
   for (const { tenant, workspace, flow, pending: p } of await heldBursts()) {
@@ -874,7 +886,7 @@ export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
  */
 export async function fireBurst(
   b: DueBurst,
-  create: (id: string, request: string, burst: { body: string; tag: string; count: number; startHooks?: string[] | null }) => Promise<RunRecord>,
+  create: (id: string, request: string, burst: { body: string; tag: string; count: number; startHooks?: string[] | null; deliveryRevision?: string | null }) => Promise<RunRecord>,
   now = Date.now(),
 ): Promise<"made" | "replayed" | "gone" | "pending" | "skipped"> {
   const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending, now);
@@ -888,7 +900,7 @@ export async function fireBurst(
       b.workspace,
       request,
       { flow: b.flow, contextId: null, test: false, customer: null },
-      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count, ...(taken.startHooks ? { startHooks: taken.startHooks } : {}) }),
+      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count, ...(taken.startHooks ? { startHooks: taken.startHooks } : {}), ...(taken.deliveryRevision ? { deliveryRevision: taken.deliveryRevision } : {}) }),
       // Still the burst being started, read again under its lock: a stalled
       // tick never starts one another tick has let go meanwhile (Codex r14).
       async () => ((await getCursor(b.tenant, b.workspace, b.flow)).pending?.firing?.id === taken.id ? null : { gone: "" }),

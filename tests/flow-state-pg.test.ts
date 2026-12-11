@@ -64,12 +64,15 @@ if (!url) {
   test("In/Out S3: a burst keeps the newest event's start-hook classification on Postgres, and none when it had none", async () => {
     const t = tenant();
     const t0 = Date.now();
-    const a = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A", tag: "webhook_payload", startHooks: ["gate"] }))!;
+    const a = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A", tag: "webhook_payload", startHooks: ["gate"], deliveryRevision: "rev-new" }))!;
     assert.deepEqual(a.pending.startHooks, ["gate"]);
-    const older = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 50_000, body: "old", tag: "webhook_payload", startHooks: [] }))!;
+    assert.equal(a.pending.deliveryRevision, "rev-new");
+    const older = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 50_000, body: "old", tag: "webhook_payload", startHooks: [], deliveryRevision: "rev-old" }))!;
     assert.deepEqual(older.pending.startHooks, ["gate"], "an older event folded in late keeps the newer one's");
+    assert.equal(older.pending.deliveryRevision, "rev-new", "and its door fingerprint");
     const newer = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 70_000, body: "B", tag: "webhook_payload" }))!;
     assert.equal(newer.pending.startHooks, undefined, "an event that named none carries none");
+    assert.equal(newer.pending.deliveryRevision, undefined);
   });
 
   test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {
