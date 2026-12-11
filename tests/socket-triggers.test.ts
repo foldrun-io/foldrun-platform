@@ -996,3 +996,26 @@ test("a held stream's message asks the start hooks (door: stream): refused, noth
   assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "fine" }, "c"), "started");
   assert.equal(listRunSummaries(tenant, "desk").length, 1);
 });
+
+test("an unkeyed stream message whose start hooks are busy is tried again in place, never rewound, then starts", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const { DOOR_LIMITS } = await import("../../foldrun-core/src/door.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const ws = path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
+  const was = DOOR_LIMITS.perKey;
+  (DOOR_LIMITS as { perKey: number }).perKey = 0; // every start hook busy for this account
+  const freed = setTimeout(() => { (DOOR_LIMITS as { perKey: number }).perKey = was; }, 700);
+  try {
+    assert.equal(await deliverSocketMessage(tenant, "desk", { ...flow, sse: true } as never, { text: "tick", sse: true } as never, "c"), "started");
+    assert.equal(listRunSummaries(tenant, "desk").length, 1, "made once the engine had room");
+  } finally {
+    clearTimeout(freed);
+    (DOOR_LIMITS as { perKey: number }).perKey = was;
+  }
+});

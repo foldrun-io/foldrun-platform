@@ -457,7 +457,22 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id), key);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
-    } else await start();
+    } else {
+      // An unkeyed message whose start hooks were busy: nothing was made, and
+      // a reconnect could replay earlier unkeyed messages (Codex S3 r4), so it
+      // is tried again here, with backoff, while this holder keeps the
+      // connection — then dropped like any other start that could not go.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await start();
+          break;
+        } catch (err) {
+          const busy = (err as { code?: unknown } | null)?.code === "start_hooks_busy";
+          if (!busy || attempt >= BUSY_RETRIES || !stillHeld()) throw err;
+          await new Promise((r) => setTimeout(r, Math.min(BUSY_BACKOFF_MS * 2 ** attempt, 4_000)));
+        }
+      }
+    }
   } catch (err) {
     if (err instanceof TriggerRefused) return "dropped"; // throttled at the start: written down, nothing made
     await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
@@ -478,6 +493,10 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
   }
   return "started";
 }
+
+/** In/Out S3: how often, and from how long a wait, an unkeyed message whose start hooks were busy is tried again. */
+const BUSY_RETRIES = 4;
+const BUSY_BACKOFF_MS = Number(process.env.FOLDRUN_SOCKET_BUSY_BACKOFF_MS) || 500;
 
 /** What filter: sees of an SSE event: {event, id, data}, data read as JSON
  *  when it is JSON. */

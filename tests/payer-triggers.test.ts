@@ -189,3 +189,22 @@ test("In/Out S3: a debounced stream message is asked at fire, as door stream", a
     w.done();
   }
 });
+
+test("In/Out S3: a debounced webhook burst whose hooks changed kind since it arrived waits; its classification travels with it", async () => {
+  const body = "---\nname: shifted\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n";
+  const w = workspace({ shifted: body });
+  try {
+    const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
+    (await import("../src/scheduler.ts")).resetCatalogue();
+    // The door took gate as a delivery hook (it ran it there): none as a start hook.
+    await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "x", tag: "webhook_payload", startHooks: [] });
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("shifted").length, 0, "now a start hook: neither stage ran it, so the burst waits");
+    assert.equal((await dueDebounced(Date.now() + 120_000)).length, 1, "kept for a later tick");
+  } finally {
+    w.done();
+  }
+});
