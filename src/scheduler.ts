@@ -1104,7 +1104,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
           ? async () => {
               const t0 = Date.now();
               try {
-                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);

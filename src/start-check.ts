@@ -33,6 +33,10 @@ export interface StartCheck {
    *  differently now (a deploy mid-request), the start is asked again later
    *  (busy) rather than run past a hook neither side ran (Codex S3 r2). */
   expectTargetStart?: string[];
+  /** What a changed classification answers: `busy` (default; a live request
+   *  the sender retries) or `refuse` (a stored burst, which a deploy changed
+   *  for good: busy would hold its firing slot for ever, Codex S3 r5). */
+  onTargetChange?: "busy" | "refuse";
   /** Asked only when a start hook will run: false answers busy without running it (the scheduler's per-tick budget). */
   mayRun?: () => boolean;
 }
@@ -57,6 +61,10 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
     const now = hooks.filter((h) => own.has(h.name)).map((h) => h.name).sort();
     const was = [...new Set(c.expectTargetStart)].sort();
     if (now.join("\n") !== was.join("\n")) {
+      if (c.onTargetChange === "refuse") {
+        opsLog("warn", "run.start_refused", { ...where, reason: "hooks_changed" });
+        return { allow: false, hook: "(changed)", reason: "the flow's hooks changed kind since these deliveries arrived: none of its start hooks ran for them", failed: true };
+      }
       opsLog("warn", "run.start_hooks_busy", { ...where, reason: "hooks_changed" });
       return { allow: false, busy: true };
     }

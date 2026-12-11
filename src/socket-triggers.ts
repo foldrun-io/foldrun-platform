@@ -468,7 +468,9 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
           break;
         } catch (err) {
           const busy = (err as { code?: unknown } | null)?.code === "start_hooks_busy";
-          if (!busy || attempt >= BUSY_RETRIES || !stillHeld()) throw err;
+          // Let go mid-retry: the next holder replays it, so it is "lost", never dropped (Codex S3 r5).
+          if (busy && !stillHeld()) throw new AdmissionRefused(`${flow.name}: the stream's holder let go while its start hooks were busy — nothing started`, 409, "fenced");
+          if (!busy || attempt >= BUSY_RETRIES) throw err;
           await new Promise((r) => setTimeout(r, Math.min(BUSY_BACKOFF_MS * 2 ** attempt, 4_000)));
         }
       }
