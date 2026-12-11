@@ -1548,7 +1548,7 @@ export async function admitCall(
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
-    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: toolTopUp ? toolTopUpRefusal(fixed!.model) : walletOnlyRefusal(provider, readModelName(body)) };
+    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
   }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and

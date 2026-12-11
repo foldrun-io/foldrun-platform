@@ -51,12 +51,12 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   not_gateway_key: { fix: "Use a key made for model calls", command: "foldrun keys ls", command_kind: "diagnose", docs: DOCS },
   // Money: the plan, then the wallet
   subscription_required: { fix: "Choose a plan (Starter, Pro or Max) to use this key", command: "koder billing plans", command_kind: "repair", docs: DOCS },
-  allowance_used: { fix: "Upgrade your plan, or turn on extra usage to carry on from the wallet", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
+  allowance_used: { fix: "Take the way on the message names: a bigger plan, or a wallet top-up with pay as you go on", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   model_not_in_plan: { fix: "Pick a model your plan includes, or turn on extra usage", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up the wallet, or raise the extra-usage limit", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   wallet_only_unfunded: { fix: "Top up the wallet: this model is paid from top-ups only, never a plan", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   pay_as_you_go_off: { fix: "Turn pay as you go on, or choose a plan", command: "koder billing pay-as-you-go on", command_kind: "repair", docs: DOCS },
-  login_share: { fix: "Wait for the plan's window to reset, or upgrade", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
+  login_share: { fix: "Wait for the plan's window to reset, or take the way on the message names (a bigger plan, or a wallet top-up)", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   payment_required: { fix: "Check your plan and wallet", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   plan_limit: { fix: "Move up to a larger plan, or remove one you no longer use", command: "foldrun account limits", command_kind: "diagnose", docs: DOCS },
   // How fast
