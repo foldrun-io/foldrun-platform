@@ -45,6 +45,17 @@ test("overlap: skip — two starts at once, one run; the other is refused with i
   assert.equal(liveRunOf("acme", "desk", "once"), err.runId);
 });
 
+test("In/Out S3: a start foldrun refuses anyway (overlap) runs no start hook — the native answer comes back", async () => {
+  // Its own flow and its own live run: the test stands alone (Codex S3 r2).
+  fs.writeFileSync(path.join(ws, "flows/solo.md"), "---\nname: solo\noverlap: skip\n---\n\n1. [[writer]] — write\n");
+  const flow = loadFlow("acme", "desk", "solo")!;
+  await admitFlowRun({ tenant: "acme", workspace: "desk", flow });
+  assert.ok(liveRunOf("acme", "desk", "solo"));
+  let asked = 0;
+  await assert.rejects(admitFlowRun({ tenant: "acme", workspace: "desk", flow, beforeCreate: async () => { asked++; throw new Error("hook ran"); } }), (e: unknown) => e instanceof AdmissionRefused && e.code === "overlap");
+  assert.equal(asked, 0);
+});
+
 test("without overlap: skip both go; a bad from and an empty flow are refused before anything", async () => {
   const flow = loadFlow("acme", "desk", "many")!;
   const two = await Promise.all([admitFlowRun({ tenant: "acme", workspace: "desk", flow }), admitFlowRun({ tenant: "acme", workspace: "desk", flow })]);

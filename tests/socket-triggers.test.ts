@@ -977,3 +977,71 @@ test("a stored cursor this platform did not write is not a first connection (Cod
   fs.writeFileSync(path.join(dir, `${String(2).padStart(16, "0")}.json`), "null");
   assert.equal(await readSocketCursorForTest(tenant, "desk", "feed"), null, "removed on purpose");
 });
+
+// ---- In/Out S3: a held stream's message asks the flow's start hooks
+
+test("a held stream's message asks the start hooks (door: stream): refused, nothing made and it is dropped", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const ws = path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "stream" && s.caller.kind === "unattributed" && !s.task.includes("forbidden") ? { allow: true } : { refuse: "no" }`);
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
+  assert.deepEqual(flow.hooks, ["gate"]);
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "forbidden" }, "c"), "dropped");
+  assert.equal(listRunSummaries(tenant, "desk").length, 0);
+  assert.equal(await deliverSocketMessage(tenant, "desk", flow, { text: "fine" }, "c"), "started");
+  assert.equal(listRunSummaries(tenant, "desk").length, 1);
+});
+
+test("an unkeyed stream message whose start hooks are busy is tried again in place, never rewound, then starts", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const { DOOR_LIMITS } = await import("../../foldrun-core/src/door.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const ws = path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
+  const was = DOOR_LIMITS.perKey;
+  (DOOR_LIMITS as { perKey: number }).perKey = 0; // every start hook busy for this account
+  const freed = setTimeout(() => { (DOOR_LIMITS as { perKey: number }).perKey = was; }, 700);
+  try {
+    assert.equal(await deliverSocketMessage(tenant, "desk", { ...flow, sse: true } as never, { text: "tick", sse: true } as never, "c"), "started");
+    assert.equal(listRunSummaries(tenant, "desk").length, 1, "made once the engine had room");
+  } finally {
+    clearTimeout(freed);
+    (DOOR_LIMITS as { perKey: number }).perKey = was;
+  }
+});
+
+test("a stream holder that lets go while its start hooks are busy says lost, so the next holder replays the message", async () => {
+  const { deliverSocketMessage } = await import("../src/socket-triggers.ts");
+  const { listRunSummaries } = await import("../../foldrun-core/src/store.ts");
+  const { DOOR_LIMITS } = await import("../../foldrun-core/src/door.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  const ws = path.join(process.env.FOLDRUN_DATA!, tenant, "workspaces", "desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+  fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
+  const flow = flowOf("trigger: websocket\nurl: wss://x.example/\nhooks: [gate]");
+  const was = DOOR_LIMITS.perKey;
+  (DOOR_LIMITS as { perKey: number }).perKey = 0;
+  // Held through the first admission (its fence asks once, before the hook);
+  // let go when the busy answer reaches the retry, which asks next. Without
+  // the fix the busy error is rethrown and the message is "dropped".
+  let asks = 0;
+  const stillHeld = () => ++asks <= 1;
+  try {
+    assert.equal(await deliverSocketMessage(tenant, "desk", { ...flow, sse: true } as never, { text: "tick", sse: true } as never, "c", stillHeld), "lost");
+    assert.equal(listRunSummaries(tenant, "desk").length, 0);
+  } finally {
+    (DOOR_LIMITS as { perKey: number }).perKey = was;
+  }
+});

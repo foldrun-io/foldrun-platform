@@ -322,7 +322,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[] } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -495,6 +495,7 @@ export async function admitTrigger(
       firesAt: now + flow.debounce * 1000,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
+      ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
     }, opts.fence);
     if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
@@ -873,7 +874,7 @@ export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
  */
 export async function fireBurst(
   b: DueBurst,
-  create: (id: string, request: string, burst: { body: string; tag: string; count: number }) => Promise<RunRecord>,
+  create: (id: string, request: string, burst: { body: string; tag: string; count: number; startHooks?: string[] | null }) => Promise<RunRecord>,
   now = Date.now(),
 ): Promise<"made" | "replayed" | "gone" | "pending" | "skipped"> {
   const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending, now);
@@ -887,7 +888,7 @@ export async function fireBurst(
       b.workspace,
       request,
       { flow: b.flow, contextId: null, test: false, customer: null },
-      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count }),
+      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count, ...(taken.startHooks ? { startHooks: taken.startHooks } : {}) }),
       // Still the burst being started, read again under its lock: a stalled
       // tick never starts one another tick has let go meanwhile (Codex r14).
       async () => ((await getCursor(b.tenant, b.workspace, b.flow)).pending?.firing?.id === taken.id ? null : { gone: "" }),

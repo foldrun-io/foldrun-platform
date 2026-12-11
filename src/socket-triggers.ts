@@ -29,6 +29,8 @@
 // sale, nothing is opened, and the flow's page says so. Open time is put on
 // the ledger in slices (billing().socketSession), the runs as any run.
 
+import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
+import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -436,7 +438,18 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // read and the run written under one lock, so no other start races it;
     // and the holder's ownership is asked under that lock, just before the
     // run is written, so a holder that let go while it waited starts nothing.
-    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, ...(id && gate.request ? { id, request: gate.request } : {}) });
+    // In/Out S3: the start hooks, under admission's lock once this is a new
+    // run (a keyed copy already made is answered by startDelivery first).
+    // A refusal is final for the message (403); busy (503) is tried again
+    // where the stream can replay it.
+    const beforeCreate = async () => {
+      const v = await startVerdict({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: msg.text });
+      if (!v.allow) {
+        await auditStartRefused({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name } }, v);
+        throw startError(v);
+      }
+    };
+    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && gate.request ? { id, request: gate.request } : {}) });
     if (gate.request) {
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
@@ -444,7 +457,24 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
       const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id), key);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
-    } else await start();
+    } else {
+      // An unkeyed message whose start hooks were busy: nothing was made, and
+      // a reconnect could replay earlier unkeyed messages (Codex S3 r4), so it
+      // is tried again here, with backoff, while this holder keeps the
+      // connection — then dropped like any other start that could not go.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await start();
+          break;
+        } catch (err) {
+          const busy = (err as { code?: unknown } | null)?.code === "start_hooks_busy";
+          // Let go mid-retry: the next holder replays it, so it is "lost", never dropped (Codex S3 r5).
+          if (busy && !stillHeld()) throw new AdmissionRefused(`${flow.name}: the stream's holder let go while its start hooks were busy — nothing started`, 409, "fenced");
+          if (!busy || attempt >= BUSY_RETRIES) throw err;
+          await new Promise((r) => setTimeout(r, Math.min(BUSY_BACKOFF_MS * 2 ** attempt, 4_000)));
+        }
+      }
+    }
   } catch (err) {
     if (err instanceof TriggerRefused) return "dropped"; // throttled at the start: written down, nothing made
     await rollbackTrigger(tenant, workspace, flow, { deliveryKey: key, reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
@@ -465,6 +495,10 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
   }
   return "started";
 }
+
+/** In/Out S3: how often, and from how long a wait, an unkeyed message whose start hooks were busy is tried again. */
+const BUSY_RETRIES = 4;
+const BUSY_BACKOFF_MS = Number(process.env.FOLDRUN_SOCKET_BUSY_BACKOFF_MS) || 500;
 
 /** What filter: sees of an SSE event: {event, id, data}, data read as JSON
  *  when it is JSON. */

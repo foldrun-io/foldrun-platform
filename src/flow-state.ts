@@ -119,6 +119,10 @@ export interface Pending {
   /** The task text of the LAST event in the burst. */
   body: string;
   tag: string;
+  /** In/Out S3: which of the flow's own hooks the door took as start hooks
+   *  (not delivery hooks) for that last event — asked again at fire, and the
+   *  burst waits if they resolve differently then (a deploy in between). */
+  startHooks?: string[] | null;
   /** How many events collapsed into this one. */
   count: number;
   /** This burst's own id, given when its first event is folded in: the run
@@ -426,7 +430,7 @@ export async function mergeBurst(
   tenant: string,
   workspace: string,
   flow: string,
-  next: { firesAt: number; body: string; tag: string },
+  next: { firesAt: number; body: string; tag: string; startHooks?: string[] },
   /** Asked just before the write, after every await: false writes nothing
    *  and answers null (a held connection's holder that let go, FOL-729). */
   fence?: () => boolean,
@@ -444,6 +448,7 @@ export async function mergeBurst(
       firesAt: newer ? next.firesAt : live.firesAt,
       body: newer ? next.body : live.body,
       tag: newer ? next.tag : live.tag,
+      ...((newer ? next.startHooks : live.startHooks) ? { startHooks: newer ? next.startHooks : live.startHooks } : {}),
       count: (live?.count ?? 0) + 1,
       id: live?.id ?? newBurstId(),
       ...(prev?.firing ? { firing: prev.firing } : {}),
@@ -454,20 +459,21 @@ export async function mergeBurst(
     return { pending };
   }
   const id = newBurstId();
+  const hooksJson = next.startHooks ? JSON.stringify(next.startHooks) : null;
   const orm = ormRequired();
   if (fence && !fence()) return null;
   const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
-      jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'count', 1, 'id', ${id}::text),
+      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'count', 1, 'id', ${id}::text)),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
       pending = CASE
           -- A late write of an older event (an earlier deadline) is counted,
           -- but the newer event's deadline, body and tag stand (FOL-729).
           WHEN (flow_state.pending->>'count')::int > 0 AND (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint
-            THEN jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag')
-          ELSE jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text)
+            THEN jsonb_strip_nulls(jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks'))
+          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb))
         END
         || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),

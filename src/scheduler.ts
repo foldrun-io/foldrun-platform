@@ -23,7 +23,7 @@ import { enqueueFlowRun, liveClaimedRunsOrThrow, afterReconciled } from "./queue
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
-import { flowHasLiveRun } from "../../foldrun-core/src/store.ts";
+import { flowHasLiveRun, readFlow, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
 
@@ -68,6 +68,8 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
+import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
+import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
@@ -914,6 +916,27 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
  * watch flows and nothing else; the catalogue is still refreshed for every
  * account, so a scoped pass never leaves the next full tick a partial one.
  */
+/** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
+const BURST_HOOK_BUDGET_MS = 10_000;
+
+/** What a webhook burst's run depends on: a changed one is a different deploy. */
+const flowRevision = (f: FlowInfo) =>
+  JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
+
+/** The flow as deployed on disk. Undefined only when its folder is confirmed
+ *  there and the flow is not in it; a folder that cannot be read throws, so
+ *  the burst waits instead of being dropped as undeployed (Codex S3 r9). */
+function deployedFlow(tenant: string, workspace: string, name: string): FlowInfo | undefined {
+  try {
+    fs.readdirSync(path.join(workspaceDir(tenant, workspace), "flows"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; // the project is gone
+    throw err; // EACCES, EIO…: not an answer
+  }
+  // Any error here (a file a deploy removed mid-read) throws: the burst waits.
+  return readFlow(tenant, workspace, name) ?? undefined;
+}
+
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   if (!(await holdsSchedulerLease(now.getTime()))) {
     // trigger: websocket (FOL-686): the connections go with the scheduler.
@@ -1056,15 +1079,32 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Bursts whose quiet window has passed. Each is started under its own
   // request id and taken only once its run is made (fireBurst): a failure
   // here leaves it for the next tick, never a second run (FOL-686, Codex r10).
+  // In/Out S3: what this tick has spent in debounced bursts' start hooks (bounded below).
+  let burstHookMs = 0;
   for (const b of await dueDebounced(now.getTime())) {
-    const flow = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
+    const listed = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
+    // In/Out S3: a webhook burst is fired from the flow as it is on disk, the
+    // one whose start hooks are asked and whose steps run — never the
+    // catalogue's copy, which a missed refresh can leave a deploy behind
+    // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
+    // Gone from disk, or no longer a webhook flow: dropped. A read that fails
+    // leaves only this burst for the next tick (Codex S3 r8).
+    const fromDisk = listed && b.tag === "webhook_payload";
+    let flow: FlowInfo | undefined;
+    try {
+      flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
+    } catch (err) {
+      opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+      continue;
+    }
+    if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
       recordTriggerEvent(b.tenant, b.workspace, { t: now.toISOString(), flow: b.flow, trigger: flow?.trigger ?? b.tag, outcome, detail });
     if (!flow || flow.steps.length === 0) {
       // The burst was held and its flow is gone, or is somewhere the
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
-      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not in the schedule catalogue any more`);
+      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
       await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
       continue;
     }
@@ -1082,13 +1122,54 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // causes, so it is nobody's to pay for (trigger-gate.ts). Made from the
       // burst as taken, which may hold events folded in after this read.
       let count = b.count;
-      const fired = await fireBurst(b, (id, request, burst) => {
+      const fired = await fireBurst(b, async (id, request, burst) => {
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
+        // In/Out S3: a debounced webhook's, email's or stream's start hooks are
+        // asked here, when the run is made from the sealed burst — never for
+        // a burst a tick already made (startOnce answers it first) — and
+        // inside admission, after overlap and foldrun's own refusals (Codex
+        // S3 r2). Nobody is waiting on the line: a refusal is final for the
+        // burst (403), busy is tried again next tick (503). One tick spends at
+        // most BURST_HOOK_BUDGET_MS in them; past it, the rest wait a tick.
+        const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
+        const beforeAdmit = door
+          ? async () => {
+              const t0 = Date.now();
+              // Admission may have waited: the revision read above must still be
+              // the deployed one, or this burst waits a tick and fires from the new.
+              // Asked again after the hooks: a deploy while one ran is caught too.
+              const sameRevision = () => {
+                if (!fromDisk) return;
+                let again: FlowInfo | undefined;
+                try {
+                  again = deployedFlow(b.tenant, b.workspace, flow.name);
+                } catch {
+                  again = undefined;
+                }
+                if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
+              };
+              sameRevision();
+              try {
+                // A webhook burst's flow was read from disk above, so the hooks
+                // compared here are the ones of the steps that will run; a
+                // classification that differs refuses the burst for good.
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
+                // A deploy while the hooks ran makes their answer stale, allow or refuse alike.
+                sameRevision();
+                if (!v.allow) {
+                  await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
+                  throw startError(v);
+                }
+              } finally {
+                burstHookMs += Date.now() - t0;
+              }
+            }
+          : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
-        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request });
-        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request });
+        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request, ...(beforeAdmit ? { beforeCreate: beforeAdmit } : {}) });
+        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request, ...(beforeAdmit ? { beforeAdmit } : {}) });
       }, now.getTime());
       if (fired !== "made") continue; // made on an earlier tick (said then), another's, or ask again
       stamp("started", count > 1 ? `${count} events collapsed by debounce:` : "");
