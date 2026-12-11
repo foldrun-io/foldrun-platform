@@ -16,6 +16,7 @@
 //      hold is then released). From here the call is accepted: charged or
 //      free by what the worker writes down (code-jobs.ts), never refused.
 
+import { toolsMessage, toolRefusalCode } from "./wallet-only.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { rateLimit } from "./cache.ts";
 import { activateCodeJob, cancelCodeJob, dropHeldCodeJob, codeTimeouts, waitCodeJob, codeHoldUsd, codeRates, codeSize, CODE_LIMITS, CodeRefusal, findCodeJob, codeFingerprint, newCodeJobId, queueCodeJob, getCodeJob, type CodeErrorCode, type CodeInput, type CodeJob, type CodeOptions } from "./code-jobs.ts";
@@ -26,7 +27,7 @@ import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts"
 
 export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<import("./model-gateway.ts").CodeHold>;
 
-export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "idempotency_conflict"; message: string; retryAfter?: number };
+export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "idempotency_conflict"; message: string; retryAfter?: number };
 export type Started = { job: CodeJob; replayed: boolean };
 
 export interface StartArgs {
@@ -116,7 +117,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
     await dropHeldCodeJob(claimed.id).catch((e) => opsError("code_run.drop_failed", e, { tenant: a.tenant }));
     if ("unanswered" in held) return { refused: true, status: 503, code: "unavailable", message: "foldrun's tools: the meter did not answer — try again in a moment", retryAfter: 5 };
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
-    return { refused: true, status, code: "tool_refused", message: `foldrun's tools: ${held.message}`, ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
+    return { refused: true, status, code: toolRefusalCode((held as { code?: string }).code) as StartRefusal["code"], message: toolsMessage(held.message), ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
   }
   try {
     const job = await activateCodeJob(claimed.id, held.holdId, "split" in held && held.split ? held.split : null);
@@ -141,7 +142,7 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
   const hold = o.hold ?? (await import("./model-gateway.ts")).holdCodeCall;
   const options: CodeOptions = { size: "small", timeout_s: codeTimeouts().defaultS };
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.input, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
-  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
+  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "wallet_only_unfunded" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });
   if (o.signal?.aborted) onAbort();

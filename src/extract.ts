@@ -40,6 +40,7 @@
 // (503 not_priced) before any work. Every caller says who pays, or that the
 // read is free and why (ExtractCharge): the type makes each one decide.
 
+import { toolsMessage } from "./wallet-only.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -706,7 +707,7 @@ async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOp
   }
   if (!held.ok) {
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
-    throw new ExtractError(status, status === 402 ? "payment_required" : status === 429 ? "too_many_requests" : "tool_refused", `foldrun's tools: ${held.message}`, status === 429 || status === 503 ? 5 : undefined);
+    throw new ExtractError(status, status === 402 ? "payment_required" : status === 429 ? "too_many_requests" : "tool_refused", toolsMessage(held.message), status === 429 || status === 503 ? 5 : undefined);
   }
   const hold = held;
   const beat = setInterval(() => void hold.touch().catch(() => undefined), HOLD_TOUCH_MS);
