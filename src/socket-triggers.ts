@@ -163,6 +163,10 @@ export interface StreamCursor {
    *  credentials' identity): a stream opened as someone else starts afresh,
    *  its event ids may be another account's (In/Out S3). */
   who?: string;
+  /** The account that read on from this stream's cursor of before
+   *  identities: it asks the older event keys too, on every later holder,
+   *  for as long as it opens the stream (Codex). */
+  heir?: string;
 }
 
 
@@ -179,9 +183,9 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
-    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown } | null;
+    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown; heir?: unknown } | null;
     if (o === null) return null; // removed on purpose (written null), or none yet
-    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}) };
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}), ...(typeof o.heir === "string" ? { heir: o.heir } : {}) };
     throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
     // No cursor yet (no folder) is a first connection; a store that did not
@@ -492,12 +496,12 @@ export async function deliverSocketMessage(
         throw startError(v);
       }
     };
-    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && gate.request ? { id, request: gate.request } : {}) });
+    const start = (id?: string, request?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && (request ?? gate.request) ? { id, request: request ?? gate.request } : {}) });
     if (gate.request) {
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
       // made is a duplicate (FOL-686, Codex r8).
-      const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id), key, olderKey);
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else {
@@ -1404,7 +1408,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, who: this.openWho });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, who: this.openWho, ...(this.older ? { heir: this.openWho } : {}) });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1800,8 +1804,10 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     }
     // An event stream resumes where the last holder stopped, if it is the same stream.
     let cursor: string | undefined;
-    // Read on from a cursor of before identities: its older event keys are asked too.
-    let older = false;
+    // Read on from a cursor of before identities (or its heir, or a stream
+    // opened with no credentials, where there is no other account): its
+    // older event keys are asked too.
+    let older = secrets.who === "";
     if (spec.protocol === "sse") {
       let c: Awaited<ReturnType<typeof deps.readCursor>>;
       try {
@@ -1820,7 +1826,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // takes to be the one of then, and no other (Codex).
       if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.who)) {
         cursor = c.id;
-        older = c.who === undefined;
+        older = c.who === undefined || c.heir === secrets.who;
       }
     }
     if (moved()) {

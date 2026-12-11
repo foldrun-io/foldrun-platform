@@ -119,7 +119,7 @@ test("handledAs: a delivery handled under its older key is a duplicate, and that
     const again = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:new-1", handledAs: "older-1" });
     if (again.admit) {
       const r = await startDelivery("acme", "desk", f, again.request!, async () => assert.fail("made again"), "s2:new-1", "older-1");
-      assert.ok("gone" in r, "handled under the older key: nothing made");
+      assert.ok("replayed" in r, "started under the older key: that run, through its own request");
     } else assert.equal((again as { reason: string }).reason, "duplicate");
     assert.equal(runsOf(f), 1);
     // Not handled under either: admitted; and its older key stays free.

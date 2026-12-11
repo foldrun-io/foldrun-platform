@@ -608,7 +608,9 @@ test("an SSE flow with headers keeps the checkpoint the version before FOL-729 s
     assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
     await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
     assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
-    assert.equal((f.cursors.get("desk/feed") as { who?: string } | undefined)?.who, "", "written again with who it was opened as");
+    const written = f.cursors.get("desk/feed") as { who?: string; heir?: string } | undefined;
+    assert.equal(written?.who, "", "written again with who it was opened as");
+    assert.equal(written?.heir, "", "and as the heir of the older event keys, for every later holder");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
