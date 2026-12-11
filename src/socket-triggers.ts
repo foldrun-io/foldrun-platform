@@ -468,9 +468,6 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // as it is for a webhook delivery — replaying it could make a second
     // run beside one half-made (Codex r5).
     if ((err instanceof AdmissionRefused && err.code === "fenced") || refusalCode(err) === "fenced") return "lost";
-    // Start hooks busy is asked before the run is written, as a fence is: nothing was made, so an event
-    // stream may replay it, keyed or not (Codex S3 r1).
-    if (msg.sse && (err as { code?: unknown } | null)?.code === "start_hooks_busy") return "lost";
     if (replayable && passing(err)) {
       opsLog("warn", "socket_trigger.start_failed", { tenant, workspace, flow: flow.name, detail: conn, error: err instanceof Error ? err.message : String(err) });
       return "lost";
