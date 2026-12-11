@@ -70,7 +70,7 @@ import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow, unwrittenFailure } from "./trigger-gate.ts";
 import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
 import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
 import { admitFlowRun } from "./flow-admission.ts";
@@ -134,7 +134,7 @@ export async function checkWatches(
   tenants: string[],
   read: (url: string) => Promise<string | null> = fetchText,
   source: FlowSource = scanSource,
-): Promise<{ tenant: string; workspace: string; flow: FlowInfo; body: string }[]> {
+): Promise<{ tenant: string; workspace: string; flow: FlowInfo; body: string; key?: string; prev?: { checkedAt: string; hash: string } }[]> {
   state.watches ??= {};
   const watches = state.watches;
   const todo: { tenant: string; workspace: string; flow: FlowInfo; key: string }[] = [];
@@ -154,7 +154,7 @@ export async function checkWatches(
   // Several at once: one at a time, a tick with thirty watches behind an
   // 8-second timeout each outran its own 30-second interval. Results keep
   // the order the watches were found in, whichever answers first.
-  const results: ({ tenant: string; workspace: string; flow: FlowInfo; body: string } | null)[] = new Array(todo.length).fill(null);
+  const results: ({ tenant: string; workspace: string; flow: FlowInfo; body: string; key?: string; prev?: { checkedAt: string; hash: string } } | null)[] = new Array(todo.length).fill(null);
   let next = 0;
   const lane = async () => {
     for (let i = next++; i < todo.length; i = next++) {
@@ -165,7 +165,7 @@ export async function checkWatches(
       const hash = crypto.createHash("sha256").update(body).digest("hex");
       watches[t.key] = { checkedAt: now.toISOString(), hash };
       // First sighting records, never fires: "it exists" is not a change.
-      if (prev && prev.hash !== hash) results[i] = { tenant: t.tenant, workspace: t.workspace, flow: t.flow, body };
+      if (prev && prev.hash !== hash) results[i] = { tenant: t.tenant, workspace: t.workspace, flow: t.flow, body, key: t.key, prev };
     }
   };
   await Promise.all(Array.from({ length: Math.min(WATCH_PARALLEL, todo.length) }, lane));
@@ -1052,6 +1052,11 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   }
   // Only what moved: a tick that fired two flows writes two rows.
   await saveScheduleState(before, state);
+  // A change the gate refused before writing anything (its flow could not
+  // be read just then) is seen again next time: its last hash is put back,
+  // never lost to a page that has not moved since (Codex).
+  const saved = structuredClone(state);
+  let restored = false;
   for (const w of changed) {
     try {
       const body = w.body.slice(0, 20_000);
@@ -1078,9 +1083,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // Never the watched URL: its query can be a credential.
       opsLog("info", "scheduler.queued", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
     } catch (err) {
+      if (unwrittenFailure(err) && w.key && w.prev && state.watches) {
+        state.watches[w.key] = w.prev;
+        restored = true;
+      }
       opsError("scheduler.watch_failed", err, { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name });
     }
   }
+  if (restored) await saveScheduleState(saved, state);
   // The rest is the install's — every account's bursts, and the chores.
   if (scoped) return due;
   // Bursts whose quiet window has passed. Each is started under its own

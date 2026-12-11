@@ -131,6 +131,30 @@ test("handledAs: a delivery handled under its older key is a duplicate, and that
   }
 });
 
+test("handledSince: only an older run started from that time counts; an older one is another account's history", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    assert.ok("made" in (await start(f, "older-9")));
+    const mk = async (id: string, request: string) => {
+      const run = { ...ranAt(id, "running", 0), flow: f.name, request } as RunRecord;
+      writeRun("acme", "desk", run);
+      return run;
+    };
+    // Since a time after it started: not this delivery's run, a new one is made.
+    const later = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:n9", handledAs: "older-9", handledSince: Date.now() + 60_000 });
+    assert.equal(later.admit, true);
+    const made = await startDelivery("acme", "desk", f, later.request!, mk, "s2:n9", "older-9", Date.now() + 60_000);
+    assert.ok("made" in made);
+    // Since an hour ago: it is, so nothing more is made.
+    const recent = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:n10", handledAs: "older-9", handledSince: Date.now() - 3_600_000 });
+    if (recent.admit) assert.ok(!("made" in (await startDelivery("acme", "desk", f, recent.request!, mk, "s2:n10", "older-9", Date.now() - 3_600_000))));
+    assert.equal(runsOf(f), 2);
+  } finally {
+    w.done();
+  }
+});
+
 // FOL-686 (Codex r8): the run is the claim — no separate claim to expire,
 // take over, release or settle.
 test("copies of one delivery at once make one run: the others are told it was made", async () => {

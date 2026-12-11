@@ -290,6 +290,7 @@ export type Admission =
 const UNWRITTEN = Symbol("unwritten");
 
 /** The doors whose held events carry a fingerprint of what they passed. */
+const SELECTOR_TAGS = new Set(["previous_run", "storage_event", "watched_content"]);
 const DOOR_TAGS = new Set(["webhook_payload", "email", "socket_message", "previous_run", "storage_event", "watched_content"]);
 
 /** A read admitTrigger makes before it writes anything: its failure is
@@ -327,7 +328,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** The same delivery's key as an older version made it: handled under that is a duplicate too (read only, never claimed). */ handledAs?: string } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** The same delivery's key as an older version made it: handled under that is a duplicate too (read only, never claimed). */ handledAs?: string; /** Only a run under handledAs started from this time (ms) counts. */ handledSince?: number } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -392,7 +393,7 @@ export async function admitTrigger(
   if (keyed) {
     const handled =
       (await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed)) ||
-      (opts.handledAs ? await deliveryHandled(tenant, workspace, flow.name, opts.handledAs, deliveryRequest(flow.name, opts.handledAs)) : null);
+      (opts.handledAs ? await startedSince(tenant, workspace, await deliveryHandled(tenant, workspace, flow.name, opts.handledAs, deliveryRequest(flow.name, opts.handledAs)), opts.handledSince) : null);
     if (handled) {
       const detail = `already handled this ${flow.idempotency}${handled !== true ? ` (run ${handled})` : ""} — no run started`;
       note("duplicate", detail);
@@ -502,6 +503,8 @@ export async function admitTrigger(
     // changed must not join the burst: as the newest event it would replace
     // a delivery that passed the new door, and the scheduler would drop both
     // (Codex). The sender is asked to send it again, to the door as it is now.
+    // A chained, storage or watched delivery: its selectors are the flow it was matched to.
+    if (!opts.deliveryRevision && SELECTOR_TAGS.has(opts.tag ?? "")) opts = { ...opts, deliveryRevision: selectorRevision(flow) };
     if (DOOR_TAGS.has(opts.tag ?? "")) {
       // No record of what it passed: held, it would replace a checked
       // delivery and the scheduler would drop both (Codex). Asked again.
@@ -601,8 +604,10 @@ export async function startDelivery(
    *  files): the start is that request's, under its own lock, with its
    *  replay and recovery — never answered from here (Codex). */
   handledAs?: string | null,
+  /** Only a run under handledAs started from this time (ms) counts. */
+  handledSince?: number,
 ): Promise<import("./run-requests.ts").StartOnce> {
-  if (handledAs && handledAs !== deliveryKey && (await olderKnown(tenant, workspace, flow.name, handledAs))) {
+  if (handledAs && handledAs !== deliveryKey && (await olderKnown(tenant, workspace, flow.name, handledAs, handledSince))) {
     request = deliveryRequest(flow.name, handledAs);
     deliveryKey = handledAs;
   }
@@ -654,11 +659,16 @@ export async function startDelivery(
 
 /** Whether an older version started this key at all: its gate claim, its
  *  request row, or a run (or a deleted one) on files. Read only. */
-async function olderKnown(tenant: string, workspace: string, flow: string, key: string): Promise<boolean> {
-  if ((await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${key}`), Date.now())) !== null) return true;
+async function olderKnown(tenant: string, workspace: string, flow: string, key: string, since?: number): Promise<boolean> {
+  const claim = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${key}`), Date.now());
+  if (claim !== null && (await startedSince(tenant, workspace, claim.startsWith("making:") ? true : claim || true, since))) return true;
   const request = deliveryRequest(flow, key);
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
-  if (requestRowsKept() && (await requestRow(tenant, workspace, request))) return true;
+  if (requestRowsKept()) {
+    const row = await requestRow(tenant, workspace, request);
+    // (A reservation not made yet is a start in progress: recent by nature.)
+    if (row) return Boolean(await startedSince(tenant, workspace, row.made ? row.runId : true, since));
+  }
   // No row: only a workspace still on files (or an install without the
   // database) can have a run without one — never a scan of a database
   // workspace's history on every fresh event (Codex).
@@ -666,7 +676,20 @@ async function olderKnown(tenant: string, workspace: string, flow: string, key: 
   if (requestRowsKept() && !recordsOnFiles(tenant, workspace)) return false;
   const { runOfRequest } = await import("./run-lookup.ts");
   const { deletedRequestRun } = await import("../../foldrun-core/src/store.ts");
-  return Boolean(runOfRequest(tenant, workspace, request) ?? deletedRequestRun(tenant, workspace, request));
+  const onFiles = runOfRequest(tenant, workspace, request)?.id ?? deletedRequestRun(tenant, workspace, request);
+  return Boolean(onFiles && (await startedSince(tenant, workspace, onFiles, since)));
+}
+
+/** A handled answer, kept only when its run started from `since` (ms): a
+ *  run id is looked up; `true` (a claim naming no run, a start in
+ *  progress) is kept. Without `since`, as given. */
+async function startedSince(tenant: string, workspace: string, handled: string | true | null, since?: number): Promise<string | true | null> {
+  if (handled === null || !since || handled === true) return handled;
+  const { readRun } = await import("../../foldrun-core/src/store.ts");
+  const run = readRun(tenant, workspace, handled);
+  const at = run ? Date.parse(run.startedAt) : NaN;
+  // A run gone or unreadable: no age to keep it by, so not this one (Codex).
+  return Number.isFinite(at) && at >= since ? handled : null;
 }
 
 /** The `idem:` value a start in progress holds: not a run id, and its own

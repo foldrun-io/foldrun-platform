@@ -39,7 +39,7 @@ import { openWebSocket, type WsConnection, type CloseInfo } from "../../foldrun-
 import { SOCKET_TRIGGER_LIMITS, socketTriggerProblems, shownSocketUrl, type SocketTriggerSpec } from "../../foldrun-core/src/socket-trigger.ts";
 import { installKey } from "../../foldrun-core/src/webhook.ts";
 import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
-import { getSecret, secretSites, materializeSecrets, isRecipeValue, isTokenExchangeValue, credentialIdentity } from "../../foldrun-core/src/secrets.ts";
+import { secretWithSites, materializeSecrets, isRecipeValue, isTokenExchangeValue, credentialIdentity } from "../../foldrun-core/src/secrets.ts";
 import { siteCovers } from "../../foldrun-core/src/network.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { flowHasLiveRun, listFlows, type FlowInfo } from "../../foldrun-core/src/store.ts";
@@ -170,6 +170,9 @@ export interface StreamCursor {
   heir?: { stream: string; who: string };
 }
 
+/** How far back a stream with no cursor asks the older event keys. */
+const NO_CURSOR_OLDER_MS = 3_600_000;
+
 function heirOf(v: unknown): { stream: string; who: string } | null {
   const h = v as { stream?: unknown; who?: unknown } | null;
   return h && typeof h === "object" && typeof h.stream === "string" && typeof h.who === "string" ? { stream: h.stream, who: h.who } : null;
@@ -295,8 +298,9 @@ export interface SocketMessage {
   who?: string;
   /** Read on from a cursor written before identities: the same event may
    *  have been handled under the older, unscoped key, so that one is asked
-   *  too (read only, never claimed). */
-  older?: boolean;
+   *  too (read only, never claimed) — for runs started from this time (ms;
+   *  0 any). */
+  older?: number;
 }
 
 /** One open connection, whatever its protocol. */
@@ -437,7 +441,7 @@ export async function deliverSocketMessage(
   const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? eventKey(msg.id) : null), msg.text);
   // The key as it was before identities, only for a holder that read on from
   // a cursor of then: no other account is ever matched against those runs (Codex).
-  const olderKey = msg.older && msg.who !== undefined ? deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? olderEventKey(msg.id) : null), msg.text) : null;
+  const olderKey = msg.older !== undefined && msg.who !== undefined ? deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? olderEventKey(msg.id) : null), msg.text) : null;
   // A keyed event-stream message can be read again safely: its run is made
   // at most once under its request id. So a failure that may pass (a store
   // that did not answer, the account's waiting line full) reads it again
@@ -461,7 +465,7 @@ export async function deliverSocketMessage(
     gating = true;
     gate = await admitTrigger(tenant, workspace, flow, {
       deliveryKey: key,
-      ...(olderKey && olderKey !== key ? { handledAs: olderKey } : {}),
+      ...(olderKey && olderKey !== key ? { handledAs: olderKey, handledSince: msg.older } : {}),
       body: msg.text,
       tag: SOCKET_TAG,
       fence: stillHeld,
@@ -507,7 +511,7 @@ export async function deliverSocketMessage(
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
       // made is a duplicate (FOL-686, Codex r8).
-      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey);
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey, msg.older);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else {
@@ -694,13 +698,17 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   // Where each value is stored: a grant from before consent ids is told
   // apart by its record (credentialIdentity).
   const scopeOf: Record<string, string> = {};
+  // Value, scope and sites from one read of one record, never paired across
+  // two reads a write could land between (Codex).
+  const sitesOf: Record<string, string[]> = {};
   for (const name of spec.secrets) {
-    const s = getSecret(tenant, name, workspace);
+    const s = secretWithSites(tenant, name, workspace);
     if (!s) return { refuse: `${name} is not set — \`foldrun secrets set ${name}\`` };
     stored[name] = s.value;
     scopeOf[name] = s.scope;
+    sitesOf[name] = s.sites;
   }
-  const sites = secretSites(tenant, spec.secrets, workspace);
+  const sites = Object.fromEntries(Object.entries(sitesOf).filter(([, l]) => l.length));
   for (const [name, list] of Object.entries(sites)) {
     if (!list.some((site) => siteCovers(site, host))) return { refuse: `${name} is bound to ${list.join(", ")}, not to ${host} — the vault's sites are where a secret may go` };
   }
@@ -722,15 +730,16 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
       // Every subject, declared beside it or not, with its record's bindings
       // from this one read: the exchange takes these alone (Codex).
       let value = stored[subject];
+      let where = [...(sitesOf[subject] ?? [])].sort();
       if (value === undefined) {
-        const sv = getSecret(tenant, subject, workspace);
+        const sv = secretWithSites(tenant, subject, workspace);
         // Missing at this read: refused here, never filled in by a later read
         // the fingerprint did not see (Codex).
         if (!sv) return { refuse: `${name}: its subject ${subject} is not set — \`foldrun secrets set ${subject}\`` };
         value = sv.value;
         scopeOf[subject] = sv.scope;
+        where = [...sv.sites].sort();
       }
-      const where = [...(secretSites(tenant, [subject], workspace)[subject] ?? [])].sort();
       subjectValues[subject] = { value, sites: where };
       subjects.push([`${name}>${subject}`, value, where]);
     }
@@ -1045,7 +1054,7 @@ class Held {
     return this.openWho;
   }
   /** Read on from a cursor written before identities (SocketMessage.older). */
-  private readonly older: boolean;
+  private readonly older: number | undefined;
   /** Carried into every cursor this holder writes (SocketCursor.heir). */
   private readonly heir: { stream: string; who: string } | undefined;
   private draining: Promise<void> | null = null;
@@ -1059,7 +1068,7 @@ class Held {
   leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", who = "", older = false, heir?: { stream: string; who: string }) {
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", who = "", older?: number, heir?: { stream: string; who: string }) {
     this.older = older;
     this.heir = heir;
     this.openWho = who;
@@ -1236,7 +1245,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), who: this.openWho, ...(this.older ? { older: true } : {}), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), who: this.openWho, ...(this.older !== undefined ? { older: this.older } : {}), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
@@ -1816,7 +1825,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // Read on from a cursor of before identities (or its heir, or a stream
     // opened with no credentials, where there is no other account): its
     // older event keys are asked too.
-    let older = secrets.who === "";
+    let older: number | undefined = secrets.who === "" ? 0 : undefined;
     let heir: { stream: string; who: string } | undefined;
     if (spec.protocol === "sse") {
       let c: Awaited<ReturnType<typeof deps.readCursor>>;
@@ -1840,7 +1849,11 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         // Read on from a cursor of then: this account is its heir from now.
         if (c.who === undefined) heir = { stream: streamOf(spec), who: secrets.who };
       }
-      if (heir && heir.stream === streamOf(spec) && heir.who === secrets.who) older = true;
+      if (heir && heir.stream === streamOf(spec) && heir.who === secrets.who) older = 0;
+      // No cursor at all: a holder of then may have made a run and stopped
+      // before its first checkpoint. Its runs are asked for, those of the
+      // last hour only — never another account's older history (Codex).
+      else if (!c && older === undefined) older = Date.now() - NO_CURSOR_OLDER_MS;
     }
     if (moved()) {
       await deps.releaseLease(LEASE_PREFIX + k);
