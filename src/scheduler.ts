@@ -1112,8 +1112,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // The burst was held and its flow is gone, or is somewhere the
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
-      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
-      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      // Written down once it is let go: a burst that gained an event since
+      // the read is left for the next tick, and is not said to be dropped.
+      if (await dropBurst(b).catch((err) => (opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }), false))) stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
       continue;
     }
     if (debouncesKeyedDeliveries({ idempotency: flow.idempotency ?? false, debounce: flow.debounce })) {
@@ -1121,8 +1122,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // (config/idempotency-with-debounce): the gate refuses its deliveries
       // now, and a burst stored before the upgrade is not started under it
       // either (FOL-729). Written down, then let go.
-      stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
-      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      // Written down once it is let go: a burst that gained an event since
+      // the read is left for the next tick, and is not said to be dropped.
+      if (await dropBurst(b).catch((err) => (opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }), false))) stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
       continue;
     }
     try {

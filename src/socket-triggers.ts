@@ -671,7 +671,7 @@ export class SseParser {
  *  values and one fingerprint of them, a token exchange's subject included,
  *  so another account's subject is another stream (Codex). A secret not set
  *  or not bound to the stream's host refuses. */
-function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string; delivery: string } | { refuse: string } {
+function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string; delivery: string; who: string } | { refuse: string } {
   const stored: Record<string, string> = {};
   for (const name of spec.secrets) {
     const s = getSecret(tenant, name, workspace);
@@ -714,18 +714,26 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
   // one), each exchange's subject and its binding, the sites each may go to.
   // Keyed with the install's key: it is stored with a stream's cursor, and
   // a plain hash of a weak credential could be tested offline (Codex).
+  // `who`: the account the stream is opened as (credentials by identity,
+  // each exchange's subject), for its cursor and event keys; `delivery`:
+  // that and where each may be sent, for a held message's door (Codex).
+  const who = crypto
+    .createHmac("sha256", installKey())
+    .update("foldrun socket account v1\0")
+    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v]) => [k, v === null ? null : credentialIdentity(v)])]))
+    .digest("hex");
   const delivery = crypto
     .createHmac("sha256", installKey())
     .update("foldrun socket identity v1\0")
-    .update(JSON.stringify([Object.entries(stored).map(([n, v]) => [n, credentialIdentity(v)]).sort(byName), subjects.map(([k, v, where]) => [k, v === null ? null : credentialIdentity(v), where]), bound]))
+    .update(JSON.stringify([who, subjects.map(([k, , where]) => [k, where]), bound]))
     .digest("hex");
-  return { stored, fingerprint, delivery };
+  return { stored, fingerprint, delivery, who };
 }
 
 /** The secrets a spec names, made live, or why not. A secret bound to sites
  *  is filled only for a url: on one of them. */
-export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string; delivery: string } | { refuse: string }> {
-  if (!spec.secrets.length) return { values: {}, fingerprint: "", delivery: "" };
+export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string; delivery: string; who: string } | { refuse: string }> {
+  if (!spec.secrets.length) return { values: {}, fingerprint: "", delivery: "", who: "" };
   let host: string;
   try {
     host = new URL(spec.url).hostname.replace(/^\[|\]$/g, "");
@@ -734,7 +742,7 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
   }
   const inputs = storedSocketInputs(tenant, workspace, spec, host);
   if ("refuse" in inputs) return inputs;
-  const { stored, fingerprint, delivery } = inputs;
+  const { stored, fingerprint, delivery, who } = inputs;
   let live: Record<string, string>;
   try {
     live = await materializeSecrets(stored, { tenant, workspace });
@@ -749,7 +757,7 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
     if (v.length < 4) return { refuse: `${name} is shorter than 4 characters — too short for a socket trigger to keep out of its messages` };
     if (isRecipeValue(v)) return { refuse: `${name} is a file, SSH, API or certificate secret — a socket trigger fills a value or a token only` };
   }
-  return { values: live, fingerprint, delivery };
+  return { values: live, fingerprint, delivery, who };
 }
 
 /** `${NAME}` filled from `values`. */
@@ -988,6 +996,8 @@ class Held {
   private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string; print?: string; at?: number }[] = [];
   /** Who the connection open now was opened as: what a message it receives came in on (In/Out S3). */
   private openDelivery: string;
+  /** The account the connection open now was opened as: its cursor and event keys. */
+  private openWho: string;
   /** Event keys scoped to who opened the stream (cursor `k: 2`): a stream
    *  resumed from a cursor of the older keys keeps those (Codex). */
   private readonly scoped: boolean;
@@ -1002,8 +1012,9 @@ class Held {
   leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", scoped = false) {
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", scoped = false, who = "") {
     this.scoped = scoped;
+    this.openWho = who;
     this.tenant = tenant;
     this.workspace = workspace;
     this.flow = flow;
@@ -1064,6 +1075,10 @@ class Held {
       if (this.opens++ > 0 && this.spec.secrets.length) {
         const fresh = await socketSecrets(this.tenant, this.workspace, this.spec);
         if ("refuse" in fresh) throw new Error(fresh.refuse);
+        // Another account since this holder chose its cursor: not reopened
+        // here with the old one's Last-Event-ID. The changed credentials
+        // replace this holder at the next reconcile, which picks its own (Codex).
+        if (fresh.who !== this.openWho) throw new Error("its credentials now open it as another account — waiting to be replaced");
         this.values = fresh.values;
         this.mask = masker(fresh.values);
         this.openDelivery = fresh.delivery;
@@ -1171,7 +1186,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), ...(this.scoped ? { who: this.openDelivery } : {}), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), ...(this.scoped ? { who: this.openWho } : {}), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
@@ -1352,7 +1367,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, ...(this.openDelivery ? { who: this.openDelivery } : {}), ...(this.scoped ? { k: 2 as const } : {}) });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, ...(this.openWho ? { who: this.openWho } : {}), ...(this.scoped ? { k: 2 as const } : {}) });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1748,8 +1763,9 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     }
     // An event stream resumes where the last holder stopped, if it is the same stream.
     let cursor: string | undefined;
-    // Resumed from a cursor of the older event keys: those keys are kept.
-    let legacyKeys = false;
+    // The older event keys, unless this stream's keys are scoped already or
+    // its account is seen to have changed (below).
+    let legacyKeys = true;
     if (spec.protocol === "sse") {
       let c: Awaited<ReturnType<typeof deps.readCursor>>;
       try {
@@ -1762,10 +1778,14 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // Opened as someone else since (a new consent, another subject): afresh.
       // A cursor from before identities (no `who`) is still resumed: not
       // resuming would replay every credentialed stream's history into runs
-      // at the upgrade, a certain harm against an unlikely one.
-      if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.delivery)) {
-        cursor = c.id;
-        legacyKeys = c.k !== 2;
+      // at the upgrade, a certain harm against an unlikely one. Event keys
+      // keep the form they had; they are scoped to the account only from
+      // the first time it is seen to change, and stay so (Codex): a stream
+      // with no cursor yet may have made runs under the older keys.
+      if (c && sameStream(c, spec)) {
+        const changed = c.who !== undefined && c.who !== secrets.who;
+        if (!changed) cursor = c.id;
+        legacyKeys = c.k !== 2 && !changed;
       }
     }
     if (moved()) {
@@ -1790,7 +1810,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       install();
     }
     refused.delete(k);
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, !legacyKeys);
+    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, !legacyKeys, secrets.who);
     h.leaseUntil = until;
     held.set(k, h);
     ensureRenewal();

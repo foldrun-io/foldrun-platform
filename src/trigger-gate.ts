@@ -953,13 +953,13 @@ export async function fireBurst(
 
 /** Let go of a burst that will not be started (its flow is gone, or its
  *  start was refused): taken first, so what it held is said in one place. */
-export async function dropBurst(b: DueBurst, taken?: Pending): Promise<void> {
+export async function dropBurst(b: DueBurst, taken?: Pending): Promise<boolean> {
   // Taken by this tick's fireBurst (the refusal carries it) or an earlier one: let go by its id.
-  if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return;
-  if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return;
+  if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return true;
+  if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return true;
   // Only the burst as read: one that gained an event since waits a tick.
   const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending, Date.now(), true);
-  if (sealed) await takeBurst(b.tenant, b.workspace, b.flow, sealed);
+  return sealed ? takeBurst(b.tenant, b.workspace, b.flow, sealed) : false;
 }
 
 /**

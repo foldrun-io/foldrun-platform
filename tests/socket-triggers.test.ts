@@ -1074,8 +1074,10 @@ test("In/Out S3: a stream message's door fingerprint is the connection it came i
   assert.equal(await socketRevisionNow(tenant, "desk", flow), two, "the same sites in another order: the same binding");
 });
 
-test("In/Out S3: a stream started afresh scopes its event keys to who opened it (cursor k: 2)", async () => {
-  const server = http.createServer((_q, res) => {
+test("In/Out S3: a stream keeps its event keys' form until its account is seen to change; then it starts afresh (no Last-Event-ID) with keys scoped to the account", async () => {
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write('id: 7\ndata: {}\n\n');
   });
@@ -1085,7 +1087,15 @@ test("In/Out S3: a stream started afresh scopes its event keys to who opened it 
   try {
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
     await until("the checkpoint", () => f.cursors.get("desk/feed")?.id === "7", 3_000);
-    assert.equal((f.cursors.get("desk/feed") as { k?: number } | undefined)?.k, 2);
+    assert.equal((f.cursors.get("desk/feed") as { k?: number } | undefined)?.k, undefined, "no cursor yet: runs may exist under the older keys");
+    await closeAllSocketTriggers("done");
+    // Written as another account's.
+    f.cursors.set("desk/feed", { ...(f.cursors.get("desk/feed") as object), who: "someone-else" } as never);
+    const before = asks.length;
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the ask", () => asks.length > before, 3_000);
+    assert.equal(asks.at(-1)!["last-event-id"], undefined, "another account: not resumed from its cursor");
+    await until("the new checkpoint", () => (f.cursors.get("desk/feed") as { k?: number } | undefined)?.k === 2, 3_000);
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();

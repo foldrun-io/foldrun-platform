@@ -335,7 +335,7 @@ test("In/Out S3: a burst's newest event is the one that arrived last, not the on
     await fsx.mergeBurst("acme", "desk", "grown", { firesAt: t2 - 5_000, arrivedAt: t2 - 70_000, body: "first", tag: "email", deliveryRevision: "r1" });
     const seen = (await dueDebounced(t2)).find((d) => d.flow === "grown")!;
     await fsx.mergeBurst("acme", "desk", "grown", { firesAt: t2 - 1_000, arrivedAt: t2 - 61_000, body: "second", tag: "storage_event", deliveryRevision: "r2" });
-    await dropBurst(seen);
+    assert.equal(await dropBurst(seen), false, "not let go, so the scheduler does not say it was dropped");
     const still = (await dueDebounced(t2)).find((d) => d.flow === "grown");
     assert.equal(still?.body, "second", "the event that joined after the read is still held");
   } finally {
