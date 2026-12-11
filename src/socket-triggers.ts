@@ -153,7 +153,15 @@ const epochName = (epoch: number) => `${String(Math.max(0, Math.floor(epoch))).p
 /** Where an event stream got to. `v: 2`: written since a stream's identity
  *  includes its headers (FOL-729); a cursor without it was stored by the
  *  version before, under the address and query alone. */
-export interface StreamCursor { stream: string; id: string; v?: 2 }
+export interface StreamCursor {
+  stream: string;
+  id: string;
+  v?: 2;
+  /** Who the stream was opened as when the cursor was written (the
+   *  credentials' identity): a stream opened as someone else starts afresh,
+   *  its event ids may be another account's (In/Out S3). */
+  who?: string;
+}
 
 async function readCursor(tenant: string, workspace: string, flow: string): Promise<StreamCursor | null> {
   try {
@@ -167,9 +175,9 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
-    const o = v as { stream?: unknown; id?: unknown; v?: unknown } | null;
+    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown } | null;
     if (o === null) return null; // removed on purpose (written null), or none yet
-    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}) };
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}) };
     throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
     // No cursor yet (no folder) is a first connection; a store that did not
@@ -295,7 +303,7 @@ export interface SocketDeps {
   renewLease(key: string): Promise<boolean | number>;
   releaseLease(key: string): Promise<void>;
   /** A message became (or did not become) a run. */
-  deliver(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld?: () => boolean, print?: string): Promise<"started" | "dropped" | "lost">;
+  deliver(tenant: string, workspace: string, flow: FlowInfo, msg: SocketMessage, conn: string, stillHeld?: () => boolean, print?: string, at?: number): Promise<"started" | "dropped" | "lost">;
   /** The socket to the url's host: SSRF-guarded on the platform. */
   connect(url: string, opts: { timeoutMs: number; bound: boolean }): Promise<import("node:net").Socket>;
   /** fetch for an event stream: SSRF-guarded on the platform. */
@@ -350,7 +358,7 @@ const realDeps: SocketDeps = {
   takeLease: async (key) => (cacheEnabled() ? (await takeLease(key, OWNER, deps.leaseMs)).held : (await import("./scheduler.ts")).schedulerFileLeaseUntil() ?? false),
   renewLease: async (key) => (cacheEnabled() ? renewLease(key, OWNER, deps.leaseMs) : (await import("./scheduler.ts")).schedulerFileLeaseUntil() ?? false),
   releaseLease: async (key) => (cacheEnabled() ? releaseLease(key, OWNER) : undefined),
-  deliver: (tenant, workspace, flow, msg, conn, stillHeld, print) => deliverSocketMessage(tenant, workspace, flow, msg, conn, stillHeld, print),
+  deliver: (tenant, workspace, flow, msg, conn, stillHeld, print, at) => deliverSocketMessage(tenant, workspace, flow, msg, conn, stillHeld, print, at),
   connect: (url, opts) => connectPublic(url, opts),
   fetch: (url, init, opts) => fetchPublic(url, init, { maxBytes: Infinity, bound: opts.bound }),
   writeState,
@@ -391,6 +399,8 @@ export async function deliverSocketMessage(
   stillHeld: () => boolean = () => true,
   /** Who the connection the message came in on was opened as: a debounced burst keeps it (In/Out S3). */
   print?: string,
+  /** When the holder received it (ms): a burst's newest event is by this. */
+  at?: number,
 ): Promise<"started" | "dropped" | "lost"> {
   const { admitTrigger, rollbackTrigger, startDelivery, TriggerRefused, unwrittenFailure } = await import("./trigger-gate.ts");
   const { admitFlowRun, AdmissionRefused } = await import("./flow-admission.ts");
@@ -429,6 +439,7 @@ export async function deliverSocketMessage(
       // What this message passed: the flow's door settings and the stream it came from (address,
       // headers, the credentials it was opened with). A held burst is dropped at fire if they differ.
       ...(flow.debounce && print !== undefined ? { deliveryRevision: socketDeliveryRevision(flow, print) } : {}),
+      ...(at !== undefined ? { arrivedAt: at } : {}),
       // A throttled flow's window starts with its run (FOL-729).
       startsThroughGate: true,
       ...(flow.filter != null ? { fields: msg.sse ? sseFilterPayload(msg) : webhookFilterPayload(msg.text) } : {}),
@@ -960,7 +971,7 @@ class Held {
   /** Rate windows outlive a reconnect: a flapping stream does not earn a
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
-  private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string; print?: string }[] = [];
+  private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string; print?: string; at?: number }[] = [];
   /** Who the connection open now was opened as: what a message it receives came in on (In/Out S3). */
   private openDelivery: string;
   private draining: Promise<void> | null = null;
@@ -1142,7 +1153,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: this.openDelivery ? `${streamOf(this.spec)}:${this.openDelivery.slice(0, 16)}` : streamOf(this.spec), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
@@ -1213,7 +1224,7 @@ class Held {
     };
     const window = this.window;
     window.starts++;
-    this.pending.push({ msg: safe, window, print: this.openDelivery, ...(cursor !== undefined ? { cursor } : {}) });
+    this.pending.push({ msg: safe, window, print: this.openDelivery, at: Date.now(), ...(cursor !== undefined ? { cursor } : {}) });
     this.kick();
   }
 
@@ -1255,7 +1266,7 @@ class Held {
       this.active = next;
       let handled = true;
       try {
-        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.openDelivery);
+        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.openDelivery, next.at);
         if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
         else next.window!.starts--;
         if (r === "lost") handled = false;
@@ -1323,7 +1334,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2 });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, ...(this.openDelivery ? { who: this.openDelivery } : {}) });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1728,7 +1739,8 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         await deps.releaseLease(LEASE_PREFIX + k);
         continue;
       }
-      if (c && sameStream(c, spec)) cursor = c.id;
+      // Opened as someone else since (a new consent, another subject): afresh.
+      if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.delivery)) cursor = c.id;
     }
     if (moved()) {
       await deps.releaseLease(LEASE_PREFIX + k);

@@ -462,7 +462,7 @@ test("a burst collapses into one run, carrying the last event and the count", as
     const f = flow("debounce: 2m");
     const t0 = Date.now();
     for (const [i, body] of ["first", "second", "third"].entries()) {
-      const held = await admitTrigger("acme", "desk", f, { body, tag: "storage_event", now: t0 + i * 30_000 });
+      const held = await admitTrigger("acme", "desk", f, { body, tag: "event", now: t0 + i * 30_000 });
       assert.equal(held.admit, false);
       assert.equal(held.admit === false && held.reason, "debounced");
     }

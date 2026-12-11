@@ -560,7 +560,10 @@ export async function takeBurst(tenant: string, workspace: string, flow: string,
       const { firing: _f, ...rest } = cur;
       return liveBurst(rest) ? rest : null;
     }
-    if (liveBurst(cur) && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected))) {
+    // A gathering burst that gained an event since it was read is not this
+    // one any more (its newest event may be one the flow takes now): left
+    // for the next tick to judge again (Codex).
+    if (liveBurst(cur) && (expected.id ? cur.id === expected.id && cur.count === expected.count : JSON.stringify(cur) === JSON.stringify(expected))) {
       return cur.firing ? ({ firing: cur.firing } as Pending) : null;
     }
     return false;

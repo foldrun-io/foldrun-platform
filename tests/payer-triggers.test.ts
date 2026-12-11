@@ -102,7 +102,7 @@ test("a debounced burst is nobody's to pay for: files a member's run wrote, held
     await fireStorageTriggers("acme", "desk", ["in/b.csv"], "run:run-w2");
     const f = parseFlow("orders.md", "---\nname: orders\ntrigger: storage\npath: in/\ndebounce: 1\n---\n1. [[a]] — go\n");
     // A direct admission with no payer to give is held the same way.
-    await admitTrigger("acme", "desk", f, { body: "c", tag: "storage_event" });
+    await admitTrigger("acme", "desk", f, { body: "c", tag: "storage_event", ...(await checked(f, "storage_event")) });
     const due = await dueDebounced(Date.now() + 60_000);
     assert.equal(due.length, 1);
     assert.equal("payer" in due[0]!, false, "the held burst names no member");
@@ -289,6 +289,12 @@ test("In/Out S3: a delivery checked against a door a deploy has since changed is
     const due = await dueDebounced(Date.now() + 120_000);
     assert.equal(due.length, 1);
     assert.equal(due[0]!.body, "new", "the held delivery is the one that passed the door as it is");
+    await assert.rejects(admitTrigger("acme", "desk", parseFlow("gated.md", v("filter: {action: [opened]}\n")), { body: "unrecorded", tag: "webhook_payload" }), (e: { code?: string }) => e.code === "door_changed", "no record of its checks: asked again, not held");
+    // Received before "new" (a slower hook), admitted after it: counted, not the newest.
+    await admitTrigger("acme", "desk", parseFlow("gated.md", v("filter: {action: [opened]}\n")), { body: "slow", tag: "webhook_payload", arrivedAt: Date.now() - 60_000, ...now });
+    const after = await dueDebounced(Date.now() + 120_000);
+    assert.equal(after[0]!.body, "new", "by when the door received it");
+    assert.equal(after[0]!.count, 2);
   } finally {
     w.done();
   }
@@ -310,6 +316,10 @@ test("In/Out S3: a burst's newest event is the one that arrived last, not the on
     const late = (await fsx.mergeBurst(s, "desk", "arrivals", { firesAt: t1 + 900_000, arrivedAt: t1 + 500, body: "stale", tag: "webhook_payload", deliveryRevision: "rev-old" }))!;
     assert.equal(late.pending.body, "new", "an event that arrived earlier, written late, is counted only");
     assert.equal(late.pending.count, 3);
+    // A drop made from what a tick read lets a burst that gained an event since alone.
+    const read = { ...late.pending };
+    await fsx.mergeBurst(s, "desk", "arrivals", { firesAt: t1 + 2_000 + 60_000, arrivedAt: t1 + 2_000, body: "newest", tag: "storage_event", deliveryRevision: "rev-storage" });
+    assert.equal(await fsx.takeBurst(s, "desk", "arrivals", read), false, "it gained an event: left for the next tick");
   } finally {
     w.done();
   }

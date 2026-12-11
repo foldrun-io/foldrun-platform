@@ -327,7 +327,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; unset, worked out here from `flow`. */ deliveryRevision?: string } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -500,7 +500,14 @@ export async function admitTrigger(
     // changed must not join the burst: as the newest event it would replace
     // a delivery that passed the new door, and the scheduler would drop both
     // (Codex). The sender is asked to send it again, to the door as it is now.
-    if (opts.deliveryRevision && DOOR_TAGS.has(opts.tag ?? "")) {
+    if (DOOR_TAGS.has(opts.tag ?? "")) {
+      // No record of what it passed: held, it would replace a checked
+      // delivery and the scheduler would drop both (Codex). Asked again.
+      if (!opts.deliveryRevision) {
+        const err = Object.assign(new Error(`${flow.name}: this delivery carries no record of the door checks it passed — send it again`), { status: 503, code: "door_changed" });
+        (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+        throw err;
+      }
       let current: Awaited<ReturnType<typeof doorRevisionNow>> | null = null;
       try {
         const deployed = readFlow(tenant, workspace, flow.name);
@@ -516,7 +523,8 @@ export async function admitTrigger(
     }
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
-      arrivedAt: now,
+      // When the door received it, before its own checks awaited (Codex).
+      arrivedAt: typeof opts.arrivedAt === "number" && Number.isFinite(opts.arrivedAt) ? Math.min(opts.arrivedAt, now) : now,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
