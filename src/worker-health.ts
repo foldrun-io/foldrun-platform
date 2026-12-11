@@ -89,7 +89,11 @@ export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits
     databaseDownMs: Number(env.FOLDRUN_WORKER_DATABASE_DOWN_MS) || 2 * 60_000,
     // Always inside the window, and never below five sixths of it: above two
     // renewal intervals (queue.ts CLAIM_RENEW_MS, a third of the window), so a
-    // healthy claim between renewals never trips it (Codex r12, r13).
+    // healthy claim between renewals never trips it (Codex r12, r13). At the
+    // default 30 min window that is 25 min, leaving 5 for the probe (six misses
+    // 30 s apart) to act. A window under about 20 min leaves the probe less than
+    // its 3.5 min, and one under 24 s meets the 10 s renewal floor: neither is
+    // set anywhere (Codex r14); shortening the window needs the probe tightened.
     claimSafeMs: (() => {
       const stale = Number(env.FOLDRUN_CLAIM_STALE_MS) || 30 * 60_000;
       return Math.max(stale - 5 * 60_000, Math.floor((stale * 5) / 6));
