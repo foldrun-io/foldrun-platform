@@ -124,6 +124,8 @@ import {
   cancelDelegation,
   claimDelegation,
   attemptClosed,
+  claimQuestionSlot,
+  QUESTIONS_PER_STEP,
   closeAttempt,
   closeQuestion,
   drainInbox,
@@ -2461,7 +2463,7 @@ async function handleOperator(
       raw += c;
       if (raw.length > 16_000) return deny(413, "operator: a question is at most 16 KB");
     }
-    let body: { question?: unknown; options?: unknown };
+    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown };
     try {
       body = JSON.parse(raw || "{}");
     } catch {
@@ -2472,12 +2474,35 @@ async function handleOperator(
     const options = Array.isArray(body.options)
       ? body.options.map((o) => String(o).trim().slice(0, 200)).filter(Boolean).slice(0, 10)
       : undefined;
+    // FOL-167: a tool.call hook's ask — one call waiting for a person to
+    // approve it. Decided only on the approve route, by its id. What it says
+    // about the call (tool, hooks) is the sandbox's word, kept as written.
+    let approval: { tool: string; hooks: string[] } | undefined;
+    if (body.kind !== undefined) {
+      const a = body.approval as { tool?: unknown; hooks?: unknown } | undefined;
+      const tool = typeof a?.tool === "string" ? a.tool.trim() : "";
+      // Every name valid, or the post is refused: never a quietly shorter list.
+      const raw = Array.isArray(a?.hooks) ? (a!.hooks as unknown[]) : [];
+      const hooks = raw.every((h): h is string => typeof h === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(h)) ? (raw as string[]) : [];
+      if (body.kind !== "approval" || !tool || tool.length > 200 || hooks.length === 0 || hooks.length > 20) {
+        return deny(400, "operator: an approval is {kind: \"approval\", question, approval: {tool, hooks}}");
+      }
+      approval = { tool, hooks };
+    }
     // The sandbox attempt that asks (its FOLDRUN_STEP_ATTEMPT_ID), when it
     // says: the worker closes an ended attempt by it (FOL-655). Untrusted,
     // but a pod can only name attempts under its own lease's run.
     const rawAttempt = req.headers["x-foldrun-attempt"];
     const attempt = typeof rawAttempt === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(rawAttempt) ? rawAttempt : undefined;
-    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}) });
+    // An approval must say its attempt, so the attempt's end closes it and a
+    // decision after that end is refused (decideApprovalQuestion).
+    if (approval && !attempt) return deny(400, "operator: an approval names the attempt asking (x-foldrun-attempt)");
+    // Only a step can be waited on: the approve route decides by the step.
+    if (approval && typeof lease.step !== "number") return deny(400, "operator: an approval comes from a step's own lease");
+    if (!(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
+      return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
+    }
+    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) });
     // The attempt, or the whole step, may have ended while the body was read:
     // the worker marks the attempt closed (and releases the lease) before it
     // sweeps, so either mark seen now means the sweep may have missed this
@@ -2499,12 +2524,20 @@ async function handleOperator(
       await closeQuestion(lease.tenant, lease.runId, q.id).catch(() => undefined);
       return deny(409, "operator: the attempt that asked is over");
     }
-    return send({ id: q.id });
+    // The kind said back: a sandbox's approver runs a call only when the
+    // platform took it as an approval, never on an older proxy's plain question.
+    return send({ id: q.id, ...(q.kind === "approval" ? { kind: "approval" } : {}) });
   }
+  // A question is its own step's: another step of the run (a sibling lease)
+  // neither waits on it nor closes it, even knowing its id (FOL-167, Codex).
+  // A numbered step's question is that step's alone: an unscoped lease does
+  // not reach it. An old question with no step stays reachable as before.
+  const ownStep = (q: { step?: number }) => typeof q.step !== "number" || q.step === lease.step;
   if (op.kind === "answer" && req.method === "DELETE") {
     // The step stopped waiting (its ask timed out): nobody will read an
     // answer now, so the dashboard must stop offering the box.
-    if (!(await getQuestion(lease.tenant, lease.runId, op.id!))) return deny(404, "operator: no such question on this run");
+    const mine = await getQuestion(lease.tenant, lease.runId, op.id!);
+    if (!mine || !ownStep(mine)) return deny(404, "operator: no such question on this run");
     await closeQuestion(lease.tenant, lease.runId, op.id!);
     return send({ closed: true });
   }
@@ -2631,8 +2664,16 @@ async function handleOperator(
   const until = Date.now() + Math.max(0, Math.min(op.wait ?? 0, ANSWER_POLL_MAX_MS));
   for (;;) {
     const q = await getQuestion(lease.tenant, lease.runId, op.id!);
-    if (!q) return deny(404, "operator: no such question on this run");
-    if (q.answer !== undefined) return send({ answer: q.answer, by: q.by ?? null, answeredAt: q.answeredAt });
+    if (!q || !ownStep(q)) return deny(404, "operator: no such question on this run");
+    // An approval comes back as its decision, never as text (FOL-167).
+    if (q.kind === "approval") {
+      if (q.decision) return send({ decision: q.decision, by: q.by ?? null, answeredAt: q.answeredAt, ...(q.reason ? { reason: q.reason } : {}) });
+      // Closed, or settled by text from an older web copy mid-deploy: no
+      // decision will come, and text never approves.
+      if (q.closed || q.answer !== undefined) return send({ closed: true });
+    } else if (q.answer !== undefined) return send({ answer: q.answer, by: q.by ?? null, answeredAt: q.answeredAt });
+    // A closed plain question keeps the long poll: ask_person's poll reads
+    // {closed} as "nothing yet" and would ask again at once (Codex).
     if (Date.now() >= until || req.destroyed) return send({ pending: true });
     await new Promise((r) => setTimeout(r, 1_000));
   }

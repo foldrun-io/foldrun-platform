@@ -36,7 +36,22 @@ export interface OpenQuestion {
   answer?: string;
   answeredAt?: string;
   by?: string | null;
+  /** FOL-167: a tool.call hook asked a person to approve one call. Settled
+   *  only by decideApprovalQuestion (POST …/approve with gate: <id>), never
+   *  by a typed answer. `approval` is what the sandbox said about the call
+   *  (the tool and the hooks that asked) — its word, shown as such. */
+  kind?: "approval";
+  approval?: { tool: string; hooks: string[] };
+  decision?: "approve" | "reject";
+  /** A rejection's reason, handed back to the model. */
+  reason?: string;
 }
+
+/** The most questions (and approvals) one step may post, its retries
+ *  included: well past what an agent asks (ask_person stops at 3 a try, a
+ *  step retries at most 5 times), short of a flood. Counted on the lease's
+ *  step, which the sandbox cannot choose (an attempt id it could). */
+export const QUESTIONS_PER_STEP = 50;
 
 export interface InboxMessage {
   text: string;
@@ -99,7 +114,11 @@ export function resetOperatorMemory(): void {
   mem.clear();
 }
 
-export async function postQuestion(tenant: string, runId: string, q: { question: string; options?: string[]; step?: number; attempt?: string }): Promise<OpenQuestion> {
+export async function postQuestion(
+  tenant: string,
+  runId: string,
+  q: { question: string; options?: string[]; step?: number; attempt?: string; approval?: { tool: string; hooks: string[] } },
+): Promise<OpenQuestion> {
   const rec: OpenQuestion = {
     id: `q_${crypto.randomBytes(6).toString("hex")}`,
     tenant,
@@ -107,7 +126,8 @@ export async function postQuestion(tenant: string, runId: string, q: { question:
     ...(typeof q.step === "number" ? { step: q.step } : {}),
     ...(q.attempt ? { attempt: q.attempt } : {}),
     question: q.question.slice(0, QUESTION_MAX),
-    ...(q.options?.length ? { options: q.options } : {}),
+    ...(q.options?.length && !q.approval ? { options: q.options } : {}),
+    ...(q.approval ? { kind: "approval" as const, approval: { tool: q.approval.tool, hooks: [...q.approval.hooks] } } : {}),
     askedAt: new Date().toISOString(),
   };
   const r = await cacheClient();
@@ -146,6 +166,23 @@ export async function closeAttempt(tenant: string, runId: string, attempt: strin
   for (const id of ids) await closeQuestion(tenant, runId, id);
 }
 
+const slotKey = (t: string, r: string, step: number | string) => `op:qslot:${safe(t)}:${safe(r)}:${safe(String(step))}`;
+
+/** Takes one of the step's QUESTIONS_PER_STEP, atomically (one INCR, so two
+ *  posts at the limit on two proxy copies cannot both pass). False: none left. */
+/** `step`: the lease's step; a lease with none counts on its own (a lease-<hash> name), so unrelated ad-hoc executions never share one count. */
+export async function claimQuestionSlot(tenant: string, runId: string, step: number | string): Promise<boolean> {
+  const key = slotKey(tenant, runId, step);
+  const r = await cacheClient();
+  if (r) {
+    const [[, n]] = (await r.multi().incr(key).expire(key, OPERATOR_TTL_SEC).exec()) as [[unknown, number]];
+    return n <= QUESTIONS_PER_STEP;
+  }
+  const n = (memGet<number>(key) ?? 0) + 1;
+  memSet(key, n);
+  return n <= QUESTIONS_PER_STEP;
+}
+
 /** Is that sandbox attempt over? */
 export async function attemptClosed(tenant: string, runId: string, attempt: string): Promise<boolean> {
   const r = await cacheClient();
@@ -170,9 +207,12 @@ export async function answerQuestion(
   id: string,
   answer: string,
   by: string | null,
-): Promise<{ question: OpenQuestion; already: boolean; closed?: boolean } | null> {
+): Promise<{ question: OpenQuestion; already: boolean; closed?: boolean; approval?: boolean } | null> {
   const q = await getQuestion(tenant, runId, id);
   if (!q) return null;
+  // An approval (FOL-167) is never settled by text: whatever was typed, it is
+  // not a decision the approval rules looked at.
+  if (q.kind === "approval") return { question: q, already: false, approval: true };
   if (q.answer !== undefined) return { question: q, already: true };
   if (q.closed) return { question: q, already: false, closed: true };
   const done: OpenQuestion = { ...q, answer: answer.slice(0, ANSWER_MAX), answeredAt: new Date().toISOString(), by };
@@ -185,7 +225,7 @@ export async function answerQuestion(
       `local cur = redis.call('GET', KEYS[1])
        if not cur then return 'GONE' end
        local rec = cjson.decode(cur)
-       if rec.answer ~= nil or rec.closed then return cur end
+       if rec.answer ~= nil or rec.closed or rec.kind == 'approval' then return cur end
        redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
        redis.call('HDEL', KEYS[2], ARGV[3])
        return 'OK'`,
@@ -199,6 +239,7 @@ export async function answerQuestion(
     if (res === "GONE") return null;
     if (res !== "OK") {
       const cur = JSON.parse(res) as OpenQuestion;
+      if (cur.kind === "approval") return { question: cur, already: false, approval: true };
       return cur.answer === undefined && cur.closed ? { question: cur, already: false, closed: true } : { question: cur, already: true };
     }
   } else {
@@ -208,6 +249,84 @@ export async function answerQuestion(
     memSet(openKey(tenant), open);
   }
   return { question: done, already: false };
+}
+
+/**
+ * Decide a tool.call hook's approval (FOL-167): first decision wins, in one
+ * atomic step that also refuses a gate that was closed (the wait timed out)
+ * or whose sandbox attempt is over — closeAttempt marks the attempt before it
+ * sweeps its questions, so a decision landing in between is refused here,
+ * not taken for a call nobody is waiting to run. The caller has already
+ * checked who may decide (core assertMayDecideApproval).
+ */
+export async function decideApprovalQuestion(
+  tenant: string,
+  runId: string,
+  id: string,
+  d: { decision: "approve" | "reject"; by: string; reason?: string },
+): Promise<
+  | { ok: true; question: OpenQuestion }
+  | { ok: false; why: "gone" | "not-approval" | "already" | "closed"; question?: OpenQuestion }
+> {
+  const q = await getQuestion(tenant, runId, id);
+  if (!q) return { ok: false, why: "gone" };
+  if (q.kind !== "approval") return { ok: false, why: "not-approval", question: q };
+  const done: OpenQuestion = {
+    ...q,
+    decision: d.decision,
+    answer: d.decision === "approve" ? "approved" : "rejected",
+    answeredAt: new Date().toISOString(),
+    by: d.by,
+    ...(d.decision === "reject" && d.reason ? { reason: d.reason.slice(0, ANSWER_MAX) } : {}),
+  };
+  const r = await cacheClient();
+  if (r) {
+    const res = (await r.eval(
+      `local cur = redis.call('GET', KEYS[1])
+       if not cur then return 'GONE' end
+       local rec = cjson.decode(cur)
+       if rec.kind ~= 'approval' then return 'KIND' end
+       if rec.answer ~= nil then return 'ALREADY' end
+       if rec.closed then return 'CLOSED' end
+       if KEYS[3] ~= '' and redis.call('EXISTS', KEYS[3]) == 1 then
+         rec.closed = true
+         redis.call('SET', KEYS[1], cjson.encode(rec), 'KEEPTTL')
+         redis.call('HDEL', KEYS[2], ARGV[3])
+         return 'CLOSED'
+       end
+       redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+       redis.call('HDEL', KEYS[2], ARGV[3])
+       return 'OK'`,
+      3,
+      qKey(tenant, runId, id),
+      openKey(tenant),
+      q.attempt ? attemptClosedKey(tenant, runId, q.attempt) : "",
+      JSON.stringify(done),
+      String(OPERATOR_TTL_SEC),
+      `${runId}|${id}`,
+    )) as string;
+    if (res === "OK") return { ok: true, question: done };
+    if (res === "GONE") return { ok: false, why: "gone" };
+    if (res === "KIND") return { ok: false, why: "not-approval" };
+    return { ok: false, why: res === "ALREADY" ? "already" : "closed", question: (await getQuestion(tenant, runId, id)) ?? q };
+  }
+  // Memory: one process, no await between the checks and the write.
+  const cur = memGet<OpenQuestion>(qKey(tenant, runId, id));
+  if (!cur) return { ok: false, why: "gone" };
+  if (cur.answer !== undefined) return { ok: false, why: "already", question: cur };
+  if (cur.closed) return { ok: false, why: "closed", question: cur };
+  if (cur.attempt && memGet(attemptClosedKey(tenant, runId, cur.attempt)) !== null) {
+    memSet(qKey(tenant, runId, id), { ...cur, closed: true });
+    const open0 = memGet<Record<string, string>>(openKey(tenant)) ?? {};
+    delete open0[`${runId}|${id}`];
+    memSet(openKey(tenant), open0);
+    return { ok: false, why: "closed", question: { ...cur, closed: true } };
+  }
+  memSet(qKey(tenant, runId, id), done);
+  const open = memGet<Record<string, string>>(openKey(tenant)) ?? {};
+  delete open[`${runId}|${id}`];
+  memSet(openKey(tenant), open);
+  return { ok: true, question: done };
 }
 
 /** Close a question nobody will answer now (its step stopped waiting):
