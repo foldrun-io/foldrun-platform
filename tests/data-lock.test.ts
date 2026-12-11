@@ -151,10 +151,19 @@ test("a live holder is never overtaken: the caller is refused with a retryable e
 test("a call queued in this process behind a slow one is refused once its wait is up, not run late", async () => {
   await withRoot(async () => {
     const prev = process.env.FOLDRUN_DATA_LOCK_WAIT_MS;
-    process.env.FOLDRUN_DATA_LOCK_WAIT_MS = "200";
     try {
       let slowDone = false;
-      const slow = withDataLock(() => new Promise((r) => setTimeout(r, 800))).then(() => (slowDone = true));
+      // The slow call holds the lock before the short wait is set: on a busy
+      // machine, taking even a free lock can outlast 200 ms, and the call
+      // under test is the one queued behind it, not this one.
+      let held!: () => void;
+      const holding = new Promise<void>((r) => (held = r));
+      const slow = withDataLock(() => {
+        held();
+        return new Promise((r) => setTimeout(r, 800));
+      }).then(() => (slowDone = true));
+      await holding;
+      process.env.FOLDRUN_DATA_LOCK_WAIT_MS = "200";
       let ran = false;
       const late = withDataLock(() => {
         ran = true;
