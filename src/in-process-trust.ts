@@ -91,6 +91,8 @@ export interface TrustFacts {
   declared: boolean;
   /** Every account; null when they could not be read. */
   tenants: string[] | null;
+  /** Why they could not be read (the read's own error), when tenants is null. */
+  tenantsError?: unknown;
   /** May a stranger open an account now (free door, or an effective paid one)? */
   openSignup: boolean;
   /** People who may write agents (editor, admin) besides the owner, in the one account. */
@@ -198,6 +200,7 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
   const isolated = runsIsolated(env);
   if (isolated) return { isolated, declared: false, tenants: [], openSignup: false, extraWriters: 0, ack: false };
   let tenants: string[] | null;
+  let tenantsError: unknown;
   let extraWriters = 0;
   try {
     // Accounts on disk AND accounts in the people store: an account's owner
@@ -205,8 +208,9 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
     const people = await (i.people ?? everyoneNow)();
     tenants = [...new Set([...(i.tenants ?? accountFolders)(), ...people.map((p) => p.tenant)])];
     extraWriters = [...extraWritersOf(people).values()].reduce((a, b) => a + b, 0);
-  } catch {
+  } catch (err) {
     tenants = null;
+    tenantsError = err;
   }
   let openSignup: boolean;
   try {
@@ -215,7 +219,7 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
     // Unknown is not closed: the settings or the offer could not be read.
     openSignup = true;
   }
-  return { isolated, declared: env.FOLDRUN_MULTI_TENANT === "1", tenants, openSignup, extraWriters, ack: (i.ack ?? ackNow)() };
+  return { isolated, declared: env.FOLDRUN_MULTI_TENANT === "1", tenants, ...(tenants === null ? { tenantsError } : {}), openSignup, extraWriters, ack: (i.ack ?? ackNow)() };
 }
 
 /** signup.open, or a paid door a billing build makes effective. */
@@ -259,8 +263,19 @@ export async function assertInProcessTrust(
   i: TrustInputs = {},
   warn: (text: string) => void = () => console.warn("[foldrun] Agents run with this worker's filesystem and vault access. Run only code you would execute yourself on this host."),
 ): Promise<void> {
-  const v = inProcessVerdict(await trustFactsNow(i));
+  const facts = await trustFactsNow(i);
+  const v = inProcessVerdict(facts);
   if (v.kind === "refuse") {
+    // The account list unreadable because the database or its pooler is out
+    // for now: thrown with the read's error as its cause, so boot waits it out
+    // (boot.ts transientReason walks causes) instead of exiting (Codex review,
+    // 11 Dec 2026). A refusal on facts that were read stays fatal.
+    // boot.ts imports this module: its classifier is fetched when needed, not at load.
+    const { transientReason } = await import("./boot.ts");
+    if (facts.tenants === null && facts.tenantsError !== undefined && transientReason(facts.tenantsError)) {
+      opsLog("warn", "isolation.in_process_facts_unreadable", { reason: transientReason(facts.tenantsError) });
+      throw new Error(`refusing to start yet: ${v.why}`, { cause: facts.tenantsError });
+    }
     // The reason as a word the log keeps (worker.boot_failed carries no message): an operator, or a
     // test that spawns a worker, sees why it stopped instead of a worker that never became ready.
     opsLog("error", "isolation.in_process_refused", { reason: v.reason });
