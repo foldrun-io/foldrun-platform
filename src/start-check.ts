@@ -4,6 +4,7 @@
 // account's, the project's and the target's start hooks and asks them in the
 // sandboxed engine; none named, nothing runs.
 
+import { hookNames } from "../../foldrun-core/src/hooks.ts";
 import { resolveStartHooks, runStartHooks, startTask, type StartCaller, type StartDoor, type StartInput } from "../../foldrun-core/src/start-hooks.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,6 +28,11 @@ export interface StartCheck {
   rerunOf?: string;
   from?: number;
   collapsed?: number;
+  /** The target's own hooks the caller already treated as start hooks (the
+   *  webhook door, which ran the others as delivery hooks): if they resolve
+   *  differently now (a deploy mid-request), the start is asked again later
+   *  (busy) rather than run past a hook neither side ran (Codex S3 r2). */
+  expectTargetStart?: string[];
 }
 
 export type StartVerdict =
@@ -44,9 +50,25 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
     opsLog("warn", "run.start_refused", { ...where, reason: "hooks_unreadable" });
     return { allow: false, hook: "(unreadable)", reason: `hooks: ${problems.join("; ")}`, failed: true };
   }
+  if (c.expectTargetStart) {
+    const own = new Set(hookNames(c.targetHooks));
+    const now = hooks.filter((h) => own.has(h.name)).map((h) => h.name).sort();
+    const was = [...new Set(c.expectTargetStart)].sort();
+    if (now.join("\n") !== was.join("\n")) {
+      opsLog("warn", "run.start_hooks_busy", { ...where, reason: "hooks_changed" });
+      return { allow: false, busy: true };
+    }
+  }
   if (!hooks.length) return { allow: true };
   const { task, taskTruncated } = startTask(c.task ?? "");
-  const caller = typeof c.caller === "function" ? await c.caller() : c.caller;
+  let caller: StartCaller;
+  try {
+    caller = typeof c.caller === "function" ? await c.caller() : c.caller;
+  } catch (err) {
+    // Who is asking could not be read (a store that did not answer): asked again later, never as someone else.
+    opsLog("warn", "run.start_hooks_busy", { ...where, reason: "caller_unread", error: err instanceof Error ? err.message : String(err) });
+    return { allow: false, busy: true };
+  }
   const input: StartInput = {
     door: c.door,
     account: c.tenant,

@@ -21,6 +21,7 @@
 // The timestamp prefix makes a plain directory listing FIFO. The tenant in
 // the name is cosmetic — the job body is authoritative.
 
+import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -225,20 +226,25 @@ export async function heldForRunsUsd(tenant: string): Promise<number> {
  * that does not exist. `assertAccountActive` stays outside: a suspended
  * account is refused before any money is read.
  */
-async function admit<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, customer?: string, payer?: string | null): Promise<T> {
+async function admit<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, customer?: string, payer?: string | null, beforeAdmit?: () => Promise<void>): Promise<T> {
   // FOL-168: a run for an end customer is admitted only while that customer
   // has room (its open runs, counted from the records under one lock).
-  if (customer) return withinOpenRuns(tenant, customer, () => admitNow(tenant, workspace, flow, create, payer ?? null));
-  return admitNow(tenant, workspace, flow, create, payer ?? null);
+  if (customer) return withinOpenRuns(tenant, customer, () => admitNow(tenant, workspace, flow, create, payer ?? null, beforeAdmit));
+  return admitNow(tenant, workspace, flow, create, payer ?? null, beforeAdmit);
 }
 
-async function admitNow<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, payer: string | null = null): Promise<T> {
+async function admitNow<T extends RunRecord>(tenant: string, workspace: string, flow: string | null | undefined, create: () => T, payer: string | null = null, beforeAdmit?: () => Promise<void>): Promise<T> {
   // The account's most runs waiting (FOL-100): refused before any money is
   // held or any record written. Every new run comes through here — a
   // person's, a key's, a schedule's, a hook's, a chain's, an eval's, a
   // re-run; a run already admitted coming back to the queue (a resume, a
   // hand-back) never does.
   await assertWaitingRoom(tenant, databaseEnabled() ? () => jobCountDb(tenant) : undefined);
+  // In/Out S3: the start hooks, after every refusal of foldrun's own (a
+  // suspended account, a paused project, a full waiting room, overlap) and
+  // before any money is held or record written — customer code never runs
+  // for a start that could not go, and a refusal leaves nothing to undo.
+  if (beforeAdmit) await beforeAdmit();
   // FOL-595: the member it is admitted for, on the hold (recorded only).
   const hold = await reserveAdmission(tenant, workspace, flow, payer);
   // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
@@ -688,6 +694,8 @@ export async function enqueueFlowRun(
      *  write, and bound to the run before it is queued, so nothing after
      *  can free them for a second turn (Codex, 19 Nov 2026). */
     sessionMessages?: { claim: string; messages: SessionMessage[] };
+    /** In/Out S3: asked after foldrun's own refusals, before the run's money is held or its record written (the start hooks). */
+    beforeAdmit?: () => Promise<void>;
     /** FOL-482: the id the caller gave this start before sending it, on the
      *  record from its first write; the route checks runOfRequest first,
      *  under the same lock (run-lookup.ts). */
@@ -756,6 +764,7 @@ export async function enqueueFlowRun(
   },
     opts.customer,
     opts.payer ?? null,
+    opts.beforeAdmit,
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
@@ -1221,7 +1230,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the start hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void> } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
@@ -1246,7 +1255,7 @@ export async function startFlowFromStep(
     }
     writeRun(tenant, workspace, r);
     return r;
-  }, opts.customer, opts.payer ?? null);
+  }, opts.customer, opts.payer ?? null, opts.beforeAdmit);
   try {
     await enqueue({ tenant, workspace, runId: run.id }, { first: true });
   } catch (err) {
@@ -1413,23 +1422,25 @@ export async function rerunFrom(
     flowMaxOutputTokens: f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
   });
 
-  if (opts.beforeCreate) {
-    const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
-    await opts.beforeCreate({
-      target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
-      // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
-      flowHooks: adhoc ? undefined : currentFlow?.hooks,
-      rerunOf: source.id,
-      from: idx + 1,
-      instruction: edited,
-      // What the step it starts from will be told (the edit, else the flow's now, else the recorded one), and what
-      // the source was handed: the run is made with both (Codex S3 r1).
-      task: edited ?? freshStep(idx)?.instruction ?? source.steps[idx].instruction ?? "",
-      inputs: (source.inputs ?? []).map((f) => f.path),
-      test: source.test === true,
-      ...(source.customer ? { customer: source.customer } : {}),
-    });
-  }
+  // In/Out S3: what its start hooks are told, asked inside admit (after the waiting room, before money is held).
+  const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
+  // One instance of a fan-out re-expands from its template: the task that runs is the template's (Codex S3 r2).
+  const runsAt = source.steps[idx].item ? Math.max(0, source.steps.findIndex((st) => st.group === source.steps[idx]!.group && !st.item && !isSplicedRecord(st))) : idx;
+  const rerunStart: RerunStart = {
+    target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
+    // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
+    flowHooks: adhoc ? undefined : currentFlow ? flowStartHooks(currentFlow) : undefined,
+    rerunOf: source.id,
+    from: idx + 1,
+    instruction: edited,
+    // What the step it starts from will be told (the edit, else the flow's now, else the recorded one), and what
+    // the source was handed: the run is made with both (Codex S3 r1).
+    task: edited ?? freshStep(runsAt)?.instruction ?? source.steps[runsAt]!.instruction ?? "",
+    inputs: (source.inputs ?? []).map((f) => f.path),
+    test: source.test === true,
+    ...(source.customer ? { customer: source.customer } : {}),
+  };
+  const beforeAdmit = opts.beforeCreate ? () => opts.beforeCreate!(rerunStart) : undefined;
   const now = new Date().toISOString();
   const steps: RunRecord["steps"] = [];
   // sandbox: own jobs sit at the end of the record, whatever step asked for
@@ -1606,7 +1617,7 @@ export async function rerunFrom(
     };
     writeRun(tenant, workspace, r);
     return r;
-  }, source.customer, opts.payer ?? null);
+  }, source.customer, opts.payer ?? null, beforeAdmit);
   if (run.inputs?.length) await holdBeforeQueued(tenant, workspace, run.inputs, run.id);
   if (run.snapshot) await pinBeforeQueued(tenant, workspace, run.snapshot.id, run.id);
   try {

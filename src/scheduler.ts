@@ -69,6 +69,7 @@ import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
+import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
@@ -915,6 +916,9 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
  * watch flows and nothing else; the catalogue is still refreshed for every
  * account, so a scoped pass never leaves the next full tick a partial one.
  */
+/** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
+const BURST_HOOK_BUDGET_MS = 10_000;
+
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   if (!(await holdsSchedulerLease(now.getTime()))) {
     // trigger: websocket (FOL-686): the connections go with the scheduler.
@@ -1057,6 +1061,8 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Bursts whose quiet window has passed. Each is started under its own
   // request id and taken only once its run is made (fireBurst): a failure
   // here leaves it for the next tick, never a second run (FOL-686, Codex r10).
+  // In/Out S3: what this tick has spent in debounced bursts' start hooks (bounded below).
+  let burstHookMs = 0;
   for (const b of await dueDebounced(now.getTime())) {
     const flow = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
     const stamp = (outcome: TriggerOutcome, detail: string) =>
@@ -1086,23 +1092,33 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const fired = await fireBurst(b, async (id, request, burst) => {
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
-        // In/Out S3: a debounced webhook's or email's start hooks are asked
-        // here, when the run is made from the sealed burst — never for a
-        // burst a tick already made (startOnce answers it first). Nobody is
-        // waiting on the line: a refusal is final for the burst (403), busy
-        // is tried again next tick (503).
+        // In/Out S3: a debounced webhook's, email's or stream's start hooks are
+        // asked here, when the run is made from the sealed burst — never for
+        // a burst a tick already made (startOnce answers it first) — and
+        // inside admission, after overlap and foldrun's own refusals (Codex
+        // S3 r2). Nobody is waiting on the line: a refusal is final for the
+        // burst (403), busy is tried again next tick (503). One tick spends at
+        // most BURST_HOOK_BUDGET_MS in them; past it, the rest wait a tick.
         const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
-        if (door) {
-          const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flow.hooks, caller: { kind: "unattributed" }, task: body, collapsed: burst.count });
-          if (!v.allow) {
-            await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
-            throw startError(v);
-          }
-        }
+        const beforeAdmit = door
+          ? async () => {
+              if (burstHookMs >= BURST_HOOK_BUDGET_MS) throw Object.assign(new Error("this tick's time for start hooks is spent — tried again on the next"), { status: 503, code: "start_hooks_busy" });
+              const t0 = Date.now();
+              try {
+                const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count });
+                if (!v.allow) {
+                  await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
+                  throw startError(v);
+                }
+              } finally {
+                burstHookMs += Date.now() - t0;
+              }
+            }
+          : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
-        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request });
-        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request });
+        if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request, ...(beforeAdmit ? { beforeCreate: beforeAdmit } : {}) });
+        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request, ...(beforeAdmit ? { beforeAdmit } : {}) });
       }, now.getTime());
       if (fired !== "made") continue; // made on an earlier tick (said then), another's, or ask again
       stamp("started", count > 1 ? `${count} events collapsed by debounce:` : "");

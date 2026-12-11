@@ -158,12 +158,8 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       if (start.conversation) throw new AdmissionRefused("context and from can't be combined: the conversation goes to the first step, which from skips", 400, "bad-from");
       if (start.inputs?.length) throw new AdmissionRefused("inputs and from can't be combined: the inputs go to the first step, which from skips", 400, "bad-from");
     }
-    // In/Out S3: the start hooks, last before the run is written — after the
-    // replay answer and foldrun's own refusals (overlap, a bad from), so a
-    // start that could not go anyway runs no customer code (Codex S3 r1).
-    if (start.beforeCreate) await start.beforeCreate();
     if (from > 1) {
-      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}) });
+      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}), ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}) });
     }
     return enqueueFlowRun(tenant, workspace, start.steps ?? flow.steps, flow.name, flow.model, start.tags ?? [], start.startedBy ?? null, {
       test: start.test,
@@ -178,6 +174,10 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.fence ? { fence: start.fence } : {}),
       ...(start.id ? { id: start.id } : {}),
       ...(start.request ? { request: start.request } : {}),
+      // In/Out S3: the start hooks, asked inside admission — after overlap,
+      // a bad from, a suspended account, a paused project and the waiting
+      // room, before money is held or the record written (Codex S3 r1, r2).
+      ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}),
     });
   };
   // An overlap: skip flow and an A2A start need the read and the write

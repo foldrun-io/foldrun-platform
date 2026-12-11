@@ -29,6 +29,7 @@
 // sale, nothing is opened, and the flow's page says so. Open time is put on
 // the ledger in slices (billing().socketSession), the runs as any run.
 
+import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -442,7 +443,7 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // A refusal is final for the message (403); busy (503) is tried again
     // where the stream can replay it.
     const beforeCreate = async () => {
-      const v = await startVerdict({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name }, targetHooks: flow.hooks, caller: { kind: "unattributed" }, task: msg.text });
+      const v = await startVerdict({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: msg.text });
       if (!v.allow) {
         await auditStartRefused({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name } }, v);
         throw startError(v);
