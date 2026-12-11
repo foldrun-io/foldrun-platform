@@ -36,7 +36,7 @@ export function withDeadline(p: Promise<boolean>, ms = CHECK_DEADLINE_MS): Promi
 }
 
 /** The shared slots, as indexes into a BigInt64Array. */
-export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedgedSince: 8, claimRenewalAge: 9 } as const;
+export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6, bootWaitAt: 7, poolWedgedSince: 8, claimRenewedAt: 9 } as const;
 export const SLOTS = 10;
 
 /** A check's answer in one slot: not configured, answered, or did not. */
@@ -61,9 +61,9 @@ export interface HealthSnapshot {
   /** Since when the pool's check has failed while a connection of its own
    *  answered (this process's pool stuck, not the database); 0 when not. */
   poolWedgedSince: number;
-  /** How long ago the least recently renewed claim this worker drives was
-   *  renewed (queue.ts oldestClaimRenewalAge); 0 when it drives none. */
-  claimRenewalAge: number;
+  /** When the least recently renewed claim this worker drives was renewed
+   *  (queue.ts oldestClaimRenewedAt); 0 when it drives none. */
+  claimRenewedAt: number;
 }
 
 export interface HealthLimits {
@@ -87,7 +87,12 @@ export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits
     blockedMs: Number(env.FOLDRUN_WORKER_BLOCKED_MS) || 10 * 60_000,
     bootMs: Number(env.FOLDRUN_WORKER_BOOT_MS) || 15 * 60_000,
     databaseDownMs: Number(env.FOLDRUN_WORKER_DATABASE_DOWN_MS) || 2 * 60_000,
-    claimSafeMs: Math.max(60_000, (Number(env.FOLDRUN_CLAIM_STALE_MS) || 30 * 60_000) - 5 * 60_000),
+    // Never below two renewal intervals (queue.ts CLAIM_RENEW_MS, a third of
+    // the window), so a healthy claim between renewals never trips it (Codex r12).
+    claimSafeMs: (() => {
+      const stale = Number(env.FOLDRUN_CLAIM_STALE_MS) || 30 * 60_000;
+      return Math.max(stale - 5 * 60_000, 2 * Math.max(10_000, Math.floor(stale / 3)) + 30_000);
+    })(),
   };
 }
 
@@ -171,7 +176,7 @@ export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLi
   // and two would drive one run (Codex r9-r11). Before that it restarts: its
   // claims are then a dead owner's, handed back by lease. The claims' own
   // renewals are the clock: a health check that passes renews nothing.
-  if (s.claimRenewalAge > limits.claimSafeMs) return { ...v, alive: false, reason: "claims_unrenewed" };
+  if (s.claimRenewedAt > 0 && now - s.claimRenewedAt > limits.claimSafeMs) return { ...v, alive: false, reason: "claims_unrenewed" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
   if (!s.ready && checkedRecently && s.databaseUpSince > 0 && now - Math.max(s.databaseUpSince, s.bootWaitAt) > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
@@ -198,7 +203,7 @@ export function readSnapshot(slots: BigInt64Array): HealthSnapshot {
     databaseUpSince: at(SLOT.databaseUpSince),
     bootWaitAt: at(SLOT.bootWaitAt),
     poolWedgedSince: at(SLOT.poolWedgedSince),
-    claimRenewalAge: at(SLOT.claimRenewalAge),
+    claimRenewedAt: at(SLOT.claimRenewedAt),
   };
 }
 
@@ -223,8 +228,8 @@ export function startHealth(opts: {
   checks: () => Promise<{ database: boolean | null; redis: boolean | null; poolWedged?: boolean }>;
   /** When boot last waited on the database (boot.ts databaseWaitAt). */
   bootWaitAt?: () => number;
-  /** The oldest unrenewed claim's age (queue.ts oldestClaimRenewalAge). */
-  claimRenewalAge?: () => number;
+  /** When the oldest unrenewed claim was renewed (queue.ts oldestClaimRenewedAt). */
+  claimRenewedAt?: () => number;
 }): HealthHandle {
   const slots = new BigInt64Array(new SharedArrayBuffer(SLOTS * 8));
   const limits = healthLimits();
@@ -261,7 +266,7 @@ export function startHealth(opts: {
     const age = opts.tickAge();
     Atomics.store(slots, SLOT.tickAt, BigInt(age > 0 ? now - age : 0));
     Atomics.store(slots, SLOT.bootWaitAt, BigInt(opts.bootWaitAt?.() ?? 0));
-    Atomics.store(slots, SLOT.claimRenewalAge, BigInt(Math.round(opts.claimRenewalAge?.() ?? 0)));
+    Atomics.store(slots, SLOT.claimRenewedAt, BigInt(Math.round(opts.claimRenewedAt?.() ?? 0)));
   };
   beat();
   let checking = false;

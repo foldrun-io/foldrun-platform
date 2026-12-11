@@ -12,7 +12,7 @@ import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthS
 
 const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000, claimSafeMs: 1_500_000 };
 const now = 10_000_000;
-const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0, poolWedgedSince: 0, claimRenewalAge: 0 };
+const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000, bootWaitAt: 0, poolWedgedSince: 0, claimRenewedAt: 0 };
 
 test("the verdict: ready and fresh is ok; before boot is not", () => {
   const v = healthVerdict(fresh, now, limits);
@@ -59,7 +59,7 @@ test("checks that stop answering are not read as fine", async () => {
   assert.equal(await withDeadline(Promise.resolve(true), 50), true);
 });
 
-test("liveness: a database or Redis that does not answer never kills the worker (11 Dec 2026)", () => {
+test("liveness: a database or Redis that does not answer never kills the worker (11 Dec 2026)", async () => {
   // RDS restarting: the database check fails, the ticks fail with it and go stale.
   const dbDown = { ...fresh, database: false, databaseUpSince: 0, tickAt: now - 400_000 };
   assert.equal(healthVerdict(dbDown, now, limits).ok, false, "readiness takes it out of service");
@@ -70,11 +70,15 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits).alive, true, "checks that hang are a store's trouble, not the process's");
   // Codex r9-r11: a claim unrenewed for the stale window less five minutes restarts the worker, so no booting
   // worker hands it out by age while this one still drives it. The claims' own renewals are the clock.
-  assert.equal(livenessVerdict({ ...dbDown, claimRenewalAge: 1_400_000 }, now, limits).alive, true, "a claim 23 minutes unrenewed: ridden out");
-  const past = livenessVerdict({ ...dbDown, claimRenewalAge: 1_501_000 }, now, limits);
+  assert.equal(livenessVerdict({ ...dbDown, claimRenewedAt: now - 1_400_000 }, now, limits).alive, true, "a claim 23 minutes unrenewed: ridden out");
+  const past = livenessVerdict({ ...dbDown, claimRenewedAt: now - 1_501_000 }, now, limits);
   assert.deepEqual([past.alive, past.reason], [false, "claims_unrenewed"]);
-  assert.equal(livenessVerdict({ ...fresh, claimRenewalAge: 1_501_000 }, now, limits).alive, false, "a passing health check renews nothing");
-  assert.equal(livenessVerdict({ ...dbDown, ready: false, tickAt: 0, claimRenewalAge: 0 }, now, limits).alive, true, "a worker driving nothing waits however long");
+  assert.equal(livenessVerdict({ ...fresh, claimRenewedAt: now - 1_501_000 }, now, limits).alive, false, "a passing health check renews nothing");
+  assert.equal(livenessVerdict({ ...dbDown, ready: false, tickAt: 0, claimRenewedAt: 0 }, now, limits).alive, true, "a worker driving nothing waits however long");
+  // Codex r12: the deadline stays above two renewal intervals for a short stale window.
+  const { healthLimits } = await import("../src/worker-health.ts");
+  assert.equal(healthLimits({}).claimSafeMs, 1_500_000, "default: 30 min window less 5");
+  assert.ok(healthLimits({ FOLDRUN_CLAIM_STALE_MS: "360000" }).claimSafeMs > 2 * 120_000, "6 min window: above two 2-min renewals");
   // Codex r3: the pool's check fails but the database answers a connection of its own: this process's pool is stuck.
   const wedged = livenessVerdict({ ...dbDown, poolWedgedSince: now - 30_000 }, now, limits);
   assert.deepEqual([wedged.alive, wedged.reason], [false, "stale"], "a wedged pool with stale ticks is replaced");

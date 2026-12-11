@@ -19,7 +19,7 @@ import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.
 import { boot, databaseWaitAt } from "./boot.ts";
 import { databaseEnabled, databaseReady, databaseAnswersOutsidePool } from "./db.ts";
 import { cacheEnabled, cacheReady } from "./cache.ts";
-import { workerTickAge, oldestClaimRenewalAge } from "./queue.ts";
+import { workerTickAge, oldestClaimRenewedAt } from "./queue.ts";
 import { startHealth, withDeadline } from "./worker-health.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
@@ -35,7 +35,7 @@ function serveHealth() {
     version: process.env.FOLDRUN_VERSION ?? null,
     tickAge: () => workerTickAge(),
     bootWaitAt: databaseWaitAt,
-    claimRenewalAge: () => oldestClaimRenewalAge(),
+    claimRenewedAt: oldestClaimRenewedAt,
     checks: async () => {
       const pooled = databaseEnabled() ? databaseReady() : null;
       const [database, redis] = await Promise.all([

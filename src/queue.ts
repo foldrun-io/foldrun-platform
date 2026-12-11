@@ -1705,7 +1705,7 @@ async function freshBeforeRun(tenant: string, workspace: string): Promise<void> 
 }
 
 export async function claimNext(): Promise<
-  { job: QueueJob; release: () => Promise<void>; touch: () => Promise<void>; token?: string } | null
+  { job: QueueJob; release: () => Promise<void>; touch: () => Promise<boolean>; token?: string } | null
 > {
   if (databaseEnabled()) {
     let job: Awaited<ReturnType<typeof claimNextDb>> = null;
@@ -1760,7 +1760,7 @@ export async function claimNext(): Promise<
     }
     try {
       const job = JSON.parse(fs.readFileSync(to, "utf8")) as QueueJob;
-      return { job, release: async () => fs.rmSync(to, { force: true }), touch: async () => {} };
+      return { job, release: async () => fs.rmSync(to, { force: true }), touch: async () => true };
     } catch {
       fs.rmSync(to, { force: true }); // unreadable job — drop it, the run
       continue; //                       record survives for reconcile to see
@@ -2431,18 +2431,20 @@ export async function claimInSlot<T>(slot: { take(): void; give(): void }, claim
   return got;
 }
 
-/** When each claim this process drives was last renewed (or taken). */
-const claimRenewedAt = new Map<string, number>();
+/** Each claim this process drives: when it was last renewed (or taken). */
+const claimRenewals = new Set<{ at: number; active: boolean }>();
 
-/** How long ago the least recently renewed claim this process drives was
- *  last renewed; 0 when it drives none. A database out of reach stops the
+/** When the least recently renewed claim this process drives was last
+ *  renewed; 0 when it drives none. A database out of reach stops the
  *  renewals, and past FOLDRUN_CLAIM_STALE_MS a booting worker hands such a
  *  claim out by age, so liveness restarts this worker before that (Codex
- *  review, 11 Dec 2026: the claims' own clock, not the health check's). */
-export function oldestClaimRenewalAge(now = Date.now()): number {
-  let oldest = Infinity;
-  for (const at of claimRenewedAt.values()) oldest = Math.min(oldest, at);
-  return oldest === Infinity ? 0 : Math.max(0, now - oldest);
+ *  review, 11 Dec 2026: the claims' own clock, not the health check's). The
+ *  time, not an age: the probe thread ages it with its own clock, so a held
+ *  main loop cannot freeze it. */
+export function oldestClaimRenewedAt(): number {
+  let oldest = 0;
+  for (const r of claimRenewals) if (r.active && (oldest === 0 || r.at < oldest)) oldest = r.at;
+  return oldest;
 }
 
 /** When this process last finished a queue tick. A worker whose event
@@ -2532,10 +2534,13 @@ export function startWorker() {
         // The same beat renews the run's egress leases: a step's
         // credentials stay reachable for exactly as long as it is driven,
         // however long that is — the platform sets no clock on user work.
-        claimRenewedAt.set(claim.job.runId, Date.now());
+        // This claim's own renewal record: only a renewal that updated the
+        // row this worker still owns counts, and a heartbeat that answers after
+        // the run ended changes nothing (Codex r12).
+        const renewal = { at: Date.now(), active: true };
+        claimRenewals.add(renewal);
         const heartbeat = setInterval(() => {
-          // Only a renewal that landed counts (liveness reads the oldest).
-          void claim.touch().then(() => void claimRenewedAt.set(claim.job.runId, Date.now())).catch(() => {});
+          void claim.touch().then((renewed) => { if (renewed && renewal.active) renewal.at = Date.now(); }).catch(() => {});
           void renewEgressLeases(claim.job.runId).catch(() => {});
         }, CLAIM_RENEW_MS);
         heartbeat.unref?.();
@@ -2733,7 +2738,8 @@ export function startWorker() {
           opsError("worker.run_threw", err, { runId: claim.job.runId });
         } finally {
           driving.delete(claim.job.runId);
-          claimRenewedAt.delete(claim.job.runId);
+          renewal.active = false;
+          claimRenewals.delete(renewal);
           clearInterval(heartbeat);
           // A detached run was handed back already; releasing it here would
           // delete the job the next driver is about to claim (release is by

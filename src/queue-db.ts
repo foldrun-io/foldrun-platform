@@ -339,14 +339,18 @@ export async function handBackDb(runId: string, owner: string, notBefore?: strin
   return rows.length > 0;
 }
 
-/** Renew a claim, so a long run is not mistaken for an abandoned one. */
-export async function touchClaimDb(runId: string, owner: string): Promise<void> {
+/** Renew a claim, so a long run is not mistaken for an abandoned one. False
+ *  when the claim is no longer `owner`'s (another worker recovered it): that
+ *  is not a renewal, and the driver's liveness clock must not count it. */
+export async function touchClaimDb(runId: string, owner: string): Promise<boolean> {
   const q = orm();
-  if (!q) return;
-  await q
+  if (!q) return true;
+  const rows = await q
     .update(queue)
     .set({ claimedAt: sql`now()` })
-    .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)));
+    .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
+    .returning({ id: queue.id });
+  return rows.length > 0;
 }
 
 /** The queue's busiest accounts, by rank, never by name (FOL-123): each
