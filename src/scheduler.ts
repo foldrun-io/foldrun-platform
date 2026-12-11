@@ -71,6 +71,8 @@ import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow } from "./trigger-gate.ts";
+import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
+import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
@@ -1055,7 +1057,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const body = w.body.slice(0, 20_000);
       // A page that flaps between two versions is a burst; `debounce:` is
       // what turns it back into one run.
-      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true });
+      // Held, it carries the address it was fetched from: a flow since moved
+      // to another one does not run on this content (Codex).
+      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true, ...(w.flow.debounce ? { deliveryRevision: selectorRevision(w.flow), arrivedAt: arrivalNow() } : {}) });
       if (!gate.admit) {
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, reason: gate.reason });
         continue;
@@ -1096,7 +1100,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     // delivery's door checks are compared with the flow's as deployed (below).
     // A chained or storage burst too: where its events had to come from
     // (after:/on:, path:) is compared the same way.
-    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket", previous_run: "flow", storage_event: "storage" } as Record<string, string>)[b.tag];
+    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket", previous_run: "flow", storage_event: "storage", watched_content: "watch" } as Record<string, string>)[b.tag];
     const fromDisk = Boolean(listed && doorTrigger);
     let flow: FlowInfo | undefined;
     try {
@@ -1168,6 +1172,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
             // Held by a copy from before fingerprints (a rollout): what it
             // passed cannot be confirmed, so it is not run (Codex).
+            // A watch's from before fingerprints is the platform's own fetch,
+            // with no door to have passed: fired as it was, never lost.
+            if (!burst.deliveryRevision && burst.tag === "watched_content") return;
             if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
             let now: Awaited<ReturnType<typeof doorRevisionNow>>;
             try {

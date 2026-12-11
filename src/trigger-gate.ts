@@ -290,7 +290,7 @@ export type Admission =
 const UNWRITTEN = Symbol("unwritten");
 
 /** The doors whose held events carry a fingerprint of what they passed. */
-const DOOR_TAGS = new Set(["webhook_payload", "email", "socket_message", "previous_run", "storage_event"]);
+const DOOR_TAGS = new Set(["webhook_payload", "email", "socket_message", "previous_run", "storage_event", "watched_content"]);
 
 /** A read admitTrigger makes before it writes anything: its failure is
  *  marked, so a caller that can read the delivery again knows nothing was
@@ -659,7 +659,11 @@ async function olderKnown(tenant: string, workspace: string, flow: string, key: 
   const request = deliveryRequest(flow, key);
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
   if (requestRowsKept() && (await requestRow(tenant, workspace, request))) return true;
-  // No row: a workspace still on files (or an install without the database).
+  // No row: only a workspace still on files (or an install without the
+  // database) can have a run without one — never a scan of a database
+  // workspace's history on every fresh event (Codex).
+  const { recordsOnFiles } = await import("./run-requests.ts");
+  if (requestRowsKept() && !recordsOnFiles(tenant, workspace)) return false;
   const { runOfRequest } = await import("./run-lookup.ts");
   const { deletedRequestRun } = await import("../../foldrun-core/src/store.ts");
   return Boolean(runOfRequest(tenant, workspace, request) ?? deletedRequestRun(tenant, workspace, request));
@@ -921,7 +925,7 @@ export async function doorRevisionNow(tenant: string, workspace: string, flow: F
   if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);
   if (tag === "email") return { revision: emailDeliveryRevisionNow(tenant, workspace, flow) };
   if (tag === "socket_message") return { revision: await (await import("./socket-triggers.ts")).socketRevisionNow(tenant, workspace, flow) };
-  if (tag === "previous_run" || tag === "storage_event") return { revision: selectorRevision(flow) };
+  if (tag === "previous_run" || tag === "storage_event" || tag === "watched_content") return { revision: selectorRevision(flow) };
   return { unreadable: `no door for ${tag}` };
 }
 

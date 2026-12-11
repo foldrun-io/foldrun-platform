@@ -391,3 +391,31 @@ test("In/Out S3: a webhook burst held with no record of its door checks is refus
     w.done();
   }
 });
+
+test("a debounced watch burst runs only on content from the address the flow watches now; one held from before fingerprints still fires", async () => {
+  const at = (url: string) => `---\nname: page\ntrigger: watch\nurl: ${url}\ndebounce: 1\n---\n1. [[a]] — read it\n`;
+  const w = workspace({ page: at("https://a.example/") });
+  try {
+    const f = parseFlow("page.md", at("https://a.example/"));
+    await admitTrigger("acme", "desk", f, { body: "from a", tag: "watched_content", ...(await checked(f, "watched_content")) });
+    // Moved to another address before it fired: never run on a's content.
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows/page.md"), at("https://b.example/"));
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("page").length, 0, "a's content is not b's");
+  } finally {
+    w.done();
+  }
+});
+
+test("a watch burst held by a version before fingerprints is the platform's own fetch: fired as it was, never lost", async () => {
+  const w = workspace({ seen: "---\nname: seen\ntrigger: watch\nurl: https://a.example/\ndebounce: 1\n---\n1. [[a]] — read it\n" });
+  try {
+    const fsx = await import("../src/flow-state.ts");
+    await fsx.mergeBurst("acme", "desk", "seen", { firesAt: Date.now() - 1_000, arrivedAt: Date.now() - 1_000, body: "old", tag: "watched_content" });
+    // (A minute no other test ticks: a tick runs once per minute.)
+    await tick(new Date(Date.now() + 17 * 60_000));
+    assert.equal(runsOf("seen").length, 1);
+  } finally {
+    w.done();
+  }
+});
