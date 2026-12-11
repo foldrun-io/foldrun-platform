@@ -19,7 +19,7 @@ import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow
 import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
-import { enqueueFlowRun, liveClaimedRuns, afterReconciled } from "./queue.ts";
+import { enqueueFlowRun, liveClaimedRunsOrThrow, afterReconciled } from "./queue.ts";
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
@@ -941,7 +941,19 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Runs other worker pods are driving, so the reconcile inside leaves them
   // alone. Asked only when there is a database to ask — on the file queue
   // this process is the only driver, and the call stays synchronous.
-  const live = databaseEnabled() ? await liveClaimedRuns() : undefined;
+  // A read that failed skips this tick rather than reading as "nothing is
+  // live": the reconcile below would close runs other workers are driving.
+  // A worker now rides out a database outage instead of being restarted, so
+  // this tick runs all through one (Codex review, 11 Dec 2026).
+  let live: Set<string> | undefined;
+  if (databaseEnabled()) {
+    try {
+      live = await liveClaimedRunsOrThrow();
+    } catch (err) {
+      opsError("scheduler.live_claims_unreadable", err, {}, "warn");
+      return [];
+    }
+  }
   if (!scoped) sweepDue = false;
   // Each account's pause windows, read once a tick: findDueFlows is
   // synchronous, and a fire inside a pause is not one to make up.

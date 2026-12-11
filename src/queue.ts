@@ -1705,7 +1705,7 @@ async function freshBeforeRun(tenant: string, workspace: string): Promise<void> 
 }
 
 export async function claimNext(): Promise<
-  { job: QueueJob; release: () => Promise<void>; touch: () => Promise<void>; token?: string } | null
+  { job: QueueJob; release: () => Promise<void>; touch: () => Promise<boolean>; token?: string } | null
 > {
   if (databaseEnabled()) {
     let job: Awaited<ReturnType<typeof claimNextDb>> = null;
@@ -1760,7 +1760,7 @@ export async function claimNext(): Promise<
     }
     try {
       const job = JSON.parse(fs.readFileSync(to, "utf8")) as QueueJob;
-      return { job, release: async () => fs.rmSync(to, { force: true }), touch: async () => {} };
+      return { job, release: async () => fs.rmSync(to, { force: true }), touch: async () => true };
     } catch {
       fs.rmSync(to, { force: true }); // unreadable job — drop it, the run
       continue; //                       record survives for reconcile to see
@@ -2313,13 +2313,14 @@ export async function holdsWorkerLease(now = Date.now()): Promise<boolean> {
  * file queue there is one worker, whose own drivingRuns set says what it
  * holds; its pending files are read the same way.
  */
-export async function liveClaimedRuns(): Promise<Set<string>> {
+// A read that failed is thrown, never an empty set: a reconcile closes every
+// run not in this set, so "the database did not answer" read as "nothing is
+// live" would fail runs other workers are driving (Codex review, 11 Dec 2026:
+// boot retries while the database is out and the scheduler ticks through an
+// outage now that liveness leaves the worker running).
+export async function liveClaimedRunsOrThrow(): Promise<Set<string>> {
   if (!databaseEnabled()) return new Set();
-  try {
-    return await queuedRunIdsDb();
-  } catch {
-    return new Set();
-  }
+  return queuedRunIdsDb();
 }
 
 /** Hand the lease back on a clean shutdown, so the next worker starts driving
@@ -2411,6 +2412,41 @@ export function assertIsolationSafe(): void {
   );
 }
 
+/**
+ * Take a slot, then claim; give the slot back when nothing was claimed or
+ * the claim threw. A claim that threw (the database or its pooler refusing,
+ * 11 Dec 2026) kept its slot for good, so a worker that rode out an outage
+ * came back with every slot taken and never claimed again.
+ */
+export async function claimInSlot<T>(slot: { take(): void; give(): void }, claim: () => Promise<T | null>): Promise<T | null> {
+  slot.take();
+  let got: T | null;
+  try {
+    got = await claim();
+  } catch (err) {
+    slot.give();
+    throw err;
+  }
+  if (!got) slot.give();
+  return got;
+}
+
+/** Each claim this process drives: when it was last renewed (or taken). */
+const claimRenewals = new Set<{ at: number; active: boolean }>();
+
+/** When the least recently renewed claim this process drives was last
+ *  renewed; 0 when it drives none. A database out of reach stops the
+ *  renewals, and past FOLDRUN_CLAIM_STALE_MS a booting worker hands such a
+ *  claim out by age, so liveness restarts this worker before that (Codex
+ *  review, 11 Dec 2026: the claims' own clock, not the health check's). The
+ *  time, not an age: the probe thread ages it with its own clock, so a held
+ *  main loop cannot freeze it. */
+export function oldestClaimRenewedAt(): number {
+  let oldest = 0;
+  for (const r of claimRenewals) if (r.active && (oldest === 0 || r.at < oldest)) oldest = r.at;
+  return oldest;
+}
+
 /** When this process last finished a queue tick. A worker whose event
  *  loop is blocked — a stalled NFS read inside a sync fs call, on
  *  2026-09-25 — keeps its lease and its health endpoint's "ok" while
@@ -2460,12 +2496,14 @@ export function startWorker() {
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this
       // because its claim was synchronous.
-      inFlight += 1;
-      const claim = await claimNext();
-      if (!claim) {
-        inFlight -= 1;
-        return;
-      }
+      const claim = await claimInSlot(
+        {
+          take: () => void (inFlight += 1),
+          give: () => void (inFlight -= 1),
+        },
+        claimNext,
+      );
+      if (!claim) return;
 
       driving.set(claim.job.runId, { job: claim.job, token: claim.token });
       void (async () => {
@@ -2496,8 +2534,13 @@ export function startWorker() {
         // The same beat renews the run's egress leases: a step's
         // credentials stay reachable for exactly as long as it is driven,
         // however long that is — the platform sets no clock on user work.
+        // This claim's own renewal record: only a renewal that updated the
+        // row this worker still owns counts, and a heartbeat that answers after
+        // the run ended changes nothing (Codex r12).
+        const renewal = { at: Date.now(), active: true };
+        claimRenewals.add(renewal);
         const heartbeat = setInterval(() => {
-          void claim.touch().catch(() => {});
+          void claim.touch().then((renewed) => { if (renewed && renewal.active) renewal.at = Date.now(); }).catch(() => {});
           void renewEgressLeases(claim.job.runId).catch(() => {});
         }, CLAIM_RENEW_MS);
         heartbeat.unref?.();
@@ -2695,6 +2738,8 @@ export function startWorker() {
           opsError("worker.run_threw", err, { runId: claim.job.runId });
         } finally {
           driving.delete(claim.job.runId);
+          renewal.active = false;
+          claimRenewals.delete(renewal);
           clearInterval(heartbeat);
           // A detached run was handed back already; releasing it here would
           // delete the job the next driver is about to claim (release is by

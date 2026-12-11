@@ -5,7 +5,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { transientDatabaseError, transientReason, retryWhileTransient, bootComplete, markBooted } from "../src/boot.ts";
+import { transientDatabaseError, transientReason, retryWhileTransient, bootComplete, markBooted, databaseWaitAt } from "../src/boot.ts";
+import { DrizzleQueryError } from "drizzle-orm/errors";
 
 const pgError = (code: string, message = "boom") => Object.assign(new Error(message), { code });
 
@@ -37,6 +38,41 @@ test("the pooler's own errors and a migration lock that waited too long are tran
   assert.equal(transientReason(pgError("53300")), "database_full");
   assert.equal(transientReason(new Error("timeout expired")), "connect");
   assert.equal(transientReason(new Error("syntax error")), null);
+});
+
+test("a pooler refusal under a drizzle query is transient: the reason is found on the error it wraps (11 Dec 2026)", () => {
+  // What recoverQueue threw at boot after the RDS restart: drizzle's wrapper,
+  // no code, the driver's 08P01 as its cause.
+  const pooler = (message: string) => Object.assign(new Error(message), { code: "08P01", severity: "ERROR" });
+  for (const m of [
+    "server login has been failing, cached error: connect failed (server_login_retry)",
+    "no more connections allowed (max_client_conn)",
+    "pgbouncer cannot connect to server",
+  ]) {
+    const wrapped = new DrizzleQueryError("select * from jobs where claimed_by is not null", [], pooler(m));
+    assert.equal(transientReason(wrapped), "pooler", m);
+  }
+  assert.equal(transientReason(new Error("Query read timeout")), "connect", "boot's pooled probe: a pooler that took the connection and never answered (Codex r1)");
+  const reset = new DrizzleQueryError("select 1", [], Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }));
+  assert.equal(transientReason(reset), "connect", "a connection reset under a query");
+  // A real SQL fault under drizzle stays fatal.
+  const sql = new DrizzleQueryError("select nope", [], Object.assign(new Error('column "nope" does not exist'), { code: "42703", severity: "ERROR" }));
+  assert.equal(transientReason(sql), null);
+});
+
+test("the worker's boot waits out a drizzle-wrapped pooler refusal instead of exiting", async () => {
+  let calls = 0;
+  const got = await retryWhileTransient(
+    async () => {
+      calls++;
+      if (calls < 3) throw new DrizzleQueryError("select 1", [], Object.assign(new Error("server login has been failing, cached error: connect failed (server_login_retry)"), { code: "08P01" }));
+      return "loops started";
+    },
+    () => 1,
+  );
+  assert.equal(got, "loops started");
+  assert.equal(calls, 3);
+  assert.ok(Date.now() - databaseWaitAt() < 5_000, "the wait is recorded, for liveness's stuck-boot clock");
 });
 
 test("a failure that is not about reaching the database stays fatal", () => {

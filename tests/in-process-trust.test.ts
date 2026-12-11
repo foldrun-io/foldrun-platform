@@ -69,6 +69,26 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   const unknown = await trustFactsNow({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw new Error("settings down"); }, ack: () => false });
   assert.equal(unknown.openSignup, true);
   await assert.rejects(assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }), /refusing to start: the account list could not be read/);
+  // The database or its pooler out for now (11 Dec 2026): thrown with the read's error as its cause, so boot
+  // waits it out (transientReason walks causes) instead of exiting; an unreadable list for another reason stays fatal.
+  const { transientReason } = await import("../src/boot.ts");
+  const pooler = Object.assign(new Error("server login has been failing, cached error: connect failed (server_login_retry)"), { code: "08P01" });
+  const out = await assertInProcessTrust({ env, tenants: () => [], people: async () => { throw pooler; }, openSignup: () => false, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.match(String((out as Error).message), /refusing to start yet/);
+  assert.equal(transientReason(out), "pooler", "boot's retry recognises it");
+  const eio = await assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.equal(transientReason(eio), null, "a disk error is not waited out");
+  // The sign-up door unreadable for now (Codex r7): refused, and waited out.
+  const door = await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.equal(transientReason(door), "pooler");
+  // Two accounts read and the door unreadable (Codex r8): refused for the accounts, fatal, not waited out.
+  const two = await assertInProcessTrust({ env, tenants: () => ["acme", "beta"], people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.match(String((two as Error).message), /^refusing to start: /);
+  assert.equal(transientReason(two), null);
+  // The account folders unreadable for a disk error and the door for the pooler (Codex r9): the disk error stays fatal.
+  const both = await assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [owner], openSignup: () => { throw pooler; }, ack: () => false }).then(() => null, (e: unknown) => e);
+  assert.match(String((both as Error).message), /^refusing to start: /);
+  assert.equal(transientReason(both), null);
   const warned: string[] = [];
   await assertInProcessTrust({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => false, ack: () => false }, (t) => warned.push(t));
   assert.deepEqual(warned, [IN_PROCESS_WARNING]);

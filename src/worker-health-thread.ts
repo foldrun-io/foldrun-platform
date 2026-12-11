@@ -5,11 +5,14 @@
 //   GET /healthz: 200 when ok, else 503, with
 //   { ok, role, version, database, redis, tickAgeMs, stale, loopLagMs,
 //     blocked, checkedAgeMs }
+//   GET /healthz with x-foldrun-probe: live (the liveness and startup
+//   probes): 200 unless a restart would help (livenessVerdict), with
+//   { alive, reason } added.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import http from "node:http";
 import { workerData } from "node:worker_threads";
-import { healthVerdict, readSnapshot, type HealthLimits } from "./worker-health.ts";
+import { healthVerdict, livenessVerdict, readSnapshot, PROBE_HEADER, type HealthLimits } from "./worker-health.ts";
 
 const { slots, port, version, limits } = workerData as {
   slots: BigInt64Array;
@@ -21,6 +24,12 @@ const { slots, port, version, limits } = workerData as {
 const server = http.createServer((req, res) => {
   if (req.method !== "GET" || !/^\/healthz\/?$/.test(req.url ?? "")) {
     res.writeHead(404).end();
+    return;
+  }
+  if (req.headers[PROBE_HEADER] === "live") {
+    const l = livenessVerdict(readSnapshot(slots), Date.now(), limits);
+    res.writeHead(l.alive ? 200 : 503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ role: "worker", version, ...l }));
     return;
   }
   const v = healthVerdict(readSnapshot(slots), Date.now(), limits);

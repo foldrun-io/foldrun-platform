@@ -19,7 +19,7 @@ import path from "node:path";
 import { installPlatform } from "./index.ts";
 import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
-import { migrate, databaseEnabled, assertDirectUrlForPooler, assertDatabaseTlsVerified } from "./db.ts";
+import { migrate, databaseEnabled, assertDirectUrlForPooler, assertDatabaseTlsVerified, db } from "./db.ts";
 import { loadTenantKeys, ensureTenantKey, rewrapTenantKeys, rootKeyProvider, startTenantKeyRefresh } from "./tenant-keys.ts";
 import { rewrapTenantSecrets, sealVaultBindings, vaultWritesBound } from "../../foldrun-core/src/secrets.ts";
 import { listTenants, accountDir } from "../../foldrun-core/src/store.ts";
@@ -41,7 +41,7 @@ import { importOperatorFiles } from "./admin.ts";
 import { syncAllGalleryCopies } from "./gallery.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
 import { assertInProcessTrust } from "./in-process-trust.ts";
-import { liveClaimedRuns, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
+import { liveClaimedRunsOrThrow, importQueueToDatabase, recoverQueue, startWorker, assertIsolationSafe, afterReconciled } from "./queue.ts";
 import { startScheduler } from "./scheduler.ts";
 import { startAssistantWorker } from "./assistant/jobs.ts";
 import { startEgressRotationRecovery } from "./egress-proxy.ts";
@@ -282,7 +282,11 @@ export async function boot(role: Role = roleOf()): Promise<void> {
     await prepareEgress();
     return;
   }
-  await prepare();
+  // A database (or its pooler) that is restarting is waited out, never a
+  // reason to exit: on 11 Dec 2026 an RDS restart left PgBouncer answering
+  // "server login has been failing" (08P01) for minutes after the database
+  // was back, and every worker exited at boot into the same failure.
+  await prepareWhenDatabaseAnswers();
   // egress runs the proxy alone (egress.ts starts it): no queue, no
   // scheduler, so restarting the worker no longer takes it down. The
   // assistant role runs its own loop alone, the same way.
@@ -350,14 +354,26 @@ export function transientDatabaseError(err: unknown): boolean {
  *  it longer than FOLDRUN_MIGRATION_LOCK_WAIT_MS), a full database, or a
  *  connection that would not open. null: not about reaching the database. */
 export function transientReason(err: unknown): "pooler" | "lock_wait" | "database_full" | "connect" | null {
+  // The error, or one it wraps: drizzle throws DrizzleQueryError ("Failed
+  // query: ...", no code) with the driver's error as its cause, so a pooler
+  // refusal under a query was read as fatal (11 Dec 2026: worker.boot_failed
+  // 08P01 from recoverQueue, once per worker).
+  for (let e = err, depth = 0; e && typeof e === "object" && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
+    const reason = ownTransientReason(e);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function ownTransientReason(err: unknown): "pooler" | "lock_wait" | "database_full" | "connect" | null {
   const e = err as { code?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : "";
   const message = typeof e?.message === "string" ? e.message : "";
-  if (/pooler error|server login has been failing|query_wait_timeout|no more connections allowed|server conn crashed|server terminated/i.test(message)) return "pooler";
+  if (/pooler error|server login has been failing|query_wait_timeout|no more connections allowed|server conn crashed|server terminated|pgbouncer cannot connect to server/i.test(message)) return "pooler";
   if (code === "55P03" || /canceling statement due to lock timeout/i.test(message)) return "lock_wait";
   if (code === "53300" || /too many (clients|connections)/i.test(message)) return "database_full";
   if (["57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return "connect";
-  if (/timeout exceeded when trying to connect|timeout expired|connection terminated|the database system is (starting up|shutting down)/i.test(message)) return "connect";
+  if (/timeout exceeded when trying to connect|timeout expired|connection terminated|query read timeout|the database system is (starting up|shutting down)/i.test(message)) return "connect";
   return null;
 }
 
@@ -398,6 +414,33 @@ export function prepareWhenDatabaseAnswers(pause: (attempt: number) => number = 
   });
 }
 
+/** How long boot's pooled SELECT 1 may take once it has a connection. */
+const POOL_PROBE_MS = 5_000;
+
+/** One query through the pool every request uses, thrown as it failed (the
+ *  health check's databaseReady() swallows the error, and the retry needs it
+ *  to tell a pooler refusal from a fault). A pooler that takes the connection
+ *  and then never answers is a "Query read timeout" after POOL_PROBE_MS, and
+ *  the pool drops that connection (pg-pool releases it with the error). */
+async function poolAnswers(): Promise<void> {
+  // query_timeout is pg's per-query read deadline; its types leave it out of QueryConfig.
+  const probe: import("pg").QueryConfig & { query_timeout: number } = { text: "SELECT 1", query_timeout: POOL_PROBE_MS };
+  await db()?.query(probe);
+}
+
+
+
+let lastDatabaseWait = 0;
+
+/** When boot last failed on, or finished a pause for, a transient database
+ *  error (0: never). The worker's liveness counts a stuck boot from the later
+ *  of this and the database answering its health check, so a boot that keeps
+ *  retrying (a migration lock another copy holds, the direct connection not
+ *  open yet) is waiting, not stuck. */
+export function databaseWaitAt(): number {
+  return lastDatabaseWait;
+}
+
 /** Run `attempt` until it stops failing with a transient database error. Any
  *  other error is thrown at once. `reset` runs before each new try. */
 export async function retryWhileTransient<T>(attempt: () => Promise<T>, pause: (attempt: number) => number, reset: () => void = () => {}): Promise<T> {
@@ -407,11 +450,13 @@ export async function retryWhileTransient<T>(attempt: () => Promise<T>, pause: (
     } catch (err) {
       const reason = transientReason(err);
       if (!reason) throw err;
+      lastDatabaseWait = Date.now();
       reset();
       const ms = pause(n);
       // Every attempt says why, so a copy that stays not ready has a trail (FOL-742).
       opsLog("warn", "boot.database_unavailable", { attempt: n, ms, reason });
       await new Promise((r) => setTimeout(r, ms));
+      lastDatabaseWait = Date.now();
     }
   }
 }
@@ -438,6 +483,16 @@ async function prepareOnce(): Promise<void> {
       assertDatabaseTlsVerified();
     } catch (err) {
       opsError("db.tls_not_verified", err);
+      throw err;
+    }
+    // The pooled connection answers first: the migration goes to the
+    // database directly, so it passed on 11 Dec 2026 while PgBouncer still
+    // refused every login, and every step after it failed and was skipped
+    // for that boot. Thrown as it failed, so the caller waits it out.
+    try {
+      await poolAnswers();
+    } catch (err) {
+      if (transientReason(err)) opsLog("warn", "db.pool_not_answering", { reason: transientReason(err) });
       throw err;
     }
     try {
@@ -646,9 +701,15 @@ async function prepareOnce(): Promise<void> {
 
 }
 
-/** The worker's half: gallery, reconcile, queue recovery, then the loops. Once. */
+/** The worker's half: gallery, reconcile, queue recovery, then the loops.
+ *  Once, waiting out a database or pooler that is not answering: the queue
+ *  recovery reads the database before any loop starts, and a refusal there
+ *  exited the worker (11 Dec 2026). Here rather than in boot() so every
+ *  caller gets it (foldrun-web instrumentation.ts calls this directly for the
+ *  one-process shape; Codex r5). Every step before startWorker() is one each
+ *  boot already runs, so a fresh pass is safe. */
 export function startLoops(): Promise<void> {
-  started ??= startLoopsOnce();
+  started ??= retryWhileTransient(startLoopsOnce, databaseRetryPause);
   return started;
 }
 
@@ -675,8 +736,13 @@ async function startLoopsOnce(): Promise<void> {
   // Loud, not fatal: on 20 Oct 2026 one account's unreadable agent file threw
   // out of here and the worker never came up for anyone. A run left
   // `running` is closed on the next boot, or by the person who stops it.
+  // The live claims first, outside the try: a database that cannot be read
+  // is thrown to startLoops' retry, which waits it out and tries
+  // again. Never reconciled against an empty set read off a failed query: that
+  // closes runs another worker is driving.
+  const live = await liveClaimedRunsOrThrow();
   try {
-    for (const closed of reconcileAllRuns(Date.now(), await liveClaimedRuns(), afterReconciled)) {
+    for (const closed of reconcileAllRuns(Date.now(), live, afterReconciled)) {
       opsLog("info", "reconcile.closed_abandoned_run", { tenant: closed.tenant, workspace: closed.workspace, runId: closed.runId, count: closed.interrupted.length });
     }
   } catch (err) {

@@ -16,10 +16,10 @@
 // First: the log boundary (FOL-121), before anything that might print.
 import "./ops-boot.ts";
 import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.ts";
-import { boot } from "./boot.ts";
-import { databaseEnabled, databaseReady } from "./db.ts";
+import { boot, databaseWaitAt } from "./boot.ts";
+import { databaseEnabled, databaseReady, databaseAnswersOutsidePool } from "./db.ts";
 import { cacheEnabled, cacheReady } from "./cache.ts";
-import { workerTickAge } from "./queue.ts";
+import { workerTickAge, oldestClaimRenewedAt } from "./queue.ts";
 import { startHealth, withDeadline } from "./worker-health.ts";
 
 const PORT = Number(process.env.FOLDRUN_WORKER_PORT) || 3900;
@@ -34,12 +34,23 @@ function serveHealth() {
     port: PORT,
     version: process.env.FOLDRUN_VERSION ?? null,
     tickAge: () => workerTickAge(),
+    bootWaitAt: databaseWaitAt,
+    claimRenewedAt: oldestClaimRenewedAt,
     checks: async () => {
+      const pooled = databaseEnabled() ? databaseReady() : null;
       const [database, redis] = await Promise.all([
-        databaseEnabled() ? withDeadline(databaseReady()) : Promise.resolve(null),
+        pooled ? withDeadline(pooled) : Promise.resolve(null),
         cacheEnabled() ? withDeadline(cacheReady()) : Promise.resolve(null),
       ]);
-      return { database, redis };
+      // Only while the pool's check fails: did the pooled query itself fail
+      // within its own bounds (checkout 5 s, then the query 5 s; readiness's
+      // 5 s deadline above is shorter, and a slow but working pool must not
+      // count, Codex r6), and does the database answer a connection of its
+      // own? Then the pool is stuck, and liveness may act.
+      const poolWedged = database === false && pooled !== null && (await withDeadline(pooled, 11_000)) === false
+        ? await withDeadline(databaseAnswersOutsidePool(), 6_000)
+        : false;
+      return { database, redis, poolWedged };
     },
   });
 }

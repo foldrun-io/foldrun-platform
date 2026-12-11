@@ -474,6 +474,30 @@ export function db(): Pool | null {
   return pool;
 }
 
+/**
+ * True when the database answers a connection of its own through the same
+ * address as the pool (the pooler where there is one), bounded by `ms`. Asked
+ * only while the pool's own check fails, to tell this process's pool wedged
+ * (every client stuck on a query, so checkout times out) from the database
+ * or pooler out of reach: the first is a reason to restart, the second is not
+ * (worker-health.ts livenessVerdict; Codex review, 11 Dec 2026). One short
+ * connection every ten seconds, and only then.
+ */
+export async function databaseAnswersOutsidePool(ms = 5_000): Promise<boolean> {
+  if (!databaseEnabled()) return false;
+  const client = new Client({ ...connectionConfig(), connectionTimeoutMillis: ms, query_timeout: ms });
+  client.on("error", () => {});
+  try {
+    await client.connect();
+    await client.query("SELECT 1");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 /** The pool's size, idle connections and waiting callers, for a failure log
  *  line (numbers only). Empty when there is no pool yet. */
 export function poolStats(): { total?: number; idle?: number; waiting?: number } {
@@ -848,12 +872,18 @@ export async function migrate(): Promise<string[]> {
   return applied;
 }
 
-/** True when the database answers. Used by healthz, never to gate a request. */
-export async function databaseReady(): Promise<boolean> {
+/** True when the database answers. Used by healthz, never to gate a request.
+ *  Within `ms` once it has a connection (pg's query_timeout): a pooler that
+ *  takes the connection and never answers fails the query, and pg-pool drops
+ *  that connection, so checks every ten seconds cannot pile up checked-out
+ *  clients (Codex review, 11 Dec 2026). */
+export async function databaseReady(ms = 5_000): Promise<boolean> {
   const p = db();
   if (!p) return false;
   try {
-    await p.query("SELECT 1");
+    // query_timeout is pg's per-query read deadline; its types leave it out of QueryConfig.
+    const probe: import("pg").QueryConfig & { query_timeout: number } = { text: "SELECT 1", query_timeout: ms };
+    await p.query(probe);
     return true;
   } catch {
     return false;
