@@ -415,8 +415,13 @@ async function takeOrWait(
       if (v === 2 && cap <= 0) {
         // Taken in Valkey, where every pod counts it; counted here only if
         // Valkey does not answer (Codex).
+        const lim = limitOf();
+        // The limit came back before this second look: the wait is over, refused as the account (Codex).
+        if (lim > 0) {
+          seen.limit = lim;
+          return 1;
+        }
         try {
-          const lim = limitOf();
           const got = Number(await within(1_000, c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(lim), String(cap), id))) as 0 | 1 | 2;
           seen.limit = lim;
           return got;

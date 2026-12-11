@@ -30,7 +30,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
-import { announceSettings, haltedAccount } from "./settings.ts";
+import { announceSettings, forgetAccountDoor, haltedAccount } from "./settings.ts";
 import { auditLog, operatorAccounts } from "./schema.ts";
 import type { OperatorPlan, OperatorWaive } from "./billing.ts";
 
@@ -368,6 +368,8 @@ export async function importOperatorFiles(): Promise<{ accounts: number; audit: 
 
 /** The operator's state about a deleted account goes; its audit stays. */
 export async function deleteAdminState(tenant: string): Promise<boolean> {
+  // Its admission door goes from this pod's snapshot now; others re-read on the notice (or their next poll).
+  forgetAccountDoor(tenant);
   if (!databaseEnabled()) {
     // Its file too (FOL-574): a new account given its name must not inherit its plan or model-key lever.
     const file = stateFile(tenant);

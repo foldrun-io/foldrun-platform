@@ -210,6 +210,12 @@ test("without a database, the door set in the account's state file is read with 
     await updateAdminState(a, { plan: { name: "unlimited" } }, "op", "plan");
     await loadSettings();
     assert.equal(accountLimit("run_start", a), 2);
+    // Deleted and the name given again before any read: no door inherited (Codex).
+    await updateAdminState(a, { plan: { door: "off" } }, "op", "plan");
+    await loadSettings();
+    assert.equal(accountDoor(a), "off");
+    await deleteAdminState(a);
+    assert.equal(accountDoor(a), null);
   } finally {
     await deleteAdminState(a);
     if (was.db === undefined) delete process.env.FOLDRUN_DATABASE_URL;

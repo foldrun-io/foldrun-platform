@@ -1244,6 +1244,12 @@ export function accountDoor(tenant: string, now = Date.now()): AccountDoor | nul
   return snap.doors.get(tenant) ?? null;
 }
 
+/** An account's door forgotten at once (its operator record was deleted):
+ *  a new account given the name must not have it until the next read. */
+export function forgetAccountDoor(tenant: string): void {
+  reg.snap?.doors.delete(tenant);
+}
+
 /** For tests: the snapshot's per-account doors. */
 export function setAccountDoorsForTest(doors: Record<string, AccountDoor>): void {
   reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
