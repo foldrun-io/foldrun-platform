@@ -36,8 +36,11 @@ const toRow = (r: typeof serviceAccounts.$inferSelect): ServiceAccountRow => ({
   deletedAt: iso(r.deletedAt),
 });
 
+/** Always a transaction: inside the caller's, a savepoint; given the pool
+ *  handle or nothing, a transaction of its own — never statements that commit
+ *  one by one, so a tombstone never lands without its keys' revocation (Codex). */
 function inTx<T>(on: Db | undefined, fn: (d: Db) => Promise<T>): Promise<T> {
-  return on ? fn(on) : ormRequired().transaction((t) => fn(t));
+  return (on ?? ormRequired()).transaction((t) => fn(t as unknown as Db));
 }
 
 /** A project's service accounts, oldest first; deleted ones left out. */
@@ -89,7 +92,9 @@ export async function importServiceAccountsDb(rows: ServiceAccountRow[], on?: Db
         deletedAt: r.deletedAt ? new Date(r.deletedAt) : null,
       })),
     )
-    .onConflictDoNothing()
+    // Only the same id is "already there": another account holding a name
+    // live is a conflict to reconcile, so it throws and the file is kept (Codex).
+    .onConflictDoNothing({ target: serviceAccounts.id })
     .returning({ id: serviceAccounts.id });
   return got.length;
 }

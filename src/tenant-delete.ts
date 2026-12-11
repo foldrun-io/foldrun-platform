@@ -205,10 +205,11 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
 
       // Its API keys too: the funnel finds a key by its hash and never asks
       // whether the account is still there (FOL-490).
-      report.keysRevoked = await revokeTenantKeysDb(tenant, t);
       // Its service accounts (In/Out S2) hold their makers' addresses and partners' descriptions: they go,
-      // tombstones included; their keys were revoked just above.
+      // tombstones included — before the keys, the order a disable takes its locks in (account row, then
+      // keys), so the two never deadlock (Codex). Their keys are revoked just below.
       await t.delete(serviceAccounts).where(eq(serviceAccounts.tenant, tenant));
+      report.keysRevoked = await revokeTenantKeysDb(tenant, t);
 
       // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
       // cancelled here (free before its start; one running is stopped, charged its seconds as any cut call), and one
