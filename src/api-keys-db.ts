@@ -323,13 +323,19 @@ export async function revokeServiceAccountKeysDb(tenant: string, serviceAccount:
   // Its own transaction (a savepoint inside the caller's): the revocations and
   // their announcement commit together even when handed the pool (Codex).
   return (on ?? ormRequired()).transaction(async (d) => {
-    const got = await d
-      .update(apiKeys)
-      .set({ revokedAt: new Date() })
-      .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' = ANY(${sql.raw("ARRAY[")}${sql.join(ids.map((i) => sql`${i}`), sql`, `)}${sql.raw("]::text[]")})`))
-      .returning({ id: apiKeys.id });
-    await announceKeys(d, got.map((x) => x.id));
-    return got.map((x) => x.id);
+    const revoked: string[] = [];
+    // In batches, one transaction: a bind parameter per account, and Postgres takes 65,535 (Codex r5).
+    for (let i = 0; i < ids.length; i += 1000) {
+      const batch = ids.slice(i, i + 1000);
+      const got = await d
+        .update(apiKeys)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.revokedAt), sql`${apiKeys.a2a}->>'serviceAccount' IN (${sql.join(batch.map((x) => sql`${x}`), sql`, `)})`))
+        .returning({ id: apiKeys.id });
+      revoked.push(...got.map((x) => x.id));
+    }
+    await announceKeys(d, revoked);
+    return revoked;
   });
 }
 
@@ -411,7 +417,9 @@ export async function renameKeyOwnerDb(tenant: string, from: string, to: string,
     const got = await d
       .update(apiKeys)
       .set({ createdBy: to })
-      .where(and(eq(apiKeys.tenant, tenant), sql`lower(${apiKeys.createdBy}) = ${from.toLowerCase()}`))
+      // A service key keeps its issuer's address as it was when issued: it is the project's, not theirs, and a
+      // later holder of that address is not its issuer (Codex r5).
+      .where(and(eq(apiKeys.tenant, tenant), sql`lower(${apiKeys.createdBy}) = ${from.toLowerCase()}`, sql`(${apiKeys.a2a}->>'serviceAccount') IS NULL`))
       .returning({ id: apiKeys.id });
     await announceKeys(d, got.map((x) => x.id));
     return got.length;

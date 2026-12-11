@@ -361,11 +361,12 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   return report;
 }
 
-/** service-accounts.json.imported-<date> archives, without this account's rows (they name makers and partners). */
+/** service-accounts.json (an import not done yet) and its .imported-<date> archives, without this account's
+ *  rows (they name makers and partners): a later import must not bring them back (Codex r5). */
 export function scrubImportedServiceAccounts(tenant: string): void {
   if (!fs.existsSync(dataRoot())) return;
   for (const name of fs.readdirSync(dataRoot())) {
-    if (!/^service-accounts\.json\.imported-/.test(name)) continue;
+    if (!/^service-accounts\.json(\.imported-.*)?$/.test(name)) continue;
     const rows = readRoot<Array<{ tenant: string }>>(name, []);
     const kept = rows.filter((s) => s.tenant !== tenant);
     if (kept.length !== rows.length) writeRoot(name, kept);

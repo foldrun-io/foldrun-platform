@@ -41,9 +41,11 @@ const toRow = (r: typeof serviceAccounts.$inferSelect): ServiceAccountRow => ({
  *  one by one, so a tombstone never lands without its keys' revocation (Codex). */
 /** The project's lock, shared, for the rest of the caller's transaction: the one its other writers take and a
  *  delete or rename holds while the folder goes or moves (session-messages projectLockName). */
-export async function holdProjectSharedDb(tenant: string, workspace: string, on: DbTx): Promise<void> {
+export async function holdProjectSharedDb(tenant: string, workspace: string, on: DbTx): Promise<boolean> {
   const { projectLockName } = await import("./session-messages.ts");
-  await on.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLockName(tenant, workspace)}, 0))`);
+  // Never waits: the caller holds the install-wide people lock, and a rename or delete may take a while (Codex r5).
+  const got = await on.execute(sql`SELECT pg_try_advisory_xact_lock_shared(hashtextextended(${projectLockName(tenant, workspace)}, 0)) AS ok`);
+  return (got.rows[0] as { ok?: boolean } | undefined)?.ok === true;
 }
 
 /** A transaction, never the pool: a row lock taken on the pool ends with its statement (Codex). */
@@ -137,13 +139,14 @@ export async function insertServiceAccountDb(row: Omit<ServiceAccountRow, "creat
 }
 
 /** Rename or describe it. */
-export async function updateServiceAccountDb(tenant: string, id: string, patch: { name?: string; description?: string | null }, on?: Db): Promise<ServiceAccountRow | null> {
+export async function updateServiceAccountDb(tenant: string, id: string, patch: { name?: string; description?: string | null }, on?: Db, workspace?: string): Promise<ServiceAccountRow | null> {
   const d = on ?? ormRequired();
   try {
     const [r] = await d
       .update(serviceAccounts)
       .set({ ...(patch.name !== undefined ? { name: patch.name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}) })
-      .where(and(eq(serviceAccounts.tenant, tenant), eq(serviceAccounts.id, id), isNull(serviceAccounts.deletedAt)))
+      // The workspace the caller checked, too: a rename that moved it meanwhile makes this match nothing (Codex r5).
+      .where(and(eq(serviceAccounts.tenant, tenant), eq(serviceAccounts.id, id), isNull(serviceAccounts.deletedAt), ...(workspace === undefined ? [] : [eq(serviceAccounts.workspace, workspace)])))
       .returning();
     return r ? toRow(r) : null;
   } catch (err) {
@@ -156,13 +159,14 @@ export async function updateServiceAccountDb(tenant: string, id: string, patch: 
  *  owns, in one transaction. Disabling twice is a no-op; there is no
  *  re-enable that brings a key back: new keys are minted. Returns the keys
  *  revoked, or null when there was no such live account. */
-export async function endServiceAccountDb(tenant: string, id: string, how: "disable" | "delete", on?: Db): Promise<string[] | null> {
+export async function endServiceAccountDb(tenant: string, id: string, how: "disable" | "delete", on?: Db, workspace?: string): Promise<string[] | null> {
   return inTx(on, async (d) => {
     const now = new Date();
     const [r] = await d
       .update(serviceAccounts)
       .set(how === "delete" ? { deletedAt: now, disabledAt: sql`coalesce(${serviceAccounts.disabledAt}, now())` } : { disabledAt: sql`coalesce(${serviceAccounts.disabledAt}, now())` })
-      .where(and(eq(serviceAccounts.tenant, tenant), eq(serviceAccounts.id, id), isNull(serviceAccounts.deletedAt)))
+      // The workspace the caller checked, too: a rename that moved it meanwhile makes this match nothing (Codex r5).
+      .where(and(eq(serviceAccounts.tenant, tenant), eq(serviceAccounts.id, id), isNull(serviceAccounts.deletedAt), ...(workspace === undefined ? [] : [eq(serviceAccounts.workspace, workspace)])))
       .returning({ id: serviceAccounts.id });
     if (!r) return null;
     return revokeServiceAccountKeysDb(tenant, id, d);
