@@ -30,7 +30,7 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, tx } from "./db.ts";
-import { announceSettings, haltedAccount } from "./settings.ts";
+import { announceSettings, forgetAccountDoor, haltedAccount } from "./settings.ts";
 import { auditLog, operatorAccounts } from "./schema.ts";
 import type { OperatorPlan, OperatorWaive } from "./billing.ts";
 
@@ -163,10 +163,13 @@ export async function adminState<S extends AdminState = AdminState>(tenant: stri
 const auditAction = (action: string) => `operator.${action.replaceAll("-", "_")}`;
 
 /** Merge `patch` into the account's admin state and write the audit
- *  line for it — one transaction, so a change without its audit cannot exist. */
+ *  line for it — one transaction, so a change without its audit cannot exist.
+ *  `patch` may be a function of the state as it stands under the row's lock,
+ *  for a change that keeps part of what is there (a plan write that keeps a
+ *  field its caller did not name) without a read another write can overtake. */
 export async function updateAdminState<S extends AdminState = AdminState>(
   tenant: string,
-  patch: Partial<S>,
+  patchOrFn: Partial<S> | ((current: S) => Partial<S>),
   by: string,
   action: string,
   detail?: Record<string, unknown>,
@@ -174,7 +177,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   if (!SAFE.test(tenant)) throw new Error(`bad tenant name: ${tenant}`);
   const at = new Date().toISOString();
   if (!databaseEnabled()) {
-    const next = { ...readStateFile(tenant), ...patch, updatedAt: at, updatedBy: by } as S;
+    const current = readStateFile(tenant) as S;
+    const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
+    const next = { ...current, ...patch, updatedAt: at, updatedBy: by } as S;
     const file = stateFile(tenant);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
@@ -184,7 +189,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   return tx(async (t) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
-    const next = { ...((row?.state as S | undefined) ?? {}), ...patch, updatedAt: at, updatedBy: by } as S;
+    const current = ((row?.state as S | undefined) ?? {}) as S;
+    const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
+    const next = { ...current, ...patch, updatedAt: at, updatedBy: by } as S;
     // JSON drops undefined keys; a jsonb write must drop them the same way,
     // or `{ suspended: undefined }` would not lift a suspension.
     const stored = JSON.parse(JSON.stringify(next)) as S;
@@ -197,8 +204,9 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   });
 }
 
-/** The state keys settings.ts reads for every account. */
-const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspended", "paused"];
+/** The state keys settings.ts reads for every account (`plan` for its
+ *  admission door, OperatorPlan.door). */
+const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspended", "paused", "plan"];
 
 /** Pause or resume runs in the account (`workspace` absent) or one
  *  workspace — the customer's own switch. Read-merge-write in one
@@ -360,16 +368,22 @@ export async function importOperatorFiles(): Promise<{ accounts: number; audit: 
 
 /** The operator's state about a deleted account goes; its audit stays. */
 export async function deleteAdminState(tenant: string): Promise<boolean> {
+  // Once it is gone, its admission door leaves this pod's snapshot at once;
+  // other pods re-read on the notice (or their next poll).
   if (!databaseEnabled()) {
     // Its file too (FOL-574): a new account given its name must not inherit its plan or model-key lever.
     const file = stateFile(tenant);
     if (!fs.existsSync(file)) return false;
     fs.rmSync(file, { force: true });
+    forgetAccountDoor(tenant);
     return true;
   }
   return tx(async (t) => {
     const gone = (await t.delete(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).returning({ tenant: operatorAccounts.tenant })).length === 1;
     if (gone) await announceSettings(t, "grants");
+    return gone;
+  }).then((gone) => {
+    if (gone) forgetAccountDoor(tenant);
     return gone;
   });
 }

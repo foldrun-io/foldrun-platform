@@ -92,6 +92,46 @@ test("a suspension and a pause are heard at once and held at the door of every p
   }
 });
 
+test("an account's door set on its plan is heard at once, and lifted with the plan (11 Dec 2026)", opts, async () => {
+  const { migrate } = await import("../src/db.ts");
+  await migrate();
+  const S = await import("../src/settings.ts");
+  const A = await import("../src/admin.ts");
+  const { accountLimit } = await import("../src/admission.ts");
+  const { listening, stopListening } = await import("../src/pg-listen.ts");
+  const tenant = `door${Date.now()}`;
+  const before = process.env.FOLDRUN_ADMISSION_RUN_START;
+  process.env.FOLDRUN_ADMISSION_RUN_START = "2";
+  try {
+    await S.startSettings();
+    assert.ok(await until(() => listening(S.SETTINGS_CHANNEL)), "LISTEN is in effect");
+    assert.equal(accountLimit("run_start", tenant), 2, "no plan: the setting");
+    // The console's plan write: the whole plan, the door with it.
+    await A.updateAdminState(tenant, { plan: { name: "unlimited", concurrency: 1000, door: "off" } }, "op", "plan");
+    assert.ok(await until(() => S.accountDoor(tenant) === "off"), "the door was heard");
+    assert.equal(accountLimit("run_start", tenant), 0);
+    assert.equal(accountLimit("deploy", tenant), 0);
+    await A.updateAdminState(tenant, { plan: { name: "unlimited", concurrency: 1000, door: 6 } }, "op", "plan");
+    assert.ok(await until(() => S.accountDoor(tenant) === 6), "a number");
+    assert.equal(accountLimit("run_start", tenant), 6);
+    // A write given as a function of the locked row keeps what it does not name.
+    await A.updateAdminState(tenant, (cur) => ({ plan: { ...cur.plan, concurrency: 7 } }), "op", "plan");
+    assert.deepEqual((await A.adminState(tenant)).plan, { name: "unlimited", concurrency: 7, door: 6 });
+    // A plan without a door (or a door that is not one) is the setting again.
+    await A.updateAdminState(tenant, { plan: { name: "unlimited", concurrency: 1000 } }, "op", "plan");
+    assert.ok(await until(() => S.accountDoor(tenant) === null), "and its removal");
+    await A.updateAdminState(tenant, { plan: { door: "wide" } } as never, "op", "plan");
+    await S.pollSettings();
+    assert.equal(accountLimit("run_start", tenant), 2, "a door that does not parse is no override");
+  } finally {
+    if (before === undefined) delete process.env.FOLDRUN_ADMISSION_RUN_START;
+    else process.env.FOLDRUN_ADMISSION_RUN_START = before;
+    await A.deleteAdminState(tenant);
+    S.stopSettings();
+    await stopListening();
+  }
+});
+
 test("only a check of both settings and grants renews the lease; a grants notice applies but extends nothing", opts, async () => {
   const { migrate, ormRequired } = await import("../src/db.ts");
   await migrate();

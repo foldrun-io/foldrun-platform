@@ -233,6 +233,12 @@ export interface OperatorPlan {
   stepVcpu?: number;
   stepMemGiB?: number;
   stepDiskGiB?: number;
+  /** This account's own door at admission (admission.ts, 11 Dec 2026): a
+   *  number is the run starts it may have in progress at once, in place of
+   *  `admission.run_start_per_account`; "off" is no per-account limit at any
+   *  door (deploys, run starts, uploads). The install-wide cap
+   *  (`admission.install_cap`) holds either way. Absent: the settings. */
+  door?: number | "off";
 }
 
 /** Charges a customer does not pay, leg by leg. */

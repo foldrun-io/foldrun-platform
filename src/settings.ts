@@ -674,8 +674,25 @@ interface Snapshot {
   /** Accounts the operator suspended or the customer paused (FOL-237): what
    *  holds their gateway keys and run leases, read with the grants. */
   halted: Map<string, Halt>;
+  /** Accounts whose operator plan sets their own door at admission
+   *  (state.plan.door, admission.ts): a number of run starts at once, or
+   *  "off" for no per-account door. Read with the grants. */
+  doors: Map<string, AccountDoor>;
   /** When the store last answered. */
   at: number;
+}
+
+/** An account's own door at admission (OperatorPlan.door): run starts at
+ *  once, or "off" — no per-account limit at any door (the install's cap still
+ *  holds). */
+export type AccountDoor = number | "off";
+
+/** The plan's `door` as stored, or null when it is not one: a whole number
+ *  from 1 to 100000, or "off". Anything else is no override. */
+export function parseAccountDoor(v: unknown): AccountDoor | null {
+  if (v === "off") return "off";
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v) ? Number(v) : NaN;
+  return Number.isInteger(n) && n >= 1 && n <= 100_000 ? n : null;
 }
 
 /** What holds an account: a suspension (the operator's), the account's own
@@ -742,20 +759,48 @@ async function readFingerprint(): Promise<string> {
   return `${r?.n ?? 0}:${r?.s ?? 0}`;
 }
 
+/** Without a database, the accounts' doors from their state files
+ *  (admin.ts writes <data>/operator/accounts/<tenant>.json): read with the
+ *  settings, never per request. A file that does not read is no door. */
+async function readDoorFiles(): Promise<Map<string, AccountDoor>> {
+  const doors = new Map<string, AccountDoor>();
+  const dir = path.join(dataRoot(), "operator", "accounts");
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch {
+    return doors;
+  }
+  // One file at a time, without blocking the process (Codex).
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const door = parseAccountDoor((JSON.parse(await fs.promises.readFile(path.join(dir, name), "utf8")) as { plan?: { door?: unknown } }).plan?.door);
+      if (door !== null) doors.set(name.slice(0, -5), door);
+    } catch {
+      // a torn or unreadable file: no override for that account
+    }
+  }
+  return doors;
+}
+
 /** The accounts whose operator record grants (or refuses) the platform's
  *  model key. Without a database there is no operator console to set it. */
-async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt> }> {
-  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map() };
+async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; doors: Map<string, AccountDoor> }> {
+  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: await readDoorFiles() };
   const res = await ormRequired().execute(
-    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused FROM operator_accounts
-        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused'`,
+    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused, state->'plan'->'door' AS door FROM operator_accounts
+        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused' OR state->'plan' ? 'door'`,
   );
   const allow = new Set<string>(), deny = new Set<string>(), supplyDenied = new Set<string>();
   const supplyDailyUsd = new Map<string, number>();
   const halted = new Map<string, Halt>();
+  const doors = new Map<string, AccountDoor>();
   type Mark = { by?: string; reason?: string; resumedAt?: string };
   const live = (m: Mark | undefined): { by: string; reason?: string } | null => (m && !m.resumedAt ? { by: m.by ?? "", ...(m.reason ? { reason: m.reason } : {}) } : null);
-  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null; susp: { reason?: string } | null; paused: { account?: Mark; workspaces?: Record<string, Mark> } | null }[]) {
+  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null; susp: { reason?: string } | null; paused: { account?: Mark; workspaces?: Record<string, Mark> } | null; door: unknown }[]) {
+    const door = parseAccountDoor(r.door);
+    if (door !== null) doors.set(r.tenant, door);
     if (r.k !== null) (r.k === "true" ? allow : deny).add(r.tenant);
     if (r.s === "false") supplyDenied.add(r.tenant);
     const d = r.d === null ? NaN : Number(r.d);
@@ -770,7 +815,7 @@ async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Se
     }
     if (h.suspended !== undefined || h.paused || h.workspaces.size) halted.set(r.tenant, h);
   }
-  return { allow, deny, supplyDenied, supplyDailyUsd, halted };
+  return { allow, deny, supplyDenied, supplyDailyUsd, halted, doors };
 }
 
 // Loads can overlap (the poll, a notice, a write's reload). Settings rows and
@@ -803,6 +848,7 @@ function applyGrants(gen: number, keys: Grants): void {
   reg.snap.supplyDenied = keys.supplyDenied;
   reg.snap.supplyDailyUsd = keys.supplyDailyUsd;
   reg.snap.halted = keys.halted;
+  reg.snap.doors = keys.doors;
 }
 
 /** The lease (reg.snap.at): renewed only by a check that read BOTH the
@@ -835,6 +881,7 @@ export async function loadSettings(): Promise<boolean> {
         supplyDenied: prev?.supplyDenied ?? new Set(),
         supplyDailyUsd: prev?.supplyDailyUsd ?? new Map(),
         halted: prev?.halted ?? new Map(),
+        doors: prev?.doors ?? new Map(),
         at: prev?.at ?? 0,
       };
     }
@@ -1160,7 +1207,7 @@ export function supplyStanding(tenant: string, now = Date.now()): { ok: true; da
 
 /** For tests: the supply levers on the snapshot. */
 export function setSupplyLeversForTest(denied: string[], daily: Record<string, number> = {}): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
   reg.snap.supplyDenied = new Set(denied);
   reg.snap.supplyDailyUsd = new Map(Object.entries(daily));
   reg.snap.at = Date.now();
@@ -1173,7 +1220,7 @@ export function platformKeyAccounts(): string[] {
 
 /** For tests: set the snapshot's platform-key accounts. */
 export function setPlatformKeyAccountsForTest(granted: string[], refused: string[] = []): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
   reg.snap.platformKey = new Set(granted);
   reg.snap.platformKeyDenied = new Set(refused);
   reg.snap.at = Date.now();
@@ -1182,6 +1229,32 @@ export function setPlatformKeyAccountsForTest(granted: string[], refused: string
 /** For tests: make the snapshot look `ms` old. */
 export function ageSnapshotForTest(ms: number): void {
   if (reg.snap) reg.snap.at = Date.now() - ms;
+}
+
+/** This account's own door at admission (its operator plan's `door`), or
+ *  null for the install's settings. From the snapshot every pod keeps of the
+ *  operator records (the grants read, refreshed on a notice): admission is on
+ *  every run start, so never a statement per call. Fail-closed like the
+ *  platform key: with no snapshot, or one the store has not confirmed for
+ *  PLATFORM_KEY_MAX_AGE_MS, there is no override — a door is lifted only
+ *  while the store keeps saying so, never by an outage. */
+export function accountDoor(tenant: string, now = Date.now()): AccountDoor | null {
+  const snap = reg.snap;
+  if (!snap || now - snap.at > PLATFORM_KEY_MAX_AGE_MS) return null;
+  return snap.doors.get(tenant) ?? null;
+}
+
+/** An account's door forgotten at once (its operator record was deleted):
+ *  a new account given the name must not have it until the next read. */
+export function forgetAccountDoor(tenant: string): void {
+  reg.snap?.doors.delete(tenant);
+}
+
+/** For tests: the snapshot's per-account doors. */
+export function setAccountDoorsForTest(doors: Record<string, AccountDoor>): void {
+  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
+  reg.snap.doors = new Map(Object.entries(doors));
+  reg.snap.at = Date.now();
 }
 
 /** What holds this account's gateway keys and run leases now, from the

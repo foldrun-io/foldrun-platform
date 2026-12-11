@@ -40,11 +40,20 @@
 // before it touches the database, so a waiting start holds no connection.
 // The line is Valkey's (a sorted set per account, scored by each waiter's
 // deadline); without Valkey a full door refuses at once, as before.
+//
+// An account's own door (11 Dec 2026, owner: "cloudhost is a special
+// customer, we can remove any limits it has"): the operator's plan for an
+// account may set `door` (OperatorPlan, the console's Lane and limits) — a
+// number of run starts at once in place of the setting, or "off": no
+// per-account limit at any door. The install's cap holds for every account,
+// that one included. It is read from the snapshot of operator records every
+// pod keeps (settings.ts accountDoor), never from the database per call, and
+// a snapshot the store has not confirmed lately is no override: the settings.
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { cache } from "./cache.ts";
-import { setting } from "./settings.ts";
+import { accountDoor, setting, type AccountDoor } from "./settings.ts";
 
 /** The doors that take a permit. */
 export type Door = "deploy" | "run_start" | "upload";
@@ -213,6 +222,15 @@ const num = (key: string, fallback: number): number => {
   return typeof v === "number" && Number.isFinite(v) ? v : fallback;
 };
 
+/** The account's limit at `door` (0 = none): its own door if its operator
+ *  plan sets one (accountDoor: "off" lifts every door, a number is its run
+ *  starts at once), else the install's setting. */
+export function accountLimit(door: Door, tenant: string, own: AccountDoor | null = accountDoor(tenant)): number {
+  if (own === "off") return 0;
+  if (door === "run_start" && typeof own === "number") return own;
+  return num(LIMIT_KEY[door], 0);
+}
+
 const setKey = (tenant: string, door: Door) => `adm:${door}:${tenant}`;
 const lineKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line`;
 const lineSeqKey = (tenant: string, door: Door) => `adm:${door}:${tenant}:line:seq`;
@@ -234,9 +252,14 @@ const installKey = () => `adm:install`;
  */
 export async function admit(door: Door, tenant: string): Promise<Permit> {
   if (setting("admission.enabled") === false) return NO_PERMIT;
-  const limit = num(LIMIT_KEY[door], 0);
+  // One read of the account's door for both decisions below (Codex).
+  const own = accountDoor(tenant);
+  const limit = accountLimit(door, tenant, own);
   const cap = num("admission.install_cap", 0);
-  if (limit <= 0 && cap <= 0) return NO_PERMIT;
+  // An account whose own door lifts its limit still takes (and counts) its
+  // permits: when the door comes back, or the snapshot goes stale, what it
+  // already has in progress counts against the limit (Codex).
+  if (limit <= 0 && cap <= 0 && own !== "off") return NO_PERMIT;
   const retryAfter = Math.max(1, Math.round(num("admission.retry_after_seconds", 3)));
   const ttlMs = Math.max(5, num("admission.permit_seconds", 120)) * 1000;
   const id = crypto.randomUUID();
@@ -246,21 +269,35 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
   const c = cache();
   const line = LINE_KEY[door] ? Math.max(0, Math.round(num(LINE_KEY[door]!, 0))) : 0;
   const waitMs = Math.max(0, num("admission.wait_seconds", 0)) * 1000;
-  if (c && line > 0 && waitMs > 0) {
-    verdict = await takeOrWait(c, door, tenant, acctKey, limit, cap, ttlMs, id, line, waitMs);
+  // Only counted (a lifted door, no install cap): nothing can refuse it, so no
+  // line — a Valkey that stops answering mid-wait must not turn it away (Codex).
+  const countOnly = limit <= 0 && cap <= 0;
+  // The account limit each decision was made with, for the refusal's words.
+  const seen = { limit };
+  if (c && line > 0 && waitMs > 0 && !countOnly) {
+    // The account's limit is read again on every look: a door put back, or a
+    // snapshot gone stale, while a start waits holds it (Codex).
+    verdict = await takeOrWait(c, door, tenant, acctKey, () => accountLimit(door, tenant), seen, cap, ttlMs, id, line, waitMs);
   } else if (c) {
     try {
-      verdict = Number(await c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id)) as 0 | 1 | 2;
+      const take = c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(limit), String(cap), id);
+      // Only counted, it is bounded: a Valkey that takes the call and never
+      // answers must not hold a start nothing can refuse (Codex). Given up,
+      // it is counted here, and the permit lapses there if it landed.
+      verdict = Number(await (countOnly ? within(1_000, take) : take)) as 0 | 1 | 2;
     } catch {
       // Valkey did not answer: this process's own count, below.
     }
   }
-  if (verdict === null) verdict = takeLocal(acctKey, limit, cap, ttlMs, id);
+  // Counted here, with the limit as it stands now (a door put back while
+  // Valkey failed holds it, Codex).
+  if (verdict === null) verdict = takeLocal(acctKey, (seen.limit = accountLimit(door, tenant)), cap, ttlMs, id);
 
   if (verdict !== 0) {
     const scope = verdict === 1 ? "account" : "install";
-    noteRefused(door, scope, tenant, scope === "account" ? limit : cap);
-    throw new Busy(door, scope, scope === "account" ? limit : cap, retryAfter);
+    const hit = scope === "account" ? seen.limit : cap;
+    noteRefused(door, scope, tenant, hit);
+    throw new Busy(door, scope, hit, retryAfter);
   }
 
   let given = false;
@@ -273,7 +310,9 @@ export async function admit(door: Door, tenant: string): Promise<Permit> {
       const r = cache();
       if (!r) return;
       try {
-        await r.multi().zrem(acctKey, id).zrem(installKey(), id).exec();
+        // Bounded: a Valkey that stops answering must not hold the request
+        // after its work is done (Codex); the permit lapses at its expiry.
+        await within(1_000, r.multi().zrem(acctKey, id).zrem(installKey(), id).exec());
       } catch {
         // The permit lapses at its expiry; a failed release is a short wait.
       }
@@ -330,7 +369,9 @@ async function takeOrWait(
   door: Door,
   tenant: string,
   acctKey: string,
-  limit: number,
+  limitOf: () => number,
+  /** The limit of the last look Valkey answered: what a refusal names. */
+  seen: { limit: number },
   cap: number,
   ttlMs: number,
   id: string,
@@ -343,7 +384,7 @@ async function takeOrWait(
   const lk = lineKey(tenant, door);
   let waited = false;
   // Until Valkey says which, what is configured to hold it (Codex r4 #2).
-  let holdBy: 1 | 2 = limit > 0 ? 1 : 2;
+  let holdBy: 1 | 2 = seen.limit > 0 ? 1 : 2;
   try {
     for (let look = 0; ; look++) {
       let v: number;
@@ -351,7 +392,9 @@ async function takeOrWait(
         // A look that gets no answer is given up at the deadline (and a
         // second more), never waited on past it (Codex r1 #4).
         if (look > 0 && Date.now() > deadline + 1_000) throw new LookTimeout("the line outlived its wait");
-        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(limit), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+        const lim = limitOf();
+        v = Number(await within(Math.max(0, deadline - Date.now()) + 1_000, c.eval(TAKE_OR_WAIT, 5, acctKey, installKey(), lk, lineDueKey(tenant, door), lineSeqKey(tenant, door), String(Date.now()), String(ttlMs), String(lim), String(cap), id, String(waitMs), String(line), look === 0 ? "1" : "0")));
+        seen.limit = lim;
       } catch (err) {
         // Out of the line and out of the sets — a grant whose answer never
         // came back is let go here, not held until its expiry (best effort).
@@ -360,8 +403,31 @@ async function takeOrWait(
         // Valkey stopped answering mid-wait: refused as what it was waiting
         // for (r3 #4); refused before it waited, the caller counts locally
         // as it always did.
+        // Nothing can refuse it any more (its door lifted while it waited,
+        // no install cap): counted by the caller, never refused (Codex).
+        if (limitOf() <= 0 && cap <= 0) return null;
         if (err instanceof LookTimeout || waited) return holdBy;
         return null;
+      }
+      // "The install" with no install cap is a waiter whose account limit was
+      // lifted as its wait ended: nothing refuses it now, so the caller
+      // counts it with the limit as it stands (Codex).
+      if (v === 2 && cap <= 0) {
+        // Taken in Valkey, where every pod counts it; counted here only if
+        // Valkey does not answer (Codex).
+        const lim = limitOf();
+        // The limit came back before this second look: the wait is over, refused as the account (Codex).
+        if (lim > 0) {
+          seen.limit = lim;
+          return 1;
+        }
+        try {
+          const got = Number(await within(1_000, c.eval(TAKE, 2, acctKey, installKey(), String(Date.now()), String(ttlMs), String(lim), String(cap), id))) as 0 | 1 | 2;
+          seen.limit = lim;
+          return got;
+        } catch {
+          return null;
+        }
       }
       if (v === 0 || v === 1 || v === 2) return v as 0 | 1 | 2;
       holdBy = v === 4 ? 2 : 1;
