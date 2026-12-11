@@ -87,11 +87,12 @@ export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits
     blockedMs: Number(env.FOLDRUN_WORKER_BLOCKED_MS) || 10 * 60_000,
     bootMs: Number(env.FOLDRUN_WORKER_BOOT_MS) || 15 * 60_000,
     databaseDownMs: Number(env.FOLDRUN_WORKER_DATABASE_DOWN_MS) || 2 * 60_000,
-    // Never below two renewal intervals (queue.ts CLAIM_RENEW_MS, a third of
-    // the window), so a healthy claim between renewals never trips it (Codex r12).
+    // Always inside the window, and never below five sixths of it: above two
+    // renewal intervals (queue.ts CLAIM_RENEW_MS, a third of the window), so a
+    // healthy claim between renewals never trips it (Codex r12, r13).
     claimSafeMs: (() => {
       const stale = Number(env.FOLDRUN_CLAIM_STALE_MS) || 30 * 60_000;
-      return Math.max(stale - 5 * 60_000, 2 * Math.max(10_000, Math.floor(stale / 3)) + 30_000);
+      return Math.max(stale - 5 * 60_000, Math.floor((stale * 5) / 6));
     })(),
   };
 }

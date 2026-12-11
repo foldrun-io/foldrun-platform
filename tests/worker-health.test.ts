@@ -78,7 +78,12 @@ test("liveness: a database or Redis that does not answer never kills the worker 
   // Codex r12: the deadline stays above two renewal intervals for a short stale window.
   const { healthLimits } = await import("../src/worker-health.ts");
   assert.equal(healthLimits({}).claimSafeMs, 1_500_000, "default: 30 min window less 5");
-  assert.ok(healthLimits({ FOLDRUN_CLAIM_STALE_MS: "360000" }).claimSafeMs > 2 * 120_000, "6 min window: above two 2-min renewals");
+  for (const stale of [75_000, 360_000, 1_800_000, 7_200_000]) {
+    const safe = healthLimits({ FOLDRUN_CLAIM_STALE_MS: String(stale) }).claimSafeMs;
+    const renew = Math.max(10_000, Math.floor(stale / 3));
+    assert.ok(safe < stale, `${stale}: inside the window (${safe})`);
+    assert.ok(safe > 2 * renew, `${stale}: above two renewals (${safe})`);
+  }
   // Codex r3: the pool's check fails but the database answers a connection of its own: this process's pool is stuck.
   const wedged = livenessVerdict({ ...dbDown, poolWedgedSince: now - 30_000 }, now, limits);
   assert.deepEqual([wedged.alive, wedged.reason], [false, "stale"], "a wedged pool with stale ticks is replaced");
