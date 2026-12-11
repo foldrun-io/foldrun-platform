@@ -29,7 +29,7 @@
 // sale, nothing is opened, and the flow's page says so. Open time is put on
 // the ledger in slices (billing().socketSession), the runs as any run.
 
-import { startError, startVerdict } from "./start-check.ts";
+import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -443,7 +443,10 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // where the stream can replay it.
     const beforeCreate = async () => {
       const v = await startVerdict({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name }, targetHooks: flow.hooks, caller: { kind: "unattributed" }, task: msg.text });
-      if (!v.allow) throw startError(v);
+      if (!v.allow) {
+        await auditStartRefused({ tenant, workspace, door: "stream", target: { kind: "flow", name: flow.name } }, v);
+        throw startError(v);
+      }
     };
     const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && gate.request ? { id, request: gate.request } : {}) });
     if (gate.request) {
@@ -464,6 +467,9 @@ export async function deliverSocketMessage(tenant: string, workspace: string, fl
     // as it is for a webhook delivery — replaying it could make a second
     // run beside one half-made (Codex r5).
     if ((err instanceof AdmissionRefused && err.code === "fenced") || refusalCode(err) === "fenced") return "lost";
+    // Start hooks busy is asked before the run is written, as a fence is: nothing was made, so an event
+    // stream may replay it, keyed or not (Codex S3 r1).
+    if (msg.sse && (err as { code?: unknown } | null)?.code === "start_hooks_busy") return "lost";
     if (replayable && passing(err)) {
       opsLog("warn", "socket_trigger.start_failed", { tenant, workspace, flow: flow.name, detail: conn, error: err instanceof Error ? err.message : String(err) });
       return "lost";

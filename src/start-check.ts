@@ -5,7 +5,11 @@
 // sandboxed engine; none named, nothing runs.
 
 import { resolveStartHooks, runStartHooks, startTask, type StartCaller, type StartDoor, type StartInput } from "../../foldrun-core/src/start-hooks.ts";
-import { opsLog } from "../../foldrun-core/src/ops-log.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
+import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { auditLog, orm } from "./orm.ts";
 
 export interface StartCheck {
   tenant: string;
@@ -14,7 +18,8 @@ export interface StartCheck {
   target: { kind: "flow" | "agent"; name: string };
   /** The flow's or agent's own `hooks:` as written. */
   targetHooks?: unknown;
-  caller: StartCaller;
+  /** Who is starting it, or how to find out: looked up only when a start hook will run. */
+  caller: StartCaller | (() => Promise<StartCaller>);
   task?: string;
   inputs?: string[];
   test?: boolean;
@@ -41,19 +46,21 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
   }
   if (!hooks.length) return { allow: true };
   const { task, taskTruncated } = startTask(c.task ?? "");
+  const caller = typeof c.caller === "function" ? await c.caller() : c.caller;
   const input: StartInput = {
     door: c.door,
     account: c.tenant,
     project: c.workspace,
     target: c.target,
-    caller: c.caller,
+    caller,
     task,
     taskTruncated,
     inputs: c.inputs ?? [],
     test: c.test === true,
     ...(c.customer ? { customer: c.customer } : {}),
     ...(c.rerunOf ? { rerunOf: c.rerunOf } : {}),
-    ...(c.from && c.from > 1 ? { from: c.from } : {}),
+    // A re-run says where it starts, step 1 included; a first start only when it skips ahead.
+    ...(c.from !== undefined && (c.rerunOf || c.from > 1) ? { from: c.from } : {}),
     ...(c.collapsed !== undefined ? { collapsed: c.collapsed } : {}),
   };
   const a = await runStartHooks(hooks, input, { key: c.tenant });
@@ -75,4 +82,28 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
 export function startError(v: Exclude<StartVerdict, { allow: true }>): Error & { status: number; code: string } {
   if (v.busy) return Object.assign(new Error("too many start hooks are running at once — nothing was started"), { status: 503, code: "start_hooks_busy" });
   return Object.assign(new Error(`refused by the start hook ${v.hook}: ${v.reason} — nothing was started`), { status: 403, code: "start_refused" });
+}
+
+/** A refused start in the account's audit history (`run.start_refused`),
+ *  for the starts no request waits on: a held stream's message and a
+ *  debounced burst (Codex S3 r1). The web routes write theirs through the
+ *  dashboard's audit(); this writes the same row (or, with no database, the
+ *  same file line) beside it. Never throws: a start already refused stays
+ *  refused whether or not its line is written. */
+export async function auditStartRefused(c: Pick<StartCheck, "tenant" | "workspace" | "door" | "target">, v: Exclude<StartVerdict, { allow: true }>): Promise<void> {
+  if (v.busy) return;
+  const row = { actor: "unattributed", action: "run.start_refused", subject: `${c.workspace}/${c.target.kind}:${c.target.name}`, detail: { door: c.door, project: c.workspace, target: c.target, hook: v.hook, reason: v.reason, failed: v.failed } };
+  try {
+    const q = orm();
+    if (q) {
+      await q.insert(auditLog).values({ tenant: c.tenant, ...row });
+      return;
+    }
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(c.tenant)) return;
+    const file = path.join(dataRoot(), "audit", `${c.tenant}.jsonl`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n", { mode: 0o600 });
+  } catch (err) {
+    opsError("audit.not_recorded", err, { op: "run_start_refused" });
+  }
 }

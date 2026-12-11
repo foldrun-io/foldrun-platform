@@ -68,7 +68,7 @@ import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
-import { startError, startVerdict } from "./start-check.ts";
+import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
@@ -1091,10 +1091,13 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // burst a tick already made (startOnce answers it first). Nobody is
         // waiting on the line: a refusal is final for the burst (403), busy
         // is tried again next tick (503).
-        const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : null;
+        const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
         if (door) {
           const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flow.hooks, caller: { kind: "unattributed" }, task: body, collapsed: burst.count });
-          if (!v.allow) throw startError(v);
+          if (!v.allow) {
+            await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
+            throw startError(v);
+          }
         }
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.

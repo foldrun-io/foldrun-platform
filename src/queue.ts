@@ -1290,6 +1290,10 @@ export interface RerunStart {
   from: number;
   /** The edited instruction for that step, when one was given. */
   instruction: string | null;
+  /** What that step will be told: the edit, else the flow's instruction now, else the recorded one. */
+  task: string;
+  /** The storage paths the source run was handed, which the re-run is handed again. */
+  inputs: string[];
   test: boolean;
   customer?: string;
 }
@@ -1376,19 +1380,6 @@ export async function rerunFrom(
   // recorded step, because guessing at alignment would rewrite the wrong
   // step's orders. Carried steps keep their history either way — they ran.
   const currentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
-  if (opts.beforeCreate) {
-    const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
-    await opts.beforeCreate({
-      target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
-      // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
-      flowHooks: adhoc ? undefined : currentFlow?.hooks,
-      rerunOf: source.id,
-      from: idx + 1,
-      instruction: edited,
-      test: source.test === true,
-      ...(source.customer ? { customer: source.customer } : {}),
-    });
-  }
   const freshStep = (runIdx: number) => {
     if (!currentFlow) return null;
     const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
@@ -1422,6 +1413,23 @@ export async function rerunFrom(
     flowMaxOutputTokens: f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
   });
 
+  if (opts.beforeCreate) {
+    const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
+    await opts.beforeCreate({
+      target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
+      // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
+      flowHooks: adhoc ? undefined : currentFlow?.hooks,
+      rerunOf: source.id,
+      from: idx + 1,
+      instruction: edited,
+      // What the step it starts from will be told (the edit, else the flow's now, else the recorded one), and what
+      // the source was handed: the run is made with both (Codex S3 r1).
+      task: edited ?? freshStep(idx)?.instruction ?? source.steps[idx].instruction ?? "",
+      inputs: (source.inputs ?? []).map((f) => f.path),
+      test: source.test === true,
+      ...(source.customer ? { customer: source.customer } : {}),
+    });
+  }
   const now = new Date().toISOString();
   const steps: RunRecord["steps"] = [];
   // sandbox: own jobs sit at the end of the record, whatever step asked for

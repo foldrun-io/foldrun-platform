@@ -165,6 +165,26 @@ test("In/Out S3: a debounced webhook burst asks the flow's start hooks when it f
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
     const said = readTriggerEvents("acme", "desk").filter((e) => e.flow === "gated");
     assert.ok(said.some((e) => /start hook gate: not this burst/.test(e.detail ?? "")), JSON.stringify(said));
+    // The account's audit history has it, as a refusal at a request door would.
+    const lines = fs.readFileSync(path.join(process.env.FOLDRUN_DATA!, "audit", "acme.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(lines.some((l) => l.action === "run.start_refused" && l.detail.door === "webhook" && l.detail.hook === "gate"), JSON.stringify(lines));
+  } finally {
+    w.done();
+  }
+});
+
+test("In/Out S3: a debounced stream message is asked at fire, as door stream", async () => {
+  const body = "---\nname: streamed\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n";
+  const w = workspace({ streamed: body });
+  try {
+    const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "stream" ? { refuse: "streams wait" } : { allow: true }`);
+    (await import("../src/scheduler.ts")).resetCatalogue();
+    await admitTrigger("acme", "desk", parseFlow("streamed.md", body), { body: "tick", tag: "socket_message" });
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("streamed").length, 0, "the stream's burst was refused at fire");
   } finally {
     w.done();
   }
