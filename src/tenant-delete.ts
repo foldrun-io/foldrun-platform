@@ -22,7 +22,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
-import { auditLog, ledger, queue, sessions } from "./schema.ts";
+import { auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
@@ -206,6 +206,9 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       // Its API keys too: the funnel finds a key by its hash and never asks
       // whether the account is still there (FOL-490).
       report.keysRevoked = await revokeTenantKeysDb(tenant, t);
+      // Its service accounts (In/Out S2) hold their makers' addresses and partners' descriptions: they go,
+      // tombstones included; their keys were revoked just above.
+      await t.delete(serviceAccounts).where(eq(serviceAccounts.tenant, tenant));
 
       // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
       // cancelled here (free before its start; one running is stopped, charged its seconds as any cut call), and one
@@ -377,6 +380,10 @@ export function sweepPeopleFiles(tenant: string): { keysRevoked: number; peopleR
   const keys = readRoot<Array<{ tenant: string; revokedAt?: string | null }>>("keys.json", []);
   const keptKeys = keys.filter((k) => k.tenant !== tenant);
   if (keptKeys.length !== keys.length) writeRoot("keys.json", keptKeys);
+  // Its service accounts (In/Out S2), tombstones included: they name their makers and partners.
+  const accounts = readRoot<Array<{ tenant: string }>>("service-accounts.json", []);
+  const keptAccounts = accounts.filter((s) => s.tenant !== tenant);
+  if (keptAccounts.length !== accounts.length) writeRoot("service-accounts.json", keptAccounts);
 
   const tokens = readRoot<Record<string, { tenant?: string }>>(".mcp-oauth-tokens.json", {});
   let oauthRemoved = 0;

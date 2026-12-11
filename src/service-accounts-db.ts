@@ -68,6 +68,32 @@ export async function lockActiveServiceAccountDb(tenant: string, id: string, on:
   return getServiceAccountDb(tenant, id, on);
 }
 
+/** service-accounts.json into the table, once, at boot (a file install moving to Postgres), with their own ids
+ *  and dates, before its keys are imported. A row already there is left alone. Returns how many were added. */
+export async function importServiceAccountsDb(rows: ServiceAccountRow[], on?: Db): Promise<number> {
+  if (!rows.length) return 0;
+  const d = on ?? ormRequired();
+  const got = await d
+    .insert(serviceAccounts)
+    .values(
+      rows.map((r) => ({
+        id: r.id,
+        tenant: r.tenant,
+        workspace: r.workspace,
+        name: r.name,
+        description: r.description,
+        createdById: r.createdById,
+        createdByEmail: r.createdByEmail,
+        createdAt: new Date(r.createdAt),
+        disabledAt: r.disabledAt ? new Date(r.disabledAt) : null,
+        deletedAt: r.deletedAt ? new Date(r.deletedAt) : null,
+      })),
+    )
+    .onConflictDoNothing()
+    .returning({ id: serviceAccounts.id });
+  return got.length;
+}
+
 /** Drizzle wraps the driver's error: its code is on the error or its cause. */
 const uniqueViolation = (err: unknown) => {
   const e = err as { code?: string; cause?: { code?: string } };
