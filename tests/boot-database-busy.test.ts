@@ -52,6 +52,7 @@ test("a pooler refusal under a drizzle query is transient: the reason is found o
     const wrapped = new DrizzleQueryError("select * from jobs where claimed_by is not null", [], pooler(m));
     assert.equal(transientReason(wrapped), "pooler", m);
   }
+  assert.equal(transientReason(new Error("Query read timeout")), "connect", "boot's pooled probe: a pooler that took the connection and never answered (Codex r1)");
   const reset = new DrizzleQueryError("select 1", [], Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }));
   assert.equal(transientReason(reset), "connect", "a connection reset under a query");
   // A real SQL fault under drizzle stays fatal.

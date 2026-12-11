@@ -36,8 +36,8 @@ export function withDeadline(p: Promise<boolean>, ms = CHECK_DEADLINE_MS): Promi
 }
 
 /** The shared slots, as indexes into a BigInt64Array. */
-export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5 } as const;
-export const SLOTS = 6;
+export const SLOT = { ready: 0, loopBeatAt: 1, tickAt: 2, database: 3, redis: 4, checkedAt: 5, databaseUpSince: 6 } as const;
+export const SLOTS = 7;
 
 /** A check's answer in one slot: not configured, answered, or did not. */
 export const CHECK = { none: 0, ok: 1, down: 2 } as const;
@@ -52,6 +52,9 @@ export interface HealthSnapshot {
   redis: boolean | null;
   /** When those two were last checked; 0 before the first check. */
   checkedAt: number;
+  /** Since when the database has answered every check (or is not
+   *  configured); 0 while it does not answer, and before the first check. */
+  databaseUpSince: number;
 }
 
 export interface HealthLimits {
@@ -59,8 +62,10 @@ export interface HealthLimits {
   staleMs: number;
   /** The loop held this long: stuck, not busy. */
   blockedMs: number;
-  /** A boot this long while the database answers: stuck, not waiting. */
+  /** Not booted this long after the database last came back: stuck, not waiting. */
   bootMs: number;
+  /** The database not answering this long is logged as an error (worker.database_unreachable). */
+  databaseDownMs: number;
 }
 
 export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits {
@@ -68,6 +73,7 @@ export function healthLimits(env: NodeJS.ProcessEnv = process.env): HealthLimits
     staleMs: Number(env.FOLDRUN_WORKER_STALE_MS) || 3 * 60_000,
     blockedMs: Number(env.FOLDRUN_WORKER_BLOCKED_MS) || 10 * 60_000,
     bootMs: Number(env.FOLDRUN_WORKER_BOOT_MS) || 15 * 60_000,
+    databaseDownMs: Number(env.FOLDRUN_WORKER_DATABASE_DOWN_MS) || 2 * 60_000,
   };
 }
 
@@ -120,19 +126,20 @@ export function healthVerdict(s: HealthSnapshot, now: number, limits: HealthLimi
  * What the liveness probe answers: should this process be killed and started
  * again? Only when a restart would help — the loop held past `blockedMs`, a
  * tick gone stale while the database and Redis both answer (the old "up and
- * doing nothing"), or a boot that has gone on past `bootMs` while the
- * database answers. A database or Redis that does not answer is never a
- * reason by itself: a restart cannot bring it back, and on 11 Dec 2026 an RDS
- * restart had every worker killed by this probe and then fail its boot on the
- * same refusal. Readiness (healthVerdict) is the one that says "not now".
- * `startedAt`: when this process started its health endpoint.
+ * doing nothing"), or still not booted `bootMs` after the database last
+ * came back (counted from then, not from the start, so the time boot spent
+ * waiting the database out never counts against it). A database or Redis
+ * that does not answer is never a reason by itself: a restart cannot bring it
+ * back, and on 11 Dec 2026 an RDS restart had every worker killed by this
+ * probe and then fail its boot on the same refusal. Readiness (healthVerdict)
+ * is the one that says "not now".
  */
-export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits, startedAt: number): { alive: boolean; reason: "blocked" | "stale" | "boot_stuck" | null } & HealthVerdict {
+export function livenessVerdict(s: HealthSnapshot, now: number, limits: HealthLimits): { alive: boolean; reason: "blocked" | "stale" | "boot_stuck" | null } & HealthVerdict {
   const v = healthVerdict(s, now, limits);
   const storesAnswer = s.database !== false && s.redis !== false;
   if (v.blocked) return { ...v, alive: false, reason: "blocked" };
   if (v.stale && storesAnswer) return { ...v, alive: false, reason: "stale" };
-  if (!s.ready && now - startedAt > limits.bootMs && s.database !== false) return { ...v, alive: false, reason: "boot_stuck" };
+  if (!s.ready && s.databaseUpSince > 0 && now - s.databaseUpSince > limits.bootMs) return { ...v, alive: false, reason: "boot_stuck" };
   return { ...v, alive: true, reason: null };
 }
 
@@ -154,6 +161,7 @@ export function readSnapshot(slots: BigInt64Array): HealthSnapshot {
     database: fromCheck(Atomics.load(slots, SLOT.database)),
     redis: fromCheck(Atomics.load(slots, SLOT.redis)),
     checkedAt: at(SLOT.checkedAt),
+    databaseUpSince: at(SLOT.databaseUpSince),
   };
 }
 
@@ -178,7 +186,28 @@ export function startHealth(opts: {
   checks: () => Promise<{ database: boolean | null; redis: boolean | null }>;
 }): HealthHandle {
   const slots = new BigInt64Array(new SharedArrayBuffer(SLOTS * 8));
-  const startedAt = Date.now();
+  const limits = healthLimits();
+  // Since when the database has not answered, for the one error line a long
+  // outage gets (and the info line when it is back): the pooled path, which
+  // is what every request uses, so a pooler that cannot reach the database is
+  // noticed here — its own readiness no longer asks the database.
+  let downSince = 0;
+  let saidDown = false;
+  const track = (database: boolean | null, now: number) => {
+    if (database === false) {
+      Atomics.store(slots, SLOT.databaseUpSince, 0n);
+      if (!downSince) downSince = now;
+      if (!saidDown && now - downSince >= limits.databaseDownMs) {
+        saidDown = true;
+        opsLog("error", "worker.database_unreachable", { forMs: now - downSince, effect: "not ready; runs wait in the queue" });
+      }
+      return;
+    }
+    if (Atomics.load(slots, SLOT.databaseUpSince) === 0n) Atomics.store(slots, SLOT.databaseUpSince, BigInt(now));
+    if (saidDown) opsLog("info", "worker.database_back", { forMs: now - downSince });
+    downSince = 0;
+    saidDown = false;
+  };
   const beat = () => {
     const now = Date.now();
     Atomics.store(slots, SLOT.loopBeatAt, BigInt(now));
@@ -195,6 +224,7 @@ export function startHealth(opts: {
       Atomics.store(slots, SLOT.database, toCheck(database));
       Atomics.store(slots, SLOT.redis, toCheck(redis));
       Atomics.store(slots, SLOT.checkedAt, BigInt(Date.now()));
+      track(database, Date.now());
     } catch (err) {
       opsError("worker.health_check_failed", err);
     } finally {
@@ -211,7 +241,7 @@ export function startHealth(opts: {
   let thread: Worker;
   const spawn = () => {
     thread = new Worker(new URL("./worker-health-thread.ts", import.meta.url), {
-      workerData: { slots, port: opts.port, version: opts.version, limits: healthLimits(), startedAt },
+      workerData: { slots, port: opts.port, version: opts.version, limits },
     });
     thread.on("error", (err: Error) => opsError("worker.health_thread_error", err));
     thread.on("exit", (code) => {

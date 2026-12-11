@@ -373,7 +373,7 @@ function ownTransientReason(err: unknown): "pooler" | "lock_wait" | "database_fu
   if (code === "55P03" || /canceling statement due to lock timeout/i.test(message)) return "lock_wait";
   if (code === "53300" || /too many (clients|connections)/i.test(message)) return "database_full";
   if (["57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return "connect";
-  if (/timeout exceeded when trying to connect|timeout expired|connection terminated|the database system is (starting up|shutting down)/i.test(message)) return "connect";
+  if (/timeout exceeded when trying to connect|timeout expired|connection terminated|query read timeout|the database system is (starting up|shutting down)/i.test(message)) return "connect";
   return null;
 }
 
@@ -409,28 +409,23 @@ export function prepareWhenDatabaseAnswers(pause: (attempt: number) => number = 
   // prepareOnce threw before anything past the migration ran (the only step
   // that throws is the migration, and installPlatform is a no-op the second
   // time), so a fresh pass is the same as the first.
-  //
-  // The pooled connection answers first: the migration goes to the database
-  // directly, so it can pass while the pooler still refuses every login, and
-  // each step after it would then fail and be skipped for this boot.
-  return retryWhileTransient(
-    async () => {
-      await poolAnswers();
-      await prepare();
-    },
-    pause,
-    () => {
-      prepared = null;
-    },
-  );
+  return retryWhileTransient(prepare, pause, () => {
+    prepared = null;
+  });
 }
+
+/** How long boot's pooled SELECT 1 may take once it has a connection. */
+const POOL_PROBE_MS = 5_000;
 
 /** One query through the pool every request uses, thrown as it failed (the
  *  health check's databaseReady() swallows the error, and the retry needs it
- *  to tell a pooler refusal from a fault). Nothing without a database. */
+ *  to tell a pooler refusal from a fault). A pooler that takes the connection
+ *  and then never answers is a "Query read timeout" after POOL_PROBE_MS, and
+ *  the pool drops that connection (pg-pool releases it with the error). */
 async function poolAnswers(): Promise<void> {
-  if (!databaseEnabled()) return;
-  await db()?.query("SELECT 1");
+  // query_timeout is pg's per-query read deadline; its types leave it out of QueryConfig.
+  const probe: import("pg").QueryConfig & { query_timeout: number } = { text: "SELECT 1", query_timeout: POOL_PROBE_MS };
+  await db()?.query(probe);
 }
 
 /** `startLoops()` that waits out a database or pooler that is not answering:
@@ -483,6 +478,16 @@ async function prepareOnce(): Promise<void> {
       assertDatabaseTlsVerified();
     } catch (err) {
       opsError("db.tls_not_verified", err);
+      throw err;
+    }
+    // The pooled connection answers first: the migration goes to the
+    // database directly, so it passed on 11 Dec 2026 while PgBouncer still
+    // refused every login, and every step after it failed and was skipped
+    // for that boot. Thrown as it failed, so the caller waits it out.
+    try {
+      await poolAnswers();
+    } catch (err) {
+      if (transientReason(err)) opsLog("warn", "db.pool_not_answering", { reason: transientReason(err) });
       throw err;
     }
     try {

@@ -10,9 +10,9 @@ import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { healthVerdict, livenessVerdict, startHealth, withDeadline, type HealthSnapshot } from "../src/worker-health.ts";
 
-const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000 };
+const limits = { staleMs: 180_000, blockedMs: 600_000, bootMs: 900_000, databaseDownMs: 120_000 };
 const now = 10_000_000;
-const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000 };
+const fresh: HealthSnapshot = { ready: true, loopBeatAt: now - 500, tickAt: now - 1_000, database: true, redis: null, checkedAt: now - 2_000, databaseUpSince: now - 3_600_000 };
 
 test("the verdict: ready and fresh is ok; before boot is not", () => {
   const v = healthVerdict(fresh, now, limits);
@@ -60,26 +60,28 @@ test("checks that stop answering are not read as fine", async () => {
 });
 
 test("liveness: a database or Redis that does not answer never kills the worker (11 Dec 2026)", () => {
-  const startedAt = now - 3_600_000;
   // RDS restarting: the database check fails, the ticks fail with it and go stale.
-  const dbDown = { ...fresh, database: false, tickAt: now - 400_000 };
+  const dbDown = { ...fresh, database: false, databaseUpSince: 0, tickAt: now - 400_000 };
   assert.equal(healthVerdict(dbDown, now, limits).ok, false, "readiness takes it out of service");
-  const l = livenessVerdict(dbDown, now, limits, startedAt);
+  const l = livenessVerdict(dbDown, now, limits);
   assert.equal(l.alive, true, "liveness leaves it running");
   assert.equal(l.reason, null);
-  assert.equal(livenessVerdict({ ...fresh, redis: false, tickAt: now - 400_000 }, now, limits, startedAt).alive, true, "Redis down, the same");
-  assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits, startedAt).alive, true, "checks that hang are a store's trouble, not the process's");
+  assert.equal(livenessVerdict({ ...fresh, redis: false, tickAt: now - 400_000 }, now, limits).alive, true, "Redis down, the same");
+  assert.equal(livenessVerdict({ ...fresh, checkedAt: now - 120_000 }, now, limits).alive, true, "checks that hang are a store's trouble, not the process's");
 });
 
 test("liveness: a stuck loop, a stale tick with the stores up, and a boot stuck with the database up still kill", () => {
-  const startedAt = now - 3_600_000;
-  const blocked = livenessVerdict({ ...fresh, loopBeatAt: now - 601_000 }, now, limits, startedAt);
+  const blocked = livenessVerdict({ ...fresh, loopBeatAt: now - 601_000 }, now, limits);
   assert.deepEqual([blocked.alive, blocked.reason], [false, "blocked"]);
-  const stale = livenessVerdict({ ...fresh, tickAt: now - 181_000 }, now, limits, startedAt);
+  const stale = livenessVerdict({ ...fresh, tickAt: now - 181_000 }, now, limits);
   assert.deepEqual([stale.alive, stale.reason], [false, "stale"]);
-  assert.equal(livenessVerdict({ ...fresh, ready: false, tickAt: 0 }, now, limits, now - 60_000).alive, true, "a boot in progress is alive");
-  assert.equal(livenessVerdict({ ...fresh, ready: false, tickAt: 0, database: false }, now, limits, startedAt).alive, true, "a boot waiting out the database is alive however long");
-  const stuck = livenessVerdict({ ...fresh, ready: false, tickAt: 0 }, now, limits, startedAt);
+  const booting = { ...fresh, ready: false, tickAt: 0 };
+  assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 60_000 }, now, limits).alive, true, "a boot in progress is alive");
+  assert.equal(livenessVerdict({ ...booting, database: false, databaseUpSince: 0 }, now, limits).alive, true, "a boot waiting out the database is alive however long");
+  // Codex r1: an hour spent waiting for the database, then the database back a minute ago: boot is recovering, not stuck.
+  assert.equal(livenessVerdict({ ...booting, databaseUpSince: now - 60_000 }, now, limits).alive, true, "the wait does not count against the boot");
+  assert.equal(livenessVerdict({ ...booting, databaseUpSince: 0, database: null, checkedAt: 0 }, now, limits).alive, true, "no check yet");
+  const stuck = livenessVerdict({ ...booting, databaseUpSince: now - 901_000 }, now, limits);
   assert.deepEqual([stuck.alive, stuck.reason], [false, "boot_stuck"]);
 });
 
@@ -162,5 +164,42 @@ test("the probe header picks liveness on the same port: database down is 503 for
     assert.equal(body.database, false);
   } finally {
     await h.close();
+  }
+});
+
+test("a database that stays down is one error line (worker.database_unreachable), and one info line when it is back", async () => {
+  const prev = process.env.FOLDRUN_WORKER_DATABASE_DOWN_MS;
+  process.env.FOLDRUN_WORKER_DATABASE_DOWN_MS = "1";
+  // With no ops boundary (a test), opsLog writes readable text: error lines to console.error, info to console.log.
+  const errors: string[] = [];
+  const infos: string[] = [];
+  const { error, log } = console;
+  console.error = (...a: unknown[]) => { errors.push(a.map(String).join(" ")); };
+  console.log = (...a: unknown[]) => { infos.push(a.map(String).join(" ")); };
+  let database = false;
+  const port = await freePort();
+  const h = startHealth({ port, version: "vtest", tickAge: () => 0, checks: async () => ({ database, redis: null }) });
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  const count = (lines: string[], event: string) => lines.filter((l) => l.includes(event)).length;
+  try {
+    await settle();
+    h.setReady(); // a second check, past the 1 ms limit
+    await settle();
+    h.setReady();
+    await settle();
+    assert.equal(count(errors, "worker.database_unreachable"), 1, `once per outage, as an error: ${errors.join("\n")}`);
+    database = true;
+    h.setReady();
+    await settle();
+    assert.equal(count(infos, "worker.database_back"), 1);
+    h.setReady();
+    await settle();
+    assert.equal(count(errors, "worker.database_unreachable"), 1, "not again while it answers");
+  } finally {
+    console.error = error;
+    console.log = log;
+    await h.close();
+    if (prev === undefined) delete process.env.FOLDRUN_WORKER_DATABASE_DOWN_MS;
+    else process.env.FOLDRUN_WORKER_DATABASE_DOWN_MS = prev;
   }
 });
