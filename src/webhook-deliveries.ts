@@ -628,7 +628,7 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
       `To turn it back on, fix the receiver and then either press Redeliver on any delivery, or send a test notification ` +
       `(Workspace settings → Notifications, or \`${cli} notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
       `Changing the URL in notify: starts it fresh.\n` +
-      (base ? `\nThe deliveries: ${base}/dashboard/${workspace}/triggers#deliveries\n` : ""),
+      (base ? `\nThe deliveries: ${base}/dashboard/${workspace}/notifications#deliveries\n` : ""),
   };
 }
 
