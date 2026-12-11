@@ -23,7 +23,7 @@ import { enqueueFlowRun, liveClaimedRunsOrThrow, afterReconciled } from "./queue
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
-import { flowHasLiveRun, readFlow } from "../../foldrun-core/src/store.ts";
+import { flowHasLiveRun, readFlow, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
 
@@ -920,7 +920,16 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
 const BURST_HOOK_BUDGET_MS = 10_000;
 
 /** What a webhook burst's run depends on: a changed one is a different deploy. */
-const flowRevision = (f: FlowInfo) => JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null });
+const flowRevision = (f: FlowInfo) =>
+  JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
+
+/** The flow as deployed on disk. Undefined only when its folder is confirmed
+ *  there and the flow is not in it; a folder that cannot be read throws, so
+ *  the burst waits instead of being dropped as undeployed (Codex S3 r9). */
+function deployedFlow(tenant: string, workspace: string, name: string): FlowInfo | undefined {
+  fs.readdirSync(path.join(workspaceDir(tenant, workspace), "flows")); // ENOENT, EACCES… throw
+  return readFlow(tenant, workspace, name) ?? undefined;
+}
 
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   if (!(await holdsSchedulerLease(now.getTime()))) {
@@ -1077,10 +1086,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     const fromDisk = listed && b.tag === "webhook_payload";
     let flow: FlowInfo | undefined;
     try {
-      flow = fromDisk ? (readFlow(b.tenant, b.workspace, b.flow) ?? undefined) : listed;
+      flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
     } catch (err) {
-      opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
-      continue;
+      // A flows folder that is gone is a removed project: dropped below. Anything else waits.
+      if (fromDisk && (err as NodeJS.ErrnoException).code === "ENOENT") flow = undefined;
+      else {
+        opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
+        continue;
+      }
     }
     if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
@@ -1123,15 +1136,18 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               const t0 = Date.now();
               // Admission may have waited: the revision read above must still be
               // the deployed one, or this burst waits a tick and fires from the new.
-              if (fromDisk) {
-                let again: FlowInfo | null = null;
+              // Asked again after the hooks: a deploy while one ran is caught too.
+              const sameRevision = () => {
+                if (!fromDisk) return;
+                let again: FlowInfo | undefined;
                 try {
-                  again = readFlow(b.tenant, b.workspace, flow.name);
+                  again = deployedFlow(b.tenant, b.workspace, flow.name);
                 } catch {
-                  again = null;
+                  again = undefined;
                 }
                 if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
-              }
+              };
+              sameRevision();
               try {
                 // A webhook burst's flow was read from disk above, so the hooks
                 // compared here are the ones of the steps that will run; a
@@ -1144,6 +1160,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               } finally {
                 burstHookMs += Date.now() - t0;
               }
+              sameRevision();
             }
           : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
