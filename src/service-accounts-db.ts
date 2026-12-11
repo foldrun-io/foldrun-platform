@@ -39,6 +39,13 @@ const toRow = (r: typeof serviceAccounts.$inferSelect): ServiceAccountRow => ({
 /** Always a transaction: inside the caller's, a savepoint; given the pool
  *  handle or nothing, a transaction of its own — never statements that commit
  *  one by one, so a tombstone never lands without its keys' revocation (Codex). */
+/** The project's lock, shared, for the rest of the caller's transaction: the one its other writers take and a
+ *  delete or rename holds while the folder goes or moves (session-messages projectLockName). */
+export async function holdProjectSharedDb(tenant: string, workspace: string, on: DbTx): Promise<void> {
+  const { projectLockName } = await import("./session-messages.ts");
+  await on.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${projectLockName(tenant, workspace)}, 0))`);
+}
+
 /** A transaction, never the pool: a row lock taken on the pool ends with its statement (Codex). */
 export type DbTx = Parameters<Parameters<ReturnType<typeof ormRequired>["transaction"]>[0]>[0];
 
@@ -78,28 +85,35 @@ export async function lockActiveServiceAccountDb(tenant: string, id: string, on:
  *  and dates, before its keys are imported. A row already there is left alone. Returns how many were added. */
 export async function importServiceAccountsDb(rows: ServiceAccountRow[], on?: Db): Promise<number> {
   if (!rows.length) return 0;
-  const d = on ?? ormRequired();
-  const got = await d
-    .insert(serviceAccounts)
-    .values(
-      rows.map((r) => ({
-        id: r.id,
-        tenant: r.tenant,
-        workspace: r.workspace,
-        name: r.name,
-        description: r.description,
-        createdById: r.createdById,
-        createdByEmail: r.createdByEmail,
-        createdAt: new Date(r.createdAt),
-        disabledAt: r.disabledAt ? new Date(r.disabledAt) : null,
-        deletedAt: r.deletedAt ? new Date(r.deletedAt) : null,
-      })),
-    )
-    // Only the same id is "already there": another account holding a name
-    // live is a conflict to reconcile, so it throws and the file is kept (Codex).
-    .onConflictDoNothing({ target: serviceAccounts.id })
-    .returning({ id: serviceAccounts.id });
-  return got.length;
+  // In batches (ten parameters a row, Postgres takes 65,535), all in one
+  // transaction: a name clash anywhere rolls the whole import back (Codex).
+  return (on ?? ormRequired()).transaction(async (d) => {
+    let added = 0;
+    for (let i = 0; i < rows.length; i += 1000) {
+      const got = await d
+        .insert(serviceAccounts)
+        .values(
+          rows.slice(i, i + 1000).map((r) => ({
+            id: r.id,
+            tenant: r.tenant,
+            workspace: r.workspace,
+            name: r.name,
+            description: r.description,
+            createdById: r.createdById,
+            createdByEmail: r.createdByEmail,
+            createdAt: new Date(r.createdAt),
+            disabledAt: r.disabledAt ? new Date(r.disabledAt) : null,
+            deletedAt: r.deletedAt ? new Date(r.deletedAt) : null,
+          })),
+        )
+        // Only the same id is "already there": another account holding a name
+        // live is a conflict to reconcile, so it throws and the file is kept (Codex).
+        .onConflictDoNothing({ target: serviceAccounts.id })
+        .returning({ id: serviceAccounts.id });
+      added += got.length;
+    }
+    return added;
+  });
 }
 
 /** Drizzle wraps the driver's error: its code is on the error or its cause. */

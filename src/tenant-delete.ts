@@ -355,7 +355,21 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   }
   // Without a database, last: its keys, people and OAuth codes and tokens (see above).
   if (!databaseEnabled()) Object.assign(report, sweepPeopleFiles(tenant));
+  // Either way: an install that moved to Postgres keeps service-accounts.json as
+  // an archive (.imported-<date>); its rows for this account go too (Codex).
+  await withDataLock(() => scrubImportedServiceAccounts(tenant));
   return report;
+}
+
+/** service-accounts.json.imported-<date> archives, without this account's rows (they name makers and partners). */
+export function scrubImportedServiceAccounts(tenant: string): void {
+  if (!fs.existsSync(dataRoot())) return;
+  for (const name of fs.readdirSync(dataRoot())) {
+    if (!/^service-accounts\.json\.imported-/.test(name)) continue;
+    const rows = readRoot<Array<{ tenant: string }>>(name, []);
+    const kept = rows.filter((s) => s.tenant !== tenant);
+    if (kept.length !== rows.length) writeRoot(name, kept);
+  }
 }
 
 /** The install's people files, read whole and written back only when they changed. Absent is empty. */

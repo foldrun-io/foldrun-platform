@@ -378,6 +378,9 @@ export async function renameWorkspaceSessionMessages(tenant: string, from: strin
       await c.query(`UPDATE code_sessions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_trust SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
       await c.query(`UPDATE session_turns SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+      // Its service accounts (In/Out S2) move in the same step as the folder, under the lock their making takes:
+      // a project made again under the old name never gets one of them, and a failed move rolls them back.
+      await c.query(`UPDATE service_accounts SET workspace=$3 WHERE tenant=$1 AND workspace=$2 AND deleted_at IS NULL`, [tenant, from, to]);
       // The shared agent's revision and history move with the project (FOL-550), and so does the snapshot that
       // holds its code: snapshot rows are per project, the blob per account, so the row moves (kept as long as it was).
       await c.query(
