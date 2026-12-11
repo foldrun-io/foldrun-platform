@@ -277,6 +277,27 @@ test("In/Out S3: a held burst whose delivery never passed the deployed flow's do
   }
 });
 
+test("In/Out S3: a held storage burst whose path: moved, or a chained one whose on: changed, is dropped; one unchanged runs", async () => {
+  const st = (p: string) => `---\nname: files\ntrigger: storage\npath: ${p}\ndebounce: 1\n---\n1. [[a]] — go\n`;
+  const keep = "---\nname: kept\ntrigger: storage\npath: in/\ndebounce: 1\n---\n1. [[a]] — go\n";
+  const w = workspace({ files: st("incoming/"), kept: keep });
+  try {
+    const { resetCatalogue } = await import("../src/scheduler.ts");
+    resetCatalogue();
+    await tick(new Date());
+    writeRun("acme", "desk", ran("run-s1", "export", "u_ana"));
+    assert.deepEqual(await fireStorageTriggers("acme", "desk", ["incoming/a.csv", "in/a.csv"], "run:run-s1"), [], "both held");
+    // Deployed while held: files now watches approved/, which incoming/a.csv never was in.
+    fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows/files.md"), st("approved/"));
+    await tick(new Date(Date.now() + 60_000));
+    assert.equal(runsOf("files").length, 0, "the event came from a prefix the flow no longer watches");
+    assert.equal(runsOf("kept").length, 1, "unchanged: it runs");
+    assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0);
+  } finally {
+    w.done();
+  }
+});
+
 test("In/Out S3: a webhook burst held with no record of its door checks is refused; one whose delivery hook cannot be read waits, then is refused well past due", async () => {
   const body = (n: string) => `---\nname: ${n}\ntrigger: webhook\ndebounce: 1\nhooks: [shape]\n---\n1. [[a]] — go\n`;
   const w = workspace({ bare: body("bare"), broken: body("broken"), late: body("late") });

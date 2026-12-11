@@ -37,7 +37,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { openWebSocket, type WsConnection, type CloseInfo } from "../../foldrun-core/src/websocket-client.ts";
 import { SOCKET_TRIGGER_LIMITS, socketTriggerProblems, shownSocketUrl, type SocketTriggerSpec } from "../../foldrun-core/src/socket-trigger.ts";
-import { getSecret, secretSites, materializeSecrets, isRecipeValue } from "../../foldrun-core/src/secrets.ts";
+import { getSecret, secretSites, materializeSecrets, isRecipeValue, isTokenExchangeValue } from "../../foldrun-core/src/secrets.ts";
 import { siteCovers } from "../../foldrun-core/src/network.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { flowHasLiveRun, listFlows, type FlowInfo } from "../../foldrun-core/src/store.ts";
@@ -645,16 +645,11 @@ export class SseParser {
 
 // ---------------------------------------------------------------- secrets
 
-/** The secrets a spec names, made live, or why not. A secret bound to sites
- *  is filled only for a url: on one of them. */
-export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string } | { refuse: string }> {
-  if (!spec.secrets.length) return { values: {}, fingerprint: "" };
-  let host: string;
-  try {
-    host = new URL(spec.url).hostname.replace(/^\[|\]$/g, "");
-  } catch {
-    return { refuse: "url: is not an address" };
-  }
+/** What a stream's credentials are as stored (no token made live): their
+ *  values and one fingerprint of them, a token exchange's subject included,
+ *  so another account's subject is another stream (Codex). A secret not set
+ *  or not bound to the stream's host refuses. */
+function storedSocketInputs(tenant: string, workspace: string, spec: SocketTriggerSpec, host: string): { stored: Record<string, string>; fingerprint: string } | { refuse: string } {
   const stored: Record<string, string> = {};
   for (const name of spec.secrets) {
     const s = getSecret(tenant, name, workspace);
@@ -665,9 +660,37 @@ export async function socketSecrets(tenant: string, workspace: string, spec: Soc
   for (const [name, list] of Object.entries(sites)) {
     if (!list.some((site) => siteCovers(site, host))) return { refuse: `${name} is bound to ${list.join(", ")}, not to ${host} — the vault's sites are where a secret may go` };
   }
+  const subjects: [string, string | null][] = [];
+  for (const [name, v] of Object.entries(stored)) {
+    if (!isTokenExchangeValue(v)) continue;
+    let subject: unknown;
+    try {
+      subject = (JSON.parse(v.slice(v.indexOf("{"))) as { subject_secret?: unknown }).subject_secret;
+    } catch {
+      subject = null;
+    }
+    if (typeof subject === "string") subjects.push([`${name}>${subject}`, stored[subject] ?? getSecret(tenant, subject, workspace)?.value ?? null]);
+  }
   // A changed stored value (a rotation) is a changed fingerprint: the
   // connection is replaced. Live tokens refresh under it without one.
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify(Object.entries(stored).sort())).digest("hex");
+  // (Without a token exchange, the form it always had: no held connection is replaced by this change.)
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify(subjects.length ? [Object.entries(stored).sort(), subjects.sort()] : Object.entries(stored).sort())).digest("hex");
+  return { stored, fingerprint };
+}
+
+/** The secrets a spec names, made live, or why not. A secret bound to sites
+ *  is filled only for a url: on one of them. */
+export async function socketSecrets(tenant: string, workspace: string, spec: SocketTriggerSpec): Promise<{ values: Record<string, string>; fingerprint: string } | { refuse: string }> {
+  if (!spec.secrets.length) return { values: {}, fingerprint: "" };
+  let host: string;
+  try {
+    host = new URL(spec.url).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return { refuse: "url: is not an address" };
+  }
+  const inputs = storedSocketInputs(tenant, workspace, spec, host);
+  if ("refuse" in inputs) return inputs;
+  const { stored, fingerprint } = inputs;
   let live: Record<string, string>;
   try {
     live = await materializeSecrets(stored, { tenant, workspace });
@@ -832,9 +855,17 @@ export function socketDeliveryRevision(flow: FlowInfo, print: string): string {
  *  would come in on, with the credentials as stored now. */
 export async function socketRevisionNow(tenant: string, workspace: string, flow: FlowInfo): Promise<string> {
   if (!flow.socket) return "no-stream";
-  const secrets = await socketSecrets(tenant, workspace, flow.socket);
-  if ("refuse" in secrets) return `refused:${secrets.refuse}`;
-  return socketDeliveryRevision(flow, specPrint(flow.socket, secrets.fingerprint));
+  // Stored inputs only: a token is never refreshed for a comparison, so a
+  // provider that is down for a while reads as nothing changed (Codex).
+  let host = "";
+  try {
+    host = new URL(flow.socket.url).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return "refused:url";
+  }
+  const inputs = flow.socket.secrets.length ? storedSocketInputs(tenant, workspace, flow.socket, host) : { fingerprint: "" };
+  if ("refuse" in inputs) return `refused:${inputs.refuse}`;
+  return socketDeliveryRevision(flow, specPrint(flow.socket, inputs.fingerprint));
 }
 
 function specPrint(spec: SocketTriggerSpec, secretsPrint: string): string {
@@ -908,7 +939,9 @@ class Held {
   /** Rate windows outlive a reconnect: a flapping stream does not earn a
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
-  private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string }[] = [];
+  private pending: { msg?: SocketMessage; window?: { starts: number }; cursor?: string; print?: string }[] = [];
+  /** specPrint() of the connection open now: what a message it receives came in on (In/Out S3). */
+  private openPrint: string;
   private draining: Promise<void> | null = null;
   /** Slices cut and not yet taken by the ledger, oldest first; one write at a time. */
   private slices: Slice[] = [];
@@ -928,6 +961,7 @@ class Held {
     this.values = values;
     this.mask = masker(values);
     this.print = print;
+    this.openPrint = print;
     this.perHour = perHour;
     this.lastEventId = resumable(cursor) ? cursor : undefined;
     this.handledId = this.lastEventId;
@@ -982,6 +1016,7 @@ class Held {
         if ("refuse" in fresh) throw new Error(fresh.refuse);
         this.values = fresh.values;
         this.mask = masker(fresh.values);
+        this.openPrint = specPrint(this.spec, fresh.fingerprint);
       }
       if (attempt.signal.aborted) return;
       const opened = this.spec.protocol === "sse" ? await this.openSse(attempt) : await this.openWs(attempt);
@@ -1157,7 +1192,7 @@ class Held {
     };
     const window = this.window;
     window.starts++;
-    this.pending.push({ msg: safe, window, ...(cursor !== undefined ? { cursor } : {}) });
+    this.pending.push({ msg: safe, window, print: this.openPrint, ...(cursor !== undefined ? { cursor } : {}) });
     this.kick();
   }
 
@@ -1199,7 +1234,7 @@ class Held {
       this.active = next;
       let handled = true;
       try {
-        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), this.print);
+        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.print);
         if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
         else next.window!.starts--;
         if (r === "lost") handled = false;

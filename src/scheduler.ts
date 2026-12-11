@@ -1094,7 +1094,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     // leaves only this burst for the next tick (Codex S3 r8).
     // Every door's burst (webhook, email, stream) is fired from disk: its
     // delivery's door checks are compared with the flow's as deployed (below).
-    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket" } as Record<string, string>)[b.tag];
+    // A chained or storage burst too: where its events had to come from
+    // (after:/on:, path:) is compared the same way.
+    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket", previous_run: "flow", storage_event: "storage" } as Record<string, string>)[b.tag];
     const fromDisk = Boolean(listed && doorTrigger);
     let flow: FlowInfo | undefined;
     try {
@@ -1139,46 +1141,46 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // burst (403), busy is tried again next tick (503). One tick spends at
         // most BURST_HOOK_BUDGET_MS in them; past it, the rest wait a tick.
         const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
+          // Admission may have waited: the revision read above must still be
+          // the deployed one, or this burst waits a tick and fires from the new.
+          // Asked again after the hooks: a deploy while one ran is caught too.
+          const sameRevision = async () => {
+            if (!fromDisk) return;
+            let again: FlowInfo | undefined;
+            try {
+              again = deployedFlow(b.tenant, b.workspace, flow.name);
+            } catch {
+              again = undefined;
+            }
+            if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
+            // What the burst's delivery passed at its door must be what this
+            // flow checks now (signature and its secret, filter:, idempotency:,
+            // delivery hooks and their code, the start/delivery split): if not,
+            // the delivery never passed this flow's door, and never will.
+            const doorChanged = (why: string) =>
+              Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
+            // Held by a copy from before fingerprints (a rollout): what it
+            // passed cannot be confirmed, so it is not run (Codex).
+            if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
+            let now: Awaited<ReturnType<typeof doorRevisionNow>>;
+            try {
+              now = await doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
+            } catch {
+              throw startError({ allow: false, busy: true });
+            }
+            if ("unreadable" in now) {
+              // Maybe a passing fault: waited for, but not for ever (a broken
+              // hook would hold the firing slot): refused once well past due.
+              if (Date.now() - b.pending.firesAt < UNREADABLE_DOOR_WAIT_MS) throw startError({ allow: false, busy: true });
+              throw doorChanged(`its delivery hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
+            }
+            if (now.revision !== burst.deliveryRevision) {
+              throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the token, the stream, where its events come from, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
+            }
+          };
         const beforeAdmit = door
           ? async () => {
               const t0 = Date.now();
-              // Admission may have waited: the revision read above must still be
-              // the deployed one, or this burst waits a tick and fires from the new.
-              // Asked again after the hooks: a deploy while one ran is caught too.
-              const sameRevision = async () => {
-                if (!fromDisk) return;
-                let again: FlowInfo | undefined;
-                try {
-                  again = deployedFlow(b.tenant, b.workspace, flow.name);
-                } catch {
-                  again = undefined;
-                }
-                if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
-                // What the burst's delivery passed at its door must be what this
-                // flow checks now (signature and its secret, filter:, idempotency:,
-                // delivery hooks and their code, the start/delivery split): if not,
-                // the delivery never passed this flow's door, and never will.
-                const doorChanged = (why: string) =>
-                  Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
-                // Held by a copy from before fingerprints (a rollout): what it
-                // passed cannot be confirmed, so it is not run (Codex).
-                if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
-                let now: Awaited<ReturnType<typeof doorRevisionNow>>;
-                try {
-                  now = await doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
-                } catch {
-                  throw startError({ allow: false, busy: true });
-                }
-                if ("unreadable" in now) {
-                  // Maybe a passing fault: waited for, but not for ever (a broken
-                  // hook would hold the firing slot): refused once well past due.
-                  if (Date.now() - b.pending.firesAt < UNREADABLE_DOOR_WAIT_MS) throw startError({ allow: false, busy: true });
-                  throw doorChanged(`its delivery hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
-                }
-                if (now.revision !== burst.deliveryRevision) {
-                  throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the stream, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
-                }
-              };
               await sameRevision();
               try {
                 // A webhook burst's flow was read from disk above, so the hooks
@@ -1195,7 +1197,10 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                 burstHookMs += Date.now() - t0;
               }
             }
-          : undefined;
+          : fromDisk
+            ? // A chained or storage burst: no start hooks; its selectors compared.
+              sameRevision
+            : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
         if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request, ...(beforeAdmit ? { beforeCreate: beforeAdmit } : {}) });

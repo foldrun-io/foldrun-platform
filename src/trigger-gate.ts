@@ -32,7 +32,7 @@ import { markerPresent, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_P
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
-import { emailDeliveryRevisionNow, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
+import { emailDeliveryRevisionNow, selectorRevision, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
 import { libraryDir } from "../../foldrun-core/src/library.ts";
 import { cacheClient } from "./cache.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -863,6 +863,7 @@ export async function doorRevisionNow(tenant: string, workspace: string, flow: F
   if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);
   if (tag === "email") return { revision: emailDeliveryRevisionNow(tenant, workspace, flow) };
   if (tag === "socket_message") return { revision: await (await import("./socket-triggers.ts")).socketRevisionNow(tenant, workspace, flow) };
+  if (tag === "previous_run" || tag === "storage_event") return { revision: selectorRevision(flow) };
   return { unreadable: `no door for ${tag}` };
 }
 
