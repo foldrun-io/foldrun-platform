@@ -79,6 +79,7 @@ import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
 import { databaseEnabled, orm, tx, poolStats, resetPool, type Db } from "./db.ts";
 import { backoffTick } from "./backoff-tick.ts";
+import { dbFailureReason } from "./db-failure.ts";
 import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
@@ -2827,7 +2828,7 @@ export function startWorker() {
     {
       deadlineMs: 20_000,
       resetEvery: 3,
-      failed: (err, tries, ms) => opsError("worker.tick_failed", err, { tries, ms, ...poolStats() }),
+      failed: (err, tries, ms) => opsError("worker.tick_failed", err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
       recovered: (tries) => opsLog("info", "worker.tick_recovered", { tries }),
       reset: (tries) => {
         opsLog("warn", "worker.pool_reset", { tries });
