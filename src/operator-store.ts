@@ -42,6 +42,9 @@ export interface OpenQuestion {
    *  (the tool and the hooks that asked) — its word, shown as such. */
   kind?: "approval";
   approval?: { tool: string; hooks: string[] };
+  /** FOL-796: when the call stops waiting (ISO), from the wait the sandbox
+   *  said it would make. A decision after it is "expired": it reaches no call. */
+  deadlineAt?: string;
   decision?: "approve" | "reject";
   /** A rejection's reason, handed back to the model. */
   reason?: string;
@@ -117,7 +120,7 @@ export function resetOperatorMemory(): void {
 export async function postQuestion(
   tenant: string,
   runId: string,
-  q: { question: string; options?: string[]; step?: number; attempt?: string; approval?: { tool: string; hooks: string[] } },
+  q: { question: string; options?: string[]; step?: number; attempt?: string; approval?: { tool: string; hooks: string[] }; deadlineAt?: string },
 ): Promise<OpenQuestion> {
   const rec: OpenQuestion = {
     id: `q_${crypto.randomBytes(6).toString("hex")}`,
@@ -127,7 +130,7 @@ export async function postQuestion(
     ...(q.attempt ? { attempt: q.attempt } : {}),
     question: q.question.slice(0, QUESTION_MAX),
     ...(q.options?.length && !q.approval ? { options: q.options } : {}),
-    ...(q.approval ? { kind: "approval" as const, approval: { tool: q.approval.tool, hooks: [...q.approval.hooks] } } : {}),
+    ...(q.approval ? { kind: "approval" as const, approval: { tool: q.approval.tool, hooks: [...q.approval.hooks] }, ...(q.deadlineAt ? { deadlineAt: q.deadlineAt } : {}) } : {}),
     askedAt: new Date().toISOString(),
   };
   const r = await cacheClient();
@@ -266,11 +269,17 @@ export async function decideApprovalQuestion(
   d: { decision: "approve" | "reject"; by: string; reason?: string },
 ): Promise<
   | { ok: true; question: OpenQuestion }
-  | { ok: false; why: "gone" | "not-approval" | "already" | "closed"; question?: OpenQuestion }
+  | { ok: false; why: "gone" | "not-approval" | "already" | "closed" | "expired"; question?: OpenQuestion }
 > {
   const q = await getQuestion(tenant, runId, id);
   if (!q) return { ok: false, why: "gone" };
   if (q.kind !== "approval") return { ok: false, why: "not-approval", question: q };
+  // FOL-796: past the deadline the call has stopped waiting (or is about to):
+  // the decision is refused and the gate reads "expired", never "approved".
+  if (q.answer === undefined && !q.closed && q.deadlineAt && Date.now() > Date.parse(q.deadlineAt)) {
+    await expireApproval(tenant, runId, q);
+    return { ok: false, why: "expired", question: { ...q, answer: "expired", closed: true } };
+  }
   const done: OpenQuestion = {
     ...q,
     decision: d.decision,
@@ -327,6 +336,34 @@ export async function decideApprovalQuestion(
   delete open[`${runId}|${id}`];
   memSet(openKey(tenant), open);
   return { ok: true, question: done };
+}
+
+/** An approval nobody decided in time: it reads "expired" and no decision can
+ *  follow (the answer is set, so the first-decision-wins check refuses it). */
+async function expireApproval(tenant: string, runId: string, q: OpenQuestion): Promise<void> {
+  const rec: OpenQuestion = { ...q, answer: "expired", closed: true };
+  const r = await cacheClient();
+  if (r) {
+    await r.eval(
+      `local cur = redis.call('GET', KEYS[1])
+       if not cur then return 'GONE' end
+       local rec = cjson.decode(cur)
+       if rec.answer ~= nil or rec.closed then return 'DONE' end
+       redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+       redis.call('HDEL', KEYS[2], ARGV[2])
+       return 'OK'`,
+      2,
+      qKey(tenant, runId, q.id),
+      openKey(tenant),
+      JSON.stringify(rec),
+      `${runId}|${q.id}`,
+    );
+    return;
+  }
+  if (memGet<OpenQuestion>(qKey(tenant, runId, q.id))) memSet(qKey(tenant, runId, q.id), rec);
+  const open = memGet<Record<string, string>>(openKey(tenant)) ?? {};
+  delete open[`${runId}|${q.id}`];
+  memSet(openKey(tenant), open);
 }
 
 /** Close a question nobody will answer now (its step stopped waiting):

@@ -2463,7 +2463,7 @@ async function handleOperator(
       raw += c;
       if (raw.length > 16_000) return deny(413, "operator: a question is at most 16 KB");
     }
-    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown };
+    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown; timeoutSec?: unknown };
     try {
       body = JSON.parse(raw || "{}");
     } catch {
@@ -2489,6 +2489,11 @@ async function handleOperator(
       }
       approval = { tool, hooks };
     }
+    // FOL-796: how long the call will wait, said by the sandbox that waits. It
+    // only ever shortens what a decision may take (a late one reads "expired");
+    // absent from an older sandbox, the gate has no deadline of its own.
+    const wait = typeof body.timeoutSec === "number" && Number.isFinite(body.timeoutSec) && body.timeoutSec > 0 ? Math.min(Math.ceil(body.timeoutSec), 24 * 3600) : undefined;
+    const deadlineAt = approval && wait ? new Date(Date.now() + wait * 1000).toISOString() : undefined;
     // The sandbox attempt that asks (its FOLDRUN_STEP_ATTEMPT_ID), when it
     // says: the worker closes an ended attempt by it (FOL-655). Untrusted,
     // but a pod can only name attempts under its own lease's run.
@@ -2502,7 +2507,7 @@ async function handleOperator(
     if (!(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
       return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
     }
-    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) });
+    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}), ...(deadlineAt ? { deadlineAt } : {}) });
     // The attempt, or the whole step, may have ended while the body was read:
     // the worker marks the attempt closed (and releases the lease) before it
     // sweeps, so either mark seen now means the sweep may have missed this

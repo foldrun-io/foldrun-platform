@@ -165,3 +165,27 @@ test("a lease with no step cannot post an approval, and does not reach a step's 
     await stepless.release();
   });
 });
+
+test("FOL-796: a decision saved after the call's wait reads expired, never approved; one inside it stands", async () => {
+  await withProxy(async () => {
+    const l = (await lease("run-late"))!;
+    const ch = httpChannel(l.url)!;
+    const inTime = await ch.askApproval!("Approve this Bash call?", APPROVAL, undefined, 60);
+    assert.ok((await getQuestion("acme-fol167", "run-late", inTime.id))?.deadlineAt, "the gate keeps the deadline the sandbox said");
+    const ok = await decideApprovalQuestion("acme-fol167", "run-late", inTime.id, { decision: "approve", by: "ana@example.com" });
+    assert.equal(ok.ok, true);
+
+    const late = await ch.askApproval!("Approve this Bash call?", APPROVAL, undefined, 1);
+    await new Promise((r) => setTimeout(r, 1_150));
+    const out = await decideApprovalQuestion("acme-fol167", "run-late", late.id, { decision: "approve", by: "ana@example.com" });
+    assert.equal(out.ok, false);
+    assert.equal((out as { why: string }).why, "expired");
+    const stored = await getQuestion("acme-fol167", "run-late", late.id);
+    assert.equal(stored?.answer, "expired");
+    assert.equal(stored?.decision, undefined, "no decision is kept");
+    assert.deepEqual(await openQuestions("acme-fol167"), [], "it is off the list for people");
+    const again = await decideApprovalQuestion("acme-fol167", "run-late", late.id, { decision: "approve", by: "bo@example.com" });
+    assert.equal(again.ok, false);
+    await l.release();
+  });
+});
