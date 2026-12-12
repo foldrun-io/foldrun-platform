@@ -328,7 +328,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** The same delivery's key as an older version made it: handled under that is a duplicate too (read only, never claimed). */ handledAs?: string; /** Only a run under handledAs started from this time (ms) counts. */ handledSince?: number } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -391,9 +391,7 @@ export async function admitTrigger(
   // lock with the run, never at admission before the run exists (FOL-729).
   const request = keyed ?? (flow.throttle && !flow.debounce && opts.startsThroughGate ? `thr.${crypto.randomBytes(12).toString("hex")}` : undefined);
   if (keyed) {
-    const handled =
-      (await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed)) ||
-      (opts.handledAs ? await startedSince(tenant, workspace, await deliveryHandled(tenant, workspace, flow.name, opts.handledAs, deliveryRequest(flow.name, opts.handledAs)), opts.handledSince) : null);
+    const handled = await deliveryHandled(tenant, workspace, flow.name, opts.deliveryKey!, keyed);
     if (handled) {
       const detail = `already handled this ${flow.idempotency}${handled !== true ? ` (run ${handled})` : ""} — no run started`;
       note("duplicate", detail);
@@ -595,30 +593,16 @@ export async function startDelivery(
   workspace: string,
   flow: FlowInfo,
   request: string,
-  /** Makes the run under `id`, carrying `request` — the one given, or the
-   *  older one (handledAs) when that delivery was started under it. */
-  create: (id: string, request: string) => Promise<RunRecord>,
+  create: (id: string) => Promise<RunRecord>,
   deliveryKey?: string | null,
-  /** The same delivery's key as an older version made it (admitTrigger's
-   *  handledAs). Known there at all (made, reserved, deleted, or a run on
-   *  files): the start is that request's, under its own lock, with its
-   *  replay and recovery — never answered from here (Codex). */
-  handledAs?: string | null,
-  /** Only a run under handledAs started from this time (ms) counts. */
-  handledSince?: number,
 ): Promise<import("./run-requests.ts").StartOnce> {
-  if (handledAs && handledAs !== deliveryKey && (await olderKnown(tenant, workspace, flow.name, handledAs, handledSince))) {
-    request = deliveryRequest(flow.name, handledAs);
-    deliveryKey = handledAs;
-  }
-  const make = (id: string) => create(id, request);
   // A throttled start with no key of its own (`thr.<random>`): no copy of it
   // can come again under this id, so there is nothing to look up — its run
   // is made under the throttle lock alone, never after a scan of the
   // workspace's run history (FOL-729, Codex r1).
   if (request.startsWith("thr.") && !deliveryKey && flow.throttle) {
     const { newRunId } = await import("../../foldrun-core/src/runner.ts");
-    return { made: await withinThrottle(tenant, workspace, flow, () => make(newRunId())) };
+    return { made: await withinThrottle(tenant, workspace, flow, () => create(newRunId())) };
   }
   const { startOnce } = await import("./run-requests.ts");
   let held = false;
@@ -629,7 +613,7 @@ export async function startDelivery(
       workspace,
       request,
       { flow: flow.name, contextId: null, test: false, customer: null },
-      flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => make(id)) : make,
+      flow.throttle ? (id) => withinThrottle(tenant, workspace, flow, () => create(id)) : create,
       // A pod still on the version before FOL-686 that claimed it first, read
       // again under the lock (Codex r13) — and claimed here in the same step,
       // so one that asks while this run is being made is told it is taken
@@ -654,51 +638,7 @@ export async function startDelivery(
     throw err;
   }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
-  // Under its older key too: a pod still on the version before account keys
-  // that takes the stream over finds the run (Codex).
-  if (handledAs && handledAs !== deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, handledAs, "made" in r ? r.made.id : r.replayed.id);
   return r;
-}
-
-/** Whether an older version started this key at all: its gate claim, its
- *  request row, or a run (or a deleted one) on files. Read only. */
-async function olderKnown(tenant: string, workspace: string, flow: string, key: string, since?: number): Promise<boolean> {
-  const claim = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${key}`), Date.now());
-  // A claim naming its run: by that run's start. One naming none, or a start
-  // in progress: a claim lives a day, no older than the window callers ask.
-  if (claim !== null && (claim === "" || claim.startsWith("making:") || (await startedSince(tenant, workspace, claim, since)))) return true;
-  const request = deliveryRequest(flow, key);
-  const { requestRowsKept, requestRow } = await import("./run-requests.ts");
-  if (requestRowsKept()) {
-    const row = await requestRow(tenant, workspace, request);
-    // By the run's start, or (its run gone, or not made yet) the row's own time.
-    if (row) {
-      if (row.made && (await startedSince(tenant, workspace, row.runId, since))) return true;
-      const at = Date.parse(row.createdAt);
-      return !since || (Number.isFinite(at) && at >= since);
-    }
-  }
-  // No row: only a workspace still on files (or an install without the
-  // database) can have a run without one — never a scan of a database
-  // workspace's history on every fresh event (Codex).
-  const { recordsOnFiles } = await import("./run-requests.ts");
-  if (requestRowsKept() && !recordsOnFiles(tenant, workspace)) return false;
-  const { runOfRequest } = await import("./run-lookup.ts");
-  const { deletedRequestRun } = await import("../../foldrun-core/src/store.ts");
-  const onFiles = runOfRequest(tenant, workspace, request)?.id ?? deletedRequestRun(tenant, workspace, request);
-  return Boolean(onFiles && (await startedSince(tenant, workspace, onFiles, since)));
-}
-
-/** A handled answer, kept only when its run started from `since` (ms): a
- *  run id is looked up; `true` (a claim naming no run, a start in
- *  progress) is kept. Without `since`, as given. */
-async function startedSince(tenant: string, workspace: string, handled: string | true | null, since?: number): Promise<string | true | null> {
-  if (handled === null || !since || handled === true) return handled;
-  const { readRun } = await import("../../foldrun-core/src/store.ts");
-  const run = readRun(tenant, workspace, handled);
-  const at = run ? Date.parse(run.startedAt) : NaN;
-  // A run gone or unreadable: no age to keep it by, so not this one (Codex).
-  return Number.isFinite(at) && at >= since ? handled : null;
 }
 
 /** The `idem:` value a start in progress holds: not a run id, and its own

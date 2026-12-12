@@ -165,10 +165,6 @@ export interface StreamCursor {
   who?: string;
 }
 
-/** How far back an event is looked for under its older, unscoped key:
- *  the claims of then (and of a pod still on that version, which this one
- *  writes too) live this long. Past it, only the account's own key. */
-const OLDER_KEY_WINDOW_MS = 24 * 3_600_000;
 
 
 
@@ -285,9 +281,6 @@ export interface SocketMessage {
   /** From an event stream: which stream (its URL and query), so an event id
    *  is a delivery key only within the stream that numbered it. */
   stream?: string;
-  /** Who the stream was opened as (In/Out S3): an event id is a key only
-   *  for that account. */
-  who?: string;
 }
 
 /** One open connection, whatever its protocol. */
@@ -421,18 +414,7 @@ export async function deliverSocketMessage(
   // An event id is numbered by its stream: the same id from another stream
   // (the flow moved to a new URL) is another event, so the key carries the
   // stream it came from (Codex cut review).
-  // Scoped to who opened the stream: the whole stream, identity and id
-  // hashed into one key, so the key's length limit never cuts the id (Codex).
-  const eventKey = (id: string) => (msg.who !== undefined ? `s2:${crypto.createHash("sha256").update(JSON.stringify([msg.stream ?? "", msg.who, id])).digest("hex")}` : olderEventKey(id));
-  const olderEventKey = (id: string) => (msg.stream ? `${msg.stream}:${id}` : id);
-  const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? eventKey(msg.id) : null), msg.text);
-  // The key as it was before identities, only for a holder that read on from
-  // a cursor of then: no other account is ever matched against those runs (Codex).
-  // The key as it was before identities: asked too (read only), for runs of
-  // the last day, and its claim written with the run, so a pod on either
-  // version, either way round, finds it (Codex). Past the day, only the
-  // account's own key: no other account's history is matched.
-  const olderKey = msg.who !== undefined ? deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? olderEventKey(msg.id) : null), msg.text) : null;
+  const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? (msg.stream ? `${msg.stream}:${msg.id}` : msg.id) : null), msg.text);
   // A keyed event-stream message can be read again safely: its run is made
   // at most once under its request id. So a failure that may pass (a store
   // that did not answer, the account's waiting line full) reads it again
@@ -456,7 +438,6 @@ export async function deliverSocketMessage(
     gating = true;
     gate = await admitTrigger(tenant, workspace, flow, {
       deliveryKey: key,
-      ...(olderKey && olderKey !== key ? { handledAs: olderKey, handledSince: Date.now() - OLDER_KEY_WINDOW_MS } : {}),
       body: msg.text,
       tag: SOCKET_TAG,
       fence: stillHeld,
@@ -497,12 +478,12 @@ export async function deliverSocketMessage(
         throw startError(v);
       }
     };
-    const start = (id?: string, request?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && (request ?? gate.request) ? { id, request: request ?? gate.request } : {}) });
+    const start = (id?: string) => admitFlowRun({ tenant, workspace, flow, steps: withTask(flow.steps, SOCKET_TAG, msg.text), tags: ["websocket"], fence: stillHeld, beforeCreate, ...(id && gate.request ? { id, request: gate.request } : {}) });
     if (gate.request) {
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
       // made is a duplicate (FOL-686, Codex r8).
-      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey, Date.now() - OLDER_KEY_WINDOW_MS);
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id) => start(id), key);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else {
@@ -1230,7 +1211,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), who: this.openWho, ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
