@@ -608,9 +608,7 @@ test("an SSE flow with headers keeps the checkpoint the version before FOL-729 s
     assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
     await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
     assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
-    const written = f.cursors.get("desk/feed") as { who?: string; stream: string; heir?: { stream: string; who: string } } | undefined;
-    assert.equal(written?.who, "", "written again with who it was opened as");
-    assert.deepEqual(written?.heir, { stream: written!.stream, who: "" }, "and as the heir of the older event keys, for every later holder");
+    assert.equal((f.cursors.get("desk/feed") as { who?: string } | undefined)?.who, "", "written again with who it was opened as");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
@@ -1099,9 +1097,8 @@ test("In/Out S3: a cursor written as another account is not resumed (no Last-Eve
     await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
     await until("the checkpoint", () => cur()?.id === "7", 3_000);
     const stream = cur()!.stream;
-    await again({ who: "account-a", id: "3", heir: { stream, who: "account-a" } });
+    await again({ who: "account-a", id: "3" });
     assert.equal(asks.at(-1)!["last-event-id"], undefined, "another account: not resumed from its cursor");
-    assert.deepEqual((cur() as { heir?: unknown }).heir, { stream, who: "account-a" }, "another account's heirship carried through this one's cursor (A → B → A)");
     await again({ stream, id: "3", v: 2 }, true);
     assert.equal(asks.at(-1)!["last-event-id"], "3", "a cursor from before identities: resumed");
   } finally {

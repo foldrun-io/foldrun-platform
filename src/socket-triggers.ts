@@ -163,20 +163,12 @@ export interface StreamCursor {
    *  credentials' identity): a stream opened as someone else starts afresh,
    *  its event ids may be another account's (In/Out S3). */
   who?: string;
-  /** The account that read on from a cursor of before identities, and that
-   *  cursor's stream: it asks that stream's older event keys too, whenever
-   *  it opens it. Carried by every holder after, whoever it opens as and
-   *  whatever stream it reads, so A → B → A keeps it (Codex). */
-  heir?: { stream: string; who: string };
 }
 
-/** How far back a stream with no cursor asks the older event keys. */
-const NO_CURSOR_OLDER_MS = 3_600_000;
-
-function heirOf(v: unknown): { stream: string; who: string } | null {
-  const h = v as { stream?: unknown; who?: unknown } | null;
-  return h && typeof h === "object" && typeof h.stream === "string" && typeof h.who === "string" ? { stream: h.stream, who: h.who } : null;
-}
+/** How far back an event is looked for under its older, unscoped key:
+ *  the claims of then (and of a pod still on that version, which this one
+ *  writes too) live this long. Past it, only the account's own key. */
+const OLDER_KEY_WINDOW_MS = 24 * 3_600_000;
 
 
 
@@ -192,9 +184,9 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
       const newest = fs.readdirSync(dir).filter((f) => EPOCH_FILE.test(f)).sort().pop();
       v = newest ? JSON.parse(fs.readFileSync(path.join(dir, newest), "utf8")) : null;
     }
-    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown; heir?: unknown } | null;
+    const o = v as { stream?: unknown; id?: unknown; v?: unknown; who?: unknown } | null;
     if (o === null) return null; // removed on purpose (written null), or none yet
-    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}), ...(heirOf(o.heir) ? { heir: heirOf(o.heir)! } : {}) };
+    if (typeof o.stream === "string" && typeof o.id === "string") return { stream: o.stream, id: o.id, ...(o.v === 2 ? { v: 2 as const } : {}), ...(typeof o.who === "string" ? { who: o.who } : {}) };
     throw new Error("the stored cursor is not one this platform wrote");
   } catch (err) {
     // No cursor yet (no folder) is a first connection; a store that did not
@@ -296,11 +288,6 @@ export interface SocketMessage {
   /** Who the stream was opened as (In/Out S3): an event id is a key only
    *  for that account. */
   who?: string;
-  /** Read on from a cursor written before identities: the same event may
-   *  have been handled under the older, unscoped key, so that one is asked
-   *  too (read only, never claimed) — for runs started from this time (ms;
-   *  0 any). */
-  older?: number;
 }
 
 /** One open connection, whatever its protocol. */
@@ -441,7 +428,11 @@ export async function deliverSocketMessage(
   const key = deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? eventKey(msg.id) : null), msg.text);
   // The key as it was before identities, only for a holder that read on from
   // a cursor of then: no other account is ever matched against those runs (Codex).
-  const olderKey = msg.older !== undefined && msg.who !== undefined ? deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? olderEventKey(msg.id) : null), msg.text) : null;
+  // The key as it was before identities: asked too (read only), for runs of
+  // the last day, and its claim written with the run, so a pod on either
+  // version, either way round, finds it (Codex). Past the day, only the
+  // account's own key: no other account's history is matched.
+  const olderKey = msg.who !== undefined ? deliveryKey(flow.idempotency, (n) => (n.toLowerCase() === "last-event-id" && msg.id ? olderEventKey(msg.id) : null), msg.text) : null;
   // A keyed event-stream message can be read again safely: its run is made
   // at most once under its request id. So a failure that may pass (a store
   // that did not answer, the account's waiting line full) reads it again
@@ -465,7 +456,7 @@ export async function deliverSocketMessage(
     gating = true;
     gate = await admitTrigger(tenant, workspace, flow, {
       deliveryKey: key,
-      ...(olderKey && olderKey !== key ? { handledAs: olderKey, handledSince: msg.older } : {}),
+      ...(olderKey && olderKey !== key ? { handledAs: olderKey, handledSince: Date.now() - OLDER_KEY_WINDOW_MS } : {}),
       body: msg.text,
       tag: SOCKET_TAG,
       fence: stillHeld,
@@ -511,7 +502,7 @@ export async function deliverSocketMessage(
       // A keyed message: at most one run under its request id, whichever
       // holder (old or new, mid-handover) gets there; a copy that finds it
       // made is a duplicate (FOL-686, Codex r8).
-      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey, msg.older);
+      const r = await startDelivery(tenant, workspace, flow, gate.request, (id, request) => start(id, request), key, olderKey, Date.now() - OLDER_KEY_WINDOW_MS);
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else {
@@ -1053,10 +1044,6 @@ class Held {
   get who(): string {
     return this.openWho;
   }
-  /** Read on from a cursor written before identities (SocketMessage.older). */
-  private readonly older: number | undefined;
-  /** Carried into every cursor this holder writes (SocketCursor.heir). */
-  private readonly heir: { stream: string; who: string } | undefined;
   private draining: Promise<void> | null = null;
   /** Slices cut and not yet taken by the ledger, oldest first; one write at a time. */
   private slices: Slice[] = [];
@@ -1068,9 +1055,7 @@ class Held {
   leaseUntil: number;
   state: SocketState;
 
-  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", who = "", older?: number, heir?: { stream: string; who: string }) {
-    this.older = older;
-    this.heir = heir;
+  constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", who = "") {
     this.openWho = who;
     this.tenant = tenant;
     this.workspace = workspace;
@@ -1245,7 +1230,7 @@ class Held {
     }
     const parser = new SseParser(
       deps.limits.maxMessageBytes,
-      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), who: this.openWho, ...(this.older !== undefined ? { older: this.older } : {}), ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
+      (e) => this.onMessage({ text: e.data, sse: true, stream: streamOf(this.spec), who: this.openWho, ...(e.id !== undefined ? { id: e.id } : {}), ...(e.event ? { event: e.event } : {}) }, Buffer.byteLength(e.data, "utf8"), e.id),
       () => this.failed(new Error(`an event over ${deps.limits.maxMessageBytes} bytes was dropped`)),
       // An id with no data (a reset, often an empty one) moves the resume
       // point too, in order with the events before it.
@@ -1426,7 +1411,7 @@ class Held {
           // runs that event again (FOL-729).
           if (this.released || !this.leaseOk()) break;
           try {
-            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, who: this.openWho, ...(this.heir ? { heir: this.heir } : {}) });
+            await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, who: this.openWho });
           } catch {
             // Not written: asked again shortly, unless a later id is waiting
             // already (Codex r14). A cursor left behind replays events after it.
@@ -1822,11 +1807,6 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     }
     // An event stream resumes where the last holder stopped, if it is the same stream.
     let cursor: string | undefined;
-    // Read on from a cursor of before identities (or its heir, or a stream
-    // opened with no credentials, where there is no other account): its
-    // older event keys are asked too.
-    let older: number | undefined = secrets.who === "" ? 0 : undefined;
-    let heir: { stream: string; who: string } | undefined;
     if (spec.protocol === "sse") {
       let c: Awaited<ReturnType<typeof deps.readCursor>>;
       try {
@@ -1839,21 +1819,9 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // Opened as someone else since (a new consent, another subject): afresh.
       // A cursor from before identities (no `who`) is still resumed: not
       // resuming would replay every credentialed stream's history into runs
-      // at the upgrade, a certain harm against an unlikely one. Every event
-      // key is this account's own; a holder reading on from such a cursor
-      // also asks the older, unscoped key, read only — the account it already
-      // takes to be the one of then, and no other (Codex).
-      heir = c?.heir;
-      if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.who)) {
-        cursor = c.id;
-        // Read on from a cursor of then: this account is its heir from now.
-        if (c.who === undefined) heir = { stream: streamOf(spec), who: secrets.who };
-      }
-      if (heir && heir.stream === streamOf(spec) && heir.who === secrets.who) older = 0;
-      // No cursor at all: a holder of then may have made a run and stopped
-      // before its first checkpoint. Its runs are asked for, those of the
-      // last hour only — never another account's older history (Codex).
-      else if (!c && older === undefined) older = Date.now() - NO_CURSOR_OLDER_MS;
+      // at the upgrade, a certain harm against an unlikely one. (Event keys:
+      // the account's own, and the older one for a day — handleMessage.)
+      if (c && sameStream(c, spec) && (c.who === undefined || c.who === secrets.who)) cursor = c.id;
     }
     if (moved()) {
       await deps.releaseLease(LEASE_PREFIX + k);
@@ -1877,7 +1845,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       install();
     }
     refused.delete(k);
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who, older, heir);
+    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who);
     h.leaseUntil = until;
     held.set(k, h);
     ensureRenewal();

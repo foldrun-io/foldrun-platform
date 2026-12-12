@@ -654,6 +654,9 @@ export async function startDelivery(
     throw err;
   }
   if (deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, deliveryKey, "made" in r ? r.made.id : r.replayed.id);
+  // Under its older key too: a pod still on the version before account keys
+  // that takes the stream over finds the run (Codex).
+  if (handledAs && handledAs !== deliveryKey && ("made" in r || "replayed" in r)) await markLegacy(tenant, workspace, flow.name, handledAs, "made" in r ? r.made.id : r.replayed.id);
   return r;
 }
 
@@ -661,13 +664,19 @@ export async function startDelivery(
  *  request row, or a run (or a deleted one) on files. Read only. */
 async function olderKnown(tenant: string, workspace: string, flow: string, key: string, since?: number): Promise<boolean> {
   const claim = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${key}`), Date.now());
-  if (claim !== null && (await startedSince(tenant, workspace, claim.startsWith("making:") ? true : claim || true, since))) return true;
+  // A claim naming its run: by that run's start. One naming none, or a start
+  // in progress: a claim lives a day, no older than the window callers ask.
+  if (claim !== null && (claim === "" || claim.startsWith("making:") || (await startedSince(tenant, workspace, claim, since)))) return true;
   const request = deliveryRequest(flow, key);
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
   if (requestRowsKept()) {
     const row = await requestRow(tenant, workspace, request);
-    // (A reservation not made yet is a start in progress: recent by nature.)
-    if (row) return Boolean(await startedSince(tenant, workspace, row.made ? row.runId : true, since));
+    // By the run's start, or (its run gone, or not made yet) the row's own time.
+    if (row) {
+      if (row.made && (await startedSince(tenant, workspace, row.runId, since))) return true;
+      const at = Date.parse(row.createdAt);
+      return !since || (Number.isFinite(at) && at >= since);
+    }
   }
   // No row: only a workspace still on files (or an install without the
   // database) can have a run without one — never a scan of a database

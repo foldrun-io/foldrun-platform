@@ -155,6 +155,26 @@ test("handledSince: only an older run started from that time counts; an older on
   }
 });
 
+test("a run made under an account's key also claims the older key, so a pod on the version before finds it handled", async () => {
+  const w = workspace({ orders: "---\nname: orders\n---\n1. [[a]] — go\n" });
+  try {
+    const f = flow("idempotency: x-delivery");
+    const g = await admitTrigger("acme", "desk", f, { deliveryKey: "s2:fresh", handledAs: "stream:7", handledSince: Date.now() - 86_400_000 });
+    assert.equal(g.admit, true);
+    const mk = async (id: string, request: string) => {
+      const run = { ...ranAt(id, "running", 0), flow: f.name, request } as RunRecord;
+      writeRun("acme", "desk", run);
+      return run;
+    };
+    assert.ok("made" in (await startDelivery("acme", "desk", f, g.request!, mk, "s2:fresh", "stream:7", Date.now() - 86_400_000)));
+    // The older version's gate: the older key alone, no handledAs.
+    const old = await admitTrigger("acme", "desk", f, { deliveryKey: "stream:7" });
+    assert.equal(old.admit, false, "handled, under the key that version knows");
+  } finally {
+    w.done();
+  }
+});
+
 // FOL-686 (Codex r8): the run is the claim — no separate claim to expire,
 // take over, release or settle.
 test("copies of one delivery at once make one run: the others are told it was made", async () => {
