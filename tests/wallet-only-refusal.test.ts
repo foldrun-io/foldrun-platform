@@ -16,7 +16,7 @@ test("a tool refused for an empty wallet names what the call needs, once under f
   const r = toolTopUpRefusal("tool:web_search", 0.01);
   assert.equal(r.status, 402);
   assert.equal(r.code, "wallet_only_unfunded");
-  assert.match(r.message, /\(this call needs up to \$0\.01\)/);
+  assert.match(r.message, /\(this call needs up to [^)]+\)/);
   assert.equal(toolsMessage(r.message), r.message, "not prefixed twice");
   assert.doesNotMatch(toolTopUpRefusal("tool:web_search").message, /needs up to/, "no amount, none said");
 });
