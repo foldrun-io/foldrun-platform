@@ -64,12 +64,35 @@ if (!url) {
   test("In/Out S3: a burst keeps the newest event's start-hook classification on Postgres, and none when it had none", async () => {
     const t = tenant();
     const t0 = Date.now();
-    const a = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A", tag: "webhook_payload", startHooks: ["gate"] }))!;
+    const a = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 60_000, body: "A", tag: "webhook_payload", startHooks: ["gate"], deliveryRevision: "rev-new" }))!;
     assert.deepEqual(a.pending.startHooks, ["gate"]);
-    const older = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 50_000, body: "old", tag: "webhook_payload", startHooks: [] }))!;
+    assert.equal(a.pending.deliveryRevision, "rev-new");
+    const older = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 50_000, body: "old", tag: "webhook_payload", startHooks: [], deliveryRevision: "rev-old" }))!;
     assert.deepEqual(older.pending.startHooks, ["gate"], "an older event folded in late keeps the newer one's");
+    assert.equal(older.pending.deliveryRevision, "rev-new", "and its door fingerprint");
     const newer = (await fsx.mergeBurst(t, "desk", "orders", { firesAt: t0 + 70_000, body: "B", tag: "webhook_payload" }))!;
     assert.equal(newer.pending.startHooks, undefined, "an event that named none carries none");
+    assert.equal(newer.pending.deliveryRevision, undefined);
+    const s = tenant();
+    const t1 = Date.now();
+    // Held under a 10-minute debounce, then a deploy shortened it to one: the
+    // newer event has the earlier deadline, and still is the one that stands.
+    await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 600_000, arrivedAt: t1, body: "old", tag: "webhook_payload", deliveryRevision: "rev-old" });
+    const later = (await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 1_000 + 60_000, arrivedAt: t1 + 1_000, body: "new", tag: "webhook_payload", deliveryRevision: "rev-new" }))!;
+    assert.equal(later.pending.body, "new", "by arrival, not by deadline");
+    assert.equal(later.pending.deliveryRevision, "rev-new");
+    assert.equal(Number(later.pending.firesAt), t1 + 600_000, "fires at the later deadline");
+    const late = (await fsx.mergeBurst(s, "desk", "orders", { firesAt: t1 + 900_000, arrivedAt: t1 + 500, body: "stale", tag: "webhook_payload", deliveryRevision: "rev-old" }))!;
+    assert.equal(late.pending.body, "new", "an event that arrived earlier, written late, is counted only");
+    assert.equal(late.pending.count, 3);
+
+    // A held payload from before fingerprints does not stand over a checked one, even with the later deadline.
+    const u = `${s}-legacy`;
+    await fsx.mergeBurst(u, "desk", "orders", { firesAt: t1 + 600_000, body: "unchecked", tag: "webhook_payload" });
+    const checkedIn = (await fsx.mergeBurst(u, "desk", "orders", { firesAt: t1 + 60_000, arrivedAt: t1, body: "checked", tag: "webhook_payload", deliveryRevision: "rev" }))!;
+    assert.equal(checkedIn.pending.body, "checked");
+    assert.equal(checkedIn.pending.deliveryRevision, "rev");
+    assert.equal(Number(checkedIn.pending.firesAt), t1 + 600_000);
   });
 
   test("two plain triggers at once under a throttle on Postgres: one admitted; a failed start gives back only its own window (FOL-729)", async () => {

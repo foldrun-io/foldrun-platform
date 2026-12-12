@@ -70,7 +70,9 @@ import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow, unwrittenFailure } from "./trigger-gate.ts";
+import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
+import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
 import { admitFlowRun } from "./flow-admission.ts";
 import { failedOutcome, recordTriggerEvent, refusalCode, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { adminState, pauseWindows } from "./admin.ts";
@@ -132,7 +134,7 @@ export async function checkWatches(
   tenants: string[],
   read: (url: string) => Promise<string | null> = fetchText,
   source: FlowSource = scanSource,
-): Promise<{ tenant: string; workspace: string; flow: FlowInfo; body: string }[]> {
+): Promise<{ tenant: string; workspace: string; flow: FlowInfo; body: string; key?: string; prev?: { checkedAt: string; hash: string } }[]> {
   state.watches ??= {};
   const watches = state.watches;
   const todo: { tenant: string; workspace: string; flow: FlowInfo; key: string }[] = [];
@@ -152,7 +154,7 @@ export async function checkWatches(
   // Several at once: one at a time, a tick with thirty watches behind an
   // 8-second timeout each outran its own 30-second interval. Results keep
   // the order the watches were found in, whichever answers first.
-  const results: ({ tenant: string; workspace: string; flow: FlowInfo; body: string } | null)[] = new Array(todo.length).fill(null);
+  const results: ({ tenant: string; workspace: string; flow: FlowInfo; body: string; key?: string; prev?: { checkedAt: string; hash: string } } | null)[] = new Array(todo.length).fill(null);
   let next = 0;
   const lane = async () => {
     for (let i = next++; i < todo.length; i = next++) {
@@ -163,7 +165,7 @@ export async function checkWatches(
       const hash = crypto.createHash("sha256").update(body).digest("hex");
       watches[t.key] = { checkedAt: now.toISOString(), hash };
       // First sighting records, never fires: "it exists" is not a change.
-      if (prev && prev.hash !== hash) results[i] = { tenant: t.tenant, workspace: t.workspace, flow: t.flow, body };
+      if (prev && prev.hash !== hash) results[i] = { tenant: t.tenant, workspace: t.workspace, flow: t.flow, body, key: t.key, prev };
     }
   };
   await Promise.all(Array.from({ length: Math.min(WATCH_PARALLEL, todo.length) }, lane));
@@ -919,6 +921,9 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
 /** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
 const BURST_HOOK_BUDGET_MS = 10_000;
 
+/** How long a held burst whose delivery hooks cannot be read waits past its due time before it is refused. */
+const UNREADABLE_DOOR_WAIT_MS = 10 * 60_000;
+
 /** What a webhook burst's run depends on: a changed one is a different deploy. */
 const flowRevision = (f: FlowInfo) =>
   JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
@@ -1047,12 +1052,18 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   }
   // Only what moved: a tick that fired two flows writes two rows.
   await saveScheduleState(before, state);
+  // A change the gate refused before writing anything (its flow could not
+  // be read just then) is seen again next time: its last hash is put back,
+  // never lost to a page that has not moved since (Codex).
+  const restore: { key: string; ours: { checkedAt: string; hash: string }; prev: { checkedAt: string; hash: string } }[] = [];
   for (const w of changed) {
     try {
       const body = w.body.slice(0, 20_000);
       // A page that flaps between two versions is a burst; `debounce:` is
       // what turns it back into one run.
-      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true });
+      // Held, it carries the address it was fetched from: a flow since moved
+      // to another one does not run on this content (Codex).
+      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true, ...(w.flow.debounce ? { deliveryRevision: selectorRevision(w.flow), arrivedAt: arrivalNow() } : {}) });
       if (!gate.admit) {
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, reason: gate.reason });
         continue;
@@ -1071,8 +1082,20 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // Never the watched URL: its query can be a credential.
       opsLog("info", "scheduler.queued", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
     } catch (err) {
+      if (unwrittenFailure(err) && w.key && w.prev && state.watches?.[w.key]) restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
       opsError("scheduler.watch_failed", err, { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name });
     }
+  }
+  // Only this watch, and only while it still holds this tick's reading: a
+  // newer one (another tick) is never put back (Codex).
+  if (restore.length) {
+    const latest = await loadScheduleState();
+    const after = structuredClone(latest);
+    for (const r of restore) {
+      const now = latest.watches?.[r.key];
+      if (now && now.hash === r.ours.hash && now.checkedAt === r.ours.checkedAt) (after.watches ??= {})[r.key] = r.prev;
+    }
+    await saveScheduleState(latest, after);
   }
   // The rest is the install's — every account's bursts, and the chores.
   if (scoped) return due;
@@ -1089,7 +1112,12 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
     // Gone from disk, or no longer a webhook flow: dropped. A read that fails
     // leaves only this burst for the next tick (Codex S3 r8).
-    const fromDisk = listed && b.tag === "webhook_payload";
+    // Every door's burst (webhook, email, stream) is fired from disk: its
+    // delivery's door checks are compared with the flow's as deployed (below).
+    // A chained or storage burst too: where its events had to come from
+    // (after:/on:, path:) is compared the same way.
+    const doorTrigger = ({ webhook_payload: "webhook", email: "email", socket_message: "websocket", previous_run: "flow", storage_event: "storage", watched_content: "watch" } as Record<string, string>)[b.tag];
+    const fromDisk = Boolean(listed && doorTrigger);
     let flow: FlowInfo | undefined;
     try {
       flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
@@ -1097,15 +1125,16 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
       continue;
     }
-    if (fromDisk && flow && flow.trigger !== "webhook") flow = undefined;
+    if (fromDisk && flow && flow.trigger !== doorTrigger) flow = undefined;
     const stamp = (outcome: TriggerOutcome, detail: string) =>
       recordTriggerEvent(b.tenant, b.workspace, { t: now.toISOString(), flow: b.flow, trigger: flow?.trigger ?? b.tag, outcome, detail });
     if (!flow || flow.steps.length === 0) {
       // The burst was held and its flow is gone, or is somewhere the
       // scheduler does not look (a preview). Written down: a burst that
       // vanishes with no record is the one thing this page must not do.
-      stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
-      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      // Written down once it is let go: a burst that gained an event since
+      // the read is left for the next tick, and is not said to be dropped.
+      if (await dropBurst(b).catch((err) => (opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }), false))) stamp("failed", `${b.count} debounced event(s) dropped — the flow is not deployed any more`);
       continue;
     }
     if (debouncesKeyedDeliveries({ idempotency: flow.idempotency ?? false, debounce: flow.debounce })) {
@@ -1113,8 +1142,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // (config/idempotency-with-debounce): the gate refuses its deliveries
       // now, and a burst stored before the upgrade is not started under it
       // either (FOL-729). Written down, then let go.
-      stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
-      await dropBurst(b).catch((err) => opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }));
+      // Written down once it is let go: a burst that gained an event since
+      // the read is left for the next tick, and is not said to be dropped.
+      if (await dropBurst(b).catch((err) => (opsError("scheduler.debounced_drop_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow }), false))) stamp("failed", `${b.count} debounced event(s) dropped — ${KEYED_DEBOUNCE_PROBLEM}`);
       continue;
     }
     try {
@@ -1123,6 +1153,11 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // burst as taken, which may hold events folded in after this read.
       let count = b.count;
       const fired = await fireBurst(b, async (id, request, burst) => {
+        // Sealed with a newer event of another kind than the tick read (a
+        // redeploy changed the flow's trigger): which flow and which checks
+        // apply were chosen for the other. It waits a tick, and is judged
+        // then by the tag it was sealed with (Codex).
+        if (burst.tag !== b.tag) throw startError({ allow: false, busy: true });
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
         // In/Out S3: a debounced webhook's, email's or stream's start hooks are
@@ -1133,30 +1168,57 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // burst (403), busy is tried again next tick (503). One tick spends at
         // most BURST_HOOK_BUDGET_MS in them; past it, the rest wait a tick.
         const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
+          // Admission may have waited: the revision read above must still be
+          // the deployed one, or this burst waits a tick and fires from the new.
+          // Asked again after the hooks: a deploy while one ran is caught too.
+          const sameRevision = async () => {
+            if (!fromDisk) return;
+            let again: FlowInfo | undefined;
+            try {
+              again = deployedFlow(b.tenant, b.workspace, flow.name);
+            } catch {
+              again = undefined;
+            }
+            if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
+            // What the burst's delivery passed at its door must be what this
+            // flow checks now (signature and its secret, filter:, idempotency:,
+            // delivery hooks and their code, the start/delivery split): if not,
+            // the delivery never passed this flow's door, and never will.
+            const doorChanged = (why: string) =>
+              Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
+            // Held by a copy from before fingerprints (a rollout): what it
+            // passed cannot be confirmed, so it is not run (Codex).
+            // A watch's from before fingerprints is the platform's own fetch,
+            // with no door to have passed: fired as it was, never lost.
+            if (!burst.deliveryRevision && burst.tag === "watched_content") return;
+            if (!burst.deliveryRevision) throw doorChanged(`held without a record of the checks ${burst.count > 1 ? "its deliveries" : "its delivery"} passed`);
+            let now: Awaited<ReturnType<typeof doorRevisionNow>>;
+            try {
+              now = await doorRevisionNow(b.tenant, b.workspace, again, burst.tag);
+            } catch {
+              throw startError({ allow: false, busy: true });
+            }
+            if ("unreadable" in now) {
+              // Maybe a passing fault: waited for, but not for ever (a broken
+              // hook would hold the firing slot): refused once well past due.
+              if (Date.now() - b.pending.firesAt < UNREADABLE_DOOR_WAIT_MS) throw startError({ allow: false, busy: true });
+              throw doorChanged(`its delivery hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
+            }
+            if (now.revision !== burst.deliveryRevision) {
+              throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the token, the stream, where its events come from, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
+            }
+          };
         const beforeAdmit = door
           ? async () => {
               const t0 = Date.now();
-              // Admission may have waited: the revision read above must still be
-              // the deployed one, or this burst waits a tick and fires from the new.
-              // Asked again after the hooks: a deploy while one ran is caught too.
-              const sameRevision = () => {
-                if (!fromDisk) return;
-                let again: FlowInfo | undefined;
-                try {
-                  again = deployedFlow(b.tenant, b.workspace, flow.name);
-                } catch {
-                  again = undefined;
-                }
-                if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
-              };
-              sameRevision();
+              await sameRevision();
               try {
                 // A webhook burst's flow was read from disk above, so the hooks
                 // compared here are the ones of the steps that will run; a
                 // classification that differs refuses the burst for good.
                 const v = await startVerdict({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name }, targetHooks: flowStartHooks(flow), caller: { kind: "unattributed" }, task: body, collapsed: burst.count, ...(door === "webhook" && Array.isArray(burst.startHooks) ? { expectTargetStart: burst.startHooks, onTargetChange: "refuse" as const } : {}), mayRun: () => burstHookMs + START_LIMITS.budgetMs <= BURST_HOOK_BUDGET_MS });
                 // A deploy while the hooks ran makes their answer stale, allow or refuse alike.
-                sameRevision();
+                await sameRevision();
                 if (!v.allow) {
                   await auditStartRefused({ tenant: b.tenant, workspace: b.workspace, door, target: { kind: "flow", name: flow.name } }, v);
                   throw startError(v);
@@ -1165,7 +1227,10 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
                 burstHookMs += Date.now() - t0;
               }
             }
-          : undefined;
+          : fromDisk
+            ? // A chained or storage burst: no start hooks; its selectors compared.
+              sameRevision
+            : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
         if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request, ...(beforeAdmit ? { beforeCreate: beforeAdmit } : {}) });

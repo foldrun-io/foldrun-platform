@@ -608,6 +608,7 @@ test("an SSE flow with headers keeps the checkpoint the version before FOL-729 s
     assert.equal(asks[0]!["last-event-id"], "5", "resumed from the stored checkpoint");
     await until("the next checkpoint", () => f.cursors.get("desk/feed")?.id === "6", 3_000);
     assert.notEqual(f.cursors.get("desk/feed")?.stream, legacy, "written again under the stream's own identity");
+    assert.equal((f.cursors.get("desk/feed") as { who?: string } | undefined)?.who, "", "written again with who it was opened as");
   } finally {
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
@@ -1043,5 +1044,66 @@ test("a stream holder that lets go while its start hooks are busy says lost, so 
     assert.equal(listRunSummaries(tenant, "desk").length, 0);
   } finally {
     (DOOR_LIMITS as { perKey: number }).perKey = was;
+  }
+});
+
+test("In/Out S3: a stream message's door fingerprint is the connection it came in on: a rotated credential or a moved stream is another door", async () => {
+  const { socketRevisionNow, socketDeliveryRevision } = await import("../src/socket-triggers.ts");
+  const tenant = `t${crypto.randomBytes(3).toString("hex")}`;
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
+  setSecret(tenant, "FEED_TOKEN", "first");
+  const flow = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}");
+  const at = await socketRevisionNow(tenant, "desk", flow);
+  assert.equal(await socketRevisionNow(tenant, "desk", flow), at);
+  setSecret(tenant, "FEED_TOKEN", "second");
+  assert.notEqual(await socketRevisionNow(tenant, "desk", flow), at, "a rotated credential: maybe another account's stream");
+  setSecret(tenant, "FEED_TOKEN", "first");
+  const moved = flowOf("trigger: websocket\nurl: wss://other.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}");
+  assert.notEqual(await socketRevisionNow(tenant, "desk", moved), at, "another stream");
+  assert.equal(typeof socketDeliveryRevision(flow, "print"), "string");
+  setSecret(tenant, "FEED_KEY", "k-value");
+  const ab = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {authorization: 'Bearer ${FEED_TOKEN}', x-key: '${FEED_KEY}'}");
+  const ba = flowOf("trigger: websocket\nurl: wss://stream.example.com/ws\ndebounce: 1\nheaders: {x-key: '${FEED_KEY}', authorization: 'Bearer ${FEED_TOKEN}'}");
+  assert.equal(await socketRevisionNow(tenant, "desk", ab), await socketRevisionNow(tenant, "desk", ba), "headers reordered: the same stream");
+  const bound = await socketRevisionNow(tenant, "desk", flow);
+  setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com"]);
+  assert.notEqual(await socketRevisionNow(tenant, "desk", flow), bound, "where a credential may go is part of it");
+  setSecretSites(tenant, "FEED_TOKEN", ["a.example.com", "stream.example.com"]);
+  const two = await socketRevisionNow(tenant, "desk", flow);
+  setSecretSites(tenant, "FEED_TOKEN", ["stream.example.com", "a.example.com"]);
+  assert.equal(await socketRevisionNow(tenant, "desk", flow), two, "the same sites in another order: the same binding");
+});
+
+test("In/Out S3: a cursor written as another account is not resumed (no Last-Event-ID); one from before identities is", async () => {
+  const asks: http.IncomingHttpHeaders[] = [];
+  const server = http.createServer((req, res) => {
+    asks.push(req.headers);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("id: 7\ndata: {}\n\n");
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}/events`;
+  const f = fake();
+  const cur = () => f.cursors.get("desk/feed") as { who?: string; stream: string; id: string } | undefined;
+  const again = async (stored: object, replace = false) => {
+    await closeAllSocketTriggers("done");
+    f.cursors.set("desk/feed", (replace ? stored : { ...(cur() as object), ...stored }) as never);
+    const before = asks.length;
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the ask", () => asks.length > before, 3_000);
+    await until("a checkpoint", () => cur()?.id === "7" && cur()?.who === "", 3_000);
+  };
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nprotocol: sse\nurl: ${url}`))]);
+    await until("the checkpoint", () => cur()?.id === "7", 3_000);
+    const stream = cur()!.stream;
+    await again({ who: "account-a", id: "3" });
+    assert.equal(asks.at(-1)!["last-event-id"], undefined, "another account: not resumed from its cursor");
+    await again({ stream, id: "3", v: 2 }, true);
+    assert.equal(asks.at(-1)!["last-event-id"], "3", "a cursor from before identities: resumed");
+  } finally {
+    await closeAllSocketTriggers("done");
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
   }
 });

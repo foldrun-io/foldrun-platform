@@ -28,10 +28,12 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { records } from "../../foldrun-core/src/records.ts";
-import { markerPresent, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { markerPresent, readFlow, workspaceDir, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { failedOutcome, recordTriggerEvent, type TriggerOutcome } from "../../foldrun-core/src/trigger-log.ts";
 import { matchFilter } from "../../foldrun-core/src/trigger-filter.ts";
+import { emailDeliveryRevisionNow, selectorRevision, webhookDeliveryRevisionNow } from "../../foldrun-core/src/delivery-revision.ts";
+import { libraryDir } from "../../foldrun-core/src/library.ts";
 import { cacheClient } from "./cache.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled } from "./db.ts";
@@ -287,6 +289,10 @@ export type Admission =
 
 const UNWRITTEN = Symbol("unwritten");
 
+/** The doors whose held events carry a fingerprint of what they passed. */
+const SELECTOR_TAGS = new Set(["previous_run", "storage_event", "watched_content"]);
+const DOOR_TAGS = new Set(["webhook_payload", "email", "socket_message", "previous_run", "storage_event", "watched_content"]);
+
 /** A read admitTrigger makes before it writes anything: its failure is
  *  marked, so a caller that can read the delivery again knows nothing was
  *  remembered of it. */
@@ -322,7 +328,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[] } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -491,11 +497,44 @@ export async function admitTrigger(
     // does not debounce (config/idempotency-with-debounce, refused above).
     // A held connection's holder that let go writes no burst (FOL-686): its
     // fence is asked by the write itself, after every await (FOL-729).
+    // A delivery checked against a door a deploy (or a rotation) has since
+    // changed must not join the burst: as the newest event it would replace
+    // a delivery that passed the new door, and the scheduler would drop both
+    // (Codex). The sender is asked to send it again, to the door as it is now.
+    // A chained, storage or watched delivery: its selectors are the flow it was matched to.
+    if (!opts.deliveryRevision && SELECTOR_TAGS.has(opts.tag ?? "")) opts = { ...opts, deliveryRevision: selectorRevision(flow) };
+    if (DOOR_TAGS.has(opts.tag ?? "")) {
+      // No record of what it passed: held, it would replace a checked
+      // delivery and the scheduler would drop both (Codex). Asked again.
+      if (!opts.deliveryRevision) {
+        const err = Object.assign(new Error(`${flow.name}: this delivery carries no record of the door checks it passed — send it again`), { status: 503, code: "door_changed" });
+        (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+        throw err;
+      }
+      let current: Awaited<ReturnType<typeof doorRevisionNow>> | null = null;
+      try {
+        const deployed = readFlow(tenant, workspace, flow.name);
+        current = deployed ? await doorRevisionNow(tenant, workspace, deployed, opts.tag!) : null;
+      } catch {
+        current = null;
+      }
+      if (!current || !("revision" in current) || current.revision !== opts.deliveryRevision) {
+        const err = Object.assign(new Error(`${flow.name}: the flow's door changed while this delivery was checked — send it again`), { status: 503, code: "door_changed" });
+        (err as { [UNWRITTEN]?: true })[UNWRITTEN] = true;
+        throw err;
+      }
+    }
     const merged = await mergeBurst(tenant, workspace, flow.name, {
       firesAt: now + flow.debounce * 1000,
+      // When the door received it, before its own checks awaited (Codex).
+      // (A reading from the future is a broken clock: now instead.)
+      arrivedAt: typeof opts.arrivedAt === "number" && Number.isFinite(opts.arrivedAt) && opts.arrivedAt <= now + 1000 ? opts.arrivedAt : now,
       body: (opts.body ?? "").slice(0, 20_000),
       tag: opts.tag ?? "event",
       ...(opts.startHooks ? { startHooks: opts.startHooks } : {}),
+      // Each door hands the fingerprint of the checks it ran, never worked
+      // out here after them (Codex). A burst without one is refused at fire.
+      ...(opts.deliveryRevision ? { deliveryRevision: opts.deliveryRevision } : {}),
     }, opts.fence);
     if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
@@ -850,6 +889,18 @@ export interface DueBurst {
  * stopped part way), then those whose quiet window has passed. Read only:
  * the scheduler starts each with fireBurst().
  */
+/** What a delivery to `flow` through the door named by `tag` is checked
+ *  against now (In/Out S3): the webhook door's full fingerprint, delivery
+ *  hooks and start/delivery split included; the email and stream doors'
+ *  own settings. Compared at fire with what a burst's delivery passed. */
+export async function doorRevisionNow(tenant: string, workspace: string, flow: FlowInfo, tag: string): Promise<{ revision: string } | { unreadable: string }> {
+  if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);
+  if (tag === "email") return { revision: emailDeliveryRevisionNow(tenant, workspace, flow) };
+  if (tag === "socket_message") return { revision: await (await import("./socket-triggers.ts")).socketRevisionNow(tenant, workspace, flow) };
+  if (tag === "previous_run" || tag === "storage_event" || tag === "watched_content") return { revision: selectorRevision(flow) };
+  return { unreadable: `no door for ${tag}` };
+}
+
 export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
   const out: DueBurst[] = [];
   for (const { tenant, workspace, flow, pending: p } of await heldBursts()) {
@@ -874,7 +925,7 @@ export async function dueDebounced(now = Date.now()): Promise<DueBurst[]> {
  */
 export async function fireBurst(
   b: DueBurst,
-  create: (id: string, request: string, burst: { body: string; tag: string; count: number; startHooks?: string[] | null }) => Promise<RunRecord>,
+  create: (id: string, request: string, burst: { body: string; tag: string; count: number; startHooks?: string[] | null; deliveryRevision?: string | null }) => Promise<RunRecord>,
   now = Date.now(),
 ): Promise<"made" | "replayed" | "gone" | "pending" | "skipped"> {
   const taken = b.firing ? b.pending : await sealBurst(b.tenant, b.workspace, b.flow, b.pending, now);
@@ -888,7 +939,7 @@ export async function fireBurst(
       b.workspace,
       request,
       { flow: b.flow, contextId: null, test: false, customer: null },
-      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count, ...(taken.startHooks ? { startHooks: taken.startHooks } : {}) }),
+      (id) => create(id, request, { body: taken.body, tag: taken.tag, count: taken.count, ...(taken.startHooks ? { startHooks: taken.startHooks } : {}), ...(taken.deliveryRevision ? { deliveryRevision: taken.deliveryRevision } : {}) }),
       // Still the burst being started, read again under its lock: a stalled
       // tick never starts one another tick has let go meanwhile (Codex r14).
       async () => ((await getCursor(b.tenant, b.workspace, b.flow)).pending?.firing?.id === taken.id ? null : { gone: "" }),
@@ -905,12 +956,13 @@ export async function fireBurst(
 
 /** Let go of a burst that will not be started (its flow is gone, or its
  *  start was refused): taken first, so what it held is said in one place. */
-export async function dropBurst(b: DueBurst, taken?: Pending): Promise<void> {
+export async function dropBurst(b: DueBurst, taken?: Pending): Promise<boolean> {
   // Taken by this tick's fireBurst (the refusal carries it) or an earlier one: let go by its id.
-  if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return;
-  if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return;
-  const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending);
-  if (sealed) await takeBurst(b.tenant, b.workspace, b.flow, sealed);
+  if (taken && (await takeBurst(b.tenant, b.workspace, b.flow, taken))) return true;
+  if (await takeBurst(b.tenant, b.workspace, b.flow, b.pending)) return true;
+  // Only the burst as read: one that gained an event since waits a tick.
+  const sealed = await sealBurst(b.tenant, b.workspace, b.flow, b.pending, Date.now(), true);
+  return sealed ? takeBurst(b.tenant, b.workspace, b.flow, sealed) : false;
 }
 
 /**

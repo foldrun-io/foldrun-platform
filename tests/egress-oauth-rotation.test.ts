@@ -37,7 +37,7 @@ if (REDIS) process.env.FOLDRUN_REDIS_URL = REDIS;
 const { egressHooks, recordRotationForTest, renewEgressLeases, rotationAdvances, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
 const { egressKeyValues, leaseId, sealForLease } = await import("../src/egress-keys.ts");
 const { cache } = await import("../src/cache.ts");
-const { getSecret, setOAuth2Secret } = await import("../../foldrun-core/src/secrets.ts");
+const { getSecret, setOAuth2Secret, setSecret } = await import("../../foldrun-core/src/secrets.ts");
 
 const CLIENT_SECRET = "client-secret-never-in-redis-7f3a";
 
@@ -692,7 +692,8 @@ test("a workspace secret's rotation never lands on an account secret holding the
     // The same connection stored twice, byte for byte.
     const config = { token_url: prov.url, client_id: "cid", client_secret: CLIENT_SECRET, refresh_token: "R0" };
     setOAuth2Secret("kappa", "CRM_TOKEN", config);
-    setOAuth2Secret("kappa", "CRM_TOKEN", config, "desk");
+    // A copy of the same grant (consent id kept), as stored before consent ids made each person's write its own.
+    setSecret("kappa", "CRM_TOKEN", getSecret("kappa", "CRM_TOKEN")!.value, "desk", "oauth2", { keepConsent: true });
     const value = getSecret("kappa", "CRM_TOKEN", "desk")!.value;
     assert.equal(getSecret("kappa", "CRM_TOKEN")!.value, value);
     const lease = (await egressHooks.lease({ tenant: "kappa", runId: "run-scope", grant: { secrets: { CRM_TOKEN: { value, hosts: [up.host] } }, healthKeys: { CRM_TOKEN: "workspace:desk:CRM_TOKEN" } } }))!;

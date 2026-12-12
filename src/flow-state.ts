@@ -123,6 +123,12 @@ export interface Pending {
    *  (not delivery hooks) for that last event — asked again at fire, and the
    *  burst waits if they resolve differently then (a deploy in between). */
   startHooks?: string[] | null;
+  /** deliveryRevision() of the newest event's door checks: at fire, a flow
+   *  whose own differs drops the burst (its delivery never passed them). */
+  deliveryRevision?: string | null;
+  /** When the newest event arrived (ms): body, tag and revision follow it,
+   *  not the deadline, which a shortened debounce: can move earlier (Codex). */
+  arrivedAt?: number;
   /** How many events collapsed into this one. */
   count: number;
   /** This burst's own id, given when its first event is folded in: the run
@@ -430,7 +436,7 @@ export async function mergeBurst(
   tenant: string,
   workspace: string,
   flow: string,
-  next: { firesAt: number; body: string; tag: string; startHooks?: string[] },
+  next: { firesAt: number; body: string; tag: string; startHooks?: string[]; deliveryRevision?: string; arrivedAt?: number },
   /** Asked just before the write, after every await: false writes nothing
    *  and answers null (a held connection's holder that let go, FOL-729). */
   fence?: () => boolean,
@@ -442,13 +448,23 @@ export async function mergeBurst(
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
-    // The newest event wins, by its deadline, not by when its write landed (FOL-729).
-    const newer = !live || next.firesAt >= live.firesAt;
+    // The newest event wins, by when it arrived (else, for a burst from
+    // before arrivedAt, its deadline), not by when its write landed (FOL-729).
+    // The burst fires at the later deadline.
+    // A held payload with no record of its checks (from before fingerprints)
+    // never stands over one that has a record: it would be dropped at fire.
+    const newer =
+      !live ||
+      (next.deliveryRevision && !live.deliveryRevision) ||
+      (next.arrivedAt !== undefined && live.arrivedAt !== undefined ? next.arrivedAt >= live.arrivedAt : next.firesAt >= live.firesAt);
+    const newest = newer ? next.arrivedAt : live.arrivedAt;
     const pending: Pending = {
-      firesAt: newer ? next.firesAt : live.firesAt,
+      firesAt: live ? Math.max(next.firesAt, live.firesAt) : next.firesAt,
+      ...(newest !== undefined ? { arrivedAt: newest } : {}),
       body: newer ? next.body : live.body,
       tag: newer ? next.tag : live.tag,
       ...((newer ? next.startHooks : live.startHooks) ? { startHooks: newer ? next.startHooks : live.startHooks } : {}),
+      ...((newer ? next.deliveryRevision : live.deliveryRevision) ? { deliveryRevision: newer ? next.deliveryRevision : live.deliveryRevision } : {}),
       count: (live?.count ?? 0) + 1,
       id: live?.id ?? newBurstId(),
       ...(prev?.firing ? { firing: prev.firing } : {}),
@@ -460,20 +476,26 @@ export async function mergeBurst(
   }
   const id = newBurstId();
   const hooksJson = next.startHooks ? JSON.stringify(next.startHooks) : null;
+  const revision = next.deliveryRevision ?? null;
+  const arrived = next.arrivedAt ?? null;
   const orm = ormRequired();
   if (fence && !fence()) return null;
   const r = await orm.execute<{ pending: Pending }>(sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
-      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'count', 1, 'id', ${id}::text)),
+      jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'arrivedAt', ${arrived}::double precision, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
       now())
     ON CONFLICT (tenant, workspace, flow) DO UPDATE SET
       pending = CASE
-          -- A late write of an older event (an earlier deadline) is counted,
-          -- but the newer event's deadline, body and tag stand (FOL-729).
-          WHEN (flow_state.pending->>'count')::int > 0 AND (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint
-            THEN jsonb_strip_nulls(jsonb_build_object('firesAt', (flow_state.pending->>'firesAt')::bigint, 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks'))
-          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb))
+          -- A late write of an older event (it arrived earlier; for a burst
+          -- from before arrivedAt, an earlier deadline) is counted, but the
+          -- newer event's body, tag and revision stand (FOL-729). The burst
+          -- fires at the later deadline either way.
+          WHEN (flow_state.pending->>'count')::int > 0 AND NOT (${revision}::text IS NOT NULL AND NOT (flow_state.pending ? 'deliveryRevision')) AND (CASE
+              WHEN flow_state.pending ? 'arrivedAt' AND ${arrived}::double precision IS NOT NULL THEN (flow_state.pending->>'arrivedAt')::double precision > ${arrived}::double precision
+              ELSE (flow_state.pending->>'firesAt')::bigint > ${next.firesAt}::bigint END)
+            THEN jsonb_strip_nulls(jsonb_build_object('firesAt', GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint), 'arrivedAt', flow_state.pending->'arrivedAt', 'body', flow_state.pending->'body', 'tag', flow_state.pending->'tag', 'startHooks', flow_state.pending->'startHooks', 'deliveryRevision', flow_state.pending->'deliveryRevision'))
+          ELSE jsonb_strip_nulls(jsonb_build_object('firesAt', CASE WHEN (flow_state.pending->>'count')::int > 0 THEN GREATEST((flow_state.pending->>'firesAt')::bigint, ${next.firesAt}::bigint) ELSE ${next.firesAt}::bigint END, 'arrivedAt', ${arrived}::double precision, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text))
         END
         || jsonb_build_object(
           'id', COALESCE(flow_state.pending->>'id', ${id}::text),
@@ -491,11 +513,12 @@ export async function mergeBurst(
  * Answers what was taken, or null when it is not stored any more, or another
  * is still being started. The run is made from the answer alone.
  */
-export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now()): Promise<Pending | null> {
+export async function sealBurst(tenant: string, workspace: string, flow: string, expected: Pending, now = Date.now(), exact = false): Promise<Pending | null> {
   // Still due as stored now: an event folded in since the tick read it moved
-  // its deadline, and it waits for that (Codex r12).
+  // its deadline, and it waits for that (Codex r12). `exact`: only the burst
+  // as read, no event folded in since (a drop, never a start).
   const same = (cur: Pending | null | undefined): cur is Pending =>
-    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected));
+    liveBurst(cur) && !cur.firing && cur.firesAt <= now && (expected.id ? cur.id === expected.id && (!exact || cur.count === expected.count) : JSON.stringify(cur) === JSON.stringify(expected));
   // (A burst being started is let go before the next is taken: one at a time.)
   const seal = (cur: Pending): { firing: Pending } => {
     const { firing: _f, ...taken } = cur;
@@ -543,7 +566,10 @@ export async function takeBurst(tenant: string, workspace: string, flow: string,
       const { firing: _f, ...rest } = cur;
       return liveBurst(rest) ? rest : null;
     }
-    if (liveBurst(cur) && (expected.id ? cur.id === expected.id : JSON.stringify(cur) === JSON.stringify(expected))) {
+    // A gathering burst that gained an event since it was read is not this
+    // one any more (its newest event may be one the flow takes now): left
+    // for the next tick to judge again (Codex).
+    if (liveBurst(cur) && (expected.id ? cur.id === expected.id && cur.count === expected.count : JSON.stringify(cur) === JSON.stringify(expected))) {
       return cur.firing ? ({ firing: cur.firing } as Pending) : null;
     }
     return false;
