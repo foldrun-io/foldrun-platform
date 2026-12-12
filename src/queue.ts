@@ -77,7 +77,8 @@ import { abortReservation, admittedOnPot, bindReservation, bindReservationOn, he
 import { BillingRefusal, dispatchRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
-import { databaseEnabled, orm, tx, type Db } from "./db.ts";
+import { databaseEnabled, orm, tx, poolStats, resetPool, type Db } from "./db.ts";
+import { backoffTick } from "./backoff-tick.ts";
 import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
@@ -2811,9 +2812,33 @@ export function startWorker() {
     }
   };
 
+  // The tick runs through backoffTick, as the assistant loop's does: a pooled
+  // query has no server deadline, so after the pooler's pods were replaced and
+  // Postgres restarted (dev, 12 Dec 2026, FOL-797) the pool's two clients sat on
+  // dead sockets, every tick failed or hung for good, and only liveness ended it
+  // (8 min). Now one tick runs at a time, a tick past its deadline counts as a
+  // failure, failures wait longer each time, and the third in a row drops the pool.
+  const { tick: guardedTick } = backoffTick(
+    async () => {
+      await tickOnce();
+      lastTickAt = Date.now();
+      return true;
+    },
+    {
+      deadlineMs: 20_000,
+      resetEvery: 3,
+      failed: (err, tries, ms) => opsError("worker.tick_failed", err, { tries, ms, ...poolStats() }),
+      recovered: (tries) => opsLog("info", "worker.tick_recovered", { tries }),
+      reset: (tries) => {
+        opsLog("warn", "worker.pool_reset", { tries });
+        // Not awaited: end() waits for every lent client, and one stuck on a
+        // dead socket would keep the loop from trying the new pool.
+        void resetPool();
+      },
+    },
+  );
   const tick = async () => {
-    await tickOnce();
-    lastTickAt = Date.now();
+    await guardedTick();
   };
   const ticker = setInterval(() => void tick().catch((err) => opsError("worker.tick_failed", err)), POLL_MS);
   // A surviving worker takes over a dead peer's runs within a lease window,
