@@ -1055,8 +1055,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // A change the gate refused before writing anything (its flow could not
   // be read just then) is seen again next time: its last hash is put back,
   // never lost to a page that has not moved since (Codex).
-  const saved = structuredClone(state);
-  let restored = false;
+  const restore: { key: string; ours: { checkedAt: string; hash: string }; prev: { checkedAt: string; hash: string } }[] = [];
   for (const w of changed) {
     try {
       const body = w.body.slice(0, 20_000);
@@ -1083,14 +1082,21 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // Never the watched URL: its query can be a credential.
       opsLog("info", "scheduler.queued", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
     } catch (err) {
-      if (unwrittenFailure(err) && w.key && w.prev && state.watches) {
-        state.watches[w.key] = w.prev;
-        restored = true;
-      }
+      if (unwrittenFailure(err) && w.key && w.prev && state.watches?.[w.key]) restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
       opsError("scheduler.watch_failed", err, { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name });
     }
   }
-  if (restored) await saveScheduleState(saved, state);
+  // Only this watch, and only while it still holds this tick's reading: a
+  // newer one (another tick) is never put back (Codex).
+  if (restore.length) {
+    const latest = await loadScheduleState();
+    const after = structuredClone(latest);
+    for (const r of restore) {
+      const now = latest.watches?.[r.key];
+      if (now && now.hash === r.ours.hash && now.checkedAt === r.ours.checkedAt) (after.watches ??= {})[r.key] = r.prev;
+    }
+    await saveScheduleState(latest, after);
+  }
   // The rest is the install's — every account's bursts, and the chores.
   if (scoped) return due;
   // Bursts whose quiet window has passed. Each is started under its own

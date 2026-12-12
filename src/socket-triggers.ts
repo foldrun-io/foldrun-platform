@@ -39,7 +39,7 @@ import { openWebSocket, type WsConnection, type CloseInfo } from "../../foldrun-
 import { SOCKET_TRIGGER_LIMITS, socketTriggerProblems, shownSocketUrl, type SocketTriggerSpec } from "../../foldrun-core/src/socket-trigger.ts";
 import { installKey } from "../../foldrun-core/src/webhook.ts";
 import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
-import { secretWithSites, materializeSecrets, isRecipeValue, isTokenExchangeValue, credentialIdentity } from "../../foldrun-core/src/secrets.ts";
+import { secretWithSites, vaultReadable, materializeSecrets, isRecipeValue, isTokenExchangeValue, credentialIdentity } from "../../foldrun-core/src/secrets.ts";
 import { siteCovers } from "../../foldrun-core/src/network.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { flowHasLiveRun, listFlows, type FlowInfo } from "../../foldrun-core/src/store.ts";
@@ -701,8 +701,9 @@ function storedSocketInputs(tenant: string, workspace: string, spec: SocketTrigg
     if (typeof subject === "string") {
       // Every subject, declared beside it or not, with its record's bindings
       // from this one read: the exchange takes these alone (Codex).
-      let value = stored[subject];
-      let where = [...(sitesOf[subject] ?? [])].sort();
+      let value = stored[subject] ?? subjectValues[subject]?.value;
+      let where = [...(sitesOf[subject] ?? subjectValues[subject]?.sites ?? [])].sort();
+      // (One read per subject: every exchange naming it takes that one (Codex).)
       if (value === undefined) {
         const sv = secretWithSites(tenant, subject, workspace);
         // Missing at this read: refused here, never filled in by a later read
@@ -938,6 +939,8 @@ export async function socketRevisionNow(tenant: string, workspace: string, flow:
   } catch {
     return "refused:url";
   }
+  // A vault that fails to answer is a passing fault (asked again), never a credential removed (Codex).
+  if (flow.socket.secrets.length && (!vaultReadable(tenant) || !vaultReadable(tenant, workspace))) throw new Error("the vault could not be read");
   const inputs = flow.socket.secrets.length ? storedSocketInputs(tenant, workspace, flow.socket, host) : { delivery: "" };
   if ("refuse" in inputs) return `refused:${inputs.refuse}`;
   // The stream itself is in the flow's settings, compared in one order; its
