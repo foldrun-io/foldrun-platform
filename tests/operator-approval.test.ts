@@ -189,3 +189,34 @@ test("FOL-796: a decision saved after the call's wait reads expired, never appro
     await l.release();
   });
 });
+
+test("the approval hooks' lines ride the decision and the answer onto the asking agent's trail, with their records", async () => {
+  await withProxy(async () => {
+    const l = (await lease("run-hl"))!;
+    const ch = httpChannel(l.url)!;
+    const { id } = await ch.askApproval!("Approve?", APPROVAL);
+    const line = { text: "hook audit (approval.after): approve by ana", hook: { hook: "audit", event: "approval.after", did: "note", reason: "approve by ana", ms: 3 } };
+    await decideApprovalQuestion("acme-fol167", "run-hl", id, { decision: "approve", by: "ana@example.com", hookLines: [line] });
+    assert.deepEqual(await ch.pollApproval!(id, 100), { decision: "approve", by: "ana@example.com", reason: null });
+    // A second poll (a lost answer, a retry) hands the decision again and lays nothing again (Codex).
+    assert.deepEqual(await ch.pollApproval!(id, 100), { decision: "approve", by: "ana@example.com", reason: null });
+    const plain = await ch.ask("Which list?");
+    await answerQuestion("acme-fol167", "run-hl", plain.id, "the May list", "ana@example.com", [{ ...line, text: "hook audit (approval.after): answered" }]);
+    assert.equal((await ch.poll(plain.id, 100))?.answer, "the May list");
+    assert.equal((await ch.poll(plain.id, 100))?.answer, "the May list");
+    const drained = (await l.drainLog()).flatMap((x) => (typeof x !== "string" && "hook" in x ? [`${x.text} | ${x.hook.event} ${x.hook.did}`] : []));
+    assert.deepEqual(drained, ["hook audit (approval.after): approve by ana | approval.after note", "hook audit (approval.after): answered | approval.after note"]);
+    await l.release();
+  });
+});
+
+test("a hook line is held by one poll while it is laid, let go when laying it failed, and never laid twice once laid (Codex r2)", async () => {
+  const { hookLineStore } = await import("../src/operator-store.ts");
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), true);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), false, "another poll waits while it is held");
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 1), true, "each line on its own");
+  await hookLineStore.settle("acme", "run-lines", "q1", 0, false);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), true, "an append that failed is laid by a later poll");
+  await hookLineStore.settle("acme", "run-lines", "q1", 0, true);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), false, "laid once");
+});

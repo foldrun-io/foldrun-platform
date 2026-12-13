@@ -335,3 +335,22 @@ test("a DPoP-bound token: the proxy proves the handshake, and answers the site's
     server.close();
   }
 });
+
+test("network.before on the model supply's host: a WebSocket is never a supply call, so its site is asked (Codex r2)", async () => {
+  const up = await wsUpstream();
+  try {
+    await withProxy(async (port) => {
+      const hooks = { context: { account: "acme", project: "desk", run_id: "run-ws-hook", agent: "writer", target: { kind: "flow" as const, name: "f" }, test: false }, network: [{ name: "sites", timeoutSec: 3, code: "export default (n) => ({ refuse: 'no ' + n.host })" }] };
+      const grant: EgressGrant = { secrets: { FOLDRUN_MODEL_KEY: { value: "", hosts: ["localhost"], supply: { provider: "anthropic" } } as EgressGrant["secrets"][string] }, network: { level: "open", hosts: [] }, purpose: "guarded", hooks };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-ws-hook", grant }))!;
+      const secure = await intercepted(port, `localhost:${up.port}`, tokenOf(lease.proxy!), lease.ca!);
+      const got = await handshake(secure, wsLines("/s").lines);
+      assert.match(got.head, /^HTTP\/1\.1 403 /);
+      assert.match(await got.ended, /refused by hook sites: no localhost/);
+      assert.equal(up.seen.length, 0, "it never reached the site");
+      await lease.release();
+    });
+  } finally {
+    up.close();
+  }
+});
