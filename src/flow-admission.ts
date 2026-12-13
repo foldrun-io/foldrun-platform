@@ -83,7 +83,7 @@ export interface FlowStart {
   id?: string;
   /** FOL-686: the delivery's request id (run-requests.ts), with `id`. */
   request?: string;
-  /** In/Out S3: the door's start hooks, asked once admission knows this is a
+  /** In/Out S3: the door's run.before hooks, asked once admission knows this is a
    *  NEW run (an A2A task already served by a run is answered with that run
    *  first, under the same lock) and before the run is written. Throws to
    *  refuse; nothing is made. */
@@ -174,7 +174,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       ...(start.fence ? { fence: start.fence } : {}),
       ...(start.id ? { id: start.id } : {}),
       ...(start.request ? { request: start.request } : {}),
-      // In/Out S3: the start hooks, asked inside admission — after overlap,
+      // In/Out S3: the run.before hooks, asked inside admission — after overlap,
       // a bad from, a suspended account, a paused project and the waiting
       // room, before money is held or the record written (Codex S3 r1, r2).
       ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}),

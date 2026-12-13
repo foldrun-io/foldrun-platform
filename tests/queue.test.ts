@@ -514,7 +514,7 @@ test("a step orphaned mid-run is re-run, not stepped over", async () =>
     const after = readRun("acme", "desk", "run-orphan")!;
     assert.equal(after.status, "failed");
     assert.ok(
-      after.steps[0].events.some((e) => e.text.includes("interrupted mid-step")),
+      after.steps[0].events.some((e) => e.text.includes("interrupted mid-run")),
       "the orphan was noticed and restarted rather than stepped over",
     );
   }));

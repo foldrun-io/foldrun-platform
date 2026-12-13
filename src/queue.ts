@@ -251,7 +251,7 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   let run: T;
   let firstStamp: string | null = null;
   try {
-    // In/Out S3: the start hooks, after every refusal of foldrun's own (a
+    // In/Out S3: the run.before hooks, after every refusal of foldrun's own (a
     // suspended account, a paused project, a full waiting room, overlap, no
     // funds or a spent budget — the hold just taken) and before the record
     // is written: customer code never runs for a start that could not go,
@@ -697,7 +697,7 @@ export async function enqueueFlowRun(
      *  write, and bound to the run before it is queued, so nothing after
      *  can free them for a second turn (Codex, 19 Nov 2026). */
     sessionMessages?: { claim: string; messages: SessionMessage[] };
-    /** In/Out S3: asked after foldrun's own refusals, before the run's money is held or its record written (the start hooks). */
+    /** In/Out S3: asked after foldrun's own refusals, before the run's money is held or its record written (the run.before hooks). */
     beforeAdmit?: () => Promise<void>;
     /** FOL-482: the id the caller gave this start before sending it, on the
      *  record from its first write; the route checks runOfRequest first,
@@ -1233,7 +1233,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the start hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void>; /** The flow as the caller read it (and asked its start hooks about): run as is, never read again (Codex S3 r3). */ flow?: ReturnType<typeof listWorkspaceFlows>[number] } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the run.before hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void>; /** The flow as the caller read it (and asked its run.before hooks about): run as is, never read again (Codex S3 r3). */ flow?: ReturnType<typeof listWorkspaceFlows>[number] } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
@@ -1326,7 +1326,7 @@ export async function rerunFrom(
     /** Plan limits slice 1b: when the request that re-runs it was let in. */
     authorizedAt?: number;
     /** In/Out S3: asked once the re-run is resolved and every native check
-     *  passed, before anything is written — the door's start hooks. Throws
+     *  passed, before anything is written — the door's run.before hooks. Throws
      *  to refuse; nothing is made. */
     beforeCreate?: (start: RerunStart) => Promise<void>;
   } = {},
@@ -1425,7 +1425,7 @@ export async function rerunFrom(
     flowMaxOutputTokens: f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
   });
 
-  // In/Out S3: what its start hooks are told, asked inside admit (after the waiting room, before money is held).
+  // In/Out S3: what its run.before hooks are told, asked inside admit (after the waiting room, before money is held).
   const adhoc = source.flow.startsWith("adhoc:") ? source.flow.slice("adhoc:".length) : null;
   // One instance of a fan-out re-expands from its template: the task that runs is the template's (Codex S3 r2).
   const runsAt = source.steps[idx].item ? Math.max(0, source.steps.findIndex((st) => st.group === source.steps[idx]!.group && !st.item && !isSplicedRecord(st))) : idx;

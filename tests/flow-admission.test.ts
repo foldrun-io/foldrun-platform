@@ -45,7 +45,7 @@ test("overlap: skip — two starts at once, one run; the other is refused with i
   assert.equal(liveRunOf("acme", "desk", "once"), err.runId);
 });
 
-test("In/Out S3: a start foldrun refuses anyway (overlap) runs no start hook — the native answer comes back", async () => {
+test("In/Out S3: a start foldrun refuses anyway (overlap) runs no run.before hook — the native answer comes back", async () => {
   // Its own flow and its own live run: the test stands alone (Codex S3 r2).
   fs.writeFileSync(path.join(ws, "flows/solo.md"), "---\nname: solo\noverlap: skip\n---\n\n1. [[writer]] — write\n");
   const flow = loadFlow("acme", "desk", "solo")!;

@@ -2474,7 +2474,7 @@ async function handleOperator(
     const options = Array.isArray(body.options)
       ? body.options.map((o) => String(o).trim().slice(0, 200)).filter(Boolean).slice(0, 10)
       : undefined;
-    // FOL-167: a tool.call hook's ask — one call waiting for a person to
+    // FOL-167: a tool.before hook's ask — one call waiting for a person to
     // approve it. Decided only on the approve route, by its id. What it says
     // about the call (tool, hooks) is the sandbox's word, kept as written.
     let approval: { tool: string; hooks: string[] } | undefined;

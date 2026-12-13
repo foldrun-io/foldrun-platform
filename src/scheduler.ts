@@ -918,10 +918,10 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
  * watch flows and nothing else; the catalogue is still refreshed for every
  * account, so a scoped pass never leaves the next full tick a partial one.
  */
-/** In/Out S3: the most one tick spends in debounced bursts' start hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
+/** In/Out S3: the most one tick spends in debounced bursts' run.before hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
 const BURST_HOOK_BUDGET_MS = 10_000;
 
-/** How long a held burst whose delivery hooks cannot be read waits past its due time before it is refused. */
+/** How long a held burst whose webhook.before hooks cannot be read waits past its due time before it is refused. */
 const UNREADABLE_DOOR_WAIT_MS = 10 * 60_000;
 
 /** What a webhook burst's run depends on: a changed one is a different deploy. */
@@ -1102,12 +1102,12 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Bursts whose quiet window has passed. Each is started under its own
   // request id and taken only once its run is made (fireBurst): a failure
   // here leaves it for the next tick, never a second run (FOL-686, Codex r10).
-  // In/Out S3: what this tick has spent in debounced bursts' start hooks (bounded below).
+  // In/Out S3: what this tick has spent in debounced bursts' run.before hooks (bounded below).
   let burstHookMs = 0;
   for (const b of await dueDebounced(now.getTime())) {
     const listed = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
     // In/Out S3: a webhook burst is fired from the flow as it is on disk, the
-    // one whose start hooks are asked and whose steps run — never the
+    // one whose run.before hooks are asked and whose steps run — never the
     // catalogue's copy, which a missed refresh can leave a deploy behind
     // (Codex S3 r6–r7). Gone from disk: dropped, below, like one gone from the catalogue.
     // Gone from disk, or no longer a webhook flow: dropped. A read that fails
@@ -1160,7 +1160,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         if (burst.tag !== b.tag) throw startError({ allow: false, busy: true });
         count = burst.count;
         const body = burst.count > 1 ? `${burst.body}\n\n(${burst.count} events collapsed by debounce: ${flow.debounce}s)` : burst.body;
-        // In/Out S3: a debounced webhook's, email's or stream's start hooks are
+        // In/Out S3: a debounced webhook's, email's or stream's run.before hooks are
         // asked here, when the run is made from the sealed burst — never for
         // a burst a tick already made (startOnce answers it first) — and
         // inside admission, after overlap and foldrun's own refusals (Codex
@@ -1182,7 +1182,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
             if (!again || flowRevision(again) !== flowRevision(flow)) throw startError({ allow: false, busy: true });
             // What the burst's delivery passed at its door must be what this
             // flow checks now (signature and its secret, filter:, idempotency:,
-            // delivery hooks and their code, the start/delivery split): if not,
+            // webhook.before hooks and their code, the run.before/webhook.before split): if not,
             // the delivery never passed this flow's door, and never will.
             const doorChanged = (why: string) =>
               Object.assign(new Error(`${flow.name}: ${why} — nothing was started`), { status: 409, code: "door_changed" });
@@ -1202,10 +1202,10 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               // Maybe a passing fault: waited for, but not for ever (a broken
               // hook would hold the firing slot): refused once well past due.
               if (Date.now() - b.pending.firesAt < UNREADABLE_DOOR_WAIT_MS) throw startError({ allow: false, busy: true });
-              throw doorChanged(`its delivery hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
+              throw doorChanged(`its webhook.before hooks could not be read for ${UNREADABLE_DOOR_WAIT_MS / 60_000} minutes (${now.unreadable})`);
             }
             if (now.revision !== burst.deliveryRevision) {
-              throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the token, the stream, where its events come from, or delivery hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
+              throw doorChanged(`the flow's door checks changed since ${burst.count > 1 ? "these deliveries" : "this delivery"} arrived (signature or its secret, filter, idempotency, the token, the stream, where its events come from, or webhook.before hooks): ${burst.count > 1 ? "they" : "it"} never passed the new ones`);
             }
           };
         const beforeAdmit = door
@@ -1228,7 +1228,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               }
             }
           : fromDisk
-            ? // A chained or storage burst: no start hooks; its selectors compared.
+            ? // A chained or storage burst: no run.before hooks; its selectors compared.
               sameRevision
             : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as

@@ -152,13 +152,13 @@ test("a burst held before the upgrade for a flow that now dedupes and debounces 
   }
 });
 
-test("In/Out S3: a debounced webhook burst asks the flow's start hooks when it fires — refused, nothing made and the burst let go", async () => {
+test("In/Out S3: a debounced webhook burst asks the flow's run.before hooks when it fires — refused, nothing made and the burst let go", async () => {
   const body = "---\nname: gated\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n";
   const w = workspace({ gated: body, open: "---\nname: open\ntrigger: webhook\ndebounce: 1\nhooks: [gate]\n---\n1. [[a]] — go\n" });
   try {
     const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
     fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
-    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: run.before\n---\n");
     // Allowed only from the webhook door, unattributed, with the collapsed count, and no "forbidden" in the task.
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "webhook" && s.caller.kind === "unattributed" && s.collapsed >= 1 && !s.task.includes("forbidden") ? { allow: true } : { refuse: "not this burst" }`);
     (await import("../src/scheduler.ts")).resetCatalogue();
@@ -170,7 +170,7 @@ test("In/Out S3: a debounced webhook burst asks the flow's start hooks when it f
     assert.deepEqual(await dueDebounced(Date.now() + 120_000), [], "the refused burst is let go, not tried again");
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
     const said = readTriggerEvents("acme", "desk").filter((e) => e.flow === "gated");
-    assert.ok(said.some((e) => /start hook gate: not this burst/.test(e.detail ?? "")), JSON.stringify(said));
+    assert.ok(said.some((e) => /run.before hook gate: not this burst/.test(e.detail ?? "")), JSON.stringify(said));
     // The account's audit history has it, as a refusal at a request door would.
     const lines = fs.readFileSync(path.join(process.env.FOLDRUN_DATA!, "audit", "acme.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(lines.some((l) => l.action === "run.start_refused" && l.detail.door === "webhook" && l.detail.hook === "gate"), JSON.stringify(lines));
@@ -185,14 +185,14 @@ test("In/Out S3: a debounced stream message is asked at fire, as door stream", a
   try {
     const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
     fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
-    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: run.before\n---\n");
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), `export default (s) => s.door === "stream" ? { refuse: "streams wait" } : { allow: true }`);
     (await import("../src/scheduler.ts")).resetCatalogue();
     await admitTrigger("acme", "desk", parseFlow("streamed.md", body), { body: "tick", tag: "socket_message", ...(await checked(parseFlow("streamed.md", body), "socket_message")) });
     await tick(new Date(Date.now() + 60_000));
     assert.equal(runsOf("streamed").length, 0, "the stream's burst was refused at fire");
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
-    assert.match(JSON.stringify(readTriggerEvents("acme", "desk").filter((e) => e.flow === "streamed")), /streams wait/, "by the stream's start hook, not dropped before it");
+    assert.match(JSON.stringify(readTriggerEvents("acme", "desk").filter((e) => e.flow === "streamed")), /streams wait/, "by the stream's run.before hook, not dropped before it");
   } finally {
     w.done();
   }
@@ -204,13 +204,13 @@ test("In/Out S3: a debounced webhook burst whose hooks changed kind since it arr
   try {
     const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
     fs.mkdirSync(path.join(ws, "hooks", "gate"), { recursive: true });
-    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: start\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "gate", "hook.md"), "---\non: run.before\n---\n");
     fs.writeFileSync(path.join(ws, "hooks", "gate", "run.mjs"), "export default () => ({ allow: true })");
     (await import("../src/scheduler.ts")).resetCatalogue();
-    // The door took gate as a delivery hook (it ran it there): none as a start hook.
+    // The door took gate as a webhook.before hook (it ran it there): none as a run.before hook.
     await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "x", tag: "webhook_payload", startHooks: [], ...(await checked(parseFlow("shifted.md", body))) });
     await tick(new Date(Date.now() + 60_000));
-    assert.equal(runsOf("shifted").length, 0, "now a start hook: neither stage ran it, so it never runs unchecked");
+    assert.equal(runsOf("shifted").length, 0, "now a run.before hook: neither stage ran it, so it never runs unchecked");
     assert.equal((await dueDebounced(Date.now() + 120_000)).length, 0, "refused for good, never held in firing");
     // A delivery under the new configuration starts.
     await admitTrigger("acme", "desk", parseFlow("shifted.md", body), { body: "y", tag: "webhook_payload", startHooks: ["gate"], ...(await checked(parseFlow("shifted.md", body))) });
@@ -364,13 +364,13 @@ test("In/Out S3: a held storage burst whose path: moved, or a chained one whose 
   }
 });
 
-test("In/Out S3: a webhook burst held with no record of its door checks is refused; one whose delivery hook cannot be read waits, then is refused well past due", async () => {
+test("In/Out S3: a webhook burst held with no record of its door checks is refused; one whose webhook.before hook cannot be read waits, then is refused well past due", async () => {
   const body = (n: string) => `---\nname: ${n}\ntrigger: webhook\ndebounce: 1\nhooks: [shape]\n---\n1. [[a]] — go\n`;
   const w = workspace({ bare: body("bare"), broken: body("broken"), late: body("late") });
   try {
     const ws = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
     fs.mkdirSync(path.join(ws, "hooks", "shape"), { recursive: true });
-    fs.writeFileSync(path.join(ws, "hooks", "shape", "hook.md"), "---\non: delivery\n---\n");
+    fs.writeFileSync(path.join(ws, "hooks", "shape", "hook.md"), "---\non: webhook.before\n---\n");
     fs.writeFileSync(path.join(ws, "hooks", "shape", "run.mjs"), "export default () => ({ start: true })");
     const { mergeBurst } = await import("../src/flow-state.ts");
     const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
@@ -386,7 +386,7 @@ test("In/Out S3: a webhook burst held with no record of its door checks is refus
     assert.deepEqual(held, ["broken"], "only the one not yet well past due waits");
     const said = JSON.stringify(readTriggerEvents("acme", "desk"));
     assert.match(said, /held without a record of the checks its delivery passed/);
-    assert.match(said, /delivery hooks could not be read for 10 minutes/);
+    assert.match(said, /webhook.before hooks could not be read for 10 minutes/);
   } finally {
     w.done();
   }

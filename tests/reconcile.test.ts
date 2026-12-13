@@ -102,7 +102,7 @@ test("steps that never started are skipped, not failed", () => {
       reconcileRuns("acme", now);
       const run = read("r2");
       assert.equal(run.steps[1].status, "skipped");
-      assert.match(run.steps[1].skipReason, /interrupted before this step started/);
+      assert.match(run.steps[1].skipReason, /interrupted before this agent started/);
     },
   );
 });

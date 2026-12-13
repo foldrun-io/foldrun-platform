@@ -36,7 +36,7 @@ export interface OpenQuestion {
   answer?: string;
   answeredAt?: string;
   by?: string | null;
-  /** FOL-167: a tool.call hook asked a person to approve one call. Settled
+  /** FOL-167: a tool.before hook asked a person to approve one call. Settled
    *  only by decideApprovalQuestion (POST …/approve with gate: <id>), never
    *  by a typed answer. `approval` is what the sandbox said about the call
    *  (the tool and the hooks that asked) — its word, shown as such. */
@@ -255,7 +255,7 @@ export async function answerQuestion(
 }
 
 /**
- * Decide a tool.call hook's approval (FOL-167): first decision wins, in one
+ * Decide a tool.before hook's approval (FOL-167): first decision wins, in one
  * atomic step that also refuses a gate that was closed (the wait timed out)
  * or whose sandbox attempt is over — closeAttempt marks the attempt before it
  * sweeps its questions, so a decision landing in between is refused here,

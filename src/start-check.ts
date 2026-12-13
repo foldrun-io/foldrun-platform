@@ -1,7 +1,7 @@
 // The start check's decision (In/Out S3), shared by every door: the web
 // routes (server/start-hooks.ts, which turns it into an answer and an audit
 // line) and the scheduler's debounced burst (scheduler.ts). Resolves the
-// account's, the project's and the target's start hooks and asks them in the
+// account's, the project's and the target's run.before hooks and asks them in the
 // sandboxed engine; none named, nothing runs.
 
 import { hookNames } from "../../foldrun-core/src/hooks.ts";
@@ -19,7 +19,7 @@ export interface StartCheck {
   target: { kind: "flow" | "agent"; name: string };
   /** The flow's or agent's own `hooks:` as written. */
   targetHooks?: unknown;
-  /** Who is starting it, or how to find out: looked up only when a start hook will run. */
+  /** Who is starting it, or how to find out: looked up only when a run.before hook will run. */
   caller: StartCaller | (() => Promise<StartCaller>);
   task?: string;
   inputs?: string[];
@@ -28,8 +28,8 @@ export interface StartCheck {
   rerunOf?: string;
   from?: number;
   collapsed?: number;
-  /** The target's own hooks the caller already treated as start hooks (the
-   *  webhook door, which ran the others as delivery hooks): if they resolve
+  /** The target's own hooks the caller already treated as run.before hooks (the
+   *  webhook door, which ran the others as webhook.before hooks): if they resolve
    *  differently now (a deploy mid-request), the start is asked again later
    *  (busy) rather than run past a hook neither side ran (Codex S3 r2). */
   expectTargetStart?: string[];
@@ -37,7 +37,7 @@ export interface StartCheck {
    *  the sender retries) or `refuse` (a stored burst, which a deploy changed
    *  for good: busy would hold its firing slot for ever, Codex S3 r5). */
   onTargetChange?: "busy" | "refuse";
-  /** Asked only when a start hook will run: false answers busy without running it (the scheduler's per-tick budget). */
+  /** Asked only when a run.before hook will run: false answers busy without running it (the scheduler's per-tick budget). */
   mayRun?: () => boolean;
 }
 
@@ -46,7 +46,7 @@ export type StartVerdict =
   | { allow: false; busy: true }
   | { allow: false; busy?: false; hook: string; reason: string; failed: boolean };
 
-/** Ask the start hooks that apply to this start. Never throws for a hook's
+/** Ask the run.before hooks that apply to this start. Never throws for a hook's
  *  own fault: a hook that is missing, does not parse, throws, answers
  *  wrongly or runs out of time refuses (`failed`). */
 export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
@@ -63,7 +63,7 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
     if (now.join("\n") !== was.join("\n")) {
       if (c.onTargetChange === "refuse") {
         opsLog("warn", "run.start_refused", { ...where, reason: "hooks_changed" });
-        return { allow: false, hook: "(changed)", reason: "the flow's hooks changed kind since these deliveries arrived: none of its start hooks ran for them", failed: true };
+        return { allow: false, hook: "(changed)", reason: "the flow's hooks changed kind since these deliveries arrived: none of its run.before hooks ran for them", failed: true };
       }
       opsLog("warn", "run.start_hooks_busy", { ...where, reason: "hooks_changed" });
       return { allow: false, busy: true };
@@ -116,8 +116,8 @@ export async function startVerdict(c: StartCheck): Promise<StartVerdict> {
 /** A refused start as an error with a status (403; 503 when busy): what the
  *  scheduler throws, so a refusal is final for the burst and busy is retried. */
 export function startError(v: Exclude<StartVerdict, { allow: true }>): Error & { status: number; code: string } {
-  if (v.busy) return Object.assign(new Error("too many start hooks are running at once — nothing was started"), { status: 503, code: "start_hooks_busy" });
-  return Object.assign(new Error(`refused by the start hook ${v.hook}: ${v.reason} — nothing was started`), { status: 403, code: "start_refused" });
+  if (v.busy) return Object.assign(new Error("too many run.before hooks are running at once — nothing was started"), { status: 503, code: "start_hooks_busy" });
+  return Object.assign(new Error(`refused by the run.before hook ${v.hook}: ${v.reason} — nothing was started`), { status: 403, code: "start_refused" });
 }
 
 /** A refused start in the account's audit history (`run.start_refused`),

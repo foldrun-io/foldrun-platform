@@ -146,8 +146,8 @@ test("end to end: the pod sends a placeholder through the lease, the upstream re
     const log = await lease.drainLog();
     // Refusals first, as they happened; then the calls that went through,
     // grouped by method, host, path and status.
-    assert.ok(log.some((l) => /api\.example\.net is not a site this step may reach/.test(l)), "the not-yet-granted host was refused once");
-    assert.ok(log.some((l) => /api\.stripe\.com is not a site this step may reach/.test(l)));
+    assert.ok(log.some((l) => /api\.example\.net is not a site this agent may reach/.test(l)), "the not-yet-granted host was refused once");
+    assert.ok(log.some((l) => /api\.stripe\.com is not a site this agent may reach/.test(l)));
     assert.ok(log.some((l) => /^egress: POST 127\.0\.0\.1:\d+\/emails → 201 \(\d+ms\) \[RESEND_API_KEY\]$/.test(l)));
 
     // After release the token is dead, and the values are gone with it.
@@ -187,7 +187,7 @@ test("end to end: the /e/ door sends a keyless call to a listed host, refuses an
     assert.equal(up.seen[0].headers.authorization, "Bearer ${OTHER}", "another host's secret is never filled here");
     const off = await fetch(`${lease.url}/https://api.stripe.com/v1/charges`);
     assert.equal(off.status, 403, "an unlisted host is still refused");
-    assert.match(await off.text(), /api\.stripe\.com is not a site this step may reach/);
+    assert.match(await off.text(), /api\.stripe\.com is not a site this agent may reach/);
     assert.equal(up.seen.length, 1);
     await lease.release();
 

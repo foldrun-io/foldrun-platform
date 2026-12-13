@@ -1,4 +1,4 @@
-// FOL-167: a tool.call hook's ask, end to end over the real egress proxy —
+// FOL-167: a tool.before hook's ask, end to end over the real egress proxy —
 // core's httpChannel (what the pod runs) against /ask, with the store's
 // decideApprovalQuestion standing in for the approve route.
 import { test } from "node:test";
