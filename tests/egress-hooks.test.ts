@@ -52,6 +52,11 @@ test("a guarded lease opens only with hooks the proxy can read; an older purpose
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks } }, "e"), true);
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks, runAllow: ["a.example.com"] } }, "forward"), true);
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded" } }, "e"), false, "guarded with nothing to ask is a lease someone tampered with");
+  // A bundle with neither a hook nor the reason it has none is incomplete (Codex r2).
+  assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks: { context } } }, "e"), false);
+  assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks: { context, secret: [], network: [] } } }, "e"), false);
+  assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks: { context, broken: " " } } }, "e"), false);
+  assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks: { context, broken: "the run's record could not be read" } } }, "e"), true);
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks: { context, network: [{ name: "n" }] } as unknown as LeaseHooks } }, "e"), false);
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "guarded", hooks, runAllow: "x" as unknown as string[] } }, "e"), false);
   assert.equal(leaseOpensAt({ grant: { secrets: {}, purpose: "run-hosts", runAllow: [] } }, "e"), true);
@@ -193,5 +198,47 @@ test("hook answers: kept per lease on this replica, the oldest leases dropped pa
     assert.equal(hookAnswersAt("lease-other-replica", t0 + 31 * 60 * 1000).has("net x:1"), false, "idle past 30 minutes: asked again");
   } finally {
     up.close();
+  }
+});
+
+test("secret.before is asked before an oauth2 secret is made live: a refused request never reaches its token issuer (Codex r2)", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const prev = { data: process.env.FOLDRUN_DATA, key: process.env.FOLDRUN_SECRET_KEY };
+  process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-egress-hooks-oauth-"));
+  process.env.FOLDRUN_SECRET_KEY = "egress-hooks-oauth-test-key-0123456";
+  let issued = 0;
+  const issuer = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      issued++;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ access_token: "A1", refresh_token: "R1", expires_in: 3600 }));
+    });
+  });
+  await new Promise<void>((r) => issuer.listen(0, "127.0.0.1", r));
+  const up = await fakeUpstream();
+  try {
+    const { setOAuth2Secret, getSecret } = await import("../../foldrun-core/src/secrets.ts");
+    setOAuth2Secret("acme", "CRM_TOKEN", { token_url: `http://127.0.0.1:${(issuer.address() as { port: number }).port}/token`, client_id: "cid", client_secret: "cs", refresh_token: "R0" });
+    await withProxy(async () => {
+      const hooks: LeaseHooks = { context, secret: [{ name: "keys", timeoutSec: 3, code: "export default (s) => ({ refuse: 'not ' + s.secret })" }] };
+      const grant: EgressGrant = { secrets: { CRM_TOKEN: { value: getSecret("acme", "CRM_TOKEN")!.value, hosts: [up.host] } }, network: { level: "open", hosts: [] }, purpose: "guarded", hooks };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-oauth", grant }))!;
+      const r = await fetch(`${lease.url}/http://${up.host}/deals`, { headers: { authorization: "Bearer ${CRM_TOKEN}" } });
+      assert.equal(r.status, 403);
+      assert.match(await r.text(), /refused by hook keys: not CRM_TOKEN/);
+      assert.equal(issued, 0, "the refresh token was never sent to its issuer");
+      assert.equal(up.seen.length, 0);
+      await lease.release();
+    });
+  } finally {
+    up.close();
+    issuer.close();
+    for (const [k, v] of [["FOLDRUN_DATA", prev.data], ["FOLDRUN_SECRET_KEY", prev.key]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

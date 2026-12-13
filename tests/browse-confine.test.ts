@@ -87,6 +87,7 @@ test("the wall: an enforced list that is not open labels the pod filtered; the r
   assert.equal(wantsFiltered({ level: "trusted", enforced: true }), true);
   assert.equal(wantsFiltered({ level: "none", enforced: true }), true);
   assert.equal(wantsFiltered({ level: "open", enforced: true }), false);
+  assert.equal(wantsFiltered({ level: "open", enforced: false, guarded: true }), true, "network.before: walled at any level");
   assert.equal(wantsFiltered({ level: "trusted", enforced: false }), false);
   assert.equal(wantsFiltered(undefined), false);
   const m = runPodManifest("p", "img", "run-1", undefined, 600, "acme", false, true) as { metadata: { labels: Record<string, string> } };

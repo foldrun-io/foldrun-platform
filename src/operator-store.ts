@@ -200,20 +200,42 @@ export async function claimQuestionSlot(tenant: string, runId: string, step: num
   return n <= QUESTIONS_PER_STEP;
 }
 
-const linesLaidKey = (t: string, r: string, id: string) => `op:qlines:${safe(t)}:${safe(r)}:${safe(id)}`;
+const linesLaidKey = (t: string, r: string, id: string, line: number) => `op:qlines:${safe(t)}:${safe(r)}:${safe(id)}:${line}`;
+/** How long a poll holds one line while it lays it: a proxy that stops
+ *  mid-way lets the next poll lay it after this. */
+export const HOOK_LINE_HOLD_SEC = 30;
 
-/** The first reader of a settled question's hook lines lays them on the
- *  trail; every later poll (a retry, a second replica) finds this taken and
- *  lays nothing (Codex, 13 Dec 2026). One SET NX, so two polls on two proxy
- *  copies cannot both pass. */
-export async function claimHookLines(tenant: string, runId: string, id: string): Promise<boolean> {
-  const key = linesLaidKey(tenant, runId, id);
-  const r = await cacheClient();
-  if (r) return (await r.set(key, "1", "EX", OPERATOR_TTL_SEC, "NX")) === "OK";
-  if (memGet(key) !== null) return false;
-  memSet(key, 1);
-  return true;
-}
+/**
+ * One hook line of a settled question, laid on the trail by one poll at a
+ * time and until it is laid (Codex r1, r2, 13 Dec 2026): `claim` holds it
+ * for HOOK_LINE_HOLD_SEC (SET NX, so two polls on two proxy copies cannot
+ * both pass) unless it is laid already; `settle` marks it laid, or lets it
+ * go for a later poll when appending it failed. A proxy that stops between
+ * the append and the mark leaves it to be laid again: at least once, never
+ * lost.
+ */
+export const hookLineStore = {
+  async claim(tenant: string, runId: string, id: string, line: number): Promise<boolean> {
+    const key = linesLaidKey(tenant, runId, id, line);
+    const r = await cacheClient();
+    if (r) return (await r.set(key, "held", "EX", HOOK_LINE_HOLD_SEC, "NX")) === "OK";
+    const v = mem.get(key);
+    if (v && v.expires >= Date.now()) return false;
+    mem.set(key, { value: "held", expires: Date.now() + HOOK_LINE_HOLD_SEC * 1000 });
+    return true;
+  },
+  async settle(tenant: string, runId: string, id: string, line: number, laid: boolean): Promise<void> {
+    const key = linesLaidKey(tenant, runId, id, line);
+    const r = await cacheClient();
+    if (r) {
+      if (laid) await r.set(key, "laid", "EX", OPERATOR_TTL_SEC);
+      else await r.del(key);
+      return;
+    }
+    if (laid) memSet(key, "laid");
+    else mem.delete(key);
+  },
+};
 
 /** Is that sandbox attempt over? */
 export async function attemptClosed(tenant: string, runId: string, attempt: string): Promise<boolean> {

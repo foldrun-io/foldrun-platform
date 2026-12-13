@@ -209,3 +209,14 @@ test("the approval hooks' lines ride the decision and the answer onto the asking
     await l.release();
   });
 });
+
+test("a hook line is held by one poll while it is laid, let go when laying it failed, and never laid twice once laid (Codex r2)", async () => {
+  const { hookLineStore } = await import("../src/operator-store.ts");
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), true);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), false, "another poll waits while it is held");
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 1), true, "each line on its own");
+  await hookLineStore.settle("acme", "run-lines", "q1", 0, false);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), true, "an append that failed is laid by a later poll");
+  await hookLineStore.settle("acme", "run-lines", "q1", 0, true);
+  assert.equal(await hookLineStore.claim("acme", "run-lines", "q1", 0), false, "laid once");
+});

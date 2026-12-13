@@ -1342,9 +1342,12 @@ export interface AccountServiceEnv {
 /** Is a step with this network walled (`foldrun.io/network: filtered`)? An
  *  enforced list that is not open: the base run policy then gives its pod the
  *  egress proxy and nothing else (DNS too, unless FOLDRUN_RUN_DNS_WALL). */
-export function wantsFiltered(network: { level: string; enforced: boolean; held?: true } | undefined): boolean {
+export function wantsFiltered(network: { level: string; enforced: boolean; held?: true; guarded?: true } | undefined): boolean {
   // FOL-695: a run started with its own hosts is walled at every level.
   if (network?.held === true) return true;
+  // network.before guards the agent: every site it reaches must be one the
+  // proxy asked about, so it is walled at every level too (platform hooks).
+  if (network?.guarded === true) return true;
   return network?.enforced === true && network.level !== "open";
 }
 
@@ -1977,6 +1980,9 @@ async function runStepInK8sOnce(
       // both walls — whatever made it so, the step stops here.
       if (args.network?.held === true && (label.status !== 0 || label.out.trim() !== "filtered" || dnsLabel.status !== 0 || dnsLabel.out.trim() !== "none")) {
         throw new Error("network: this run was started with its own hosts, and the sandbox it would re-attach to is not walled to the egress proxy and DNS — stopped, not run on");
+      }
+      if (args.network?.guarded === true && (label.status !== 0 || label.out.trim() !== "filtered")) {
+        throw new Error("network: network.before hooks guard this agent, and the sandbox it would re-attach to is not walled to the egress proxy — stopped, not run on");
       }
     }
     // Stage exactly what the docker path stages — same single definition of

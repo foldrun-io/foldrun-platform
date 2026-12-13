@@ -126,7 +126,7 @@ import {
   claimDelegation,
   attemptClosed,
   claimQuestionSlot,
-  claimHookLines,
+  hookLineStore,
   QUESTIONS_PER_STEP,
   closeAttempt,
   closeQuestion,
@@ -3624,6 +3624,26 @@ async function prepareRequest(
   // Each secret's grant value as this request found it: what a rotation
   // during its refresh belongs to, whatever the grant says by then.
   const bases: Record<string, string> = { ...raw };
+  // secret.before, before any secret is made live (Codex r2, 13 Dec 2026):
+  // making an oauth2 secret live may send its refresh token to its issuer
+  // and rotate it, which is a use of it. The names this request would fill
+  // are found from its placeholders alone (no value is needed for that);
+  // the hooks are asked about them first, and on a guarded lease only those
+  // are made live. The full set (a client certificate, a token's bound
+  // key) is asked again once chosen; each answer is kept, so nothing runs twice.
+  let wanted: Set<string> | null = null;
+  if (lease.grant.hooks) {
+    wanted = new Set(fillForHost(placeholdersInUrl(target, host, lease.grant), host, raw, lease.grant).used);
+    for (const [k, v] of Object.entries(req.headers)) {
+      const key = k.toLowerCase();
+      if (HOP_BY_HOP.has(key) || key.startsWith("x-forwarded")) continue;
+      const value = Array.isArray(v) ? v.join(", ") : v;
+      if (value === undefined) continue;
+      for (const n of (key === "authorization" ? fillBasicAuth(value, host, raw, lease.grant) : fillForHost(value, host, raw, lease.grant)).used) wanted.add(n);
+    }
+    const asked = await secretHookVerdict(lease, [...wanted], host, req.method ?? "GET", target);
+    if (!asked.ok) return { status: 403, message: asked.message };
+  }
   // A refresh token rotated on any replica since the grant was written:
   // the newest one, which is the only one the provider still honours.
   if (Object.values(raw).some(isOAuth2Value)) {
@@ -3658,6 +3678,8 @@ async function prepareRequest(
     // workspace's oauth2 secret's health and rotated refresh token belong
     // to that workspace's copy, not the account's.
     for (const [name, value] of Object.entries(raw)) {
+      // Guarded: only what this request fills, each already asked about.
+      if (wanted && !wanted.has(name)) continue;
       const ctx = {
         tenant: lease.tenant,
         workspace: secretWorkspace(lease.grant, lease.who, name),
@@ -4430,6 +4452,13 @@ async function upgradeExchange(
   // FOL-695: every WebSocket of a held run, through either door.
   const runRefused = runHostsRefusal(lease.grant, host);
   if (runRefused) return refuse(403, runRefused.replace(/^egress: /, ""));
+  // network.before on the model supply's host, deferred at its door: a
+  // WebSocket is never a supply call, so its site is asked here, through
+  // either door, before anything is prepared (Codex r2, 13 Dec 2026).
+  if (supplyHost(lease.grant, host)) {
+    const net = await networkHookVerdict(lease, host, forwardPort(target.replace(/^ws/i, "http")), { request: true });
+    if (!net.ok) return answerSocket(socket, 403, net.message);
+  }
   const prepared = await prepareRequest(req, lease, target, host);
   if ("status" in prepared) return answerSocket(socket, prepared.status, prepared.message);
   const { raw, live, url, headers, used } = prepared;
@@ -4853,7 +4882,12 @@ function leaseHooksOk(h: unknown): h is LeaseHooks {
   if (!h || typeof h !== "object") return false;
   const x = h as Record<string, unknown>;
   const list = (l: unknown) => l === undefined || (Array.isArray(l) && l.every((d) => d && typeof d === "object" && typeof (d as Record<string, unknown>).name === "string" && typeof (d as Record<string, unknown>).code === "string" && typeof (d as Record<string, unknown>).timeoutSec === "number"));
-  return !!x.context && typeof x.context === "object" && list(x.secret) && list(x.network) && (x.broken === undefined || typeof x.broken === "string");
+  // A guarded lease carries a hook to ask or the reason it has none: the
+  // runner sends no bundle when nothing applies, so one with neither is
+  // incomplete, and opens nothing (Codex r2, 13 Dec 2026).
+  const some = (l: unknown) => Array.isArray(l) && l.length > 0;
+  const asks = some(x.secret) || some(x.network) || (typeof x.broken === "string" && x.broken.trim().length > 0);
+  return !!x.context && typeof x.context === "object" && list(x.secret) && list(x.network) && (x.broken === undefined || typeof x.broken === "string") && asks;
 }
 
 /** Answers kept per lease token: question → the verdict (a promise, so two
@@ -4936,12 +4970,19 @@ async function askLeaseHooks(
  *  answer is handed over. Each a line with a hook record the runner checks. */
 async function layQuestionHookLines(lease: Lease, q: { id: string; hookLines?: { text: string; hook: HookLineRecord }[] }): Promise<void> {
   if (!q.hookLines?.length) return;
-  // Once per question, whoever polls first: the answer is handed to every
-  // poll, its lines laid by one (operator-store.ts claimHookLines).
-  if (!(await claimHookLines(lease.tenant, lease.runId, q.id).catch(() => false))) return;
-  for (const l of q.hookLines) {
+  // Line by line, each laid once by whichever poll holds it, and left for
+  // the next poll when its append fails (operator-store.ts hookLineStore).
+  for (const [i, l] of q.hookLines.entries()) {
     if (typeof l?.text !== "string" || !l.hook || typeof l.hook !== "object") continue;
-    await store().append(lease.key, { kind: "line", text: l.text, hook: l.hook }).catch(() => {});
+    if (!(await hookLineStore.claim(lease.tenant, lease.runId, q.id, i).catch(() => false))) continue;
+    let laid = false;
+    try {
+      await store().append(lease.key, { kind: "line", text: l.text, hook: l.hook });
+      laid = true;
+    } catch {
+      laid = false;
+    }
+    await hookLineStore.settle(lease.tenant, lease.runId, q.id, i, laid).catch(() => {});
   }
 }
 
