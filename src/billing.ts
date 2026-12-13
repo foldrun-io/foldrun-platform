@@ -124,6 +124,10 @@ export interface PlanAllowanceBars {
    *  put in the wallet, spent from it at list price, left, and when unused
    *  credit ends. Absent or null: no credit set for the plan (the % bars). */
   credit?: { usd: number; usedUsd: number; leftUsd: number; endsAt: string } | null;
+  /** The plan has no monthly allowance set up (FOL-780): every call it would
+   *  cover is refused until one is, whatever `room` says. Never shown as
+   *  "not limited". Absent from an older build. */
+  monthUnset?: boolean;
 }
 
 /** The account's credits as the Usage page shows them. */
@@ -149,7 +153,8 @@ export interface SubscriptionTerms {
   priceUsd: number;
   periodDays: number;
   /** The model allowance, USD at list prices: a 7-day window and the 30-day
-   *  period. null where the console sets no limit. */
+   *  period. The week null: no weekly limit. The month null: no monthly
+   *  allowance set up, so the size's plan-covered calls are refused (FOL-780). */
   model: { weekUsd: number | null; monthUsd: number | null };
   /** The GB of stored files the size includes; beyond it storage is charged
    *  by the GB-month (27 Nov 2026). Absent from an older build. */
