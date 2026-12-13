@@ -89,16 +89,26 @@ export async function toppedUpUsd(tenant: string): Promise<number | null> {
 }
 
 /** An amount as the customer reads it: credits at the console's rate
- *  (billing.credits_per_usd, else the meter's own credit), else dollars. */
-export function sayAmount(usd: number): string {
+ *  (billing.credits_per_usd, else the meter's own credit), else dollars.
+ *  `up` for a need ("needs up to"): rounded up at the precision shown, so
+ *  topping up the amount said is enough; else nearest, for a balance. The
+ *  same rounding as the hosted meter's sayCredits (parity tests). */
+export function sayAmount(usd: number, up = false): string {
+  // Rounded to a unit (1, a tenth, a hundredth): up for a need, else nearest.
+  // The tiny slack keeps a float a hair over a whole unit from going up a unit.
+  const to = (x: number, unit: number) => (up ? Math.ceil(x * unit - 1e-9) : Math.round(x * unit)) / unit;
   let rate = Number(setting("billing.credits_per_usd"));
   if (!(Number.isFinite(rate) && rate > 0)) {
     const c = billing().meterRates?.()?.creditUsd;
     rate = typeof c === "number" && c > 0 ? 1 / c : NaN;
   }
-  if (!(Number.isFinite(rate) && rate > 0)) return `$${usd.toFixed(usd < 0.01 ? 4 : 2)}`;
-  const n = usd * rate < 10 ? Math.round(usd * rate * 10) / 10 : Math.round(usd * rate);
-  if (n === 0) return `${Math.max(0.01, Math.round(usd * rate * 100) / 100)} credits`;
+  if (!(Number.isFinite(rate) && rate > 0)) {
+    const places = usd > 0 && usd < 0.01 ? 4 : 2;
+    return `$${(up ? to(usd, 10 ** places) : usd).toFixed(places)}`;
+  }
+  // Under ten credits a tenth is kept, so a small need is not "0 credits".
+  const n = Math.abs(usd * rate) < 10 ? to(usd * rate, 10) : to(usd * rate, 1);
+  if (n === 0 && usd > 0) return `${Math.max(0.01, to(usd * rate, 100))} credits`;
   return `${n.toLocaleString("en-US")} ${n === 1 ? "credit" : "credits"}`;
 }
 
@@ -106,7 +116,7 @@ export function sayAmount(usd: number): string {
  *  credit pays Claude only (billing().planClaudeOnly). */
 export function toolTopUpRefusal(model: string, needUsd?: number): { status: number; message: string; code: string } {
   const tool = model.startsWith("tool:") ? model.slice(5) : model;
-  const need = needUsd !== undefined && needUsd > 0 ? ` (this call needs up to ${sayAmount(needUsd)})` : "";
+  const need = needUsd !== undefined && needUsd > 0 ? ` (this call needs up to ${sayAmount(needUsd, true)})` : "";
   return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance${need} — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
 }
 
