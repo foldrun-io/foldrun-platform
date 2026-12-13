@@ -154,7 +154,9 @@ export interface SubscriptionTerms {
   periodDays: number;
   /** The model allowance, USD at list prices: a 7-day window and the 30-day
    *  period. The week null: no weekly limit. The month null: no monthly
-   *  allowance set up, so the size's plan-covered calls are refused (FOL-780). */
+   *  allowance set for the size by default (FOL-780) — an account's own
+   *  monthly cap may still give it one; PlanAllowanceBars.monthUnset says it
+   *  for an account. */
   model: { weekUsd: number | null; monthUsd: number | null };
   /** The GB of stored files the size includes; beyond it storage is charged
    *  by the GB-month (27 Nov 2026). Absent from an older build. */
