@@ -94,9 +94,14 @@ export async function saveScheduleState(before: ScheduleState, after: ScheduleSt
     if (JSON.stringify(before) !== JSON.stringify(after)) writeScheduleFile(after);
     return;
   }
-  const patches = new Map<string, { lastFiredAt?: Date; watchCheckedAt?: Date; watchHash?: string }>();
+  const patches = new Map<string, { lastFiredAt?: Date | null; watchCheckedAt?: Date; watchHash?: string }>();
   for (const [key, at] of Object.entries(after.lastFired)) {
     if (before.lastFired[key] !== at) patches.set(key, { ...patches.get(key), lastFiredAt: new Date(at) });
+  }
+  // A fire unmarked (FOL-796: a `once:` start put back for its busy hooks):
+  // its row forgets it, as the file does.
+  for (const key of Object.keys(before.lastFired)) {
+    if (!(key in after.lastFired)) patches.set(key, { ...patches.get(key), lastFiredAt: null });
   }
   for (const [key, w] of Object.entries(after.watches ?? {})) {
     const prev = before.watches?.[key];

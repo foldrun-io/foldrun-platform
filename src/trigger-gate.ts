@@ -843,7 +843,7 @@ export async function rollbackTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; reason?: string; code?: string; window?: TriggerWindow } = {},
+  opts: { deliveryKey?: string | null; reason?: string; code?: string; window?: TriggerWindow; /** FOL-796: false for a start that will be asked again (busy hooks): its window is given back, nothing is written to its history yet. */ record?: false } = {},
 ): Promise<void> {
   try {
     // Nothing to release for a start made through the gate (a keyed
@@ -857,6 +857,7 @@ export async function rollbackTrigger(
     if (claim && !(flow.idempotency && opts.deliveryKey)) {
       await restoreLastRun(tenant, workspace, flow.name, claim.wrote, claim.prev);
     }
+    if (opts.record === false) return;
     recordTriggerEvent(tenant, workspace, {
       t: new Date().toISOString(),
       flow: flow.name,

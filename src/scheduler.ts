@@ -69,7 +69,8 @@ import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
-import { flowStartHooks, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
+import { flowStartHooks, startHooksBusy, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
+import type { TriggerWindow } from "../../foldrun-core/src/platform.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow, unwrittenFailure } from "./trigger-gate.ts";
 import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
 import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
@@ -640,6 +641,13 @@ export interface DueFlow {
   tenant: string;
   workspace: string;
   flow: FlowInfo;
+  /** FOL-796: the schedule state's key, what it held before this fire
+   *  consumed it (undefined: nothing), and the occurrence's own instant — so
+   *  a start its run.before hooks were too busy to ask about can be put back
+   *  and asked again on the next tick, for a while. */
+  key?: string;
+  prev?: string;
+  fire?: string;
 }
 
 export function findDueFlows(
@@ -689,7 +697,7 @@ export function findDueFlows(
             recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail });
             continue;
           }
-          due.push({ tenant, workspace: workspace.name, flow });
+          due.push({ tenant, workspace: workspace.name, flow, key, fire: new Date(at).toISOString() });
           continue;
         }
         if (flow.trigger !== "schedule" || !flow.schedule || flow.steps.length === 0) continue;
@@ -784,7 +792,7 @@ export function findDueFlows(
             state.lastFired[key] = now.toISOString();
             continue;
           }
-          due.push({ tenant, workspace: workspace.name, flow });
+          due.push({ tenant, workspace: workspace.name, flow, key, prev: last, fire: fired.toISOString() });
           state.lastFired[key] = now.toISOString();
         }
       }
@@ -921,6 +929,41 @@ const GRADE_PASS_EVERY_MS = 5 * 60_000;
 /** In/Out S3: the most one tick spends in debounced bursts' run.before hooks; the rest wait for the next tick, so slow hooks never hold up schedules (Codex S3 r2). */
 const BURST_HOOK_BUDGET_MS = 10_000;
 
+/** FOL-796: the most one tick spends in the run.before hooks of its schedules'
+ *  and watches' starts; past it the rest are busy (asked again next tick),
+ *  so slow hooks never hold up the minute's other flows. */
+let AUTO_HOOK_BUDGET_MS = 10_000;
+
+/** Tests: the tick's budget for automatic starts' hooks (0: every one is busy), or back to 10 s. */
+export function setAutoHookBudgetForTests(ms: number | null): void {
+  AUTO_HOOK_BUDGET_MS = ms ?? 10_000;
+}
+
+/** Tests: how a watched page is read (null: the real fetch). */
+let watchReadForTests: ((url: string) => Promise<string | null>) | null = null;
+export function setWatchReadForTests(read: ((url: string) => Promise<string | null>) | null): void {
+  watchReadForTests = read;
+}
+
+/** FOL-796: how long an occurrence (a schedule's fire, a watched page's
+ *  change) whose run.before hooks were too busy to be asked is asked again,
+ *  a tick at a time; past it, it is written down as not started. Under
+ *  ON_TIME_MS, so a `catchup: none` flow's retry is never called missed. */
+export const START_BUSY_RETRY_MS = 5 * 60_000;
+
+/** When each watch's start was first found busy (FOL-796): its retries are
+ *  bounded by START_BUSY_RETRY_MS from then. */
+const watchBusySince = new Map<string, number>();
+
+/** An occurrence given up on after START_BUSY_RETRY_MS of busy hooks: in its
+ *  trigger history (as rollbackTrigger writes a refused start) and the
+ *  account's audit history. */
+async function busyGivenUp(tenant: string, workspace: string, flow: FlowInfo, door: "schedule" | "watch", window?: TriggerWindow): Promise<void> {
+  const reason = `its run.before hooks were too busy to be asked for ${START_BUSY_RETRY_MS / 60_000} minutes, so this ${door === "schedule" ? "fire" : "change"} was not started`;
+  await rollbackTrigger(tenant, workspace, flow, { reason, code: "start_hooks_busy", ...(window ? { window } : {}) });
+  await auditStartRefused({ tenant, workspace, door, target: { kind: "flow", name: flow.name } }, { allow: false, hook: "(busy)", reason, failed: true });
+}
+
 /** How long a held burst whose webhook.before hooks cannot be read waits past its due time before it is refused. */
 const UNREADABLE_DOOR_WAIT_MS = 10 * 60_000;
 
@@ -1010,6 +1053,12 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Saved before anything is queued, as before: a tick that dies between
   // the two loses a fire rather than repeating one.
   await saveScheduleState(before, state);
+  // FOL-796: what this tick has spent in its schedules' and watches'
+  // run.before hooks (bounded: past it the rest are busy, asked next tick).
+  let autoHookMs = 0;
+  const autoBudget = { mayRun: () => autoHookMs + START_LIMITS.budgetMs <= AUTO_HOOK_BUDGET_MS, spent: (ms: number) => { autoHookMs += ms; } };
+  // Fires whose hooks were busy: put back below, so the next tick finds them due again.
+  const busyFires: DueFlow[] = [];
   for (const d of due) {
     try {
       const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule", startsThroughGate: true });
@@ -1026,6 +1075,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         enqueueFlowRun(d.tenant, d.workspace, d.flow.steps, d.flow.name, undefined, [], null, {
           ...(spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {}),
           ...(id && gate.request ? { id, request: gate.request } : {}),
+          // FOL-796: a new run, so its run.before hooks are asked (door schedule).
+          start: { door: "schedule", target: { kind: "flow", name: d.flow.name }, targetHooks: flowStartHooks(d.flow), task: "" },
+          startBudget: autoBudget,
         });
       try {
         // A throttled flow: its window starts with its run (FOL-729).
@@ -1033,7 +1085,18 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         else await make();
       } catch (err) {
         if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
-        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
+        const window = gate.admit && gate.window ? { window: gate.window } : {};
+        // Busy hooks: the fire is put back (below) and asked again next tick,
+        // for START_BUSY_RETRY_MS from its own instant; then written down.
+        if (startHooksBusy(err) && d.key && d.fire) {
+          if (now.getTime() - Date.parse(d.fire) < START_BUSY_RETRY_MS) {
+            await rollbackTrigger(d.tenant, d.workspace, d.flow, { ...window, record: false });
+            busyFires.push(d);
+            opsLog("info", "scheduler.start_hooks_busy", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule" });
+          } else await busyGivenUp(d.tenant, d.workspace, d.flow, "schedule", gate.admit ? gate.window : undefined);
+          continue;
+        }
+        await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...window });
         throw err;
       }
       opsLog("info", "scheduler.queued", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule", secs: spread ? Math.round(spread / 1000) : 0 });
@@ -1041,12 +1104,22 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       opsError("scheduler.queue_failed", err, { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name });
     }
   }
+  // FOL-796: busy fires put back as they were, and written now, so the next
+  // tick finds them due again (a `once:` fire is unmarked).
+  if (busyFires.length) {
+    const consumed = structuredClone(state);
+    for (const d of busyFires) {
+      if (d.prev === undefined) delete state.lastFired[d.key!];
+      else state.lastFired[d.key!] = d.prev;
+    }
+    await saveScheduleState(consumed, state);
+  }
   // trigger: watch — network reads, so after the cron pass is queued: a
   // slow URL must not delay a schedule. (They used to be read first, and a
   // tick of unreachable sites held the 8:00 desks back.)
   let changed: Awaited<ReturnType<typeof checkWatches>> = [];
   try {
-    changed = await checkWatches(now, state, tenants, fetchText, catalogueSource);
+    changed = await checkWatches(now, state, tenants, watchReadForTests ?? fetchText, catalogueSource);
   } catch (err) {
     opsError("scheduler.watch_check_failed", err);
   }
@@ -1069,14 +1142,38 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         continue;
       }
       const make = (id?: string) =>
-        enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"], null, id && gate.request ? { id, request: gate.request } : {});
+        enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"], null, {
+          ...(id && gate.request ? { id, request: gate.request } : {}),
+          // FOL-796: a new run, so its run.before hooks are asked (door watch).
+          start: { door: "watch", target: { kind: "flow", name: w.flow.name }, targetHooks: flowStartHooks(w.flow), task: body },
+          startBudget: autoBudget,
+        });
       try {
         // A throttled flow: its window starts with its run (FOL-729).
         if (gate.request) await startDelivery(w.tenant, w.workspace, w.flow, gate.request, (id) => make(id));
         else await make();
+        if (w.key) watchBusySince.delete(w.key);
       } catch (err) {
         if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
-        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...(gate.admit && gate.window ? { window: gate.window } : {}) });
+        const window = gate.admit && gate.window ? { window: gate.window } : {};
+        // Busy hooks: the page's last reading is put back (below), so the
+        // next tick reads it again and, still changed, asks again — for
+        // START_BUSY_RETRY_MS from the first busy answer; then written down.
+        if (startHooksBusy(err) && w.key) {
+          const since = watchBusySince.get(w.key) ?? now.getTime();
+          if (now.getTime() - since < START_BUSY_RETRY_MS && w.prev && state.watches?.[w.key]) {
+            watchBusySince.set(w.key, since);
+            await rollbackTrigger(w.tenant, w.workspace, w.flow, { ...window, record: false });
+            restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
+            opsLog("info", "scheduler.start_hooks_busy", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
+          } else {
+            watchBusySince.delete(w.key);
+            await busyGivenUp(w.tenant, w.workspace, w.flow, "watch", gate.admit ? gate.window : undefined);
+          }
+          continue;
+        }
+        if (w.key) watchBusySince.delete(w.key);
+        await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...window });
         throw err;
       }
       // Never the watched URL: its query can be a credential.
@@ -1167,7 +1264,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // S3 r2). Nobody is waiting on the line: a refusal is final for the
         // burst (403), busy is tried again next tick (503). One tick spends at
         // most BURST_HOOK_BUDGET_MS in them; past it, the rest wait a tick.
-        const door = burst.tag === "webhook_payload" ? "webhook" : burst.tag === "email" ? "email" : burst.tag === "socket_message" ? "stream" : null;
+        // FOL-796: a watch's, a chained flow's and a storage flow's burst too,
+        // asked once when it fires with its final task and how many it collapsed.
+        const door = ({ webhook_payload: "webhook", email: "email", socket_message: "stream", watched_content: "watch", previous_run: "flow", storage_event: "storage" } as const)[burst.tag as "webhook_payload"] ?? null;
           // Admission may have waited: the revision read above must still be
           // the deployed one, or this burst waits a tick and fires from the new.
           // Asked again after the hooks: a deploy while one ran is caught too.
@@ -1228,8 +1327,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
               }
             }
           : fromDisk
-            ? // A chained or storage burst: no run.before hooks; its selectors compared.
-              sameRevision
+            ? sameRevision
             : undefined;
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
