@@ -595,7 +595,7 @@ test("slim browsing: outward steps, in-step engines, other browser needs and a f
     assert.equal(outward.variant, "full");
     assert.match(outward.why!, /can act outward/);
     for (const [env, re] of [
-      [{ FOLDRUN_BROWSER_ENGINE: "lightpanda" }, /lightpanda runs in the step/],
+      [{ FOLDRUN_BROWSER_ENGINE: "lightpanda" }, /lightpanda runs in the agent's sandbox/],
       [{ FOLDRUN_BROWSER_ENGINE: "obscura" }, /obscura/],
       [{ FOLDRUN_BROWSER_LIVE: "1" }, /live/],
       [{ FOLDRUN_BROWSER_EXTENSIONS: "my-ext" }, /extensions/],

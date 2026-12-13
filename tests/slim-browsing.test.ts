@@ -347,7 +347,7 @@ test("pod dies mid-step after a write: the decision is to fail, naming it", asyn
   assert.equal(out.status, "failed");
   const d = podLossDecision(out.browserPod!);
   assert.equal(d.rerun, false);
-  assert.match(!d.rerun ? d.message : "", /^browser pod died after the step had written state\/leads\.csv \(Write\)/);
+  assert.match(!d.rerun ? d.message : "", /^browser pod died after the agent had written state\/leads\.csv \(Write\)/);
 });
 
 test("pod blips and comes back: the step carries on, the reconnect on its record", async () => {
@@ -425,7 +425,7 @@ for (const [who, before, expectRerun] of [
       assert.ok(lines.some((l) => /^browser pod: reconnected \(try 1 of 3, at \d\d:\d\d:\d\dZ\)/.test(l)), lines.join("\n"));
       const d = podLossDecision(out.browserPod!);
       assert.equal(d.rerun, expectRerun);
-      if (!d.rerun) assert.match(d.message, /^browser pod died after the step had written a shell command/);
+      if (!d.rerun) assert.match(d.message, /^browser pod died after the agent had written a shell command/);
     } finally {
       server.close();
     }

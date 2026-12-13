@@ -328,7 +328,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as start hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as run.before hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -891,7 +891,7 @@ export interface DueBurst {
  */
 /** What a delivery to `flow` through the door named by `tag` is checked
  *  against now (In/Out S3): the webhook door's full fingerprint, delivery
- *  hooks and start/delivery split included; the email and stream doors'
+ *  hooks and run.before/webhook.before split included; the email and stream doors'
  *  own settings. Compared at fire with what a burst's delivery passed. */
 export async function doorRevisionNow(tenant: string, workspace: string, flow: FlowInfo, tag: string): Promise<{ revision: string } | { unreadable: string }> {
   if (tag === "webhook_payload") return webhookDeliveryRevisionNow(tenant, workspace, workspaceDir(tenant, workspace), libraryDir(tenant), flow);

@@ -467,7 +467,7 @@ export async function deliverSocketMessage(
     // read and the run written under one lock, so no other start races it;
     // and the holder's ownership is asked under that lock, just before the
     // run is written, so a holder that let go while it waited starts nothing.
-    // In/Out S3: the start hooks, under admission's lock once this is a new
+    // In/Out S3: the run.before hooks, under admission's lock once this is a new
     // run (a keyed copy already made is answered by startDelivery first).
     // A refusal is final for the message (403); busy (503) is tried again
     // where the stream can replay it.
@@ -487,7 +487,7 @@ export async function deliverSocketMessage(
       if ("pending" in r) return msg.sse ? "lost" : "dropped";
       if (!("made" in r)) return "dropped";
     } else {
-      // An unkeyed message whose start hooks were busy: nothing was made, and
+      // An unkeyed message whose run.before hooks were busy: nothing was made, and
       // a reconnect could replay earlier unkeyed messages (Codex S3 r4), so it
       // is tried again here, with backoff, while this holder keeps the
       // connection — then dropped like any other start that could not go.
@@ -498,7 +498,7 @@ export async function deliverSocketMessage(
         } catch (err) {
           const busy = (err as { code?: unknown } | null)?.code === "start_hooks_busy";
           // Let go mid-retry: the next holder replays it, so it is "lost", never dropped (Codex S3 r5).
-          if (busy && !stillHeld()) throw new AdmissionRefused(`${flow.name}: the stream's holder let go while its start hooks were busy — nothing started`, 409, "fenced");
+          if (busy && !stillHeld()) throw new AdmissionRefused(`${flow.name}: the stream's holder let go while its run.before hooks were busy — nothing started`, 409, "fenced");
           if (!busy || attempt >= BUSY_RETRIES) throw err;
           await new Promise((r) => setTimeout(r, Math.min(BUSY_BACKOFF_MS * 2 ** attempt, 4_000)));
         }
@@ -525,7 +525,7 @@ export async function deliverSocketMessage(
   return "started";
 }
 
-/** In/Out S3: how often, and from how long a wait, an unkeyed message whose start hooks were busy is tried again. */
+/** In/Out S3: how often, and from how long a wait, an unkeyed message whose run.before hooks were busy is tried again. */
 const BUSY_RETRIES = 4;
 const BUSY_BACKOFF_MS = Number(process.env.FOLDRUN_SOCKET_BUSY_BACKOFF_MS) || 500;
 

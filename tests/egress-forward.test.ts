@@ -174,7 +174,7 @@ test("a listed site is a tunnel; an unlisted one is refused when enforced, named
 
       const refused = await connect(port, `127.0.0.1:${echoPort}`, token);
       assert.equal(refused.status, 403);
-      assert.match(refused.body, /127\.0\.0\.1 is not a site this step may reach \(network: trusted\)/);
+      assert.match(refused.body, /127\.0\.0\.1 is not a site this agent may reach \(network: trusted\)/);
 
       const noLease = await connect(port, `localhost:${echoPort}`, "nosuchleasenosuchlease");
       assert.equal(noLease.status, 407);

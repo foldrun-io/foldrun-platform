@@ -119,8 +119,8 @@ export interface Pending {
   /** The task text of the LAST event in the burst. */
   body: string;
   tag: string;
-  /** In/Out S3: which of the flow's own hooks the door took as start hooks
-   *  (not delivery hooks) for that last event — asked again at fire, and the
+  /** In/Out S3: which of the flow's own hooks the door took as run.before hooks
+   *  (not webhook.before hooks) for that last event — asked again at fire, and the
    *  burst waits if they resolve differently then (a deploy in between). */
   startHooks?: string[] | null;
   /** deliveryRevision() of the newest event's door checks: at fire, a flow
