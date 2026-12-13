@@ -328,7 +328,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as run.before hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; } = {},
+  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as run.before hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** FOL-796: the same occurrence asked again after busy run.before hooks: its admission was written down the first time. */ again?: boolean; } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -548,7 +548,7 @@ export async function admitTrigger(
   // its own retry and drop it (FOL-686, Codex r8).
   const opens = !request && !claimed;
   if (opens || dirty) await patchCursor(tenant, workspace, flow.name, { ...(opens ? { lastRunAt: now } : {}), ...(dirty ? { quarantinedAt: null } : {}) });
-  note("started", "");
+  if (!opts.again) note("started", "");
   if (request) return { admit: true, request };
   // The window this admission started, for its own rollback alone (Codex r1).
   const window: TriggerWindow = claimed ?? { wrote: now, prev: cursor.lastRunAt ?? null };

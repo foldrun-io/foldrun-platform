@@ -951,9 +951,10 @@ export function setWatchReadForTests(read: ((url: string) => Promise<string | nu
  *  ON_TIME_MS, so a `catchup: none` flow's retry is never called missed. */
 export const START_BUSY_RETRY_MS = 5 * 60_000;
 
-/** When each watch's start was first found busy (FOL-796): its retries are
- *  bounded by START_BUSY_RETRY_MS from then. */
-const watchBusySince = new Map<string, number>();
+/** When each schedule's or watch's start was first found busy (FOL-796),
+ *  by its state key: a watch's retries are bounded by START_BUSY_RETRY_MS
+ *  from then, and a start asked again is not written down as admitted twice. */
+const startBusySince = new Map<string, number>();
 
 /** An occurrence given up on after START_BUSY_RETRY_MS of busy hooks: in its
  *  trigger history (as rollbackTrigger writes a refused start) and the
@@ -1061,8 +1062,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   const busyFires: DueFlow[] = [];
   for (const d of due) {
     try {
-      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule", startsThroughGate: true });
+      const gate = await admitTrigger(d.tenant, d.workspace, d.flow, { tag: "schedule", startsThroughGate: true, ...(d.key && startBusySince.has(d.key) ? { again: true } : {}) });
       if (!gate.admit) {
+        if (d.key) startBusySince.delete(d.key);
         opsLog("info", "scheduler.due_not_started", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, reason: gate.reason });
         continue;
       }
@@ -1083,19 +1085,28 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // A throttled flow: its window starts with its run (FOL-729).
         if (gate.request) await startDelivery(d.tenant, d.workspace, d.flow, gate.request, (id) => make(id));
         else await make();
+        if (d.key) startBusySince.delete(d.key);
       } catch (err) {
-        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
+        if (err instanceof TriggerRefused) {
+          if (d.key) startBusySince.delete(d.key);
+          continue; // throttled at the start: written down, nothing made
+        }
         const window = gate.admit && gate.window ? { window: gate.window } : {};
         // Busy hooks: the fire is put back (below) and asked again next tick,
         // for START_BUSY_RETRY_MS from its own instant; then written down.
         if (startHooksBusy(err) && d.key && d.fire) {
           if (now.getTime() - Date.parse(d.fire) < START_BUSY_RETRY_MS) {
+            if (!startBusySince.has(d.key)) startBusySince.set(d.key, now.getTime());
             await rollbackTrigger(d.tenant, d.workspace, d.flow, { ...window, record: false });
             busyFires.push(d);
             opsLog("info", "scheduler.start_hooks_busy", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule" });
-          } else await busyGivenUp(d.tenant, d.workspace, d.flow, "schedule", gate.admit ? gate.window : undefined);
+          } else {
+            startBusySince.delete(d.key);
+            await busyGivenUp(d.tenant, d.workspace, d.flow, "schedule", gate.admit ? gate.window : undefined);
+          }
           continue;
         }
+        if (d.key) startBusySince.delete(d.key);
         await rollbackTrigger(d.tenant, d.workspace, d.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...window });
         throw err;
       }
@@ -1136,8 +1147,9 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // what turns it back into one run.
       // Held, it carries the address it was fetched from: a flow since moved
       // to another one does not run on this content (Codex).
-      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true, ...(w.flow.debounce ? { deliveryRevision: selectorRevision(w.flow), arrivedAt: arrivalNow() } : {}) });
+      const gate = await admitTrigger(w.tenant, w.workspace, w.flow, { body, tag: "watched_content", startsThroughGate: true, ...(w.flow.debounce ? { deliveryRevision: selectorRevision(w.flow), arrivedAt: arrivalNow() } : {}), ...(w.key && startBusySince.has(w.key) ? { again: true } : {}) });
       if (!gate.admit) {
+        if (w.key) startBusySince.delete(w.key);
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, reason: gate.reason });
         continue;
       }
@@ -1152,27 +1164,30 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // A throttled flow: its window starts with its run (FOL-729).
         if (gate.request) await startDelivery(w.tenant, w.workspace, w.flow, gate.request, (id) => make(id));
         else await make();
-        if (w.key) watchBusySince.delete(w.key);
+        if (w.key) startBusySince.delete(w.key);
       } catch (err) {
-        if (err instanceof TriggerRefused) continue; // throttled at the start: written down, nothing made
+        if (err instanceof TriggerRefused) {
+          if (w.key) startBusySince.delete(w.key);
+          continue; // throttled at the start: written down, nothing made
+        }
         const window = gate.admit && gate.window ? { window: gate.window } : {};
         // Busy hooks: the page's last reading is put back (below), so the
         // next tick reads it again and, still changed, asks again — for
         // START_BUSY_RETRY_MS from the first busy answer; then written down.
         if (startHooksBusy(err) && w.key) {
-          const since = watchBusySince.get(w.key) ?? now.getTime();
+          const since = startBusySince.get(w.key) ?? now.getTime();
           if (now.getTime() - since < START_BUSY_RETRY_MS && w.prev && state.watches?.[w.key]) {
-            watchBusySince.set(w.key, since);
+            startBusySince.set(w.key, since);
             await rollbackTrigger(w.tenant, w.workspace, w.flow, { ...window, record: false });
             restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
             opsLog("info", "scheduler.start_hooks_busy", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
           } else {
-            watchBusySince.delete(w.key);
+            startBusySince.delete(w.key);
             await busyGivenUp(w.tenant, w.workspace, w.flow, "watch", gate.admit ? gate.window : undefined);
           }
           continue;
         }
-        if (w.key) watchBusySince.delete(w.key);
+        if (w.key) startBusySince.delete(w.key);
         await rollbackTrigger(w.tenant, w.workspace, w.flow, { reason: err instanceof Error ? err.message : String(err), code: refusalCode(err), ...window });
         throw err;
       }

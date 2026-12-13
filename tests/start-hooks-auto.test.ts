@@ -118,9 +118,11 @@ test("busy hooks: the fire is put back, nothing written as failed, the tick's ot
     assert.equal(runsOf("plain").length, 1, "a flow with no hooks is not held up");
     assert.equal(p.state().lastFired["acme/desk/daily"], seen, "the fire is put back as it was");
     assert.deepEqual(said("daily").filter((e) => e.outcome === "failed"), [], "busy is not a failure");
+    await tick(at("09:00:25")); // still busy: asked again, not written down again
     setAutoHookBudgetForTests(null);
     await tick(at("09:00:40"));
     assert.equal(runsOf("daily").length, 1, "the same fire, asked again, runs");
+    assert.equal(said("daily").filter((e) => e.outcome === "started").length, 1, "one fire, one admission in its history");
     assert.equal(runsOf("plain").length, 1, "and nothing ran twice");
   } finally {
     p.done();

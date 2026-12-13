@@ -186,6 +186,8 @@ export function installPlatform(): void {
     // surfaces ask. Decided by configuration, never by which build this is.
     edition,
     enqueueFlowRun,
+    // FOL-796: its enqueueFlowRun asks an automatic start's run.before hooks inside admission.
+    asksStartHooks: true,
     enqueueResume,
     // `budget:` against the whole bill. runMeter counts only steps that
     // finished, which is exactly the granularity the cap is checked at —
