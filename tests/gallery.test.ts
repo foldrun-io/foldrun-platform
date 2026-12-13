@@ -146,11 +146,11 @@ test("the starter's own examples cannot be mistaken for the program", () => {
   assert.equal(fence, null, `a fenced block in the starter parsed as code: ${fence?.ext}`);
 });
 
-test("an API or MCP tool is still one flat file", () => {
+test("an API or MCP tool is one file in its own folder (a tool is always a folder)", () => {
   for (const [transport, kind] of [["http", "http"], ["mcp", "mcp"]] as const) {
     const files = toolStarter("my-thing", transport);
     assert.equal(files.length, 1, `${transport} is one file`);
-    assert.equal(files[0].file, "tools/my-thing.md");
+    assert.equal(files[0].file, "tools/my-thing/tool.md");
     const def = parseToolDef(matter(files[0].content).data as Record<string, unknown>, "my-thing");
     assert.equal(def!.kind, kind);
   }
