@@ -115,6 +115,7 @@ import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./e
 import { browseServiceSwitch, browseTarget, parseBrowsePath } from "./browse-door.ts";
 import { enforceVendorRequest, vendorForHost, type MintedCredential } from "./vendor-session-policy.ts";
 import { readRun } from "../../foldrun-core/src/store.ts";
+import { runPlatformHooks, type LeaseHooks, type PlatformHookResult } from "../../foldrun-core/src/platform-hooks.ts";
 import { cloudJobParent } from "../../foldrun-core/src/conversation.ts";
 import { sendSessionMessage, SessionMessagesUnavailable, TooManyWaiting } from "./session-messages.ts";
 import { NoGrant, sendFromTurn, sessionTurnOf, takeForTurn } from "./session-turns.ts";
@@ -260,8 +261,13 @@ const peerFields = (l: { agent?: string; peers?: PeerInfo[] }) =>
  *  request; it carries the structured fact beside the text. */
 type CallLine =
   | { kind: "call"; key: string; ms: number; secrets: string[] }
-  | { kind: "line"; text: string }
+  /** `hook`: what a secret.before / network.before hook did, for the run
+   *  page. A line, not a kind of its own, so a worker from before it drains
+   *  the text and nothing else (an unknown kind would read as a call). */
+  | { kind: "line"; text: string; hook?: HookLineRecord }
   | { kind: "effect"; text: string; effect: TestEffect };
+
+type HookLineRecord = { hook: string; event: string; did: string; reason?: string; ms: number };
 
 /** How long a lease outlives its last heartbeat — a worker that restarted
  *  mid-step and never released, say. Not a ceiling on a step: the driver
@@ -1127,6 +1133,9 @@ export function leaseOpensAt(lease: { grant: EgressGrant; v2?: boolean; test?: b
   // FOL-695: a held run's step — every door, as any step's lease, but only
   // with its list; the purpose is there so an older proxy opens nothing.
   if (g.purpose === "run-hosts") return Array.isArray(g.runAllow);
+  // A step whose secret.before / network.before hooks this proxy asks
+  // (leaseHooks); with a run's hosts beside them, held to those too.
+  if (g.purpose === "guarded") return (g.runAllow === undefined || Array.isArray(g.runAllow)) && leaseHooksOk(g.hooks);
   if (g.purpose !== "browse-job") return false;
   if (door !== "forward") return false;
   if (typeof g.expiresAt !== "number" || !Number.isFinite(g.expiresAt) || !(now < g.expiresAt)) return false;
@@ -1171,7 +1180,7 @@ export function formatDrain(entries: CallLine[]): EgressLogLine[] {
   const lines: EgressLogLine[] = [];
   const calls = new Map<string, { count: number; ms: number; secrets: Set<string> }>();
   for (const e of entries) {
-    if (e.kind === "line") lines.push(e.text);
+    if (e.kind === "line") lines.push(e.hook ? { text: e.text, hook: e.hook } : e.text);
     else if (e.kind === "effect") lines.push({ text: e.text, effect: e.effect });
     else {
       const c = calls.get(e.key) ?? { count: 0, ms: 0, secrets: new Set<string>() };
@@ -1469,6 +1478,7 @@ export const egressHooks: EgressHooks = {
       release: async () => {
         releasedHere = true;
         reported.delete(token);
+        forgetHookAnswers(token);
         // Tunnels this process holds under the lease close now, so their last
         // checkpoints are sent before the runner reads the receipt. A proxy
         // replica elsewhere closes its own at its next sweep: settlement
@@ -2672,11 +2682,17 @@ async function handleOperator(
     if (!q || !ownStep(q)) return deny(404, "operator: no such question on this run");
     // An approval comes back as its decision, never as text (FOL-167).
     if (q.kind === "approval") {
-      if (q.decision) return send({ decision: q.decision, by: q.by ?? null, answeredAt: q.answeredAt, ...(q.reason ? { reason: q.reason } : {}) });
+      if (q.decision) {
+        await layQuestionHookLines(lease, q);
+        return send({ decision: q.decision, by: q.by ?? null, answeredAt: q.answeredAt, ...(q.reason ? { reason: q.reason } : {}) });
+      }
       // Closed, or settled by text from an older web copy mid-deploy: no
       // decision will come, and text never approves.
       if (q.closed || q.answer !== undefined) return send({ closed: true });
-    } else if (q.answer !== undefined) return send({ answer: q.answer, by: q.by ?? null, answeredAt: q.answeredAt });
+    } else if (q.answer !== undefined) {
+      await layQuestionHookLines(lease, q);
+      return send({ answer: q.answer, by: q.by ?? null, answeredAt: q.answeredAt });
+    }
     // A closed plain question keeps the long poll: ask_person's poll reads
     // {closed} as "nothing yet" and would ask again at once (Codex).
     if (Date.now() >= until || req.destroyed) return send({ pending: true });
@@ -3391,6 +3407,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const verdict = await siteVerdict(lease, host, forwardPort(parsed.target));
     if (!verdict.ok) return deny(403, verdict.message);
+  } else {
+    // A secret's own site is still a site the agent reaches: network.before.
+    const verdict = await networkHookVerdict(lease, host, forwardPort(parsed.target));
+    if (!verdict.ok) return deny(403, verdict.message);
   }
   // FOL-145: a held vendor browser's calls to its vendor — the session
   // rules first (vendor-session-policy.ts): the call that starts a browser
@@ -3978,6 +3998,10 @@ async function forwardExchange(
     await store().append(lease.key, { kind: "line", text: `egress: ${method} ${host} refused — ${heldLate}` });
     return deny(403, `egress: ${heldLate}`);
   }
+  // secret.before: every credential this request carries is chosen; the
+  // project's own code may refuse it (once per secret, site and method).
+  const secretHooks = await secretHookVerdict(lease, [...used, ...(bound.certName ? [bound.certName] : [])], host, method, target);
+  if (!secretHooks.ok) return deny(403, secretHooks.message);
   if (supplyCall) {
     // FOL-168: the run's end customer — on the lease, which the worker
     // wrote from the run record. A blocked one's run stops at its next model
@@ -4443,6 +4467,8 @@ async function upgradeExchange(
     await store().append(lease.key, { kind: "line", text: `egress: WebSocket ${host} refused — ${wsHeld}` }).catch(() => {});
     return answerSocket(socket, 403, `egress: ${wsHeld}`);
   }
+  const wsSecretHooks = await secretHookVerdict(lease, [...used, ...(bound.certName ? [bound.certName] : [])], host, "GET", target);
+  if (!wsSecretHooks.ok) return answerSocket(socket, 403, wsSecretHooks.message);
 
   // What the upgrade moves upstream, for the step's traffic receipt: each
   // attempt's own connection (upgradePublic pools nothing), its handshake,
@@ -4772,7 +4798,7 @@ export async function siteVerdict(lease: Lease, host: string, port?: number): Pr
     await store().append(lease.key, { kind: "line", text: message });
     return { ok: false, message };
   }
-  if (grantedHost(lease.grant, host) || networkAllows(policy, host)) return { ok: true };
+  if (grantedHost(lease.grant, host) || networkAllows(policy, host)) return networkHookVerdict(lease, host, port);
   const message = refusalText(policy, host);
   // FOL-695 (Codex r1): a run held to its hosts is the intersection with the
   // step's network:, so that list refuses too — never report-only for it.
@@ -4785,6 +4811,131 @@ export async function siteVerdict(lease: Lease, host: string, port?: number): Pr
     seen.add(host);
     reported.set(lease.token, seen);
     await store().append(lease.key, { kind: "line", text: `network: ${host} would be refused (network: ${policy.level}) — allowed, because nothing here asks to refuse yet. Add it to the agent's network: list to keep it reachable; network_enforce: true in AGENTS.md refuses it.` });
+  }
+  return networkHookVerdict(lease, host, port);
+}
+
+// ---- secret.before / network.before (platform-hooks.ts)
+//
+// The project's own code, carried on the lease by the runner (grant.hooks)
+// and asked here in core's engine (QuickJS in a worker thread: no
+// filesystem, network, process or secrets; 1 to 3 s). Asked ONCE per lease
+// (one agent's attempt) per question, never per request, so a step making a
+// thousand calls to one API pays for one hook run (~10 ms) and the engine's
+// per-account cap is not a queue every request waits in:
+//
+//   network.before   once per site (host) this lease first reaches, on any
+//                    door that checks a site (the forward door, CONNECT, an
+//                    intercepted request). The platform's own model supply
+//                    host is not asked: it is not the agent's site.
+//   secret.before    once per (secret, site, method): handed the secret's
+//                    name, the site, the method and the first such request's
+//                    path (no query) — never the value. Its answer holds for
+//                    every later request with that secret, site and method
+//                    on this lease. foldrun's own model keys are not asked.
+//
+// A refusal or a hook that fails (fail closed, as every gate) refuses the
+// request with the hook's words, and the answer is kept: the same question
+// on the same lease is refused again without asking. Each answer is a line
+// on the agent's trail with its hook record. Answers live in this replica's
+// memory: another replica asks once more for itself.
+
+/** A lease's hooks as the runner wrote them: code and a context, or a problem. */
+function leaseHooksOk(h: unknown): h is LeaseHooks {
+  if (!h || typeof h !== "object") return false;
+  const x = h as Record<string, unknown>;
+  const list = (l: unknown) => l === undefined || (Array.isArray(l) && l.every((d) => d && typeof d === "object" && typeof (d as Record<string, unknown>).name === "string" && typeof (d as Record<string, unknown>).code === "string" && typeof (d as Record<string, unknown>).timeoutSec === "number"));
+  return !!x.context && typeof x.context === "object" && list(x.secret) && list(x.network) && (x.broken === undefined || typeof x.broken === "string");
+}
+
+/** Answers kept per lease token: question → the verdict (a promise, so two
+ *  requests that race on the same first question ask once). */
+const hookAnswers = new Map<string, Map<string, Promise<{ ok: true } | { ok: false; message: string }>>>();
+/** The most questions one lease keeps answers for; past it the oldest go (and would be asked again). */
+const HOOK_ANSWERS_PER_LEASE = 512;
+
+function forgetHookAnswers(token: string): void {
+  hookAnswers.delete(token);
+}
+
+async function askLeaseHooks(
+  lease: Lease,
+  on: "secret.before" | "network.before",
+  question: string,
+  input: Record<string, unknown>,
+  what: string,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const hooks = lease.grant.hooks;
+  const defs = on === "secret.before" ? hooks?.secret : hooks?.network;
+  if (!hooks || (!defs?.length && !hooks.broken)) return { ok: true };
+  let mine = hookAnswers.get(lease.token);
+  if (!mine) hookAnswers.set(lease.token, (mine = new Map()));
+  const had = mine.get(question);
+  if (had) return had;
+  if (mine.size >= HOOK_ANSWERS_PER_LEASE) mine.delete(mine.keys().next().value!);
+  const asked = (async (): Promise<{ ok: true } | { ok: false; message: string }> => {
+    if (hooks.broken) {
+      const message = `egress: ${what} refused — the ${on} hooks could not be read (${hooks.broken})`;
+      await store().append(lease.key, { kind: "line", text: message }).catch(() => {});
+      return { ok: false, message };
+    }
+    const v = await runPlatformHooks(defs!, on, { ...hooks.context, ...input }, { key: lease.tenant, failClosed: true });
+    for (const r of v.results) {
+      const line = hookLine(r, on, what);
+      if (line) await store().append(lease.key, line).catch(() => {});
+    }
+    if (v.allow) return { ok: true };
+    const message = v.refuse?.failed
+      ? `egress: ${what} refused — the ${on} hook ${v.refuse.hook} failed (${v.refuse.reason}), so it was not let through`
+      : `egress: ${what} refused by hook ${v.refuse?.hook}: ${v.refuse?.reason ?? ""}`;
+    return { ok: false, message };
+  })();
+  mine.set(question, asked);
+  return asked;
+}
+
+/** The approval hooks' lines a person's answer or decision carried
+ *  (operator-store.ts hookLines): onto the asking agent's trail, as the
+ *  answer is handed over. Each a line with a hook record the runner checks. */
+async function layQuestionHookLines(lease: Lease, q: { hookLines?: { text: string; hook: HookLineRecord }[] }): Promise<void> {
+  for (const l of q.hookLines ?? []) {
+    if (typeof l?.text !== "string" || !l.hook || typeof l.hook !== "object") continue;
+    await store().append(lease.key, { kind: "line", text: l.text, hook: l.hook }).catch(() => {});
+  }
+}
+
+function hookLine(r: PlatformHookResult, on: string, what: string): CallLine | null {
+  const rec = (did: string): HookLineRecord => ({ hook: r.hook, event: on, did, ...(r.text ? { reason: r.text.slice(0, 500) } : {}), ms: r.ms });
+  if (r.did === "note") return { kind: "line", text: `hook ${r.hook} (${on}) on ${what}: ${r.text}`, hook: rec("note") };
+  if (r.did === "refuse") return { kind: "line", text: `hook ${r.hook} refused ${what}: ${r.text}`, hook: rec("deny") };
+  if (r.did === "error") return { kind: "line", text: `hook ${r.hook} failed on ${on} (${what}): ${r.text} — refused`, hook: rec("error") };
+  return null;
+}
+
+/** network.before, once per site per lease, after the step's own rules let it through. */
+export async function networkHookVerdict(lease: Lease, host: string, port?: number): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (!lease.grant.hooks) return { ok: true };
+  // The platform's own model supply is not the agent's site.
+  if (supplyHost(lease.grant, host)) return { ok: true };
+  const site = normalHost(host);
+  return askLeaseHooks(lease, "network.before", `net ${site}`, { host: site, port: port ?? null }, site);
+}
+
+/** secret.before, once per (secret, site, method) per lease, for the
+ *  customer's own secrets this request fills (never foldrun's model keys). */
+export async function secretHookVerdict(lease: Lease, names: string[], host: string, method: string, target: string): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (!lease.grant.hooks) return { ok: true };
+  const site = normalHost(host);
+  let pathOnly = "";
+  try {
+    pathOnly = new URL(target).pathname;
+  } catch {
+    pathOnly = "";
+  }
+  for (const name of [...new Set(names)].sort()) {
+    if (lease.grant.secrets[name]?.supply) continue;
+    const v = await askLeaseHooks(lease, "secret.before", `secret ${name} ${site} ${method.toUpperCase()}`, { secret: name, host: site, method: method.toUpperCase(), path: pathOnly.slice(0, 2_000) }, `${name} for ${method.toUpperCase()} ${site}`);
+    if (!v.ok) return v;
   }
   return { ok: true };
 }

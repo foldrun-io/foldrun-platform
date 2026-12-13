@@ -48,7 +48,21 @@ export interface OpenQuestion {
   decision?: "approve" | "reject";
   /** A rejection's reason, handed back to the model. */
   reason?: string;
+  /** What the approval.before / approval.after hooks said about the answer
+   *  or decision (core platform-hooks.ts): laid on the asking agent's trail
+   *  by the proxy when it hands the answer over — the run's record belongs
+   *  to the runner driving it, so the web side never writes there. */
+  hookLines?: QuestionHookLine[];
 }
+
+export interface QuestionHookLine {
+  text: string;
+  hook: { hook: string; event: string; did: string; reason?: string; ms: number };
+}
+
+/** At most this many hook lines ride one question. */
+const HOOK_LINES_MAX = 20;
+const cutLines = (l: QuestionHookLine[] | undefined) => (l?.length ? { hookLines: l.slice(0, HOOK_LINES_MAX).map((x) => ({ text: x.text.slice(0, 600), hook: x.hook })) } : {});
 
 /** The most questions (and approvals) one step may post, its retries
  *  included: well past what an agent asks (ask_person stops at 3 a try, a
@@ -210,6 +224,7 @@ export async function answerQuestion(
   id: string,
   answer: string,
   by: string | null,
+  hookLines?: QuestionHookLine[],
 ): Promise<{ question: OpenQuestion; already: boolean; closed?: boolean; approval?: boolean } | null> {
   const q = await getQuestion(tenant, runId, id);
   if (!q) return null;
@@ -218,7 +233,7 @@ export async function answerQuestion(
   if (q.kind === "approval") return { question: q, already: false, approval: true };
   if (q.answer !== undefined) return { question: q, already: true };
   if (q.closed) return { question: q, already: false, closed: true };
-  const done: OpenQuestion = { ...q, answer: answer.slice(0, ANSWER_MAX), answeredAt: new Date().toISOString(), by };
+  const done: OpenQuestion = { ...q, answer: answer.slice(0, ANSWER_MAX), answeredAt: new Date().toISOString(), by, ...cutLines(hookLines) };
   const r = await cacheClient();
   if (r) {
     // First answer wins, atomically: one script reads, checks, writes. The
@@ -266,7 +281,7 @@ export async function decideApprovalQuestion(
   tenant: string,
   runId: string,
   id: string,
-  d: { decision: "approve" | "reject"; by: string; reason?: string },
+  d: { decision: "approve" | "reject"; by: string; reason?: string; hookLines?: QuestionHookLine[] },
 ): Promise<
   | { ok: true; question: OpenQuestion }
   | { ok: false; why: "gone" | "not-approval" | "already" | "closed" | "expired"; question?: OpenQuestion }
@@ -287,6 +302,7 @@ export async function decideApprovalQuestion(
     answeredAt: new Date().toISOString(),
     by: d.by,
     ...(d.decision === "reject" && d.reason ? { reason: d.reason.slice(0, ANSWER_MAX) } : {}),
+    ...cutLines(d.hookLines),
   };
   const r = await cacheClient();
   if (r) {
