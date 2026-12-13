@@ -129,6 +129,34 @@ test("busy hooks: the fire is put back, nothing written as failed, the tick's ot
   }
 });
 
+test("a schedule asks the hooks as deployed now, not the catalogue's copy: a hook added since the catalogue was read is asked", async () => {
+  const p = project({ daily: daily("daily", false) }, `export default () => ({ refuse: "added by the last deploy" })`);
+  try {
+    await tick(at("08:00:05")); // the catalogue holds the flow with no hooks
+    // A deploy the catalogue has not heard of (no workspaceChanged): the flow now names gate.
+    fs.writeFileSync(path.join(p.root, "acme/workspaces/desk/flows/daily.md"), daily("daily"));
+    await tick(at("09:00:10"));
+    assert.equal(runsOf("daily").length, 0);
+    assert.match(JSON.stringify(said("daily")), /added by the last deploy/);
+  } finally {
+    p.done();
+  }
+});
+
+test("an every-minute schedule busy for minutes: the retry clock runs from the first busy answer, so it is given up on, not renewed by each new minute", async () => {
+  const every = `---\nname: often\ntrigger: schedule\nschedule: "* * * * *"\nhooks: [gate]\n---\n1. [[a]] — go\n`;
+  const p = project({ often: every }, `export default () => ({ allow: true })`);
+  try {
+    await tick(at("08:59:05"));
+    setAutoHookBudgetForTests(0);
+    for (let m = 0; m <= 6; m++) await tick(new Date(at("09:00:10").getTime() + m * 60_000));
+    assert.equal(runsOf("often").length, 0);
+    assert.match(JSON.stringify(said("often")), /too busy to be asked for 5 minutes/);
+  } finally {
+    p.done();
+  }
+});
+
 test("busy for longer than the retry window: given up, in the trigger and audit history, never made late", async () => {
   const p = project({ daily: daily("daily") }, `export default () => ({ allow: true })`);
   try {

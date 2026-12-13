@@ -69,7 +69,7 @@ import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
 import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
-import { flowStartHooks, startHooksBusy, START_LIMITS } from "../../foldrun-core/src/start-hooks.ts";
+import { flowStartHooks, startHooksBusy, START_LIMITS, UnreadableHooks } from "../../foldrun-core/src/start-hooks.ts";
 import type { TriggerWindow } from "../../foldrun-core/src/platform.ts";
 import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow, unwrittenFailure } from "./trigger-gate.ts";
 import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
@@ -952,9 +952,24 @@ export function setWatchReadForTests(read: ((url: string) => Promise<string | nu
 export const START_BUSY_RETRY_MS = 5 * 60_000;
 
 /** When each schedule's or watch's start was first found busy (FOL-796),
- *  by its state key: a watch's retries are bounded by START_BUSY_RETRY_MS
- *  from then, and a start asked again is not written down as admitted twice. */
-const startBusySince = new Map<string, number>();
+ *  by its state key, and for a watch the reading it was busy for: retries
+ *  are bounded by START_BUSY_RETRY_MS from then (a schedule's also from its
+ *  fire; a page that changed again starts afresh), and a start asked again
+ *  is not written down as admitted twice. */
+const startBusySince = new Map<string, { since: number; hash?: string }>();
+
+/** FOL-796: an automatic start's flow hooks as deployed now, never the
+ *  catalogue's copy a deploy may have moved past: a hook added since is
+ *  asked. A flow no longer on disk keeps the copy (it is about to go from
+ *  the catalogue); one that cannot be read has unknown hooks, so its start
+ *  is refused (fail-closed, as a flow whose frontmatter does not parse). */
+function deployedStartHooks(tenant: string, workspace: string, flow: FlowInfo): unknown {
+  try {
+    return flowStartHooks(deployedFlow(tenant, workspace, flow.name) ?? flow);
+  } catch (err) {
+    return new UnreadableHooks(`the flow could not be read just now (${err instanceof Error ? err.message : String(err)}), so its run.before hooks are unknown`);
+  }
+}
 
 /** An occurrence given up on after START_BUSY_RETRY_MS of busy hooks: in its
  *  trigger history (as rollbackTrigger writes a refused start) and the
@@ -1078,7 +1093,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
           ...(spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {}),
           ...(id && gate.request ? { id, request: gate.request } : {}),
           // FOL-796: a new run, so its run.before hooks are asked (door schedule).
-          start: { door: "schedule", target: { kind: "flow", name: d.flow.name }, targetHooks: flowStartHooks(d.flow), task: "" },
+          start: { door: "schedule", target: { kind: "flow", name: d.flow.name }, targetHooks: deployedStartHooks(d.tenant, d.workspace, d.flow), task: "" },
           startBudget: autoBudget,
         });
       try {
@@ -1093,10 +1108,13 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         }
         const window = gate.admit && gate.window ? { window: gate.window } : {};
         // Busy hooks: the fire is put back (below) and asked again next tick,
-        // for START_BUSY_RETRY_MS from its own instant; then written down.
+        // for START_BUSY_RETRY_MS from its own instant (or from the first busy
+        // answer, if earlier: a later fire of the same schedule does not
+        // start the clock again); then written down.
         if (startHooksBusy(err) && d.key && d.fire) {
-          if (now.getTime() - Date.parse(d.fire) < START_BUSY_RETRY_MS) {
-            if (!startBusySince.has(d.key)) startBusySince.set(d.key, now.getTime());
+          const since = Math.min(Date.parse(d.fire), startBusySince.get(d.key)?.since ?? Infinity);
+          if (now.getTime() - since < START_BUSY_RETRY_MS) {
+            if (!startBusySince.has(d.key)) startBusySince.set(d.key, { since: now.getTime() });
             await rollbackTrigger(d.tenant, d.workspace, d.flow, { ...window, record: false });
             busyFires.push(d);
             opsLog("info", "scheduler.start_hooks_busy", { tenant: d.tenant, workspace: d.workspace, flow: d.flow.name, kind: "schedule" });
@@ -1157,7 +1175,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         enqueueFlowRun(w.tenant, w.workspace, withTask(w.flow.steps, "watched_content", body), w.flow.name, w.flow.model, ["watch"], null, {
           ...(id && gate.request ? { id, request: gate.request } : {}),
           // FOL-796: a new run, so its run.before hooks are asked (door watch).
-          start: { door: "watch", target: { kind: "flow", name: w.flow.name }, targetHooks: flowStartHooks(w.flow), task: body },
+          start: { door: "watch", target: { kind: "flow", name: w.flow.name }, targetHooks: deployedStartHooks(w.tenant, w.workspace, w.flow), task: body },
           startBudget: autoBudget,
         });
       try {
@@ -1175,11 +1193,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // next tick reads it again and, still changed, asks again — for
         // START_BUSY_RETRY_MS from the first busy answer; then written down.
         if (startHooksBusy(err) && w.key) {
-          const since = startBusySince.get(w.key) ?? now.getTime();
-          if (now.getTime() - since < START_BUSY_RETRY_MS && w.prev && state.watches?.[w.key]) {
-            startBusySince.set(w.key, since);
+          // Timed from the first busy answer for this reading of the page.
+          const ours = state.watches?.[w.key];
+          const was = startBusySince.get(w.key);
+          const since = was && was.hash === ours?.hash ? was.since : now.getTime();
+          if (now.getTime() - since < START_BUSY_RETRY_MS && w.prev && ours) {
+            startBusySince.set(w.key, { since, hash: ours.hash });
             await rollbackTrigger(w.tenant, w.workspace, w.flow, { ...window, record: false });
-            restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
+            restore.push({ key: w.key, ours, prev: w.prev });
             opsLog("info", "scheduler.start_hooks_busy", { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name, kind: "watch" });
           } else {
             startBusySince.delete(w.key);
