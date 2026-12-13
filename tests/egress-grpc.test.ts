@@ -456,3 +456,37 @@ test("through the relay: an upstream reset ends the call at once, a refusal's tr
     await up.close();
   }
 });
+
+test("secret.before is asked on a gRPC call too, before anything leaves (Codex, platform hooks)", async (t) => {
+  const up = await startUpstream();
+  try {
+    await withProxy(async () => {
+      const grant: EgressGrant = {
+        secrets: { GREET_TOKEN: { value: "live-grpc-value-123", hosts: ["localhost"] } },
+        network: { level: "open", hosts: [] },
+        purpose: "guarded",
+        hooks: {
+          context: { account: "acme", project: "desk", run_id: "run-grpc-h", agent: "writer", target: { kind: "flow", name: "f" }, test: false },
+          secret: [{ name: "no-greet", timeoutSec: 3, code: "export default (s) => ({ refuse: 'no ' + s.secret + ' for ' + s.method + ' ' + s.host + s.path })" }],
+        },
+      };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-grpc-h", grant }))!;
+      const env = { HTTPS_PROXY: "http://declared.invalid:1", GREET_TOKEN: "${GREET_TOKEN}" };
+      const saved = { HTTPS_PROXY: process.env.HTTPS_PROXY, NO_PROXY: process.env.NO_PROXY, FOLDRUN_EGRESS: process.env.FOLDRUN_EGRESS };
+      Object.assign(process.env, { HTTPS_PROXY: lease.proxy!, NO_PROXY: "localhost.invalid", FOLDRUN_EGRESS: lease.url ?? "http://egress.invalid" });
+      t.after(() => {
+        for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      });
+      const built = buildApiTools("", grpcTool(up.port), undefined, { env, missing: [] });
+      const client = await connectMcp(built.server!.instance as never);
+      const r = await client.callTool({ name: "greet_SayHello", arguments: { name: "ana" } });
+      assert.equal(r.isError, true);
+      assert.match(text(r), /refused by hook no-greet: no GREET_TOKEN for POST localhost\/demo\.v1\.Greeter\/SayHello/);
+      assert.equal(up.seen.length, 0, "the call never left");
+      await client.close();
+      await lease.release();
+    });
+  } finally {
+    await up.close();
+  }
+});

@@ -126,6 +126,7 @@ import {
   claimDelegation,
   attemptClosed,
   claimQuestionSlot,
+  claimHookLines,
   QUESTIONS_PER_STEP,
   closeAttempt,
   closeQuestion,
@@ -3998,6 +3999,13 @@ async function forwardExchange(
     await store().append(lease.key, { kind: "line", text: `egress: ${method} ${host} refused — ${heldLate}` });
     return deny(403, `egress: ${heldLate}`);
   }
+  // network.before on the model supply's host: a request that is not a
+  // supply call is the agent's own, and its site is asked (the door only
+  // deferred it, networkHookVerdict).
+  if (!supplyCall && supplyHost(lease.grant, host)) {
+    const net = await networkHookVerdict(lease, host, forwardPort(target), { request: true });
+    if (!net.ok) return deny(403, net.message);
+  }
   // secret.before: every credential this request carries is chosen; the
   // project's own code may refuse it (once per secret, site and method).
   const secretHooks = await secretHookVerdict(lease, [...used, ...(bound.certName ? [bound.certName] : [])], host, method, target);
@@ -4850,13 +4858,43 @@ function leaseHooksOk(h: unknown): h is LeaseHooks {
 
 /** Answers kept per lease token: question → the verdict (a promise, so two
  *  requests that race on the same first question ask once). */
-const hookAnswers = new Map<string, Map<string, Promise<{ ok: true } | { ok: false; message: string }>>>();
+const hookAnswers = new Map<string, { at: number; answers: Map<string, Promise<{ ok: true } | { ok: false; message: string }>> }>();
 /** The most questions one lease keeps answers for; past it the oldest go (and would be asked again). */
 const HOOK_ANSWERS_PER_LEASE = 512;
+/** The most leases one replica keeps answers for, and how long it keeps a
+ *  lease's after its last use: a replica that did not issue a lease never
+ *  hears its release, and a worker that stopped never sends one (Codex, 13
+ *  Dec 2026). Past either, the oldest go; a lease still in use asks again. */
+const HOOK_ANSWER_LEASES = 4096;
+const HOOK_ANSWER_IDLE_MS = 30 * 60 * 1000;
 
 function forgetHookAnswers(token: string): void {
   hookAnswers.delete(token);
 }
+
+/** This lease's answers, kept fresh; stale and surplus leases' dropped. */
+function answersOf(token: string, now = Date.now()): Map<string, Promise<{ ok: true } | { ok: false; message: string }>> {
+  const had = hookAnswers.get(token);
+  if (had && now - had.at <= HOOK_ANSWER_IDLE_MS) {
+    // Most recently used last, so the first in the map is the oldest.
+    hookAnswers.delete(token);
+    hookAnswers.set(token, { at: now, answers: had.answers });
+    return had.answers;
+  }
+  for (const [t, v] of hookAnswers) {
+    if (hookAnswers.size < HOOK_ANSWER_LEASES && now - v.at <= HOOK_ANSWER_IDLE_MS) break;
+    hookAnswers.delete(t);
+  }
+  const fresh = { at: now, answers: new Map<string, Promise<{ ok: true } | { ok: false; message: string }>>() };
+  hookAnswers.set(token, fresh);
+  return fresh.answers;
+}
+
+/** For tests: how many leases this replica keeps hook answers for, and a lease's answers as of `now`. */
+export function hookAnswerLeases(): number {
+  return hookAnswers.size;
+}
+export const hookAnswersAt = (token: string, now: number) => answersOf(token, now);
 
 async function askLeaseHooks(
   lease: Lease,
@@ -4868,8 +4906,7 @@ async function askLeaseHooks(
   const hooks = lease.grant.hooks;
   const defs = on === "secret.before" ? hooks?.secret : hooks?.network;
   if (!hooks || (!defs?.length && !hooks.broken)) return { ok: true };
-  let mine = hookAnswers.get(lease.token);
-  if (!mine) hookAnswers.set(lease.token, (mine = new Map()));
+  const mine = answersOf(lease.token);
   const had = mine.get(question);
   if (had) return had;
   if (mine.size >= HOOK_ANSWERS_PER_LEASE) mine.delete(mine.keys().next().value!);
@@ -4897,8 +4934,12 @@ async function askLeaseHooks(
 /** The approval hooks' lines a person's answer or decision carried
  *  (operator-store.ts hookLines): onto the asking agent's trail, as the
  *  answer is handed over. Each a line with a hook record the runner checks. */
-async function layQuestionHookLines(lease: Lease, q: { hookLines?: { text: string; hook: HookLineRecord }[] }): Promise<void> {
-  for (const l of q.hookLines ?? []) {
+async function layQuestionHookLines(lease: Lease, q: { id: string; hookLines?: { text: string; hook: HookLineRecord }[] }): Promise<void> {
+  if (!q.hookLines?.length) return;
+  // Once per question, whoever polls first: the answer is handed to every
+  // poll, its lines laid by one (operator-store.ts claimHookLines).
+  if (!(await claimHookLines(lease.tenant, lease.runId, q.id).catch(() => false))) return;
+  for (const l of q.hookLines) {
     if (typeof l?.text !== "string" || !l.hook || typeof l.hook !== "object") continue;
     await store().append(lease.key, { kind: "line", text: l.text, hook: l.hook }).catch(() => {});
   }
@@ -4912,13 +4953,20 @@ function hookLine(r: PlatformHookResult, on: string, what: string): CallLine | n
   return null;
 }
 
-/** network.before, once per site per lease, after the step's own rules let it through. */
-export async function networkHookVerdict(lease: Lease, host: string, port?: number): Promise<{ ok: true } | { ok: false; message: string }> {
+/**
+ * network.before, once per site and port per lease, after the step's own
+ * rules let it through. The host of the platform's own model supply is
+ * asked request by request instead (`request`): a call that proves to be a
+ * supply call (forwardExchange) is not the agent's site and asks nothing,
+ * and any other request to that host is asked as any site is (Codex, 13 Dec
+ * 2026: the exemption is for the call, never for the host).
+ */
+export async function networkHookVerdict(lease: Lease, host: string, port?: number, opts: { request?: boolean } = {}): Promise<{ ok: true } | { ok: false; message: string }> {
   if (!lease.grant.hooks) return { ok: true };
-  // The platform's own model supply is not the agent's site.
-  if (supplyHost(lease.grant, host)) return { ok: true };
+  if (!opts.request && supplyHost(lease.grant, host)) return { ok: true };
   const site = normalHost(host);
-  return askLeaseHooks(lease, "network.before", `net ${site}`, { host: site, port: port ?? null }, site);
+  const at = port ?? null;
+  return askLeaseHooks(lease, "network.before", `net ${site}:${at ?? "-"}`, { host: site, port: at }, at === null ? site : `${site}:${at}`);
 }
 
 /** secret.before, once per (secret, site, method) per lease, for the
@@ -5110,6 +5158,16 @@ const h2Deps: H2Deps<Lease> = {
   exchange: (lease, browse) => exchangeMeter(lease, browse ? "exempt" : "billable"),
   pending: (token) => exchangePending(token),
   isStoreDown: (err) => err instanceof LeaseStoreUnavailable,
+  // secret.before / network.before on a gRPC call, as on the HTTP/1.1 door
+  // (Codex, 13 Dec 2026). No supply key goes over gRPC, so a call to the
+  // supply's host is the agent's own and its site is asked.
+  hookVerdict: async (lease, names, host, port, target) => {
+    if (supplyHost(lease.grant, host)) {
+      const net = await networkHookVerdict(lease, host, port, { request: true });
+      if (!net.ok) return net;
+    }
+    return secretHookVerdict(lease, names, host, "POST", target);
+  },
 };
 
 function refuseConnect(socket: net.Socket, status: number, message: string): void {
@@ -5380,6 +5438,10 @@ export function startEgressProxy(listenPort = port()): Promise<{ port: number; c
         const g = await vendorUpgradeGate(lease, parsed.target, host);
         if (!g) return answerSocket(socket, 403, "egress: a WebSocket through this door is for a held vendor browser's own vendor only");
         if ("refuse" in g) return answerSocket(socket, 403, `egress: ${g.refuse}`);
+        // network.before: the vendor's site is a site the agent reaches,
+        // on this door as on every other (Codex, 13 Dec 2026).
+        const net = await networkHookVerdict(lease, host, forwardPort(parsed.target.replace(/^ws/, "http")));
+        if (!net.ok) return answerSocket(socket, 403, net.message);
         // Closed when the lease ends, as every tunnel is (egress-tunnels.ts).
         if (!trackTunnel(lease.token, socket)) return;
         return forwardUpgrade(req, socket, head, lease, g.target, host, Date.now());

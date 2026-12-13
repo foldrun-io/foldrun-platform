@@ -198,8 +198,11 @@ test("the approval hooks' lines ride the decision and the answer onto the asking
     const line = { text: "hook audit (approval.after): approve by ana", hook: { hook: "audit", event: "approval.after", did: "note", reason: "approve by ana", ms: 3 } };
     await decideApprovalQuestion("acme-fol167", "run-hl", id, { decision: "approve", by: "ana@example.com", hookLines: [line] });
     assert.deepEqual(await ch.pollApproval!(id, 100), { decision: "approve", by: "ana@example.com", reason: null });
+    // A second poll (a lost answer, a retry) hands the decision again and lays nothing again (Codex).
+    assert.deepEqual(await ch.pollApproval!(id, 100), { decision: "approve", by: "ana@example.com", reason: null });
     const plain = await ch.ask("Which list?");
     await answerQuestion("acme-fol167", "run-hl", plain.id, "the May list", "ana@example.com", [{ ...line, text: "hook audit (approval.after): answered" }]);
+    assert.equal((await ch.poll(plain.id, 100))?.answer, "the May list");
     assert.equal((await ch.poll(plain.id, 100))?.answer, "the May list");
     const drained = (await l.drainLog()).flatMap((x) => (typeof x !== "string" && "hook" in x ? [`${x.text} | ${x.hook.event} ${x.hook.did}`] : []));
     assert.deepEqual(drained, ["hook audit (approval.after): approve by ana | approval.after note", "hook audit (approval.after): answered | approval.after note"]);

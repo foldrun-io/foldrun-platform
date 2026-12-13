@@ -127,3 +127,71 @@ test("network.before: once per site, on the secret's own site too; a failing hoo
     up.close();
   }
 });
+
+test("network.before is asked per host and port: one port refused, another of the same host allowed (Codex)", async () => {
+  const a = await fakeUpstream();
+  const b = await fakeUpstream();
+  try {
+    await withProxy(async () => {
+      const hooks: LeaseHooks = { context, network: [{ name: "port", timeoutSec: 3, code: `export default (n) => n.port === ${b.port} ? { refuse: 'not port ' + n.port } : {}` }] };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-p", grant: { secrets: {}, network: { level: "open", hosts: [] }, purpose: "guarded", hooks } }))!;
+      assert.equal((await fetch(`${lease.url}/http://${a.host}/x`)).status, 200);
+      const no = await fetch(`${lease.url}/http://${b.host}/x`);
+      assert.equal(no.status, 403);
+      assert.match(await no.text(), new RegExp(`not port ${b.port}`));
+      assert.equal((await fetch(`${lease.url}/http://${a.host}/y`)).status, 200, "the first port's answer is its own");
+      await lease.release();
+    });
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test("the model supply's host: a request that is not a supply call is asked as any site (Codex)", async () => {
+  const up = await fakeUpstream();
+  try {
+    await withProxy(async () => {
+      const hooks: LeaseHooks = { context, network: [{ name: "none", timeoutSec: 3, code: "export default (n) => ({ refuse: 'no ' + n.host })" }] };
+      const grant: EgressGrant = {
+        secrets: { FOLDRUN_MODEL_KEY: { value: "sk-supply", hosts: [up.host], supply: { provider: "anthropic" } } as never },
+        network: { level: "open", hosts: [] },
+        purpose: "guarded",
+        hooks,
+      };
+      const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-s", grant }))!;
+      const own = await fetch(`${lease.url}/http://${up.host}/anything`, { method: "POST", body: "{}" });
+      assert.equal(own.status, 403, "the host is the supply's; this request is not a supply call");
+      assert.match(await own.text(), /refused by hook none: no 127\.0\.0\.1/);
+      assert.equal(up.seen.length, 0);
+      await lease.release();
+    });
+  } finally {
+    up.close();
+  }
+});
+
+test("hook answers: kept per lease on this replica, the oldest leases dropped past the cap (Codex)", async () => {
+  const { hookAnswerLeases } = await import("../src/egress-proxy.ts");
+  const up = await fakeUpstream();
+  try {
+    await withProxy(async () => {
+      const hooks: LeaseHooks = { context, network: [{ name: "ok", timeoutSec: 3, code: "export default () => ({})" }] };
+      const before = hookAnswerLeases();
+      const l = (await egressHooks.lease({ tenant: "acme", runId: "run-k", grant: { secrets: {}, network: { level: "open", hosts: [] }, purpose: "guarded", hooks } }))!;
+      assert.equal((await fetch(`${l.url}/http://${up.host}/x`)).status, 200);
+      assert.equal(hookAnswerLeases(), before + 1);
+      await l.release();
+      assert.equal(hookAnswerLeases(), before, "the issuing replica forgets at release");
+    });
+    // A lease this replica never hears released: dropped once idle.
+    const { hookAnswersAt } = await import("../src/egress-proxy.ts");
+    const t0 = Date.now();
+    hookAnswersAt("lease-other-replica", t0).set("net x:1", Promise.resolve({ ok: true }));
+    assert.ok(hookAnswersAt("lease-other-replica", t0 + 1000).has("net x:1"), "kept while in use");
+    hookAnswersAt("lease-later", t0 + 31 * 60 * 1000);
+    assert.equal(hookAnswersAt("lease-other-replica", t0 + 31 * 60 * 1000).has("net x:1"), false, "idle past 30 minutes: asked again");
+  } finally {
+    up.close();
+  }
+});

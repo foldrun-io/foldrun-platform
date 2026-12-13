@@ -76,6 +76,9 @@ export interface H2Deps<L extends H2Lease> {
   pending?(token: string): () => void;
   /** LeaseStoreUnavailable, to answer 503-like (UNAVAILABLE). */
   isStoreDown(err: unknown): boolean;
+  /** secret.before / network.before (platform-hooks.ts): every credential
+   *  this call carries, asked before the upstream session is opened. */
+  hookVerdict?(lease: L, names: string[], host: string, port: number, target: string): Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 /** HTTP/2 headers no hop carries on: connection-specific, and what HTTP/2
@@ -227,6 +230,12 @@ export async function relayH2Stream<L extends H2Lease>(
   const boundUsed = [...used, ...(sender.certName ? [sender.certName] : [])].filter((n) => lease!.grant.secrets[n]?.https);
   const heldLate = deps.boundSecretRefusal(url.text, boundUsed);
   if (heldLate) return refuse(GRPC.PERMISSION_DENIED, heldLate);
+  // The project's secret.before / network.before hooks, once every
+  // credential is chosen and before anything leaves.
+  if (deps.hookVerdict) {
+    const hooked = await deps.hookVerdict(lease, [...used, ...(sender.certName ? [sender.certName] : [])], host, t.port, target);
+    if (!hooked.ok) return refuse(GRPC.PERMISSION_DENIED, hooked.message);
+  }
 
   // The request as it goes: the filled headers, minus what no hop carries,
   // with gRPC's own `te: trailers` (prepareRequest drops `te` as hop-by-hop).

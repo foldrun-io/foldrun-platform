@@ -199,3 +199,25 @@ test("a Steel connection is admitted only to a session this lease started (Codex
     await lease.release();
   });
 });
+
+test("network.before is asked on the /e/ door's WebSocket to a held vendor, before it opens (Codex, platform hooks)", async () => {
+  await withProxy(async (port) => {
+    const g: EgressGrant = {
+      ...grant(),
+      vendorDoor: { vendor: "steel", server: door.server },
+      purpose: "guarded",
+      hooks: {
+        context: { account: "acme", project: "desk", run_id: "run-vdh", agent: "a", target: { kind: "flow", name: "f" }, test: false },
+        network: [{ name: "no-steel", timeoutSec: 3, code: "export default (n) => n.host.endsWith('steel.dev') ? { refuse: 'not ' + n.host + ':' + n.port } : {}" }],
+      },
+    };
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-vdh", grant: g }))!;
+    const token = new URL(lease.url).pathname.split("/")[2]!;
+    for (const k of [token, crypto.createHash("sha256").update(token).digest("hex")]) await vendorCredentialStore().addSession(k, "steel", "s-ours", 600);
+    const refused = await upgrade(port, `/e/${token}/https://connect.steel.dev:1/?apiKey=\${STEEL_API_KEY}&sessionId=s-ours`);
+    assert.match(refused, /^HTTP\/1\.1 403/, refused);
+    const log = (await lease.drainLog()).map((l) => (typeof l === "string" ? l : l.text)).join("\n");
+    assert.match(log, /hook no-steel refused connect\.steel\.dev:1: not connect\.steel\.dev:1/, log);
+    await lease.release();
+  });
+});

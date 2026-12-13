@@ -200,6 +200,21 @@ export async function claimQuestionSlot(tenant: string, runId: string, step: num
   return n <= QUESTIONS_PER_STEP;
 }
 
+const linesLaidKey = (t: string, r: string, id: string) => `op:qlines:${safe(t)}:${safe(r)}:${safe(id)}`;
+
+/** The first reader of a settled question's hook lines lays them on the
+ *  trail; every later poll (a retry, a second replica) finds this taken and
+ *  lays nothing (Codex, 13 Dec 2026). One SET NX, so two polls on two proxy
+ *  copies cannot both pass. */
+export async function claimHookLines(tenant: string, runId: string, id: string): Promise<boolean> {
+  const key = linesLaidKey(tenant, runId, id);
+  const r = await cacheClient();
+  if (r) return (await r.set(key, "1", "EX", OPERATOR_TTL_SEC, "NX")) === "OK";
+  if (memGet(key) !== null) return false;
+  memSet(key, 1);
+  return true;
+}
+
 /** Is that sandbox attempt over? */
 export async function attemptClosed(tenant: string, runId: string, attempt: string): Promise<boolean> {
   const r = await cacheClient();
