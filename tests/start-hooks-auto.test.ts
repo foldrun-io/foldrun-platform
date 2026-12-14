@@ -132,7 +132,7 @@ test("busy hooks: the fire is put back, nothing written as failed, the tick's ot
 test("a schedule asks the hooks as deployed now, not the catalogue's copy: a hook added since the catalogue was read is asked", async () => {
   const p = project({ daily: daily("daily", false) }, `export default () => ({ refuse: "added by the last deploy" })`);
   try {
-    await tick(at("08:00:05")); // the catalogue holds the flow with no hooks
+    await tick(at("08:58:05")); // the catalogue holds the flow with no hooks (no rescan before 09:00:10)
     // A deploy the catalogue has not heard of (no workspaceChanged): the flow now names gate.
     fs.writeFileSync(path.join(p.root, "acme/workspaces/desk/flows/daily.md"), daily("daily"));
     await tick(at("09:00:10"));
@@ -295,6 +295,24 @@ test("a tick of many due flows: the scheduler reads each one's file once, not th
     const flowReads = read.mock.calls.filter((c) => /\/flows\/[^/]+\.md$/.test(String(c.arguments[0])) && /\bdeployedFlow\b/.test(c.stack?.stack ?? "")).length;
     assert.equal(runsOf("d00").length, 1);
     assert.equal(flowReads, 20, `flow files read as deployed ${flowReads} times for 20 due flows`);
+  } finally {
+    p.done();
+  }
+});
+
+test("a schedule's fire runs the flow as deployed, steps and hooks from one read: a stale catalogue's removed steps never run, and a flow no longer scheduled does not fire (Codex)", async () => {
+  const old = `---\nname: daily\ntrigger: schedule\nschedule: "0 9 * * *"\nhooks: [gate]\n---\n1. [[a]] — the old step\n`;
+  const p = project({ daily: old, gone: daily("gone", false) }, `export default () => ({ refuse: "the old step is guarded" })`);
+  try {
+    await tick(at("08:58:05")); // the catalogue holds the old, guarded flow (no rescan before 09:00:10)
+    // A deploy the catalogue has not heard of: new step, no hook; and `gone` is manual now.
+    fs.writeFileSync(path.join(p.root, "acme/workspaces/desk/flows/daily.md"), daily("daily", false).replace("— go", "— the new step"));
+    fs.writeFileSync(path.join(p.root, "acme/workspaces/desk/flows/gone.md"), "---\nname: gone\n---\n1. [[a]] — go\n");
+    await tick(at("09:00:10"));
+    const runs = runsOf("daily");
+    assert.equal(runs.length, 1);
+    assert.deepEqual(runs[0]!.steps.map((s) => s.instruction), ["the new step"], "the deployed steps, never the catalogue's");
+    assert.equal(runsOf("gone").length, 0, "no longer a schedule: not fired");
   } finally {
     p.done();
   }
