@@ -5,7 +5,7 @@
 // sandboxed engine; none named, nothing runs.
 
 import { hookNames } from "../../foldrun-core/src/hooks.ts";
-import { resolveStartHooks, runStartHooks, startTask, type StartCaller, type StartDoor, type StartInput } from "../../foldrun-core/src/start-hooks.ts";
+import { resolveStartHooks, runStartHooks, startTask, type AutoStart, type StartCaller, type StartDoor, type StartInput } from "../../foldrun-core/src/start-hooks.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -142,4 +142,40 @@ export async function auditStartRefused(c: Pick<StartCheck, "tenant" | "workspac
   } catch (err) {
     opsError("audit.not_recorded", err, { op: "run_start_refused" });
   }
+}
+
+/** FOL-796: an automatic start's run.before hooks, as the queue's beforeAdmit
+ *  (after foldrun's own refusals, before the run's money is held or its
+ *  record written). Nobody is on the line: a refusal is written to the
+ *  account's audit history (`run.start_refused`) and thrown (403); busy is
+ *  thrown (503) for the caller to ask again. `mayRun` and `spent` hold a
+ *  caller's own budget (the scheduler's tick). */
+export function autoStartCheck(
+  tenant: string,
+  workspace: string,
+  start: AutoStart,
+  test: boolean,
+  budget: { mayRun?: () => boolean; spent?: (ms: number) => void } = {},
+): () => Promise<void> {
+  return async () => {
+    const t0 = Date.now();
+    try {
+      const where = { tenant, workspace, door: start.door, target: start.target };
+      const v = await startVerdict({
+        ...where,
+        targetHooks: start.targetHooks,
+        caller: { kind: "unattributed" },
+        task: start.task ?? "",
+        test,
+        ...(start.collapsed !== undefined ? { collapsed: start.collapsed } : {}),
+        ...(budget.mayRun ? { mayRun: budget.mayRun } : {}),
+      });
+      if (!v.allow) {
+        await auditStartRefused(where, v);
+        throw startError(v);
+      }
+    } finally {
+      budget.spent?.(Date.now() - t0);
+    }
+  };
 }

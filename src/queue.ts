@@ -21,7 +21,8 @@
 // The timestamp prefix makes a plain directory listing FIFO. The tenant in
 // the name is cosmetic — the job body is authoritative.
 
-import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
+import { flowStartHooks, type AutoStart } from "../../foldrun-core/src/start-hooks.ts";
+import { autoStartCheck } from "./start-check.ts";
 import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
@@ -699,6 +700,13 @@ export async function enqueueFlowRun(
     sessionMessages?: { claim: string; messages: SessionMessage[] };
     /** In/Out S3: asked after foldrun's own refusals, before the run's money is held or its record written (the run.before hooks). */
     beforeAdmit?: () => Promise<void>;
+    /** FOL-796: an automatic start (a schedule, a watch, a chained or storage
+     *  run, an eval case): its run.before hooks are asked as beforeAdmit is,
+     *  with the run's own test flag; refused 403 start_refused (and in the
+     *  audit history), busy 503 start_hooks_busy. Never with beforeAdmit. */
+    start?: AutoStart;
+    /** The caller's own budget for `start`'s hooks (the scheduler's tick). */
+    startBudget?: { mayRun?: () => boolean; spent?: (ms: number) => void };
     /** FOL-482: the id the caller gave this start before sending it, on the
      *  record from its first write; the route checks runOfRequest first,
      *  under the same lock (run-lookup.ts). */
@@ -733,6 +741,8 @@ export async function enqueueFlowRun(
   const sm = opts.sessionMessages?.messages.length && opts.conversation?.context ? opts.sessionMessages : undefined;
   const chosenId = opts.id ?? (sm ? newRunId() : undefined);
   if (sm && chosenId) await bindSessionMessages(tenant, sm.claim, chosenId, sm.messages.length);
+  if (opts.start && opts.beforeAdmit) throw new Error("enqueueFlowRun: start and beforeAdmit are one or the other");
+  const beforeAdmit = opts.start ? autoStartCheck(tenant, workspace, opts.start, isTestRun(tenant, workspace, flowName, opts), opts.startBudget) : opts.beforeAdmit;
   const run = await admit(tenant, workspace, flowName, () => {
     if (opts.fence && !opts.fence()) throw Object.assign(new Error(`${flowName}: the connection that asked is no longer held here — nothing started`), { status: 409, code: "fenced" });
     return createFlowRun(
@@ -767,7 +777,7 @@ export async function enqueueFlowRun(
   },
     opts.customer,
     opts.payer ?? null,
-    opts.beforeAdmit,
+    beforeAdmit,
   );
   if (opts.inputs?.length) await holdBeforeQueued(tenant, workspace, opts.inputs, run.id);
   if (opts.snapshot) await pinBeforeQueued(tenant, workspace, opts.snapshot, run.id);
