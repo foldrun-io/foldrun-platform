@@ -956,7 +956,15 @@ export const START_BUSY_RETRY_MS = 5 * 60_000;
  *  by its state key, and for a watch the reading it was busy for: retries
  *  are bounded by START_BUSY_RETRY_MS from then (a schedule's also from its
  *  fire; a page that changed again starts afresh), and a start asked again
- *  is not written down as admitted twice. */
+ *  is not written down as admitted twice.
+ *  Kept in this process only, on purpose: when the scheduler's lease moves
+ *  to another copy mid-retry (a rollout, a failover), the new holder starts
+ *  without it. A schedule's window still runs from its fire there; a watch's
+ *  starts again from the new holder's first busy answer (at most five more
+ *  minutes), the retried start is written as started a second time in the
+ *  flow's history, and a fire first found again past its window, with room,
+ *  is made rather than given up. Bounded, and rare; persisting it would be
+ *  new flow_state columns (Codex review, judged not worth it). */
 const startBusySince = new Map<string, { since: number; hash?: string }>();
 
 /** FOL-796: an automatic start's flow as deployed now, read once for both
