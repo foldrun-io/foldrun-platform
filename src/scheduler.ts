@@ -23,7 +23,8 @@ import { enqueueFlowRun, liveClaimedRunsOrThrow, afterReconciled } from "./queue
 import { databaseEnabled } from "./db.ts";
 import { cache, cacheEnabled, releaseLease, takeLease } from "./cache.ts";
 import { closeAllSocketTriggers, reconcileSocketTriggers, type WantedSocket } from "./socket-triggers.ts";
-import { flowHasLiveRun, readFlow, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { accountDir, flowHasLiveRun, parseFlow, readFlow, resolveOwner, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { readAgentsMdKeys } from "../../foldrun-core/src/agents-md.ts";
 import { sweepFinishedRunPods, reapOrphanRunPods } from "./run-k8s.ts";
 import { listRunSummaries, readRun } from "../../foldrun-core/src/store.ts";
 
@@ -965,7 +966,7 @@ const startBusySince = new Map<string, { since: number; hash?: string }>();
  *  is refused (fail-closed, as a flow whose frontmatter does not parse). */
 function deployedStartHooks(tenant: string, workspace: string, flow: FlowInfo): unknown {
   try {
-    return flowStartHooks(deployedFlow(tenant, workspace, flow.name) ?? flow);
+    return flowStartHooks(deployedFlow(tenant, workspace, flow.name, flow.file) ?? flow);
   } catch (err) {
     return new UnreadableHooks(`the flow could not be read just now (${err instanceof Error ? err.message : String(err)}), so its run.before hooks are unknown`);
   }
@@ -989,13 +990,31 @@ const flowRevision = (f: FlowInfo) =>
 
 /** The flow as deployed on disk. Undefined only when its folder is confirmed
  *  there and the flow is not in it; a folder that cannot be read throws, so
- *  the burst waits instead of being dropped as undeployed (Codex S3 r9). */
-function deployedFlow(tenant: string, workspace: string, name: string): FlowInfo | undefined {
+ *  the burst waits instead of being dropped as undeployed (Codex S3 r9).
+ *  `file`, the catalogue's file for it, is read first: readFlow parses the
+ *  project's flows until one has the name, and a tick of N due flows in one
+ *  project read N² files (Codex). A file gone or since renamed falls back to
+ *  that walk. */
+function deployedFlow(tenant: string, workspace: string, name: string, file?: string): FlowInfo | undefined {
+  const dir = path.join(workspaceDir(tenant, workspace), "flows");
   try {
-    fs.readdirSync(path.join(workspaceDir(tenant, workspace), "flows"));
+    fs.readdirSync(dir);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; // the project is gone
     throw err; // EACCES, EIO…: not an answer
+  }
+  if (file && file.endsWith(".md") && path.basename(file) === file) {
+    let raw: string | null = null;
+    try {
+      raw = fs.readFileSync(path.join(dir, file), "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; // not an answer: the caller waits
+    }
+    const flow = raw === null ? null : parseFlow(file, raw);
+    if (flow && flow.name === name) {
+      // The owner down the cascade, as readFlow fills it.
+      return flow.owner ? flow : { ...flow, ...resolveOwner(undefined, readAgentsMdKeys(workspaceDir(tenant, workspace)).owner, readAgentsMdKeys(accountDir(tenant)).owner) };
+    }
   }
   // Any error here (a file a deploy removed mid-read) throws: the burst waits.
   return readFlow(tenant, workspace, name) ?? undefined;
@@ -1253,7 +1272,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     const fromDisk = Boolean(listed && doorTrigger);
     let flow: FlowInfo | undefined;
     try {
-      flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow) : listed;
+      flow = fromDisk ? deployedFlow(b.tenant, b.workspace, b.flow, listed?.file) : listed;
     } catch (err) {
       opsError("scheduler.debounced_read_failed", err, { tenant: b.tenant, workspace: b.workspace, flow: b.flow });
       continue;
@@ -1310,7 +1329,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
             if (!fromDisk) return;
             let again: FlowInfo | undefined;
             try {
-              again = deployedFlow(b.tenant, b.workspace, flow.name);
+              again = deployedFlow(b.tenant, b.workspace, flow.name, flow.file);
             } catch {
               again = undefined;
             }

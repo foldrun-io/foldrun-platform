@@ -282,3 +282,20 @@ test("an eval case through the queue asks (door eval, its test flag): refused, t
     p.done();
   }
 });
+
+test("a tick of many due flows: the scheduler reads each one's file once, not the project's every flow for each (Codex)", async (t) => {
+  const flows: Record<string, string> = {};
+  for (let i = 0; i < 20; i++) flows[`d${String(i).padStart(2, "0")}`] = daily(`d${String(i).padStart(2, "0")}`);
+  const p = project(flows, `export default () => ({ allow: true })`);
+  try {
+    await tick(at("08:00:05"));
+    const read = t.mock.method(fs, "readFileSync");
+    await tick(at("09:00:10"));
+    // The reads of the flow as deployed, for its run.before hooks (the catalogue's and the run's own are apart).
+    const flowReads = read.mock.calls.filter((c) => /\/flows\/[^/]+\.md$/.test(String(c.arguments[0])) && /\bdeployedFlow\b/.test(c.stack?.stack ?? "")).length;
+    assert.equal(runsOf("d00").length, 1);
+    assert.equal(flowReads, 20, `flow files read as deployed ${flowReads} times for 20 due flows`);
+  } finally {
+    p.done();
+  }
+});
