@@ -1209,6 +1209,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   }
   // Only what moved: a tick that fired two flows writes two rows.
   await saveScheduleState(before, state);
+  // A watch's busy retry belongs to the reading it was busy for (Codex): a
+  // page read this tick as anything else (a newer change, or back to what
+  // it was) clears it, so a new change is a new start in its history and
+  // a stale clock never gives up a later one.
+  for (const [key, busy] of startBusySince) {
+    const read = busy.hash === undefined ? undefined : state.watches?.[key];
+    if (read && read.checkedAt === now.toISOString() && read.hash !== busy.hash) startBusySince.delete(key);
+  }
   // A change the gate refused before writing anything (its flow could not
   // be read just then) is seen again next time: its last hash is put back,
   // never lost to a page that has not moved since (Codex).
@@ -1236,7 +1244,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // what turns it back into one run.
       // Held, it carries the address it was fetched from: a flow since moved
       // to another one does not run on this content (Codex).
-      const gate = await admitTrigger(w.tenant, w.workspace, flow, { body, tag: "watched_content", startsThroughGate: true, ...(flow.debounce ? { deliveryRevision: selectorRevision(flow), arrivedAt: arrivalNow() } : {}), ...(w.key && startBusySince.has(w.key) ? { again: true } : {}) });
+      const gate = await admitTrigger(w.tenant, w.workspace, flow, { body, tag: "watched_content", startsThroughGate: true, ...(flow.debounce ? { deliveryRevision: selectorRevision(flow), arrivedAt: arrivalNow() } : {}), ...(w.key && startBusySince.has(w.key) && startBusySince.get(w.key)!.hash === state.watches?.[w.key]?.hash ? { again: true } : {}) });
       if (!gate.admit) {
         if (w.key) startBusySince.delete(w.key);
         opsLog("info", "scheduler.watch_not_started", { tenant: w.tenant, workspace: w.workspace, flow: flow.name, reason: gate.reason });

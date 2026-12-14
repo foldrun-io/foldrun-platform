@@ -351,3 +351,35 @@ test("a watched change busy past the retry window is given up before it is admit
     p.done();
   }
 });
+
+test("a watch's busy retry belongs to its reading: a newer change is a new start, and a page that went back clears it (Codex)", async () => {
+  const watch = `---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\nhooks: [gate]\n---\n1. [[a]] — read it\n`;
+  const p = project({ page: watch }, `export default () => ({ allow: true })`);
+  try {
+    let body = "A";
+    setWatchReadForTests(async () => body);
+    await tick(at("08:00:05"));
+    body = "B";
+    setAutoHookBudgetForTests(0);
+    await tick(at("08:01:10")); // B busy
+    const startedB = said("page").filter((e) => e.outcome === "started").length;
+    body = "C";
+    setAutoHookBudgetForTests(null);
+    await tick(at("08:02:10")); // C, a new change, starts
+    assert.equal(runsOf("page").length, 1);
+    assert.equal(said("page").filter((e) => e.outcome === "started").length, startedB + 1, "C's start is in its history");
+    // B busy again, then the page goes back to what it was before B; much later B comes again, busy.
+    body = "B";
+    setAutoHookBudgetForTests(0);
+    await tick(at("08:03:10"));
+    body = "C";
+    setAutoHookBudgetForTests(null);
+    await tick(at("08:04:10")); // back to C: no change, nothing to retry
+    body = "B";
+    setAutoHookBudgetForTests(0);
+    await tick(at("08:30:10"));
+    assert.doesNotMatch(JSON.stringify(said("page")), /too busy to be asked/, "a fresh busy, not the stale clock of an earlier B");
+  } finally {
+    p.done();
+  }
+});
