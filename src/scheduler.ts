@@ -1189,14 +1189,27 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     }
   }
   // FOL-796: busy fires put back as they were, and written now, so the next
-  // tick finds them due again (a `once:` fire is unmarked).
+  // tick finds them due again (a `once:` fire is unmarked) — each only while
+  // the schedule still holds what this tick wrote: a tick that outlived its
+  // lease never puts a newer holder's fire back (Codex).
   if (busyFires.length) {
-    const consumed = structuredClone(state);
+    const latest = await loadScheduleState();
+    const after = structuredClone(latest);
     for (const d of busyFires) {
-      if (d.prev === undefined) delete state.lastFired[d.key!];
-      else state.lastFired[d.key!] = d.prev;
+      const key = d.key!;
+      if (latest.lastFired[key] === state.lastFired[key]) {
+        if (d.prev === undefined) delete after.lastFired[key];
+        else after.lastFired[key] = d.prev;
+      }
+      // This tick's copy, and what it started from, follow what is kept, so
+      // its later save writes neither this fire nor the put-back again.
+      const kept = after.lastFired[key];
+      for (const copy of [state, before]) {
+        if (kept === undefined) delete copy.lastFired[key];
+        else copy.lastFired[key] = kept;
+      }
     }
-    await saveScheduleState(consumed, state);
+    await saveScheduleState(latest, after);
   }
   // trigger: watch — network reads, so after the cron pass is queued: a
   // slow URL must not delay a schedule. (They used to be read first, and a

@@ -383,3 +383,27 @@ test("a watch's busy retry belongs to its reading: a newer change is a new start
     p.done();
   }
 });
+
+test("a busy fire is put back only while the schedule still holds what this tick wrote: a newer holder's fire stays (Codex)", async (t) => {
+  const p = project({ daily: daily("daily") }, `export default () => ({ allow: true })`);
+  try {
+    await tick(at("08:00:05"));
+    setAutoHookBudgetForTests(0);
+    const newer = at("09:00:20").toISOString();
+    const file = path.join(p.root, "schedule.json");
+    // Another scheduler (this tick outlived its lease) consumes the fire meanwhile.
+    const log = console.log;
+    t.mock.method(console, "log", (...a: unknown[]) => {
+      if (String(a[0]).includes("scheduler.start_hooks_busy")) {
+        const s = JSON.parse(fs.readFileSync(file, "utf8"));
+        s.lastFired["acme/desk/daily"] = newer;
+        fs.writeFileSync(file, JSON.stringify(s));
+      }
+      log(...a);
+    });
+    await tick(at("09:00:10"));
+    assert.equal(p.state().lastFired["acme/desk/daily"], newer, "the newer holder's cursor is kept");
+  } finally {
+    p.done();
+  }
+});
