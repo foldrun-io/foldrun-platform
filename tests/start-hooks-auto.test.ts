@@ -317,3 +317,37 @@ test("a schedule's fire runs the flow as deployed, steps and hooks from one read
     p.done();
   }
 });
+
+test("a busy fire past the retry window is given up before it is admitted, even when the next tick has room (Codex)", async () => {
+  const p = project({ daily: daily("daily") }, `export default () => ({ allow: true })`);
+  try {
+    await tick(at("08:00:05"));
+    setAutoHookBudgetForTests(0);
+    await tick(at("09:00:10")); // busy: put back
+    setAutoHookBudgetForTests(null); // room again, but only after the window
+    await tick(new Date(at("09:00:00").getTime() + START_BUSY_RETRY_MS + 30_000));
+    assert.equal(runsOf("daily").length, 0, "never made late");
+    assert.match(JSON.stringify(said("daily")), /too busy to be asked for 5 minutes/);
+  } finally {
+    p.done();
+  }
+});
+
+test("a watched change busy past the retry window is given up before it is admitted, even when the next tick has room (Codex)", async () => {
+  const watch = `---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\nhooks: [gate]\n---\n1. [[a]] — read it\n`;
+  const p = project({ page: watch }, `export default () => ({ allow: true })`);
+  try {
+    let body = "A";
+    setWatchReadForTests(async () => body);
+    await tick(at("08:00:05"));
+    body = "B";
+    setAutoHookBudgetForTests(0);
+    await tick(at("08:01:10")); // busy: the reading put back
+    setAutoHookBudgetForTests(null);
+    await tick(new Date(at("08:01:10").getTime() + START_BUSY_RETRY_MS + 30_000)); // the same B, room again, past the window
+    assert.equal(runsOf("page").length, 0, "never made late");
+    assert.match(JSON.stringify(said("page")), /too busy to be asked for 5 minutes/);
+  } finally {
+    p.done();
+  }
+});

@@ -1123,6 +1123,15 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         continue;
       }
       const flow = deployed.flow;
+      // A fire put back for busy hooks and found again past its window is
+      // given up before it is admitted: a later tick with room never makes
+      // it late (Codex). Timed as the busy answer below times it.
+      const busySince = d.key ? startBusySince.get(d.key) : undefined;
+      if (busySince && d.key && d.fire && now.getTime() - Math.min(Date.parse(d.fire), busySince.since) >= START_BUSY_RETRY_MS) {
+        startBusySince.delete(d.key);
+        await busyGivenUp(d.tenant, d.workspace, flow, "schedule");
+        continue;
+      }
       const gate = await admitTrigger(d.tenant, d.workspace, flow, { tag: "schedule", startsThroughGate: true, ...(d.key && startBusySince.has(d.key) ? { again: true } : {}) });
       if (!gate.admit) {
         if (d.key) startBusySince.delete(d.key);
@@ -1214,6 +1223,14 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         continue;
       }
       const flow = deployed.flow;
+      // The same reading put back for busy hooks and read again past its
+      // window: given up before it is admitted (Codex).
+      const busySince = w.key ? startBusySince.get(w.key) : undefined;
+      if (busySince && w.key && busySince.hash === state.watches?.[w.key]?.hash && now.getTime() - busySince.since >= START_BUSY_RETRY_MS) {
+        startBusySince.delete(w.key);
+        await busyGivenUp(w.tenant, w.workspace, flow, "watch");
+        continue;
+      }
       const body = w.body.slice(0, 20_000);
       // A page that flaps between two versions is a burst; `debounce:` is
       // what turns it back into one run.
