@@ -237,7 +237,11 @@ function refusalId(): string {
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
+/** A refusal's own sentence, before the catalog and the brand are laid on it: kept for a caught round (a second
+ *  model's call, FOL-784), whose caller says it again through its own fail(). */
+const rawRefusals = new WeakMap<http.ServerResponse, { message: string; code?: string }>();
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
+  rawRefusals.set(res, { message, ...(reason ? { code: reason } : {}) });
   const who = callers.get(res);
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
@@ -1585,7 +1589,7 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
  *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
  *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
  *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
-async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal): Promise<ToolOutcome & { unsent?: true }> {
+async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun"): Promise<ToolOutcome & { unsent?: true }> {
   const q = { ...(c.options.model ? { model: c.options.model } : {}), maxTokens: c.options.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: c.prompt };
   // A test's runners may answer the second model themselves; the platform's never do (callSecondModel).
   const own = serverToolRunnersFn(who.tenant, who.keyId ?? null).consult;
@@ -1596,7 +1600,7 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
   // provider is refused before the call). "unavailable" without maybeCharged may be a reset after the request went
   // out (the meter closed at nothing, UNSENT), so it is a failed call kept under its key, never run again (Codex).
   const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && (got.error === "payment_required" || got.error === WALLET_ONLY_UNFUNDED || got.error === "too_many_requests" || got.error === "model_not_allowed");
-  if ("error" in got) return { state: "failed", error: { type: got.error, message: got.error === WALLET_ONLY_UNFUNDED && "message" in got && got.message ? got.message : messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
+  if ("error" in got) return { state: "failed", error: { type: got.error, message: got.error === WALLET_ONLY_UNFUNDED && "message" in got && got.message ? sayInBrand(got.message, brand) : messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
   const usage = { input_tokens: got.result.usage.input_tokens, output_tokens: got.result.usage.output_tokens };
   const text = cleanText(got.result.text.trim().slice(0, RESULT_TEXT_MAX));
   if (!text) return { state: "failed", error: { type: "unavailable", message: `${got.result.model} gave no answer` }, usage };
@@ -1721,7 +1725,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     // The call's own deadline, never the caller's socket: a 202's work goes on after the caller leaves.
     const signal = AbortSignal.timeout(TOOL_DEADLINE_MS[tool]);
     const work: Promise<ToolOutcome & { unsent?: true }> = (
-      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal)
+      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res))
     ).catch((err) => (opsError("gateway.tool_call_failed", err, { tenant: who.tenant, kind: tool }), { state: "failed" as const, error: { type: "unavailable", message: messageOf("unavailable") }, usage: zeroUsage(tool) }));
     const held = hold.hold ?? null;
     // In the drain's sight from dispatch, not only once detached: a SIGTERM during the wait still waits for it.
@@ -2455,9 +2459,13 @@ export async function callSecondModel(
           return undefined;
         }
       })();
-      // The door's own sentence, not the answer's message: that one has been through fail()'s catalog already (its
-      // action put first), and the debate and review routes answer through fail() again (Codex).
-      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletOnlyRefusal(target.provider, target.model).message };
+      // The meter's own sentence as the door refused with it (fail() keeps it), not the answer's message: that one
+      // has been through the catalog already (its action put first), and the debate and review routes answer through
+      // fail() again (Codex r1); the door's general sentence only if none was kept.
+      if (e?.code === WALLET_ONLY_UNFUNDED) {
+        const raw = rawRefusals.get(cap as unknown as http.ServerResponse);
+        return { error: WALLET_ONLY_UNFUNDED, message: raw?.code === WALLET_ONLY_UNFUNDED ? raw.message : walletOnlyRefusal(target.provider, target.model).message };
+      }
     }
     if (head.status !== 200) return head.status === 402 ? refused("payment_required") : head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
