@@ -360,6 +360,9 @@ test("SerpApi extras (Codex, 16 Dec): a knowledge panel with only a website is d
   // Text with no spaces is never cut inside a number.
   const cjk = runnersMod.withGoogleExtras({ answer_box: { answer: `${"文".repeat(998)}100`, link: "https://s.com" } }, [])[0]!.snippet;
   assert.ok(cjk.endsWith("文…"));
+  for (const n of ["1,000", "1.25", "۱۰۰"]) assert.ok(runnersMod.withGoogleExtras({ answer_box: { answer: `${"文".repeat(998)}${n}`, link: "https://s.com" } }, [])[0]!.snippet.endsWith("文…"), n);
+  // An escaped percent sign is a different page: %2520 is not %20.
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://t.com/a%2520b" } }, [{ url: "https://t.com/a%20b", title: "T", snippet: "s", page_age: null }]).length, 2);
   // A matched organic url loses its highlight directive too.
   assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://o.com/p" } }, [{ url: `https://o.com/p#:~:text=${"q".repeat(280)}`, title: "O", snippet: "s", page_age: null }])[0]!.url, "https://o.com/p");
   // The organic page's spelling of the same url wins.

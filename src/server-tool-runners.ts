@@ -108,7 +108,8 @@ const text = (v: unknown, max = 1000): string => {
   const at = head.lastIndexOf(" ");
   let cut = at > max / 2 ? head.slice(0, at) : head;
   // No space near the end (Chinese, Japanese): never end inside a number.
-  if (cut === head && /\d$/.test(cut) && /^\d/.test(t.slice(cut.length))) cut = cut.replace(/\d+$/, "");
+  // Any script's digits (۱۰۰ too) and a number's own separators (1,000, 1.25).
+  if (cut === head && /\p{Nd}[.,٫٬]?$/u.test(cut) && /^[.,٫٬]?\p{Nd}/u.test(t.slice(cut.length))) cut = cut.replace(/\p{Nd}[\p{Nd}.,٫٬]*$/u, "");
   return safeText(`${cut.trimEnd()}…`);
 };
 
@@ -151,14 +152,10 @@ function pageId(u: string): string {
 function pageKey(u: string): string {
   const clean = pageId(u);
   try {
-    // Decoded first: %d9%85 and %D9%85 and the literal letter are one page.
-    let path = clean;
-    try {
-      path = decodeURI(clean);
-    } catch {
-      /* a malformed escape: compared as sent */
-    }
-    return new URL(path).href;
+    // The parser writes a literal letter as uppercase escapes; uppercasing the
+    // escapes already there makes %d9%85, %D9%85 and the letter one page,
+    // without decoding (%2520 and %20 stay two pages).
+    return new URL(clean).href.replace(/%[0-9a-f]{2}/gi, (e) => e.toUpperCase());
   } catch {
     return clean;
   }
