@@ -27,7 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { toolsMessage, toolRefusalCode } from "./wallet-only.ts";
+import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
@@ -75,7 +75,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -915,8 +915,26 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   const rate = await rateLimit(`gwb:${who.keyId}`, 30, 60);
   if (!rate.allowed) return fail(res, 429, "this key may open 30 pages a minute in the cloud browser — wait a moment", { "retry-after": String(rate.retryAfter) });
   if (signal.aborted) return;
-  const held = await holdToolCall(await toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer" }));
-  if (!held.ok) return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode((held as { code?: string }).code));
+  const reply = (answer: Extract<Awaited<ReturnType<typeof runBrowse>>, { ok: true }>) => {
+    opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "browse", count: 1, provider: "foldrun-browser", streaming: false });
+    const headers = { "content-type": "application/json", "cache-control": "no-store", ...(answer.replayed ? { "idempotent-replayed": "true" } : {}) };
+    if (keep) keep.reply(200, headers, JSON.stringify(answer.result));
+    else {
+      res.writeHead(200, headers);
+      res.end(JSON.stringify(answer.result));
+    }
+  };
+  // The meter's own answer kept (FOL-784): one that did not answer or could not read the account is a 503 to retry,
+  // a key's or account's limit a 429, money a 402 with its code (wallet_only_unfunded where it is the top-ups').
+  const held = await holdToolCall(await toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
+  if (!held.ok) {
+    const status = held.status === 503 || held.status === 429 ? held.status : 402;
+    if (status === 402) return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode("code" in held ? held.code : undefined));
+    // A limit's 429 says which limit and when it resets in its own words (a key's day, a lifetime budget): no short
+    // retry is offered for it (Codex); only a meter that did not answer is a moment's wait.
+    if (status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
+    return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
+  }
   let ok = false;
   try {
     // A JSON reply sends nothing until the end: unless the caller reads a
@@ -930,20 +948,14 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
     if (!answer.ok) return fail(res, BROWSE_STATUS[answer.error] ?? 502, answer.message, {}, answer.error);
     // A replay was charged when it first ran.
     ok = !answer.replayed;
-    opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "browse", count: 1, provider: "foldrun-browser", streaming: false });
-    const headers = { "content-type": "application/json", "cache-control": "no-store", ...(answer.replayed ? { "idempotent-replayed": "true" } : {}) };
-    if (keep) keep.reply(200, headers, JSON.stringify(answer.result));
-    else {
-      res.writeHead(200, headers);
-      res.end(JSON.stringify(answer.result));
-    }
+    reply(answer);
   } finally {
     await held.close(ok).catch((err) => opsError("gateway.tool_charge_failed", err, { tenant: who.tenant, kind: "web_browse" }));
   }
 }
 
 /** What a review's refusal is as an HTTP status on the laptop route. */
-const REVIEW_STATUS: Record<string, number> = { invalid_tool_input: 400, model_not_allowed: 400, input_too_long: 413, payment_required: 402, too_many_requests: 429, unavailable: 503 };
+const REVIEW_STATUS: Record<string, number> = { invalid_tool_input: 400, model_not_allowed: 400, input_too_long: 413, payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, unavailable: 503 };
 /** A review request may weigh this much: the diff and files are capped at REVIEW_INPUT_MAX characters inside it. */
 const REVIEW_BODY_MAX = 1024 * 1024;
 
@@ -1045,7 +1057,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     // platform's API key, never the login (callSecondModel).
     const payer = await keyPayerOf(who, customer || undefined);
     const got = await callSecondModel({ req, who, customer, isGone: () => gone }, payer, (against as SupplyProviderName | undefined) ?? null, { ...(typeof model === "string" ? { model } : {}), maxTokens, system: REVIEW_SYSTEM, prompt: made.prompt }, cancel.signal);
-    if ("error" in got && got.maybeCharged && bound && claim) {
+    if ("error" in got && "maybeCharged" in got && got.maybeCharged && bound && claim) {
       // It may have reached the provider and been billed: the key stays taken
       // (in progress, then idempotency_lost), so a retry never buys it twice (Codex).
       claim = null;
@@ -1057,7 +1069,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
       await finishReview(who.tenant, bound, owner, reviewOf(got.result, made.sent)).catch((err) => opsError("gateway.review_finish_failed", err, { tenant: who.tenant }));
     }
     if (gone) return;
-    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : got.error, {}, got.error);
+    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : got.error === WALLET_ONLY_UNFUNDED ? ("message" in got && got.message) || "this reviewer is paid from wallet top-ups and there is not enough topped up — top up under Billing" : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "review", count: 1, provider: got.via, streaming: false });
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1149,16 +1161,19 @@ export async function secondOpinionOfRun(
     const got = await callSecondModel({ req: c.req, who: c.who, customer: c.customer, isGone: c.isGone, testRun: c.testRun }, c.payer, c.firstProvider, { model: c.model, maxTokens, system, prompt: made.prompt });
     if ("error" in got) {
       // Never sent: the hold is given back. Maybe sent: it stays at the worst case, and is said as that.
-      await settle(got.maybeCharged ? worst : null);
+      const maybe = "maybeCharged" in got && got.maybeCharged === true;
+      await settle(maybe ? worst : null);
       const message =
-        got.error === "model_not_allowed"
+        got.error === WALLET_ONLY_UNFUNDED
+          ? (("message" in got && got.message) || `${c.model} is paid from wallet top-ups and there is not enough topped up — top up under Billing`)
+          : got.error === "model_not_allowed"
           ? `${c.model} may not answer: a second opinion comes from another provider than this step's${c.testRun ? ", and a test run reaches read-safe hosts only" : ""}`
           : got.error === "payment_required"
             ? "the account's plan and wallet do not cover this call: upgrade or top up under Billing"
             : got.error === "too_many_requests"
               ? "too many model calls at once: try again in a moment"
               : `${c.model} cannot be reached here now (no key or no price for it on this platform, or the call failed)`;
-      return no(got.error === "model_not_allowed" ? 403 : (REVIEW_STATUS[got.error] ?? 503), got.error, message, got.maybeCharged ? { maybe_charged: true, cost_usd: worst } : {});
+      return no(got.error === "model_not_allowed" ? 403 : (REVIEW_STATUS[got.error] ?? 503), got.error, message, maybe ? { maybe_charged: true, cost_usd: worst } : {});
     }
     const usage = got.result.usage;
     // No usage back is not free: it is counted at the worst case, as the meter settles it at its estimate (Codex).
@@ -1301,7 +1316,10 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     if (!held.ok) {
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
       if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
-      return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode((held as { code?: string }).code));
+      // The meter's own status (FOL-784): a billing read that failed is a 503, a limit a 429, money a 402 with its code.
+      if (held.status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
+      if (held.status === 503) return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
+      return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode(held.code));
     }
     let charge = false;
     try {
@@ -1567,7 +1585,7 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
  *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
  *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
  *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
-async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal): Promise<ToolOutcome & { unsent?: true }> {
+async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: CallWho, customer: string, c: DebateCall, signal: AbortSignal, brand: Brand = "foldrun"): Promise<ToolOutcome & { unsent?: true }> {
   const q = { ...(c.options.model ? { model: c.options.model } : {}), maxTokens: c.options.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: c.prompt };
   // A test's runners may answer the second model themselves; the platform's never do (callSecondModel).
   const own = serverToolRunnersFn(who.tenant, who.keyId ?? null).consult;
@@ -1577,8 +1595,8 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
   // Only the door's own refusals prove nothing was sent (callSecondModel: 402 and 429 come before the send, another
   // provider is refused before the call). "unavailable" without maybeCharged may be a reset after the request went
   // out (the meter closed at nothing, UNSENT), so it is a failed call kept under its key, never run again (Codex).
-  const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && (got.error === "payment_required" || got.error === "too_many_requests" || got.error === "model_not_allowed");
-  if ("error" in got) return { state: "failed", error: { type: got.error, message: messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
+  const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && (got.error === "payment_required" || got.error === WALLET_ONLY_UNFUNDED || got.error === "too_many_requests" || got.error === "model_not_allowed");
+  if ("error" in got) return { state: "failed", error: { type: got.error, message: got.error === WALLET_ONLY_UNFUNDED && "message" in got && got.message ? sayInBrand(got.message, brand) : messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
   const usage = { input_tokens: got.result.usage.input_tokens, output_tokens: got.result.usage.output_tokens };
   const text = cleanText(got.result.text.trim().slice(0, RESULT_TEXT_MAX));
   if (!text) return { state: "failed", error: { type: "unavailable", message: `${got.result.model} gave no answer` }, usage };
@@ -1586,7 +1604,7 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
 }
 
 /** A debate refused at the door before anything was sent, as an HTTP status. */
-const UNSENT_STATUS: Record<string, number> = { payment_required: 402, too_many_requests: 429, model_not_allowed: 400 };
+const UNSENT_STATUS: Record<string, number> = { payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400 };
 
 /**
  * POST /v1/search, /v1/fetch, /v1/debate (FOL-520): `{input, options}` in, the tool routes' one envelope out —
@@ -1703,7 +1721,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     // The call's own deadline, never the caller's socket: a 202's work goes on after the caller leaves.
     const signal = AbortSignal.timeout(TOOL_DEADLINE_MS[tool]);
     const work: Promise<ToolOutcome & { unsent?: true }> = (
-      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal)
+      checked.tool === "search" ? runSearch(runners, checked, signal) : checked.tool === "fetch" ? runFetch(runners, checked, signal) : runDebate(req, who, payer, customer, checked, signal, brandOf(res))
     ).catch((err) => (opsError("gateway.tool_call_failed", err, { tenant: who.tenant, kind: tool }), { state: "failed" as const, error: { type: "unavailable", message: messageOf("unavailable") }, usage: zeroUsage(tool) }));
     const held = hold.hold ?? null;
     // In the drain's sight from dispatch, not only once detached: a SIGTERM during the wait still waits for it.
@@ -2040,11 +2058,13 @@ export const loginTools = (meterAs: CallWho): CallWho => {
  *  the payer is the latest round's; none yet (no round reached the meter)
  *  runs free. A call the meter refuses answers `unavailable`, costs nothing. */
 export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho; provider: SupplyProviderName } | null, hold: typeof holdToolCall = holdToolCall): ToolRunners {
-  const priced = async <T extends object>(tool: PricedTool, run: () => Promise<T>, refused: T): Promise<T> => {
+  const priced = async <T extends object>(tool: PricedTool, run: () => Promise<T>, refused: T): Promise<T | WalletRefusal> => {
     const p = payerOf();
     if (!p) return run();
     const h = await hold(p.who, tool, p.provider).catch(() => ({ ok: false as const, message: "the meter did not answer" }));
-    if (!h.ok) return refused;
+    // Refused for want of top-ups (FOL-784): said as that, with the meter's sentence (how to top up), never as
+    // "unavailable"; nothing ran and nothing is charged. Any other refusal answers as before.
+    if (!h.ok) return (h as { code?: string }).code === WALLET_ONLY_UNFUNDED ? { error: WALLET_ONLY_UNFUNDED, message: toolsMessage(h.message) } : refused;
     let ok = false;
     try {
       const r = await run();
@@ -2340,6 +2360,12 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
  * tools, and never on a Claude login (`secondModel`). The model is `q.model`
  * or the console's pair for `firstProvider`; it is never `firstProvider`
  * itself, and nothing falls back. Answers its text, or a typed refusal.
+ *
+ * Who pays (FOL-784, owner 15 Dec 2026): its own model's rule, through admitCall. With billing.plan_claude_only on,
+ * every provider but Anthropic is wallet-only (wallet-only.ts walletOnlyProviders), so a second model of another
+ * provider is held on top-ups alone — never plan credit, never free — and refused wallet_only_unfunded (said as
+ * that, with the door's sentence) when there is not enough topped up. A Claude second model (an OpenAI first model's
+ * pair) keeps today's rule: on a login it is metered as pay as you go (planCover false below), not on the plan.
  */
 export async function callSecondModel(
   c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean },
@@ -2347,7 +2373,7 @@ export async function callSecondModel(
   firstProvider: SupplyProviderName | null,
   q: { model?: string; maxTokens: number; system: string; prompt: string },
   signal?: AbortSignal,
-): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true }> {
+): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true } | WalletRefusal> {
   const refused = (error: ConsultError, maybeCharged = false) => (maybeCharged ? { error, maybeCharged: true as const } : { error });
   if (c.isGone() || signal?.aborted) return refused("unavailable");
   const model = q.model ?? (firstProvider ? secondModelOf(setting("models.second") as string | null, firstProvider) : null);
@@ -2393,7 +2419,8 @@ export async function callSecondModel(
     let size = 0;
     for await (const ch of cap.out as AsyncIterable<Buffer>) {
       size += ch.length;
-      if (head.status === 200 && size <= SECOND_REPLY_MAX) chunks.push(ch);
+      // A 402's own answer is kept too (small): its code says whether it is the top-ups' (FOL-784).
+      if ((head.status === 200 || head.status === 402) && size <= SECOND_REPLY_MAX) chunks.push(ch);
     }
     // Its hold is closed before anything else asks for one: an open estimate
     // would count against the key's limit (Codex review, FOL-416).
@@ -2402,6 +2429,21 @@ export async function callSecondModel(
     // any other answer may have been billed at the call's estimate.
     // So is a door that had nowhere to send it (no key, no login with room:
     // FOL-549, Codex review) — it says so in UNSENT.
+    // A second model paid from wallet top-ups only (every provider but Anthropic once plan credit pays Claude only,
+    // wallet-only.ts) with not enough topped up: said as that, with the door's sentence on how to top up (FOL-784).
+    if (head.status === 402) {
+      const e = (() => {
+        try {
+          return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { code?: unknown; message?: unknown } }).error;
+        } catch {
+          return undefined;
+        }
+      })();
+      // An amount-free sentence of its own, never the answer's message: that one has been through the catalog
+      // already (Codex r1), and the meter's may carry the account's balance and holds, which a delegated key and a
+      // run's model must not be shown (Codex r4).
+      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletRefusalText(`${target.provider}/${target.model}`) };
+    }
     if (head.status !== 200) return head.status === 402 ? refused("payment_required") : head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
     const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { content?: { type?: string; text?: unknown }[]; usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
