@@ -361,6 +361,9 @@ test("SerpApi extras (Codex, 16 Dec): a knowledge panel with only a website is d
   const cjk = runnersMod.withGoogleExtras({ answer_box: { answer: `${"文".repeat(998)}100`, link: "https://s.com" } }, [])[0]!.snippet;
   assert.ok(cjk.endsWith("文…"));
   for (const n of ["1,000", "1.25", "۱۰۰"]) assert.ok(runnersMod.withGoogleExtras({ answer_box: { answer: `${"文".repeat(998)}${n}`, link: "https://s.com" } }, [])[0]!.snippet.endsWith("文…"), n);
+  assert.ok(!/1…$/.test(runnersMod.withGoogleExtras({ answer_box: { answer: `${"word ".repeat(199)}1\u202f000 people`, link: "https://u.com" } }, [])[0]!.snippet));
+  // A tie in length: the organic spelling is kept.
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://x.com/%d9%85" } }, [{ url: "https://x.com/%D9%85", title: "X", snippet: "s", page_age: null }])[0]!.url, "https://x.com/%D9%85");
   // An escaped percent sign is a different page: %2520 is not %20.
   assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://t.com/a%2520b" } }, [{ url: "https://t.com/a%20b", title: "T", snippet: "s", page_age: null }]).length, 2);
   // A matched organic url loses its highlight directive too.

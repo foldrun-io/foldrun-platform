@@ -107,9 +107,9 @@ const text = (v: unknown, max = 1000): string => {
   const head = t.slice(0, Math.max(0, max - 1));
   const at = head.lastIndexOf(" ");
   let cut = at > max / 2 ? head.slice(0, at) : head;
-  // No space near the end (Chinese, Japanese): never end inside a number.
-  // Any script's digits (۱۰۰ too) and a number's own separators (1,000, 1.25).
-  if (cut === head && /\p{Nd}[.,٫٬]?$/u.test(cut) && /^[.,٫٬]?\p{Nd}/u.test(t.slice(cut.length))) cut = cut.replace(/\p{Nd}[\p{Nd}.,٫٬]*$/u, "");
+  // Never end inside a number: any script's digits (۱۰۰ too) and a number's
+  // separators (1,000, 1.25, 1 000), at a word cut or a hard one.
+  if (/\p{Nd}[.,٫٬ ]?$/u.test(cut) && /^[.,٫٬ ]?\p{Nd}/u.test(t.slice(cut.length))) cut = cut.replace(/\p{Nd}[\p{Nd}.,٫٬ ]*$/u, "");
   return safeText(`${cut.trimEnd()}…`);
 };
 
@@ -194,6 +194,7 @@ export function withGoogleExtras(data: Json, pages: SearchResult[]): SearchResul
     .map((q) => ({ q, answer: listAnswer(q) }))
     .filter(({ q, answer }) => isWebUrl(q.link) && text(q.question) && answer)
     .map(({ q, answer }) => ({ url: pageId(q.link as string), title: text(q.question, 300), snippet: answer, page_age: typeof q.date === "string" ? q.date : null }));
+  const organic = new Set<SearchResult>(pages);
   const seen = new Map<string, SearchResult>();
   const out: SearchResult[] = [];
   const add = (r: SearchResult): boolean => {
@@ -205,7 +206,9 @@ export function withGoogleExtras(data: Json, pages: SearchResult[]): SearchResul
     if (had) {
       // The first one's content stays; the shortest spelling of the page wins
       // (a percent-encoded Persian path can be five times the literal one).
-      if (url.length < had.url.length) had.url = url;
+      // On a tie the organic page's spelling wins: it is the one the caller's
+      // domain lists were most likely written against.
+      if (url.length < had.url.length || (url.length === had.url.length && organic.has(r))) had.url = url;
       return false;
     }
     const kept = { ...r, url };
