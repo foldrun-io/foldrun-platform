@@ -2883,7 +2883,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     } else if (poolOnly) return fail(res, 503, "the Claude subscription cannot be served on this installation", { "x-should-retry": "false" });
     else token = loginToken();
     if (!onWallet && !onPlatform) {
-      if (!token) return fail(res, 503, supplyBusy(), { "retry-after": "60" }, "supply_busy");
+      if (!token) return fail(res, 503, supplyBusy(), {}, undefined, "no_login_configured"); // the caller reads busy, no Retry-After (nothing resets); only the operator log says what is missing (Codex)
       credential = { authorization: `Bearer ${token}` };
       betaExtra = OAUTH_BETA;
     }
