@@ -264,7 +264,7 @@ test("FOL-784: the next interval is asked for before opening and again while hel
     await reconcileSocketTriggers([want(flow)]);
     assert.equal(asks.length, 2, "asked again while held");
     assert.equal(asks[1]!.key, key, "under the same key");
-    assert.ok(asks[1]!.usd > 0 && asks[1]!.usd < 0.01, "what the open slice has used is asked; the next slice, under the older rule now, is not the top-ups'");
+    assert.ok(asks[1]!.usd > 0.01, "the open slice began under the rule and runs on under it until cut: what it used and a slice ahead are still the top-ups'");
     assert.equal(asks[1]!.claudeOnly, true, "the open slice began under the rule: still the top-ups'");
     await closeAllSocketTriggers("test over");
     assert.ok(released.includes(key), "its interval let go on stop");

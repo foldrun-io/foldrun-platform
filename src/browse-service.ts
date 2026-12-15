@@ -21,7 +21,7 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing } from "./account-pod.ts";
+import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
@@ -226,12 +226,22 @@ export async function ensureBrowsePod(o: { token: string; tenant: string; runPod
   }
   const name = browsePodName(o.token);
   const uid = await runPodUid(o.runPod);
-  const pod = stampPricing(browsePodManifest({ token: o.token, seg, runPod: o.runPod, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, ...(uid ? { runPodUid: uid } : {}) }), billing().priceSnapshot?.() ?? null);
+  const snapshot = billing().priceSnapshot?.() ?? null;
+  // Its time held from the top-ups first, once plan credit pays Claude only
+  // (FOL-784): for its deadline, else an hour (a step's own limit). No room:
+  // the step goes on without it.
+  const no = await fundOneOffPod(o.tenant, "browse", name, o.deadlineSec ?? 3600, servicePodSize("browse"), snapshot);
+  if (no) {
+    log(`browse service: not started — ${no}`);
+    return false;
+  }
+  const pod = stampPricing(browsePodManifest({ token: o.token, seg, runPod: o.runPod, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, ...(uid ? { runPodUid: uid } : {}) }), snapshot);
   // The policy before the pod, in one apply: the pod is walled from its
   // first packet.
   const applied = await kc(["apply", "-f", "-"], [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n"));
   if (applied.status !== 0) {
     log(`browse service: could not create ${name}: ${(applied.err || applied.out).trim().split("\n").pop()}`);
+    await releaseOneOffPod(o.tenant, "browse", name);
     return false;
   }
   const ready = await kc(["wait", "--for=condition=Ready", `pod/${name}`, "-n", namespace(), "--timeout=120s"]);
@@ -336,7 +346,9 @@ async function deleteAndBill(name: string, tenant: string | null, createdAt: str
   await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
   if (!tenant || !createdAt) return;
   const secs = Math.max(1, (Date.now() - Date.parse(createdAt)) / 1000);
-  await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).catch(() => null);
+  const line = await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).then(() => true).catch(() => null);
+  // On the ledger: its hold goes (FOL-784); a write that failed keeps it for the sweep.
+  if (line) await releaseOneOffPod(tenant, "browse", name);
 }
 
 /** The step is over: its browse pod goes, billed for the time it held. */

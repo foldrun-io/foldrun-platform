@@ -1577,6 +1577,8 @@ class Held {
     // Its funded interval goes with it (FOL-784) once what it used is on the
     // ledger: slices still on their way keep it, and the orphan queue lets
     // it go when the last of them lands (Codex review).
+    // A funding ask in flight lands first, so its write cannot outlive this release.
+    if (this.funding) await Promise.race([this.funding.catch(() => null), new Promise((r) => setTimeout(r, 5_000).unref())]);
     const orphaned = this.slices.length > 0;
     if (orphaned) orphanSlices(this, this.slices.splice(0), this.holdKey || undefined);
     if (this.holdKey && !orphaned) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
@@ -1603,12 +1605,43 @@ class Held {
    *  the top-ups (each slice by its own price and rule — Codex review) and
    *  the next slice if that is theirs too. Null: held (or nothing to hold). */
   async fund(price: number): Promise<string | null> {
+    if (this.stopped) return null;
     if (!this.holdKey) this.holdKey = intervalKey(this.key); // opened while free: held from now on
-    const nextRule = deps.claudeOnly();
-    const usd = this.owedUsd(Date.now(), true) + (nextRule === true ? (deps.meterSliceMs / 3_600_000) * price : 0);
-    const no = await deps.funds(this.tenant, { workspace: this.workspace, key: this.holdKey, usd, claudeOnly: usd > 0 });
-    if (!no) this.fundedAt = Date.now();
-    return no;
+    // A slice ahead while the slice open now is the top-ups' (it runs on
+    // under the rule it began with until it is cut, whatever the switch
+    // says now; Codex r3) or the next one will be.
+    const ahead = this.claudeOnly === true || deps.claudeOnly() === true;
+    const usd = this.owedUsd(Date.now(), true) + (ahead ? (deps.meterSliceMs / 3_600_000) * price : 0);
+    const key = this.holdKey;
+    this.funding = (async () => {
+      const no = await deps.funds(this.tenant, { workspace: this.workspace, key, usd, claudeOnly: usd > 0 });
+      if (!no) this.fundedAt = Date.now();
+      return no;
+    })();
+    try {
+      const no = await this.funding;
+      // Stopped while it was asked: the hold it may have just written goes
+      // too, after the stop's own release (Codex r3).
+      if (this.stopped && this.released) await deps.release(this.tenant, key).catch(() => {});
+      return no;
+    } finally {
+      this.funding = null;
+    }
+  }
+
+  /** The funding in flight, if any: a stop waits for it before letting go. */
+  private funding: Promise<string | null> | null = null;
+  /** Asked on the lease clock: one at a time, never on the renewal's own path. */
+  private fundingOnClock = false;
+  fundOnClock(price: number, onRefused: (why: string) => void): void {
+    if (this.fundingOnClock || this.stopped) return;
+    this.fundingOnClock = true;
+    void this.fund(price)
+      .then((no) => {
+        if (no && !this.stopped) onRefused(no);
+      })
+      .catch(() => {})
+      .finally(() => (this.fundingOnClock = false));
   }
 
   /** Free now (repriced to nothing) and nothing owed: its hold goes (Codex review). */
@@ -1724,12 +1757,12 @@ async function renewAll(): Promise<void> {
         // slice has passed since it was last held, so a stalled reconcile
         // cannot let it run past what it was funded for (Codex review).
         const price = h.pricePerHour;
-        if (h.holdKey && price !== undefined && price > 0 && Date.now() - h.fundedAt > deps.meterSliceMs / 2) {
-          const no = await h.fund(price).catch(() => null);
-          if (no && held.get(k) === h) {
+        if (held.get(k) === h && h.holdKey && price !== undefined && price > 0 && Date.now() - h.fundedAt > deps.meterSliceMs / 2) {
+          h.fundOnClock(price, (no) => {
+            if (held.get(k) !== h) return;
             held.delete(k);
             track(h.stop(`the account cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
-          }
+          });
         }
       } else if (held.get(k) === h) {
         held.delete(k);

@@ -449,7 +449,16 @@ export async function reservationTotals(): Promise<{ count: number; usd: number 
  * Returns null when held (or nothing is enforced), else the refusal, with
  * its status and code (wallet_only_unfunded) and the way to top up.
  */
-export async function holdInterval(tenant: string, workspace: string, key: string, usd: number): Promise<{ status: number; code: string; message: string } | null> {
+export async function holdInterval(
+  tenant: string,
+  workspace: string,
+  key: string,
+  usd: number,
+  /** ifAbsent: held only if no hold is there yet (a pod being made whose
+   *  name a failed listing may have hidden); onTaken: told when this call
+   *  wrote the hold. */
+  opts: { ifAbsent?: boolean; onTaken?: () => void } = {},
+): Promise<{ status: number; code: string; message: string } | null> {
   if (!billing().enabled()) return null;
   const id = intervalId(tenant, key);
   // Compute the operator waived is charged nothing (as a pod's price says):
@@ -469,10 +478,12 @@ export async function holdInterval(tenant: string, workspace: string, key: strin
   };
   if (databaseEnabled()) {
     let refused: { status: number; code: string; message: string } | null = null;
+    let taken = false;
     await txHolding(async (t, c) => {
       await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
       await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
       const [old] = await t.select().from(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
+      if (old && opts.ifAbsent) return;
       await t.delete(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
       const held = await heldDb(tenant, null, t);
       const balance = await billing().balanceUsd(tenant, t);
@@ -487,13 +498,16 @@ export async function holdInterval(tenant: string, workspace: string, key: strin
         return;
       }
       await t.insert(reservations).values({ id, tenant, workspace, flow: null, runId: null, usd: amount.toString() });
+      taken = true;
     });
+    if (taken) opts.onTaken?.();
     return refused;
   }
   return withTenantLock(tenant, async () => {
     // Its old amount out first, as the database's delete does: the money
     // gate reads the holds itself.
     const before = readFile(tenant);
+    if (opts.ifAbsent && before.some((r) => r.id === id)) return null;
     const rows = before.filter((r) => r.id !== id);
     writeFile(tenant, rows);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
@@ -505,6 +519,7 @@ export async function holdInterval(tenant: string, workspace: string, key: strin
       return refusalOf(err);
     }
     writeFile(tenant, [...rows, { id, tenant, workspace, flow: null, runId: null, usd: amount, createdAt: new Date().toISOString() }]);
+    opts.onTaken?.();
     return null;
   });
 }

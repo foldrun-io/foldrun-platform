@@ -29,7 +29,7 @@ import { fingerprint, systemInstallSh, type RuntimeSpec } from "../../foldrun-co
 import { RUNTIME_CACHE, classDisk, heldCores, memoryGiB, resolveResources } from "../../foldrun-core/src/run-container.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
 import { anyMemoryMi } from "../../foldrun-core/src/resources.ts";
-import { kc, namespace, netOf, podNetIO } from "./account-pod.ts";
+import { kc, namespace, netOf, podNetIO, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
@@ -435,8 +435,15 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   let ran = false;
   let placed: number | null = null;
   let seenAt: number | null = null;
+  // Its time held from the top-ups first, once plan credit pays Claude only
+  // (FOL-784): for the longest a build may take.
+  const unfunded = await fundOneOffPod(tenant, "warm", name, warmMs() / 1000, warmPodSize(disk), pricing);
+  if (unfunded) return { log: [], error: `not warmed: ${unfunded}` };
   const applied = await kc(["apply", "-f", "-"], JSON.stringify(warmPodManifest(name, image, tenant, spec, disk)));
-  if (applied.status !== 0) return { log: [], error: `warm pod create failed: ${(applied.err || applied.out).slice(0, 300)}` };
+  if (applied.status !== 0) {
+    await releaseOneOffPod(tenant, "warm", name);
+    return { log: [], error: `warm pod create failed: ${(applied.err || applied.out).slice(0, 300)}` };
+  }
   try {
     const until = Date.now() + warmMs();
     const stored = runtimeStoreOn() && sharedLayerEnabled();
@@ -529,6 +536,8 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
         opsError("runtime_warm.bill_failed", err, { tenant }, "warn"),
       );
     }
+    // Its hold goes once its line is written (or it never ran) (FOL-784).
+    await releaseOneOffPod(tenant, "warm", name);
   }
 }
 
