@@ -87,7 +87,7 @@ interface Job {
   errorCode: string | null;
   errorStatus: number | null;
   facts: ReadFacts | null;
-  /** Who pays (FOL-569); null: read free (a gateway call's attached files, an install that does not charge);
+  /** Who pays (FOL-569); null: read free (an install that does not charge: a gateway call's attached files carry their payer where it does, D13);
    *  "invalid": a payer this worker cannot read, so the row is failed, never read free. */
   charge: ReadCharge | null | "invalid";
 }

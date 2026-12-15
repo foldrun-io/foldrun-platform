@@ -797,7 +797,7 @@ async function startLoopsOnce(): Promise<void> {
       // attached files send none and read only the text.
       // A paid read (FOL-569) is held and charged here, on the payer its row names; a row with none is a gateway
       // call's attached files (media: text, not charged) or an install that does not charge.
-      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal, charge: o.charge ?? { free: "a worker read with no payer: media: text, or extraction not charged" }, ...(o.lang ? { lang: o.lang } : {}), ...(o.ocr ? { ocr: o.ocr as "auto" | "always" | "never" } : {}) })));
+      m.startMediaReads((tenant, bytes, o) => x.withExtractSlot(tenant, o.actor, () => x.extractFile(tenant, bytes, { name: o.name, signal: o.signal, charge: o.charge ?? { free: "a worker read with no payer: extraction not billed (D13: media: text carries one where it is)" }, ...(o.lang ? { lang: o.lang } : {}), ...(o.ocr ? { ocr: o.ocr as "auto" | "always" | "never" } : {}) })));
     })
     .catch((err) => opsError("media_read.start_failed", err));
   // Rotated OAuth refresh tokens of released v2 leases reach the vault even

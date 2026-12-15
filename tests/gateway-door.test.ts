@@ -3484,6 +3484,51 @@ test("FOL-268: a key with mediaToText has a call's images read into text before 
   }
 });
 
+test("D13 (owner, 16 Dec 2026): a key's media: text is charged to the key's own payer, as its other tools are; refused for its charge, the image goes as it was and the header says why", async () => {
+  const { setMediaToTextForTests } = await import("../src/gateway-media.ts");
+  const { ExtractError } = await import("../src/extract.ts");
+  const charges: unknown[] = [];
+  let refuse = false;
+  setMediaToTextForTests({
+    configured: () => true,
+    priced: () => true,
+    extract: async (_t, b, o) => {
+      charges.push(o.charge);
+      if (refuse) throw new ExtractError(402, "payment_required", "top up");
+      return { text: `OCR of ${b.toString()}` };
+    },
+  });
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_media", { id: "km", gateway: { capUsd: 5, dailyUsd: null, mediaToText: true } });
+  const img = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("shot").toString("base64") } };
+  const send = (url: string) =>
+    fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: [{ type: "text", text: "what is this" }, img] }] }),
+    });
+  try {
+    await withDoor({ balance: 100 }, table, async ({ url, up }) => {
+      const r1 = await send(url);
+      assert.equal(r1.headers.get("foldrun-media-to-text"), "read=1; left=0");
+      await r1.text();
+      const c = charges[0] as { who: { tenant: string; job: string; jobLimits: unknown }; provider: string };
+      assert.equal(c.provider, "anthropic");
+      assert.equal(c.who.tenant, "acme");
+      assert.equal(c.who.job, "gateway:km", "the key's own job, as /v1/browse and /v1/docs are paid");
+      assert.deepEqual(c.who.jobLimits, { capUsd: 5, dailyUsd: null }, "held to the key's limits");
+      refuse = true;
+      const r2 = await send(url);
+      assert.equal(r2.status, 200, "the call still goes");
+      assert.equal(r2.headers.get("foldrun-media-to-text"), "read=0; left=1; refused=payment_required");
+      await r2.text();
+      assert.equal(JSON.parse(up.seen[1].body).messages[0].content[1].type, "image", "the image as it was, never read free");
+    });
+  } finally {
+    setMediaToTextForTests(null);
+  }
+});
+
 test("pricedModels keeps the priced models, pages them as the caller asked, and leaves a body that is not a list alone", () => {
   const body = JSON.stringify({ data: [{ id: "a" }, { id: "b" }, { id: "c" }], has_more: true, first_id: "a", last_id: "c" });
   assert.deepEqual(JSON.parse(door.pricedModels(body, "", (id) => id !== "a")), { data: [{ id: "b" }, { id: "c" }], has_more: false, first_id: "b", last_id: "c" });
@@ -3825,4 +3870,58 @@ test("FOL-784: a second model of another provider is paid from top-ups once plan
       else delete b.planClaudeOnly;
     }
   });
+});
+
+test("D12 (owner, 16 Dec 2026): a Claude second model is a Claude call once plan credit pays Claude only — on the plan's share of the login pool, as the account's own Claude calls; with the switch off, metered on a login, the wallet's in full", async () => {
+  const { billing } = await import("../src/billing.ts");
+  const b = billing() as unknown as Record<string, unknown>;
+  const saved = { planClaudeOnly: b.planClaudeOnly, has: Object.prototype.hasOwnProperty.call(b, "planClaudeOnly") };
+  const picks: { keyId: string; metered?: boolean }[] = [];
+  const records: { extra?: boolean }[] = [];
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+  door.setGatewayLoginAllowedForTests(() => true);
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick(who, _model, _now, metered) {
+      picks.push({ keyId: who.keyId, metered });
+      return { login: "a", token: "sk-ant-oat01-pool-a" };
+    },
+    async record(_who, c) {
+      records.push({ extra: c.extra });
+    },
+    async shareOf() {
+      return { windows: [] };
+    },
+  }));
+  try {
+    await withDoor({ noKey: true }, {}, async ({ up }) => {
+      // An OpenAI step's second opinion from Claude (the review or debate tool).
+      const ask = () => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "openai", { model: "anthropic/claude-x", maxTokens: 256, system: "s", prompt: "p" });
+      for (const on of [true, false]) {
+        b.planClaudeOnly = () => on;
+        picks.length = 0;
+        records.length = 0;
+        up.seen.length = 0;
+        const r = await ask();
+        // What the fake upstream answers is not the point here: where the call went and who it was told to.
+        assert.notEqual("error" in r ? r.error : null, "model_not_allowed", JSON.stringify(r));
+        assert.equal(up.seen.length, 1);
+        assert.equal(up.seen[0].headers.authorization, "Bearer sk-ant-oat01-pool-a", "on a login of the pool either way");
+        assert.deepEqual(picks, [{ keyId: "runs:acme", metered: !on }], on ? "the plan's share, as any Claude call" : "the wallet pays it in full, as before");
+        for (let i = 0; i < 20 && !records.length; i++) await new Promise((ok) => setTimeout(ok, 10));
+        assert.deepEqual(records, [{ extra: !on }], on ? "told to the pool as the plan's" : "told to the pool as paid");
+        usage.resetModelUsageForTests();
+      }
+      // Another provider's second model is never on a login: the switch does not move it (FOL-784's test covers who pays it).
+      b.planClaudeOnly = () => true;
+      picks.length = 0;
+      await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
+      assert.deepEqual(picks, [], "not the pool");
+    });
+  } finally {
+    if (saved.has) b.planClaudeOnly = saved.planClaudeOnly;
+    else delete b.planClaudeOnly;
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
+  }
 });

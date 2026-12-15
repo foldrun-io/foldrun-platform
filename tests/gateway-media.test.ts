@@ -66,3 +66,54 @@ test("FOL-268: at most MEDIA_BLOCKS_MAX blocks are read; the rest are counted as
   const out = await mediaToText("acme", body);
   assert.deepEqual([out.read, out.left], [MEDIA_BLOCKS_MAX, 3]);
 });
+
+// D13 (owner, 16 Dec 2026): media: text is charged at the extract tool's prices, to the key's tool payer.
+const PAYER = { who: { tenant: "acme", kind: "coding" as const, job: "gateway:k1" }, provider: "anthropic" as const };
+
+test("D13: where extraction is billed, each block is read on the key's payer; where it is not, free; asked for the payer only when there is a block to read", async () => {
+  const charges: unknown[] = [];
+  let asked = 0;
+  const payer = async () => (asked++, PAYER);
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async (_t, b, o) => (charges.push(o.charge), { text: `text of ${b.toString()}` }) });
+  const two = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [png, pdf] }] }));
+  const out = await mediaToText("acme", two, { payer });
+  assert.deepEqual([out.read, out.left, out.refused], [2, 0, undefined]);
+  assert.deepEqual(charges, [PAYER, PAYER], "every block charged to the payer, at extract's prices (extractFile)");
+  assert.equal(asked, 1, "the payer is asked once a call");
+  await mediaToText("acme", Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "no media" }] })), { payer });
+  assert.equal(asked, 1, "no block: nobody asked");
+  // Not billed (no billing, or every unit priced 0): read free, as extract is.
+  charges.length = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => false, extract: async (_t, _b, o) => (charges.push(o.charge), { text: "t" }) });
+  assert.equal((await mediaToText("acme", two, { payer })).read, 2);
+  assert.ok(charges.every((c) => typeof c === "object" && c !== null && "free" in c), JSON.stringify(charges));
+});
+
+test("D13: billed and nobody to charge, nothing is read (never free); a read refused for its charge leaves it and the rest as they were, and says why", async () => {
+  let reads = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => (reads++, { text: "t" }) });
+  const two = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [png, pdf] }] }));
+  for (const payer of [undefined, async () => null, async () => { throw new Error("db down"); }]) {
+    const none = await mediaToText("acme", two, payer ? { payer } : {});
+    assert.deepEqual([none.read, none.left, none.refused, none.body === two], [0, 2, "no_payer", true]);
+  }
+  assert.equal(reads, 0);
+  const { ExtractError } = await import("../src/extract.ts");
+  const { MediaReadFailed } = await import("../src/media-reads.ts");
+  for (const [err, code] of [
+    [new ExtractError(402, "payment_required", "top up"), "payment_required"],
+    [new ExtractError(402, "wallet_only_unfunded", "top up"), "wallet_only_unfunded"],
+    [new ExtractError(503, "not_priced", "extract is not priced on this platform yet"), "not_priced"],
+    [new MediaReadFailed("no", "payment_required", 402), "payment_required"],
+  ] as const) {
+    let tried = 0;
+    setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => { tried++; throw err; } });
+    const r = await mediaToText("acme", two, { payer: async () => PAYER });
+    assert.deepEqual([r.read, r.left, r.refused, r.body === two, tried], [0, 2, code, true, 1], `${code}: the next block is not tried`);
+  }
+  // A failure of the file itself is not a charge refusal: free, and the next block is still read.
+  let n = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => { if (n++ === 0) throw new ExtractError(502, "parser_failed", "bad file"); return { text: "t" }; } });
+  const one = await mediaToText("acme", two, { payer: async () => PAYER });
+  assert.deepEqual([one.read, one.left, one.refused], [1, 1, undefined]);
+});
