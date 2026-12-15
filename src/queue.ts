@@ -243,6 +243,10 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // re-run; a run already admitted coming back to the queue (a resume, a
   // hand-back) never does.
   await assertWaitingRoom(tenant, databaseEnabled() ? () => jobCountDb(tenant) : undefined);
+  // The prices it starts under (30 Oct 2026), taken before its hold, so the
+  // payer rule stamped on it (FOL-784) is the one the hold was judged by,
+  // not one a settings change made while a run.before hook ran (Codex review).
+  const snapshot = billing().priceSnapshot?.() ?? null;
   // FOL-595: the member it is admitted for, on the hold (recorded only).
   const hold = await reserveAdmission(tenant, workspace, flow, payer);
   // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
@@ -274,11 +278,10 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
     await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
   }
-  // The prices it starts under (30 Oct 2026): stamped and written before it
-  // is bound or queued, so its settlement and its `budget:` read the figures
-  // in force at admission — an operator's price change reaches the next
-  // run, never one already going.
-  const snapshot = billing().priceSnapshot?.() ?? null;
+  // The prices taken above: stamped and written before it is bound or
+  // queued, so its settlement and its `budget:` read the figures in force at
+  // admission — an operator's price change reaches the next run, never one
+  // already going.
   try {
     if (snapshot) run.pricing = snapshot;
     if (onPot) run.reservationId = hold!;

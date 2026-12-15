@@ -492,3 +492,16 @@ export async function releaseInterval(tenant: string, key: string): Promise<void
 export function intervalId(key: string): string {
   return `ivl-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
 }
+
+/** What funded intervals hold (FOL-784): only taken while plan credit pays
+ *  Claude only, and always the top-ups' — counted as theirs even after the
+ *  switch goes off, until each is let go (Codex review: a rollback must not
+ *  hand an interval's dollar back to the plan credit). */
+export async function intervalsHeldUsd(tenant: string): Promise<number> {
+  const q = orm();
+  if (q) {
+    const r = await q.execute(sql`SELECT COALESCE(SUM(usd), 0)::text AS held FROM reservations WHERE tenant = ${tenant} AND id LIKE 'ivl-%'`);
+    return Number((r.rows as { held: string }[])[0]?.held ?? 0);
+  }
+  return Number(readFile(tenant).filter((r) => r.id.startsWith("ivl-")).reduce((n, r) => n + r.usd, 0).toFixed(6));
+}

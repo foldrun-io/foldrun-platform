@@ -272,8 +272,16 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
     else if (e.usd < 0 && e.kind !== "expire" && billing().boughtOnlyLine?.(e) === true) e.bucket = "bought";
     else if (e.usd < 0 && e.kind !== "expire" && billing().oneWallet?.() === true) e.bucket = "any";
   }
-  // The rule was the bucket's input only: the line keeps the decision.
-  delete e.claudeOnly;
+  // The rule was the bucket's input only: the line keeps the decision, and
+  // the rule is kept off what is written (JSON skips a non-enumerable key;
+  // the database writes named columns) but readable by a second stamp — the
+  // database path stamps once under the ledger lock and again in appendDb,
+  // and that second call must not fall back to the rule now (Codex review).
+  if (Object.prototype.propertyIsEnumerable.call(e, "claudeOnly")) {
+    const v = e.claudeOnly;
+    delete e.claudeOnly;
+    if (typeof v === "boolean") Object.defineProperty(e, "claudeOnly", { value: v, enumerable: false, writable: true, configurable: true });
+  }
   return e;
 }
 
