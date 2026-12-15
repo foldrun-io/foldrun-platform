@@ -324,7 +324,7 @@ test("one account's refused credential — its own key, BYOK — is not a provid
 });
 
 test("a model error as a run records it now (\"… (HTTP 503)\", FOL-769) counts as the provider's, as \"API Error: 503 …\" did; a credential's as a credential's", () => {
-  const busy = "foldrun's Claude models are at their limit for now. This is on foldrun's side, not your plan or wallet: nothing was charged (HTTP 503)";
+  const busy = "Claude is busy right now. Please try again. (HTTP 503)";
   assert.match(busy, status.PROVIDER_ERROR);
   assert.match("API Error: 503 busy", status.PROVIDER_ERROR);
   assert.match("invalid key (HTTP 401)", status.CREDENTIAL_ERROR);

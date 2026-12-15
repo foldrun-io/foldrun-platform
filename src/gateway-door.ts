@@ -2883,7 +2883,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     } else if (poolOnly) return fail(res, 503, "the Claude subscription cannot be served on this installation", { "x-should-retry": "false" });
     else token = loginToken();
     if (!onWallet && !onPlatform) {
-      if (!token) return fail(res, 503, "this gateway cannot serve this key right now");
+      if (!token) return fail(res, 503, supplyBusy(), { "retry-after": "60" }, "supply_busy");
       credential = { authorization: `Bearer ${token}` };
       betaExtra = OAUTH_BETA;
     }
@@ -3998,12 +3998,13 @@ function drained(res: http.ServerResponse): Promise<void> {
 /** What a reply says about the provider's limits: the headers a login pool
  *  reads (login-pool usedUpUntil). */
 /** The refusal when every Claude login foldrun runs on is set aside
- *  (FOL-638): foldrun's side, said so, with when it comes back — not the
- *  person's plan, wallet or "account's rate limit". It never names how
- *  foldrun gets its models (owner, 8 Dec 2026, FOL-769: "user shouldnt know
- *  we use claude code logins"): no login, subscription or supply. */
-export function supplyBusy(when: string | null, free = true): string {
-  return `foldrun's Claude models are at their limit for now${when ? ` — back at about ${when} UTC` : ""}. This is on foldrun's side, not your plan or wallet${free ? ": nothing was charged" : ""}. Try again then, or pick a model from another provider with /model`;
+ *  (FOL-638): a plain "busy", nothing more (owner, 16 Dec 2026: "Claude is
+ *  busy right now. Please try again thats it … they should not know"): no
+ *  limit, no time, no side, no login, subscription or supply. When it comes
+ *  back stays in Retry-After only. `_when` and `_free` are kept so callers
+ *  need not change. */
+export function supplyBusy(_when?: string | null, _free = true): string {
+  return "Claude is busy right now. Please try again.";
 }
 /** Whether Anthropic's reply says the login is used up: any of the plan's
  *  own ("unified") limits, not its overage, rejected — the pool's own rule
@@ -4018,13 +4019,13 @@ export function usedUpReply(reply: Response): boolean {
 /** Seconds until `freeAt` (at least 60, at most a day), for Retry-After. */
 /** Past the plan's share with pay as you go on, while every Claude login is
  *  busy: the limit, then that the wallet will pay once a login is free. */
-export function walletBusy(limit: string, when: string | null): string {
-  return `${limit} — pay as you go is on, but foldrun's Claude models are all busy right now${when ? `; back at about ${when} UTC` : ""}. Try again then; the wallet pays for the call once it runs`;
+export function walletBusy(_limit?: string, _when?: string | null): string {
+  return supplyBusy();
 }
 /** What a wait says: past the share with pay as you go on (and a call the
  *  wallet would pay), the limit and the wallet; else foldrun's own supply. */
-function busyMessage(r: { message: string; wallet?: boolean; supply?: boolean; freeAt?: number }, freeCall: boolean, free = true): string {
-  return r.wallet && !r.supply && !freeCall ? walletBusy(r.message, busyWhen(r.freeAt)) : supplyBusy(busyWhen(r.freeAt), free);
+function busyMessage(_r: { message: string; wallet?: boolean; supply?: boolean; freeAt?: number }, _freeCall: boolean, _free = true): string {
+  return supplyBusy();
 }
 /** A pool refusal's `freeAt` (ms) as the ISO time retryAfterOf reads. */
 function busyAt(freeAt: number | undefined): string | null {
