@@ -238,6 +238,61 @@ test("an install without billing holds it free; an account that cannot pay is re
   }
 });
 
+test("FOL-784: the next interval is asked for before opening and again while held; it is let go on stop; each slice carries the rule it began under", async () => {
+  const srv = await wsServer();
+  const asks: { tenant: string; workspace: string; key: string; usd: number }[] = [];
+  const released: string[] = [];
+  const meters: { secs: number; claudeOnly?: boolean }[] = [];
+  let rule = true;
+  const f = fake({
+    price: () => 0.6,
+    funds: async (tenant, ask) => (ask && asks.push({ tenant, ...ask }), null),
+    release: async (_t, key) => void released.push(key),
+    claudeOnly: () => rule,
+    meter: async (_t, s) => void meters.push({ secs: s.secs, ...(s.claudeOnly !== undefined ? { claudeOnly: s.claudeOnly } : {}) }),
+  });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    assert.equal(asks.length, 1);
+    const key = asks[0]!.key;
+    assert.match(key, /^socket:acme\/desk\/feed:[0-9a-f]{12}$/, "a key of the holder's own");
+    assert.deepEqual({ ...asks[0], usd: Math.round(asks[0]!.usd * 1e6) / 1e6 }, { tenant: "acme", workspace: "desk", key, usd: 0.01, claudeOnly: true }, "one slice (60 s at 0.6/h) ahead, nothing owed yet");
+    await new Promise((r) => setTimeout(r, 50));
+    rule = false; // the switch moved: the slice open now keeps the rule it began under
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(asks.length, 2, "asked again while held");
+    assert.equal(asks[1]!.key, key, "under the same key");
+    assert.ok(asks[1]!.usd > 0.01, "the open slice began under the rule and runs on under it until cut: what it used and a slice ahead are still the top-ups'");
+    assert.equal(asks[1]!.claudeOnly, true, "the open slice began under the rule: still the top-ups'");
+    await closeAllSocketTriggers("test over");
+    assert.ok(released.includes(key), "its interval let go on stop");
+    assert.ok(meters.length >= 1);
+    assert.equal(meters[0]!.claudeOnly, true, "the slice began under the rule then");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("FOL-784: a held connection whose next interval cannot be funded is closed", async () => {
+  const srv = await wsServer();
+  let refuse = false;
+  const f = fake({ price: () => 0.6, funds: async (_t, ask) => (ask && refuse ? "cloud runs' compute is paid from wallet top-ups" : null), release: async () => {}, claudeOnly: () => true });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    refuse = true;
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(stateOf(f)?.state, "refused");
+    assert.equal(stateOf(f)?.reason, "no-funds");
+    assert.match(String(stateOf(f)?.lastError), /top-ups/);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("one copy holds a flow's connection: no lease, nothing opened; a lease lost closes it", async () => {
   const srv = await wsServer();
   const f = fake();
@@ -1105,5 +1160,62 @@ test("In/Out S3: a cursor written as another account is not resumed (no Last-Eve
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("FOL-784: a holder replaced for a changed file lets go of its own hold only; the new one is held before it opens, after the lease", async () => {
+  const srv = await wsServer();
+  const asks: string[] = [];
+  const released: string[] = [];
+  const order: string[] = [];
+  const f = fake({
+    price: () => 0.6,
+    funds: async (_t, ask) => (ask && (asks.push(ask.key), order.push("funds")), null),
+    release: async (_t, key) => void released.push(key),
+    claudeOnly: () => true,
+    takeLease: async (k) => (order.push("lease"), f.leases.add(k), true),
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    const first = asks[0]!;
+    assert.deepEqual(order.slice(0, 2), ["lease", "funds"], "the lease first, then the hold");
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}?v=2`))]);
+    await until("connected again", () => stateOf(f)?.state === "connected" && asks.length >= 2);
+    const second = asks.at(-1)!;
+    assert.notEqual(second, first, "the new holder has its own key");
+    assert.ok(released.includes(first), "the old one let go of its own");
+    assert.ok(!released.includes(second), "and not the new one's");
+  } finally {
+    await closeAllSocketTriggers("test over");
+    await srv.close();
+  }
+});
+
+test("FOL-784: a stopped holder whose last slices could not reach the ledger keeps its hold until they land", async () => {
+  const srv = await wsServer();
+  const released: string[] = [];
+  let ledgerUp = false;
+  let key = "";
+  fake({
+    price: () => 0.6,
+    funds: async (_t, ask) => (ask && (key = ask.key), null),
+    release: async (_t, k) => void released.push(k),
+    claudeOnly: () => true,
+    meter: async () => {
+      if (!ledgerUp) throw new Error("ledger down");
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("held", () => key !== "");
+    await new Promise((r) => setTimeout(r, 30));
+    await closeAllSocketTriggers("test over");
+    assert.ok(!released.includes(key), "slices still owed: the hold stays");
+    ledgerUp = true;
+    await reconcileSocketTriggers([]); // settles the orphans
+    await until("released", () => released.includes(key));
+  } finally {
+    await srv.close();
   }
 });

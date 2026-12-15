@@ -72,7 +72,7 @@ const FLOOR_USD = 0.01;
  * run has no history to hold against, but it is still one more run in
  * flight, and the next admission must see it.
  */
-export async function expectedRunUsd(tenant: string, workspace: string, flow: string | null | undefined): Promise<number> {
+export async function expectedRunUsd(tenant: string, workspace: string, flow: string | null | undefined, claudeOnly?: boolean): Promise<number> {
   const exposure = Number(settingText("FOLDRUN_MAX_RUN_EXPOSURE"));
   if (Number.isFinite(exposure) && exposure > 0) return exposure;
   if (!flow) return FLOOR_USD;
@@ -80,10 +80,19 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   // B3b-3) may have most of it on step lines a boundary booked, and its
   // final line says the whole (`runTotalUsd`) — counted when it ran a step,
   // whatever it cost. Every other line as before: by its charge.
+  // What a plan covered counts too (split.coveredUsd, FOL-784): a run whose
+  // compute the plan carried was written at nothing, and once plan credit
+  // pays Claude only that compute is the top-ups' — a flow known to cost a
+  // dollar must not be held at a cent because its history was covered.
+  // Only while that rule is on: with it off a covered run costs the wallet
+  // nothing, and the older estimate (and a workspace budget's room) stands
+  // (Codex review).
+  const withCovered = claudeOnly ?? billing().planClaudeOnly?.() === true;
+  const covered = (e: { split?: { coveredUsd?: number } }) => (withCovered ? Math.max(0, e.split?.coveredUsd ?? 0) : 0);
   const charges = (await readLedger(tenant))
-    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0))
+    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0 || covered(e) > 0))
     .slice(-SAMPLE)
-    .map((e) => e.runTotalUsd ?? -e.usd);
+    .map((e) => (e.runTotalUsd ?? -e.usd) + covered(e));
   if (!charges.length) return FLOOR_USD;
   const mean = Number((charges.reduce((n, v) => n + v, 0) / charges.length).toFixed(6));
   return mean > 0 ? mean : FLOOR_USD;
@@ -162,6 +171,11 @@ export async function reserveAdmission(
   /** FOL-595: the member the run is for (a user id), written on the hold;
    *  null: unattributed. Changes nothing about what is admitted. */
   payer: string | null = null,
+  /** FOL-784: the payer rule of the price snapshot the run is stamped with;
+   *  the hold is judged by it, and one admitted under plan-credit-pays-
+   *  Claude-only is named so (`rco-`), so it stays the top-ups' after a
+   *  rollback (topUpsOnlyHeldUsd). Absent: the rule now. */
+  claudeOnly?: boolean,
 ): Promise<string | null> {
   const wsBudget = workspaceBudget(tenant, workspace);
   const acBudget = accountBudget(tenant);
@@ -170,9 +184,11 @@ export async function reserveAdmission(
   // No subscription, no new paid work (23 Nov 2026): refused before any
   // money is read or held, whatever the balance says (entitlement.ts).
   // The run door (FOL-713 B3b-4): a switched account is answered as anyone.
+  // The rule resolved once (Codex review): the estimate, the gate and the name read the same.
+  const rule = money ? (claudeOnly ?? billing().planClaudeOnly?.() === true) : false;
   if (money) await requireSubscription(tenant, { fresh: true, door: "run" });
-  const expected = await expectedRunUsd(tenant, workspace, flow);
-  const id = `rsv-${crypto.randomBytes(8).toString("hex")}`;
+  const expected = await expectedRunUsd(tenant, workspace, flow, rule);
+  const id = `${rule ? "rco" : "rsv"}-${crypto.randomBytes(8).toString("hex")}`;
   const row: Reservation = { id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected, createdAt: new Date().toISOString() };
 
   if (databaseEnabled()) {
@@ -203,7 +219,7 @@ export async function reserveAdmission(
         // second one from the pool while this one and the account's lock are
         // held (db.ts onConnection; 9 Dec 2026, a burst of one account's
         // starts deadlocked a pool of 2 until its connect timeout).
-        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance }));
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance, ...(money && billing().claudeOnlyAt ? { claudeOnly: rule } : {}) }));
       }
       onPot = pot;
       if (acBudget) {
@@ -226,7 +242,7 @@ export async function reserveAdmission(
   return withTenantLock(tenant, async () => {
     const rows = readFile(tenant);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
-    if (money) await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: expected, balance: await billing().balanceUsd(tenant) });
+    if (money) await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: expected, balance: await billing().balanceUsd(tenant), ...(billing().claudeOnlyAt ? { claudeOnly: rule } : {}) });
     if (acBudget) checkBudget("this account", acBudget, await accountWindowSpendUsd(tenant, acBudget.period), heldUsd, "the account's AGENTS.md");
     if (wsBudget) {
       const wsHeld = rows.filter((r) => r.workspace === workspace).reduce((n, r) => n + r.usd, 0);
@@ -326,7 +342,7 @@ export async function dropReservation(tenant: string, id: string | null): Promis
   if (!id) return;
   const q = orm();
   if (q) {
-    await q.delete(reservations).where(sql`${reservations.id} = ${id}`);
+    await q.delete(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
     return;
   }
   await withTenantLock(tenant, async () => writeFile(tenant, readFile(tenant).filter((r) => r.id !== id)));
@@ -379,7 +395,7 @@ export async function sweepReservations(tenant: string, now = Date.now()): Promi
       if ((await billing().runOwed?.(tenant, r.runId).catch(() => true)) === true) continue;
       await releaseReservation(tenant, r.runId);
       released++;
-    } else if (now - Date.parse(r.createdAt) > 3600_000) {
+    } else if (now - Date.parse(r.createdAt) > (r.id.startsWith("ivl-") ? INTERVAL_SWEEP_MS : 3600_000)) {
       // A pot admission is fenced (FOL-713 B3b-4, r41-P2): under the ledger
       // lock, still unbound, it ends with its void line, its holds void and
       // its row gone, together — a bind that comes later finds the void and
@@ -414,3 +430,126 @@ export async function reservationTotals(): Promise<{ count: number; usd: number 
   for (const t of tenants) for (const r of readFile(t)) { count++; usd += r.usd; }
   return { count, usd: Number(usd.toFixed(6)) };
 }
+
+// ------------------------------------------------------ funded intervals
+
+/**
+ * Metered work outside a run (FOL-784): an account pod's life, a trigger
+ * socket's next slice. Once plan credit pays Claude only, that work is the
+ * top-ups', and it is HELD before it is opened or kept: the amount it may
+ * cost until it is next asked about is written as a reservation of its own,
+ * under the same locks and the same money gate a run's admission takes
+ * (billing().assertFunds with `compute`), so a run, a call or another
+ * interval judged after it sees it. Asked again with a new amount (the next
+ * slice, a pod's age so far plus the next minutes) the row is replaced, and
+ * judged with its own old amount out. Refused: the old hold stays — the
+ * caller stops the work, settles what it used, and lets go. A crashed
+ * holder's row is swept within the hour (sweepReservations: no run).
+ *
+ * Returns null when held (or nothing is enforced), else the refusal, with
+ * its status and code (wallet_only_unfunded) and the way to top up.
+ */
+export async function holdInterval(
+  tenant: string,
+  workspace: string,
+  key: string,
+  usd: number,
+  /** ifAbsent: held only if no hold is there yet (a pod being made whose
+   *  name a failed listing may have hidden); onTaken: told when this call
+   *  wrote the hold. */
+  opts: { ifAbsent?: boolean; onTaken?: () => void } = {},
+): Promise<{ status: number; code: string; message: string } | null> {
+  if (!billing().enabled()) return null;
+  const id = intervalId(tenant, key);
+  // Compute the operator waived is charged nothing (as a pod's price says):
+  // nothing to hold, and a hold from before the waiver goes (Codex review).
+  const w = await billing().waive(tenant, null);
+  if (w?.compute && !w.plan) {
+    await dropReservation(tenant, id);
+    return null;
+  }
+  const amount = Math.max(0, Math.round(usd * 1e6) / 1e6);
+  const refusalOf = (err: unknown) => {
+    const e = err as { status?: unknown; code?: unknown; message?: unknown };
+    // Only a refusal of the money is a refusal; anything else (a database
+    // that did not answer) is thrown, and the caller keeps what it has.
+    if (typeof e?.status !== "number" || e.status >= 500) throw err;
+    return { status: e.status, code: typeof e.code === "string" ? e.code : "payment_required", message: typeof e.message === "string" ? e.message : String(err) };
+  };
+  if (databaseEnabled()) {
+    let refused: { status: number; code: string; message: string } | null = null;
+    let taken = false;
+    await txHolding(async (t, c) => {
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
+      const [old] = await t.select().from(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
+      if (old && opts.ifAbsent) return;
+      await t.delete(reservations).where(sql`${reservations.id} = ${id} AND ${reservations.tenant} = ${tenant}`);
+      const held = await heldDb(tenant, null, t);
+      const balance = await billing().balanceUsd(tenant, t);
+      try {
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: amount, balance, compute: true, claudeOnly: true }));
+      } catch (err) {
+        refused = refusalOf(err);
+        // The old hold stays until the caller has stopped the work and its
+        // charge has landed (releaseInterval): money already owed is not
+        // free for another admission meanwhile (Codex review).
+        if (old) await t.insert(reservations).values(old);
+        return;
+      }
+      await t.insert(reservations).values({ id, tenant, workspace, flow: null, runId: null, usd: amount.toString() });
+      taken = true;
+    });
+    if (taken) opts.onTaken?.();
+    return refused;
+  }
+  return withTenantLock(tenant, async () => {
+    // Its old amount out first, as the database's delete does: the money
+    // gate reads the holds itself.
+    const before = readFile(tenant);
+    if (opts.ifAbsent && before.some((r) => r.id === id)) return null;
+    const rows = before.filter((r) => r.id !== id);
+    writeFile(tenant, rows);
+    const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
+    try {
+      await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true });
+    } catch (err) {
+      // Refused or not, the old hold stays until releaseInterval.
+      writeFile(tenant, before);
+      return refusalOf(err);
+    }
+    writeFile(tenant, [...rows, { id, tenant, workspace, flow: null, runId: null, usd: amount, createdAt: new Date().toISOString() }]);
+    opts.onTaken?.();
+    return null;
+  });
+}
+
+/** The interval's work has stopped and what it used is on the ledger: its hold goes. */
+export async function releaseInterval(tenant: string, key: string): Promise<void> {
+  await dropReservation(tenant, intervalId(tenant, key));
+}
+
+/** The row id an interval is held under: one per key, so asking again replaces it. */
+export function intervalId(tenant: string, key: string): string {
+  // The account in it too: a pod's name is not unique across accounts (Codex review).
+  return `ivl-${crypto.createHash("sha256").update(`${tenant}\0${key}`).digest("hex").slice(0, 24)}`;
+}
+
+/** What funded intervals and runs admitted under plan-credit-pays-Claude-
+ *  only hold (FOL-784: `ivl-`, `rco-`): always the top-ups' — counted as
+ *  theirs even after the switch goes off, until each is let go (Codex
+ *  review: a rollback must not hand their dollars back to the plan credit). */
+export async function topUpsOnlyHeldUsd(tenant: string): Promise<number> {
+  const q = orm();
+  if (q) {
+    const r = await q.execute(sql`SELECT COALESCE(SUM(usd), 0)::text AS held FROM reservations WHERE tenant = ${tenant} AND (id LIKE 'ivl-%' OR id LIKE 'rco-%')`);
+    return Number((r.rows as { held: string }[])[0]?.held ?? 0);
+  }
+  return Number(readFile(tenant).filter((r) => r.id.startsWith("ivl-") || r.id.startsWith("rco-")).reduce((n, r) => n + r.usd, 0).toFixed(6));
+}
+
+/** A funded interval no holder asked about for this long is a crashed
+ *  holder's (FOL-784): pools and sockets ask again within minutes, and a
+ *  one-off pod (a step's browse pod, a warm build) keeps its hold for as
+ *  long as it lives, which a step's own limit (8 h at most) bounds. */
+const INTERVAL_SWEEP_MS = 24 * 3600_000;

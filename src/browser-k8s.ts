@@ -67,6 +67,7 @@ import {
   runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
+  fundAccountPods,
   serviceHost,
   serviceManifest,
   type AccountPodKind,
@@ -218,5 +219,8 @@ export const browserPolicyManifests = (seg: string) => policyManifests(BROWSER, 
 export const ensureBrowserPod = (tenant: string, log?: (line: string) => void, opts?: { pod?: string }) => ensureAccountPod(BROWSER, tenant, log, opts);
 
 export const reapIdleBrowserPods = (tenantOf?: (seg: string) => string | null, busy?: Set<string> | null) => reapIdleAccountPods(BROWSER, tenantOf, busy);
+
+/** Live pods made under plan-credit-pays-Claude-only, funded again or stopped (FOL-784, account-pod.ts). */
+export const fundBrowserPods = (tenantOf?: (seg: string) => string | null) => fundAccountPods(BROWSER, tenantOf);
 
 export const deleteBrowserPod = (tenant: string) => deleteAccountPod(BROWSER, tenant);

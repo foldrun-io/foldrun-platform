@@ -32,6 +32,7 @@ import {
   runnerRuntime,
   policyManifests,
   reapIdleAccountPods,
+  fundAccountPods,
   serviceHost,
   serviceManifest,
   type AccountPodInfo,
@@ -196,5 +197,8 @@ export const idleSearchPods = (pods: AccountPodInfo[], busy: Set<string>, now = 
   idleAccountPods(pods, busy, now, idle);
 
 export const reapIdleSearchPods = (tenantOf?: (seg: string) => string | null, busy?: Set<string> | null) => reapIdleAccountPods(SEARCH, tenantOf, busy);
+
+/** Live pods made under plan-credit-pays-Claude-only, funded again or stopped (FOL-784, account-pod.ts). */
+export const fundSearchPods = (tenantOf?: (seg: string) => string | null) => fundAccountPods(SEARCH, tenantOf);
 
 export const deleteSearchPod = (tenant: string) => deleteAccountPod(SEARCH, tenant);

@@ -29,7 +29,7 @@ import { fingerprint, systemInstallSh, type RuntimeSpec } from "../../foldrun-co
 import { RUNTIME_CACHE, classDisk, heldCores, memoryGiB, resolveResources } from "../../foldrun-core/src/run-container.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
 import { anyMemoryMi } from "../../foldrun-core/src/resources.ts";
-import { kc, namespace, netOf, podNetIO } from "./account-pod.ts";
+import { kc, namespace, netOf, podNetIO, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
@@ -435,8 +435,21 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   let ran = false;
   let placed: number | null = null;
   let seenAt: number | null = null;
-  const applied = await kc(["apply", "-f", "-"], JSON.stringify(warmPodManifest(name, image, tenant, spec, disk)));
-  if (applied.status !== 0) return { log: [], error: `warm pod create failed: ${(applied.err || applied.out).slice(0, 300)}` };
+  // The manifest first: one that cannot be built takes no hold (Codex r5).
+  const manifest = JSON.stringify(warmPodManifest(name, image, tenant, spec, disk));
+  // Its time held from the top-ups first, once plan credit pays Claude only
+  // (FOL-784): the poll's bound, the pod's own minute past it, and the
+  // packing and clean-up after (Codex r4).
+  const unfunded = await fundOneOffPod(tenant, "warm", name, warmMs() / 1000 + 180, warmPodSize(disk), pricing);
+  if (unfunded) return { log: [], error: `not warmed: ${unfunded}` };
+  const applied = await kc(["apply", "-f", "-"], manifest);
+  if (applied.status !== 0) {
+    // Let go only when the pod is surely not there; an apply whose answer
+    // was lost keeps its hold for the sweep (Codex r5).
+    const there = await kc(["get", "pod", name, "-n", namespace(), "--ignore-not-found", "-o", "name"]);
+    if (there.status === 0 && !there.out.trim()) await releaseOneOffPod(tenant, "warm", name);
+    return { log: [], error: `warm pod create failed: ${(applied.err || applied.out).slice(0, 300)}` };
+  }
   try {
     const until = Date.now() + warmMs();
     const stored = runtimeStoreOn() && sharedLayerEnabled();
@@ -520,15 +533,20 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
     // The account pays for the seconds the pod held and the bytes it moved,
     // whether the build worked or not: the capacity was used either way.
     // Keyed by the pod and its start, so it is written once.
+    let billed = !ran;
     if (ran) {
       // Seen on a node but its placement time unreadable: from when it was
       // first seen running, never from the request (it may have waited).
       const from = new Date(Math.max(placed ?? seenAt ?? Date.now(), startedAt.getTime()));
       const secs = Math.max(1, (Date.now() - from.getTime()) / 1000);
-      await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...warmPodSize(disk), pricing }).catch((err) =>
-        opsError("runtime_warm.bill_failed", err, { tenant }, "warn"),
+      billed = await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...warmPodSize(disk), pricing }).then(
+        () => true,
+        (err) => (opsError("runtime_warm.bill_failed", err, { tenant }, "warn"), false),
       );
     }
+    // Its hold goes once its line is written, or it never ran (FOL-784); a
+    // failed write keeps it for the sweep (Codex r4).
+    if (billed) await releaseOneOffPod(tenant, "warm", name);
   }
 }
 
