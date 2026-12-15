@@ -252,7 +252,7 @@ test("everything in storage/public/ gets a link, written where the next step can
       fs.mkdirSync(path.join(ws, "storage", "public", "gbp"), { recursive: true });
       fs.writeFileSync(path.join(ws, "storage", "public", "gbp", "nsw.jpg"), "IMG");
 
-      const first = await syncPublicShares("acct", "desk");
+      const first = await syncPublicShares("acct", "desk", { withhold: () => null });
       assert.deepEqual(first.added, ["storage/public/gbp/nsw.jpg"]);
       const url = first.urls["storage/public/gbp/nsw.jpg"];
       assert.match(url, /^https:\/\/example\.test\/s\/.+/);
@@ -269,7 +269,7 @@ test("everything in storage/public/ gets a link, written where the next step can
 
       // Running again is not a second publish — the URL has to be stable, or a
       // link handed out on one step stops matching on the next.
-      const second = await syncPublicShares("acct", "desk");
+      const second = await syncPublicShares("acct", "desk", { withhold: () => null });
       assert.deepEqual(second.added, [], "already shared");
       assert.equal(second.urls["storage/public/gbp/nsw.jpg"], url, "the URL must not churn");
     });
@@ -286,7 +286,7 @@ test("auto-shared links do not expire — a public asset URL that dies is a sile
     await inTempData(async (_root, ws) => {
       fs.mkdirSync(path.join(ws, "storage", "public"), { recursive: true });
       fs.writeFileSync(path.join(ws, "storage", "public", "a.jpg"), "IMG");
-      await syncPublicShares("acct", "desk");
+      await syncPublicShares("acct", "desk", { withhold: () => null });
       const share = (await listShares("acct", "desk")).find((s) => s.path === "storage/public/a.jpg");
       assert.ok(share);
       assert.equal(share!.expiresAt, null);
@@ -297,6 +297,335 @@ test("auto-shared links do not expire — a public asset URL that dies is a sile
   }
 });
 
+test("a file in storage/public/ that holds a secret gets no link, and the link it had is revoked (FOL-782)", async () => {
+  const previous = process.env.FOLDRUN_PUBLIC_URL;
+  process.env.FOLDRUN_PUBLIC_URL = "https://example.test";
+  try {
+    await inTempData(async (_root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "report.txt"), "all fine");
+      fs.writeFileSync(path.join(dir, "logo.png"), "IMG");
+      const first = await syncPublicShares("acct", "desk", { withhold: () => null });
+      assert.deepEqual(first.added, ["storage/public/logo.png", "storage/public/report.txt"]);
+      const oldUrl = first.urls["storage/public/report.txt"];
+
+      // A later step writes a secret into the file that is already public.
+      fs.writeFileSync(path.join(dir, "report.txt"), "key=SECRET-VALUE-123456789");
+      const withhold = (_rel: string, bytes: Buffer) => (bytes.toString("utf8").includes("SECRET-VALUE-123456789") ? "it holds the secret STRIPE_KEY" : null);
+      const second = await syncPublicShares("acct", "desk", { withhold });
+      assert.deepEqual(second.withheld, [{ path: "storage/public/report.txt", why: "it holds the secret STRIPE_KEY", revoked: 1 }]);
+      assert.equal(second.urls["storage/public/report.txt"], undefined, "not in the manifest");
+      assert.ok(second.urls["storage/public/logo.png"], "the clean file keeps its link");
+      const live = (await listShares("acct", "desk")).filter((s) => !s.revokedAt && s.path === "storage/public/report.txt");
+      assert.equal(live.length, 0, "the old link no longer serves it");
+      assert.ok(!JSON.stringify(JSON.parse(fs.readFileSync(path.join(ws, "storage", "public-urls.json"), "utf8"))).includes(oldUrl.split("/s/")[1]!));
+
+      // A checker that throws withholds too: unread is never published.
+      const third = await syncPublicShares("acct", "desk", { withhold: (rel: string) => { if (rel.endsWith("logo.png")) throw new Error("io"); return null; } });
+      assert.equal(third.withheld?.[0]?.path, "storage/public/logo.png");
+      assert.match(third.withheld![0]!.why, /could not be checked/);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
+    else process.env.FOLDRUN_PUBLIC_URL = previous;
+  }
+});
+
+// ---------- FOL-782: checked versions (owner, 15 Dec 2026) ----------
+
+const withOrigin = async (body: () => Promise<void>, origin: string | null = "https://example.test") => {
+  const previous = process.env.FOLDRUN_PUBLIC_URL;
+  if (origin === null) delete process.env.FOLDRUN_PUBLIC_URL;
+  else process.env.FOLDRUN_PUBLIC_URL = origin;
+  try {
+    await body();
+  } finally {
+    if (previous === undefined) delete process.env.FOLDRUN_PUBLIC_URL;
+    else process.env.FOLDRUN_PUBLIC_URL = previous;
+  }
+};
+const clean = () => null;
+const served = async (url: string) => {
+  const hit = await resolveShare(url.split("/s/")[1]!);
+  const got = hit ? await hit.open() : null;
+  return got ? Buffer.from(await new Response(got.body).arrayBuffer()).toString() : null;
+};
+
+test("an automatic link serves the checked version only: a later edit is not served until a check passes it", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "r.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "version one");
+      const { urls } = await syncPublicShares("acct", "desk", { withhold: clean });
+      const url = urls["storage/public/r.txt"]!;
+      assert.equal(await served(url), "version one");
+
+      fs.writeFileSync(f, "version two, not checked yet");
+      assert.equal(await served(url), "version one", "the link still serves the checked copy, never the unchecked edit");
+      const hit = await resolveShare(url.split("/s/")[1]!);
+      assert.equal((await hit?.read())?.toString(), "version one");
+      assert.equal(await hit?.size(), "version one".length);
+
+      const again = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.equal(again.urls["storage/public/r.txt"], url, "the same link, now for the checked new version");
+      assert.equal(await served(url), "version two, not checked yet");
+    });
+  });
+});
+
+test("a link minted before the check (no checked version) serves nothing until a check passes its file", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "old.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "from before");
+      const legacy = await createShare("acct", "desk", "storage/public/old.txt", { ttlDays: null, createdBy: "storage/public" });
+      assert.equal(await resolveShare(legacy.token), null);
+      const { urls } = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.ok(urls["storage/public/old.txt"]!.endsWith(legacy.token), "the same link, now checked");
+      assert.equal(await served(urls["storage/public/old.txt"]!), "from before");
+    });
+  });
+});
+
+test("a person's own link to a public file is left alone; the manifest gets a checked automatic link", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "m.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "hello");
+      const manual = await createShare("acct", "desk", "storage/public/m.txt", { ttlDays: 7, createdBy: "ana@example.com" });
+      const { urls } = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.ok(!urls["storage/public/m.txt"]!.endsWith(manual.token));
+      const auto = (await listShares("acct", "desk")).find((x) => x.createdBy === "storage/public" && x.path === "storage/public/m.txt");
+      assert.ok(auto?.checked);
+    });
+  });
+});
+
+test("an inconclusive check withholds the file this time but is not remembered", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "t.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "fine");
+      const first = await syncPublicShares("acct", "desk", { withhold: () => { throw new Error("io"); } });
+      assert.match(first.withheld![0]!.why, /could not be checked/);
+      const second = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.ok(second.urls["storage/public/t.txt"]);
+    });
+  });
+});
+
+test("pruning old links keeps the record of a version found holding a secret", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "p.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "secret inside");
+      await syncPublicShares("acct", "desk", { withhold: () => "it holds the secret P" });
+      assert.equal(await pruneShares(-1), 0, "nothing pruned: the only dead record is the withheld one");
+      assert.equal((await listShares("acct", "desk")).length, 0, "a withheld record is not a link, and is not listed as one");
+      const later = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.equal(later.withheld?.[0]?.why, "an earlier run found a secret in this exact file");
+    });
+  });
+});
+
+test("withheld bytes stay withheld under another name", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "a.txt"), "the same secret bytes");
+      await syncPublicShares("acct", "desk", { withhold: () => "it holds the secret A" });
+      fs.renameSync(path.join(dir, "a.txt"), path.join(dir, "renamed.txt"));
+      const later = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.equal(later.withheld?.[0]?.path, "storage/public/renamed.txt");
+      assert.equal(later.urls["storage/public/renamed.txt"], undefined);
+    });
+  });
+});
+
+test("two passes at once: the one that finds a secret wins, the other mints nothing for those bytes", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "c.txt"), "contested");
+      const [a, b2] = await Promise.all([
+        syncPublicShares("acct", "desk", { withhold: () => "it holds the secret C" }),
+        syncPublicShares("acct", "desk", { withhold: clean }),
+      ]);
+      assert.equal(a.withheld?.[0]?.why, "it holds the secret C");
+      assert.equal(b2.urls["storage/public/c.txt"], undefined, "the second pass waited and saw the first one's finding");
+      assert.equal((await listShares("acct", "desk")).filter((x) => !x.revokedAt).length, 0);
+    });
+  });
+});
+
+test("an unreadable public file loses a person's link too", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "big.bin");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "0123456789");
+      const manual = await createShare("acct", "desk", "storage/public/big.bin", { ttlDays: 7, createdBy: "ana@example.com" });
+      const prev = process.env.FOLDRUN_STORAGE_MAX_MB;
+      process.env.FOLDRUN_STORAGE_MAX_MB = "0.000001";
+      try {
+        const r = await syncPublicShares("acct", "desk", { withhold: clean });
+        assert.equal(r.withheld?.[0]?.why, "it is too large to check");
+      } finally {
+        if (prev === undefined) delete process.env.FOLDRUN_STORAGE_MAX_MB;
+        else process.env.FOLDRUN_STORAGE_MAX_MB = prev;
+      }
+      assert.equal(await resolveShare(manual.token), null);
+    });
+  });
+});
+
+test("revoking an automatic link lets its checked copy go", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const { readIndex } = await import("../../foldrun-core/src/storage.ts");
+      const f = path.join(ws, "storage", "public", "g.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "kept then let go");
+      await syncPublicShares("acct", "desk", { withhold: clean });
+      const held = () => readIndex("acct", "desk").files.filter((x) => x.path.includes("public-versions/")).length;
+      assert.equal(held(), 1);
+      const auto = (await listShares("acct", "desk")).find((x) => x.createdBy === "storage/public")!;
+      assert.ok(await revokeShare("acct", auto.token, "desk"));
+      assert.equal(held(), 0);
+    });
+  });
+});
+
+test("bytes found holding a secret lose their link under every name", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "one.txt"), "same bytes");
+      const first = await syncPublicShares("acct", "desk", { withhold: clean });
+      fs.writeFileSync(path.join(dir, "two.txt"), "same bytes");
+      // A run that knows the secret sees it in the copy and in the original.
+      const r = await syncPublicShares("acct", "desk", { withhold: () => "it holds the secret D" });
+      assert.deepEqual(r.withheld?.map((x) => x.path).sort(), ["storage/public/one.txt", "storage/public/two.txt"]);
+      assert.equal(await served(first.urls["storage/public/one.txt"]!), null);
+    });
+  });
+});
+
+test("a public folder swapped for a link loses the links of the files beneath it, a person's included", { skip: process.platform === "win32" }, async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const sub = path.join(ws, "storage", "public", "imgs");
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, "a.txt"), "fine");
+      const manual = await createShare("acct", "desk", "storage/public/imgs/a.txt", { ttlDays: 7, createdBy: "ana@example.com" });
+      await syncPublicShares("acct", "desk", { withhold: clean });
+      const priv = path.join(ws, "storage", "private");
+      fs.mkdirSync(priv, { recursive: true });
+      fs.writeFileSync(path.join(priv, "a.txt"), "private");
+      fs.rmSync(sub, { recursive: true });
+      fs.symlinkSync(priv, sub);
+      await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.equal(await resolveShare(manual.token), null);
+      assert.equal((await listShares("acct", "desk")).filter((x) => !x.revokedAt).length, 0);
+    });
+  });
+});
+
+test("without a check nothing is published", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      fs.mkdirSync(path.join(ws, "storage", "public"), { recursive: true });
+      fs.writeFileSync(path.join(ws, "storage", "public", "x.txt"), "x");
+      assert.deepEqual(await syncPublicShares("acct", "desk"), { added: [], urls: {} });
+    });
+  });
+});
+
+test("a version found holding a secret stays withheld in a later run that does not know the secret", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const f = path.join(ws, "storage", "public", "k.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "token abc");
+      const first = await syncPublicShares("acct", "desk", { withhold: () => "it holds the secret T" });
+      assert.equal(first.withheld?.[0]?.why, "it holds the secret T");
+      const later = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.equal(later.withheld?.[0]?.why, "an earlier run found a secret in this exact file");
+      assert.equal(later.urls["storage/public/k.txt"], undefined);
+      // Fixed: different bytes, checked clean, published.
+      fs.writeFileSync(f, "token gone");
+      const fixed = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.ok(fixed.urls["storage/public/k.txt"]);
+      assert.equal(fixed.withheld, undefined);
+    });
+  });
+});
+
+test("a published file swapped for a link loses its automatic link", { skip: process.platform === "win32" }, async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const dir = path.join(ws, "storage", "public");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "a.txt"), "fine");
+      fs.writeFileSync(path.join(ws, "storage", "secret.txt"), "private");
+      const { urls } = await syncPublicShares("acct", "desk", { withhold: clean });
+      fs.rmSync(path.join(dir, "a.txt"));
+      fs.symlinkSync(path.join(ws, "storage", "secret.txt"), path.join(dir, "a.txt"));
+      const after = await syncPublicShares("acct", "desk", { withhold: clean });
+      assert.deepEqual(after.withheld, [{ path: "storage/public/a.txt", why: "it is no longer a plain file", revoked: 1 }]);
+      assert.equal(await served(urls["storage/public/a.txt"]!), null);
+    });
+  });
+});
+
+test("the checked copy lives in the object store: it is served when the disk copy is gone, and an unchecked store write does not reach the link", async () => {
+  await withOrigin(async () => {
+    await inTempData(async (_root, ws) => {
+      const { putFile } = await import("../../foldrun-core/src/storage.ts");
+      const f = path.join(ws, "storage", "public", "o.txt");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "checked bytes");
+      const { urls } = await syncPublicShares("acct", "desk", { withhold: clean });
+      // The run ends: storage/ goes to the object store, the disk copy goes.
+      await putFile("acct", "desk", "public/o.txt", Buffer.from("checked bytes"), "run:r1");
+      fs.rmSync(f);
+      assert.equal(await served(urls["storage/public/o.txt"]!), "checked bytes", "served from the store");
+      // A later write lands in the store without a check: the link still
+      // serves the checked copy, kept apart by its hash.
+      await putFile("acct", "desk", "public/o.txt", Buffer.from("changed in the store"), "user:someone@example.com");
+      assert.equal(await served(urls["storage/public/o.txt"]!), "checked bytes");
+    });
+  });
+});
+
+test("with no public origin a withheld file's old link is still revoked", async () => {
+  let url = "";
+  await inTempData(async (_root, ws) => {
+    const f = path.join(ws, "storage", "public", "n.txt");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, "ok");
+    await withOrigin(async () => {
+      url = (await syncPublicShares("acct", "desk", { withhold: clean })).urls["storage/public/n.txt"]!;
+    });
+    fs.writeFileSync(f, "now a secret");
+    await withOrigin(async () => {
+      assert.equal(process.env.FOLDRUN_PUBLIC_URL, undefined, "really no origin");
+      const r = await syncPublicShares("acct", "desk", { withhold: () => "it holds the secret S" });
+      assert.equal(r.withheld?.[0]?.revoked, 1);
+    }, null);
+    assert.equal(await resolveShare(url.split("/s/")[1]!), null);
+  });
+});
+
 test("with no public origin nothing is minted and no manifest is written", async () => {
   const previous = process.env.FOLDRUN_PUBLIC_URL;
   delete process.env.FOLDRUN_PUBLIC_URL;
@@ -304,7 +633,7 @@ test("with no public origin nothing is minted and no manifest is written", async
     await inTempData(async (_root, ws) => {
       fs.mkdirSync(path.join(ws, "storage", "public"), { recursive: true });
       fs.writeFileSync(path.join(ws, "storage", "public", "a.jpg"), "IMG");
-      assert.deepEqual(await syncPublicShares("acct", "desk"), { added: [], urls: {} });
+      assert.deepEqual(await syncPublicShares("acct", "desk", { withhold: () => null }), { added: [], urls: {} });
       assert.ok(
         !fs.existsSync(path.join(ws, "storage", "public-urls.json")),
         "a manifest of links that resolve nowhere is worse than none",

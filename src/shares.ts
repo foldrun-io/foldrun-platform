@@ -38,15 +38,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { and, desc, eq, isNull, lt, or } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, or } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { databaseEnabled, ormRequired } from "./db.ts";
+import { databaseEnabled, ormRequired, withNamedLock } from "./db.ts";
 import { shares as sharesTable } from "./schema.ts";
 import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { fileStoreEnabled, getFile, readFileBytes, openFile, storedSize } from "../../foldrun-core/src/storage.ts";
+import { fileStoreEnabled, getFile, readFileBytes, openFile, storedSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired } from "./retired-names.ts";
 
@@ -104,6 +104,9 @@ export interface Share {
   expiresAt: string | null;
   createdBy: string | null;
   revokedAt: string | null;
+  /** The sha256 of the version a storage/public/ link may serve (FOL-782);
+   *  absent on a link a person made, and on one minted before the check. */
+  checked?: string | null;
 }
 
 const sharesFile = () => path.join(dataRoot(), "shares.json");
@@ -194,6 +197,7 @@ const rowToShare = (r: typeof sharesTable.$inferSelect): Share => ({
   expiresAt: iso(r.expiresAt),
   createdBy: r.createdBy,
   revokedAt: iso(r.revokedAt),
+  checked: r.checked ?? null,
 });
 const shareToRow = (s: Share) => ({
   token: s.token,
@@ -205,6 +209,7 @@ const shareToRow = (s: Share) => ({
   expiresAt: s.expiresAt ? new Date(s.expiresAt) : null,
   createdBy: s.createdBy,
   revokedAt: s.revokedAt ? new Date(s.revokedAt) : null,
+  checked: s.checked ?? null,
 });
 
 async function findByToken(token: string): Promise<Share | undefined> {
@@ -217,6 +222,8 @@ export interface CreateShareOptions {
   /** Days until the link stops working. `null` means never. */
   ttlDays?: number | null;
   createdBy?: string;
+  /** The sha256 of the checked version (FOL-782, storage/public/ only). */
+  checked?: string;
 }
 
 export async function createShare(
@@ -247,6 +254,7 @@ export async function createShare(
     expiresAt: ttl === null ? null : new Date(Date.now() + ttl * 86_400_000).toISOString(),
     createdBy: opts.createdBy ?? null,
     revokedAt: null,
+    ...(opts.checked ? { checked: opts.checked } : {}),
   };
 
   // Re-sharing the same file mints a new token rather than reusing the old
@@ -336,6 +344,50 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
   } catch {
     return null;
   }
+  // A storage/public/ link serves the version the secret check passed and
+  // no other (FOL-782): that version's own bytes, kept in the object store
+  // by its sha256, which nothing can change under the link. One with no
+  // checked version (minted before the check) serves nothing until a check
+  // passes its file. Without a file store (one workspace on one machine) the
+  // file is read whole, hashed, and those very bytes are served.
+  if (share.createdBy === AUTO_BY) {
+    const want = share.checked;
+    if (!want) return null;
+    // Bytes recorded as holding a secret are never served, even by a link a
+    // pass did not get to revoke.
+    if ((await listShares(share.tenant, share.workspace, { withheld: true })).some((x) => x.createdBy === WITHHELD_BY && x.checked === want)) return null;
+    if (fileStoreEnabled()) {
+      if ((await publicVersionSize(share.tenant, share.workspace, want)) === null) return null;
+      return {
+        share,
+        file: `${share.workspace}/${norm}`,
+        read: () => readPublicVersion(share.tenant, share.workspace, want),
+        size: () => publicVersionSize(share.tenant, share.workspace, want),
+        open: () => openPublicVersion(share.tenant, share.workspace, want),
+      };
+    }
+    const file = folderFile(share.tenant, share.workspace, norm);
+    if (!file) return null;
+    const snap = (): Buffer | null => {
+      try {
+        const bytes = readWhole(share.tenant, share.workspace, file);
+        return sha256Cached(file, bytes) === want ? bytes : null;
+      } catch {
+        return null;
+      }
+    };
+    if (!snap()) return null;
+    return {
+      share,
+      file,
+      read: async () => snap(),
+      size: async () => snap()?.length ?? null,
+      open: async () => {
+        const bytes = snap();
+        return bytes ? { body: Readable.toWeb(Readable.from([bytes])) as unknown as ReadableStream<Uint8Array>, size: bytes.length } : null;
+      },
+    };
+  }
   const file = folderFile(share.tenant, share.workspace, norm);
   if (file) {
     const size = async () => { try { const { fd, st } = openShared(share.tenant, share.workspace, file); fs.closeSync(fd); return st.size; } catch { return null; } };
@@ -371,37 +423,58 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
   };
 }
 
-export async function listShares(tenant: string, workspace?: string): Promise<Share[]> {
+/** The links, newest first. The record of a version withheld for a secret
+ *  (FOL-782) is not a link and is left out, unless `withheld` asks for it. */
+export async function listShares(tenant: string, workspace?: string, opts: { withheld?: boolean } = {}): Promise<Share[]> {
+  const keep = (s: Share) => opts.withheld || s.createdBy !== WITHHELD_BY;
   if (!databaseEnabled()) {
     return readAll()
-      .filter((s) => s.tenant === tenant && (!workspace || s.workspace === workspace))
+      .filter((s) => s.tenant === tenant && (!workspace || s.workspace === workspace) && keep(s))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   const where = workspace ? and(eq(sharesTable.tenant, tenant), eq(sharesTable.workspace, workspace)) : eq(sharesTable.tenant, tenant);
   const rows = await ormRequired().select().from(sharesTable).where(where).orderBy(desc(sharesTable.createdAt));
-  return rows.map(rowToShare);
+  return rows.map(rowToShare).filter(keep);
 }
 
 /** True if this call revoked it; false if it was already revoked or not
  *  theirs. With `workspace`, only a link minted in that workspace — the
  *  route is `/workspaces/<ws>/shares`, and the name in the URL means it. */
-export async function revokeShare(tenant: string, token: string, workspace?: string): Promise<boolean> {
+export async function revokeShare(tenant: string, token: string, workspace?: string, opts: { keepCopy?: boolean } = {}): Promise<boolean> {
+  let gone: Share | null = null;
   if (!databaseEnabled()) {
-    return withDataLock(() => {
+    gone = await withDataLock(() => {
       const shares = readAll();
       const hit = shares.find((s) => s.token === token && s.tenant === tenant && (!workspace || s.workspace === workspace));
-      if (!hit || hit.revokedAt) return false;
+      if (!hit || hit.revokedAt) return null;
       hit.revokedAt = new Date().toISOString();
       writeAll(shares);
-      return true;
+      return { ...hit };
     });
+  } else {
+    const got = await ormRequired()
+      .update(sharesTable)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(sharesTable.token, token), eq(sharesTable.tenant, tenant), isNull(sharesTable.revokedAt), ...(workspace ? [eq(sharesTable.workspace, workspace)] : [])))
+      .returning();
+    gone = got.length === 1 ? rowToShare(got[0]!) : null;
   }
-  const got = await ormRequired()
-    .update(sharesTable)
-    .set({ revokedAt: new Date() })
-    .where(and(eq(sharesTable.token, token), eq(sharesTable.tenant, tenant), isNull(sharesTable.revokedAt), ...(workspace ? [eq(sharesTable.workspace, workspace)] : [])))
-    .returning({ token: sharesTable.token });
-  return got.length === 1;
+  // An automatic link's checked copy goes once no live link serves it,
+  // decided under the project's publishing lock so a pass about to point a
+  // new link at the same copy is not left with nothing (keepCopy: that pass
+  // itself, which holds the lock and releases what it no longer uses).
+  if (!opts.keepCopy && gone?.createdBy === AUTO_BY && gone.checked) {
+    const { tenant: t, workspace: w, checked } = gone;
+    await withPublishLock(t, w, () => releaseVersionIfUnused(t, w, checked)).catch(() => {});
+  }
+  return !!gone;
+}
+
+/** Let a published version go once no live automatic link serves it. */
+async function releaseVersionIfUnused(tenant: string, workspace: string, sha: string): Promise<void> {
+  if (!fileStoreEnabled()) return;
+  const still = (await listShares(tenant, workspace)).some((x) => isLive(x) && x.createdBy === AUTO_BY && x.checked === sha);
+  if (!still) await releasePublicVersion(tenant, workspace, sha);
 }
 
 /**
@@ -414,6 +487,7 @@ export async function pruneShares(olderThanDays = 30): Promise<number> {
     return withDataLock(() => {
       const shares = readAll();
       const keep = shares.filter((s) => {
+        if (s.createdBy === WITHHELD_BY) return true; // a version found holding a secret is remembered for good (FOL-782)
         const dead = s.revokedAt ?? s.expiresAt;
         return !dead || Date.parse(dead) > cutoff;
       });
@@ -425,7 +499,7 @@ export async function pruneShares(olderThanDays = 30): Promise<number> {
   // The file rule, as SQL: dead is revokedAt if set, else expiresAt.
   const gone = await ormRequired()
     .delete(sharesTable)
-    .where(or(lt(sharesTable.revokedAt, at), and(isNull(sharesTable.revokedAt), lt(sharesTable.expiresAt, at))))
+    .where(and(or(isNull(sharesTable.createdBy), ne(sharesTable.createdBy, WITHHELD_BY)), or(lt(sharesTable.revokedAt, at), and(isNull(sharesTable.revokedAt), lt(sharesTable.expiresAt, at)))))
     .returning({ token: sharesTable.token });
   return gone.length;
 }
@@ -529,6 +603,96 @@ export const PUBLIC_DIR = "storage/public";
  */
 export const PUBLIC_URLS_FILE = "storage/public-urls.json";
 
+/** Who made a storage/public/ link, and the record of a version withheld. */
+const AUTO_BY = "storage/public";
+const WITHHELD_BY = "storage/public:withheld";
+
+/** One machine, no file store: a link's file is read and hashed per request.
+ *  The hash of bytes already seen is remembered by path, size and content
+ *  head, so a busy link does not hash the same file every time. */
+const hashCache = new Map<string, { bytes: Buffer; sha: string }>();
+let hashCacheBytes = 0;
+const HASH_CACHE_MAX = 64 * 1024 * 1024;
+function sha256Cached(file: string, bytes: Buffer): string {
+  const hit = hashCache.get(file);
+  if (hit && hit.bytes.equals(bytes)) return hit.sha;
+  const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+  if (hit) {
+    hashCache.delete(file);
+    hashCacheBytes -= hit.bytes.length;
+  }
+  if (bytes.length <= 8 * 1024 * 1024) {
+    if (hashCacheBytes + bytes.length > HASH_CACHE_MAX) {
+      hashCache.clear();
+      hashCacheBytes = 0;
+    }
+    hashCache.set(file, { bytes, sha });
+    hashCacheBytes += bytes.length;
+  }
+  return sha;
+}
+
+/** The most a published file may be: the file store's own limit. */
+const publishMax = () => Number(process.env.FOLDRUN_STORAGE_MAX_MB ?? 512) * 1024 * 1024;
+
+/** A file of the workspace, read whole through one descriptor opened without
+ *  following a link and without blocking on a pipe (openPlain, inside the
+ *  workspace): the bytes that are checked are the bytes that are kept. */
+function readWhole(tenant: string, workspace: string, abs: string): Buffer {
+  const { fd, st } = openPlain(abs, { root: workspaceDir(tenant, workspace) });
+  try {
+    if (!st.isFile()) throw new Error("not a plain file");
+    if (st.size > publishMax()) throw new Error("too large");
+    const buf = Buffer.alloc(st.size);
+    let at = 0;
+    while (at < buf.length) {
+      const n = fs.readSync(fd, buf, at, buf.length - at, at);
+      if (n <= 0) break;
+      at += n;
+    }
+    return buf.subarray(0, at);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Record the version a storage/public/ link may serve. */
+async function setChecked(token: string, checked: string): Promise<void> {
+  if (databaseEnabled()) {
+    await ormRequired().update(sharesTable).set({ checked }).where(eq(sharesTable.token, token));
+    return;
+  }
+  await withDataLock(() => {
+    const all = readAll();
+    const hit = all.find((x) => x.token === token);
+    if (hit) {
+      hit.checked = checked;
+      writeAll(all);
+    }
+  });
+}
+
+/** Remember a version found holding a secret: a revoked record, never a
+ *  link, so a later run that does not know that secret cannot publish the
+ *  same bytes (FOL-782). */
+async function recordWithheld(tenant: string, workspace: string, rel: string, sha: string): Promise<void> {
+  const now = new Date().toISOString();
+  const rec: Share = {
+    token: crypto.randomBytes(24).toString("base64url"),
+    tenant,
+    workspace,
+    path: rel,
+    contentType: contentTypeFor(rel),
+    createdAt: now,
+    expiresAt: null,
+    createdBy: WITHHELD_BY,
+    revokedAt: now,
+    checked: sha,
+  };
+  if (databaseEnabled()) await ormRequired().insert(sharesTable).values(shareToRow(rec));
+  else await withDataLock(() => writeAll([...readAll(), rec]));
+}
+
 /**
  * Give every file under `storage/public/` a link, and write the map where the
  * next step can read it.
@@ -549,56 +713,202 @@ export const PUBLIC_URLS_FILE = "storage/public-urls.json";
  * an email, a client's browser tab — is a silent breakage nobody connects back
  * to this. Revocation stays available and is the intended way to take one
  * down.
+ *
+ * Checked versions (FOL-782, owner 15 Dec 2026). Each file is first given to
+ * `withhold` (the run's secret check). A file that holds a secret gets no
+ * link, every live link to it is revoked, and that exact version is
+ * remembered so no later run passes it. A file that passes is kept as it is,
+ * by its sha256, in the object store, and its link serves that copy only
+ * (resolveShare): a later edit reaches the link only once a check passes it.
+ * A path that is no longer a plain file (swapped for a link) loses its
+ * automatic link. Without a public origin nothing is minted and no manifest
+ * is written, but the check, the revocation and the approval still happen.
  */
 export async function syncPublicShares(
   tenant: string,
   workspace: string,
-): Promise<{ added: string[]; urls: Record<string, string> }> {
+  opts: {
+    /** Why these bytes must not be public (they hold a secret of the run),
+     *  or null. Given the very bytes that would be served. A throw withholds
+     *  the file this time (unread is never published) but is not remembered.
+     *  Without a check nothing is published. */
+    withhold?: (rel: string, bytes: Buffer) => Promise<string | null> | string | null;
+  } = {},
+): Promise<SyncResult> {
+  // One pass at a time for a project, on every worker: a version one pass
+  // finds holding a secret is never minted by another that read the links
+  // a moment before (the decision and the mint are one step).
+  return withPublishLock(tenant, workspace, () => syncPublicSharesNow(tenant, workspace, opts));
+}
+
+/** The project's publishing lock: one pass, or one release, at a time, on
+ *  every worker (Postgres), or in this process (no database: publishing
+ *  runs only in the runner). */
+function withPublishLock<T>(tenant: string, workspace: string, fn: () => Promise<T>): Promise<T> {
+  const name = `public-shares:${tenant}/${workspace}`;
+  return databaseEnabled() ? withNamedLock(name, fn, 10 * 60_000) : inProcessLock(name, fn);
+}
+
+type SyncResult = { added: string[]; urls: Record<string, string>; withheld?: { path: string; why: string; revoked: number }[] };
+type SyncOpts = { withhold?: (rel: string, bytes: Buffer) => Promise<string | null> | string | null };
+
+const lockTails = new Map<string, Promise<unknown>>();
+async function inProcessLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const before = lockTails.get(name) ?? Promise.resolve();
+  const run = before.then(fn);
+  const tail = run.catch(() => {});
+  lockTails.set(name, tail);
+  try {
+    return await run;
+  } finally {
+    if (lockTails.get(name) === tail) lockTails.delete(name);
+  }
+}
+
+async function syncPublicSharesNow(tenant: string, workspace: string, opts: SyncOpts): Promise<SyncResult> {
   const root = workspaceDir(tenant, workspace);
   const dir = path.join(root, PUBLIC_DIR);
-  if (!fs.existsSync(dir)) return { added: [], urls: {} };
-  // No public origin means no honest URL to write. Say nothing and change
-  // nothing rather than filling the manifest with links that resolve nowhere.
-  if (!publicUrl()) return { added: [], urls: {} };
+  if (!fs.existsSync(dir) || !opts.withhold) return { added: [], urls: {} };
+  const origin = !!publicUrl();
+  const store = fileStoreEnabled();
 
   const files: string[] = [];
+  const odd: string[] = []; // in the folder, but not a plain file (a link, a pipe)
   const walk = (abs: string) => {
     for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
       const child = path.join(abs, entry.name);
+      const rel = path.relative(root, child).replaceAll("\\", "/");
       if (entry.isDirectory()) walk(child);
-      else if (entry.isFile()) {
-        files.push(path.relative(root, child).replaceAll("\\", "/"));
-      }
+      else if (entry.isFile()) files.push(rel);
+      else odd.push(rel); // a link (to a file or a folder), a pipe
     }
   };
   walk(dir);
 
-  const live = (await listShares(tenant, workspace)).filter((s) => isLive(s));
-  const byPath = new Map(live.map((s) => [s.path, s]));
+  const all = await listShares(tenant, workspace, { withheld: true });
+  const byPath = new Map<string, Share[]>();
+  for (const s of all.filter((x) => isLive(x))) byPath.set(s.path, [...(byPath.get(s.path) ?? []), s]);
+  // By content alone: a rename or a copy of withheld bytes stays withheld.
+  const withheldBefore = new Set(all.filter((s) => s.createdBy === WITHHELD_BY && s.checked).map((s) => s.checked!));
   const added: string[] = [];
   const urls: Record<string, string> = {};
+  const withheld: { path: string; why: string; revoked: number }[] = [];
+
+  const releaseIfUnused = async (sha: string | null | undefined) => {
+    if (sha) await releaseVersionIfUnused(tenant, workspace, sha);
+  };
+  /** Revoke this path's live links — freshly listed, so a link another sync
+   *  minted a moment ago is revoked too. */
+  const revokedNow = new Set<string>();
+  const revokePath = async (rel: string, onlyAuto: boolean) => {
+    let n = 0;
+    for (const x of (await listShares(tenant, workspace)).filter((y) => isLive(y) && y.path === rel && (!onlyAuto || y.createdBy === AUTO_BY))) {
+      if (await revokeShare(tenant, x.token, workspace, { keepCopy: true })) {
+        revokedNow.add(x.token);
+        n++;
+        if (x.createdBy === AUTO_BY) await releaseIfUnused(x.checked);
+      }
+    }
+    return n;
+  };
+
+  for (const rel of odd) {
+    // The path and everything beneath it (a folder swapped for a link): a
+    // person's link would follow it too.
+    let n = await revokePath(rel, false);
+    for (const below of new Set((await listShares(tenant, workspace)).filter((y) => isLive(y) && y.path.startsWith(`${rel}/`)).map((y) => y.path))) n += await revokePath(below, false);
+    if (n) withheld.push({ path: rel, why: "it is no longer a plain file", revoked: n });
+  }
 
   for (const rel of files.sort()) {
-    let share = byPath.get(rel);
-    if (!share) {
+    let bytes: Buffer;
+    try {
+      bytes = readWhole(tenant, workspace, path.join(root, rel));
+    } catch (err) {
+      const why = err instanceof Error && err.message === "too large" ? "it is too large to check" : "it could not be read";
+      // Unchecked bytes: no link serves them, a person's included.
+      withheld.push({ path: rel, why, revoked: await revokePath(rel, false) });
+      continue;
+    }
+    const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+    let why: string | null = withheldBefore.has(sha) ? "an earlier run found a secret in this exact file" : null;
+    let found = false;
+    if (!why) {
       try {
-        share = await createShare(tenant, workspace, rel, { ttlDays: null, createdBy: "storage/public" });
+        why = await opts.withhold(rel, bytes);
+        found = !!why;
+      } catch {
+        why = "it could not be checked for secrets"; // withheld now, not remembered
+      }
+    }
+    if (why) {
+      // Remembered first, so a sync running beside this one that reads the
+      // shares after this point cannot mint for these bytes; then every live
+      // link to the path, a person's included, is revoked.
+      if (found) {
+        await recordWithheld(tenant, workspace, rel, sha);
+        withheldBefore.add(sha);
+        // The same bytes under another name: their links go too.
+        for (const x of (await listShares(tenant, workspace)).filter((y) => isLive(y) && y.createdBy === AUTO_BY && y.checked === sha && y.path !== rel)) {
+          if (await revokeShare(tenant, x.token, workspace, { keepCopy: true })) {
+            revokedNow.add(x.token);
+            withheld.push({ path: x.path, why, revoked: 1 });
+          }
+        }
+        await releaseIfUnused(sha);
+      }
+      withheld.push({ path: rel, why, revoked: await revokePath(rel, false) });
+      continue;
+    }
+    // Passed: keep this version where nothing can change it, then point the
+    // automatic link at it. Kept only when a link serves it (one exists, or
+    // there is an origin to mint one).
+    // A link revoked earlier in this pass (the same bytes under another
+    // name) is not reused.
+    let mine = (byPath.get(rel) ?? []).find((x) => x.createdBy === AUTO_BY && !revokedNow.has(x.token));
+    if (!mine && !origin) continue;
+    if (store) {
+      try {
+        await holdPublicVersion(tenant, workspace, bytes, contentTypeFor(rel));
+      } catch {
+        withheld.push({ path: rel, why: "its checked copy could not be kept", revoked: 0 });
+        continue;
+      }
+    }
+    if (mine && mine.checked !== sha) {
+      await setChecked(mine.token, sha);
+      await releaseIfUnused(mine.checked);
+      mine = { ...mine, checked: sha };
+    }
+    if (!origin) continue;
+    if (!mine) {
+      // A version another sync found holding a secret since this one listed
+      // the shares is not minted.
+      if ((await listShares(tenant, workspace, { withheld: true })).some((x) => x.createdBy === WITHHELD_BY && x.checked === sha)) {
+        withheld.push({ path: rel, why: "an earlier run found a secret in this exact file", revoked: 0 });
+        continue;
+      }
+      try {
+        mine = await createShare(tenant, workspace, rel, { ttlDays: null, createdBy: AUTO_BY, checked: sha });
         added.push(rel);
       } catch {
+        await releaseIfUnused(sha);
         continue; // a name the path rule refuses is skipped, never fatal
       }
     }
-    urls[rel] = shareUrl(share.token);
+    urls[rel] = shareUrl(mine.token);
   }
 
-  const manifest = path.join(root, PUBLIC_URLS_FILE);
-  const next = JSON.stringify(urls, null, 2) + "\n";
-  const before = fs.existsSync(manifest) ? fs.readFileSync(manifest, "utf8") : "";
-  if (before !== next) {
-    fs.mkdirSync(path.dirname(manifest), { recursive: true });
-    fs.writeFileSync(manifest, next);
+  if (origin) {
+    const manifest = path.join(root, PUBLIC_URLS_FILE);
+    const next = JSON.stringify(urls, null, 2) + "\n";
+    const before = fs.existsSync(manifest) ? fs.readFileSync(manifest, "utf8") : "";
+    if (before !== next) {
+      fs.mkdirSync(path.dirname(manifest), { recursive: true });
+      fs.writeFileSync(manifest, next);
+    }
   }
-  return { added, urls };
+  return withheld.length ? { added, urls, withheld } : { added, urls };
 }
 
 /**
