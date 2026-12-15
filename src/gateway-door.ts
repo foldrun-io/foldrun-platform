@@ -27,7 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyRefusal } from "./wallet-only.ts";
+import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
@@ -75,7 +75,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -237,11 +237,7 @@ function refusalId(): string {
 /** An error in Anthropic's own shape, which every client already parses.
  *  Every refusal is recorded (`gateway.refused`: status, reason, the account
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
-/** A refusal's own sentence, before the catalog and the brand are laid on it: kept for a caught round (a second
- *  model's call, FOL-784), whose caller says it again through its own fail(). */
-const rawRefusals = new WeakMap<http.ServerResponse, { message: string; code?: string }>();
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
-  rawRefusals.set(res, { message, ...(reason ? { code: reason } : {}) });
   const who = callers.get(res);
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
@@ -2443,13 +2439,10 @@ export async function callSecondModel(
           return undefined;
         }
       })();
-      // The meter's own sentence as the door refused with it (fail() keeps it), not the answer's message: that one
-      // has been through the catalog already (its action put first), and the debate and review routes answer through
-      // fail() again (Codex r1); the door's general sentence only if none was kept.
-      if (e?.code === WALLET_ONLY_UNFUNDED) {
-        const raw = rawRefusals.get(cap as unknown as http.ServerResponse);
-        return { error: WALLET_ONLY_UNFUNDED, message: raw?.code === WALLET_ONLY_UNFUNDED ? raw.message : walletOnlyRefusal(target.provider, target.model).message };
-      }
+      // An amount-free sentence of its own, never the answer's message: that one has been through the catalog
+      // already (Codex r1), and the meter's may carry the account's balance and holds, which a delegated key and a
+      // run's model must not be shown (Codex r4).
+      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletRefusalText(`${target.provider}/${target.model}`) };
     }
     if (head.status !== 200) return head.status === 402 ? refused("payment_required") : head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);

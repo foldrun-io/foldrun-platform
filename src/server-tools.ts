@@ -137,7 +137,13 @@ export interface SearchResult { url: string; title: string; snippet: string; pag
  *  sentence (how to top up) beside it. */
 export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string };
 /** What a server tool's top-up refusal tells the caller and the model (FOL-784): no amounts, no brand. */
-export const WALLET_REFUSAL_TEXT = "this tool is paid from wallet top-ups, not from a plan's credit, and there is not enough topped up for this call — top up under Billing";
+export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
+/** The one amount-free sentence for a top-up refusal of `what` (FOL-784): the meter says wallet_only_unfunded both
+ *  when the top-ups cannot cover the call and when the key may not spend top-ups at all (a wallet budget of 0 on
+ *  the plan pot), and it cannot be told which from the code, so both ways out are named (Codex r4). */
+export function walletRefusalText(what: string): string {
+  return `${what} is paid from wallet top-ups, not from a plan's credit, and this call cannot draw on them now (not enough topped up, or this key may not spend top-ups) — top up under Billing, or raise the key's wallet budget`;
+}
 /** A result block's error, as the line the model reads: its code, and the
  *  meter's sentence when it carried one (a top-up refusal). */
 function errLine(label: string, cj: Json | undefined): string {

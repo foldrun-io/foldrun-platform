@@ -3748,9 +3748,9 @@ test("busyWhen and walletBusy: a pool's freeAt said as HH:MM UTC, and the limit 
   assert.match(door.walletBusy("limit reached", "04:30"), /^limit reached — pay as you go is on, .* back at about 04:30 UTC\. Try again then/);
 });
 
-test("FOL-784: a second model of another provider is paid from top-ups once plan credit pays Claude only — refused wallet_only_unfunded with the meter's own sentence and nothing sent; with the switch off it answers", async () => {
+test("FOL-784: a second model of another provider is paid from top-ups once plan credit pays Claude only — refused wallet_only_unfunded with an amount-free sentence and nothing sent; with the switch off it answers", async () => {
   const { billing } = await import("../src/billing.ts");
-  const { walletOnlyRefusal } = await import("../src/wallet-only.ts");
+  const { walletRefusalText } = await import("../src/server-tools.ts");
   const b = billing() as unknown as Record<string, unknown>;
   const saved = { enabled: b.enabled, planClaudeOnly: b.planClaudeOnly, has: Object.prototype.hasOwnProperty.call(b, "planClaudeOnly") };
   await withDoor({}, {}, async ({ up }) => {
@@ -3765,7 +3765,7 @@ test("FOL-784: a second model of another provider is paid from top-ups once plan
         up.seen.length = 0;
         const r = await ask();
         if (on) {
-          assert.deepEqual(r, { error: "wallet_only_unfunded", message: walletOnlyRefusal("deepseek", "deepseek-v4").message }, "the meter's sentence, not the catalog's formatted answer");
+          assert.deepEqual(r, { error: "wallet_only_unfunded", message: walletRefusalText("deepseek/deepseek-v4") }, "an amount-free sentence of its own, not the catalog's formatted answer");
           assert.equal(up.seen.length, 0, "nothing was sent");
         } else {
           // Unchanged with the switch off: admitted and sent on (what the fake upstream answers is not the point).
