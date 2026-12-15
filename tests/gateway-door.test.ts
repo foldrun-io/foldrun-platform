@@ -3540,6 +3540,11 @@ test("D13 (owner, 16 Dec 2026): a key's media: text is charged to the key's own 
       assert.equal(st.status, 200, await st.clone().text());
       assert.equal(st.headers.get("foldrun-media-to-text"), "read=1; left=0");
       await st.text();
+      // A model not for sale: nothing read or charged where reads are charged (Codex).
+      charges.length = 0;
+      const unpriced = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "claude-unpriced", max_tokens: 100, messages: [{ role: "user", content: [img] }] }) });
+      await unpriced.text();
+      assert.equal(charges.length, 0, "not read");
     });
   } finally {
     setMediaToTextForTests(null);

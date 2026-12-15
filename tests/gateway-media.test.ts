@@ -129,3 +129,31 @@ test("D13: a block whose text could take the body past the door's limit is not r
   const small = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: "x" }, png] }] }));
   assert.equal((await mediaToText("acme", small, { payer: async () => PAYER })).read, 1);
 });
+
+test("D13: the size guard starts from the request as it will be written out, not as it came (1e20 is written longer; Codex)", async () => {
+  let reads = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => (reads++, { text: "t" }) });
+  const nums = new Array(1_600_000).fill("1e20").join(",");
+  const body = Buffer.from(`{"messages":[{"role":"user","content":[${JSON.stringify(png)}]}],"metadata":{"n":[${nums}]}}`);
+  assert.ok(body.length < MEDIA_BODY_MAX && Buffer.byteLength(JSON.stringify(JSON.parse(body.toString()))) > MEDIA_BODY_MAX);
+  const out = await mediaToText("acme", body, { payer: async () => PAYER });
+  assert.deepEqual([out.read, out.left, reads], [0, 1, 0], "not read, so not charged and thrown away");
+});
+
+test("D13: the worker is given what is left of the call's time for each block, never more than a block's", async () => {
+  const seen: (number | undefined)[] = [];
+  setMediaToTextForTests({ configured: () => false, viaWorker: () => true, priced: () => true, workerRead: async (_t, _b, o) => (seen.push(o.ms), { text: "w" }) });
+  await mediaToText("acme", Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [png] }] })), { payer: async () => PAYER });
+  assert.equal(seen.length, 1);
+  assert.ok(typeof seen[0] === "number" && seen[0] > 0 && seen[0] <= 60_000, String(seen[0]));
+});
+
+test("D13: a call the door will refuse whatever is read is not read where reads are charged; free reads go on", async () => {
+  let reads = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => (reads++, { text: "t" }) });
+  const one = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [png] }] }));
+  const r = await mediaToText("acme", one, { payer: async () => PAYER, unservable: "model_unavailable" });
+  assert.deepEqual([r.read, r.left, r.refused, reads], [0, 1, "model_unavailable", 0]);
+  setMediaToTextForTests({ configured: () => true, priced: () => false, extract: async () => (reads++, { text: "t" }) });
+  assert.equal((await mediaToText("acme", one, { unservable: "model_unavailable" })).read, 1, "nothing billed: read as before");
+});
