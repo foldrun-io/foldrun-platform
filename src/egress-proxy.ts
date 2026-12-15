@@ -147,7 +147,7 @@ import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo 
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
-import { entitlementOf } from "./entitlement.ts";
+import { entitlementOf, runPlanGone } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
@@ -3026,6 +3026,8 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
       // Held (FOL-713 B3): a 409 to try later, not "buy a plan".
       const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return answer(409, { error: e.code, message: e.message });
+      const gone = runPlanGone(e);
+      if (gone) return answer(402, { error: gone.code, message: gone.message });
       return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
     }
   }
@@ -4329,6 +4331,8 @@ async function forwardToDoor(
     if (standing === "no") {
       const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return refuse(409, e.message);
+      const gone = runPlanGone(e);
+      if (gone) return refuse(402, gone.message);
       return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
     }
   }

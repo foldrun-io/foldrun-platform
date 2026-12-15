@@ -182,6 +182,10 @@ export interface PricingCatalogue {
   creditUsd: number;
   /** The one subscription's sizes on sale, smallest first (27 Nov 2026). */
   subscriptions?: SubscriptionTerms[];
+  /** Which brands' teams may buy a subscription (owner, 15 Dec 2026: only
+   *  CloudAgent's; the console's billing.plan_brands). A brand marked false
+   *  pays as it goes from the wallet, and its site shows no plan. */
+  plansSold?: { foldrun: boolean; cloudagent: boolean };
   /** What an account with no plan (wallet only) may hold (FOL-713 step 6);
    *  absent while plan limits are not switched on. */
   walletLimits?: Partial<Record<import("./plan-limits.ts").PlanLimitName, import("./plan-limits.ts").PlanLimitValue>>;
@@ -349,8 +353,14 @@ export type Entitlement =
       paidThrough: string | null;
       /** Whether it renews at paidThrough. */
       renews: boolean;
+      /** false: the team's brand sells no plan (owner, 15 Dec 2026), so a
+       *  key that runs on a subscription opens nothing for it. */
+      plansSold?: false;
     }
-  | { kind: "none" }
+  /** No plan and no wallet paid into. `plansSold: false`: the team's brand
+   *  sells no plan (owner, 15 Dec 2026: CloudAgent only), so the way in is
+   *  a top-up, never a plan. */
+  | { kind: "none"; plansSold?: false }
   | { kind: "unreadable" }
   /** FOL-713 B3: the account's money is on the plan pot and the doors that
    *  fund work from it are not all open yet; new paid work waits (409). */

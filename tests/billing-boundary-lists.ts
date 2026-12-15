@@ -91,6 +91,7 @@ export const BILLING_TESTS = new Set([
   "status-admin.test.ts",
   "operator-audit.test.ts",
   "payer-billing.test.ts",
+  "payg-plan-brands.test.ts",
   "settings-admin.test.ts",
   "schema-hosted.test.ts",
   "admission-burst-billing.test.ts",

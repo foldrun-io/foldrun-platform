@@ -1804,3 +1804,22 @@ test("code_run's hold splits at the end of the plan's credit (D10): what the pla
     usage.resetModelUsageForTests();
   }
 });
+
+test("pay as you go off on a wallet whose brand sells no plan: turn it on, never choose a plan (owner, 15 Dec 2026)", async () => {
+  const wallet = (plansSold?: false) => ({ kind: "active" as const, plan: "wallet", source: "wallet" as const, paidThrough: null, renews: false, ...(plansSold === false ? { plansSold } : {}) });
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY;
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  setSupplyLeversForTest([], {});
+  try {
+    for (const [ent, plan] of [[wallet(false), false], [wallet(), true]] as const) {
+      gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 5, key: () => "real-key-0000", host: () => "api.anthropic.com", entitlement: async () => ent, extraUsage: async () => ({ on: false }) as never });
+      const r = await gw.accountStands("acme", "anthropic");
+      assert.equal(r?.code, "pay_as_you_go_off");
+      assert.equal(/choose a plan/.test(r!.message), plan, plan ? "a brand that sells plans still offers one" : "no plan offered");
+    }
+  } finally {
+    gw.setGatewayDepsForTests(null);
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = prev;
+  }
+});

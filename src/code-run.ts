@@ -27,7 +27,7 @@ import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts"
 
 export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<import("./model-gateway.ts").CodeHold>;
 
-export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "idempotency_conflict"; message: string; retryAfter?: number };
+export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "top_up_required" | "idempotency_conflict"; message: string; retryAfter?: number };
 export type Started = { job: CodeJob; replayed: boolean };
 
 export interface StartArgs {
@@ -144,7 +144,8 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.input, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
   // Refused for want of top-ups (FOL-784): its own code and the meter's sentence, never "unavailable".
   if ("refused" in got && got.code === "wallet_only_unfunded") return { error: "wallet_only_unfunded", message: got.message };
-  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
+  // top_up_required (owner, 15 Dec 2026) is not a server tool's code: said as unavailable there, kept for direct calls.
+  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });
   if (o.signal?.aborted) onAbort();
