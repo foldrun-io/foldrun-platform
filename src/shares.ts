@@ -46,7 +46,7 @@ import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { fileStoreEnabled, getFile, readFileBytes, openFile, storedSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
+import { fileStoreEnabled, getFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired } from "./retired-names.ts";
 
@@ -82,6 +82,43 @@ function openShared(tenant: string, workspace: string, file: string) {
 /** A `storage/…` path held by the file store rather than as a file in the
  *  workspace folder — which is where uploads, and what runs harvest into
  *  storage, actually live. The path under storage/, or null. */
+/** Why a stored file may not be shared (FOL-808): the run that saved it
+ *  found one of its secrets in it. Null for any other file. */
+export function secretMarkOf(tenant: string, workspace: string, norm: string): string | null {
+  if (!norm.startsWith("storage/") || !fileStoreEnabled()) return null;
+  // foldrun's own records (a run's held inputs) are not the project's files.
+  if (isReservedPath(norm.slice("storage/".length))) return "it is not one of the project's files";
+  try {
+    return getFile(tenant, workspace, norm.slice("storage/".length))?.secret ?? null;
+  } catch {
+    // The index could not be read: not known to be clean, so not shared.
+    return "it could not be checked for secrets";
+  }
+}
+
+/** The store's record for a folder file that really lands in storage/. */
+function storedTargetOf(tenant: string, workspace: string, file: string) {
+  if (!fileStoreEnabled()) return null;
+  try {
+    const rel = path.relative(fs.realpathSync(workspaceDir(tenant, workspace)), fs.realpathSync(file)).split(path.sep).join("/");
+    if (!rel.startsWith("storage/") || isReservedPath(rel.slice("storage/".length))) return null;
+    return getFile(tenant, workspace, rel.slice("storage/".length));
+  } catch {
+    return null;
+  }
+}
+
+/** secretMarkOf for a folder file, by where it really lands: a link inside
+ *  the workspace to a marked storage file is that file. */
+function folderMarkOf(tenant: string, workspace: string, file: string): string | null {
+  try {
+    const rel = path.relative(fs.realpathSync(workspaceDir(tenant, workspace)), fs.realpathSync(file)).split(path.sep).join("/");
+    return secretMarkOf(tenant, workspace, rel);
+  } catch {
+    return "it could not be checked for secrets";
+  }
+}
+
 function storedPath(tenant: string, workspace: string, norm: string): string | null {
   if (!norm.startsWith("storage/") || !fileStoreEnabled()) return null;
   const rel = norm.slice("storage/".length);
@@ -226,6 +263,11 @@ export interface CreateShareOptions {
   checked?: string;
 }
 
+/** A share refused because the file holds a secret (FOL-808): a 409. */
+export class SecretFileError extends Error {
+  readonly status = 409;
+}
+
 export async function createShare(
   tenant: string,
   workspace: string,
@@ -233,10 +275,13 @@ export async function createShare(
   opts: CreateShareOptions = {},
 ): Promise<Share> {
   const norm = assertShareablePath(rel);
-  const onDisk = folderFile(tenant, workspace, norm) !== null;
+  const folder = folderFile(tenant, workspace, norm);
+  const onDisk = folder !== null;
   if (!onDisk && !storedPath(tenant, workspace, norm)) {
     throw new Error(`file not found: ${rel}`);
   }
+  const marked = secretMarkOf(tenant, workspace, norm) ?? (folder ? folderMarkOf(tenant, workspace, folder) : null);
+  if (marked) throw new SecretFileError(`${rel} cannot be shared: ${marked}. Take the secret out and save the file again`);
 
   const ttl = opts.ttlDays === undefined ? DEFAULT_TTL_DAYS : opts.ttlDays;
   // A date past what a Date holds (or a ttl that is not a number) threw a
@@ -344,6 +389,9 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
   } catch {
     return null;
   }
+  // A file a run saved holding one of its secrets is served by no link,
+  // whenever the link was made (FOL-808).
+  if (secretMarkOf(share.tenant, share.workspace, norm)) return null;
   // A storage/public/ link serves the version the secret check passed and
   // no other (FOL-782): that version's own bytes, kept in the object store
   // by its sha256, which nothing can change under the link. One with no
@@ -388,17 +436,53 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
       },
     };
   }
+  // A file the store holds: exactly the version whose mark was checked, by
+  // its hash — never the workspace folder's copy, which a run may have
+  // rewritten since (FOL-808).
+  const stored = storedPath(share.tenant, share.workspace, norm);
+  if (stored) {
+    const record = (() => {
+      try {
+        return getFile(share.tenant, share.workspace, stored);
+      } catch {
+        return null;
+      }
+    })();
+    if (!record || record.secret) return null;
+    return {
+      share,
+      file: `${share.workspace}/${norm}`,
+      read: () => readRecordBytes(share.tenant, share.workspace, record),
+      size: () => recordSize(share.tenant, share.workspace, record).catch(() => null),
+      open: () => openRecord(share.tenant, share.workspace, record).catch(() => null),
+    };
+  }
   const file = folderFile(share.tenant, share.workspace, norm);
   if (file) {
+    // Where the path really lands: a link to a marked storage file is that
+    // file, and is served by no link either; one to a stored file serves the
+    // store's checked version, never the workspace mirror.
+    if (folderMarkOf(share.tenant, share.workspace, file)) return null;
+    const target = storedTargetOf(share.tenant, share.workspace, file);
+    if (target) {
+      return {
+        share,
+        file: `${share.workspace}/storage/${target.path}`,
+        read: () => readRecordBytes(share.tenant, share.workspace, target),
+        size: () => recordSize(share.tenant, share.workspace, target).catch(() => null),
+        open: () => openRecord(share.tenant, share.workspace, target).catch(() => null),
+      };
+    }
     const size = async () => { try { const { fd, st } = openShared(share.tenant, share.workspace, file); fs.closeSync(fd); return st.size; } catch { return null; } };
     return {
       share,
       file,
-      read: async () => { try { return readPlain(fs.realpathSync(file), { root: workspaceDir(share.tenant, share.workspace) }); } catch { return null; } },
+      read: async () => { if (folderMarkOf(share.tenant, share.workspace, file)) return null; try { return readPlain(fs.realpathSync(file), { root: workspaceDir(share.tenant, share.workspace) }); } catch { return null; } },
       size,
       open: async () => {
         // Opened before answering, so a file deleted since resolve is a 404,
         // not a 200 that dies mid-body.
+        if (folderMarkOf(share.tenant, share.workspace, file)) return null;
         try {
           const { fd, st } = openShared(share.tenant, share.workspace, file);
           return { body: Readable.toWeb(fs.createReadStream(file, { fd, autoClose: true })) as unknown as ReadableStream<Uint8Array>, size: st.size };
@@ -408,19 +492,7 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
       },
     };
   }
-  // Not a file in the folder: the file store's copy, read through the store.
-  const stored = storedPath(share.tenant, share.workspace, norm);
-  if (!stored) return null;
-  return {
-    share,
-    file: `${share.workspace}/${norm}`,
-    read: () => readFileBytes(share.tenant, share.workspace, stored),
-    size: () => storedSize(share.tenant, share.workspace, stored).catch(() => null),
-    open: async () => {
-      const got = await openFile(share.tenant, share.workspace, stored).catch(() => null);
-      return got ? { body: got.body, size: got.size } : null;
-    },
-  };
+  return null;
 }
 
 /** The links, newest first. The record of a version withheld for a secret

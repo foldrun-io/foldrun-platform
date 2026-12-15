@@ -254,7 +254,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
       if (expectSha === undefined) {
         await p().query(
           `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-           ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha=EXCLUDED.sha, size=EXCLUDED.size, mime=EXCLUDED.mime, updated_at=EXCLUDED.updated_at, by=EXCLUDED.by`,
+           ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha=EXCLUDED.sha, size=EXCLUDED.size, mime=EXCLUDED.mime, updated_at=EXCLUDED.updated_at, by=EXCLUDED.by, secret=CASE WHEN workspace_files.sha = EXCLUDED.sha THEN workspace_files.secret END`,
           vals,
         );
         return true;
@@ -267,7 +267,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         return (r.rowCount ?? 0) > 0;
       }
       const r = await p().query(
-        `UPDATE workspace_files SET sha=$4, size=$5, mime=$6, updated_at=$7, by=$8 WHERE tenant=$1 AND workspace=$2 AND path=$3 AND sha=$9`,
+        `UPDATE workspace_files SET sha=$4, size=$5, mime=$6, updated_at=$7, by=$8, secret=CASE WHEN sha=$4 THEN secret END WHERE tenant=$1 AND workspace=$2 AND path=$3 AND sha=$9`,
         [...vals, expectSha],
       );
       return (r.rowCount ?? 0) > 0;

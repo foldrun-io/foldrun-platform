@@ -1668,6 +1668,9 @@ export const workspaceFiles = pgTable(
     mime: text("mime").notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
     by: text("by").notNull(),
+    /** Why the run that saved these bytes marked them (FOL-808): it found
+     *  one of its secrets in them. Null for any other file. */
+    secret: text("secret"),
   },
   (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.path] }), index("workspace_files_sha_idx").on(t.tenant, t.sha)],
 );

@@ -311,10 +311,10 @@ async function copyIndex(tenant: string, workspace: string, fence: Fence, force:
       await assertFence(t, fence);
       await t
         .insert(workspaceFiles)
-        .values(files.slice(i, i + CHUNK).map((f) => ({ tenant, workspace, path: f.path, sha: f.sha, size: f.size, mime: f.mime, updatedAt: new Date(f.updatedAt), by: f.by })))
+        .values(files.slice(i, i + CHUNK).map((f) => ({ tenant, workspace, path: f.path, sha: f.sha, size: f.size, mime: f.mime, updatedAt: new Date(f.updatedAt), by: f.by, secret: f.secret ?? null })))
         .onConflictDoUpdate({
           target: [workspaceFiles.tenant, workspaceFiles.workspace, workspaceFiles.path],
-          set: { sha: sql`excluded.sha`, size: sql`excluded.size`, mime: sql`excluded.mime`, updatedAt: sql`excluded.updated_at`, by: sql`excluded.by` },
+          set: { sha: sql`excluded.sha`, size: sql`excluded.size`, mime: sql`excluded.mime`, updatedAt: sql`excluded.updated_at`, by: sql`excluded.by`, secret: sql`excluded.secret` },
           ...(force ? {} : { setWhere: sql`${workspaceFiles.updatedAt} < excluded.updated_at` }),
         });
     });

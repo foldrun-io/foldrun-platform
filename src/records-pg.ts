@@ -732,7 +732,7 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
     },
 
     fileList(tenant, workspace) {
-      const r = pgSyncOne(`SELECT path, sha, size, mime, updated_at, "by" FROM workspace_files WHERE tenant = $1 AND workspace = $2`, [tenant, workspace]);
+      const r = pgSyncOne(`SELECT path, sha, size, mime, updated_at, "by", secret FROM workspace_files WHERE tenant = $1 AND workspace = $2`, [tenant, workspace]);
       return r.rows.map((x) => ({
         path: x.path as string,
         sha: x.sha as string,
@@ -740,13 +740,14 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
         mime: x.mime as string,
         updatedAt: (x.updated_at as Date).toISOString(),
         by: x.by as string,
+        ...(x.secret ? { secret: x.secret as string } : {}),
       }));
     },
     filePut(tenant, workspace, f: FileRecord) {
       one(
-        `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha = EXCLUDED.sha, size = EXCLUDED.size, mime = EXCLUDED.mime, updated_at = EXCLUDED.updated_at, "by" = EXCLUDED."by"`,
-        [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by],
+        `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by", secret) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha = EXCLUDED.sha, size = EXCLUDED.size, mime = EXCLUDED.mime, updated_at = EXCLUDED.updated_at, "by" = EXCLUDED."by", secret = EXCLUDED.secret`,
+        [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by, f.secret ?? null],
       );
     },
     fileDelete(tenant, workspace, path) {
