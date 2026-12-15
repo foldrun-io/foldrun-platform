@@ -157,21 +157,29 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
   let read = 0;
   let total = 0;
   let refused: string | undefined;
+  // What the body will come to, kept as blocks are replaced: a read is not started (and charged) when its text
+  // could take the body past what the door takes, where it would be thrown away (D13, Codex). The original's
+  // length bounds its re-serialised length (JSON.stringify writes nothing longer than valid JSON spelled it).
+  let est = body.length;
   const deadline = Date.now() + MEDIA_CALL_MS;
   try {
     await slot(tenant, opts.actor ?? "gateway", async () => {
       for (const s of todo) {
         const wait = Math.min(MEDIA_BLOCK_MS, deadline - Date.now());
         if (opts.signal?.aborted || wait <= 0 || total >= MEDIA_TEXT_TOTAL_BYTES) break;
+        const room = Math.min(MEDIA_TEXT_BYTES, MEDIA_TEXT_TOTAL_BYTES - total);
+        const oldLen = Buffer.byteLength(JSON.stringify(s.list[s.i]));
+        // At most room bytes of text, each escaped to at most six (\u00XX), and the words around it.
+        if (est - oldLen + room * 6 + 1024 > MEDIA_BODY_MAX) continue;
         const signal = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(wait)]) : AbortSignal.timeout(wait);
         try {
           const r = await readOne(tenant, s.media.bytes, { name: s.media.name, signal, actor: opts.actor, charge });
-          const room = Math.min(MEDIA_TEXT_BYTES, MEDIA_TEXT_TOTAL_BYTES - total);
           const whole = Buffer.from(r.text, "utf8");
           const cut = whole.length > room;
           const text = cut ? whole.subarray(0, room).toString("utf8").replace(/\uFFFD$/, "") : r.text;
           total += Math.min(whole.length, room);
           s.list[s.i] = { ...mediaTextBlock(s.media.kind, text, cut), ...(s.media.cache !== undefined ? { cache_control: s.media.cache } : {}) };
+          est += Buffer.byteLength(JSON.stringify(s.list[s.i])) - oldLen;
           read += 1;
         } catch (err) {
           // This block goes as it was; one refused for its charge stops the reading (the rest would be refused too).

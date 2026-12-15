@@ -2554,7 +2554,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   };
   const passBack = (h: Record<string, string>) => {
     const out: Record<string, string> = {};
-    for (const k of ["request-id", "x-request-id"]) if (h[k]) out[k] = h[k]!;
+    // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
+    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text"]) if (h[k]) out[k] = h[k]!;
     return out;
   };
   const log = (ran: Ran, vias: string[], stream: boolean) => {
@@ -2671,6 +2672,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let mediaBody: Buffer | null = body;
   // count_tokens too, so a context check counts what the call will send (Codex).
   if (who.grant.mediaToText === true && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens") && body) {
+    // A request the door will refuse for its model or route is refused before anything is read and charged (D13,
+    // Codex): reading leaves the model's name as it was, so the route of the body as sent is the route after.
+    const asSentRoute = routeOf(method, pathname, mapModel(body, who.grant.models), opts.fromLease?.provider);
+    if ("error" in asSentRoute) return fail(res, asSentRoute.status, asSentRoute.error, {}, asSentRoute.code);
     // Stopped when the caller leaves: no reading goes on for nobody (Codex).
     const gone = new AbortController();
     const stop = () => gone.abort();
@@ -2678,7 +2683,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (isGone()) gone.abort();
     // Charged at extract's prices (D13, owner 16 Dec 2026), to whoever pays the key's tool calls (the payer the
     // door was handed, as a round's tools are paid; else the key's own, as /v1/browse and /v1/docs are paid).
-    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: "anthropic" as const });
+    // On the call's own provider, as a server-tool round's tools are held (Codex): an install that does not offer
+    // Anthropic still holds a read.
+    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
     const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer }).finally(() => res.off("close", stop));
     if (isGone()) return;
     mediaBody = m.body;
@@ -2770,10 +2777,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
   // A second model's call goes on an API key or not at all: the operator's
-  // own Claude login is a subscription too — but not once it is a Claude call
-  // like any other (D12, secondOnPlan): then it goes where the account's
-  // Claude calls go.
-  if (opts.secondModel && !secondOnPlan && operator?.kind === "login") operator = null;
+  // own Claude login is a subscription too (D12 moves a Claude second model
+  // onto the plan's share of the pool, not onto the operator's login).
+  if (opts.secondModel && operator?.kind === "login") operator = null;
   // The operator's credential, when it is a Claude login, is the pool's to
   // pick (FOL-638, 1 Dec 2026): it was the login file alone (`main`), so when
   // that login's week was used up every koder call and every run was refused
@@ -2939,7 +2945,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         opsLog("warn", "gateway.run_on_platform_key", { tenant: who.tenant, status: picked.refuse.status });
         onPlatform = true;
         token = null;
-      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, {}, picked.refuse.code ?? "login_share");
+      } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, { [UNSENT]: "1" }, picked.refuse.code ?? "login_share"); // nothing sent: a second model frees what it held (D12, Codex)
       else if ("refuse" in picked) {
         onWallet = { message: picked.refuse.message };
         // A pot account with every login full (FOL-713 B3c): metered on the

@@ -3523,6 +3523,23 @@ test("D13 (owner, 16 Dec 2026): a key's media: text is charged to the key's own 
       assert.equal(r2.headers.get("foldrun-media-to-text"), "read=0; left=1; refused=payment_required");
       await r2.text();
       assert.equal(JSON.parse(up.seen[1].body).messages[0].content[1].type, "image", "the image as it was, never read free");
+      // Held on the call's own provider (Codex), as a round's tools are.
+      refuse = false;
+      charges.length = 0;
+      const ds = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "deepseek/deepseek-v4", max_tokens: 100, messages: [{ role: "user", content: [img] }] }) });
+      await ds.text();
+      assert.equal((charges[0] as { provider: string }).provider, "deepseek");
+      // A request the door refuses for its model is refused before anything is read or charged (Codex).
+      charges.length = 0;
+      const bad = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "nobody/no-model", max_tokens: 100, messages: [{ role: "user", content: [img] }] }) });
+      assert.ok(bad.status >= 400 && bad.status < 500, String(bad.status));
+      await bad.text();
+      assert.equal(charges.length, 0, "nothing read");
+      // A call with server tools: the media header reaches the caller through the tool loop (Codex).
+      const st = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, stream: true, tools: [{ type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: [img] }] }) });
+      assert.equal(st.status, 200, await st.clone().text());
+      assert.equal(st.headers.get("foldrun-media-to-text"), "read=1; left=0");
+      await st.text();
     });
   } finally {
     setMediaToTextForTests(null);
@@ -3911,6 +3928,30 @@ test("D12 (owner, 16 Dec 2026): a Claude second model is a Claude call once plan
         assert.deepEqual(records, [{ extra: !on }], on ? "told to the pool as the plan's" : "told to the pool as paid");
         usage.resetModelUsageForTests();
       }
+      // The plan's share refusing before anything is sent: said as unsent, so the caller frees what it held (Codex).
+      b.planClaudeOnly = () => true;
+      door.setGatewayLoginPoolForTests(() => ({
+        async pick() {
+          return { refuse: { status: 503, message: "no share is set for this plan", code: "plan_share_unset" } };
+        },
+        async record() {},
+        async shareOf() {
+          return { windows: [] };
+        },
+      }));
+      up.seen.length = 0;
+      assert.deepEqual(await ask(), { error: "unavailable" }, "not maybeCharged");
+      assert.equal(up.seen.length, 0);
+      door.setGatewayLoginPoolForTests(() => ({
+        async pick(who, _model, _now, metered) {
+          picks.push({ keyId: who.keyId, metered });
+          return { login: "a", token: "sk-ant-oat01-pool-a" };
+        },
+        async record() {},
+        async shareOf() {
+          return { windows: [] };
+        },
+      }));
       // Another provider's second model is never on a login: the switch does not move it (FOL-784's test covers who pays it).
       b.planClaudeOnly = () => true;
       picks.length = 0;
