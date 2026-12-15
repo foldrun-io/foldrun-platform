@@ -364,6 +364,9 @@ test("SerpApi extras (Codex, 16 Dec): a knowledge panel with only a website is d
   assert.ok(!/1…$/.test(runnersMod.withGoogleExtras({ answer_box: { answer: `${"word ".repeat(199)}1\u202f000 people`, link: "https://u.com" } }, [])[0]!.snippet));
   // A tie in length: the organic spelling is kept.
   assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://x.com/%d9%85" } }, [{ url: "https://x.com/%D9%85", title: "X", snippet: "s", page_age: null }])[0]!.url, "https://x.com/%D9%85");
+  // Domain lists are applied before a merge: the allowed spelling survives.
+  const allowedSpelling = await runnersMod.serpApiSearch({ query: "x", allowed_domains: ["q.ir/%d9%85"] }, { key: "k", fetch: (async () => new Response(JSON.stringify({ answer_box: { answer: "42", link: "https://q.ir/م" }, organic_results: [{ link: "https://q.ir/%d9%85", title: "Q", snippet: "s" }] }))) as unknown as typeof fetch });
+  assert.ok("results" in allowedSpelling && allowedSpelling.results.map((r) => r.url).join() === "https://q.ir/%d9%85");
   // An escaped percent sign is a different page: %2520 is not %20.
   assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://t.com/a%2520b" } }, [{ url: "https://t.com/a%20b", title: "T", snippet: "s", page_age: null }]).length, 2);
   // A matched organic url loses its highlight directive too.

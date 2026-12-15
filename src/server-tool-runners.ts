@@ -34,6 +34,7 @@ import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
 import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
+import { domainAllowed } from "./server-tools.ts";
 import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
@@ -88,7 +89,11 @@ export async function serpApiSearch(
   const pages = entries(data.organic_results)
     .filter((r) => isWebUrl(r.link))
     .map((r) => ({ url: r.link as string, title: String(r.title ?? ""), snippet: String(r.snippet ?? ""), page_age: typeof r.date === "string" ? r.date : null }));
-  return { results: withGoogleExtras(data, pages), via: "serpapi" };
+  // The caller's domain lists are applied before two spellings of one page are
+  // merged, so a merge never swaps an allowed spelling for a refused one
+  // (server-tools.ts filters again afterwards, as for every rung).
+  const keep = (url: string) => domainAllowed(url, { ...(q.allowed_domains ? { allowed_domains: q.allowed_domains } : {}), ...(q.blocked_domains ? { blocked_domains: q.blocked_domains } : {}) });
+  return { results: withGoogleExtras(data, pages, keep), via: "serpapi" };
 }
 
 const isWebUrl = (u: unknown): u is string => typeof u === "string" && /^https?:\/\//.test(u);
@@ -173,7 +178,7 @@ const samePage = (a: string, b: string): boolean => pageKey(a) === pageKey(b);
  *  source page (`source.link`), never the entity's own website, which is
  *  not where the description came from. Field names are read defensively,
  *  since SerpApi's blocks vary by query. */
-export function withGoogleExtras(data: Json, pages: SearchResult[]): SearchResult[] {
+export function withGoogleExtras(data: Json, pages: SearchResult[], keep: (url: string) => boolean = () => true): SearchResult[] {
   const first: SearchResult[] = [];
   const box = objectOr(data.answer_box);
   if (box && isWebUrl(box.link)) {
@@ -198,6 +203,7 @@ export function withGoogleExtras(data: Json, pages: SearchResult[]): SearchResul
   const seen = new Map<string, SearchResult>();
   const out: SearchResult[] = [];
   const add = (r: SearchResult): boolean => {
+    if (!keep(pageId(r.url))) return false;
     const id = pageKey(r.url);
     // Every result without the highlight directive, organic ones too: it can
     // push a url past the fetch limit, and fetch needs the exact url listed.
