@@ -1049,6 +1049,12 @@ class Held {
    *  retired for a successor (a changed file, a lease handover) lets go of
    *  its own hold only (Codex review). */
   holdKey = "";
+  /** When its interval was last held (ms), 0 for never. */
+  fundedAt = 0;
+  /** The price its open slice runs at. */
+  get pricePerHour(): number | undefined {
+    return this.perHour;
+  }
   /** Rate windows outlive a reconnect: a flapping stream does not earn a
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
@@ -1568,10 +1574,12 @@ class Held {
       await bound(this.cursorFlush, 2_000);
     }
     this.released = true;
-    if (this.slices.length) orphanSlices(this, this.slices.splice(0));
-    // Its funded interval goes with it (FOL-784); what it used is on the
-    // ledger, or on its way there under the same keys.
-    if (this.holdKey) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
+    // Its funded interval goes with it (FOL-784) once what it used is on the
+    // ledger: slices still on their way keep it, and the orphan queue lets
+    // it go when the last of them lands (Codex review).
+    const orphaned = this.slices.length > 0;
+    if (orphaned) orphanSlices(this, this.slices.splice(0), this.holdKey || undefined);
+    if (this.holdKey && !orphaned) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
     if (state) this.set({ state, ...(reason ? { reason } : {}), lastError: why, lastErrorAt: new Date().toISOString() }, true);
   }
@@ -1585,14 +1593,31 @@ class Held {
 
   /** What that open time will be charged, each slice at the price it began
    *  under (Codex review: a price change must not under-hold what is owed). */
-  owedUsd(now = Date.now()): number {
-    const cut = this.slices.reduce((n, sl) => n + (Math.max(0, sl.until - sl.from) / 3_600_000) * (sl.perHour ?? 0), 0);
-    return cut + (this.connectedAt ? (Math.max(0, now - this.meteredFrom) / 3_600_000) * (this.perHour ?? 0) : 0);
+  owedUsd(now = Date.now(), topUpsOnly = false): number {
+    const cut = this.slices.reduce((n, sl) => n + (topUpsOnly && sl.claudeOnly !== true ? 0 : (Math.max(0, sl.until - sl.from) / 3_600_000) * (sl.perHour ?? 0)), 0);
+    const open = this.connectedAt && !(topUpsOnly && this.claudeOnly !== true) ? (Math.max(0, now - this.meteredFrom) / 3_600_000) * (this.perHour ?? 0) : 0;
+    return cut + open;
   }
 
-  /** Whether any of it is the top-ups' (FOL-784: a slice begun under the rule). */
-  owesTopUps(): boolean {
-    return this.slices.some((sl) => sl.claudeOnly === true) || (this.connectedAt > 0 && this.claudeOnly === true);
+  /** Its next interval asked for (FOL-784), under its own key: what it owes
+   *  the top-ups (each slice by its own price and rule — Codex review) and
+   *  the next slice if that is theirs too. Null: held (or nothing to hold). */
+  async fund(price: number): Promise<string | null> {
+    if (!this.holdKey) this.holdKey = intervalKey(this.key); // opened while free: held from now on
+    const nextRule = deps.claudeOnly();
+    const usd = this.owedUsd(Date.now(), true) + (nextRule === true ? (deps.meterSliceMs / 3_600_000) * price : 0);
+    const no = await deps.funds(this.tenant, { workspace: this.workspace, key: this.holdKey, usd, claudeOnly: usd > 0 });
+    if (!no) this.fundedAt = Date.now();
+    return no;
+  }
+
+  /** Free now (repriced to nothing) and nothing owed: its hold goes (Codex review). */
+  async unfundIfSettled(): Promise<void> {
+    if (!this.holdKey || this.owedUsd() > 0) return;
+    const key = this.holdKey;
+    this.holdKey = "";
+    this.fundedAt = 0;
+    await deps.release(this.tenant, key).catch(() => {});
   }
 
   /** For the orphan queue: what a slice is billed under. */
@@ -1604,7 +1629,7 @@ class Held {
 /** Slices a stopped holder could not get onto the ledger: tried again on
  *  each renewal and reconcile, the same slice under the same key, until
  *  taken. Lost only if the process dies first (at most a slice). */
-const orphans: { target: ReturnType<Held["meterTarget"]>; slice: Slice }[] = [];
+const orphans: { target: ReturnType<Held["meterTarget"]>; slice: Slice; /** The holder's funded interval, let go with its last slice (FOL-784). */ holdKey?: string }[] = [];
 let settlingOrphans: Promise<void> | null = null;
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -1612,9 +1637,9 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, new Promise<T>((_r, no) => { t = setTimeout(() => no(new Error(`no answer in ${ms} ms`)), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
 }
 
-function orphanSlices(h: Held, slices: Slice[]): void {
+function orphanSlices(h: Held, slices: Slice[], holdKey?: string): void {
   const target = h.meterTarget();
-  for (const slice of slices) orphans.push({ target, slice });
+  for (const slice of slices) orphans.push({ target, slice, ...(holdKey ? { holdKey } : {}) });
 }
 
 function settleOrphans(): Promise<void> {
@@ -1643,6 +1668,7 @@ function settleOrphans(): Promise<void> {
             ...(o.slice.claudeOnly !== undefined ? { claudeOnly: o.slice.claudeOnly } : {}),
           }), 4_000);
           orphans.splice(orphans.indexOf(o), 1);
+          if (o.holdKey && !orphans.some((x) => x.holdKey === o.holdKey)) await deps.release(o.target.tenant, o.holdKey).catch(() => {});
         } catch (err) {
           opsError("socket_trigger.meter_failed", err, { tenant: o.target.tenant, workspace: o.target.workspace, flow: o.target.flow });
           return;
@@ -1694,6 +1720,17 @@ async function renewAll(): Promise<void> {
         // Open time goes on the ledger on this clock too — off the renewal's
         // path, so a slow ledger cannot let another flow's lease lapse.
         void h.meterNow();
+        // And its interval is asked for again on this clock when half a
+        // slice has passed since it was last held, so a stalled reconcile
+        // cannot let it run past what it was funded for (Codex review).
+        const price = h.pricePerHour;
+        if (h.holdKey && price !== undefined && price > 0 && Date.now() - h.fundedAt > deps.meterSliceMs / 2) {
+          const no = await h.fund(price).catch(() => null);
+          if (no && held.get(k) === h) {
+            held.delete(k);
+            track(h.stop(`the account cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
+          }
+        }
       } else if (held.get(k) === h) {
         held.delete(k);
         track(h.stop("another copy of the platform holds this connection now", null));
@@ -1818,17 +1855,15 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // price), and one slice ahead at the price in force. A new one is
       // checked here and held below, once the lease is this copy's.
       const renewing = !!current && held.get(k) === current && current.print === print && current.who === secrets.who;
-      const next = (deps.meterSliceMs / 3_600_000) * price;
-      if (renewing && !current!.holdKey) current!.holdKey = intervalKey(k); // opened while free: held from now on
-      const no = renewing
-        ? await deps.funds(w.tenant, { workspace: w.workspace, key: current!.holdKey, usd: current!.owedUsd() + next, claudeOnly: current!.owesTopUps() || deps.claudeOnly() === true })
-        : await deps.funds(w.tenant);
+      const no = renewing ? await current!.fund(price) : await deps.funds(w.tenant);
       if (moved()) return;
       if (no) {
         await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");
         continue;
       }
     }
+    // Free now: a paid hold left once its slices are settled goes.
+    else if (current && held.get(k) === current) await current.unfundIfSettled();
     // The renewal may have stopped it while the checks above waited.
     if (current && held.get(k) !== current) continue;
     if (current && current.print === print && current.who === secrets.who) {
@@ -1906,9 +1941,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     if (price !== undefined && price > 0) {
       // Its first interval, held now the lease is ours and before it opens
       // (FOL-784, Codex review: never for a connection another copy holds).
-      h.holdKey = intervalKey(k);
-      const rule = deps.claudeOnly();
-      const no = await deps.funds(w.tenant, { workspace: w.workspace, key: h.holdKey, usd: (deps.meterSliceMs / 3_600_000) * price, ...(rule !== undefined ? { claudeOnly: rule } : {}) });
+      const no = await h.fund(price);
       if (no || moved() || held.has(k)) {
         await deps.release(w.tenant, h.holdKey).catch(() => {});
         await deps.releaseLease(LEASE_PREFIX + k);

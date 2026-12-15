@@ -264,7 +264,7 @@ test("FOL-784: the next interval is asked for before opening and again while hel
     await reconcileSocketTriggers([want(flow)]);
     assert.equal(asks.length, 2, "asked again while held");
     assert.equal(asks[1]!.key, key, "under the same key");
-    assert.ok(asks[1]!.usd > 0.01, "what it has used since is in the second ask");
+    assert.ok(asks[1]!.usd > 0 && asks[1]!.usd < 0.01, "what the open slice has used is asked; the next slice, under the older rule now, is not the top-ups'");
     assert.equal(asks[1]!.claudeOnly, true, "the open slice began under the rule: still the top-ups'");
     await closeAllSocketTriggers("test over");
     assert.ok(released.includes(key), "its interval let go on stop");
@@ -1188,6 +1188,34 @@ test("FOL-784: a holder replaced for a changed file lets go of its own hold only
     assert.ok(!released.includes(second), "and not the new one's");
   } finally {
     await closeAllSocketTriggers("test over");
+    await srv.close();
+  }
+});
+
+test("FOL-784: a stopped holder whose last slices could not reach the ledger keeps its hold until they land", async () => {
+  const srv = await wsServer();
+  const released: string[] = [];
+  let ledgerUp = false;
+  let key = "";
+  fake({
+    price: () => 0.6,
+    funds: async (_t, ask) => (ask && (key = ask.key), null),
+    release: async (_t, k) => void released.push(k),
+    claudeOnly: () => true,
+    meter: async () => {
+      if (!ledgerUp) throw new Error("ledger down");
+    },
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("held", () => key !== "");
+    await new Promise((r) => setTimeout(r, 30));
+    await closeAllSocketTriggers("test over");
+    assert.ok(!released.includes(key), "slices still owed: the hold stays");
+    ledgerUp = true;
+    await reconcileSocketTriggers([]); // settles the orphans
+    await until("released", () => released.includes(key));
+  } finally {
     await srv.close();
   }
 });

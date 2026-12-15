@@ -54,6 +54,7 @@ import crypto from "node:crypto";
 import { safeTenantSegment } from "../../foldrun-core/src/runtime.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { sizeOf, type PodSize, type ServicePodKind } from "./pod-sizes.ts";
 
@@ -539,19 +540,24 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
   // service, as when the cluster gives none).
   const snapshot = billing().priceSnapshot?.() ?? null;
   const funded = !!tenant && billing().claudeOnlyAt?.(snapshot) === true;
-  // Holds for pods that were never made go (Codex review); a pod the
-  // cluster made after all is held again by the next funding pass.
-  const unhold = async () => {
-    if (funded) for (const m of missing) await releasePodHold(k, tenant!, m);
+  // Holds for pods that were never made go (Codex review); one the cluster
+  // made after all (an apply that failed part way) keeps its hold.
+  const unhold = async (exists: Set<string> = new Set()) => {
+    if (funded) for (const m of missing) if (!exists.has(m)) await releasePodHold(k, tenant!, m);
   };
   if (funded) {
-    for (const n of missing) {
-      const no = await fundPod(k, tenant!, n, 0, snapshot);
-      if (no) {
-        await unhold();
-        log(`${k.kind}: not started — ${no}`);
-        return null;
+    try {
+      for (const n of missing) {
+        const no = await fundPod(k, tenant!, n, 0, snapshot);
+        if (no) {
+          await unhold();
+          log(`${k.kind}: not started — ${no}`);
+          return null;
+        }
       }
+    } catch (err) {
+      await unhold();
+      throw err;
     }
   }
   let objects: unknown[];
@@ -568,7 +574,12 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
   }
   const applied = await kc(["apply", "-f", "-"], objects.map((o) => JSON.stringify(o)).join("\n---\n"));
   if (applied.status !== 0) {
-    await unhold();
+    if (funded) {
+      const there = await kc(["get", "pods", "-n", ns, ...missing, "-o", "name", "--ignore-not-found"]);
+      // Unknown which were made: every hold stays, the next funding pass
+      // and the sweep settle it.
+      if (there.status === 0) await unhold(new Set(there.out.split("\n").map((l) => l.trim().replace(/^pod\//, "")).filter(Boolean)));
+    }
     log(`${k.kind}: could not create ${missing.join(", ")}: ${(applied.err || applied.out).trim().split("\n").pop()}`);
     return null;
   }
@@ -781,7 +792,9 @@ export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string)
   const b = billing();
   if (!b.claudeOnlyAt || !b.podSessionUsd) return 0;
   let stopped = 0;
-  for (const p of await listAccountPods(k)) {
+  const stoppedNames = new Set<string>();
+  const pods = await listAccountPods(k);
+  for (const p of pods) {
     // One the cluster is already deleting (the reaper's, charged) is not held again (Codex review).
     if (p.deleting || b.claudeOnlyAt(p.pricing ?? null) !== true) continue;
     const tenant = tenantOf(p.seg);
@@ -794,13 +807,20 @@ export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string)
     // Not deleted: not charged as ended (its session key would bar the rest
     // of its life), its hold kept, and tried again on the next pass (Codex review).
     if (gone.status !== 0) {
-      console.error(`[foldrun] ${k.kind}: could not stop unfunded ${p.name}: ${(gone.err || gone.out).trim().split("\n").pop()}`);
+      opsLog("warn", "account_pod.unfunded_stop_failed", { kind: k.kind, pod: p.name, error: (gone.err || gone.out).trim().split("\n").pop() ?? "" });
       continue;
     }
     await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs: ageSecs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
     await releasePodHold(k, tenant, p.name);
+    stoppedNames.add(p.name);
     stopped++;
   }
+  // The Service and the policies go once the account has no pod of this
+  // kind left, as the reaper does (Codex review).
+  const emptied = new Set<string>();
+  for (const p of pods) if (stoppedNames.has(p.name)) emptied.add(p.seg);
+  for (const p of pods) if (!stoppedNames.has(p.name) && !p.deleting) emptied.delete(p.seg);
+  for (const seg of emptied) await deleteShared(k, seg);
   return stopped;
 }
 
