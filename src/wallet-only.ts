@@ -129,7 +129,8 @@ export function toolsMessage(message: string): string {
 /** A tool refusal's code: the wallet one is kept (a client tells "top up" from
  *  "refused"), every other meter refusal stays tool_refused. */
 export function toolRefusalCode(code?: string): string {
-  return code === WALLET_ONLY_UNFUNDED ? code : "tool_refused";
+  // top_up_required too (owner, 15 Dec 2026): a client knows a top-up is the way in.
+  return code === WALLET_ONLY_UNFUNDED || code === "top_up_required" ? code : "tool_refused";
 }
 
 // ---------------------------------------------- the runner's synchronous ask

@@ -54,12 +54,15 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   // A brand that sells no plan (owner, 15 Dec 2026): the wallet is the way in.
   top_up_required: { fix: "Top up the team's wallet (foldrun billing top-up <usd>): it then pays as it goes for every model, tool and run", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   // An older login key on a team that pays as it goes: a new key is the one kind, paid from the wallet.
+  // A run started on a plan that ended mid-run, on a team that now pays as it goes.
+  plan_ended: { fix: "Run it again: the team now pays as it goes from its wallet", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
   login_key_retired: { fix: "Make a new key (sign in again): it pays as it goes from the wallet", command: "foldrun login", command_kind: "repair", docs: DOCS },
   allowance_used: { fix: "Take the way on the message names: a bigger plan, or a wallet top-up with pay as you go on", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   model_not_in_plan: { fix: "Pick a model your plan includes, or turn on extra usage", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up the wallet, or raise the extra-usage limit", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   wallet_only_unfunded: { fix: "Top up the wallet: this model is paid from top-ups only, never a plan", command: "koder billing", command_kind: "diagnose", docs: DOCS },
-  pay_as_you_go_off: { fix: "Turn pay as you go on, or choose a plan", command: "koder billing pay-as-you-go on", command_kind: "repair", docs: DOCS },
+  // Plan-neutral: a brand that sells no plan gets it too (owner, 15 Dec 2026); the message says whether a plan is offered.
+  pay_as_you_go_off: { fix: "Turn pay as you go on to spend the wallet", command: "koder billing pay-as-you-go on", command_kind: "repair", docs: DOCS },
   login_share: { fix: "Wait for the plan's window to reset, or take the way on the message names (a bigger plan, or a wallet top-up)", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   payment_required: { fix: "Check your plan and wallet", command: "koder billing", command_kind: "diagnose", docs: DOCS },
   plan_limit: { fix: "Move up to a larger plan, or remove one you no longer use", command: "foldrun account limits", command_kind: "diagnose", docs: DOCS },

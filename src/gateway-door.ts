@@ -49,7 +49,7 @@ import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, sign
 import { dayOf, spentByJob } from "./model-usage.ts";
 import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
-import { TOP_UP_REQUIRED, entitlementOf } from "./entitlement.ts";
+import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
 const TOP_UP_HINT = "top up under Billing → Balance (or `foldrun billing top-up <usd>`)";
 import { fetchPublic } from "./ssrf.ts";
@@ -2847,7 +2847,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // An account key routed onto the pool (routedLogin) is not an older
       // key: its route was read before the plan ended and is retried as the
       // wallet's next time (Codex), so it is told to try again.
-      if (routedLogin && ((e.kind === "none" && e.plansSold === false) || (e.kind === "active" && e.source === "wallet" && e.plansSold === false))) return fail(res, 503, "this team's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
+      // A lease-backed run call (fromLease) is not a person's key either: told
+      // the plan has ended, never to sign in again (Codex).
+      if (opts.fromLease && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 402, "the plan this run started on has ended — run it again: the team now pays as it goes from its wallet", { [UNSENT]: "1" }, "plan_ended");
+      if (routedLogin && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 503, "this team's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
+      if (e.kind === "none" && e.plansSold === false && (routedLogin || opts.fromLease)) return fail(res, 402, TOP_UP_REQUIRED_MESSAGE, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
       if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
       if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
       return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");

@@ -29,3 +29,12 @@ test("the error catalog's fix for top_up_required is a top-up", () => {
   assert.ok(f);
   assert.match(JSON.stringify(f), /billing top-up/);
 });
+
+test("the catalog's pay_as_you_go_off fix names no plan, and a direct tool refusal keeps top_up_required (Codex)", async () => {
+  assert.doesNotMatch(JSON.stringify(foldrunError("pay_as_you_go_off", 402)), /plan/);
+  const { toolRefusalCode } = await import("../src/wallet-only.ts");
+  assert.equal(toolRefusalCode(TOP_UP_REQUIRED), TOP_UP_REQUIRED);
+  assert.equal(toolRefusalCode("subscription_required"), "tool_refused");
+  assert.ok(foldrunError("plan_ended", 402));
+  assert.ok(foldrunError("login_key_retired", 403));
+});
