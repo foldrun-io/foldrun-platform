@@ -271,6 +271,106 @@ test("SerpApi: results mapped, no key is unavailable, a 429 is too_many_requests
   assert.deepEqual(busy, { error: "too_many_requests" });
 });
 
+const safeTextCheck = (x: string) => x.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+
+test("SerpApi: Google's answer box, knowledge panel and People also ask are kept as results, each naming its page", async () => {
+  const got = await runnersMod.serpApiSearch({ query: "capital of australia" }, {
+    key: "k",
+    fetch: (async () => new Response(JSON.stringify({
+      answer_box: { title: "Capital of Australia", answer: "Canberra", link: "https://en.wikipedia.org/wiki/Canberra" },
+      knowledge_graph: { title: "Canberra", type: "Capital of Australia", description: "Canberra is the capital city of Australia.", source: { name: "Wikipedia", link: "https://en.wikipedia.org/wiki/Canberra_(city)" } },
+      organic_results: [
+        { link: "https://en.wikipedia.org/wiki/Canberra", title: "Canberra - Wikipedia", snippet: "Canberra is…" },
+        { link: "https://nma.gov.au/canberra", title: "NMA", snippet: "Became capital in 1913" },
+      ],
+      related_questions: [
+        { question: "Why is Canberra the capital?", snippet: "A compromise between Sydney and Melbourne.", link: "https://example.org/why" },
+        { question: "No page", snippet: "dropped" },
+        { question: "Script link", snippet: "dropped", link: "javascript:x" },
+      ],
+    }))) as unknown as typeof fetch,
+  });
+  assert.ok("results" in got);
+  if (!("results" in got)) return;
+  assert.deepEqual(got.results.map((r) => [r.url, r.title, r.snippet]), [
+    ["https://en.wikipedia.org/wiki/Canberra", "Capital of Australia", "Canberra"],
+    ["https://en.wikipedia.org/wiki/Canberra_(city)", "Canberra (Capital of Australia)", "Canberra is the capital city of Australia."],
+    ["https://nma.gov.au/canberra", "NMA", "Became capital in 1913"],
+    ["https://example.org/why", "Why is Canberra the capital?", "A compromise between Sydney and Melbourne."],
+  ]);
+});
+
+test("SerpApi extras: none sent is the organic list as before; an answer box with no page is dropped", () => {
+  const pages = [{ url: "https://a.com/1", title: "One", snippet: "s", page_age: null }];
+  assert.deepEqual(runnersMod.withGoogleExtras({}, pages), pages);
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { answer: "42" }, knowledge_graph: { description: "no link" } }, pages), pages);
+});
+
+test("SerpApi extras (Codex, 16 Dec): a knowledge panel with only a website is dropped; nulls never fail the search; the page keeps its title", async () => {
+  const pages = [{ url: "https://a.com/1", title: "One", snippet: "s", page_age: "2 days ago" }];
+  // The entity's own website is not where Google's description came from.
+  assert.deepEqual(runnersMod.withGoogleExtras({ knowledge_graph: { title: "A", description: "about A", website: "https://a.com/1" } }, pages), pages);
+  // Null and odd entries in optional blocks are skipped, not thrown on.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: null, knowledge_graph: "x", related_questions: [null, "q", 3] }, pages), pages);
+  const got = await runnersMod.serpApiSearch({ query: "x" }, { key: "k", fetch: (async () => new Response(JSON.stringify({ organic_results: [null, { link: "https://a.com/1", title: "One", snippet: "s" }], related_questions: [null] }))) as unknown as typeof fetch });
+  assert.deepEqual(got, { results: [{ url: "https://a.com/1", title: "One", snippet: "s", page_age: null }], via: "serpapi" });
+  // An answer box with no title or date keeps the matching page's.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://a.com/1" } }, pages), [{ url: "https://a.com/1", title: "One", snippet: "42", page_age: "2 days ago" }]);
+  // An intro with a list keeps the list.
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { snippet: "The steps are:", list: ["mix", "bake"], link: "https://a.com/1" } }, pages)[0]!.snippet, "The steps are: mix; bake");
+  // Blank list items are no answer: the page keeps its own snippet.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { list: ["", " "], link: "https://a.com/1" } }, pages), pages);
+  // An intro whose list is all blank is no answer either.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { snippet: "The steps are:", list: [""], link: "https://a.com/1" } }, pages), pages);
+  // A question whose page is already listed is skipped; the next one still comes.
+  const dupes = Array.from({ length: 4 }, (_, i) => ({ question: `q${i}`, snippet: "s", link: "https://a.com/1" }));
+  assert.equal(runnersMod.withGoogleExtras({ related_questions: [...dupes, { question: "new", snippet: "s", link: "https://b.com" }] }, pages).at(-1)!.url, "https://b.com");
+  // A cut at the limit never leaves half an emoji.
+  const cut = runnersMod.withGoogleExtras({ answer_box: { answer: `${"a".repeat(999)}😀`, link: "https://c.com" } }, [])[0]!.snippet;
+  assert.equal(cut, safeTextCheck(cut));
+  // A featured snippet's #:~:text= link is the same page as the organic one.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: `https://a.com/1#:~:text=${"4".repeat(300)}` } }, pages), [{ url: "https://a.com/1", title: "One", snippet: "42", page_age: "2 days ago" }]);
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://f.com/p#sec:~:text=42" } }, [])[0]!.url, "https://f.com/p#sec");
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://g.com/#:~:text=42" } }, [{ url: "https://g.com", title: "G", snippet: "s", page_age: null }]).length, 1);
+  assert.match(runnersMod.withGoogleExtras({ answer_box: { snippet: "x".repeat(500), list: ["1".repeat(299), "100"], link: "https://h.com" } }, [])[0]!.snippet, /; 100$/);
+  // Cut between items, never inside one, and say so.
+  const long = runnersMod.withGoogleExtras({ answer_box: { snippet: "Steps:", list: ["a".repeat(300), "b".repeat(295), "c".repeat(300), "d".repeat(300), "100"], link: "https://i.com" } }, [])[0]!.snippet;
+  assert.ok(long.length <= 1000);
+  assert.match(long, /; …$/);
+  assert.doesNotMatch(long, /; 1$/);
+  assert.match(runnersMod.withGoogleExtras({ answer_box: { list: [`${"x".repeat(299)}100`], link: "https://j.com" } }, [])[0]!.snippet, /100$/);
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", date: " ", link: "https://a.com/1" } }, pages)[0]!.page_age, "2 days ago");
+  // A long first item beats a long intro; an item that fits alone is kept whole.
+  assert.match(runnersMod.withGoogleExtras({ answer_box: { snippet: "i".repeat(399), list: ["L".repeat(600)], link: "https://k.com" } }, [])[0]!.snippet, /L{600}$/);
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { list: ["z".repeat(999)], link: "https://l.com" } }, [])[0]!.snippet, "z".repeat(999));
+  // The intro stays whole; the list takes the room left, whole items only.
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { snippet: "Do not:", list: ["w".repeat(500), "v".repeat(495)], link: "https://m.com" } }, [])[0]!.snippet, `Do not: ${"w".repeat(500)}; …`);
+  // Nothing fits beside the intro: no answer, the organic page stays.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { snippet: "Do not:", list: ["w".repeat(995)], link: "https://a.com/1" } }, pages), pages);
+  // Two organic results for one page: the one kept has no directive.
+  assert.deepEqual(runnersMod.withGoogleExtras({}, [{ url: `https://p.com/x#:~:text=${"q".repeat(280)}`, title: "P", snippet: "s", page_age: null }, { url: "https://p.com/x", title: "P2", snippet: "s2", page_age: null }]).map((r) => r.url), ["https://p.com/x"]);
+  // The shortest spelling of one page wins; the first one's content stays.
+  const lit = "https://q.ir/مقاله-درباره";
+  assert.deepEqual(runnersMod.withGoogleExtras({}, [{ url: new URL(lit).href, title: "Q1", snippet: "s", page_age: null }, { url: lit, title: "Q2", snippet: "s2", page_age: null }]).map((r) => [r.url, r.title]), [[lit, "Q1"]]);
+  // Long text is cut at a word and marked.
+  const cutText = runnersMod.withGoogleExtras({ answer_box: { answer: `${"word ".repeat(199)}is 100`, link: "https://r.com" } }, [])[0]!.snippet;
+  assert.ok(cutText.length <= 1000 && cutText.endsWith("…") && !/ 1…$/.test(cutText));
+  // A matched organic url loses its highlight directive too.
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://o.com/p" } }, [{ url: `https://o.com/p#:~:text=${"q".repeat(280)}`, title: "O", snippet: "s", page_age: null }])[0]!.url, "https://o.com/p");
+  // The organic page's spelling of the same url wins.
+  const fa = "https://n.ir/مقاله";
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: new URL(fa).href } }, [{ url: fa, title: "N", snippet: "s", page_age: null }])[0]!.url, fa);
+  assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: fa } }, [{ url: new URL(fa).href, title: "N", snippet: "s", page_age: null }])[0]!.url, fa);
+  // An item too long to fit whole is no answer: the organic page keeps its snippet.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { list: [`${"y".repeat(998)}100`], link: "https://a.com/1" } }, pages), pages);
+  // A question answered by a list keeps the list; a long intro never crowds it out.
+  assert.equal(runnersMod.withGoogleExtras({ related_questions: [{ question: "how?", snippet: "Steps:", list: ["mix", "bake"], link: "https://d.com" }] }, pages).at(-1)!.snippet, "Steps: mix; bake");
+  // An intro too long to leave room for one whole item is no answer: never the intro alone.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { snippet: "x".repeat(999), list: ["mix"], link: "https://e.com" } }, []), []);
+  // A knowledge panel with no title keeps the matching page's title and date.
+  assert.deepEqual(runnersMod.withGoogleExtras({ knowledge_graph: { type: "Thing", description: "about", source: { link: "https://a.com/1" } } }, pages), [{ url: "https://a.com/1", title: "One", snippet: "about", page_age: "2 days ago" }]);
+});
+
 test("direct fetch: html to text, a challenge page is not accessible, a PDF waits for extract", async () => {
   const page = (body: string, init: ResponseInit) => (async () => new Response(body, init)) as unknown as typeof import("../src/ssrf.ts").fetchPublic;
   const ok = await runnersMod.directFetch("https://a.com", { maxChars: 1000 }, { fetchPublic: page("<html><head><title>T &amp; U</title><script>x()</script></head><body><p>Hello&nbsp;world</p><ul><li>one</li></ul></body></html>", { headers: { "content-type": "text/html" } }) });
