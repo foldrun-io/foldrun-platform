@@ -1542,10 +1542,8 @@ test("FOL-638: every login used up — foldrun's supply is said, with when it co
     assert.ok(Number(res.headers.get("retry-after")) >= 60);
     const text = await res.text();
     assert.match(text, /supply_busy/);
-    assert.match(text, /on foldrun's side, not your plan or wallet/);
-    assert.doesNotMatch(/"message":"([^"]*)"/.exec(text)?.[1] ?? "", /login|subscription|supply|Claude Code/i, "never how foldrun gets its models (FOL-769)");
-    assert.match(text, /"message":"foldrun's Claude models/);
-    assert.match(text, /09:00/);
+    assert.match(text, /"message":"Claude is busy right now\. Please try again\."/);
+    assert.equal(JSON.parse(text).error.message, "Claude is busy right now. Please try again.", "busy, nothing more (owner, 16 Dec 2026)");
     assert.doesNotMatch(text, /your account's rate limit/);
     assert.equal(up.seen.length, 1);
     const rows = await usage.callsOfRun("acme", "run-door");
@@ -1556,7 +1554,7 @@ test("FOL-638: every login used up — foldrun's supply is said, with when it co
   await withOperatorPool(none, () => withDoorLease("operator", async ({ url, up }) => {
     const res = await anthropicCall(url);
     assert.equal(res.status, 503);
-    assert.match(await res.text(), /back at about 08:00/);
+    assert.match(await res.text(), /Claude is busy right now\. Please try again\./);
     assert.equal(up.seen.length, 0);
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
 });
