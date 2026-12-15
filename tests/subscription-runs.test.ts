@@ -158,7 +158,8 @@ test("the logins cannot serve and there is no foldrun API key (owner, 2 Dec 2026
     assert.equal(res.status, 503);
     assert.ok(Number(res.headers.get("retry-after")) >= 60);
     const text = await res.text();
-    assert.match(text, /foldrun's Claude models are at their limit for now/);
+    assert.match(text, /Claude is busy right now\. Please try again\./);
+    assert.doesNotMatch(text, /limit|UTC|foldrun/);
     assert.match(text, /supply_busy/);
     assert.doesNotMatch(text, /key/);
     assert.equal(up.seen.length, 0);

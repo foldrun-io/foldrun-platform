@@ -762,7 +762,7 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
       assert.equal(r.status, 503);
       assert.ok(Number(r.headers.get("retry-after")) >= 60);
       const text = await r.text();
-      assert.match(text, /your Claude Code Pro limit is reached — pay as you go is on, but foldrun's Claude models are all busy right now/);
+      assert.match(text, /"message":"Claude is busy right now\. Please try again\."/);
       assert.match(text, /supply_busy/);
       assert.doesNotMatch(text, /API key/);
       assert.equal(up.seen.length, 0);
@@ -2778,7 +2778,7 @@ test("no foldrun API key, on a retry (owner, 2 Dec 2026): a login cooled under t
         const retry = Number(res.headers.get("retry-after"));
         assert.ok(retry > 7000 && retry <= 7200, `retry-after ${retry}`);
         const text = await res.text();
-        assert.match(text, /your Pro limit is reached — pay as you go is on, but foldrun's Claude models are all busy right now; back at about/);
+        assert.match(text, /"message":"Claude is busy right now\. Please try again\."/);
         assert.equal(up.seen.length, 1, "only the login's try went out");
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "nothing charged");
       });
@@ -3741,11 +3741,12 @@ test("both key headers (Claude Code with a stored key and the setup's token): th
   assert.deepEqual(door.presentedKeys({ "x-api-key": " a ", authorization: "bearer b" }), ["a", "b"]);
 });
 
-test("busyWhen and walletBusy: a pool's freeAt said as HH:MM UTC, and the limit first (owner, 2 Dec 2026)", () => {
+test("busyWhen, and the busy refusal says only that Claude is busy (owner, 16 Dec 2026)", () => {
   assert.equal(door.busyWhen(Date.parse("2026-12-03T04:30:00Z"), Date.parse("2026-12-03T01:00:00Z")), "04:30");
   assert.equal(door.busyWhen(Date.parse("2026-12-14T00:00:00Z"), Date.parse("2026-12-03T01:00:00Z")), "2026-12-14 00:00");
   assert.equal(door.busyWhen(undefined), null);
-  assert.match(door.walletBusy("limit reached", "04:30"), /^limit reached — pay as you go is on, .* back at about 04:30 UTC\. Try again then/);
+  assert.equal(door.walletBusy("limit reached", "04:30"), "Claude is busy right now. Please try again.");
+  assert.equal(door.supplyBusy("04:30", false), "Claude is busy right now. Please try again.");
 });
 
 test("FOL-784: a second model of another provider is paid from top-ups once plan credit pays Claude only — refused wallet_only_unfunded with an amount-free sentence and nothing sent; with the switch off it answers", async () => {
