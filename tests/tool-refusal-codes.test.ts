@@ -153,3 +153,23 @@ test("item 5: a second model of another provider (debate, review) is a top-up-on
     else b.planClaudeOnly = saved;
   }
 });
+
+test("the platform's runners pass code_run through the caps and the cache (it was dropped there, so /v1/messages code_run was always unavailable)", () => {
+  const r = runnersMod.platformRunners("acme");
+  assert.equal(typeof r.code, "function");
+});
+
+test("a top-up refusal's sentence is said in the caller's brand; the code, and a foldrun host's words, are left as they are", async () => {
+  const prev = process.env.FOLDRUN_CLOUDAGENT_HOSTS;
+  const inner = { search: async () => ({ error: "wallet_only_unfunded", message: WALLET }), fetchPage: async () => ({ error: "unavailable" }) } as unknown as import("../src/server-tools.ts").ToolRunners;
+  try {
+    const ca = (await door.brandedRefusals(inner, "cloudagent").search({ query: "a" }, {})) as { error: string; message: string };
+    assert.equal(ca.error, "wallet_only_unfunded");
+    assert.doesNotMatch(ca.message, /foldrun's tools/i, ca.message);
+    assert.deepEqual(await door.brandedRefusals(inner, "cloudagent").fetchPage("https://a.com", { maxChars: 1, allow: () => true }), { error: "unavailable" });
+    assert.equal(door.brandedRefusals(inner, "foldrun"), inner);
+  } finally {
+    if (prev === undefined) delete process.env.FOLDRUN_CLOUDAGENT_HOSTS;
+    else process.env.FOLDRUN_CLOUDAGENT_HOSTS = prev;
+  }
+});

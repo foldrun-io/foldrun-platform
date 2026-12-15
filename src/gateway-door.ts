@@ -27,7 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
+import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyRefusal } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
@@ -930,7 +930,10 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   if (!held.ok) {
     const status = held.status === 503 || held.status === 429 ? held.status : 402;
     if (status === 402) return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode("code" in held ? held.code : undefined));
-    return fail(res, status, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, status === 429 ? "too_many_requests" : "unavailable");
+    // A limit's 429 says which limit and when it resets in its own words (a key's day, a lifetime budget): no short
+    // retry is offered for it (Codex); only a meter that did not answer is a moment's wait.
+    if (status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
+    return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
   }
   let ok = false;
   try {
@@ -1066,7 +1069,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
       await finishReview(who.tenant, bound, owner, reviewOf(got.result, made.sent)).catch((err) => opsError("gateway.review_finish_failed", err, { tenant: who.tenant }));
     }
     if (gone) return;
-    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : got.error === WALLET_ONLY_UNFUNDED ? toolsMessage(("message" in got && got.message) || "this reviewer is paid from wallet top-ups and there is not enough topped up — top up under Billing") : got.error, {}, got.error);
+    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : got.error === WALLET_ONLY_UNFUNDED ? ("message" in got && got.message) || "this reviewer is paid from wallet top-ups and there is not enough topped up — top up under Billing" : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "review", count: 1, provider: got.via, streaming: false });
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1314,7 +1317,8 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
       if ("unanswered" in held) return fail(res, 503, "foldrun's tools: the meter did not answer — try again in a moment", { "retry-after": "5" }, "unavailable");
       // The meter's own status (FOL-784): a billing read that failed is a 503, a limit a 429, money a 402 with its code.
-      if (held.status === 503 || held.status === 429) return fail(res, held.status, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, held.status === 429 ? "too_many_requests" : "unavailable");
+      if (held.status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
+      if (held.status === 503) return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
       return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode(held.code));
     }
     let charge = false;
@@ -2091,6 +2095,22 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
   };
 }
 
+/** The runners with a top-up refusal's sentence said in the caller's brand (FOL-784, Codex): a server tool's error
+ *  goes into the reply and the next turn as it is, never through fail(), so a CloudAgent host would read foldrun's
+ *  name in it. Protocol words (the code) are left as they are. */
+export function brandedRefusals(runners: ToolRunners, brand: Brand): ToolRunners {
+  if (brand === "foldrun") return runners;
+  const say = <R>(r: R): R => {
+    const m = (r as { error?: unknown; message?: unknown } | null);
+    return m && m.error === WALLET_ONLY_UNFUNDED && typeof m.message === "string" ? ({ ...m, message: sayInBrand(m.message, brand) } as R) : r;
+  };
+  const out = { ...runners } as Record<string, unknown>;
+  for (const [k, fn] of Object.entries(runners)) {
+    if (typeof fn === "function") out[k] = async (...args: unknown[]) => say(await (fn as (...a: unknown[]) => Promise<unknown>).apply(runners, args));
+  }
+  return out as unknown as ToolRunners;
+}
+
 /** The most a second model's reply may weigh as it comes back (16,000 tokens of text is far under it). */
 const SECOND_REPLY_MAX = 1024 * 1024;
 
@@ -2435,7 +2455,9 @@ export async function callSecondModel(
           return undefined;
         }
       })();
-      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, ...(typeof e.message === "string" ? { message: e.message } : {}) };
+      // The door's own sentence, not the answer's message: that one has been through fail()'s catalog already (its
+      // action put first), and the debate and review routes answer through fail() again (Codex).
+      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletOnlyRefusal(target.provider, target.model).message };
     }
     if (head.status !== 200) return head.status === 402 ? refused("payment_required") : head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
@@ -2552,7 +2574,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
 
   if (json.stream === true) {
     let keep: ReturnType<typeof sseKeepAlive> | null = null;
-    const done = await runServerToolLoopStream(json, configs, round, runners, {
+    const done = await runServerToolLoopStream(json, configs, round, brandedRefusals(runners, brandOf(res)), {
       start(status, headers, refusal) {
         if (status !== 200) {
           res.writeHead(status, { "content-type": headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(headers) });
@@ -2596,7 +2618,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res);
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, brandedRefusals(runners, brandOf(res)), { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).

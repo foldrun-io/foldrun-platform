@@ -235,6 +235,9 @@ export function withToolLimits(tenant: string, runners: ToolRunners, opts: { lim
     search: (q, ctx) => held("search", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.search(q, ctx)),
     fetchPage: (url, o) => held("fetch", o.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.fetchPage(url, o)),
     ...(runners.browse ? { browse: runners.browse.bind(runners) } : {}),
+    // code_run (FOL-303) is held by its own caps and meter (code-jobs.ts): passed through, never cached or capped
+    // here. It was dropped here, so a /v1/messages code_run always answered unavailable (FOL-784, Codex).
+    ...(runners.code ? { code: runners.code.bind(runners) } : {}),
     // foldrun_extract downloads a file as web_fetch does: held to the same caps,
     // for the whole call (its reading is held again by the account's extraction places).
     ...(runners.extract ? { extract: (input: Parameters<NonNullable<ToolRunners["extract"]>>[0], ctx: Parameters<NonNullable<ToolRunners["extract"]>>[1]) => held("extract", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.extract!(input, ctx)) } : {}),
