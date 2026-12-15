@@ -1171,6 +1171,16 @@ class Held {
     this.connectedAt = Date.now();
     this.meteredFrom = this.connectedAt;
     this.claudeOnly = deps.claudeOnly();
+    // Opened (or reopened) under the rule with no top-up hold yet — the
+    // switch went on since it was last asked: asked now, not at the next
+    // reconcile (Codex r4).
+    if (this.claudeOnly === true && this.perHour !== undefined && this.perHour > 0 && this.holdKey && Date.now() - this.fundedAt > 1_000) {
+      this.fundOnClock(this.perHour, (no) => {
+        if (held.get(this.key) !== this) return;
+        held.delete(this.key);
+        track(this.stop(`the account cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
+      });
+    }
     this.set({ state: "connected" });
     opsLog("info", "socket_trigger.connected", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, kind: this.spec.protocol });
   }
@@ -1580,6 +1590,7 @@ class Held {
     // A funding ask in flight lands first, so its write cannot outlive this release.
     if (this.funding) await Promise.race([this.funding.catch(() => null), new Promise((r) => setTimeout(r, 5_000).unref())]);
     const orphaned = this.slices.length > 0;
+    this.holdOrphaned = orphaned;
     if (orphaned) orphanSlices(this, this.slices.splice(0), this.holdKey || undefined);
     if (this.holdKey && !orphaned) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
@@ -1622,13 +1633,16 @@ class Held {
       const no = await this.funding;
       // Stopped while it was asked: the hold it may have just written goes
       // too, after the stop's own release (Codex r3).
-      if (this.stopped && this.released) await deps.release(this.tenant, key).catch(() => {});
+      // Not when the orphan queue owns it: its last slice lets it go.
+      if (this.stopped && this.released && !this.holdOrphaned) await deps.release(this.tenant, key).catch(() => {});
       return no;
     } finally {
       this.funding = null;
     }
   }
 
+  /** Its hold passed to the orphan queue with its unsettled slices. */
+  private holdOrphaned = false;
   /** The funding in flight, if any: a stop waits for it before letting go. */
   private funding: Promise<string | null> | null = null;
   /** Asked on the lease clock: one at a time, never on the renewal's own path. */

@@ -555,7 +555,9 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
         if (no) {
           await unhold();
           log(`${k.kind}: not started — ${no}`);
-          return null;
+          // More room the top-ups cannot pay for: the pool serves as it is
+          // when its first pod is up (Codex r4); none at all, nothing.
+          return missing.includes(names[0]) ? null : k.url(seg);
         }
       }
     } catch (err) {
@@ -818,7 +820,15 @@ export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string)
     const tenant = tenantOf(p.seg);
     if (!tenant) continue;
     const ageSecs = Math.max(1, (Date.now() - Date.parse(p.createdAt)) / 1000);
-    const no = await fundPod(k, tenant, p.name, ageSecs, p.pricing ?? null, sizeOf(p.size, k.kind as ServicePodKind)).catch(() => null);
+    let no: string | null;
+    try {
+      no = await fundPod(k, tenant, p.name, ageSecs, p.pricing ?? null, sizeOf(p.size, k.kind as ServicePodKind));
+    } catch (err) {
+      // Not answered (the money could not be read): its hold stays as it
+      // was, said, and asked again next pass (Codex r4).
+      opsLog("warn", "account_pod.fund_failed", { kind: k.kind, pod: p.name, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
     if (!no) continue;
     const net = netOf(await podNetIO(p.name));
     const gone = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);

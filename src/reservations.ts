@@ -395,7 +395,7 @@ export async function sweepReservations(tenant: string, now = Date.now()): Promi
       if ((await billing().runOwed?.(tenant, r.runId).catch(() => true)) === true) continue;
       await releaseReservation(tenant, r.runId);
       released++;
-    } else if (now - Date.parse(r.createdAt) > 3600_000) {
+    } else if (now - Date.parse(r.createdAt) > (r.id.startsWith("ivl-") ? INTERVAL_SWEEP_MS : 3600_000)) {
       // A pot admission is fenced (FOL-713 B3b-4, r41-P2): under the ledger
       // lock, still unbound, it ends with its void line, its holds void and
       // its row gone, together — a bind that comes later finds the void and
@@ -547,3 +547,9 @@ export async function topUpsOnlyHeldUsd(tenant: string): Promise<number> {
   }
   return Number(readFile(tenant).filter((r) => r.id.startsWith("ivl-") || r.id.startsWith("rco-")).reduce((n, r) => n + r.usd, 0).toFixed(6));
 }
+
+/** A funded interval no holder asked about for this long is a crashed
+ *  holder's (FOL-784): pools and sockets ask again within minutes, and a
+ *  one-off pod (a step's browse pod, a warm build) keeps its hold for as
+ *  long as it lives, which a step's own limit (8 h at most) bounds. */
+const INTERVAL_SWEEP_MS = 24 * 3600_000;

@@ -182,6 +182,13 @@ export async function dispatchRefusal(tenant: string, runId?: string, /** The ru
 export async function assertStorageFunded(tenant: string, addBytes = 0): Promise<void> {
   const b = billing();
   if (!b.enabled() || !b.storageRoom) return;
-  const no = await b.storageRoom(tenant, addBytes);
+  let no: Awaited<ReturnType<NonNullable<typeof b.storageRoom>>>;
+  try {
+    no = await b.storageRoom(tenant, addBytes);
+  } catch {
+    // A read that failed is for now, never the upload's answer: a retryable
+    // 503, not kept for an Idempotency-Key's replay (Codex r4).
+    throw new BillingRefusal("this account's wallet could not be read just now — nothing was stored; try again in a moment", 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
+  }
   if (no) throw new BillingRefusal(no.message, no.status, no.code);
 }

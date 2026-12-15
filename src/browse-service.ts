@@ -343,8 +343,10 @@ async function deleteAndBill(name: string, tenant: string | null, createdAt: str
   // always recorded as 0). A pod that cannot answer is recorded as 0, as the
   // account pods are.
   const net = netOf(tenant && createdAt ? await podNetIO(name) : null);
-  await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+  const gone = await kc(["delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
   if (!tenant || !createdAt) return;
+  // Not deleted: not charged as ended, its hold kept (Codex r4).
+  if (gone.status !== 0) return;
   const secs = Math.max(1, (Date.now() - Date.parse(createdAt)) / 1000);
   const line = await recordAccountPodSession(tenant, { kind: "browse", podName: name, secs, ...net, from: createdAt, ...sizeOf(size, "browse"), pricing: pricingOf(pricing) }).then(() => true).catch(() => null);
   // On the ledger: its hold goes (FOL-784); a write that failed keeps it for the sweep.
