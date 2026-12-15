@@ -106,7 +106,10 @@ const text = (v: unknown, max = 1000): string => {
   if (t.length <= max) return safeText(t);
   const head = t.slice(0, Math.max(0, max - 1));
   const at = head.lastIndexOf(" ");
-  return safeText(`${(at > max / 2 ? head.slice(0, at) : head).trimEnd()}…`);
+  let cut = at > max / 2 ? head.slice(0, at) : head;
+  // No space near the end (Chinese, Japanese): never end inside a number.
+  if (cut === head && /\d$/.test(cut) && /^\d/.test(t.slice(cut.length))) cut = cut.replace(/\d+$/, "");
+  return safeText(`${cut.trimEnd()}…`);
 };
 
 /** A snippet and its list together ("The main steps are:" + the steps): the
@@ -148,7 +151,14 @@ function pageId(u: string): string {
 function pageKey(u: string): string {
   const clean = pageId(u);
   try {
-    return new URL(clean).href;
+    // Decoded first: %d9%85 and %D9%85 and the literal letter are one page.
+    let path = clean;
+    try {
+      path = decodeURI(clean);
+    } catch {
+      /* a malformed escape: compared as sent */
+    }
+    return new URL(path).href;
   } catch {
     return clean;
   }

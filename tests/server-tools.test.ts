@@ -355,6 +355,11 @@ test("SerpApi extras (Codex, 16 Dec): a knowledge panel with only a website is d
   // Long text is cut at a word and marked.
   const cutText = runnersMod.withGoogleExtras({ answer_box: { answer: `${"word ".repeat(199)}is 100`, link: "https://r.com" } }, [])[0]!.snippet;
   assert.ok(cutText.length <= 1000 && cutText.endsWith("…") && !/ 1…$/.test(cutText));
+  // Lowercase escapes, uppercase escapes and the literal path are one page; the shortest wins.
+  assert.deepEqual(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: new URL(lit).href.toLowerCase() } }, [{ url: lit, title: "Q", snippet: "s", page_age: null }]).map((r) => r.url), [lit]);
+  // Text with no spaces is never cut inside a number.
+  const cjk = runnersMod.withGoogleExtras({ answer_box: { answer: `${"文".repeat(998)}100`, link: "https://s.com" } }, [])[0]!.snippet;
+  assert.ok(cjk.endsWith("文…"));
   // A matched organic url loses its highlight directive too.
   assert.equal(runnersMod.withGoogleExtras({ answer_box: { answer: "42", link: "https://o.com/p" } }, [{ url: `https://o.com/p#:~:text=${"q".repeat(280)}`, title: "O", snippet: "s", page_age: null }])[0]!.url, "https://o.com/p");
   // The organic page's spelling of the same url wins.
