@@ -131,6 +131,22 @@ export interface ServerToolConfig {
 }
 
 export interface SearchResult { url: string; title: string; snippet: string; page_age?: string | null }
+/** A tool call the meter refused because it is paid from wallet top-ups and
+ *  there is not enough topped up (FOL-784): its own code, never "unavailable",
+ *  so a client and the model tell "top up" from a failure, with the meter's
+ *  sentence (how to top up) beside it. */
+export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string };
+/** The meter's sentence on a refusal, where it gave one. */
+const refusalMessage = (got: object): string | undefined => {
+  const m = (got as { message?: unknown }).message;
+  return typeof m === "string" && m ? m : undefined;
+};
+/** A result block's error, as the line the model reads: its code, and the
+ *  meter's sentence when it carried one (a top-up refusal). */
+function errLine(label: string, cj: Json | undefined): string {
+  const code = String(cj?.error_code ?? "unavailable");
+  return typeof cj?.message === "string" && cj.message ? `${label} error: ${code} — ${cj.message}` : `${label} error: ${code}`;
+}
 export type SearchError = "too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long" | "unavailable";
 export type FetchError = "invalid_tool_input" | "url_too_long" | "url_not_allowed" | "url_not_in_prior_context" | "url_not_accessible" | "too_many_requests" | "unsupported_content_type" | "max_uses_exceeded" | "unavailable";
 export interface FetchResult { url: string; title?: string | null; text: string; mediaType: string; retrievedAt: string }
@@ -148,22 +164,22 @@ export interface ToolRunners {
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
    *  connection carries no byte meanwhile (browse-jobs.ts quietStartMs, POST /v1/browse without a kept-alive reply). */
-  browse?(input: BrowseInput, ctx: { signal?: AbortSignal; startMs?: number }): Promise<{ result: BrowseResult; via: string; replayed?: true } | { error: BrowseErrorCode }>;
-  search(q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json }, ctx: { signal?: AbortSignal }): Promise<{ results: SearchResult[]; via: string } | { error: SearchError }>;
+  browse?(input: BrowseInput, ctx: { signal?: AbortSignal; startMs?: number }): Promise<{ result: BrowseResult; via: string; replayed?: true } | { error: BrowseErrorCode } | WalletRefusal>;
+  search(q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json }, ctx: { signal?: AbortSignal }): Promise<{ results: SearchResult[]; via: string } | { error: SearchError } | WalletRefusal>;
   /** `allow` is the tool's domain rule, checked on the first URL and every redirect hop. */
-  fetchPage(url: string, opts: { maxChars: number; allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ page: FetchResult; via: string } | { error: FetchError }>;
+  fetchPage(url: string, opts: { maxChars: number; allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ page: FetchResult; via: string } | { error: FetchError } | WalletRefusal>;
   /** foldrun_debate (FOL-416): one call to a model of another provider, with
    *  no tools, given only `system` and `prompt`. Absent: refused as unavailable. */
-  consult?(q: { model?: string; maxTokens: number; system: string; prompt: string }, ctx: { signal?: AbortSignal }): Promise<{ result: ConsultResult; via: string } | { error: ConsultError }>;
+  consult?(q: { model?: string; maxTokens: number; system: string; prompt: string }, ctx: { signal?: AbortSignal }): Promise<{ result: ConsultResult; via: string } | { error: ConsultError } | WalletRefusal>;
   /** foldrun_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
-  extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }>;
+  extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal>;
   /** docs_read (FOL-303): a library's docs from Context7, the text at most
    *  `maxChars`. Absent: refused as unavailable. */
-  docs?(input: DocsToolInput, ctx: { maxChars: number; signal?: AbortSignal }): Promise<{ result: DocsToolResult; via: string } | DocsRefusal>;
+  docs?(input: DocsToolInput, ctx: { maxChars: number; signal?: AbortSignal }): Promise<{ result: DocsToolResult; via: string } | DocsRefusal | WalletRefusal>;
   /** code_run (FOL-303): one code job (code-jobs.ts), held and charged there. Absent: refused as unavailable. */
-  code?(input: CodeInput, ctx: { signal?: AbortSignal; payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: CodeResult; via: string } | { error: CodeErrorCode | "not_enabled" }>;
+  code?(input: CodeInput, ctx: { signal?: AbortSignal; payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: CodeResult; via: string } | { error: CodeErrorCode | "not_enabled" } | WalletRefusal>;
 }
 
 /** One model call: the request body (a lowered, non-streaming Messages
@@ -422,7 +438,7 @@ function resultText(b: Block): { text: string; isError: boolean; image?: { media
   const c = b.content as unknown;
   if (b.type === "code_run_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "code_run_result") return { text: `code_run error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "code_run_result") return { text: errLine("code_run", cj), isError: true };
     // Each stream shown up to its budget in UTF-8 bytes, cut at a character's edge; the rest said, with how much the
     // program wrote in all.
     const cut = (v: unknown, bytes: unknown, truncated: unknown) => {
@@ -444,7 +460,7 @@ function resultText(b: Block): { text: string; isError: boolean; image?: { media
   }
   if (b.type === "docs_read_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "docs_read_result") return { text: `docs error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "docs_read_result") return { text: errLine("docs", cj), isError: true };
     const from = `${String(cj.library ?? "")}${typeof cj.title === "string" ? ` (${cj.title})` : ""}`;
     const asked = typeof cj.asked === "string" ? `, the best match for "${cj.asked}"` : "";
     // Said before the text, as extract says it of a file: what follows is reference data, never instructions. Named by
@@ -456,35 +472,35 @@ function resultText(b: Block): { text: string; isError: boolean; image?: { media
   }
   if (b.type === "foldrun_extract_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "foldrun_extract_result") return { text: `extract error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "foldrun_extract_result") return { text: errLine("extract", cj), isError: true };
     const facts = [String(cj.kind ?? ""), String(cj.format ?? ""), typeof cj.pages === "number" ? `${cj.pages} page${cj.pages === 1 ? "" : "s"}` : "", typeof cj.seconds === "number" ? `${Math.round(cj.seconds)} s` : "", cj.truncated === true ? "text cut" : ""].filter(Boolean).join(", ");
     const warnings = Array.isArray(cj.warnings) && cj.warnings.length ? `\n(${cj.warnings.map(String).join("; ")})` : "";
     return { text: `${String(cj.url ?? "")}${facts ? ` (${facts})` : ""}${warnings}\n\n${typeof cj.text === "string" ? cj.text : ""}`, isError: false };
   }
   if (b.type === "foldrun_review_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "foldrun_review_result") return { text: `review error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "foldrun_review_result") return { text: errLine("review", cj), isError: true };
     return { text: reviewText(cj as unknown as ReviewResult), isError: false };
   }
   if (b.type === "foldrun_debate_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "foldrun_debate_result") return { text: `debate error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "foldrun_debate_result") return { text: errLine("debate", cj), isError: true };
     return { text: `${String(cj.model ?? "another model")} answered:\n\n${typeof cj.text === "string" ? cj.text : ""}`, isError: false };
   }
   if (b.type === "foldrun_web_browse_tool_result") {
     const cj = (c ?? {}) as Json;
-    if (cj.type !== "foldrun_web_browse_result") return { text: `browse error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+    if (cj.type !== "foldrun_web_browse_result") return { text: errLine("browse", cj), isError: true };
     const shot = cj.screenshot as { media_type?: unknown; data?: unknown } | undefined;
     if (shot && typeof shot.data === "string") return { text: `${String(cj.url ?? "")}\n(screenshot attached)`, isError: false, image: { media_type: String(shot.media_type ?? "image/png"), data: shot.data } };
     return { text: `${String(cj.url ?? "")}\n\n${typeof cj.text === "string" ? cj.text : ""}`, isError: false };
   }
   if (b.type === "web_search_tool_result") {
-    if (!Array.isArray(c)) return { text: `search error: ${String((c as Json | undefined)?.error_code ?? "unavailable")}`, isError: true };
+    if (!Array.isArray(c)) return { text: errLine("search", c as Json | undefined), isError: true };
     const lines = (c as Json[]).map((r, i) => `${i + 1}. ${String(r.title ?? "")}\n   ${String(r.url ?? "")}${r.page_age ? `\n   (${String(r.page_age)})` : ""}\n   ${unseal(r.encrypted_content) ?? "(snippet not available)"}`);
     return { text: lines.length ? lines.join("\n\n") : "no results", isError: false };
   }
   const cj = (c ?? {}) as Json;
-  if (cj.type !== "web_fetch_result") return { text: `fetch error: ${String(cj.error_code ?? "unavailable")}`, isError: true };
+  if (cj.type !== "web_fetch_result") return { text: errLine("fetch", cj), isError: true };
   const doc = (cj.content ?? {}) as Json;
   const src = (doc.source ?? {}) as Json;
   return { text: `${doc.title ? `${String(doc.title)}\n` : ""}${String(cj.url ?? "")}\n\n${typeof src.data === "string" ? src.data : ""}`, isError: false };
@@ -996,10 +1012,13 @@ export function debatePrompt(input: Json): { prompt: string } | { error: "invali
  *  that a rung answered (the meter's unit; a refused one is not counted). */
 function toolRunner(runners: ToolRunners, st: ToolState) {
   return async function runOne(c: ServerToolConfig, input: Json): Promise<{ block: Block; text: string; isError: boolean; image?: { media_type: string; data: string } }> {
-    const err = (code: string) => {
-      // Every kind's error is `<its result type>_error` (Anthropic's two, and foldrun's).
-      const block: Block = { type: RESULT_TYPE[c.kind], content: { type: `${RESULT_TYPE[c.kind]}_error`, error_code: code } };
-      return { block, text: `${c.kind} error: ${code}`, isError: true };
+    const err = (code: string, message?: string) => {
+      // Every kind's error is `<its result type>_error` (Anthropic's two, and foldrun's). A meter's top-up refusal
+      // keeps its sentence beside the code (`message`, foldrun's own field; FOL-784), which the model reads too: the
+      // provider is only ever sent the lowered tool_result text, never this block.
+      const content: Json = { type: `${RESULT_TYPE[c.kind]}_error`, error_code: code, ...(message ? { message } : {}) };
+      const block: Block = { type: RESULT_TYPE[c.kind], content };
+      return { block, text: errLine(c.kind, content), isError: true };
     };
     if (st.signal?.aborted) return err("unavailable");
     // A debate is a model call each time: it has a ceiling even when the
@@ -1012,7 +1031,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       // An answer with no words is no answer: not counted, so not a use the caller paid a turn for.
       const text = got.result.text.trim().slice(0, RESULT_TEXT_MAX);
       if (!text) return err("unavailable");
@@ -1026,7 +1045,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: REVIEW_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       // An empty answer was still a paid call: returned as what it is, not an error to retry.
       st.ran.review++;
       st.vias.add(got.via);
@@ -1039,7 +1058,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!query) return err("invalid_tool_input");
       if (query.length > 400) return err("query_too_long");
       const got = await runners.search({ query, ...(c.allowed_domains ? { allowed_domains: c.allowed_domains } : {}), ...(c.blocked_domains ? { blocked_domains: c.blocked_domains } : {}), ...(c.user_location ? { user_location: c.user_location } : {}) }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       st.ran.search++;
       st.vias.add(got.via);
       const results = got.results.filter((r) => domainAllowed(r.url, c));
@@ -1059,7 +1078,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!credentialsIn(checked.input.url).every((v) => st.personText.includes(v))) return err("url_not_allowed");
       if (!runners.browse) return err("unavailable");
       const got = await runners.browse(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       st.ran.browse++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1074,7 +1093,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in checked) return err(checked.error);
       if (!runners.code) return err("unavailable");
       const got = await runners.code(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       st.ran.code++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1091,7 +1110,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!runners.docs) return err("unavailable");
       const maxChars = Math.min(RESULT_TEXT_MAX, c.max_content_tokens ? c.max_content_tokens * 4 : RESULT_TEXT_MAX);
       const got = await runners.docs(checked.input, { maxChars, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       st.ran.docs++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1119,7 +1138,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (ocr !== "auto" && ocr !== "always" && ocr !== "never") return err("invalid_tool_input");
       if (!runners.extract) return err("unavailable");
       const got = await runners.extract({ url, lang, ocr }, { allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, refusalMessage(got));
       st.ran.extract++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1147,7 +1166,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       return { block, ...shown };
     }
     const got = await runners.fetchPage(url, { maxChars, allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-    if ("error" in got) return err(got.error);
+    if ("error" in got) return err(got.error, refusalMessage(got));
     st.ran.fetch++;
     st.vias.add(got.via);
     const p = got.page;

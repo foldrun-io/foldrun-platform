@@ -34,7 +34,7 @@ import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
 import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
-import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners } from "./server-tools.ts";
+import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
 
@@ -365,6 +365,12 @@ function codeOfStatus(status: number | null | undefined): ExtractToolError {
 function extractErrorCode(err: unknown): ExtractToolError {
   return err instanceof ExtractError ? codeOfStatus(err.status) : "unavailable";
 }
+/** An extraction refused for want of top-ups (FOL-784), here or on the worker: its code and the meter's sentence,
+ *  never "unavailable"; null for any other failure. */
+function walletRefusalOf(err: unknown): WalletRefusal | null {
+  const code = err instanceof ExtractError || err instanceof MediaReadFailed ? err.code : null;
+  return code === "wallet_only_unfunded" ? { error: "wallet_only_unfunded", message: err instanceof Error ? err.message : undefined } : null;
+}
 
 export interface ExtractDeps {
   fetchPublic?: typeof fetchPublic;
@@ -405,7 +411,7 @@ export async function extractUrl(
   input: ExtractToolInput,
   opts: { allow: (url: string) => boolean; signal?: AbortSignal; payer?: { who: CallWho; provider: SupplyProviderName } | null },
   deps: ExtractDeps = {},
-): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }> {
+): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal> {
   // FOL-569: where extraction is charged, a call with nobody to charge is refused before anything is fetched,
   // never read free (as code_run).
   if (!opts.payer && (deps.priced ?? extractPriced)()) return { error: "unavailable" };
@@ -436,7 +442,7 @@ async function reserved(
   here: boolean,
   maxBytes: number,
   onQueued: (settled: Promise<void>) => void,
-): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError }> {
+): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal> {
   // Counted before any byte is fetched, as /v1/extract counts the upload.
   const rate = await (deps.rate ?? rateLimit)(`extract:${tenant}:${actor}`, ratePerMinute(), 60).catch(() => ({ allowed: true }));
   if (!rate.allowed) return { error: "too_many_requests" };
@@ -476,7 +482,7 @@ async function reserved(
         via: "foldrun-extract",
       };
     } catch (err) {
-      return { error: extractErrorCode(err) };
+      return walletRefusalOf(err) ?? { error: extractErrorCode(err) };
     }
   }
   const workerRead = deps.workerRead ?? ((t, b, o) => readViaWorker(t, b, o));
@@ -499,7 +505,7 @@ async function reserved(
   } catch (err) {
     if (err instanceof MediaReadTooLarge) return { error: "too_large" };
     if (err instanceof MediaReadRefused) return { error: "too_many_requests" };
-    if (err instanceof MediaReadFailed) return { error: codeOfStatus(err.status) };
+    if (err instanceof MediaReadFailed) return walletRefusalOf(err) ?? { error: codeOfStatus(err.status) };
     return { error: "unavailable" };
   }
 }
