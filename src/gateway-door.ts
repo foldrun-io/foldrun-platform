@@ -49,7 +49,9 @@ import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, sign
 import { dayOf, spentByJob } from "./model-usage.ts";
 import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
-import { entitlementOf } from "./entitlement.ts";
+import { TOP_UP_REQUIRED, entitlementOf } from "./entitlement.ts";
+/** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
+const TOP_UP_HINT = "top up under Billing → Balance (or `foldrun billing top-up <usd>`)";
 import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
@@ -2839,6 +2841,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Held (FOL-713 B3): said as that, a 409 to try later, not "no plan".
       const e = await entitlementOf(who.tenant, { door: "model" });
       if (e.kind === "held") return fail(res, 409, e.message, { [UNSENT]: "1" }, e.code);
+      // A brand that sells no plan (owner, 15 Dec 2026): a top-up, never a plan.
+      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this key pays as it goes from the team's wallet and the wallet has no money in it yet — ${TOP_UP_HINT}; it opens nothing until then`, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
       return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
     // Where the install keeps several logins (billing().loginPool), the pool

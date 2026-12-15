@@ -33,6 +33,16 @@ export const BILLING_UNREADABLE = "billing_unreadable";
 
 export const SUBSCRIPTION_REQUIRED_MESSAGE =
   "this account has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `koder billing plan pro`) to start new work; your balance, billing and history stay as they are";
+/** No plan and nothing in the wallet, on a brand that sells no plan (owner,
+ *  15 Dec 2026: subscriptions are CloudAgent's only): the way in is a top-up. */
+export const TOP_UP_REQUIRED = "top_up_required";
+export const TOP_UP_REQUIRED_MESSAGE =
+  "this team has no money in its wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run";
+/** What an account with no entitlement is told, and the code: a plan to
+ *  choose, or (its brand sells none) a top-up. */
+export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
+  return e.plansSold === false ? { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED } : { message: SUBSCRIPTION_REQUIRED_MESSAGE, code: SUBSCRIPTION_REQUIRED };
+}
 export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not be read just now — nothing was started or charged; try again in a moment";
 
 /** A refusal before any work or money: an HTTP status and a code. */
@@ -79,7 +89,10 @@ export async function entitlementOf(tenant: string, opts: { fresh?: boolean; doo
 
 /** The refusal an entitlement gives new paid work, or null when it may go. */
 export function refusalOf(e: Entitlement): BillingRefusal | null {
-  if (e.kind === "none") return new BillingRefusal(SUBSCRIPTION_REQUIRED_MESSAGE, 402, SUBSCRIPTION_REQUIRED);
+  if (e.kind === "none") {
+    const { message, code } = noEntitlement(e);
+    return new BillingRefusal(message, 402, code);
+  }
   if (e.kind === "unreadable") return new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
   if (e.kind === "held") return new BillingRefusal(e.message, 409, e.code);
   return null;

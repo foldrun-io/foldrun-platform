@@ -86,6 +86,7 @@ data/
 /tests/schema-hosted.test.ts
 /tests/operator-audit.test.ts
 /tests/payer-billing.test.ts
+/tests/payg-plan-brands.test.ts
 /tests/settings-admin.test.ts
 /tests/hold-funding.test.ts
 /tests/run-funding.test.ts

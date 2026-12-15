@@ -1,0 +1,31 @@
+// A team whose brand sells no plan (owner, 15 Dec 2026: only CloudAgent
+// sells subscriptions) is told to top up, never to choose a plan: the
+// refusal's code and words, and the fix the error catalog gives for it.
+//
+//   node --test tests/entitlement-top-up.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { noEntitlement, refusalOf, SUBSCRIPTION_REQUIRED, TOP_UP_REQUIRED } from "../src/entitlement.ts";
+import { foldrunError } from "../src/error-catalog.ts";
+
+test("no entitlement where plans are not sold: top_up_required, in words that name the wallet and no plan", () => {
+  const e = noEntitlement({ kind: "none", plansSold: false });
+  assert.equal(e.code, TOP_UP_REQUIRED);
+  assert.match(e.message, /top up/);
+  assert.doesNotMatch(e.message, /subscription|plan/);
+  const r = refusalOf({ kind: "none", plansSold: false })!;
+  assert.equal(r.code, TOP_UP_REQUIRED);
+  assert.equal(r.status, 402);
+});
+
+test("no entitlement where plans are sold: subscription_required, as before", () => {
+  assert.equal(noEntitlement({ kind: "none" }).code, SUBSCRIPTION_REQUIRED);
+  assert.equal(refusalOf({ kind: "none" })!.code, SUBSCRIPTION_REQUIRED);
+});
+
+test("the error catalog's fix for top_up_required is a top-up", () => {
+  const f = foldrunError(TOP_UP_REQUIRED, 402);
+  assert.ok(f);
+  assert.match(JSON.stringify(f), /billing top-up/);
+});

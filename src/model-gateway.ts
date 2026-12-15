@@ -33,7 +33,7 @@ import { customerLimits } from "./customers.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing, type ExtraUsage, type PlanCover } from "./billing.ts";
-import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, SUBSCRIPTION_REQUIRED, SUBSCRIPTION_REQUIRED_MESSAGE, entitlementOf, type Entitlement } from "./entitlement.ts";
+import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
@@ -1189,7 +1189,8 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
   if (e.kind === "held") return { status: 409, message: `foldrun's models: ${e.message}`, code: e.code };
   if (e.kind !== "none") return null;
   if (inRun && (await deps.runSpend(tenant, inRun)) > 0) return null;
-  return { status: 402, message: `foldrun's models: ${SUBSCRIPTION_REQUIRED_MESSAGE}`, code: SUBSCRIPTION_REQUIRED };
+  const { message, code } = noEntitlement(e);
+  return { status: 402, message: `foldrun's models: ${message}`, code };
 }
 
 /** A wallet-only account with pay as you go off (FOL-385): nothing pays. */
