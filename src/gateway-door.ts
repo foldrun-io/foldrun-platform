@@ -2842,7 +2842,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       const e = await entitlementOf(who.tenant, { door: "model" });
       if (e.kind === "held") return fail(res, 409, e.message, { [UNSENT]: "1" }, e.code);
       // A brand that sells no plan (owner, 15 Dec 2026): a top-up, never a plan.
-      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this key pays as it goes from the team's wallet and the wallet has no money in it yet — ${TOP_UP_HINT}; it opens nothing until then`, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
+      // This older login key runs on a subscription only; a new key (the one
+      // kind since 2 Dec 2026) pays as it goes from the wallet (Codex).
+      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
+      if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
       return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
     // Where the install keeps several logins (billing().loginPool), the pool

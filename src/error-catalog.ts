@@ -52,7 +52,9 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   // Money: the plan, then the wallet
   subscription_required: { fix: "Choose a plan (Starter, Pro or Max) to use this key", command: "koder billing plans", command_kind: "repair", docs: DOCS },
   // A brand that sells no plan (owner, 15 Dec 2026): the wallet is the way in.
-  top_up_required: { fix: "Top up the team's wallet: it pays as it goes for every model, tool and run", command: "foldrun billing top-up", command_kind: "repair", docs: DOCS },
+  top_up_required: { fix: "Top up the team's wallet (foldrun billing top-up <usd>): it then pays as it goes for every model, tool and run", command: "foldrun billing", command_kind: "diagnose", docs: DOCS },
+  // An older login key on a team that pays as it goes: a new key is the one kind, paid from the wallet.
+  login_key_retired: { fix: "Make a new key (sign in again): it pays as it goes from the wallet", command: "foldrun login", command_kind: "repair", docs: DOCS },
   allowance_used: { fix: "Take the way on the message names: a bigger plan, or a wallet top-up with pay as you go on", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   model_not_in_plan: { fix: "Pick a model your plan includes, or turn on extra usage", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   extra_usage_unfunded: { fix: "Top up the wallet, or raise the extra-usage limit", command: "koder billing", command_kind: "diagnose", docs: DOCS },

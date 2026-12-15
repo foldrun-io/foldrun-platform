@@ -345,6 +345,9 @@ export type Entitlement =
       paidThrough: string | null;
       /** Whether it renews at paidThrough. */
       renews: boolean;
+      /** false: the team's brand sells no plan (owner, 15 Dec 2026), so a
+       *  key that runs on a subscription opens nothing for it. */
+      plansSold?: false;
     }
   /** No plan and no wallet paid into. `plansSold: false`: the team's brand
    *  sells no plan (owner, 15 Dec 2026: CloudAgent only), so the way in is
