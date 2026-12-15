@@ -1,6 +1,6 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mediaToText, setMediaToTextForTests, MEDIA_BLOCKS_MAX, MEDIA_TEXT_BYTES } from "../src/gateway-media.ts";
+import { mediaToText, setMediaToTextForTests, MEDIA_BLOCKS_MAX, MEDIA_TEXT_BYTES, MEDIA_BODY_MAX } from "../src/gateway-media.ts";
 
 afterEach(() => setMediaToTextForTests(null));
 
@@ -116,4 +116,16 @@ test("D13: billed and nobody to charge, nothing is read (never free); a read ref
   setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => { if (n++ === 0) throw new ExtractError(502, "parser_failed", "bad file"); return { text: "t" }; } });
   const one = await mediaToText("acme", two, { payer: async () => PAYER });
   assert.deepEqual([one.read, one.left, one.refused], [1, 1, undefined]);
+});
+
+test("D13: a block whose text could take the body past the door's limit is not read, so never charged for text thrown away (Codex)", async () => {
+  let reads = 0;
+  setMediaToTextForTests({ configured: () => true, priced: () => true, extract: async () => (reads++, { text: "t" }) });
+  const pad = "x".repeat(MEDIA_BODY_MAX - 64 * 1024);
+  const big = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: pad }, png] }] }));
+  const out = await mediaToText("acme", big, { payer: async () => PAYER });
+  assert.deepEqual([out.read, out.left, reads, out.body === big], [0, 1, 0, true]);
+  // With room, the same block is read.
+  const small = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: "x" }, png] }] }));
+  assert.equal((await mediaToText("acme", small, { payer: async () => PAYER })).read, 1);
 });
