@@ -43,6 +43,14 @@ export const TOP_UP_REQUIRED_MESSAGE =
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
   return e.plansSold === false ? { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED } : { message: SUBSCRIPTION_REQUIRED_MESSAGE, code: SUBSCRIPTION_REQUIRED };
 }
+/** What a run on a plan's login is told when the plan is gone mid-run on a
+ *  team whose brand sells no plan (owner, 15 Dec 2026): run it again, or top
+ *  up first; null where plans are sold (the caller's own words stand). */
+export function runPlanGone(e: Entitlement): { message: string; code: string } | null {
+  if (e.kind === "none" && e.plansSold === false) return { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED };
+  if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return { message: "the plan this run started on has ended — run it again: the team now pays as it goes from its wallet", code: "plan_ended" };
+  return null;
+}
 export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not be read just now — nothing was started or charged; try again in a moment";
 
 /** A refusal before any work or money: an HTTP status and a code. */

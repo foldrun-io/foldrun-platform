@@ -27,7 +27,7 @@ import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts"
 
 export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<import("./model-gateway.ts").CodeHold>;
 
-export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "idempotency_conflict"; message: string; retryAfter?: number };
+export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "top_up_required" | "idempotency_conflict"; message: string; retryAfter?: number };
 export type Started = { job: CodeJob; replayed: boolean };
 
 export interface StartArgs {
@@ -142,7 +142,7 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
   const hold = o.hold ?? (await import("./model-gateway.ts")).holdCodeCall;
   const options: CodeOptions = { size: "small", timeout_s: codeTimeouts().defaultS };
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.input, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
-  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "wallet_only_unfunded" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
+  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "wallet_only_unfunded" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });
   if (o.signal?.aborted) onAbort();
