@@ -2692,7 +2692,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
     // Nor read, where reads are charged, for a call the door will refuse whatever it reads (Codex): a model with no
     // price (not for sale, model_unavailable), or another provider's on a Claude login key (its 403).
-    const modelId = namedModel(asSentRoute.body);
+    // A token count another provider cannot answer is estimated with no body (routeOf): its model is the request's.
+    const askedModel = namedModel(mapModel(body, who.grant.models));
+    const modelId = namedModel(asSentRoute.body) ?? (asSentRoute.estimate !== undefined && askedModel ? (providerOfModel(askedModel)?.model ?? askedModel) : null);
     const unservable = who.grant.credential === "login" && asSentRoute.provider !== "anthropic" ? "login_claude_only" : !modelId || !listedPrice(asSentRoute.provider, modelId) ? "model_unavailable" : undefined;
     const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer, ...(unservable ? { unservable } : {}) }).finally(() => res.off("close", stop));
     if (isGone()) return;

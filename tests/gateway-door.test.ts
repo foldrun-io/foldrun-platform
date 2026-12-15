@@ -3540,6 +3540,12 @@ test("D13 (owner, 16 Dec 2026): a key's media: text is charged to the key's own 
       assert.equal(st.status, 200, await st.clone().text());
       assert.equal(st.headers.get("foldrun-media-to-text"), "read=1; left=0");
       await st.text();
+      // A token count another provider answers as an estimate (no body routed): its model is the request's, so it is read (Codex).
+      charges.length = 0;
+      const est = await fetch(`${url}/v1/messages/count_tokens`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "deepseek-v4", messages: [{ role: "user", content: [img] }] }) });
+      assert.equal(est.headers.get("foldrun-media-to-text"), "read=1; left=0", await est.clone().text());
+      await est.text();
+      assert.equal(charges.length, 1);
       // A model not for sale: nothing read or charged where reads are charged (Codex).
       charges.length = 0;
       const unpriced = await fetch(`${url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_media" }, body: JSON.stringify({ model: "claude-unpriced", max_tokens: 100, messages: [{ role: "user", content: [img] }] }) });
