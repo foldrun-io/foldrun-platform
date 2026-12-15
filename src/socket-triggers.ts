@@ -300,7 +300,7 @@ export interface SocketDeps {
   /** Why this account may not hold one now (out of funds), or null. `ask`:
    *  what the connection may cost until it is next asked about (FOL-784) —
    *  held from top-ups once plan credit pays Claude only. */
-  funds(tenant: string, ask?: { workspace: string; key: string; usd: number }): Promise<string | null>;
+  funds(tenant: string, ask?: { workspace: string; key: string; usd: number; /** The rule the work it holds for is under (its slices'); absent: the rule now. */ claudeOnly?: boolean }): Promise<string | null>;
   /** The connection stopped: its funded interval is let go (FOL-784). */
   release(tenant: string, key: string): Promise<void>;
   /** The payer rule a slice beginning now is under (FOL-784): true, plan
@@ -355,7 +355,10 @@ const realDeps: SocketDeps = {
       // HELD there before it is opened or kept (FOL-784: reservations.ts
       // holdInterval), so other work sees it and the slice cannot settle
       // past the top-ups; refused, the connection closes.
-      if (billing().planClaudeOnly?.() === true) {
+      // By the rule the work it holds for is under: a slice begun while the
+      // switch was on still owes the top-ups after it goes off (Codex review).
+      const rule = ask?.claudeOnly ?? billing().planClaudeOnly?.() === true;
+      if (rule) {
         if (ask) {
           const { holdInterval } = await import("./reservations.ts");
           const no = await holdInterval(tenant, ask.workspace, ask.key, ask.usd);
@@ -1042,6 +1045,10 @@ class Held {
   /** The payer rule the current slice began under (FOL-784): a slice that
    *  began before plan credit paid Claude only settles by the older rule. */
   private claudeOnly: boolean | undefined;
+  /** Its own funded interval's key (FOL-784): one per holder, so a holder
+   *  retired for a successor (a changed file, a lease handover) lets go of
+   *  its own hold only (Codex review). */
+  holdKey = "";
   /** Rate windows outlive a reconnect: a flapping stream does not earn a
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
@@ -1564,7 +1571,7 @@ class Held {
     if (this.slices.length) orphanSlices(this, this.slices.splice(0));
     // Its funded interval goes with it (FOL-784); what it used is on the
     // ledger, or on its way there under the same keys.
-    await deps.release(this.tenant, intervalKey(this.key)).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
+    if (this.holdKey) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
     if (state) this.set({ state, ...(reason ? { reason } : {}), lastError: why, lastErrorAt: new Date().toISOString() }, true);
   }
@@ -1574,6 +1581,18 @@ class Held {
   owedSecs(now = Date.now()): number {
     const cut = this.slices.reduce((n, sl) => n + Math.max(0, sl.until - sl.from), 0);
     return (cut + (this.connectedAt ? Math.max(0, now - this.meteredFrom) : 0)) / 1000;
+  }
+
+  /** What that open time will be charged, each slice at the price it began
+   *  under (Codex review: a price change must not under-hold what is owed). */
+  owedUsd(now = Date.now()): number {
+    const cut = this.slices.reduce((n, sl) => n + (Math.max(0, sl.until - sl.from) / 3_600_000) * (sl.perHour ?? 0), 0);
+    return cut + (this.connectedAt ? (Math.max(0, now - this.meteredFrom) / 3_600_000) * (this.perHour ?? 0) : 0);
+  }
+
+  /** Whether any of it is the top-ups' (FOL-784: a slice begun under the rule). */
+  owesTopUps(): boolean {
+    return this.slices.some((sl) => sl.claudeOnly === true) || (this.connectedAt > 0 && this.claudeOnly === true);
   }
 
   /** For the orphan queue: what a slice is billed under. */
@@ -1635,7 +1654,7 @@ function settleOrphans(): Promise<void> {
 }
 
 /** The funded interval of a held connection (FOL-784), by its flow's key. */
-const intervalKey = (k: string) => `socket:${k}`;
+const intervalKey = (k: string) => `socket:${k}:${crypto.randomBytes(6).toString("hex")}`;
 
 const held = new Map<string, Held>();
 /** Flows refused here, so a refused flow that is then removed loses its state too. */
@@ -1794,8 +1813,16 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // An account that cannot pay holds none: not opened, or closed if it ran out while connected.
       // Its next interval is asked for (FOL-784): what it has used and not
       // settled, and one slice ahead, at the price in force.
-      const owed = current && held.get(k) === current ? current.owedSecs() : 0;
-      const no = await deps.funds(w.tenant, { workspace: w.workspace, key: intervalKey(k), usd: ((owed + deps.meterSliceMs / 1000) / 3600) * price });
+      // A connection held on is asked for its next interval here, under its
+      // own key: what it has used and not settled (each slice at its own
+      // price), and one slice ahead at the price in force. A new one is
+      // checked here and held below, once the lease is this copy's.
+      const renewing = !!current && held.get(k) === current && current.print === print && current.who === secrets.who;
+      const next = (deps.meterSliceMs / 3_600_000) * price;
+      if (renewing && !current!.holdKey) current!.holdKey = intervalKey(k); // opened while free: held from now on
+      const no = renewing
+        ? await deps.funds(w.tenant, { workspace: w.workspace, key: current!.holdKey, usd: current!.owedUsd() + next, claudeOnly: current!.owesTopUps() || deps.claudeOnly() === true })
+        : await deps.funds(w.tenant);
       if (moved()) return;
       if (no) {
         await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");
@@ -1875,8 +1902,22 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     } finally {
       install();
     }
-    refused.delete(k);
     const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who);
+    if (price !== undefined && price > 0) {
+      // Its first interval, held now the lease is ours and before it opens
+      // (FOL-784, Codex review: never for a connection another copy holds).
+      h.holdKey = intervalKey(k);
+      const rule = deps.claudeOnly();
+      const no = await deps.funds(w.tenant, { workspace: w.workspace, key: h.holdKey, usd: (deps.meterSliceMs / 3_600_000) * price, ...(rule !== undefined ? { claudeOnly: rule } : {}) });
+      if (no || moved() || held.has(k)) {
+        await deps.release(w.tenant, h.holdKey).catch(() => {});
+        await deps.releaseLease(LEASE_PREFIX + k);
+        if (no && !moved()) await refuse(w, "no-funds", `the account cannot pay for a held connection now: ${no}`);
+        if (moved()) return;
+        continue;
+      }
+    }
+    refused.delete(k);
     h.leaseUntil = until;
     held.set(k, h);
     ensureRenewal();

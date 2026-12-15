@@ -256,14 +256,18 @@ test("FOL-784: the next interval is asked for before opening and again while hel
     await reconcileSocketTriggers([want(flow)]);
     await until("connected", () => stateOf(f)?.state === "connected");
     assert.equal(asks.length, 1);
-    assert.deepEqual({ ...asks[0], usd: Math.round(asks[0]!.usd * 1e6) / 1e6 }, { tenant: "acme", workspace: "desk", key: "socket:acme/desk/feed", usd: 0.01 }, "one slice (60 s at 0.6/h) ahead, nothing owed yet");
+    const key = asks[0]!.key;
+    assert.match(key, /^socket:acme\/desk\/feed:[0-9a-f]{12}$/, "a key of the holder's own");
+    assert.deepEqual({ ...asks[0], usd: Math.round(asks[0]!.usd * 1e6) / 1e6 }, { tenant: "acme", workspace: "desk", key, usd: 0.01, claudeOnly: true }, "one slice (60 s at 0.6/h) ahead, nothing owed yet");
     await new Promise((r) => setTimeout(r, 50));
+    rule = false; // the switch moved: the slice open now keeps the rule it began under
     await reconcileSocketTriggers([want(flow)]);
     assert.equal(asks.length, 2, "asked again while held");
+    assert.equal(asks[1]!.key, key, "under the same key");
     assert.ok(asks[1]!.usd > 0.01, "what it has used since is in the second ask");
-    rule = false; // the switch moved: the slice open now keeps the rule it began under
+    assert.equal(asks[1]!.claudeOnly, true, "the open slice began under the rule: still the top-ups'");
     await closeAllSocketTriggers("test over");
-    assert.ok(released.includes("socket:acme/desk/feed"), "its interval let go on stop");
+    assert.ok(released.includes(key), "its interval let go on stop");
     assert.ok(meters.length >= 1);
     assert.equal(meters[0]!.claudeOnly, true, "the slice began under the rule then");
   } finally {
@@ -1156,5 +1160,34 @@ test("In/Out S3: a cursor written as another account is not resumed (no Last-Eve
     await closeAllSocketTriggers("done");
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("FOL-784: a holder replaced for a changed file lets go of its own hold only; the new one is held before it opens, after the lease", async () => {
+  const srv = await wsServer();
+  const asks: string[] = [];
+  const released: string[] = [];
+  const order: string[] = [];
+  const f = fake({
+    price: () => 0.6,
+    funds: async (_t, ask) => (ask && (asks.push(ask.key), order.push("funds")), null),
+    release: async (_t, key) => void released.push(key),
+    claudeOnly: () => true,
+    takeLease: async (k) => (order.push("lease"), f.leases.add(k), true),
+  });
+  try {
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}`))]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    const first = asks[0]!;
+    assert.deepEqual(order.slice(0, 2), ["lease", "funds"], "the lease first, then the hold");
+    await reconcileSocketTriggers([want(flowOf(`trigger: websocket\nurl: ${srv.url}?v=2`))]);
+    await until("connected again", () => stateOf(f)?.state === "connected" && asks.length >= 2);
+    const second = asks.at(-1)!;
+    assert.notEqual(second, first, "the new holder has its own key");
+    assert.ok(released.includes(first), "the old one let go of its own");
+    assert.ok(!released.includes(second), "and not the new one's");
+  } finally {
+    await closeAllSocketTriggers("test over");
+    await srv.close();
   }
 });

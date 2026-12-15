@@ -310,6 +310,10 @@ export interface FundsHold {
    *  (the assistant, a draft: Claude tokens) it does not. A run's object
    *  hold is compute whatever this says. */
   compute?: boolean;
+  /** The payer rule the work is judged by (FOL-784): a run's from the price
+   *  snapshot taken at its admission, a funded interval's always true.
+   *  Absent: the rule now. */
+  claudeOnly?: boolean;
 }
 
 /** Whether an account may start new paid work (23 Nov 2026,

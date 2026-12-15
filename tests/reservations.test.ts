@@ -68,7 +68,7 @@ test("with no billing and no budget the gate holds nothing and costs nothing", a
   });
 });
 
-test("FOL-784: a run a plan covered counts at what it would have cost, so a known flow is not held at a cent", async () => {
+test("FOL-784: with plan-credit-pays-Claude-only off (and in the public build) a covered run's estimate is as before", async () => {
   await withWorkspace("", async () => {
     const { append } = await import("../src/ledger.ts");
     const line = (runId: string, usd: number, coveredUsd: number) => ({
@@ -78,9 +78,6 @@ test("FOL-784: a run a plan covered counts at what it would have cost, so a know
     // Covered whole: written at nothing, what it would have cost on the line.
     await append("acme", line("run-a", 0, 1.5));
     await append("acme", line("run-b", 0.5, 0.5));
-    assert.equal(await expectedRunUsd("acme", "desk", "nightly"), 1.25, "(1.5 + 1) / 2: the covered part counts");
-    // A line with neither a charge nor a cover (a refused start) still does not.
-    await append("acme", line("run-c", 0, 0));
-    assert.equal(await expectedRunUsd("acme", "desk", "nightly"), 1.25);
+    assert.equal(await expectedRunUsd("acme", "desk", "nightly"), 0.5, "the charged run only: the covered part is not the wallet's (the hosted test proves it counts once the rule is on)");
   });
 });

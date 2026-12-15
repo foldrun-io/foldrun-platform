@@ -84,7 +84,11 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   // compute the plan carried was written at nothing, and once plan credit
   // pays Claude only that compute is the top-ups' — a flow known to cost a
   // dollar must not be held at a cent because its history was covered.
-  const covered = (e: { split?: { coveredUsd?: number } }) => Math.max(0, e.split?.coveredUsd ?? 0);
+  // Only while that rule is on: with it off a covered run costs the wallet
+  // nothing, and the older estimate (and a workspace budget's room) stands
+  // (Codex review).
+  const withCovered = billing().planClaudeOnly?.() === true;
+  const covered = (e: { split?: { coveredUsd?: number } }) => (withCovered ? Math.max(0, e.split?.coveredUsd ?? 0) : 0);
   const charges = (await readLedger(tenant))
     .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0 || covered(e) > 0))
     .slice(-SAMPLE)
@@ -167,6 +171,11 @@ export async function reserveAdmission(
   /** FOL-595: the member the run is for (a user id), written on the hold;
    *  null: unattributed. Changes nothing about what is admitted. */
   payer: string | null = null,
+  /** FOL-784: the payer rule of the price snapshot the run is stamped with;
+   *  the hold is judged by it, and one admitted under plan-credit-pays-
+   *  Claude-only is named so (`rco-`), so it stays the top-ups' after a
+   *  rollback (topUpsOnlyHeldUsd). Absent: the rule now. */
+  claudeOnly?: boolean,
 ): Promise<string | null> {
   const wsBudget = workspaceBudget(tenant, workspace);
   const acBudget = accountBudget(tenant);
@@ -177,7 +186,8 @@ export async function reserveAdmission(
   // The run door (FOL-713 B3b-4): a switched account is answered as anyone.
   if (money) await requireSubscription(tenant, { fresh: true, door: "run" });
   const expected = await expectedRunUsd(tenant, workspace, flow);
-  const id = `rsv-${crypto.randomBytes(8).toString("hex")}`;
+  const rule = money ? (claudeOnly ?? billing().planClaudeOnly?.() === true) : false;
+  const id = `${rule ? "rco" : "rsv"}-${crypto.randomBytes(8).toString("hex")}`;
   const row: Reservation = { id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected, createdAt: new Date().toISOString() };
 
   if (databaseEnabled()) {
@@ -208,7 +218,7 @@ export async function reserveAdmission(
         // second one from the pool while this one and the account's lock are
         // held (db.ts onConnection; 9 Dec 2026, a burst of one account's
         // starts deadlocked a pool of 2 until its connect timeout).
-        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance }));
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance, ...(money && billing().claudeOnlyAt ? { claudeOnly: rule } : {}) }));
       }
       onPot = pot;
       if (acBudget) {
@@ -231,7 +241,7 @@ export async function reserveAdmission(
   return withTenantLock(tenant, async () => {
     const rows = readFile(tenant);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
-    if (money) await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: expected, balance: await billing().balanceUsd(tenant) });
+    if (money) await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: expected, balance: await billing().balanceUsd(tenant), ...(billing().claudeOnlyAt ? { claudeOnly: rule } : {}) });
     if (acBudget) checkBudget("this account", acBudget, await accountWindowSpendUsd(tenant, acBudget.period), heldUsd, "the account's AGENTS.md");
     if (wsBudget) {
       const wsHeld = rows.filter((r) => r.workspace === workspace).reduce((n, r) => n + r.usd, 0);
@@ -431,7 +441,7 @@ export async function reservationTotals(): Promise<{ count: number; usd: number 
  * (billing().assertFunds with `compute`), so a run, a call or another
  * interval judged after it sees it. Asked again with a new amount (the next
  * slice, a pod's age so far plus the next minutes) the row is replaced, and
- * judged with its own old amount out. Refused: the old hold goes too — the
+ * judged with its own old amount out. Refused: the old hold stays — the
  * caller stops the work, settles what it used, and lets go. A crashed
  * holder's row is swept within the hour (sweepReservations: no run).
  *
@@ -454,13 +464,18 @@ export async function holdInterval(tenant: string, workspace: string, key: strin
     await txHolding(async (t, c) => {
       await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
       await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
+      const [old] = await t.select().from(reservations).where(sql`${reservations.id} = ${id}`);
       await t.delete(reservations).where(sql`${reservations.id} = ${id}`);
       const held = await heldDb(tenant, null, t);
       const balance = await billing().balanceUsd(tenant, t);
       try {
-        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: amount, balance, compute: true }));
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: amount, balance, compute: true, claudeOnly: true }));
       } catch (err) {
         refused = refusalOf(err);
+        // The old hold stays until the caller has stopped the work and its
+        // charge has landed (releaseInterval): money already owed is not
+        // free for another admission meanwhile (Codex review).
+        if (old) await t.insert(reservations).values(old);
         return;
       }
       await t.insert(reservations).values({ id, tenant, workspace, flow: null, runId: null, usd: amount.toString() });
@@ -470,12 +485,15 @@ export async function holdInterval(tenant: string, workspace: string, key: strin
   return withTenantLock(tenant, async () => {
     // Its old amount out first, as the database's delete does: the money
     // gate reads the holds itself.
-    const rows = readFile(tenant).filter((r) => r.id !== id);
+    const before = readFile(tenant);
+    const rows = before.filter((r) => r.id !== id);
     writeFile(tenant, rows);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
     try {
-      await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true });
+      await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true });
     } catch (err) {
+      // Refused or not, the old hold stays until releaseInterval.
+      writeFile(tenant, before);
       return refusalOf(err);
     }
     writeFile(tenant, [...rows, { id, tenant, workspace, flow: null, runId: null, usd: amount, createdAt: new Date().toISOString() }]);
@@ -493,15 +511,15 @@ export function intervalId(key: string): string {
   return `ivl-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
 }
 
-/** What funded intervals hold (FOL-784): only taken while plan credit pays
- *  Claude only, and always the top-ups' — counted as theirs even after the
- *  switch goes off, until each is let go (Codex review: a rollback must not
- *  hand an interval's dollar back to the plan credit). */
-export async function intervalsHeldUsd(tenant: string): Promise<number> {
+/** What funded intervals and runs admitted under plan-credit-pays-Claude-
+ *  only hold (FOL-784: `ivl-`, `rco-`): always the top-ups' — counted as
+ *  theirs even after the switch goes off, until each is let go (Codex
+ *  review: a rollback must not hand their dollars back to the plan credit). */
+export async function topUpsOnlyHeldUsd(tenant: string): Promise<number> {
   const q = orm();
   if (q) {
-    const r = await q.execute(sql`SELECT COALESCE(SUM(usd), 0)::text AS held FROM reservations WHERE tenant = ${tenant} AND id LIKE 'ivl-%'`);
+    const r = await q.execute(sql`SELECT COALESCE(SUM(usd), 0)::text AS held FROM reservations WHERE tenant = ${tenant} AND (id LIKE 'ivl-%' OR id LIKE 'rco-%')`);
     return Number((r.rows as { held: string }[])[0]?.held ?? 0);
   }
-  return Number(readFile(tenant).filter((r) => r.id.startsWith("ivl-")).reduce((n, r) => n + r.usd, 0).toFixed(6));
+  return Number(readFile(tenant).filter((r) => r.id.startsWith("ivl-") || r.id.startsWith("rco-")).reduce((n, r) => n + r.usd, 0).toFixed(6));
 }
