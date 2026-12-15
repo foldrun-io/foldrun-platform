@@ -28,6 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { knownFunded, knownUnfunded, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -721,6 +722,22 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     dailyCapUsd: standing.ok && standing.dailyUsd > 0 ? charge(standing.dailyUsd) : null,
     spentTodayUsd: charge(spent),
   };
+}
+
+/** The catalogue's models other than Claude's that an account key can call
+ *  through the API now, as GET /v1/models lists them after Anthropic's own
+ *  (owner, 16 Dec 2026: "ever where we have models it should list them").
+ *  Claude's come from the provider's list, which keeps its own rules. */
+export async function apiCatalogueModels(tenant: string): Promise<{ type: "model"; id: string; display_name: string; created_at: string }[]> {
+  if (edition() !== "hosted") return [];
+  const view = await foldrunModelsView(tenant);
+  // An account foldrun's models are refused to (switched off, denied) is
+  // listed none of them; Bedrock only where this process can sign for it
+  // (Codex review).
+  if (view.refused) return [];
+  return view.catalog
+    .filter((m) => m.provider !== "anthropic" && m.api.available && (m.provider !== "bedrock" || bedrockReady()))
+    .map((m) => ({ type: "model" as const, id: m.id, display_name: `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z" }));
 }
 
 /** Why the account may not choose foldrun's models for this provider now,

@@ -603,6 +603,50 @@ test("the query string goes on to the provider; the route is still checked on th
   });
 });
 
+test("GET /v1/models lists foldrun's other models after Claude's, and pages over both (owner, 16 Dec 2026)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  const kimi = { type: "model" as const, id: "bedrock/us.amazon.ergo-1.0", display_name: "us.amazon.ergo-1.0 (Amazon Bedrock)", created_at: "1970-01-01T00:00:00Z" };
+  // A row with no price a call could be charged by is left out (Codex review).
+  const unpriced = { ...kimi, id: "bedrock/global.nothing-priced", display_name: "x" };
+  door.setGatewayCatalogueModelsForTests(async () => [kimi, unpriced]);
+  try {
+    await withDoor({}, table, async ({ url, up }) => {
+      const all = JSON.parse(await (await fetch(`${url}/v1/models`, { headers: { "x-api-key": "mda_good" } })).text());
+      const ids = all.data.map((m: { id: string }) => m.id);
+      assert.equal(ids.at(-1), kimi.id, "the catalogue's model comes after the provider's own");
+      assert.ok(ids.length > 1, "Claude's own list is still there");
+      assert.deepEqual(all.data.at(-1), kimi);
+      assert.equal(up.seen.at(-1)!.path, "/v1/models?limit=1000", "the provider's list is asked for whole, so the merged list pages right");
+      const last = ids.at(-2);
+      const page = JSON.parse(await (await fetch(`${url}/v1/models?after_id=${encodeURIComponent(last)}`, { headers: { "x-api-key": "mda_good" } })).text());
+      assert.deepEqual(page.data.map((m: { id: string }) => m.id), [kimi.id]);
+      assert.ok(!ids.includes(unpriced.id), "an unpriced catalogue row is not listed");
+      const retired = JSON.parse(await (await fetch(`${url}/v1/models?lifecycle=retired`, { headers: { "x-api-key": "mda_good" } })).text());
+      assert.ok(!retired.data.some((m: { id: string }) => m.id === kimi.id), "a list asked for retired models gets no active catalogue rows");
+    });
+  } finally {
+    door.setGatewayCatalogueModelsForTests(null);
+  }
+});
+
+test("activeListed: a list takes catalogue rows unless it asks only for other lifecycles", () => {
+  assert.equal(door.activeListed(""), true);
+  assert.equal(door.activeListed("?limit=5"), true);
+  assert.equal(door.activeListed("?lifecycle=active"), true);
+  assert.equal(door.activeListed("?lifecycle[]=deprecated&lifecycle[]=active"), true);
+  assert.equal(door.activeListed("?lifecycle=retired"), false);
+  assert.equal(door.activeListed("?lifecycle=deprecated,retired"), false);
+});
+
+test("pricedModels puts the extra rows after the provider's, once each", () => {
+  const body = JSON.stringify({ data: [{ id: "a" }, { id: "b" }], has_more: false });
+  const x = (id: string) => ({ type: "model" as const, id, display_name: id, created_at: "1970-01-01T00:00:00Z" });
+  const got = JSON.parse(door.pricedModels(body, "", () => true, [x("b"), x("bedrock/k")]) as string);
+  assert.deepEqual(got.data.map((m: { id: string }) => m.id), ["a", "b", "bedrock/k"]);
+  assert.deepEqual(JSON.parse(door.pricedModels(body, "?limit=2", () => true, [x("bedrock/k")]) as string).has_more, true);
+});
+
 test("a caller gone while the call is being admitted is never sent upstream (Codex review)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});

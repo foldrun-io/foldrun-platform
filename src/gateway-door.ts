@@ -27,7 +27,7 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
+import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
@@ -69,7 +69,7 @@ import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
+import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
 import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError } from "./transcribe.ts";
@@ -3077,9 +3077,28 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // offered it, whichever way the list comes (a priced list, or the login's
   // own), so Claude Desktop never picks a model its plan refuses.
   const hideFable = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (await fableHiddenFor(who.tenant));
+  // Every model foldrun serves is listed, not Claude's alone (owner, 16 Dec
+  // 2026: "ever where we have models it should list them"): the catalogue's
+  // other models this key can call now, by `provider/model`, after the
+  // provider's own list (catalogueModelsFn). A lease's own provider list is
+  // left as it is.
+  // Left out: a key made as a Claude login key (it is refused every other
+  // provider), and a list asked by lifecycle for anything but active models.
+  // Each one must pass the price check a call does (Codex review).
+  const listsAll = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && !opts.fromLease && !(who.grant.credential === "login" && !routedLogin) && activeListed(opts.search);
+  // A key held to its plan alone (walletUsd 0) cannot pay a top-ups-only
+  // model; an account whose plan has no Fable is shown none, whoever serves
+  // it (Codex review, round 2).
+  const planOnlyKey = who.grant.walletUsd === 0;
+  const extras = listsAll
+    ? (await catalogueModelsFn(who.tenant).catch(() => [])).filter(
+        (m) => callablePrice(m) && !(planOnlyKey && walletOnlyProvider(m.id.slice(0, m.id.indexOf("/")))) && !(hideFable && FABLE_ID.test(m.id.slice(m.id.indexOf("/") + 1))),
+      )
+    : [];
+  const merge = extras.length > 0;
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
   const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
-  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable ? wholeListQuery(search) : search}`;
+  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable || merge ? wholeListQuery(search) : search}`;
   let target = onLogin ? onLogin.url : bedrockCall ? bedrockCall.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -3447,6 +3466,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
     const offered = offeredProviders();
     const listed = pricedModels(got, search, (id) => {
+      if (extras.some((x) => x.id === id)) return true;
       const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), who.grant.models), opts.fromLease?.provider);
       if ("error" in routed || !routed.body) return false;
       const model = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;
@@ -3456,7 +3476,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(model))) return false;
       const price = listedPrice(routed.provider, model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS[routed.provider], price) === null;
-    });
+    }, extras);
     if (typeof listed !== "string") return fail(res, 400, listed.error);
     const shown = listed;
     out["content-type"] = "application/json";
@@ -3464,7 +3484,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     res.end(shown);
     return;
   }
-  if (hideFable && upstream.status === 200) {
+  if ((hideFable || merge) && upstream.status === 200) {
     // The login's own list (a subscriber's key on the Claude logins): asked
     // for whole above, Fable left out, then paged as the caller asked, so no
     // page comes back empty with a cursor missing (Codex). A model the key
@@ -3474,7 +3494,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
-    const listed = pricedModels(got, search, (id) => !FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider)));
+    const listed = pricedModels(got, search, (id) => extras.some((x) => x.id === id) || !hideFable || (!FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider))), extras);
     if (typeof listed !== "string") return fail(res, 400, listed.error);
     out["content-type"] = "application/json";
     res.writeHead(200, out);
@@ -4575,7 +4595,43 @@ async function fableHiddenFor(tenant: string): Promise<boolean> {
   }
 }
 
-export function pricedModels(body: string, search: string, priced: (id: string) => boolean): string | { error: string } {
+/** One model of foldrun's own catalogue in the list's shape (Anthropic's
+ *  model object), named `provider/model` as a call names it. */
+export interface ListedModel {
+  type: "model";
+  id: string;
+  display_name: string;
+  created_at: string;
+}
+
+/** Whether a model list asked for these lifecycles takes active models: no
+ *  lifecycle asked, or `active` among them. */
+export function activeListed(search: string): boolean {
+  const q = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const asked = [...q.getAll("lifecycle"), ...q.getAll("lifecycle[]")].flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+  return asked.length === 0 || asked.includes("active");
+}
+
+/** A catalogue row a call to it would be priced for, by the same test the
+ *  provider's own rows pass: a price row with nothing missing. */
+function callablePrice(m: ListedModel): boolean {
+  const slash = m.id.indexOf("/");
+  const p = m.id.slice(0, slash);
+  if (slash <= 0 || !(p in SUPPLY_PROVIDERS)) return false;
+  const sp = SUPPLY_PROVIDERS[p as SupplyProviderName];
+  const price = listedPrice(p as SupplyProviderName, m.id.slice(slash + 1));
+  return price !== null && priceProblem(sp, price) === null;
+}
+
+let catalogueModelsFn: (tenant: string) => Promise<ListedModel[]> = async (tenant) => apiCatalogueModels(tenant);
+export function setGatewayCatalogueModelsForTests(fn: ((tenant: string) => Promise<ListedModel[]>) | null): void {
+  catalogueModelsFn = fn ?? (async (tenant) => apiCatalogueModels(tenant));
+}
+
+/** `extra` goes after the provider's own rows, before paging, so a cursor
+ *  walks both (owner, 16 Dec 2026: every model is listed). A row already in
+ *  the provider's list is not added twice. */
+export function pricedModels(body: string, search: string, priced: (id: string) => boolean, extra: ListedModel[] = []): string | { error: string } {
   let j: { data?: unknown; first_id?: unknown; last_id?: unknown };
   try {
     j = JSON.parse(body);
@@ -4594,7 +4650,8 @@ export function pricedModels(body: string, search: string, priced: (id: string) 
   // The cursor is found in the provider's own order, then what is priced on
   // its side is paged: a cursor model that lost its price since the last
   // page still marks the place (Codex).
-  const rows = (j.data as { id?: unknown }[]).filter((m) => m && typeof m.id === "string") as { id: string }[];
+  const own = (j.data as { id?: unknown }[]).filter((m) => m && typeof m.id === "string") as { id: string }[];
+  const rows = [...own, ...extra.filter((x) => !own.some((m) => m.id === x.id))];
   const keep = (xs: { id: string }[]) => xs.filter((m) => priced(m.id));
   let data: { id: string }[];
   let hasMore: boolean;
