@@ -1195,6 +1195,9 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
 
 /** A wallet-only account with pay as you go off (FOL-385): nothing pays. */
 const PAYG_OFF: Refusal = { status: 402, message: "foldrun's models: pay as you go is off for this account — turn it on under Billing → Plans (`koder billing pay-as-you-go on`), or choose a plan", code: "pay_as_you_go_off" };
+/** PAYG_OFF where the team's brand sells no plan (owner, 15 Dec 2026): no plan to choose. */
+const PAYG_OFF_NO_PLANS: Refusal = { status: 402, message: "foldrun's models: pay as you go is off for this team — turn it on under Billing (`foldrun billing pay-as-you-go on`) to spend the wallet", code: "pay_as_you_go_off" };
+const paygOff = (ent: Entitlement): Refusal => (ent.kind === "active" && ent.plansSold === false ? PAYG_OFF_NO_PLANS : PAYG_OFF);
 
 /** A provider outside the subscriber's plan: extra usage only, which the
  *  account turns on itself; otherwise said plainly, before any spend. */
@@ -1262,7 +1265,7 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   // No plan, a wallet it paid into (FOL-385): its own switch, then money.
   if (ent.kind === "active" && ent.source === "wallet") {
     const extra = await deps.extraUsage(tenant);
-    if (!extra?.on) return PAYG_OFF;
+    if (!extra?.on) return paygOff(ent);
     return s.funded ? null : { status: 402, message: OUT_OF_CREDITS };
   }
   if (s.funded) return null;
@@ -1590,7 +1593,7 @@ export async function admitCall(
   const extraOnly = !pot && !walletOnlyCall && ((subscribed && cover === null) || walletOnly);
   if (extraOnly && (who.optInOnly === true || !(inRun && (await deps.runSpend(who.tenant, inRun, true)) > 0))) {
     const extra = await deps.extraUsage(who.tenant);
-    if (!extra?.on && walletOnly) return { refuse: PAYG_OFF };
+    if (!extra?.on && walletOnly) return { refuse: paygOff(ent) };
     if (!extra?.on) return { refuse: who.planCover === false ? { status: 402, message: "foldrun's models: this plan's share is used and pay as you go is off — top up your wallet and turn it on under Billing → Plans to continue, or wait for the reset", code: "allowance_used" } : notInPlan(provider, ent) };
   }
   // An account charged for nothing — every leg waived by the operator — is
@@ -1702,7 +1705,7 @@ export async function admitCall(
     // finishes without it, as above; a run moved onto the platform's key
     // (optInOnly) never does.
     const walletFinish = async () => who.optInOnly !== true && Boolean(inRun) && (await deps.runSpend(who.tenant, inRun!, true)) > 0;
-    if (walletOnly && !(await deps.extraUsage(who.tenant))?.on && !(await walletFinish())) return { refuse: PAYG_OFF };
+    if (walletOnly && !(await deps.extraUsage(who.tenant))?.on && !(await walletFinish())) return { refuse: paygOff(ent) };
     if (subscribed && !(await deps.extraUsage(who.tenant))?.on && !(await walletFinish())) {
       return { refuse: { status: 402, message: "foldrun's models: this call is past your plan and pay as you go is off — top up your wallet and turn it on under Billing → Plans to continue, or wait for the reset", code: "allowance_used" } };
     }

@@ -37,7 +37,7 @@ export const SUBSCRIPTION_REQUIRED_MESSAGE =
  *  15 Dec 2026: subscriptions are CloudAgent's only): the way in is a top-up. */
 export const TOP_UP_REQUIRED = "top_up_required";
 export const TOP_UP_REQUIRED_MESSAGE =
-  "no top-up has been paid into this team's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run";
+  "no top-up has been paid into this team's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run (with pay as you go on: `foldrun billing pay-as-you-go on`)";
 /** What an account with no entitlement is told, and the code: a plan to
  *  choose, or (its brand sells none) a top-up. */
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
