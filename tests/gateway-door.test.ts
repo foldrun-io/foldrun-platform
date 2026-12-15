@@ -3747,3 +3747,37 @@ test("busyWhen and walletBusy: a pool's freeAt said as HH:MM UTC, and the limit 
   assert.equal(door.busyWhen(undefined), null);
   assert.match(door.walletBusy("limit reached", "04:30"), /^limit reached — pay as you go is on, .* back at about 04:30 UTC\. Try again then/);
 });
+
+test("FOL-784: a second model of another provider is paid from top-ups once plan credit pays Claude only — refused wallet_only_unfunded with the meter's own sentence and nothing sent; with the switch off it answers", async () => {
+  const { billing } = await import("../src/billing.ts");
+  const { walletOnlyRefusal } = await import("../src/wallet-only.ts");
+  const b = billing() as unknown as Record<string, unknown>;
+  const saved = { enabled: b.enabled, planClaudeOnly: b.planClaudeOnly, has: Object.prototype.hasOwnProperty.call(b, "planClaudeOnly") };
+  await withDoor({}, {}, async ({ up }) => {
+    const ask = () => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
+    const deps = { price: (p: string, m: string) => (p === "deepseek" && m === "deepseek-v4" ? PRICE : null), balance: async () => 10, toppedUp: async () => 0, key: () => "real-anthropic-key-0000", host: () => up.host, plainHttp: () => true };
+    try {
+      for (const on of [true, false]) {
+        // walletOnlyProviders reads the switch on an install that bills (wallet-only.ts).
+        b.enabled = () => on;
+        b.planClaudeOnly = () => on;
+        gw.setGatewayDepsForTests(deps as never);
+        up.seen.length = 0;
+        const r = await ask();
+        if (on) {
+          assert.deepEqual(r, { error: "wallet_only_unfunded", message: walletOnlyRefusal("deepseek", "deepseek-v4").message }, "the meter's sentence, not the catalog's formatted answer");
+          assert.equal(up.seen.length, 0, "nothing was sent");
+        } else {
+          // Unchanged with the switch off: admitted and sent on (what the fake upstream answers is not the point).
+          assert.notEqual("error" in r ? r.error : null, "wallet_only_unfunded", JSON.stringify(r));
+          assert.equal(up.seen.length, 1, "sent to the provider");
+        }
+        usage.resetModelUsageForTests();
+      }
+    } finally {
+      b.enabled = saved.enabled;
+      if (saved.has) b.planClaudeOnly = saved.planClaudeOnly;
+      else delete b.planClaudeOnly;
+    }
+  });
+});

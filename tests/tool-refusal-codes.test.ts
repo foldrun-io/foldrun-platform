@@ -49,7 +49,7 @@ function reply(content: Json[], stop: string): { status: number; headers: Record
 }
 
 for (const refused of [{ error: "wallet_only_unfunded", message: WALLET }, { error: "unavailable" }] as const) {
-  test(`the loop: a runner's ${refused.error} is the block's error_code, and the model reads ${"message" in refused ? "the meter's sentence beside it" : "the code alone, as before"}`, async () => {
+  test(`the loop: a runner's ${refused.error} is the block's error_code, and the model reads ${"message" in refused ? "a top-up sentence with no amounts beside it" : "the code alone, as before"}`, async () => {
     const sent: Json[] = [];
     const answers = [reply([{ type: "tool_use", id: "t1", name: "web_search", input: { query: "a" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
     const body = { model: "m", max_tokens: 100, tools: [{ type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: "a?" }] };
@@ -59,11 +59,11 @@ for (const refused of [{ error: "wallet_only_unfunded", message: WALLET }, { err
     const content = block.content as Json;
     assert.equal(content.type, "web_search_tool_result_error");
     assert.equal(content.error_code, refused.error);
-    if ("message" in refused) assert.equal(content.message, WALLET);
+    if ("message" in refused) assert.equal(content.message, st.WALLET_REFUSAL_TEXT, "the tool's own words, not the meter's (which may carry the account's balance)");
     else assert.equal("message" in content, false, "no field added to a plain error");
     const turn = (sent[1]!.messages as { content: Json[] }[]).at(-1)!.content[0]!;
     const text = JSON.stringify(turn.content);
-    if ("message" in refused) assert.ok(text.includes(`search error: wallet_only_unfunded — ${WALLET}`), text);
+    if ("message" in refused) assert.ok(text.includes(`search error: wallet_only_unfunded — ${st.WALLET_REFUSAL_TEXT}`) && !text.includes(WALLET), text);
     else assert.ok(text.includes("search error: unavailable") && !text.includes(" — "), text);
   });
 }
@@ -126,50 +126,7 @@ test("code_run's hold carries the meter's code: with plan credit paying Claude o
   }
 });
 
-test("item 5: a second model of another provider (debate, review) is a top-up-only call once plan credit pays Claude only — admitCall refuses it wallet_only_unfunded with nothing topped up; with the switch off it is not", async () => {
-  const b = billing() as unknown as Record<string, unknown>;
-  const saved = b.planClaudeOnly;
-  const savedEnabled = b.enabled;
-  process.env.FOLDRUN_MODEL_SUPPLY = "1";
-  setSupplyLeversForTest([], {});
-  const body = Buffer.from(JSON.stringify({ model: "deepseek-x", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }));
-  try {
-    for (const on of [true, false]) {
-      // walletOnlyProviders reads the switch only on an install that bills (wallet-only.ts).
-      b.enabled = () => on;
-      b.planClaudeOnly = () => on;
-      gw.setGatewayDepsForTests({ balance: async () => 10, toppedUp: async () => 0, runSpend: async () => 0, planCover: async () => null, planLock: async (_t, fn) => fn(), key: () => "real-key-0000", host: () => "api.deepseek.com" });
-      // The second model's call is metered as the round that asked for it (callSecondModel → serveModelCallOnce → admitCall).
-      const out = await gw.admitCall({ tenant: "acme", kind: "coding", job: "gateway:k1", planCover: false }, "deepseek", "POST", "/anthropic/v1/messages", body);
-      const code = "refuse" in out ? out.refuse.code : undefined;
-      if (on) assert.equal(code, "wallet_only_unfunded", JSON.stringify(out));
-      else assert.notEqual(code, "wallet_only_unfunded", JSON.stringify(out));
-      usage.resetModelUsageForTests();
-    }
-  } finally {
-    gw.setGatewayDepsForTests(null);
-    b.enabled = savedEnabled;
-    if (saved === undefined) delete b.planClaudeOnly;
-    else b.planClaudeOnly = saved;
-  }
-});
-
 test("the platform's runners pass code_run through the caps and the cache (it was dropped there, so /v1/messages code_run was always unavailable)", () => {
   const r = runnersMod.platformRunners("acme");
   assert.equal(typeof r.code, "function");
-});
-
-test("a top-up refusal's sentence is said in the caller's brand; the code, and a foldrun host's words, are left as they are", async () => {
-  const prev = process.env.FOLDRUN_CLOUDAGENT_HOSTS;
-  const inner = { search: async () => ({ error: "wallet_only_unfunded", message: WALLET }), fetchPage: async () => ({ error: "unavailable" }) } as unknown as import("../src/server-tools.ts").ToolRunners;
-  try {
-    const ca = (await door.brandedRefusals(inner, "cloudagent").search({ query: "a" }, {})) as { error: string; message: string };
-    assert.equal(ca.error, "wallet_only_unfunded");
-    assert.doesNotMatch(ca.message, /foldrun's tools/i, ca.message);
-    assert.deepEqual(await door.brandedRefusals(inner, "cloudagent").fetchPage("https://a.com", { maxChars: 1, allow: () => true }), { error: "unavailable" });
-    assert.equal(door.brandedRefusals(inner, "foldrun"), inner);
-  } finally {
-    if (prev === undefined) delete process.env.FOLDRUN_CLOUDAGENT_HOSTS;
-    else process.env.FOLDRUN_CLOUDAGENT_HOSTS = prev;
-  }
 });

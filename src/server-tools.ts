@@ -136,11 +136,8 @@ export interface SearchResult { url: string; title: string; snippet: string; pag
  *  so a client and the model tell "top up" from a failure, with the meter's
  *  sentence (how to top up) beside it. */
 export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string };
-/** The meter's sentence on a refusal, where it gave one. */
-const refusalMessage = (got: object): string | undefined => {
-  const m = (got as { message?: unknown }).message;
-  return typeof m === "string" && m ? m : undefined;
-};
+/** What a server tool's top-up refusal tells the caller and the model (FOL-784): no amounts, no brand. */
+export const WALLET_REFUSAL_TEXT = "this tool is paid from wallet top-ups, not from a plan's credit, and there is not enough topped up for this call — top up under Billing";
 /** A result block's error, as the line the model reads: its code, and the
  *  meter's sentence when it carried one (a top-up refusal). */
 function errLine(label: string, cj: Json | undefined): string {
@@ -1012,10 +1009,13 @@ export function debatePrompt(input: Json): { prompt: string } | { error: "invali
  *  that a rung answered (the meter's unit; a refused one is not counted). */
 function toolRunner(runners: ToolRunners, st: ToolState) {
   return async function runOne(c: ServerToolConfig, input: Json): Promise<{ block: Block; text: string; isError: boolean; image?: { media_type: string; data: string } }> {
-    const err = (code: string, message?: string) => {
-      // Every kind's error is `<its result type>_error` (Anthropic's two, and foldrun's). A meter's top-up refusal
-      // keeps its sentence beside the code (`message`, foldrun's own field; FOL-784), which the model reads too: the
-      // provider is only ever sent the lowered tool_result text, never this block.
+    const err = (code: string) => {
+      // Every kind's error is `<its result type>_error` (Anthropic's two, and foldrun's). A top-up refusal says what
+      // to do beside its code (`message`, foldrun's own field; FOL-784), which the model reads too: the provider is
+      // only ever sent the lowered tool_result text, never this block. Its own words, never the meter's sentence: that
+      // one may carry the account's balance and holds, which a delegated key and the model must not be shown (Codex
+      // r3), and it names no brand, so a CloudAgent host reads it as is.
+      const message = code === "wallet_only_unfunded" ? WALLET_REFUSAL_TEXT : undefined;
       const content: Json = { type: `${RESULT_TYPE[c.kind]}_error`, error_code: code, ...(message ? { message } : {}) };
       const block: Block = { type: RESULT_TYPE[c.kind], content };
       return { block, text: errLine(c.kind, content), isError: true };
@@ -1031,7 +1031,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       // An answer with no words is no answer: not counted, so not a use the caller paid a turn for.
       const text = got.result.text.trim().slice(0, RESULT_TEXT_MAX);
       if (!text) return err("unavailable");
@@ -1045,7 +1045,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: REVIEW_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       // An empty answer was still a paid call: returned as what it is, not an error to retry.
       st.ran.review++;
       st.vias.add(got.via);
@@ -1058,7 +1058,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!query) return err("invalid_tool_input");
       if (query.length > 400) return err("query_too_long");
       const got = await runners.search({ query, ...(c.allowed_domains ? { allowed_domains: c.allowed_domains } : {}), ...(c.blocked_domains ? { blocked_domains: c.blocked_domains } : {}), ...(c.user_location ? { user_location: c.user_location } : {}) }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       st.ran.search++;
       st.vias.add(got.via);
       const results = got.results.filter((r) => domainAllowed(r.url, c));
@@ -1078,7 +1078,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!credentialsIn(checked.input.url).every((v) => st.personText.includes(v))) return err("url_not_allowed");
       if (!runners.browse) return err("unavailable");
       const got = await runners.browse(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       st.ran.browse++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1093,7 +1093,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in checked) return err(checked.error);
       if (!runners.code) return err("unavailable");
       const got = await runners.code(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       st.ran.code++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1110,7 +1110,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!runners.docs) return err("unavailable");
       const maxChars = Math.min(RESULT_TEXT_MAX, c.max_content_tokens ? c.max_content_tokens * 4 : RESULT_TEXT_MAX);
       const got = await runners.docs(checked.input, { maxChars, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       st.ran.docs++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1138,7 +1138,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (ocr !== "auto" && ocr !== "always" && ocr !== "never") return err("invalid_tool_input");
       if (!runners.extract) return err("unavailable");
       const got = await runners.extract({ url, lang, ocr }, { allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error, refusalMessage(got));
+      if ("error" in got) return err(got.error);
       st.ran.extract++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1166,7 +1166,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       return { block, ...shown };
     }
     const got = await runners.fetchPage(url, { maxChars, allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-    if ("error" in got) return err(got.error, refusalMessage(got));
+    if ("error" in got) return err(got.error);
     st.ran.fetch++;
     st.vias.add(got.via);
     const p = got.page;

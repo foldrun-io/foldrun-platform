@@ -2099,22 +2099,6 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
   };
 }
 
-/** The runners with a top-up refusal's sentence said in the caller's brand (FOL-784, Codex): a server tool's error
- *  goes into the reply and the next turn as it is, never through fail(), so a CloudAgent host would read foldrun's
- *  name in it. Protocol words (the code) are left as they are. */
-export function brandedRefusals(runners: ToolRunners, brand: Brand): ToolRunners {
-  if (brand === "foldrun") return runners;
-  const say = <R>(r: R): R => {
-    const m = (r as { error?: unknown; message?: unknown } | null);
-    return m && m.error === WALLET_ONLY_UNFUNDED && typeof m.message === "string" ? ({ ...m, message: sayInBrand(m.message, brand) } as R) : r;
-  };
-  const out = { ...runners } as Record<string, unknown>;
-  for (const [k, fn] of Object.entries(runners)) {
-    if (typeof fn === "function") out[k] = async (...args: unknown[]) => say(await (fn as (...a: unknown[]) => Promise<unknown>).apply(runners, args));
-  }
-  return out as unknown as ToolRunners;
-}
-
 /** The most a second model's reply may weigh as it comes back (16,000 tokens of text is far under it). */
 const SECOND_REPLY_MAX = 1024 * 1024;
 
@@ -2582,7 +2566,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
 
   if (json.stream === true) {
     let keep: ReturnType<typeof sseKeepAlive> | null = null;
-    const done = await runServerToolLoopStream(json, configs, round, brandedRefusals(runners, brandOf(res)), {
+    const done = await runServerToolLoopStream(json, configs, round, runners, {
       start(status, headers, refusal) {
         if (status !== 200) {
           res.writeHead(status, { "content-type": headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(headers) });
@@ -2626,7 +2610,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res);
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, brandedRefusals(runners, brandOf(res)), { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).
