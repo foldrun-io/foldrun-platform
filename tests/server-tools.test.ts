@@ -628,6 +628,55 @@ test("end to end on a metered key: the provider sees a plain tool twice, the cal
   }
 });
 
+test("D13 (Codex): a non-streamed tool loop kept alive past its commit still carries the media header the first round set", async () => {
+  const up = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c: Buffer) => (b += c));
+    req.on("end", () => {
+      const j = JSON.parse(b) as Json;
+      const first = !JSON.stringify(j.messages).includes("tool_result");
+      res.writeHead(200, { "content-type": "application/json", "request-id": "req_up" });
+      res.end(JSON.stringify(first
+        ? { id: "m1", type: "message", role: "assistant", model: "claude-x", content: [{ type: "tool_use", id: "toolu_9", name: "web_search", input: { query: "news" } }], stop_reason: "tool_use", usage: { input_tokens: 10, output_tokens: 20 } }
+        : { id: "m2", type: "message", role: "assistant", model: "claude-x", content: [{ type: "text", text: "done" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 20 } }));
+    });
+  });
+  await new Promise<void>((r) => up.listen(0, "127.0.0.1", () => r()));
+  const host = `127.0.0.1:${(up.address() as { port: number }).port}`;
+  const d = await door.startGatewayDoor(0);
+  const media = await import("../src/gateway-media.ts");
+  media.setMediaToTextForTests({ configured: () => true, extract: async () => ({ text: "OCR" }) });
+  const commit = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
+  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "20";
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: (p, m) => (p === "anthropic" && m === "claude-x" ? PRICE : null), balance: async () => 10, key: () => "real-anthropic-key-0000", host: () => host, plainHttp: () => true });
+  const mediaRow = { ...row, gateway: { ...row.gateway!, mediaToText: true } } as ApiKeyRow;
+  door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? mediaRow : null));
+  door.setGatewayTouchForTests(async () => {});
+  const runners = fakeRunners();
+  door.setServerToolRunnersForTests(() => ({ ...runners, search: async (q: { query: string }) => (await new Promise((ok) => setTimeout(ok, 200)), runners.search(q)) }) as never);
+  try {
+    const img = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("shot").toString("base64") } };
+    const res = await fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [SEARCH], messages: [{ role: "user", content: [img] }] }) });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("foldrun-media-to-text"), "read=1; left=0");
+    const text = await res.text();
+    assert.match(text, /^\s+\{/, "committed and kept alive before the answer");
+  } finally {
+    if (commit === undefined) delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
+    else process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = commit;
+    media.setMediaToTextForTests(null);
+    door.setServerToolRunnersForTests(null);
+    door.setGatewayTouchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+    await d.close();
+    up.close();
+  }
+});
+
 // ------------------------------------------------------------ the account's own engine (SearXNG rung)
 
 test("SearXNG: only the loaded door engines answer; a refused query, a domain list, a country, a foreign engine or a slow pod moves to the next rung", async () => {

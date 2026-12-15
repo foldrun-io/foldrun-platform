@@ -41,7 +41,7 @@ export interface MediaToText {
 /** Who pays a call's reads (D13): the key's tool payer, as its other tool calls are paid. */
 export type MediaPayer = { who: CallWho; provider: SupplyProviderName };
 
-type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: AbortSignal; actor?: string; charge: ExtractCharge }) => Promise<Pick<ExtractResult, "text">>;
+type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: AbortSignal; actor?: string; charge: ExtractCharge; /** What is left of the call's time for this block (the worker's deadline). */ ms?: number }) => Promise<Pick<ExtractResult, "text">>;
 
 /** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked. Charged at the extract
  *  tool's prices, from the same console settings (pricing.tool_extract_page / _scanned_page / _media_minute; D13,
@@ -52,7 +52,7 @@ type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: Ab
 const MEDIA_TEXT_UNBILLED = { free: "media: text where extraction is not billed (no billing, or every unit priced 0)" } as const;
 
 const readHere: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, opts);
-const readByWorker: Extract = (tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS, ...readChargeOf(opts.charge) });
+const readByWorker: Extract = (tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: Math.max(1, Math.min(MEDIA_BLOCK_MS, opts.ms ?? MEDIA_BLOCK_MS)), ...readChargeOf(opts.charge) });
 /** The worker's form of a charge: a paid read waits as queued_paid, for a worker that charges it (media-reads.ts). */
 function readChargeOf(c: ExtractCharge): { charge?: ReadCharge } {
   return "free" in c ? {} : { charge: { who: c.who, provider: c.provider ?? "anthropic" } };
@@ -116,7 +116,7 @@ function mediaOf(b: unknown): { kind: "image" | "PDF"; bytes: Buffer; name: stri
  * call after it finds those blocks in the cache, free). Where extraction is priced and `payer` gives nobody, nothing
  * is read; a read refused for its charge leaves it and the blocks after it as they were (`refused` says why).
  */
-export async function mediaToText(tenant: string, body: Buffer, opts: { signal?: AbortSignal; actor?: string; payer?: () => Promise<MediaPayer | null> } = {}): Promise<MediaToText> {
+export async function mediaToText(tenant: string, body: Buffer, opts: { signal?: AbortSignal; actor?: string; payer?: () => Promise<MediaPayer | null>; unservable?: string } = {}): Promise<MediaToText> {
   let json: Json;
   try {
     json = JSON.parse(body.toString("utf8")) as Json;
@@ -145,6 +145,8 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
   // Who pays (D13), asked only now that there is something to read. Priced and nobody to charge: nothing is read.
   let charge: ExtractCharge = MEDIA_TEXT_UNBILLED;
   if (pricedFn()) {
+    // The caller knows the call will be refused whatever is read (its model is not for sale…): nothing is read.
+    if (opts.unservable) return { body, read: 0, left: slots.length, refused: opts.unservable };
     const p = opts.payer ? await opts.payer().catch(() => null) : null;
     if (!p) return { body, read: 0, left: slots.length, refused: "no_payer" };
     charge = { who: p.who, provider: p.provider };
@@ -158,9 +160,9 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
   let total = 0;
   let refused: string | undefined;
   // What the body will come to, kept as blocks are replaced: a read is not started (and charged) when its text
-  // could take the body past what the door takes, where it would be thrown away (D13, Codex). The original's
-  // length bounds its re-serialised length (JSON.stringify writes nothing longer than valid JSON spelled it).
-  let est = body.length;
+  // could take the body past what the door takes, where it would be thrown away (D13, Codex). It starts from the
+  // parsed request written out again, not the original's length: a number such as 1e20 is written out longer (Codex).
+  let est = Buffer.byteLength(JSON.stringify(json));
   const deadline = Date.now() + MEDIA_CALL_MS;
   try {
     await slot(tenant, opts.actor ?? "gateway", async () => {
@@ -173,7 +175,7 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
         if (est - oldLen + room * 6 + 1024 > MEDIA_BODY_MAX) continue;
         const signal = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(wait)]) : AbortSignal.timeout(wait);
         try {
-          const r = await readOne(tenant, s.media.bytes, { name: s.media.name, signal, actor: opts.actor, charge });
+          const r = await readOne(tenant, s.media.bytes, { name: s.media.name, signal, actor: opts.actor, charge, ms: wait });
           const whole = Buffer.from(r.text, "utf8");
           const cut = whole.length > room;
           const text = cut ? whole.subarray(0, room).toString("utf8").replace(/\uFFFD$/, "") : r.text;

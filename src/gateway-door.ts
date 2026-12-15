@@ -2602,6 +2602,10 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
 
   const call = async (b: Record<string, unknown>) => {
     const r = await round(b);
+    // On the caller's answer as soon as a round says it, so a reply kept alive (committed before the loop ends) still
+    // carries it (D13, Codex).
+    const media = r.headers["foldrun-media-to-text"];
+    if (media && !res.headersSent) res.setHeader("foldrun-media-to-text", media);
     const chunks: Buffer[] = [];
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
@@ -2686,7 +2690,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // On the call's own provider, as a server-tool round's tools are held (Codex): an install that does not offer
     // Anthropic still holds a read.
     const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
-    const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer }).finally(() => res.off("close", stop));
+    // Nor read, where reads are charged, for a call the door will refuse whatever it reads (Codex): a model with no
+    // price (not for sale, model_unavailable), or another provider's on a Claude login key (its 403).
+    const modelId = namedModel(asSentRoute.body);
+    const unservable = who.grant.credential === "login" && asSentRoute.provider !== "anthropic" ? "login_claude_only" : !modelId || !listedPrice(asSentRoute.provider, modelId) ? "model_unavailable" : undefined;
+    const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer, ...(unservable ? { unservable } : {}) }).finally(() => res.off("close", stop));
     if (isGone()) return;
     mediaBody = m.body;
     if (m.read || m.left) res.setHeader("foldrun-media-to-text", `read=${m.read}; left=${m.left}${m.refused ? `; refused=${m.refused}` : ""}`);
