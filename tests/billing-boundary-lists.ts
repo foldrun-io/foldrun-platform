@@ -93,6 +93,10 @@ export const BILLING_TESTS = new Set([
   "payer-billing.test.ts",
   "settings-admin.test.ts",
   "schema-hosted.test.ts",
+  "admission-burst-billing.test.ts",
+  "plan-caps.test.ts",
+  "plan-claude-only.test.ts",
+  "wallet-only-models.test.ts",
 ]);
 
 /** src/billing-hosted.ts as the public repository has it: no billing. The

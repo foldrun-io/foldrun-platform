@@ -63,6 +63,10 @@ data/
 /tests/admin-billing.test.ts
 /tests/billing-details.test.ts
 /tests/billing-hosted.test.ts
+/tests/admission-burst-billing.test.ts
+/tests/plan-caps.test.ts
+/tests/plan-claude-only.test.ts
+/tests/wallet-only-models.test.ts
 /tests/billing-money.test.ts
 /tests/claude-list.ts
 /tests/tool-prices.test.ts
