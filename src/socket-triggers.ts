@@ -297,10 +297,18 @@ export interface SocketDeps {
   /** USD per connection-hour; null: not for sale; undefined: an install that
    *  bills nothing (held free). */
   price(): number | null | undefined;
-  /** Why this account may not hold one now (out of funds), or null. */
-  funds(tenant: string): Promise<string | null>;
+  /** Why this account may not hold one now (out of funds), or null. `ask`:
+   *  what the connection may cost until it is next asked about (FOL-784) —
+   *  held from top-ups once plan credit pays Claude only. */
+  funds(tenant: string, ask?: { workspace: string; key: string; usd: number }): Promise<string | null>;
+  /** The connection stopped: its funded interval is let go (FOL-784). */
+  release(tenant: string, key: string): Promise<void>;
+  /** The payer rule a slice beginning now is under (FOL-784): true, plan
+   *  credit pays Claude only, the slice is the top-ups'; undefined: an
+   *  install with no such rule. */
+  claudeOnly(): boolean | undefined;
   /** One slice of open time on the ledger. */
-  meter(tenant: string, s: { workspace: string; flow: string; protocol: "websocket" | "sse"; id: string; from: string; secs: number }): Promise<void>;
+  meter(tenant: string, s: { workspace: string; flow: string; protocol: "websocket" | "sse"; id: string; from: string; secs: number; perHour?: number; claudeOnly?: boolean }): Promise<void>;
   /** The flow's own lease: false, or held — true (for leaseMs from the ask)
    *  or the time it runs out, when that is known (a file lease). */
   takeLease(key: string): Promise<boolean | number>;
@@ -340,18 +348,33 @@ const realDeps: SocketDeps = {
     const p = b.socketHourPrice();
     return typeof p === "number" && Number.isFinite(p) && p >= 0 ? p : null;
   },
-  funds: async (tenant) => {
+  funds: async (tenant, ask) => {
     try {
       // A socket's open time is compute: paid from top-ups once plan credit
-      // pays Claude only (billing().planClaudeOnly).
-      // Off: the older call, unchanged (no balance read; Codex review).
-      if (billing().planClaudeOnly?.() === true) await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true });
-      else await billing().assertFunds(tenant);
+      // pays Claude only (billing().planClaudeOnly). Its next interval is
+      // HELD there before it is opened or kept (FOL-784: reservations.ts
+      // holdInterval), so other work sees it and the slice cannot settle
+      // past the top-ups; refused, the connection closes.
+      if (billing().planClaudeOnly?.() === true) {
+        if (ask) {
+          const { holdInterval } = await import("./reservations.ts");
+          const no = await holdInterval(tenant, ask.workspace, ask.key, ask.usd);
+          return no ? no.message : null;
+        }
+        await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true });
+        return null;
+      }
+      // Off: the older call, unchanged (no balance read; Codex review); a
+      // hold left from while it was on goes.
+      if (ask) await (await import("./reservations.ts")).releaseInterval(tenant, ask.key).catch(() => {});
+      await billing().assertFunds(tenant);
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : String(err);
     }
   },
+  release: async (tenant, key) => (await import("./reservations.ts")).releaseInterval(tenant, key),
+  claudeOnly: () => (billing().claudeOnlyAt ? billing().planClaudeOnly?.() === true : undefined),
   meter: async (tenant, s) => {
     const entry = await billing().socketSession?.(tenant, s);
     if (entry) await billing().afterCharge(tenant, entry).catch(() => {});
@@ -982,7 +1005,7 @@ const resumable = (id: string | undefined): id is string => typeof id === "strin
 
 /** A stretch of open time to put on the ledger: fixed once cut, so a retry
  *  sends exactly the same slice under the same key. */
-interface Slice { id: string; from: number; until: number; perHour: number | undefined }
+interface Slice { id: string; from: number; until: number; perHour: number | undefined; /** The payer rule it began under (FOL-784). */ claudeOnly?: boolean }
 
 class Held {
   readonly tenant: string;
@@ -1016,6 +1039,9 @@ class Held {
   /** The console's price when the current slice began (undefined: an
    *  install that bills nothing). */
   private perHour: number | undefined;
+  /** The payer rule the current slice began under (FOL-784): a slice that
+   *  began before plan credit paid Claude only settles by the older rule. */
+  private claudeOnly: boolean | undefined;
   /** Rate windows outlive a reconnect: a flapping stream does not earn a
    *  fresh allowance each time it opens. */
   private window = { at: Date.now(), messages: 0, starts: 0 };
@@ -1131,6 +1157,7 @@ class Held {
     if (this.stopped) return;
     this.connectedAt = Date.now();
     this.meteredFrom = this.connectedAt;
+    this.claudeOnly = deps.claudeOnly();
     this.set({ state: "connected" });
     opsLog("info", "socket_trigger.connected", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, kind: this.spec.protocol });
   }
@@ -1454,8 +1481,10 @@ class Held {
   /** Close the open slice at `until`: fixed from here on. */
   private cut(until: number): void {
     if (!this.connectedAt || !(until > this.meteredFrom)) return;
-    this.slices.push({ id: this.connId, from: this.meteredFrom, until, perHour: this.perHour });
+    this.slices.push({ id: this.connId, from: this.meteredFrom, until, perHour: this.perHour, ...(this.claudeOnly !== undefined ? { claudeOnly: this.claudeOnly } : {}) });
     this.meteredFrom = until;
+    // The next slice is under the rule as it is now.
+    this.claudeOnly = deps.claudeOnly();
   }
 
   /** Each cut slice onto the ledger, oldest first, one write at a time; a
@@ -1475,6 +1504,7 @@ class Held {
             from: new Date(sl.from).toISOString(),
             secs: Math.round(sl.until - sl.from) / 1000,
             ...(sl.perHour !== undefined ? { perHour: sl.perHour } : {}),
+            ...(sl.claudeOnly !== undefined ? { claudeOnly: sl.claudeOnly } : {}),
           });
           this.slices.shift();
         } catch (err) {
@@ -1532,8 +1562,18 @@ class Held {
     }
     this.released = true;
     if (this.slices.length) orphanSlices(this, this.slices.splice(0));
+    // Its funded interval goes with it (FOL-784); what it used is on the
+    // ledger, or on its way there under the same keys.
+    await deps.release(this.tenant, intervalKey(this.key)).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
     if (state) this.set({ state, ...(reason ? { reason } : {}), lastError: why, lastErrorAt: new Date().toISOString() }, true);
+  }
+
+  /** Seconds of open time not yet on the ledger: slices cut and waiting,
+   *  and the slice open now (FOL-784: what its funded interval must cover). */
+  owedSecs(now = Date.now()): number {
+    const cut = this.slices.reduce((n, sl) => n + Math.max(0, sl.until - sl.from), 0);
+    return (cut + (this.connectedAt ? Math.max(0, now - this.meteredFrom) : 0)) / 1000;
   }
 
   /** For the orphan queue: what a slice is billed under. */
@@ -1581,6 +1621,7 @@ function settleOrphans(): Promise<void> {
             from: new Date(o.slice.from).toISOString(),
             secs: Math.round(o.slice.until - o.slice.from) / 1000,
             ...(o.slice.perHour !== undefined ? { perHour: o.slice.perHour } : {}),
+            ...(o.slice.claudeOnly !== undefined ? { claudeOnly: o.slice.claudeOnly } : {}),
           }), 4_000);
           orphans.splice(orphans.indexOf(o), 1);
         } catch (err) {
@@ -1592,6 +1633,9 @@ function settleOrphans(): Promise<void> {
   })().finally(() => (settlingOrphans = null));
   return settlingOrphans;
 }
+
+/** The funded interval of a held connection (FOL-784), by its flow's key. */
+const intervalKey = (k: string) => `socket:${k}`;
 
 const held = new Map<string, Held>();
 /** Flows refused here, so a refused flow that is then removed loses its state too. */
@@ -1748,7 +1792,10 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     const print = specPrint(spec, secrets.fingerprint);
     if (price !== undefined && price > 0) {
       // An account that cannot pay holds none: not opened, or closed if it ran out while connected.
-      const no = await deps.funds(w.tenant);
+      // Its next interval is asked for (FOL-784): what it has used and not
+      // settled, and one slice ahead, at the price in force.
+      const owed = current && held.get(k) === current ? current.owedSecs() : 0;
+      const no = await deps.funds(w.tenant, { workspace: w.workspace, key: intervalKey(k), usd: ((owed + deps.meterSliceMs / 1000) / 3600) * price });
       if (moved()) return;
       if (no) {
         await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");

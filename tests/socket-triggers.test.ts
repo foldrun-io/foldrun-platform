@@ -238,6 +238,57 @@ test("an install without billing holds it free; an account that cannot pay is re
   }
 });
 
+test("FOL-784: the next interval is asked for before opening and again while held; it is let go on stop; each slice carries the rule it began under", async () => {
+  const srv = await wsServer();
+  const asks: { tenant: string; workspace: string; key: string; usd: number }[] = [];
+  const released: string[] = [];
+  const meters: { secs: number; claudeOnly?: boolean }[] = [];
+  let rule = true;
+  const f = fake({
+    price: () => 0.6,
+    funds: async (tenant, ask) => (ask && asks.push({ tenant, ...ask }), null),
+    release: async (_t, key) => void released.push(key),
+    claudeOnly: () => rule,
+    meter: async (_t, s) => void meters.push({ secs: s.secs, ...(s.claudeOnly !== undefined ? { claudeOnly: s.claudeOnly } : {}) }),
+  });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    assert.equal(asks.length, 1);
+    assert.deepEqual({ ...asks[0], usd: Math.round(asks[0]!.usd * 1e6) / 1e6 }, { tenant: "acme", workspace: "desk", key: "socket:acme/desk/feed", usd: 0.01 }, "one slice (60 s at 0.6/h) ahead, nothing owed yet");
+    await new Promise((r) => setTimeout(r, 50));
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(asks.length, 2, "asked again while held");
+    assert.ok(asks[1]!.usd > 0.01, "what it has used since is in the second ask");
+    rule = false; // the switch moved: the slice open now keeps the rule it began under
+    await closeAllSocketTriggers("test over");
+    assert.ok(released.includes("socket:acme/desk/feed"), "its interval let go on stop");
+    assert.ok(meters.length >= 1);
+    assert.equal(meters[0]!.claudeOnly, true, "the slice began under the rule then");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("FOL-784: a held connection whose next interval cannot be funded is closed", async () => {
+  const srv = await wsServer();
+  let refuse = false;
+  const f = fake({ price: () => 0.6, funds: async (_t, ask) => (ask && refuse ? "cloud runs' compute is paid from wallet top-ups" : null), release: async () => {}, claudeOnly: () => true });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    refuse = true;
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(stateOf(f)?.state, "refused");
+    assert.equal(stateOf(f)?.reason, "no-funds");
+    assert.match(String(stateOf(f)?.lastError), /top-ups/);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("one copy holds a flow's connection: no lease, nothing opened; a lease lost closes it", async () => {
   const srv = await wsServer();
   const f = fake();

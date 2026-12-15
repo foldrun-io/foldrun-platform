@@ -2668,7 +2668,7 @@ export function startWorker() {
               return;
             }
             if (gone) return;
-            const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined);
+            const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined, run.pricing ?? null);
             if (no === "retry") {
               await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;

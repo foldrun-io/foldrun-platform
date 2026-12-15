@@ -24,6 +24,7 @@
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { billing, type Entitlement } from "./billing.ts";
+import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 
 export type { Entitlement };
 
@@ -102,7 +103,7 @@ export async function requireSubscription(tenant: string, opts: { fresh?: boolea
  * "retry": the billing state could not be read; the run waits its turn
  * again rather than starting or failing.
  */
-export async function dispatchRefusal(tenant: string, runId?: string): Promise<BillingRefusal | "retry" | null> {
+export async function dispatchRefusal(tenant: string, runId?: string, /** The run's admission snapshot (FOL-784): its payer rule, not the switch now. */ pricing?: PriceSnapshot | null): Promise<BillingRefusal | "retry" | null> {
   const b = billing();
   if (!b.enabled()) return null;
   const e = await entitlementOf(tenant, { fresh: true, door: "run" });
@@ -121,10 +122,14 @@ export async function dispatchRefusal(tenant: string, runId?: string): Promise<B
   }
   // Plan credit pays Claude only (billing().planClaudeOnly): the run's
   // compute is the top-ups', judged again here with its own hold in.
-  if (b.planClaudeOnly?.() === true && b.walletOnlyRoom) {
+  // By the rule the run was admitted under (FOL-784): one admitted before the
+  // switch went on keeps the older checks, one admitted after it keeps this
+  // one should the switch go off again. No snapshot: the rule now.
+  const claudeOnly = pricing !== undefined ? (b.claudeOnlyAt?.(pricing) ?? b.planClaudeOnly?.() === true) : b.planClaudeOnly?.() === true;
+  if (claudeOnly && b.walletOnlyRoom) {
     let waived: boolean;
     try {
-      waived = (await b.waive(tenant))?.compute === true;
+      waived = (await b.waive(tenant, pricing))?.compute === true;
     } catch {
       return "retry";
     }
@@ -164,4 +169,19 @@ export async function dispatchRefusal(tenant: string, runId?: string): Promise<B
     if (over) return new BillingRefusal(over.message, over.status, over.code);
   }
   return null;
+}
+
+/**
+ * A new upload into a project's storage (FOL-784): once plan credit pays
+ * Claude only, storage past the plan is paid from top-ups, and while they
+ * cannot pay another day of what the account stores the upload is refused —
+ * with its status, its code (wallet_only_unfunded) and the way to top up.
+ * Nothing stored is deleted or shut for money. Nothing to check without
+ * billing, or with the rule off.
+ */
+export async function assertStorageFunded(tenant: string, addBytes = 0): Promise<void> {
+  const b = billing();
+  if (!b.enabled() || !b.storageRoom) return;
+  const no = await b.storageRoom(tenant, addBytes);
+  if (no) throw new BillingRefusal(no.message, no.status, no.code);
 }

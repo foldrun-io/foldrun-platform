@@ -80,10 +80,15 @@ export async function expectedRunUsd(tenant: string, workspace: string, flow: st
   // B3b-3) may have most of it on step lines a boundary booked, and its
   // final line says the whole (`runTotalUsd`) — counted when it ran a step,
   // whatever it cost. Every other line as before: by its charge.
+  // What a plan covered counts too (split.coveredUsd, FOL-784): a run whose
+  // compute the plan carried was written at nothing, and once plan credit
+  // pays Claude only that compute is the top-ups' — a flow known to cost a
+  // dollar must not be held at a cent because its history was covered.
+  const covered = (e: { split?: { coveredUsd?: number } }) => Math.max(0, e.split?.coveredUsd ?? 0);
   const charges = (await readLedger(tenant))
-    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0))
+    .filter((e) => e.kind === "run" && e.workspace === workspace && e.flow === flow && (e.runTotalUsd !== undefined ? (e.meter?.steps ?? 0) > 0 : e.usd < 0 || covered(e) > 0))
     .slice(-SAMPLE)
-    .map((e) => e.runTotalUsd ?? -e.usd);
+    .map((e) => (e.runTotalUsd ?? -e.usd) + covered(e));
   if (!charges.length) return FLOOR_USD;
   const mean = Number((charges.reduce((n, v) => n + v, 0) / charges.length).toFixed(6));
   return mean > 0 ? mean : FLOOR_USD;
@@ -413,4 +418,77 @@ export async function reservationTotals(): Promise<{ count: number; usd: number 
   }
   for (const t of tenants) for (const r of readFile(t)) { count++; usd += r.usd; }
   return { count, usd: Number(usd.toFixed(6)) };
+}
+
+// ------------------------------------------------------ funded intervals
+
+/**
+ * Metered work outside a run (FOL-784): an account pod's life, a trigger
+ * socket's next slice. Once plan credit pays Claude only, that work is the
+ * top-ups', and it is HELD before it is opened or kept: the amount it may
+ * cost until it is next asked about is written as a reservation of its own,
+ * under the same locks and the same money gate a run's admission takes
+ * (billing().assertFunds with `compute`), so a run, a call or another
+ * interval judged after it sees it. Asked again with a new amount (the next
+ * slice, a pod's age so far plus the next minutes) the row is replaced, and
+ * judged with its own old amount out. Refused: the old hold goes too — the
+ * caller stops the work, settles what it used, and lets go. A crashed
+ * holder's row is swept within the hour (sweepReservations: no run).
+ *
+ * Returns null when held (or nothing is enforced), else the refusal, with
+ * its status and code (wallet_only_unfunded) and the way to top up.
+ */
+export async function holdInterval(tenant: string, workspace: string, key: string, usd: number): Promise<{ status: number; code: string; message: string } | null> {
+  if (!billing().enabled()) return null;
+  const id = intervalId(key);
+  const amount = Math.max(0, Math.round(usd * 1e6) / 1e6);
+  const refusalOf = (err: unknown) => {
+    const e = err as { status?: unknown; code?: unknown; message?: unknown };
+    // Only a refusal of the money is a refusal; anything else (a database
+    // that did not answer) is thrown, and the caller keeps what it has.
+    if (typeof e?.status !== "number" || e.status >= 500) throw err;
+    return { status: e.status, code: typeof e.code === "string" ? e.code : "payment_required", message: typeof e.message === "string" ? e.message : String(err) };
+  };
+  if (databaseEnabled()) {
+    let refused: { status: number; code: string; message: string } | null = null;
+    await txHolding(async (t, c) => {
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${tenant}))`);
+      await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
+      await t.delete(reservations).where(sql`${reservations.id} = ${id}`);
+      const held = await heldDb(tenant, null, t);
+      const balance = await billing().balanceUsd(tenant, t);
+      try {
+        await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: amount, balance, compute: true }));
+      } catch (err) {
+        refused = refusalOf(err);
+        return;
+      }
+      await t.insert(reservations).values({ id, tenant, workspace, flow: null, runId: null, usd: amount.toString() });
+    });
+    return refused;
+  }
+  return withTenantLock(tenant, async () => {
+    // Its old amount out first, as the database's delete does: the money
+    // gate reads the holds itself.
+    const rows = readFile(tenant).filter((r) => r.id !== id);
+    writeFile(tenant, rows);
+    const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
+    try {
+      await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true });
+    } catch (err) {
+      return refusalOf(err);
+    }
+    writeFile(tenant, [...rows, { id, tenant, workspace, flow: null, runId: null, usd: amount, createdAt: new Date().toISOString() }]);
+    return null;
+  });
+}
+
+/** The interval's work has stopped and what it used is on the ledger: its hold goes. */
+export async function releaseInterval(tenant: string, key: string): Promise<void> {
+  await dropReservation(tenant, intervalId(key));
+}
+
+/** The row id an interval is held under: one per key, so asking again replaces it. */
+export function intervalId(key: string): string {
+  return `ivl-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
 }

@@ -122,6 +122,12 @@ export interface LedgerEntry {
    *  moves between pots. Readers that know the stamp ship first; the
    *  operator turns it on after. */
   bucket?: LedgerBucket | "any";
+  /** The payer rule the line's work was admitted under (FOL-784): true,
+   *  plan credit paid Claude only for it (billing.plan_claude_only on at
+   *  its admission); false, the older rule. Read once, by stampBucket, so
+   *  work admitted before the switch moved settles under the rule it began
+   *  with; taken off the line there (the bucket carries the decision). */
+  claudeOnly?: boolean;
   /** FOL-595: the member who pays for this line — their user id in the
    *  account, never an email. On a run's line, the run's payer; on a
    *  settlement of foldrun's models, its calls' payer. Absent or null:
@@ -266,6 +272,8 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
     else if (e.usd < 0 && e.kind !== "expire" && billing().boughtOnlyLine?.(e) === true) e.bucket = "bought";
     else if (e.usd < 0 && e.kind !== "expire" && billing().oneWallet?.() === true) e.bucket = "any";
   }
+  // The rule was the bucket's input only: the line keeps the decision.
+  delete e.claudeOnly;
   return e;
 }
 
@@ -841,8 +849,11 @@ export async function recordRunCost(
   },
 ): Promise<LedgerEntry | null> {
   const m = asMeter(meter);
-  const waive = await billing().waive(tenant);
   const pricing = attribution?.pricing ?? null;
+  // The payer rule the run was admitted under (FOL-784, its snapshot): a
+  // plan's cover and the line's pot follow it, not the switch as it is now.
+  const waive = await billing().waive(tenant, pricing);
+  const claudeOnly = billing().claudeOnlyAt?.(pricing);
   const price = billing().price(m, waive, pricing);
   const charge = price.totalUsd;
   // A plan the account bought covers the compute: priced at nothing above,
@@ -884,6 +895,7 @@ export async function recordRunCost(
     runId,
     key: `run:${runId}`,
     ...(pricing ? { pricingVersion: pricing.version } : {}),
+    ...(typeof claudeOnly === "boolean" ? { claudeOnly } : {}),
     ...(attribution?.flow ? { flow: attribution.flow } : {}),
     ...(attribution?.payer ? { payer: attribution.payer } : {}),
     ...(attribution?.steps?.length

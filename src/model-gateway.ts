@@ -139,7 +139,7 @@ export interface GatewayDeps {
   toppedUp(tenant: string): Promise<number | null>;
   /** Whether a wallet-only call's charge fits the top-ups beside what is
    *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
-  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run"): Promise<Refusal | null>;
+  walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<Refusal | null>;
   /** Whether `usd` more of extra usage fits under the monthly limit. */
   extraUsageRoom(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean }): Promise<Refusal | null>;
 }
@@ -1162,6 +1162,12 @@ export interface CallWho {
 /** The payer reason of a wallet-only model's call (wallet-only.ts): its
  *  settlement draws on bought credit only. */
 export const WALLET_TOPUP_REASON = "wallet-topup";
+/** A subscriber's Claude call past its plan (pay as you go on) once plan
+ *  credit pays Claude only (FOL-784): the top-ups pay it, so it is held
+ *  against them and its line is drawn on bought credit alone, never a plan
+ *  pot a cap still shuts. Unlike a wallet-only model's call, it counts as
+ *  wallet-paid for a run's finishing grace (runSpend). */
+export const PAYG_TOPUP_REASON = "wallet-extra-topup";
 
 /** The model a request body names, for a refusal's words; undefined when
  *  the body names none or is not JSON. */
@@ -1666,8 +1672,11 @@ export async function admitCall(
   // usage on, or the wallet because no plan stands behind this call.
   // A wallet-only model's call is the top-ups' (WALLET_TOPUP_REASON): its
   // settlement line draws on bought credit only (foldrun-admin model-settle).
+  // A subscriber's call past its plan once plan credit pays Claude only
+  // (FOL-784): the top-ups' (PAYG_TOPUP_REASON), decided at admission.
+  const paygTopUp = subscribed && billing().planClaudeOnly?.() === true;
   const reasonOf = (covered: boolean, finishingRun: boolean, again: PlanCover | null): string =>
-    walletOnlyCall ? WALLET_TOPUP_REASON : covered ? (finishingRun ? "plan-finishing" : "plan") : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
+    walletOnlyCall ? WALLET_TOPUP_REASON : covered ? (finishingRun ? "plan-finishing" : "plan") : paygTopUp ? PAYG_TOPUP_REASON : who.planCover === false ? "wallet-login" : again?.kind === "wallet" || subscribed ? "wallet-extra-usage" : "wallet";
   // A call a plan stands behind is held at the price list (margin 1): the
   // allowance weighs list prices (FOL-578) and the wallet pays nothing for
   // it, so the key's usage line and its limits read what the plan counts.
@@ -1721,6 +1730,20 @@ export async function admitCall(
       const finishingRun = walletOnly && (await walletFinish());
       const over = await deps.extraUsageRoom(who.tenant, charge, walletOnly ? { wallet: true, finishing: finishingRun, grace: finishingRun && !stands.funded } : undefined);
       if (over) return { refuse: { ...over, message: `foldrun's models: ${over.message}` } };
+      // Past the plan once plan credit pays Claude only (FOL-784): the cap
+      // is not enough — the top-ups must hold the call too, beside what is
+      // already held on them (a plan's credit, shut by its cap or used up,
+      // never stands in). Held at the bound the money is judged at.
+      if (paygTopUp && reason === PAYG_TOPUP_REASON) {
+        bound = Math.max(walletBound, trueBound);
+        let short: Refusal | null;
+        try {
+          short = await deps.walletOnlyRoom(who.tenant, chargeOf(bound), "payg");
+        } catch {
+          return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
+        }
+        if (short) return { refuse: { ...short, message: short.message.startsWith("foldrun's ") ? short.message : `foldrun's models: ${short.message}` } };
+      }
     }
     return { held: await reserve(false, reason, bound) };
   };
