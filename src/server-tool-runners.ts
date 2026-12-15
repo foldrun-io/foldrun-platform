@@ -25,7 +25,7 @@
 import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
-import { readDocs } from "./docs-read.ts";
+import { readDocs, safeText } from "./docs-read.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -34,6 +34,7 @@ import { fetchPublic, PrivateAddressError } from "./ssrf.ts";
 import { accountSegment } from "./account-pod.ts";
 import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
+import { domainAllowed } from "./server-tools.ts";
 import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
@@ -85,11 +86,146 @@ export async function serpApiSearch(
   }
   // "Google hasn't returned any results for this query." is an answer, not a failure.
   if (typeof data.error === "string" && !/hasn't returned any results/i.test(data.error)) return { error: "unavailable" };
-  const organic = Array.isArray(data.organic_results) ? (data.organic_results as Json[]) : [];
-  const results = organic
-    .filter((r) => typeof r.link === "string" && /^https?:\/\//.test(r.link as string))
+  const pages = entries(data.organic_results)
+    .filter((r) => isWebUrl(r.link))
     .map((r) => ({ url: r.link as string, title: String(r.title ?? ""), snippet: String(r.snippet ?? ""), page_age: typeof r.date === "string" ? r.date : null }));
-  return { results, via: "serpapi" };
+  // The caller's domain lists are applied before two spellings of one page are
+  // merged, so a merge never swaps an allowed spelling for a refused one
+  // (server-tools.ts filters again afterwards, as for every rung).
+  const keep = (url: string) => domainAllowed(url, { ...(q.allowed_domains ? { allowed_domains: q.allowed_domains } : {}), ...(q.blocked_domains ? { blocked_domains: q.blocked_domains } : {}) });
+  return { results: withGoogleExtras(data, pages, keep), via: "serpapi" };
+}
+
+const isWebUrl = (u: unknown): u is string => typeof u === "string" && /^https?:\/\//.test(u);
+/** A list's objects only: a null or a string in an optional block must not
+ *  throw and turn a search that found pages into a failure. */
+const entries = (v: unknown): Json[] => (Array.isArray(v) ? v.filter((x): x is Json => typeof x === "object" && x !== null && !Array.isArray(x)) : []);
+const objectOr = (v: unknown): Json | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : null);
+/** The longest snippet an extra carries. */
+const LIMIT = 1000;
+// safeText: a cut at the limit must not leave half of a surrogate pair.
+// A cut is made at a word and marked "…", so "100" never reads as "1".
+const text = (v: unknown, max = 1000): string => {
+  if (typeof v !== "string") return "";
+  const t = v.replace(/\s+/g, " ").trim();
+  if (t.length <= max) return safeText(t);
+  const head = t.slice(0, Math.max(0, max - 1));
+  const at = head.lastIndexOf(" ");
+  let cut = at > max / 2 ? head.slice(0, at) : head;
+  // Never end inside a number: any script's digits (۱۰۰ too) and a number's
+  // separators (1,000, 1.25, 1 000), at a word cut or a hard one.
+  if (/\p{Nd}[.,٫٬ ]?$/u.test(cut) && /^[.,٫٬ ]?\p{Nd}/u.test(t.slice(cut.length))) cut = cut.replace(/\p{Nd}[\p{Nd}.,٫٬ ]*$/u, "");
+  return safeText(`${cut.trimEnd()}…`);
+};
+
+/** A snippet and its list together ("The main steps are:" + the steps): the
+ *  intro is cut first so the list always fits, and an intro whose list held
+ *  nothing usable is no answer, so the page keeps its own snippet. */
+function listAnswer(o: Json): string {
+  const items = Array.isArray(o.list) ? (o.list as unknown[]).map((x) => text(x, Number.MAX_SAFE_INTEGER)).filter(Boolean) : [];
+  if (!Array.isArray(o.list)) return text(o.snippet);
+  // The intro is kept whole ("Do not:" must not be lost or cut), then whole
+  // items in the room left, then "…" when some were left out. Nothing whole
+  // fits: no answer, so the page keeps its own snippet.
+  const intro = text(o.snippet, Number.MAX_SAFE_INTEGER);
+  const room = LIMIT - (intro ? intro.length + 1 : 0);
+  const kept: string[] = [];
+  for (const item of items) {
+    if ([...kept, item].join("; ").length > room) break;
+    kept.push(item);
+  }
+  if (kept.length < items.length) while (kept.length && `${kept.join("; ")}; …`.length > room) kept.pop();
+  if (!kept.length) return "";
+  const list = kept.length < items.length ? `${kept.join("; ")}; …` : kept.join("; ");
+  return intro ? `${intro} ${list}` : list;
+}
+
+/** The page without Google's highlight directive (`#:~:text=…`, or
+ *  `#section:~:text=…`): a featured snippet links that way and the organic
+ *  result does not, and the directive can push a url past the fetch limit.
+ *  It only highlights text, so every extra is returned without it and
+ *  matched on it. */
+function pageId(u: string): string {
+  const hash = u.indexOf("#");
+  if (hash === -1) return u;
+  const at = u.indexOf(":~:", hash);
+  if (at === -1) return u;
+  return at === hash + 1 ? u.slice(0, hash) : u.slice(0, at);
+}
+/** Matching key: the page without the directive, as the URL parser writes it
+ *  (`https://a.com` and `https://a.com/` are one page). */
+function pageKey(u: string): string {
+  const clean = pageId(u);
+  try {
+    // The parser writes a literal letter as uppercase escapes; uppercasing the
+    // escapes already there makes %d9%85, %D9%85 and the letter one page,
+    // without decoding (%2520 and %20 stay two pages).
+    return new URL(clean).href.replace(/%[0-9a-f]{2}/gi, (e) => e.toUpperCase());
+  } catch {
+    return clean;
+  }
+}
+const samePage = (a: string, b: string): boolean => pageKey(a) === pageKey(b);
+
+/** What Google already answered on the same SerpApi call, kept instead of
+ *  thrown away (16 Dec 2026, docs/small-models-plan.md S1): the answer box
+ *  and the knowledge panel first, then the pages, then "People also ask". Each is an ordinary result (a page's url, a title, a snippet),
+ *  so `web_search` keeps Anthropic's shape; only ones that name the page
+ *  they come from are kept, and the caller's domain lists filter them like
+ *  any result. A page already listed is not listed twice: the answer box's
+ *  text replaces its snippet, and it keeps that page's title and date when
+ *  the box has none; of two spellings of one page the shorter url is kept. The knowledge panel is kept only when it names its
+ *  source page (`source.link`), never the entity's own website, which is
+ *  not where the description came from. Field names are read defensively,
+ *  since SerpApi's blocks vary by query. */
+export function withGoogleExtras(data: Json, pages: SearchResult[], keep: (url: string) => boolean = () => true): SearchResult[] {
+  const first: SearchResult[] = [];
+  const box = objectOr(data.answer_box);
+  if (box && isWebUrl(box.link)) {
+    const answer = text(box.answer) || listAnswer(box);
+    const page = pages.find((p) => samePage(p.url, box.link as string));
+    // Same page as an organic one: the dedupe below keeps the shorter spelling.
+    if (answer) first.push({ url: pageId(box.link), title: text(box.title, 300) || page?.title || "Google's answer", snippet: answer, page_age: text(box.date, 100) || (page?.page_age ?? null) });
+  }
+  const kg = objectOr(data.knowledge_graph);
+  const kgLink = kg ? objectOr(kg.source)?.link : null;
+  if (kg && isWebUrl(kgLink) && text(kg.description)) {
+    const name = text(kg.title, 300);
+    const kind = text(kg.type, 100);
+    const page = pages.find((p) => samePage(p.url, kgLink));
+    first.push({ url: pageId(kgLink), title: name ? `${name}${kind ? ` (${kind})` : ""}` : (page?.title || "Knowledge panel"), snippet: text(kg.description), page_age: page?.page_age ?? null });
+  }
+  const asked = entries(data.related_questions)
+    .map((q) => ({ q, answer: listAnswer(q) }))
+    .filter(({ q, answer }) => isWebUrl(q.link) && text(q.question) && answer)
+    .map(({ q, answer }) => ({ url: pageId(q.link as string), title: text(q.question, 300), snippet: answer, page_age: typeof q.date === "string" ? q.date : null }));
+  const organic = new Set<SearchResult>(pages);
+  const seen = new Map<string, SearchResult>();
+  const out: SearchResult[] = [];
+  const add = (r: SearchResult): boolean => {
+    if (!keep(pageId(r.url))) return false;
+    const id = pageKey(r.url);
+    // Every result without the highlight directive, organic ones too: it can
+    // push a url past the fetch limit, and fetch needs the exact url listed.
+    const url = pageId(r.url);
+    const had = seen.get(id);
+    if (had) {
+      // The first one's content stays; the shortest spelling of the page wins
+      // (a percent-encoded Persian path can be five times the literal one).
+      // On a tie the organic page's spelling wins: it is the one the caller's
+      // domain lists were most likely written against.
+      if (url.length < had.url.length || (url.length === had.url.length && organic.has(r))) had.url = url;
+      return false;
+    }
+    const kept = { ...r, url };
+    seen.set(id, kept);
+    out.push(kept);
+    return true;
+  };
+  // No cap of our own on the questions (SerpApi sends a handful): a cap here
+  // would count ones the caller's domain lists drop afterwards.
+  for (const r of [...first, ...pages, ...asked]) add(r);
+  return out;
 }
 
 /** How long a web_search gives the account's own engine, all of it (its
