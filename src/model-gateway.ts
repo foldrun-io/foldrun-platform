@@ -1410,7 +1410,7 @@ export async function holdExtractCall(who: CallWho, provider: SupplyProviderName
  */
 export type CodeHold =
   | { ok: true; holdId: string | null; release: () => Promise<void>; split?: { hold2Id: string; holdUsd: number } }
-  | { ok: false; message: string; status?: number };
+  | { ok: false; message: string; status?: number; /** The meter's refusal code (wallet_only_unfunded, allowance_used…), kept for the door's answer (FOL-784). */ code?: string };
 
 /** code_run's hold (FOL-303): the worst case (size × whole timeout) under every
  *  rule a tool call meets. Where the plan has some room but not all of it,

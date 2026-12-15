@@ -29,7 +29,7 @@ const WHO = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
 const unique = (label: string) => Buffer.from(`${label}-${crypto.randomBytes(8).toString("hex")}`);
 
 type Hold = { usd: number; who: unknown; provider: string; settled: number[]; touched: number };
-function fakeHold(refuse?: { message: string; status?: number }) {
+function fakeHold(refuse?: { message: string; status?: number; code?: string }) {
   const holds: Hold[] = [];
   x.setExtractHoldForTests(async (who, provider, usd) => {
     if (refuse) return { ok: false, ...refuse };
@@ -159,7 +159,7 @@ test("refused before any work: no price for a unit the file needs (not for sale)
   assert.deepEqual(calls.map((c) => c.route), ["probe"]);
   assert.equal(holds.length, 0);
   // The meter refuses: its status and words, and the work is never asked for.
-  for (const [refusal, status, code] of [[{ message: "out of credit" }, 402, "payment_required"], [{ message: "the key's day", status: 429 }, 429, "too_many_requests"], [{ message: "billing unread", status: 503 }, 503, "tool_refused"]] as const) {
+  for (const [refusal, status, code] of [[{ message: "out of credit" }, 402, "payment_required"], [{ message: "the key's day", status: 429 }, 429, "too_many_requests"], [{ message: "billing unread", status: 503 }, 503, "tool_refused"], [{ message: "paid from wallet top-ups — top up under Billing", status: 402, code: "wallet_only_unfunded" }, 402, "wallet_only_unfunded"]] as const) {
     holds = fakeHold(refusal);
     calls = fakeParser({ bound: { pages: 1, scanned_pages: 0, seconds: 0 } });
     await assert.rejects(x.extractFile("acme", unique("refused"), { charge: { who: WHO } }), (e: InstanceType<typeof x.ExtractError>) => e.status === status && e.code === code && e.message === `foldrun's tools: ${refusal.message}`);

@@ -398,6 +398,9 @@ export function withToolCache(
 
     // web_browse is never cached: each browse is a new call on a live page.
     ...(runners.browse ? { browse: runners.browse.bind(runners) } : {}),
+    // code_run (FOL-303) is held by its own caps and meter (code-jobs.ts): passed through, never cached or capped
+    // here. It was dropped here, so a /v1/messages code_run always answered unavailable (FOL-784, Codex).
+    ...(runners.code ? { code: runners.code.bind(runners) } : {}),
     // foldrun_extract is not cached by URL: extractFile keeps each account's
     // text by the file's hash, and the same URL may serve a new file.
     ...(runners.extract ? { extract: runners.extract.bind(runners) } : {}),

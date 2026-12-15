@@ -34,7 +34,11 @@ type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: Ab
 
 /** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked: not charged as extract
  *  (FOL-569 charges /v1/extract, storage/extract, the extract server tool and agents' text tool). Whether it should
- *  be is a decision of its own, not made here. */
+ *  be is a decision of its own, not made here.
+ *  FOL-784 (15 Dec 2026: subscriptions pay Claude only, every tool and non-Claude model from top-ups): this stays
+ *  free with billing.plan_claude_only on too. It is not a tool the caller asked for but how the door hands the model
+ *  call its attachments (a block it cannot read goes as it was), so it is bundled with the call it serves, whoever
+ *  pays that; pricing it needs its own console price and the owner's word. */
 const MEDIA_TEXT_FREE = { free: "media: text on a gateway call (FOL-268), not part of FOL-569" } as const;
 
 let extractFn: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, { ...opts, charge: MEDIA_TEXT_FREE });
