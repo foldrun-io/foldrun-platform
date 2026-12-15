@@ -4,10 +4,14 @@
 // foldrun's own extraction, and the model is sent the text, so no image or
 // document tokens are spent on it. Off by default: it changes what the model
 // sees. A block that cannot be read (no extraction on this install, a parser
-// failure, a URL source) is left as it was.
+// failure, a URL source, nobody to charge it) is left as it was.
+// Charged at the extract tool's prices (D13, owner 16 Dec 2026), to the key's
+// tool payer: a failed read is free, a block read before is free (the cache).
 
-import { extractFile, extractConfiguredFor, withExtractSlot, type ExtractResult } from "./extract.ts";
-import { readsViaWorker, readViaWorker } from "./media-reads.ts";
+import { extractFile, extractConfiguredFor, extractPriced, withExtractSlot, ExtractError, type ExtractCharge, type ExtractResult } from "./extract.ts";
+import { readsViaWorker, readViaWorker, MediaReadFailed, type ReadCharge } from "./media-reads.ts";
+import type { CallWho } from "./model-gateway.ts";
+import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 
 type Json = Record<string, unknown>;
 
@@ -28,33 +32,56 @@ export interface MediaToText {
   read: number;
   /** Blocks that could not be read and went as they were. */
   left: number;
+  /** Why blocks went unread because they could not be charged (D13): the refusal's code — `payment_required`,
+   *  `wallet_only_unfunded`, `not_priced`, `tool_refused`, `too_many_requests` — or `no_payer` (priced, and this
+   *  call has nobody to charge). Absent when nothing was refused for its charge. */
+  refused?: string;
 }
 
-type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: AbortSignal; actor?: string }) => Promise<Pick<ExtractResult, "text">>;
+/** Who pays a call's reads (D13): the key's tool payer, as its other tool calls are paid. */
+export type MediaPayer = { who: CallWho; provider: SupplyProviderName };
 
-/** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked: not charged as extract
- *  (FOL-569 charges /v1/extract, storage/extract, the extract server tool and agents' text tool). Whether it should
- *  be is a decision of its own, not made here.
- *  FOL-784 (15 Dec 2026: subscriptions pay Claude only, every tool and non-Claude model from top-ups): this stays
- *  free with billing.plan_claude_only on too. It is not a tool the caller asked for but how the door hands the model
- *  call its attachments (a block it cannot read goes as it was), so it is bundled with the call it serves, whoever
- *  pays that; pricing it needs its own console price and the owner's word. */
-const MEDIA_TEXT_FREE = { free: "media: text on a gateway call (FOL-268), not part of FOL-569" } as const;
+type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: AbortSignal; actor?: string; charge: ExtractCharge }) => Promise<Pick<ExtractResult, "text">>;
 
-let extractFn: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, { ...opts, charge: MEDIA_TEXT_FREE });
+/** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked. Charged at the extract
+ *  tool's prices, from the same console settings (pricing.tool_extract_page / _scanned_page / _media_minute; D13,
+ *  owner 16 Dec 2026; it was free until then): held at the file's bound, settled at what was read, a failure and a
+ *  block read before (the account's cache) free. Paid as the key's other tools are (its tool payer): with
+ *  billing.plan_claude_only on, from top-ups, as every platform tool. A price not set is extract's rule too: not for
+ *  sale, so such a block is not read and goes as it was — never read free. Free only where nothing is billed. */
+const MEDIA_TEXT_UNBILLED = { free: "media: text where extraction is not billed (no billing, or every unit priced 0)" } as const;
+
+const readHere: Extract = (tenant, bytes, opts) => extractFile(tenant, bytes, opts);
+const readByWorker: Extract = (tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS, ...readChargeOf(opts.charge) });
+/** The worker's form of a charge: a paid read waits as queued_paid, for a worker that charges it (media-reads.ts). */
+function readChargeOf(c: ExtractCharge): { charge?: ReadCharge } {
+  return "free" in c ? {} : { charge: { who: c.who, provider: c.provider ?? "anthropic" } };
+}
+let extractFn: Extract = readHere;
 /** Where this process cannot read files (the gateway), the worker reads them (media-reads.ts; owner, 25 Nov 2026). */
 let viaWorkerFn: (() => boolean) | null = null;
-let workerReadFn: Extract = (tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS });
+let workerReadFn: Extract = readByWorker;
 let configuredFn: (tenant: string) => boolean = (tenant) => extractConfiguredFor(tenant);
+let pricedFn: () => boolean = () => extractPriced();
 type Slot = <T>(tenant: string, actor: string, fn: () => Promise<T>) => Promise<T>;
 let slotFn: Slot = (tenant, actor, fn) => withExtractSlot(tenant, actor, fn);
 
-export function setMediaToTextForTests(o: { extract?: Extract; configured?: (tenant: string) => boolean; slot?: Slot; viaWorker?: () => boolean; workerRead?: Extract } | null): void {
-  extractFn = o?.extract ?? ((tenant, bytes, opts) => extractFile(tenant, bytes, { ...opts, charge: MEDIA_TEXT_FREE }));
+export function setMediaToTextForTests(o: { extract?: Extract; configured?: (tenant: string) => boolean; slot?: Slot; viaWorker?: () => boolean; workerRead?: Extract; priced?: () => boolean } | null): void {
+  extractFn = o?.extract ?? readHere;
   viaWorkerFn = o?.viaWorker ?? null;
-  workerReadFn = o?.workerRead ?? ((tenant, bytes, opts) => readViaWorker(tenant, bytes, { name: opts.name, signal: opts.signal, actor: opts.actor, deadlineMs: MEDIA_BLOCK_MS }));
+  workerReadFn = o?.workerRead ?? readByWorker;
   configuredFn = o?.configured ?? ((tenant) => extractConfiguredFor(tenant));
+  // A test that fakes the reading says whether it is priced; unsaid, it is not (the fake is free).
+  pricedFn = o ? (o.priced ?? (() => false)) : () => extractPriced();
   slotFn = o?.slot ?? (o ? (_t, _a, fn) => fn() : (tenant, actor, fn) => withExtractSlot(tenant, actor, fn));
+}
+
+/** A read refused for its charge (the meter's or the price's answer), not for the file: the blocks after it would be
+ *  refused the same, so they are not tried. */
+const CHARGE_REFUSALS = new Set(["payment_required", "wallet_only_unfunded", "not_priced", "tool_refused", "too_many_requests"]);
+function chargeRefusalOf(err: unknown): string | null {
+  const code = err instanceof ExtractError || err instanceof MediaReadFailed ? err.code : null;
+  return code && CHARGE_REFUSALS.has(code) ? code : null;
 }
 
 /** The words that stand for a block: said plainly to be a reading of it, and where it ends. */
@@ -85,8 +112,11 @@ function mediaOf(b: unknown): { kind: "image" | "PDF"; bytes: Buffer; name: stri
  * account comes from its cache, so a conversation's history is not read again each turn. Each failure, and
  * each block past the time or the text total, goes as it was. A block's cache_control stays on its text.
  * Best effort: a count_tokens call and the call after it may differ when a place was free for one only.
+ * Charged (D13): each block read is paid by `payer` at extract's prices (a count_tokens call reads and pays, and the
+ * call after it finds those blocks in the cache, free). Where extraction is priced and `payer` gives nobody, nothing
+ * is read; a read refused for its charge leaves it and the blocks after it as they were (`refused` says why).
  */
-export async function mediaToText(tenant: string, body: Buffer, opts: { signal?: AbortSignal; actor?: string } = {}): Promise<MediaToText> {
+export async function mediaToText(tenant: string, body: Buffer, opts: { signal?: AbortSignal; actor?: string; payer?: () => Promise<MediaPayer | null> } = {}): Promise<MediaToText> {
   let json: Json;
   try {
     json = JSON.parse(body.toString("utf8")) as Json;
@@ -112,6 +142,13 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
   const here = configuredFn(tenant);
   const viaWorker = !here && (viaWorkerFn ? viaWorkerFn() : readsViaWorker());
   if (!here && !viaWorker) return { body, read: 0, left: slots.length };
+  // Who pays (D13), asked only now that there is something to read. Priced and nobody to charge: nothing is read.
+  let charge: ExtractCharge = MEDIA_TEXT_UNBILLED;
+  if (pricedFn()) {
+    const p = opts.payer ? await opts.payer().catch(() => null) : null;
+    if (!p) return { body, read: 0, left: slots.length, refused: "no_payer" };
+    charge = { who: p.who, provider: p.provider };
+  }
   const readOne: Extract = here ? extractFn : workerReadFn;
   // The worker takes the account's extraction slot when it reads, so a block waiting in the queue holds no slot and
   // keeps no parser up (Codex).
@@ -119,6 +156,7 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
   const todo = slots.slice(0, MEDIA_BLOCKS_MAX);
   let read = 0;
   let total = 0;
+  let refused: string | undefined;
   const deadline = Date.now() + MEDIA_CALL_MS;
   try {
     await slot(tenant, opts.actor ?? "gateway", async () => {
@@ -127,7 +165,7 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
         if (opts.signal?.aborted || wait <= 0 || total >= MEDIA_TEXT_TOTAL_BYTES) break;
         const signal = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(wait)]) : AbortSignal.timeout(wait);
         try {
-          const r = await readOne(tenant, s.media.bytes, { name: s.media.name, signal, actor: opts.actor });
+          const r = await readOne(tenant, s.media.bytes, { name: s.media.name, signal, actor: opts.actor, charge });
           const room = Math.min(MEDIA_TEXT_BYTES, MEDIA_TEXT_TOTAL_BYTES - total);
           const whole = Buffer.from(r.text, "utf8");
           const cut = whole.length > room;
@@ -135,17 +173,23 @@ export async function mediaToText(tenant: string, body: Buffer, opts: { signal?:
           total += Math.min(whole.length, room);
           s.list[s.i] = { ...mediaTextBlock(s.media.kind, text, cut), ...(s.media.cache !== undefined ? { cache_control: s.media.cache } : {}) };
           read += 1;
-        } catch {
-          /* this block goes as it was */
+        } catch (err) {
+          // This block goes as it was; one refused for its charge stops the reading (the rest would be refused too).
+          const why = chargeRefusalOf(err);
+          if (why) {
+            refused = why;
+            break;
+          }
         }
       }
     });
   } catch {
     /* no extraction place free: every block goes as it was */
   }
-  if (!read) return { body, read, left: slots.length };
+  const why = refused ? { refused } : {};
+  if (!read) return { body, read, left: slots.length, ...why };
   // Never larger than the door takes: past it, the call goes as it was sent (Codex).
   const out = Buffer.from(JSON.stringify(json));
-  if (out.length > MEDIA_BODY_MAX && out.length > body.length) return { body, read: 0, left: slots.length };
-  return { body: out, read, left: slots.length - read };
+  if (out.length > MEDIA_BODY_MAX && out.length > body.length) return { body, read: 0, left: slots.length, ...why };
+  return { body: out, read, left: slots.length - read, ...why };
 }

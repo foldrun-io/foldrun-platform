@@ -291,7 +291,7 @@ test("the worker's path: a paid read waits as queued_paid and its payer reaches 
   assert.equal(r.text, "read");
   const free = await mr.readViaWorker("acme", Buffer.from("y"), { name: "a.png", deadlineMs: 5000 });
   assert.equal(free.text, "read");
-  assert.deepEqual(seen, [payer, null], "a gateway call's attached files carry no payer");
+  assert.deepEqual(seen, [payer, null], "a read with no payer: one where nothing is billed");
   assert.deepEqual(mr.chargeOf(payer, "acme"), payer);
   assert.equal(mr.chargeOf(payer, "globex"), null, "another account's payer");
   assert.equal(mr.chargeOf({ who: { ...WHO, kind: "anything" }, provider: "anthropic" }, "acme"), null);
@@ -306,4 +306,71 @@ test("the worker's path: a paid read waits as queued_paid and its payer reaches 
   assert.deepEqual(holds[0]!.who, WHO);
   assert.deepEqual(holds[0]!.settled, [0.001]);
   mr.resetMediaReadsForTests();
+});
+
+test("D13 (owner, 16 Dec 2026): media: text on a gateway call is charged as extract — held at the bound, settled at what was read, a block read before free, a failed read free, a price unset not for sale (the block goes as it was)", async () => {
+  const media = await import("../src/gateway-media.ts");
+  const block = (bytes: Buffer) => ({ type: "document", source: { type: "base64", media_type: "application/pdf", data: bytes.toString("base64") } });
+  const call = (bytes: Buffer) => Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [block(bytes)] }] }));
+  const payer = async () => ({ who: WHO, provider: "anthropic" as const });
+  try {
+    // The real reading (extractFile), priced as the console prices it.
+    media.setMediaToTextForTests({ priced: () => x.extractPriced() });
+    x.setExtractPricesForTests(() => LOCKED);
+    const holds = fakeHold();
+    fakeParser({ bound: { pages: 12, scanned_pages: 12, seconds: 0 }, extract: () => pdfAnswer({ pages: 12, scanned_pages: 2, seconds: 0 }) });
+    const bytes = unique("attached");
+    const r = await media.mediaToText("acme", call(bytes), { payer });
+    assert.deepEqual([r.read, r.left], [1, 0]);
+    assert.equal(holds.length, 1);
+    assert.deepEqual(holds[0]!.who, WHO, "on the key's payer");
+    assert.equal(holds[0]!.usd, 0.036, "held at the bound: 12 pages that may all need OCR");
+    assert.deepEqual(holds[0]!.settled, [0.016], "settled at what was read: 10 × $0.001 + 2 × $0.003");
+    // The same block on the next turn: from the cache, no hold.
+    assert.equal((await media.mediaToText("acme", call(bytes), { payer })).read, 1);
+    assert.equal(holds.length, 1, "a block read before is free");
+    // A read that fails: released at nothing, the block goes as it was.
+    fakeParser({ bound: { pages: 1, scanned_pages: 0, seconds: 0 }, extract: () => ({ status: 500, body: { error: "boom" } }) });
+    const failed = await media.mediaToText("acme", call(unique("broken")), { payer });
+    assert.deepEqual([failed.read, failed.left, failed.refused], [0, 1, undefined]);
+    assert.deepEqual(holds[1]!.settled, [0], "a failed read is free");
+    // A price the operator has not set: not for sale, as extract — never read free.
+    x.setExtractPricesForTests(() => ({ pageUsd: null, scannedPageUsd: null, mediaMinuteUsd: null }));
+    const before = holds.length;
+    const unpriced = await media.mediaToText("acme", call(unique("unpriced")), { payer });
+    assert.deepEqual([unpriced.read, unpriced.left, unpriced.refused], [0, 1, "not_priced"]);
+    assert.equal(holds.length, before, "nothing held");
+    // The wallet's refusal: the block goes as it was, and says so.
+    x.setExtractPricesForTests(() => LOCKED);
+    fakeHold({ message: "top up", status: 402, code: "wallet_only_unfunded" });
+    fakeParser({ bound: { pages: 1, scanned_pages: 0, seconds: 0 }, extract: () => pdfAnswer({ pages: 1, scanned_pages: 0, seconds: 0 }) });
+    const broke = await media.mediaToText("acme", call(unique("broke")), { payer });
+    assert.deepEqual([broke.read, broke.left, broke.refused], [0, 1, "wallet_only_unfunded"]);
+    // No billing: read free, nothing held.
+    x.setExtractPricesForTests(() => null);
+    const free = fakeHold();
+    assert.equal((await media.mediaToText("acme", call(unique("free")), { payer })).read, 1);
+    assert.equal(free.length, 0);
+  } finally {
+    media.setMediaToTextForTests(null);
+  }
+});
+
+test("D13: on the worker's path a gateway call's attached file waits as a paid read and the worker charges its payer; unbilled, it carries none", async () => {
+  const media = await import("../src/gateway-media.ts");
+  const call = (bytes: Buffer) => Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: bytes.toString("base64") } }] }] }));
+  const payer = { who: WHO, provider: "anthropic" as const };
+  mr.resetMediaReadsForTests();
+  const seen: unknown[] = [];
+  mr.startMediaReads(async (_t, _b, o) => (seen.push(o.charge), { text: "read", kind: "image", format: "png", pages: 1 }));
+  try {
+    media.setMediaToTextForTests({ configured: () => false, viaWorker: () => true, priced: () => true });
+    assert.equal((await media.mediaToText("acme", call(unique("w1")), { payer: async () => payer })).read, 1);
+    media.setMediaToTextForTests({ configured: () => false, viaWorker: () => true, priced: () => false });
+    assert.equal((await media.mediaToText("acme", call(unique("w2")), { payer: async () => payer })).read, 1);
+    assert.deepEqual(seen, [payer, null], "paid with the key's payer; unbilled, read free");
+  } finally {
+    media.setMediaToTextForTests(null);
+    mr.resetMediaReadsForTests();
+  }
 });

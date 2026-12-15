@@ -2034,11 +2034,13 @@ export interface ModelCallOptions {
   /** The request body, already read (the server-tool loop reads it once and
    *  sends each round's own body). Absent: read from `req`. */
   body?: Buffer;
-  /** A call the door makes itself to a second model, for foldrun_debate
-   *  (FOL-416): always admitted and metered at the price list, on a platform
-   *  API key — never a Claude login, the pool's or the operator's (Anthropic
-   *  does not allow a subscription's credential to carry other people's
-   *  requests; https://code.claude.com/docs/en/legal-and-compliance). */
+  /** A call the door makes itself to a second model, for foldrun_debate and
+   *  foldrun_review (FOL-416, FOL-417): admitted and metered at the price
+   *  list. A Claude second model goes on the login pool (owner, 2 Dec 2026:
+   *  no foldrun API key): metered on a login, the wallet paying it in full —
+   *  until plan credit pays Claude only (billing.plan_claude_only): then it
+   *  is a Claude call like any other, on the plan's share first (D12, owner
+   *  16 Dec 2026; secondOnPlan in serveModelCallOnce). */
   secondModel?: boolean;
   /** A test run's call made by the door itself (a second model): held to
    *  read-safe hosts, so never sent on a subscription login (FOL-549). */
@@ -2359,7 +2361,8 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
  * (FOL-416, FOL-417): through serveModelCallOnce like any round — admitted,
  * held and metered at the model's list price for `payer` — with nothing of
  * the caller's request but `q` (no headers, no betas, no conversation), no
- * tools, and never on a Claude login (`secondModel`). The model is `q.model`
+ * tools, and on a Claude login only as the account's Claude calls go
+ * (`secondModel`). The model is `q.model`
  * or the console's pair for `firstProvider`; it is never `firstProvider`
  * itself, and nothing falls back. Answers its text, or a typed refusal.
  *
@@ -2367,7 +2370,9 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
  * every provider but Anthropic is wallet-only (wallet-only.ts walletOnlyProviders), so a second model of another
  * provider is held on top-ups alone — never plan credit, never free — and refused wallet_only_unfunded (said as
  * that, with the door's sentence) when there is not enough topped up. A Claude second model (an OpenAI first model's
- * pair) keeps today's rule: on a login it is metered as pay as you go (planCover false below), not on the plan.
+ * pair) is a Claude call (D12, owner 16 Dec 2026): with the switch on, the plan's credit pays it as it pays any other
+ * Claude call, then the top-ups past the plan (serveModelCallOnce secondOnPlan); with it off, on a login it is
+ * metered as pay as you go (planCover false), not on the plan, as before.
  */
 export async function callSecondModel(
   c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean },
@@ -2671,10 +2676,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const stop = () => gone.abort();
     res.once("close", stop);
     if (isGone()) gone.abort();
-    const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}` }).finally(() => res.off("close", stop));
+    // Charged at extract's prices (D13, owner 16 Dec 2026), to whoever pays the key's tool calls (the payer the
+    // door was handed, as a round's tools are paid; else the key's own, as /v1/browse and /v1/docs are paid).
+    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: "anthropic" as const });
+    const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer }).finally(() => res.off("close", stop));
     if (isGone()) return;
     mediaBody = m.body;
-    if (m.read || m.left) res.setHeader("foldrun-media-to-text", `read=${m.read}; left=${m.left}`);
+    if (m.read || m.left) res.setHeader("foldrun-media-to-text", `read=${m.read}; left=${m.left}${m.refused ? `; refused=${m.refused}` : ""}`);
   }
   const mapped = mapModel(mediaBody, who.grant.models);
   const route = routeOf(method, pathname, mapped, opts.fromLease?.provider);
@@ -2683,6 +2691,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // A round's tools are paid as the round is (FOL-313): the login's own
   // until something below meters it otherwise.
   if (res instanceof CaptureResponse) res.meterWho = { who: who.grant.credential === "login" ? loginTools(meterAs) : meterPaid, provider };
+  // D12 (owner, 16 Dec 2026): once plan credit pays Claude only (billing.plan_claude_only), a Claude second model
+  // (debate or review) is a Claude call like any other: the plan's share pays it first, as the account's own Claude
+  // calls are paid, and past the plan the top-ups (by the pay-as-you-go switch, as any Claude call past its plan).
+  // With the switch off it keeps the rule it had: metered on a login, the wallet paying it in full.
+  const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true;
   const sp = SUPPLY_PROVIDERS[provider];
   if (opts.fromLease) {
     if (provider !== opts.fromLease.provider) return fail(res, 403, `this step's calls are on ${opts.fromLease.provider} — ${provider} is not granted to it`, { "x-should-retry": "false" });
@@ -2718,7 +2731,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // route says "refused" there too, as no key is usable (Codex).
     if ((ar.kind === "supply" || ar.kind === "refused") && !supplyKeyOf(provider) && (await subscribedNowFn(who.tenant).catch(() => false))) ar = accountRouteFn(who.tenant, want);
     if (ar.kind === "operator") operator = operatorOrPool();
-    else if (ar.kind === "login" && !opts.secondModel && !who.requireCustomer && !customer) {
+    else if (ar.kind === "login" && (!opts.secondModel || secondOnPlan) && !who.requireCustomer && !customer) {
       // The account's Claude subscription, as its cloud steps run on it (the
       // egress proxy's door, SupplyGrant.via "login"): a login from the pool,
       // never the install's own; past the plan's share the platform's key on
@@ -2757,8 +2770,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
   // A second model's call goes on an API key or not at all: the operator's
-  // own Claude login is a subscription too.
-  if (opts.secondModel && operator?.kind === "login") operator = null;
+  // own Claude login is a subscription too — but not once it is a Claude call
+  // like any other (D12, secondOnPlan): then it goes where the account's
+  // Claude calls go.
+  if (opts.secondModel && !secondOnPlan && operator?.kind === "login") operator = null;
   // The operator's credential, when it is a Claude login, is the pool's to
   // pick (FOL-638, 1 Dec 2026): it was the login file alone (`main`), so when
   // that login's week was used up every koder call and every run was refused
