@@ -740,3 +740,54 @@ test("renaming a workspace moves its links, and revokes a stale one left under t
     assert.equal(await resolveShare(stale.token), null, "a link of the gone workspace does not serve this one");
   });
 });
+
+test("a file a run saved holding one of its secrets cannot be shared, and a link made before the mark serves nothing (FOL-808)", async () => {
+  await inTempData(async (_root, ws) => {
+    const { putFile, harvestFiles } = await import("../../foldrun-core/src/storage.ts");
+    await putFile("acct", "desk", "out/debug.txt", Buffer.from("clean at first"), "run:r1");
+    const before = await createShare("acct", "desk", "storage/out/debug.txt", { ttlDays: 7, createdBy: "ana@example.com" });
+    assert.ok(await resolveShare(before.token));
+    // The next run writes its secret into the file; its save marks it.
+    fs.mkdirSync(path.join(ws, "storage", "out"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "storage", "out", "debug.txt"), "token=abc");
+    await harvestFiles("acct", "desk", "run:r2", { check: async () => "it holds the secret CRM_TOKEN" });
+    assert.equal(await resolveShare(before.token), null, "the earlier link serves nothing now");
+    await assert.rejects(createShare("acct", "desk", "storage/out/debug.txt"), (e: Error & { status?: number }) => e.status === 409 && /cannot be shared: it holds the secret CRM_TOKEN/.test(e.message));
+    // A person fixes it by hand: the mark goes and the same link serves again.
+    // The workspace folder still holds the run's copy with the secret: the
+    // link serves the store's version, the one whose mark was checked.
+    await putFile("acct", "desk", "out/debug.txt", Buffer.from("fixed"), "user:ana@example.com");
+    assert.equal(fs.readFileSync(path.join(ws, "storage", "out", "debug.txt"), "utf8"), "token=abc");
+    const hit = await resolveShare(before.token);
+    assert.equal((await hit!.read())!.toString(), "fixed");
+    const opened = await hit!.open();
+    assert.equal(Buffer.from(await new Response(opened!.body).arrayBuffer()).toString(), "fixed");
+  });
+});
+
+test("a link to a path that is a link to a marked storage file serves nothing (FOL-808)", { skip: process.platform === "win32" }, async () => {
+  await inTempData(async (_root, ws) => {
+    const { harvestFiles } = await import("../../foldrun-core/src/storage.ts");
+    fs.writeFileSync(path.join(ws, "storage", "debug.txt"), "token=abc");
+    await harvestFiles("acct", "desk", "run:r1", { check: async () => "it holds the secret CRM_TOKEN" });
+    fs.mkdirSync(path.join(ws, "outputs"), { recursive: true });
+    fs.symlinkSync(path.join(ws, "storage", "debug.txt"), path.join(ws, "outputs", "alias.txt"));
+    await assert.rejects(createShare("acct", "desk", "outputs/alias.txt"), /cannot be shared: it holds the secret CRM_TOKEN/);
+  });
+});
+
+test("an alias to a stored file serves the store's checked version, and foldrun's own held copies cannot be shared (FOL-808)", { skip: process.platform === "win32" }, async () => {
+  await inTempData(async (_root, ws) => {
+    const { putFile, resolveRunInputs, holdRunInputs } = await import("../../foldrun-core/src/storage.ts");
+    await putFile("acct", "desk", "notes.txt", Buffer.from("the store's version"), "user:ana@example.com");
+    // The workspace mirror holds older bytes; the alias must not serve them.
+    fs.writeFileSync(path.join(ws, "storage", "notes.txt"), "an older mirror copy");
+    fs.mkdirSync(path.join(ws, "outputs"), { recursive: true });
+    fs.symlinkSync(path.join(ws, "storage", "notes.txt"), path.join(ws, "outputs", "notes-link.txt"));
+    const made = await createShare("acct", "desk", "outputs/notes-link.txt");
+    const hit = await resolveShare(made.token);
+    assert.equal((await hit!.read())!.toString(), "the store's version");
+    await holdRunInputs("acct", "desk", "run-h2", resolveRunInputs("acct", "desk", ["notes.txt"]));
+    await assert.rejects(createShare("acct", "desk", "storage/.foldrun/run-inputs/run-h2/notes.txt"), /cannot be shared|file not found|not a shareable/);
+  });
+});

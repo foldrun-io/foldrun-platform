@@ -39,7 +39,9 @@ export const ASSIGNABLE: readonly Role[] = ["viewer", "editor", "admin"];
  * Everything the platform gates, and the least role that may do it.
  *
  *   viewer   sees everything: the dashboard, runs and their output, files,
- *            history. Changes nothing, starts nothing, spends nothing.
+ *            history — but a file a run saved holding one of its secrets
+ *            (FOL-808), which opens for editors and above. Changes nothing,
+ *            starts nothing, spends nothing.
  *   editor   the working role: edits files, uploads, deploys, runs flows,
  *            approves and stops runs, tests tools, promotes runs to evals.
  *   admin    runs the account: workspaces come and go, secrets and
