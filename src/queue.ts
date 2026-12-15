@@ -243,8 +243,12 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // re-run; a run already admitted coming back to the queue (a resume, a
   // hand-back) never does.
   await assertWaitingRoom(tenant, databaseEnabled() ? () => jobCountDb(tenant) : undefined);
+  // The prices it starts under (30 Oct 2026), taken before its hold, so the
+  // payer rule stamped on it (FOL-784) is the one the hold was judged by,
+  // not one a settings change made while a run.before hook ran (Codex review).
+  const snapshot = billing().priceSnapshot?.() ?? null;
   // FOL-595: the member it is admitted for, on the hold (recorded only).
-  const hold = await reserveAdmission(tenant, workspace, flow, payer);
+  const hold = await reserveAdmission(tenant, workspace, flow, payer, billing().claudeOnlyAt?.(snapshot));
   // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
   // recovery and dispatch ask about it before it starts. Taken at once, so
   // nothing left behind if what follows throws.
@@ -274,11 +278,10 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
     await abortReservation(tenant, hold, null, workspace).catch(() => {});
     throw err;
   }
-  // The prices it starts under (30 Oct 2026): stamped and written before it
-  // is bound or queued, so its settlement and its `budget:` read the figures
-  // in force at admission — an operator's price change reaches the next
-  // run, never one already going.
-  const snapshot = billing().priceSnapshot?.() ?? null;
+  // The prices taken above: stamped and written before it is bound or
+  // queued, so its settlement and its `budget:` read the figures in force at
+  // admission — an operator's price change reaches the next run, never one
+  // already going.
   try {
     if (snapshot) run.pricing = snapshot;
     if (onPot) run.reservationId = hold!;
@@ -906,11 +909,14 @@ export async function enqueueSharedRun(
   // The account's and project's admission: a refusal here is for now (a full waiting room, runs paused, an empty
   // wallet, a suspension), never the turn's fault. It says so (SharedStartDeferred): the turn waits, never fails.
   let hold: string | null;
+  // The prices, and the payer rule its hold is judged by (FOL-784), taken
+  // before the hold, as admitNow does.
+  const pricing = billing().priceSnapshot?.() ?? null;
   try {
     await assertAccountActive(tenant);
     await assertNotPaused(tenant, workspace);
     await assertWaitingRoom(tenant, () => jobCountDb(tenant));
-    hold = await reserveAdmission(tenant, workspace, flowName, opts.payer);
+    hold = await reserveAdmission(tenant, workspace, flowName, opts.payer, billing().claudeOnlyAt?.(pricing));
   } catch (err) {
     throw new SharedStartDeferred(err);
   }
@@ -919,7 +925,6 @@ export async function enqueueSharedRun(
     const run = buildFlowRun(tenant, workspace, [step], flowName, "queued", ["shared-agent"], startedBy, {}, undefined, opts.snapshot, opts.conversation, undefined, undefined, undefined, opts.id, undefined, opts.payer);
     // A pot admission is named on the record it is written with (FOL-713 B3b-4).
     if (admittedOnPot(hold)) run.reservationId = hold!;
-    const pricing = billing().priceSnapshot?.() ?? null;
     if (pricing) run.pricing = pricing;
     const job: QueueJob = { tenant, workspace, runId: run.id, tags: ["shared-agent"] };
     const lined = { ...job, ...(await laneOf(job, flowName)) };
@@ -2668,7 +2673,7 @@ export function startWorker() {
               return;
             }
             if (gone) return;
-            const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined);
+            const no = await dispatchRefusal(tenant, run.reservationId ? run.id : undefined, run.pricing ?? null);
             if (no === "retry") {
               await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
               return;

@@ -85,6 +85,10 @@ export interface SocketSession {
   /** The console's price per hour when this slice began, so a price change
    *  is never applied to time already held (absent: the price now). */
   perHour?: number;
+  /** The payer rule this slice began under (FOL-784): true, plan credit
+   *  paid Claude only (billing.plan_claude_only on) and the slice is the
+   *  top-ups'; false, the older rule. Absent: the rule now. */
+  claudeOnly?: boolean;
 }
 
 /** The two pots of an account's balance, USD (credits.ts). */
@@ -310,6 +314,10 @@ export interface FundsHold {
    *  (the assistant, a draft: Claude tokens) it does not. A run's object
    *  hold is compute whatever this says. */
   compute?: boolean;
+  /** The payer rule the work is judged by (FOL-784): a run's from the price
+   *  snapshot taken at its admission, a funded interval's always true.
+   *  Absent: the rule now. */
+  claudeOnly?: boolean;
 }
 
 /** Whether an account may start new paid work (23 Nov 2026,
@@ -620,11 +628,27 @@ export interface Billing {
    *  the top-ups less what is already held on them, and the account's
    *  pay-as-you-go monthly limit if it set one. Null: it fits. Asked under
    *  the account's plan lock (model-gateway.ts admitCall). */
-  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run"): Promise<{ status: number; code: string; message: string } | null>;
+  walletOnlyRoom?(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<{ status: number; code: string; message: string } | null>;
+  /** Whether the account may store `addBytes` more now (FOL-784): once plan
+   *  credit pays Claude only, storage past the plan is the top-ups', and a
+   *  new upload waits while they cannot pay another day of what is stored
+   *  (nothing stored is ever removed for money). Null: it may. Absent: no
+   *  such rule. */
+  storageRoom?(tenant: string, addBytes?: number): Promise<{ status: number; code: string; message: string } | null>;
   /** Plan credit pays Claude only (owner, 8 and 10 Dec 2026; FOL-753 M3):
    *  foldrun's tools, code_run and compute are paid from top-ups alone, with
    *  no pay-as-you-go switch. Absent or false: the older rule. */
   planClaudeOnly?(): boolean;
+  /** The payer rule a piece of work was admitted under (FOL-784), read off
+   *  its price snapshot (a run's `pricing`, a pod's stamp): true, plan credit
+   *  pays Claude only for it; false, the older rule. A snapshot from a
+   *  release before the rule was stamped reads false (the switch was off
+   *  then); no snapshot, the rule now. Absent or undefined: no such rule. */
+  claudeOnlyAt?(pricing: PriceSnapshot | null | undefined): boolean | undefined;
+  /** What an account pod's session of this size and length would be charged
+   *  (FOL-784), at its own price snapshot: the amount an interval of it is
+   *  held at from top-ups before it is opened or kept. Null: not priced. */
+  podSessionUsd?(tenant: string, session: PodSession): Promise<number | null>;
   /** One wallet pays tokens and compute (FOL-384, owner 27 Nov 2026): when
    *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
    *  plan's credit pays its tokens too. Absent or false: no stamp. */
@@ -794,7 +818,9 @@ export interface Billing {
    *  default — the install's FOLDRUN_STEP_MAX_* and the largest node
    *  (FOLDRUN_NODE_MAX_MEMORY_GIB) are the only limits. */
   stepMaxDefault?(): Pick<OperatorPlan, "stepVcpu" | "stepMemGiB" | "stepDiskGiB"> | null;
-  waive(tenant: string): Promise<OperatorWaive | null>;
+  /** `pricing`: the work's price snapshot (a run's admission), so a plan's
+   *  cover is decided by the payer rule it was admitted under (FOL-784). */
+  waive(tenant: string, pricing?: PriceSnapshot | null): Promise<OperatorWaive | null>;
   planStanding(tenant: string): Promise<PlanStanding | null>;
   /** Whether the account may start new paid work now (entitlement.ts). A
    *  build without it is a self-hosted one: exempt. `fresh` skips any kept

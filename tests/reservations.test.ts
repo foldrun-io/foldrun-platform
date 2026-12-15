@@ -67,3 +67,17 @@ test("with no billing and no budget the gate holds nothing and costs nothing", a
     assert.ok(!fs.existsSync(path.join(process.env.FOLDRUN_DATA!, "acme/reservations.json")));
   });
 });
+
+test("FOL-784: with plan-credit-pays-Claude-only off (and in the public build) a covered run's estimate is as before", async () => {
+  await withWorkspace("", async () => {
+    const { append } = await import("../src/ledger.ts");
+    const line = (runId: string, usd: number, coveredUsd: number) => ({
+      t: new Date().toISOString(), kind: "run" as const, usd: -usd, cost: 0, workspace: "desk", runId, key: `run:${runId}`, flow: "nightly",
+      meter: { steps: 1, computeSecs: 60 }, split: { modelUsd: 0, computeUsd: usd, networkUsd: 0, ...(coveredUsd ? { coveredUsd } : {}) },
+    });
+    // Covered whole: written at nothing, what it would have cost on the line.
+    await append("acme", line("run-a", 0, 1.5));
+    await append("acme", line("run-b", 0.5, 0.5));
+    assert.equal(await expectedRunUsd("acme", "desk", "nightly"), 0.5, "the charged run only: the covered part is not the wallet's (the hosted test proves it counts once the rule is on)");
+  });
+});

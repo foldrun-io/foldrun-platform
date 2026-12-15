@@ -61,10 +61,10 @@ export function runStateById(): (runId: string) => "live" | "over" | "unknown" {
 
 const isLive = (r: { status: string; stopRequested?: boolean }) =>
   (r.status === "running" || r.status === "queued" || r.status === "awaiting-approval") && !r.stopRequested;
-import { reapIdleSearchPods } from "./search-k8s.ts";
+import { reapIdleSearchPods, fundSearchPods } from "./search-k8s.ts";
 import { busyAccountSegments, segmentIndex } from "./account-pod.ts";
 import { withHousekeeping } from "./housekeeping.ts";
-import { reapIdleBrowserPods } from "./browser-k8s.ts";
+import { reapIdleBrowserPods, fundBrowserPods } from "./browser-k8s.ts";
 import { sweepBrowseJobPods, sweepOrphanBrowsePods } from "./browse-service.ts";
 import { liveBrowseJobIds, sweepBrowseJobs } from "./browse-jobs.ts";
 import { sweepMediaReads } from "./media-reads.ts";
@@ -1567,6 +1567,14 @@ export async function housekeepingPass(now: number): Promise<void> {
   await reapIdleBrowserPods(tenantOfSeg, busy)
     .then((n) => n && opsLog("info", "scheduler.browser_pods_reaped", { count: n }))
     .catch((err) => opsError("scheduler.browser_pod_reap_failed", err));
+  // Pods whose time is the top-ups' (plan credit pays Claude only, FOL-784):
+  // held again for their next interval, or stopped and charged when the
+  // top-ups can no longer fund it.
+  for (const [kind, fund] of [["search", fundSearchPods], ["browser", fundBrowserPods]] as const) {
+    await fund(tenantOfSeg)
+      .then((n) => n && opsLog("info", "scheduler.unfunded_pods_stopped", { kind, count: n }))
+      .catch((err) => opsError("scheduler.pod_funding_failed", err, { kind }));
+  }
   // A step's browse pod (FOL-128 phase 2) whose run pod is gone: its worker
   // died before its finally. Deleted and billed.
   await sweepOrphanBrowsePods(tenantOfSeg)

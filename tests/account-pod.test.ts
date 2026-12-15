@@ -183,3 +183,56 @@ case "$1" in exec) printf 'eth0: 1048576 0 0 0 0 0 0 0 1048576 0\\n' ;; esac
     fsMod.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("FOL-784: a pod made under plan-credit-pays-Claude-only is held from top-ups each pass, and stopped and charged once they cannot fund it; one made under the older rule is left alone", { skip: needsBilling }, async () => {
+  const fsMod = await import("node:fs");
+  const osMod = await import("node:os");
+  const pathMod = await import("node:path");
+  const { fundAccountPods } = await import("../src/account-pod.ts");
+  const { SEARCH } = await import("../src/search-k8s.ts");
+  const { readLedger } = await import("../src/ledger.ts");
+  const { billing } = await import("../src/billing.ts");
+  const root = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "foldrun-fund-"));
+  const log = pathMod.join(root, "calls.log");
+  const fake = pathMod.join(root, "kubectl");
+  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_SEARCH_PER_ACCOUNT", "FOLDRUN_DATA", "FOLDRUN_BILLING", "FOLDRUN_BILLING_PLAN_CLAUDE_ONLY", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_REDIS_URL", "FOLDRUN_DATABASE_URL"];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  Object.assign(process.env, { FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_SEARCH_PER_ACCOUNT: "1", FOLDRUN_DATA: root, FOLDRUN_BILLING: "1", FOLDRUN_BILLING_PLAN_CLAUDE_ONLY: "1", FOLDRUN_COMPUTE_USD_PER_CORE_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_GIB_SEC: "0.001" });
+  delete process.env.FOLDRUN_REDIS_URL;
+  delete process.env.FOLDRUN_DATABASE_URL;
+  try {
+    fsMod.mkdirSync(pathMod.join(root, "acme/workspaces"), { recursive: true });
+    const now = billing().priceSnapshot!()!;
+    assert.equal(billing().claudeOnlyAt?.(now), true);
+    const older = { ...now, values: { ...now.values, planClaudeOnly: 0 } };
+    const made = new Date(Date.now() - 600_000).toISOString();
+    fsMod.writeFileSync(fake, `#!/bin/sh
+echo "$@" >> "${log}"
+case "$1 $6" in
+  "get app=foldrun-search") printf 'foldrun-search-acme\\tacme\\t${made}\\t${made}\\t%s\\t\\nfoldrun-search-acme-1\\tacme\\t${made}\\t${made}\\t%s\\t\\n' '${JSON.stringify(now)}' '${JSON.stringify(older)}' ;;
+esac
+case "$1" in exec) printf 'eth0: 0 0 0 0 0 0 0 0 0 0\\n' ;; esac
+`, { mode: 0o755 });
+    process.env.FOLDRUN_KUBECTL = fake;
+    // Nothing topped up: the new-rule pod cannot be funded, so it is stopped and charged; the older one stays.
+    assert.equal(await fundAccountPods(SEARCH, (s) => s), 1);
+    const calls = fsMod.readFileSync(log, "utf8").split("\n").filter(Boolean);
+    assert.ok(calls.some((c) => c.startsWith("delete pod foldrun-search-acme ")), "the unfunded pod is stopped");
+    assert.ok(!calls.some((c) => c.startsWith("delete pod foldrun-search-acme-1 ")), "the older rule's pod is left to it");
+    const lines = (await readLedger("acme")).filter((e) => e.reason === "pod");
+    assert.equal(lines.length, 1, "charged for what it held");
+    assert.equal(lines[0]!.bucket, "bought", "from the top-ups");
+    // Topped up: held for its time so far and one idle window ahead, nothing stopped.
+    const { recordTopUp } = await import("../src/credits.ts");
+    await recordTopUp("acme", 50, "manual top-up", "manual");
+    fsMod.writeFileSync(log, "");
+    assert.equal(await fundAccountPods(SEARCH, (s) => s), 0);
+    const { listReservations } = await import("../src/reservations.ts");
+    const holds = await listReservations("acme");
+    assert.equal(holds.length, 1, "one interval held, for the new-rule pod only");
+    assert.ok(holds[0]!.usd > 0);
+  } finally {
+    for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v as string);
+    fsMod.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -54,6 +54,7 @@ import crypto from "node:crypto";
 import { safeTenantSegment } from "../../foldrun-core/src/runtime.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
+import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { sizeOf, type PodSize, type ServicePodKind } from "./pod-sizes.ts";
 
@@ -454,7 +455,7 @@ export async function ensureAccountPod(
   try {
     const running = inflight.get(key);
     if (running) return await running;
-    const p = ensurePool(k, seg, key, log).finally(() => inflight.delete(key));
+    const p = ensurePool(k, seg, key, log, tenant).finally(() => inflight.delete(key));
     inflight.set(key, p);
     return await p;
   } finally {
@@ -509,7 +510,7 @@ export function stepsDemanding(live: Set<string> | null, askers: string[]): numb
 /** Pools whose policies this process has applied (growPool). */
 const reconciled = new Set<string>();
 
-async function growPool(k: AccountPodKind, seg: string, want: number, log: (line: string) => void): Promise<string | null> {
+async function growPool(k: AccountPodKind, seg: string, want: number, log: (line: string) => void, tenant?: string): Promise<string | null> {
   const ns = namespace();
   const have = await poolState(k, seg);
   const names = poolNames(k, seg, want);
@@ -533,14 +534,57 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
     return k.url(seg);
   }
   const t0 = Date.now();
-  const objects = [
-    ...(k.extraObjects?.() ?? []),
-    ...missing.map((n) => stampPricing(k.podManifest(seg, new Date(), n), billing().priceSnapshot?.() ?? null)),
-    serviceManifest(k, seg),
-    ...policyManifests(k, seg),
-  ];
+  // Once plan credit pays Claude only (FOL-784), a pod's time is the
+  // top-ups': each new pod's first interval is held from them before it is
+  // made, and with no room for it none is (the step goes on without the
+  // service, as when the cluster gives none).
+  const snapshot = billing().priceSnapshot?.() ?? null;
+  const funded = !!tenant && billing().claudeOnlyAt?.(snapshot) === true;
+  // Holds for pods that were never made go (Codex review); one the cluster
+  // made after all (an apply that failed part way) keeps its hold. Only
+  // holds this call took: a "missing" pod may be one a failed listing did
+  // not show, whose own hold is not ours to replace or let go (Codex r3).
+  const took = new Set<string>();
+  const unhold = async (exists: Set<string> = new Set()) => {
+    if (funded) for (const m of took) if (!exists.has(m)) await releasePodHold(k, tenant!, m);
+  };
+  if (funded) {
+    try {
+      for (const n of missing) {
+        const no = await fundPod(k, tenant!, n, 0, snapshot, undefined, true, took);
+        if (no) {
+          await unhold();
+          log(`${k.kind}: not started — ${no}`);
+          // More room the top-ups cannot pay for: the pool serves as it is
+          // when its first pod is up (Codex r4); none at all, nothing.
+          return missing.includes(names[0]) ? null : k.url(seg);
+        }
+      }
+    } catch (err) {
+      await unhold();
+      throw err;
+    }
+  }
+  let objects: unknown[];
+  try {
+    objects = [
+      ...(k.extraObjects?.() ?? []),
+      ...missing.map((n) => stampPricing(k.podManifest(seg, new Date(), n), snapshot)),
+      serviceManifest(k, seg),
+      ...policyManifests(k, seg),
+    ];
+  } catch (err) {
+    await unhold();
+    throw err;
+  }
   const applied = await kc(["apply", "-f", "-"], objects.map((o) => JSON.stringify(o)).join("\n---\n"));
   if (applied.status !== 0) {
+    if (funded) {
+      const there = await kc(["get", "pods", "-n", ns, ...missing, "-o", "name", "--ignore-not-found"]);
+      // Unknown which were made: every hold stays, the next funding pass
+      // and the sweep settle it.
+      if (there.status === 0) await unhold(new Set(there.out.split("\n").map((l) => l.trim().replace(/^pod\//, "")).filter(Boolean)));
+    }
     log(`${k.kind}: could not create ${missing.join(", ")}: ${(applied.err || applied.out).trim().split("\n").pop()}`);
     return null;
   }
@@ -557,10 +601,10 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
   return k.url(seg);
 }
 
-async function ensurePool(k: AccountPodKind, seg: string, key: string, log: (line: string) => void): Promise<string | null> {
+async function ensurePool(k: AccountPodKind, seg: string, key: string, log: (line: string) => void, tenant?: string): Promise<string | null> {
   const stamp = new Date().toISOString();
   let want = await poolWanted(k, seg, key);
-  const url = await growPool(k, seg, want, log);
+  const url = await growPool(k, seg, want, log, tenant);
   if (!url) return null;
   // Steps that arrived while the pool grew are demand too — checked again
   // until it stops growing (bounded: the pool's cap ends it anyway).
@@ -568,7 +612,7 @@ async function ensurePool(k: AccountPodKind, seg: string, key: string, log: (lin
     const again = await poolWanted(k, seg, key);
     if (again <= want) break;
     want = again;
-    await growPool(k, seg, want, log);
+    await growPool(k, seg, want, log, tenant);
   }
   // Only the pods this demand wants are stamped: a pod beyond it keeps its
   // old stamp and idles out on its own, which is how the pool shrinks
@@ -586,19 +630,21 @@ export interface AccountPodInfo {
   pricing?: PriceSnapshot | null;
   /** The size it was made with (its stamp), as JSON text. */
   size?: string;
+  /** Set once the cluster is deleting it. */
+  deleting?: boolean;
 }
 
 async function listAccountPods(k: AccountPodKind): Promise<AccountPodInfo[]> {
   const res = await kc([
     "get", "pods", "-n", namespace(), "-l", `app=${k.app}`, "-o",
-    `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.labels.foldrun\\.io/account}{"\\t"}{.metadata.creationTimestamp}{"\\t"}{.metadata.annotations.foldrun\\.io/last-used}{"\\t"}{.metadata.annotations.foldrun\\.io/pricing}{"\\t"}{.metadata.annotations.foldrun\\.io/size}{"\\n"}{end}`,
+    `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.labels.foldrun\\.io/account}{"\\t"}{.metadata.creationTimestamp}{"\\t"}{.metadata.annotations.foldrun\\.io/last-used}{"\\t"}{.metadata.annotations.foldrun\\.io/pricing}{"\\t"}{.metadata.annotations.foldrun\\.io/size}{"\\t"}{.metadata.deletionTimestamp}{"\\n"}{end}`,
   ]);
   if (res.status !== 0) return [];
   return res.out
     .split("\n")
     .map((l) => l.split("\t"))
     .filter((f) => f.length >= 3 && f[0])
-    .map(([name, seg, createdAt, lastUsed, pricing, size]) => ({ name, seg, createdAt, lastUsed: lastUsed || createdAt, pricing: pricingOf(pricing), size: size || undefined }));
+    .map(([name, seg, createdAt, lastUsed, pricing, size, deleting]) => ({ name, seg, createdAt, lastUsed: lastUsed || createdAt, pricing: pricingOf(pricing), size: size || undefined, ...(deleting ? { deleting: true } : {}) }));
 }
 
 /** Bytes the pod received and sent on its interfaces, read from its own
@@ -686,13 +732,20 @@ export async function reapIdleAccountPods(
   for (const p of idleAccountPods(pods, busy, Date.now(), k.idleMs())) {
     const net = netOf(await podNetIO(p.name));
     const secs = Math.max(1, (Date.now() - Date.parse(p.createdAt)) / 1000);
-    await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+    const deleted = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+    // Not deleted: not charged as ended, its hold kept, reaped on a later
+    // pass (Codex review: the session key would bar the rest of its life).
+    if (deleted.status !== 0) continue;
     const tenant = tenantOf(p.seg);
     // Every pod of the pool is its own ledger line: the account had that
     // many processes for that long, and the note says which. Keyed by the
     // pod and its start, so the same pass run twice — a lease handover, a
     // second pod's reaper — writes it once.
-    if (tenant) await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
+    if (tenant) {
+      await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
+      // On the ledger: its funded interval goes (FOL-784).
+      await releasePodHold(k, tenant, p.name);
+    }
     gone.add(p.name);
     reaped++;
   }
@@ -704,6 +757,104 @@ export async function reapIdleAccountPods(
   for (const p of pods) if (!gone.has(p.name)) emptied.delete(p.seg);
   for (const seg of emptied) await deleteShared(k, seg);
   return reaped;
+}
+
+// ------------------------------------------------- funded intervals (FOL-784)
+
+/** The hold key of one pod's funded interval. */
+const podHoldKey = (k: AccountPodKind, name: string) => `pod:${k.kind}:${name}`;
+
+/**
+ * Hold what one pod may cost until it is next asked about — its time so far
+ * (`ageSecs`, charged only when it is reaped) and one idle window ahead (the
+ * least it lives once made or used) — from the top-ups (reservations.ts
+ * holdInterval). Null: held. Else the refusal's sentence. Not priced (no
+ * billing, no size price): nothing held.
+ */
+async function fundPod(k: AccountPodKind, tenant: string, name: string, ageSecs: number, pricing: PriceSnapshot | null, size?: PodSize, ifAbsent = false, took?: Set<string>): Promise<string | null> {
+  const b = billing();
+  if (!b.podSessionUsd) return null;
+  const s = size ?? k.size();
+  // Ahead: an idle window, and never less than the housekeeping cadence
+  // that asks again (five minutes; Codex r3).
+  const ahead = Math.max(k.idleMs(), POD_FUND_AHEAD_MS, 10 * schedulerTickMs()) / 1000;
+  const usd = await b.podSessionUsd(tenant, { kind: k.kind, podName: name, secs: Math.max(1, ageSecs) + ahead, netBytes: 0, from: new Date().toISOString(), vcpu: s.vcpu, memGiB: s.memGiB, diskGiB: s.diskGiB, pricing });
+  if (usd === null) return null;
+  const { holdInterval, releaseInterval } = await import("./reservations.ts");
+  // Priced at nothing (compute waived since): a hold it had goes (Codex r3).
+  if (!(usd > 0)) {
+    if (!ifAbsent) await releaseInterval(tenant, podHoldKey(k, name)).catch(() => {});
+    return null;
+  }
+  const no = await holdInterval(tenant, "", podHoldKey(k, name), usd, { ifAbsent, ...(took ? { onTaken: () => void took.add(name) } : {}) });
+  return no ? no.message : null;
+}
+
+/** How far ahead a pod's interval reaches at least: the housekeeping pass
+ *  that renews it runs every ten scheduler ticks, about five minutes. */
+const POD_FUND_AHEAD_MS = 5 * 60_000;
+/** The scheduler's pass, read the way scheduler.ts reads it: a pod's hold
+ *  covers ten of them whatever the tick is set to (Codex r5). */
+function schedulerTickMs(): number {
+  return Math.max(1_000, Number(process.env.FOLDRUN_SCHEDULER_TICK_MS) || 30_000);
+}
+
+async function releasePodHold(k: AccountPodKind, tenant: string, name: string): Promise<void> {
+  const { releaseInterval } = await import("./reservations.ts");
+  await releaseInterval(tenant, podHoldKey(k, name)).catch(() => {});
+}
+
+/**
+ * Every live pod of this kind made under the rule that plan credit pays
+ * Claude only (its price stamp, FOL-784) is held again for its time so far
+ * and one idle window ahead; one the account's top-ups can no longer fund
+ * is stopped now and charged for what it held (as the reaper does), so a
+ * pod never runs on past the money. A pod made under the older rule is left
+ * to it. Housekeeping for the scheduler tick, after the reaper.
+ */
+export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string) => string | null = (s) => s): Promise<number> {
+  if (!k.enabled()) return 0;
+  const b = billing();
+  if (!b.claudeOnlyAt || !b.podSessionUsd) return 0;
+  let stopped = 0;
+  const stoppedNames = new Set<string>();
+  const pods = await listAccountPods(k);
+  for (const p of pods) {
+    // One the cluster is already deleting (the reaper's, charged) is not held again (Codex review).
+    if (p.deleting || b.claudeOnlyAt(p.pricing ?? null) !== true) continue;
+    const tenant = tenantOf(p.seg);
+    if (!tenant) continue;
+    const ageSecs = Math.max(1, (Date.now() - Date.parse(p.createdAt)) / 1000);
+    let no: string | null;
+    try {
+      no = await fundPod(k, tenant, p.name, ageSecs, p.pricing ?? null, sizeOf(p.size, k.kind as ServicePodKind));
+    } catch (err) {
+      // Not answered (the money could not be read): its hold stays as it
+      // was, said, and asked again next pass (Codex r4).
+      opsLog("warn", "account_pod.fund_failed", { kind: k.kind, pod: p.name, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
+    if (!no) continue;
+    const net = netOf(await podNetIO(p.name));
+    const gone = await kc(["delete", "pod", p.name, "-n", namespace(), "--ignore-not-found", "--wait=false"]);
+    // Not deleted: not charged as ended (its session key would bar the rest
+    // of its life), its hold kept, and tried again on the next pass (Codex review).
+    if (gone.status !== 0) {
+      opsLog("warn", "account_pod.unfunded_stop_failed", { kind: k.kind, pod: p.name, error: (gone.err || gone.out).trim().split("\n").pop() ?? "" });
+      continue;
+    }
+    await recordAccountPodSession(tenant, { kind: k.kind, podName: p.name, secs: ageSecs, ...net, from: p.createdAt, ...sizeOf(p.size, k.kind as ServicePodKind), pricing: p.pricing ?? null });
+    await releasePodHold(k, tenant, p.name);
+    stoppedNames.add(p.name);
+    stopped++;
+  }
+  // The Service and the policies go once the account has no pod of this
+  // kind left, as the reaper does (Codex review).
+  const emptied = new Set<string>();
+  for (const p of pods) if (stoppedNames.has(p.name)) emptied.add(p.seg);
+  for (const p of pods) if (!stoppedNames.has(p.name) && !p.deleting) emptied.delete(p.seg);
+  for (const seg of emptied) await deleteShared(k, seg);
+  return stopped;
 }
 
 async function deleteShared(k: AccountPodKind, seg: string): Promise<void> {
@@ -722,4 +873,26 @@ export async function deleteAccountPod(k: AccountPodKind, tenant: string): Promi
   if (!seg) return;
   await kc(["delete", "pods", "-n", namespace(), "-l", `app=${k.app},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false"]);
   await deleteShared(k, seg);
+}
+
+/**
+ * A one-off pod's time (FOL-784, Codex r3: a step's browse pod, a runtime's
+ * warm build) held from the top-ups before it is made, for the most it may
+ * live (`secs`), when it is made under plan-credit-pays-Claude-only; let go
+ * once its session is on the ledger (releaseOneOffPod). Null: held, or
+ * nothing to hold. Else the refusal's sentence.
+ */
+export async function fundOneOffPod(tenant: string, kind: string, name: string, secs: number, size: PodSize, pricing: PriceSnapshot | null): Promise<string | null> {
+  const b = billing();
+  if (b.claudeOnlyAt?.(pricing) !== true || !b.podSessionUsd) return null;
+  const usd = await b.podSessionUsd(tenant, { kind, podName: name, secs: Math.max(1, secs), netBytes: 0, from: new Date().toISOString(), vcpu: size.vcpu, memGiB: size.memGiB, diskGiB: size.diskGiB, pricing });
+  if (usd === null || !(usd > 0)) return null;
+  const { holdInterval } = await import("./reservations.ts");
+  const no = await holdInterval(tenant, "", `pod:${kind}:${name}`, usd);
+  return no ? no.message : null;
+}
+
+export async function releaseOneOffPod(tenant: string, kind: string, name: string): Promise<void> {
+  const { releaseInterval } = await import("./reservations.ts");
+  await releaseInterval(tenant, `pod:${kind}:${name}`).catch(() => {});
 }
