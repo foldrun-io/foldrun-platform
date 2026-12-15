@@ -857,6 +857,11 @@ export const shares = pgTable(
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     createdBy: text("created_by"),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    /** storage/public/ links (FOL-782): the sha256 of the one version the
+     *  secret check passed — the link serves that version and nothing else.
+     *  On a withheld record (created_by `storage/public:withheld`), the
+     *  version found holding a secret, so a later run cannot pass it. */
+    checked: text("checked"),
   },
   (t) => [index("shares_workspace_idx").on(t.tenant, t.workspace)],
 );
