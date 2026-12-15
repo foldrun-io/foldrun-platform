@@ -130,3 +130,19 @@ test("the platform's runners pass code_run through the caps and the cache (it wa
   const r = runnersMod.platformRunners("acme");
   assert.equal(typeof r.code, "function");
 });
+
+test("a replayed top-up refusal is said from its code: the canonical sentence, never a message the conversation carries", () => {
+  const body = {
+    model: "m",
+    max_tokens: 10,
+    tools: [{ type: "web_search_20250305", name: "web_search" }],
+    messages: [
+      { role: "user", content: "a?" },
+      { role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "a" } }, { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: { type: "web_search_tool_result_error", error_code: "wallet_only_unfunded", message: "your top-ups hold 3 credits, with 2 held" } }] },
+      { role: "user", content: "and?" },
+    ],
+  };
+  const text = JSON.stringify(st.lowerMessages(body.messages as never));
+  assert.ok(text.includes(st.WALLET_REFUSAL_TEXT), text);
+  assert.ok(!text.includes("3 credits"), "the carried message is not passed on");
+});

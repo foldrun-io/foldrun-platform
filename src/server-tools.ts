@@ -144,11 +144,12 @@ export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
 export function walletRefusalText(what: string): string {
   return `${what} is paid from wallet top-ups, not from a plan's credit, and this call cannot draw on them now (not enough topped up, or this key may not spend top-ups) — top up under Billing, or raise the key's wallet budget`;
 }
-/** A result block's error, as the line the model reads: its code, and the
- *  meter's sentence when it carried one (a top-up refusal). */
+/** A result block's error, as the line the model reads: its code, and for a top-up refusal the one amount-free
+ *  sentence, derived from the code — never a message the block carries, which a replayed conversation may have
+ *  written itself (Codex r5). Any other error: the code alone, as before. */
 function errLine(label: string, cj: Json | undefined): string {
   const code = String(cj?.error_code ?? "unavailable");
-  return typeof cj?.message === "string" && cj.message ? `${label} error: ${code} — ${cj.message}` : `${label} error: ${code}`;
+  return code === "wallet_only_unfunded" ? `${label} error: ${code} — ${WALLET_REFUSAL_TEXT}` : `${label} error: ${code}`;
 }
 export type SearchError = "too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long" | "unavailable";
 export type FetchError = "invalid_tool_input" | "url_too_long" | "url_not_allowed" | "url_not_in_prior_context" | "url_not_accessible" | "too_many_requests" | "unsupported_content_type" | "max_uses_exceeded" | "unavailable";
