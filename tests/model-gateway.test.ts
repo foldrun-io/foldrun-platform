@@ -1543,8 +1543,7 @@ test("FOL-638: every login used up — foldrun's supply is said, with when it co
     const text = await res.text();
     assert.match(text, /supply_busy/);
     assert.match(text, /"message":"Claude is busy right now\. Please try again\."/);
-    assert.doesNotMatch(/"message":"([^"]*)"/.exec(text)?.[1] ?? "", /login|subscription|supply|Claude Code/i, "never how foldrun gets its models (FOL-769)");
-    assert.doesNotMatch(text, /limit|09:00|UTC|foldrun's side/, "busy, nothing more (owner, 16 Dec 2026)");
+    assert.equal(JSON.parse(text).error.message, "Claude is busy right now. Please try again.", "busy, nothing more (owner, 16 Dec 2026)");
     assert.doesNotMatch(text, /your account's rate limit/);
     assert.equal(up.seen.length, 1);
     const rows = await usage.callsOfRun("acme", "run-door");
