@@ -227,6 +227,9 @@ export async function ensureBrowsePod(o: { token: string; tenant: string; runPod
   const name = browsePodName(o.token);
   const uid = await runPodUid(o.runPod);
   const snapshot = billing().priceSnapshot?.() ?? null;
+  // The manifests first: one that cannot be built takes no hold (Codex r5).
+  const pod = stampPricing(browsePodManifest({ token: o.token, seg, runPod: o.runPod, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, ...(uid ? { runPodUid: uid } : {}) }), snapshot);
+  const docs = [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n");
   // Its time held from the top-ups first, once plan credit pays Claude only
   // (FOL-784): for its deadline, else an hour (a step's own limit). No room:
   // the step goes on without it.
@@ -235,13 +238,14 @@ export async function ensureBrowsePod(o: { token: string; tenant: string; runPod
     log(`browse service: not started — ${no}`);
     return false;
   }
-  const pod = stampPricing(browsePodManifest({ token: o.token, seg, runPod: o.runPod, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, ...(uid ? { runPodUid: uid } : {}) }), snapshot);
   // The policy before the pod, in one apply: the pod is walled from its
   // first packet.
-  const applied = await kc(["apply", "-f", "-"], [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n"));
+  const applied = await kc(["apply", "-f", "-"], docs);
   if (applied.status !== 0) {
     log(`browse service: could not create ${name}: ${(applied.err || applied.out).trim().split("\n").pop()}`);
-    await releaseOneOffPod(o.tenant, "browse", name);
+    // Let go only when the pod is surely not there (Codex r5).
+    const there = await kc(["get", "pod", name, "-n", namespace(), "--ignore-not-found", "-o", "name"]);
+    if (there.status === 0 && !there.out.trim()) await releaseOneOffPod(o.tenant, "browse", name);
     return false;
   }
   const ready = await kc(["wait", "--for=condition=Ready", `pod/${name}`, "-n", namespace(), "--timeout=120s"]);

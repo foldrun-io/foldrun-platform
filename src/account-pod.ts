@@ -777,7 +777,7 @@ async function fundPod(k: AccountPodKind, tenant: string, name: string, ageSecs:
   const s = size ?? k.size();
   // Ahead: an idle window, and never less than the housekeeping cadence
   // that asks again (five minutes; Codex r3).
-  const ahead = Math.max(k.idleMs(), POD_FUND_AHEAD_MS) / 1000;
+  const ahead = Math.max(k.idleMs(), POD_FUND_AHEAD_MS, 10 * schedulerTickMs()) / 1000;
   const usd = await b.podSessionUsd(tenant, { kind: k.kind, podName: name, secs: Math.max(1, ageSecs) + ahead, netBytes: 0, from: new Date().toISOString(), vcpu: s.vcpu, memGiB: s.memGiB, diskGiB: s.diskGiB, pricing });
   if (usd === null) return null;
   const { holdInterval, releaseInterval } = await import("./reservations.ts");
@@ -793,6 +793,11 @@ async function fundPod(k: AccountPodKind, tenant: string, name: string, ageSecs:
 /** How far ahead a pod's interval reaches at least: the housekeeping pass
  *  that renews it runs every ten scheduler ticks, about five minutes. */
 const POD_FUND_AHEAD_MS = 5 * 60_000;
+/** The scheduler's pass, read the way scheduler.ts reads it: a pod's hold
+ *  covers ten of them whatever the tick is set to (Codex r5). */
+function schedulerTickMs(): number {
+  return Math.max(1_000, Number(process.env.FOLDRUN_SCHEDULER_TICK_MS) || 30_000);
+}
 
 async function releasePodHold(k: AccountPodKind, tenant: string, name: string): Promise<void> {
   const { releaseInterval } = await import("./reservations.ts");

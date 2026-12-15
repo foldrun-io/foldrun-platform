@@ -435,15 +435,19 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   let ran = false;
   let placed: number | null = null;
   let seenAt: number | null = null;
+  // The manifest first: one that cannot be built takes no hold (Codex r5).
+  const manifest = JSON.stringify(warmPodManifest(name, image, tenant, spec, disk));
   // Its time held from the top-ups first, once plan credit pays Claude only
-  // (FOL-784): for the longest a build may take.
-  // The poll's bound, the pod's own minute past it, and the packing and
-  // clean-up after (Codex r4).
+  // (FOL-784): the poll's bound, the pod's own minute past it, and the
+  // packing and clean-up after (Codex r4).
   const unfunded = await fundOneOffPod(tenant, "warm", name, warmMs() / 1000 + 180, warmPodSize(disk), pricing);
   if (unfunded) return { log: [], error: `not warmed: ${unfunded}` };
-  const applied = await kc(["apply", "-f", "-"], JSON.stringify(warmPodManifest(name, image, tenant, spec, disk)));
+  const applied = await kc(["apply", "-f", "-"], manifest);
   if (applied.status !== 0) {
-    await releaseOneOffPod(tenant, "warm", name);
+    // Let go only when the pod is surely not there; an apply whose answer
+    // was lost keeps its hold for the sweep (Codex r5).
+    const there = await kc(["get", "pod", name, "-n", namespace(), "--ignore-not-found", "-o", "name"]);
+    if (there.status === 0 && !there.out.trim()) await releaseOneOffPod(tenant, "warm", name);
     return { log: [], error: `warm pod create failed: ${(applied.err || applied.out).slice(0, 300)}` };
   }
   try {

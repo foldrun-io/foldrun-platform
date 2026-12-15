@@ -1583,14 +1583,15 @@ class Held {
       this.checkpoint(this.cursorWant);
       await bound(this.cursorFlush, 2_000);
     }
-    this.released = true;
     // Its funded interval goes with it (FOL-784) once what it used is on the
     // ledger: slices still on their way keep it, and the orphan queue lets
-    // it go when the last of them lands (Codex review).
-    // A funding ask in flight lands first, so its write cannot outlive this release.
-    if (this.funding) await Promise.race([this.funding.catch(() => null), new Promise((r) => setTimeout(r, 5_000).unref())]);
+    // it go when the last of them lands (Codex review). Who owns the hold is
+    // settled before a late funding answer can look (Codex r5).
     const orphaned = this.slices.length > 0;
     this.holdOrphaned = orphaned;
+    this.released = true;
+    // A funding ask in flight lands first, so its write cannot outlive this release.
+    if (this.funding) await Promise.race([this.funding.catch(() => null), new Promise((r) => setTimeout(r, 5_000).unref())]);
     if (orphaned) orphanSlices(this, this.slices.splice(0), this.holdKey || undefined);
     if (this.holdKey && !orphaned) await deps.release(this.tenant, this.holdKey).catch((err) => opsError("socket_trigger.release_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name }));
     opsLog("info", "socket_trigger.closed", { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name, detail: why });
@@ -1971,6 +1972,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // Tracked from before the ask until installed or released, so a shutdown
     // that lands in between waits for it and the lease is not left held.
     let install!: () => void;
+    let h!: Held;
     const installing = new Promise<void>((r) => (install = r));
     track(installing);
     const again = Date.now();
@@ -1981,21 +1983,22 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         continue;
       }
       if (until === null) continue;
+      h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who);
+      if (price !== undefined && price > 0) {
+        // Its first interval, held now the lease is ours and before it opens
+        // (FOL-784, Codex review: never for a connection another copy holds),
+        // still inside the tracked install, so a shutdown waits for it (r5).
+        const no = await h.fund(price);
+        if (no || moved() || held.has(k)) {
+          await deps.release(w.tenant, h.holdKey).catch(() => {});
+          await deps.releaseLease(LEASE_PREFIX + k);
+          if (no && !moved()) await refuse(w, "no-funds", `the account cannot pay for a held connection now: ${no}`);
+          if (moved()) return;
+          continue;
+        }
+      }
     } finally {
       install();
-    }
-    const h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who);
-    if (price !== undefined && price > 0) {
-      // Its first interval, held now the lease is ours and before it opens
-      // (FOL-784, Codex review: never for a connection another copy holds).
-      const no = await h.fund(price);
-      if (no || moved() || held.has(k)) {
-        await deps.release(w.tenant, h.holdKey).catch(() => {});
-        await deps.releaseLease(LEASE_PREFIX + k);
-        if (no && !moved()) await refuse(w, "no-funds", `the account cannot pay for a held connection now: ${no}`);
-        if (moved()) return;
-        continue;
-      }
     }
     refused.delete(k);
     h.leaseUntil = until;
