@@ -4310,8 +4310,7 @@ async function forwardExchange(
  * - foldrun's models (no `via`): the account's call, admitted, held and
  *   metered as the run's own, the provider by the model's name;
  * - "login", the account's Claude subscription (16 Nov 2026): a login from
- *   the pool, the plan's windows, extra usage when the account turned it
- *   on — so a plan's automations and its Claude Code draw on one allowance,
+ *   the pool, the plan's windows, then the wallet — so a plan's automations and its Claude Code draw on one allowance,
  *   counted once; the plan is asked again on every call;
  * - "operator", the operator's own credential: only for an account the
  *   platform lets use it, asked again here (the marker grants nothing); not

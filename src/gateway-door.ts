@@ -425,7 +425,7 @@ export interface GatewayUsage {
   caps?: { name: string; percent: number; resetsAt: string; capped?: true }[];
   /** False when the plan has no room now. */
   room?: boolean;
-  /** With no room: pay as you go is on and would pay a call now. */
+  /** With no room: the wallet would pay a call now. */
   extraUsage?: boolean;
   /** This key is set to the plan alone: the wallet does not pay its calls. */
   walletOff?: true;
@@ -2050,10 +2050,10 @@ export interface ModelCallOptions {
 
 /** A login round keeps its limits but its tools spend credits, even
  *  inside the login's share (owner, 16 Dec 2026). On the operator's
- *  credential keep the old cover and opt-in rules. */
+ *  credential keep the old cover and finishing rules. */
 export const loginTools = (meterAs: CallWho): CallWho => {
   const { planCover: _drop, ...rest } = meterAs;
-  return { ...rest, optInOnly: true, ...cloudPayerMark(meterAs.tenant) };
+  return { ...rest, noWalletGrace: true, ...cloudPayerMark(meterAs.tenant) };
 };
 
 /** The runners with each call held and charged (FOL-313, holdToolCall):
@@ -2900,13 +2900,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let onLogin: ProviderLogin | null = null;
   // The provider models this call was picked for (what the login must serve).
   let loginModel: string | null = null;
-  // A login key past its plan's share whose account turned on extra usage
+  // A login key past its plan's share
   // goes on as a metered call, paid from the wallet (LoginPool.pick).
   let onWallet: { message: string } | null = null;
   // A Bedrock call: its address (the model in the path) and the body sent,
   // signed with the gateway's AWS role on every try (bedrock.ts).
   let bedrockCall: { url: string; body: Buffer; model: string } | null = null;
-  // Past the share with extra usage on while a login has room (owner,
+  // Past the share while a login has room (owner,
   // 15 Nov 2026): still on the login, metered — the wallet pays Anthropic's
   // API price for it. The limit it is past, for a refusal.
   let extraOnLogin: string | null = null;
@@ -3017,7 +3017,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
   // Who the metered call is: a run on the platform's key inside its plan is
   // the run's own call, the plan may cover it; extra usage is the wallet's.
-  const meterHere: CallWho = onPlatform ? { ...meterAs, optInOnly: true } : meterPaid;
+  const meterHere: CallWho = onPlatform ? { ...meterAs, noWalletGrace: true } : meterPaid;
   // A run's call on the operator's credential (operatorRun) is metered here
   // like every other call through the door: the door is the one meter, so a
   // call the runtime does not report — another process in the sandbox — is
@@ -3060,10 +3060,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       outBody,
     );
     if ("refuse" in admitted) {
-      // Extra usage on, and the wallet cannot pay either: both, in one line.
+      // The wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
-      const message = limit && !potLogin && !notTheWallet(admitted.refuse.code) ? `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
+      const message = limit && !potLogin && !notTheWallet(admitted.refuse.code) ? `${limit}; the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
       // Refused before any hold or send: said so, so a caller inside the
       // door (review, debate) keeps nothing claimed (Codex).
       return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code, admitted.refuse.detail);
@@ -3111,7 +3111,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } else if (!key) {
         await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
         // Past a plan's limit with nowhere metered to go: the limit, said as it is.
-        if (onWallet) return fail(res, 402, `${onWallet.message}; extra usage cannot run right now (no Claude API key on this platform)`, {}, "login_share");
+        if (onWallet) return fail(res, 402, `${onWallet.message}; wallet billing is unavailable (no Claude API key on this platform)`, {}, "login_share");
         // The platform can carry this provider, but nothing has room for the
         // call this minute: a passing state, said with a time to come back
         // (FOL-549, Codex) — not the "no key" below.
@@ -3203,7 +3203,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // so the same hold and the same body serve every try. A pooled login is
   // told what each try got and asked again, so a login the pool has just
   // set aside is not tried twice.
-  // A retry's pick may say the plan's limit is reached with extra usage on
+  // A retry's pick may say the plan's limit is reached
   // (a login cooled under this call, or the share ran out): the call goes on
   // metered, as on the first pick — admitted and held once, the body as the
   // customer sent it — on a login with room (`extra`) or else on the
@@ -3236,18 +3236,18 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       sendBody = customerBody();
     }
     const admitted = await admitCall(
-      covered ? { ...meterAs, optInOnly: true } : meterPaid,
+      covered ? { ...meterAs, noWalletGrace: true } : meterPaid,
       provider,
       method,
       route.path,
       customerBody(),
     );
-    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || potLogin || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; extra usage is on, but the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
+    if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || potLogin || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : customerBody();
-    if (res instanceof CaptureResponse) res.meterWho = { who: covered ? { ...meterAs, optInOnly: true } : meterPaid, provider };
+    if (res instanceof CaptureResponse) res.meterWho = { who: covered ? { ...meterAs, noWalletGrace: true } : meterPaid, provider };
     return null;
   };
   const toWallet = async (limit: string, covered = false): Promise<Refused | null> => {
@@ -3258,7 +3258,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       metered = null;
       return covered
         ? { status: 503, message: `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help`, code: "no_supply_key", headers: { "x-should-retry": "false" } }
-        : { status: 402, message: `${limit}; extra usage cannot run right now (no Claude API key on this platform)` };
+        : { status: 402, message: `${limit}; wallet billing is unavailable (no Claude API key on this platform)` };
     }
     const no = await meterExtra(limit, covered);
     if (no) return no;
@@ -3388,7 +3388,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (!poolOnly || !supplyKeyOf(provider))) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin, metered !== null && !admittedCovered).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         if (next && "refuse" in next && ((next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
           await reply.body?.cancel().catch(() => {});
           const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
@@ -3422,7 +3422,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // The pool hears of this try, and says which login the next goes on.
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}) }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin, metered !== null && !admittedCovered).catch((e) => (opsError("gateway.login_pick_failed", e), null));
         // No login to go on: the pool's own refusal, as on the first pick
         // (a used-up share is not mended by coming back in a moment).
         // Each way out here closes an extra-usage hold at nothing: the tries
@@ -3449,7 +3449,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
             return fail(res, no!.status, no!.message, no!.headers ?? {}, no!.code ?? "login_share", no!.detail);
           }
         } else {
-          // Past the share now (extra usage on): metered from this try on.
+          // Past the share now: metered from this try on.
           const no = next.extra ? await meterExtra(next.extra) : null;
           if (no) {
             clearTimeout(idle);
@@ -4160,12 +4160,12 @@ export function usedUpReply(reply: Response): boolean {
   return out;
 }
 /** Seconds until `freeAt` (at least 60, at most a day), for Retry-After. */
-/** Past the plan's share with pay as you go on, while every Claude login is
+/** Past the plan's share, while every Claude login is
  *  busy: the limit, then that the wallet will pay once a login is free. */
 export function walletBusy(_limit?: string, _when?: string | null): string {
   return supplyBusy();
 }
-/** What a wait says: past the share with pay as you go on (and a call the
+/** What a wait says: past the share (and a call the
  *  wallet would pay), the limit and the wallet; else foldrun's own supply. */
 function busyMessage(_r: { message: string; wallet?: boolean; supply?: boolean; freeAt?: number }, _freeCall: boolean, _free = true): string {
   return supplyBusy();

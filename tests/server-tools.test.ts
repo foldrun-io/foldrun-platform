@@ -817,9 +817,9 @@ test("holdToolCall: through admitCall at a fixed price — a row at the operator
   }
 });
 
-test("a login round's tools: the account's plan may pay (no planCover: false), never a run's finish grace (optInOnly)", () => {
+test("a login round's tools: the account's plan may pay (no planCover: false), never a run's finish grace (noWalletGrace)", () => {
   const who = door.loginTools({ tenant: "acme", kind: "coding", job: "gateway:k1", planCover: false, jobLimits: { capUsd: 5, dailyUsd: null } });
-  assert.deepEqual(who, { tenant: "acme", kind: "coding", job: "gateway:k1", jobLimits: { capUsd: 5, dailyUsd: null }, optInOnly: true });
+  assert.deepEqual(who, { tenant: "acme", kind: "coding", job: "gateway:k1", jobLimits: { capUsd: 5, dailyUsd: null }, noWalletGrace: true });
 });
 
 // ------------------------------------------------------------ web_browse (foldrun_web_browse_20251125)

@@ -101,7 +101,7 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "storage_gb", kind: "amount", unit: "GB", noun: "GB of stored files included", per: "account" },
   // Fable models inside the plan: its credit pays for them and the
   // model list offers them. Off, a Fable call is refused, or paid from the
-  // wallet with pay as you go on, and the list leaves Fable out.
+  // wallet, and the list leaves Fable out.
   { name: "fable_models", kind: "switch", noun: "Fable models", per: "account" },
   // End customers (the ids a partner names) the account has named or added and not
   // forgotten (end customers, owner decisions of December): every id is recorded first; once
