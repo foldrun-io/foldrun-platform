@@ -1085,7 +1085,7 @@ test("a pod that answers not_started proved itself alive at the send: no stop lo
   let asked = 0;
   const f = fakeDeps({
     call: async (o) => {
-      if (JSON.stringify(o.body).includes("cj_ns2")) return { lines: [JSON.stringify({ t: "not_started", error: "spawn failed" })], startAt: null, endAt: null };
+      if (JSON.stringify(o.body).includes("cj_ns2")) return { lines: [JSON.stringify({ t: "not_started", error: "spawn failed" })], startAt: null, endAt: null, answered: true };
       o.onStart?.();
       return okLines();
     },
@@ -1102,4 +1102,44 @@ test("a pod that answers not_started proved itself alive at the send: no stop lo
   assert.equal(asked, 0);
   const idle = (await cj.getCodeJob("cj_ns1"))?.result?.idle_seconds ?? -1;
   assert.ok(Math.abs(idle - 40) <= 1, String(idle));
+});
+
+test("a refused connection (the pod gone) is no answer from it: the stop is asked, the last idle bounded there", async () => {
+  const c = await box();
+  let lastEnd = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      // As postCodeCall makes it for ECONNREFUSED: a refused line, no answer.
+      if (JSON.stringify(o.body).includes("cj_cr2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null, answered: false };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => lastEnd + 15_000,
+  });
+  await inBox("cj_cr1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  lastEnd = Date.now() - 90_000;
+  boxes.patchContainerForTests(c.id, { lastEndAt: lastEnd });
+  await inBox("cj_cr2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_cr1"))?.result?.idle_seconds, 15);
+});
+
+test("postCodeCall: a refused address is no answer; an HTTP refusal from the pod is one", async () => {
+  const http = await import("node:http");
+  const srv = http.createServer((_q, r) => { r.statusCode = 403; r.end(); });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as import("node:net").AddressInfo).port;
+  try {
+    const byPod = await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal);
+    assert.equal(byPod.answered, true);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+  const gone = await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal);
+  assert.equal(gone.answered, false);
+  assert.match(gone.lines[0]!, /refused/);
 });

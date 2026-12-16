@@ -1032,6 +1032,9 @@ export interface CallLines {
   lines: string[];
   startAt: number | null;
   endAt: number | null;
+  /** An HTTP answer came from the pod (any status): it was alive at the send. Not when the connection failed (a
+   *  `refused` line made here for a refused or unreachable address is no answer from it). */
+  answered?: boolean;
 }
 
 /** jsonb holds no NUL: a program's NUL bytes are kept as U+FFFD. */
@@ -1325,8 +1328,12 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     } catch {
       got = { lines: [], startAt: null, endAt: null };
     }
-    // Any answer from the pod (a start, or a refusal such as not_started) proves it alive at the send.
-    if (got.lines.length) started = true;
+    // An answer from the pod (a start, or a refusal such as not_started) proves it alive at the send: the last call's
+    // idle closes now, to that send, before anything else can delete its pod (a start closed it already).
+    if (got.answered || got.startAt !== null) {
+      started = true;
+      if (job.containerId) await closeTailBeforeNext(job.containerId, false, job.id).catch((err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
+    }
     const read = readCodeStream(got, job);
     if ("result" in read) {
       started = true;
@@ -1527,17 +1534,17 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
       settled = true;
       // Complete frames only: the tail after the last newline is a frame cut mid-way, never read as one.
       const lines = answered ? buf.split("\n").slice(0, -1) : [];
-      resolve({ lines, startAt, endAt: startAt === null ? null : exitAt ?? clock() });
+      resolve({ lines, startAt, endAt: startAt === null ? null : exitAt ?? clock(), answered });
     };
-    const refused = () => {
+    const refused = (byPod: boolean) => {
       if (settled) return;
       settled = true;
-      resolve({ lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null });
+      resolve({ lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null, answered: byPod });
     };
     const req = http.request({ host: target.host, port: target.port, method: "POST", path: "/call", headers: { "content-type": "application/json", "content-length": data.length, "x-foldrun-code-token": token }, signal }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
-        return refused();
+        return refused(true);
       }
       answered = true;
       res.setEncoding("utf8");
@@ -1557,7 +1564,7 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
       res.on("error", done);
       res.on("close", done);
     });
-    req.on("error", (err: NodeJS.ErrnoException) => (!answered && (err.code === "ECONNREFUSED" || err.code === "EHOSTUNREACH") ? refused() : done()));
+    req.on("error", (err: NodeJS.ErrnoException) => (!answered && (err.code === "ECONNREFUSED" || err.code === "EHOSTUNREACH") ? refused(false) : done()));
     req.end(data);
   });
 }
