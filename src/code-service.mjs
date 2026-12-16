@@ -249,6 +249,10 @@ function realAncestor(p) {
  *  symlink followed, as far as it exists) inside the same root's real path. */
 export function resolveOpPath(raw, roots) {
   if (typeof raw !== "string" || !raw || raw.includes("\0") || !wellFormed(raw)) throw bad("path is a non-empty string of well-formed text");
+  // path.resolve folds `..` before links are followed and drops a trailing slash, which is not what the file system
+  // (or bash) would do: such paths are refused rather than read another way (Codex review).
+  if (raw.split("/").includes("..")) throw bad("path may not hold `..`: name the file directly");
+  if (raw.endsWith("/")) throw bad("path names a file, not a folder: no trailing /");
   const abs = path.resolve(roots.work, raw);
   const root = [roots.work, roots.tmp].find((r) => inside(path.resolve(r), abs));
   if (!root) throw bad(`path must be inside ${roots.work} or ${roots.tmp}`);
@@ -290,6 +294,7 @@ function writeText(file, text) {
     let mode = 0o644;
     try { mode = fs.statSync(file).mode & 0o777; } catch {}
     fs.writeFileSync(tmp, text, { mode });
+    fs.chmodSync(tmp, mode); // the umask applied at creation: an edit keeps the file's own permissions
     fs.renameSync(tmp, file);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch {}
@@ -426,17 +431,41 @@ async function fileCall(res, op, body, o) {
   } catch (err) {
     code = 1;
     if (err instanceof FileOpError) send({ t: "file_error", code: err.code, message: err.message });
-    else send({ t: "file_error", code: "unavailable", message: err?.code === "EACCES" || err?.code === "EROFS" ? "permission denied" : "the file operation failed" });
+    else send(fsError(err));
   }
   const secs = Number(process.hrtime.bigint() - t0) / 1e9;
   send({ t: "exit", code, signal: null, timed_out: false, secs, out_bytes: 0, err_bytes: 0 });
   res.end();
 }
 
-/** The work directory and the command's HOME and TMPDIR in it, made for every call of either kind: a file op can never
- *  leave a file where bash needs these folders (Codex review). */
+/** A file system error, as the caller can act on it: a path that cannot be written as given is its input's fault,
+ *  never an outage a retry would get past (Codex review). */
+function fsError(err) {
+  const input = {
+    ENOTDIR: "a part of the path is a file, not a folder",
+    EISDIR: "path is a directory",
+    ENAMETOOLONG: "a name in the path is too long (255 bytes at most)",
+    EACCES: "permission denied",
+    EPERM: "permission denied",
+    EROFS: "that place is read-only: use the work directory or /tmp",
+    ELOOP: "the path loops through links",
+  }[err?.code];
+  if (input) return { t: "file_error", code: "invalid_tool_input", message: input };
+  if (err?.code === "ENOSPC" || err?.code === "EDQUOT") return { t: "file_error", code: "unavailable", message: "the sandbox's disk is full" };
+  return { t: "file_error", code: "unavailable", message: "the file operation failed" };
+}
+
+/** The work directory, and the command's HOME and TMPDIR in it, made before every call of either kind: a file op can
+ *  never leave a file where bash needs these folders (Codex review). */
 function scratch(work) {
-  for (const d of [work, path.join(work, "home"), path.join(work, "tmp")]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(work, { recursive: true, mode: 0o700 });
+  // HOME and TMPDIR are made when they can be; if a command put a file there, later calls still run (and can remove it)
+  // rather than the pod refusing every call from then on (Codex review).
+  for (const d of [path.join(work, "home"), path.join(work, "tmp")]) {
+    try {
+      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    } catch {}
+  }
 }
 
 export function startCodeService(port = PORT, opts = {}) {

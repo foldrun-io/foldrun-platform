@@ -382,7 +382,7 @@ test("file ops: refusals are the pod's answer, with Anthropic's codes, and never
     assert.equal((await err("e1", { op: "view", path: "missing.txt" }))?.code, "file_not_found");
     assert.equal((await err("e2", { op: "str_replace", path: "missing.txt", old_str: "a", new_str: "b" }))?.code, "file_not_found");
     assert.match((await err("e3", { op: "view", path: "/etc/passwd" }))!.message, /must be inside/);
-    assert.match((await err("e4", { op: "create", path: "../outside.txt", file_text: "x" }))!.message, /must be inside/);
+    assert.match((await err("e4", { op: "create", path: "../outside.txt", file_text: "x" }))!.message, /`\.\.`/);
     await post({ id: "e5", command: "ln -s /etc link; printf 'aaa\\n' > rep.txt; head -c 8 /dev/urandom > bin.dat; printf 'a\\0b' > nul.txt; mkdir -p d", timeout_s: 5 });
     assert.match((await err("e6", { op: "view", path: "link/passwd" }))!.message, /outside the work directory through a link/);
     assert.match((await err("e7", { op: "create", path: "link/x", file_text: "x" }))!.message, /through a link/);
@@ -480,6 +480,30 @@ test("file ops: one call at a time; no write over a pipe or a link to nothing; n
     assert.match((await run("u1", { op: "create", path: "u.txt", file_text: "a\uD83Db" })).file_error!.message, /surrogate/);
     await run("u2", { op: "create", path: "e.txt", file_text: "\u{1F600}\n" });
     assert.match((await run("u3", { op: "str_replace", path: "e.txt", old_str: "\uD83D", new_str: "X" })).file_error!.message, /well-formed/);
+  } finally {
+    s.close();
+  }
+});
+
+test("file ops: no `..` or trailing slash, input errors named as input, permissions kept, a pod never stranded (Codex review 4)", async () => {
+  const { s, post } = await service();
+  const run = async (id: string, body: Record<string, unknown>) => {
+    const r = cj.readCodeStream(await post({ id, ...body }), JOB);
+    assert.ok("result" in r, JSON.stringify(r));
+    return r.result;
+  };
+  try {
+    await run("q1", { op: "create", path: "existing.txt", file_text: "keep\n" });
+    assert.match((await run("q2", { op: "create", path: "existing.txt/", file_text: "x" })).file_error!.message, /trailing/);
+    assert.match((await run("q3", { op: "view", path: "sub/../existing.txt" })).file_error!.message, /`\.\.`/);
+    const nd = (await run("q4", { op: "create", path: "existing.txt/child", file_text: "x" })).file_error!;
+    assert.deepEqual([nd.code, nd.message], ["invalid_tool_input", "a part of the path is a file, not a folder"]);
+    assert.equal((await run("q5", { op: "create", path: "n".repeat(300), file_text: "x" })).file_error!.code, "invalid_tool_input");
+    await run("m1", { command: "printf 'a\\n' > perm.txt; chmod 664 perm.txt", timeout_s: 5 });
+    await run("m2", { op: "str_replace", path: "perm.txt", old_str: "a", new_str: "b" });
+    assert.equal((await run("m3", { command: "stat -f %Lp perm.txt 2>/dev/null || stat -c %a perm.txt", timeout_s: 5 })).stdout.trim(), "664");
+    await run("r1", { command: "rm -rf tmp && echo x > tmp", timeout_s: 5 });
+    assert.equal((await run("r2", { command: "rm tmp && echo recovered", timeout_s: 5 })).stdout, "recovered\n", "a file where TMPDIR was never strands the pod");
   } finally {
     s.close();
   }
