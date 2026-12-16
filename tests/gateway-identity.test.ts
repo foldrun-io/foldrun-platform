@@ -98,7 +98,7 @@ test("a credential map cannot carry a version, beta or user agent in any case (C
   assert.deepEqual(out, { "x-api-key": "p", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION });
 });
 
-test("what a dropped beta brings leaves with it when it is optional: the advisor tool, fast mode's speed; auto mode's safeguards stays; a body without those betas is the same bytes (FOL-603)", () => {
+test("Messages keeps fast speed for pricing while dropping optional advisor tools", () => {
   const asked = { "anthropic-beta": "claude-code-20250219,afk-mode-2026-01-31,advisor-tool-2026-03-01,fast-mode-2026-02-01,dangerous-tool-use-2026-09-03" };
   const body = (extra: object) => Buffer.from(JSON.stringify({
     model: "claude-opus-5-5", max_tokens: 100, speed: "fast", safeguards: [{ type: "dangerous_tool_use" }],
@@ -106,12 +106,12 @@ test("what a dropped beta brings leaves with it when it is optional: the advisor
     tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }],
     ...extra,
   }));
-  const out = withoutDroppedBetaParts(asked, body({}));
+  const out = withoutDroppedBetaParts(asked, body({}), true);
   const j = JSON.parse(out.body!.toString());
-  assert.equal(j.speed, undefined);
+  assert.equal(j.speed, "fast");
   assert.deepEqual(j.safeguards, [{ type: "dangerous_tool_use" }], "a safety classifier request is never dropped silently (Codex review)");
   assert.deepEqual(j.tools.map((t: { name: string }) => t.name), ["Bash"], "the advisor tool goes; the coding tools stay");
-  assert.deepEqual(out.dropped.map((d) => `${d.kind}:${d.part}`).sort(), ["field:speed", "tool:advisor"]);
+  assert.deepEqual(out.dropped.map((d) => `${d.kind}:${d.part}`).sort(), ["tool:advisor"]);
   // An advisor the caller made the model call, or one the conversation used: left, and refused as before.
   for (const extra of [
     { tool_choice: { type: "tool", name: "advisor" } },
@@ -127,6 +127,13 @@ test("what a dropped beta brings leaves with it when it is optional: the advisor
   const same = withoutDroppedBetaParts({ "anthropic-beta": "claude-code-20250219" }, plain);
   assert.equal(same.body, plain);
   assert.equal(same.dropped.length, 0);
+  const fast = Buffer.from('{ "model": "m", "speed": "fast" }');
+  assert.equal(withoutDroppedBetaParts({ "anthropic-beta": "fast-mode-2027-01-01" }, fast, true).body, fast);
+  // A standard request keeps the same bytes and headers as before.
+  const standard = Buffer.from('{ "model": "m", "speed": "standard" }');
+  assert.equal(withoutDroppedBetaParts({}, standard, true).body, standard);
+  assert.equal(withoutDroppedBetaParts(asked, standard, true).body!.toString(), '{"model":"m"}');
+  assert.ok(!modelRequestHeaders(asked)["anthropic-beta"].includes("fast-mode"));
   // The next dated version of the beta is dropped the same way.
   const next = withoutDroppedBetaParts({ "anthropic-beta": "fast-mode-2027-01-01" }, Buffer.from(JSON.stringify({ model: "m", speed: "fast" })));
   assert.equal(JSON.parse(next.body!.toString()).speed, undefined);
