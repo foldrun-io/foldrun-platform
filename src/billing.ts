@@ -838,8 +838,9 @@ export interface Billing {
    *  it no longer is. `finishing`: a run the wallet already paid for —
    *  past the switch. `grace`: and on its finishing allowance past zero —
    *  past the money, never the limit. `startUsd`: the least free room to
-   *  start. */
-  extraUsageRoom?(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; startUsd?: number }): Promise<{ status: number; code: string; message: string } | null>;
+   *  start. `usage`: extraUsage() as the caller just read it under the same
+   *  lock — judged on that, not read again (absent: read here). */
+  extraUsageRoom?(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; startUsd?: number; usage?: ExtraUsage | null }): Promise<{ status: number; code: string; message: string } | null>;
   /** The plan's cover for an account's compute (a run at dispatch, an
    *  account pod): like planCover, for no provider. Null: no plan. */
   computeCover?(tenant: string): Promise<PlanCover | null>;

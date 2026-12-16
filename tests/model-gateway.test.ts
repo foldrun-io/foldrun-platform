@@ -1311,6 +1311,55 @@ test("a subscriber's run that crosses from a covered provider to one outside the
   }
 });
 
+test("a wallet team's call reads its extra usage once under the plan lock and the room is judged on that read — calls at once wait on one read each, not three (16 Dec 2026)", async () => {
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY;
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  let locked = false;
+  const readsInLock: number[] = [];
+  let reads = 0;
+  const handed: unknown[] = [];
+  const x = { on: true, capUsd: 50, spentUsd: 1, heldUsd: 0, periodStart: "2026-12-01T00:00:00.000Z", periodEnd: "2027-01-01T00:00:00.000Z", wallet: true };
+  gw.setGatewayDepsForTests({
+    price: () => PRICE,
+    balance: async () => 50,
+    key: () => "real-key-0000",
+    host: () => "api.anthropic.com",
+    planCover: async () => null,
+    planLock: async (_t, fn) => { locked = true; try { return await fn(); } finally { locked = false; } },
+    entitlement: async () => ({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false }) as never,
+    // The read under the lock sees another call's hold; the one before it did not.
+    extraUsage: async () => { reads++; if (locked) readsInLock.push(reads); return { ...x, heldUsd: locked ? 2 : 0 }; },
+    extraUsageRoom: async (_t, _usd, opts) => { handed.push(opts); return null; },
+  });
+  try {
+    const out = await call({ tenant: "acme", kind: "coding", job: "key:k1" });
+    assert.ok("metered" in out, JSON.stringify(out));
+    assert.equal(readsInLock.length, 1, `one read under the lock, not ${readsInLock.length}`);
+    assert.equal(handed.length, 1);
+    const opts = handed[0] as { wallet?: boolean; usage?: { capUsd: number; spentUsd: number; heldUsd: number } };
+    assert.equal(opts.wallet, true);
+    assert.deepEqual({ capUsd: opts.usage?.capUsd, spentUsd: opts.usage?.spentUsd, heldUsd: opts.usage?.heldUsd }, { capUsd: 50, spentUsd: 1, heldUsd: 2 }, "the room is handed the read made under the lock, not the one before it");
+    // Switched off while the call waited for the lock: the read under it
+    // still decides, as before.
+    let n = 0;
+    gw.setGatewayDepsForTests({
+      price: () => PRICE, balance: async () => 50, key: () => "real-key-0000", host: () => "api.anthropic.com", planCover: async () => null,
+      planLock: async (_t, fn) => fn(),
+      entitlement: async () => ({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false }) as never,
+      extraUsage: async () => ({ ...x, on: n++ === 0 }),
+      extraUsageRoom: async () => null,
+    });
+    const raced = await call({ tenant: "acme", kind: "coding", job: "key:k1" });
+    assert.ok("refuse" in raced && raced.refuse.status === 402, JSON.stringify(raced));
+  } finally {
+    gw.setGatewayDepsForTests(null);
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = prev;
+  }
+});
+
 test("a run the wallet 'already paid for' counts closed wallet calls only — an open reservation may still close at nothing (Codex review, round 3)", () => {
   const rows = [
     { costUsd: 0.4, covered: true, status: "closed" },

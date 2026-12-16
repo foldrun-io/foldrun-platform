@@ -141,7 +141,9 @@ export interface GatewayDeps {
    *  held, and the monthly limit (billing().walletOnlyRoom). Null: it does. */
   walletOnlyRoom(tenant: string, usd: number, what?: "tool" | "run" | "payg"): Promise<Refusal | null>;
   /** Whether `usd` more of extra usage fits under the monthly limit. */
-  extraUsageRoom(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean }): Promise<Refusal | null>;
+  /** `usage`: the account's extra usage as this admission already read it
+   *  under the same lock — judged on that, not read a second time. */
+  extraUsageRoom(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; usage?: ExtraUsage | null }): Promise<Refusal | null>;
 }
 
 /** A plan admission's lock costs a connection of its own (db withNamedLock:
@@ -1745,8 +1747,14 @@ export async function admitCall(
     // finishes without it, as above; a run moved onto the platform's key
     // (optInOnly) never does.
     const walletFinish = async () => who.optInOnly !== true && Boolean(inRun) && (await deps.runSpend(who.tenant, inRun!, true)) > 0;
-    if (walletOnly && !(await deps.extraUsage(who.tenant))?.on && !(await walletFinish())) return { refuse: paygOff(ent) };
-    if (subscribed && !(await deps.extraUsage(who.tenant))?.on && !(await walletFinish())) {
+    // Read once under the lock and judged on throughout (16 Dec 2026): each
+    // read is a handful of queries, and every call of the account waits on
+    // this lock in turn — three reads of the same thing made a wallet team's
+    // calls at once queue for over a second (hosted quality gateway:smoke).
+    let usage: { x: ExtraUsage | null } | null = null;
+    const extraNow = async () => (usage ??= { x: await deps.extraUsage(who.tenant) }).x;
+    if (walletOnly && !(await extraNow())?.on && !(await walletFinish())) return { refuse: paygOff(ent) };
+    if (subscribed && !(await extraNow())?.on && !(await walletFinish())) {
       return { refuse: { status: 402, message: "foldrun's models: this call is past your plan and pay as you go is off — top up your wallet and turn it on under Billing → Plans to continue, or wait for the reset", code: "allowance_used" } };
     }
     const refused = await walletRefusal();
@@ -1757,13 +1765,14 @@ export async function admitCall(
     // account with no limit keeps the estimate.
     let bound = walletBound;
     if (subscribed || walletOnly) {
-      if ((await deps.extraUsage(who.tenant))?.capUsd != null) bound = Math.max(walletBound, trueBound);
+      const x = await extraNow();
+      if (x?.capUsd != null) bound = Math.max(walletBound, trueBound);
       const charge = chargeOf(bound);
       // A wallet-only account's room is also its money, read now against
       // every hold (FOL-385) — except a run the wallet already paid for
       // finishing on the grace above, which only the monthly limit binds.
       const finishingRun = walletOnly && (await walletFinish());
-      const over = await deps.extraUsageRoom(who.tenant, charge, walletOnly ? { wallet: true, finishing: finishingRun, grace: finishingRun && !stands.funded } : undefined);
+      const over = await deps.extraUsageRoom(who.tenant, charge, walletOnly ? { wallet: true, finishing: finishingRun, grace: finishingRun && !stands.funded, usage: x } : { usage: x });
       if (over) return { refuse: { ...over, message: `foldrun's models: ${over.message}` } };
       // Past the plan once plan credit pays Claude only (FOL-784): the cap
       // is not enough — the top-ups must hold the call too, beside what is
