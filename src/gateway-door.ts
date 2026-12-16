@@ -83,7 +83,7 @@ import { buffer as streamBuffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { BatchError, recordBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type ToolContinuation, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -1955,7 +1955,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // status is not known, so only the words change.
   if (who.grant.credential === "login" && method === "POST" && pathname === "/v1/messages" && !fromClaudeCode(req.headers["user-agent"])) {
     const raw = await readBody(req);
-    const probe = raw === "too-large" ? null : connectionTestOf(raw);
+    const probe = queued || raw === "too-large" ? null : connectionTestOf(raw);
     // What the client was, never what it said: enough to tell Desktop's
     // test from its chat when a new version changes either.
     opsLog("info", "gateway.not_claude_code", { tenant: who.tenant, key: who.keyId, ...clientOf(req.headers["user-agent"]), answered: probe !== null, ...(probe ? { model: logModel(probe.model) } : {}), ...(raw === "too-large" ? {} : requestShape(raw)) });
@@ -2083,7 +2083,7 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
  *  foldrun's models): a gateway key's own job, or — for a run's call that
  *  came through the egress proxy — the run and its step. */
 export interface ModelCallOptions {
-  batch?: { attempt: string; continuation: ToolContinuation | null };
+  batch?: Pick<BatchWork, "attempt" | "continuation" | "loginRecordPending">;
   /** Provider metadata shared across the rounds of one batch tool loop. */
   toolCallExtras?: ToolCallExtras;
   method: string;
@@ -2745,6 +2745,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
  * same windows as the account's Claude Code calls.
  */
 async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
+  // A refused follow-up lets the batch tool loop save the completed turns for replay.
+  if (opts.batch?.loginRecordPending) return fail(res, 503, "waiting for login usage");
   const { method, pathname, customer } = opts;
   // The key's own limits as written; a subscriber's key has none in dollars,
   // taken off below once the route says so (planKeyLimitsOf, onPlanKey).
@@ -3690,7 +3692,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const now = new Date();
     const batchAttempt = batchMeterAttempt.getStore();
     if (batchAttempt && !metered && call.usage) {
-      await recordBatchLogin(pooled.pool, batchAttempt, { who: caller, call, at: now.toISOString() });
+      const recorded = await recordBatchLogin(pooled.pool, batchAttempt, { who: caller, call, at: now.toISOString() });
+      if (recorded === false && opts.batch) opts.batch.loginRecordPending = true;
     } else {
       await pooled.pool.record(caller, call, now).catch((e) => opsError("gateway.login_record_failed", e));
     }

@@ -19,6 +19,7 @@ type Result = { type: "succeeded"; message: Json } | { type: "errored"; error: J
 export interface BatchWork {
   batch_id: string; custom_id: string; attempt: string; attempts: number; params: Json;
   continuation: ToolContinuation | null;
+  loginRecordPending?: boolean;
   tenant: string; key_id: string; customer: string | null; api_version: string | null; search: string | null; headers: Record<string, string>;
 }
 export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string; receipt?: Json };
@@ -28,7 +29,7 @@ export async function recordBatchLogin(pool: LoginPool, attempt: string, use: Ba
   const now = new Date(use.at);
   // Without provisional accounting, charge the round like a direct call before the next pick.
   if (!usage) return pool.record(use.who, use.call, now).catch(e => opsError("gateway.login_record_failed", e));
-  await txHolding(async (t, client) => {
+  return txHolding(async (t, client) => {
     const live = await t.select({ id: requests.batchId }).from(requests)
       .where(and(eq(requests.attempt, attempt), eq(requests.state, "running"))).for("update");
     if (!live.length) {
@@ -49,6 +50,25 @@ export async function recordBatchLogin(pool: LoginPool, attempt: string, use: Ba
     await t.execute(sql`UPDATE message_batch_requests
       SET login_usage = coalesce(login_usage, '[]'::jsonb) || ${JSON.stringify([use])}::jsonb
       WHERE attempt = ${attempt} AND state = 'running'`);
+    return !!use.receipt;
+  });
+}
+
+// Install missing provisional receipts before the next pick. Counter writes and
+// the receipt commit together, so a retry after a lost acknowledgement is safe.
+async function replayBatchLogins(w: BatchWork) {
+  await txHolding(async (t, client) => {
+    const live = and(eq(requests.attempt, w.attempt), eq(requests.attempts, w.attempts), eq(requests.state, "running"));
+    const [row] = await t.select({ uses: requests.loginUsage }).from(requests).where(live).for("update");
+    if (!row) throw new Error("the batch attempt has ended");
+    const uses = row.uses ?? [];
+    for (const use of uses) {
+      if (use.receipt) continue;
+      const usage = billing().loginPool?.()?.batchUsage;
+      if (!usage) throw new Error("the batch login pool is unavailable");
+      use.receipt = await onConnection(client, () => usage.record(use.who, use.call, new Date(use.at)));
+    }
+    await t.update(requests).set({ loginUsage: uses }).where(live);
   });
 }
 
@@ -100,6 +120,8 @@ export class BatchError extends Error {
 const object = (v: unknown): v is Json => v !== null && typeof v === "object" && !Array.isArray(v);
 const error = (message: string, type = "invalid_request_error"): Json => ({ type: "error", error: { type, message } });
 const limit = (key: string) => Number(setting(`gateway.batch_${key}`));
+// The team can reuse a published extract even when its batch item fails.
+const sharedExtract = sql`(provider = 'foldrun' AND model = 'tool:extract')`;
 
 function paramsProblem(p: unknown): string | null {
   if (!object(p)) return "params must be a Messages object";
@@ -208,7 +230,7 @@ async function stopRequests(t: Db, b: Batch, type: "canceled" | "expired", state
   ) AS attempts`);
   if (locked.rows[0].n) {
     // The statement after the lock sees holds committed while we waited.
-    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE tenant = ${b.tenant} AND batch_attempt IN
+    await t.execute(sql`UPDATE model_usage SET batch_billable = ${sharedExtract} WHERE tenant = ${b.tenant} AND batch_attempt IN
       (SELECT attempt FROM message_batch_requests WHERE ${attempted})`);
     await t.execute(sql`INSERT INTO message_batch_login_settlements (attempt, uses, billable)
       SELECT attempt, login_usage, false FROM message_batch_requests WHERE ${attempted} AND jsonb_array_length(login_usage) > 0`);
@@ -296,8 +318,9 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
     const newAttempt = crypto.randomUUID();
     const [r] = await t.update(requests).set({ state: "running", attempt: sql`coalesce(attempt, ${newAttempt})`, attempts: sql`attempts + 1`, startedAt: sql`now()`, heartbeat: sql`now()` })
       .where(and(eq(requests.batchId, b.id), eq(requests.customId, b.custom_id), eq(requests.state, "pending")))
-      .returning({ params: requests.params, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation });
-    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string) };
+      .returning({ params: requests.params, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation, uses: requests.loginUsage });
+    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string),
+      loginRecordPending: r.uses?.some(use => !use.receipt) };
   });
 }
 
@@ -330,17 +353,30 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
     // The refused model round and any login usage retain their own decision.
     if (keepAttempt) return;
     if (nextAttempt) await t.execute(sql`UPDATE model_usage SET batch_attempt = ${nextAttempt}
-      WHERE batch_attempt = ${w.attempt} AND provider = 'foldrun' AND model = 'tool:extract'
+      WHERE batch_attempt = ${w.attempt} AND ${sharedExtract}
       AND status = 'open' AND settled_key IS NULL AND batch_billable IS NULL`);
     await queueLoginSettlement(t, w.attempt, r.loginUsage, result.type === "succeeded");
-    await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} WHERE batch_attempt = ${w.attempt}`);
+    await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} OR ${sharedExtract} WHERE batch_attempt = ${w.attempt}`);
     if (!retry) await moveCounts(t, b, result.type, 1);
   });
 }
 
+async function dispatch(w: BatchWork, call: Executor, signal: AbortSignal): Promise<Reply> {
+  if (w.loginRecordPending) {
+    try {
+      await replayBatchLogins(w);
+      w.loginRecordPending = false;
+    } catch (e) {
+      opsError("gateway.batch_login_record_failed", e);
+      return { status: 503, body: error("waiting for login usage", "api_error") };
+    }
+  }
+  return batchMeterAttempt.run(w.attempt, () => call(w, signal));
+}
+
 async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   let reply: Reply;
-  try { reply = await batchMeterAttempt.run(w.attempt, () => call(w, signal)); }
+  try { reply = await dispatch(w, call, signal); }
   catch (e) {
     opsError("gateway.batch_call_failed", e, { tenant: w.tenant });
     reply = { status: 500, body: error("the batch call could not be completed", "api_error") };
@@ -349,8 +385,9 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   const result: Result = succeeded ? { type: "succeeded", message: reply.body } : { type: "errored", error: reply.body };
   let retryAt: Date | undefined;
   const code = (reply.body.error as Json)?.code;
-  const busy = reply.status === 503 && (code === "supply_busy" || (code === "unavailable" && !!reply.retryAfter));
-  if ((reply.status === 429 || reply.status === 529 || busy) && w.attempts <= limit("retries")) {
+  const busy = reply.status === 503 && (code === "supply_busy" || ((code === undefined || code === "unavailable") && !!reply.retryAfter));
+  if (w.loginRecordPending && reply.status === 503) retryAt = new Date(Date.now() + 60_000);
+  else if (((reply.status === 429 && code !== "not_claude_code") || reply.status === 529 || busy) && w.attempts <= limit("retries")) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
     retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.attempts, 12), ms || 0)));
