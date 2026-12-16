@@ -60,7 +60,7 @@ import path from "node:path";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { listTenants, workspaceDir, summarizeRun, STORAGE_DIR, type RunRecord } from "../../foldrun-core/src/store.ts";
-import { withFileLock, type FileRecord } from "../../foldrun-core/src/storage.ts";
+import { STORAGE_UPLOADS_DOC, withFileLock, type FileRecord } from "../../foldrun-core/src/storage.ts";
 import type { TriggerEvent } from "../../foldrun-core/src/trigger-log.ts";
 import { sql } from "drizzle-orm";
 import { tx, db, type Db } from "./db.ts";
@@ -288,9 +288,10 @@ async function copyTriggerLog(tenant: string, workspace: string, fence: Fence): 
   return keep.length;
 }
 
-function readIndexFile(file: string): FileRecord[] {
-  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { files?: FileRecord[] };
-  return (raw.files ?? []).filter((f) => f && typeof f.path === "string" && typeof f.sha === "string" && Number.isFinite(f.size));
+function readIndexFile(file: string) {
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { files?: FileRecord[]; uploads?: object };
+  const files = (raw.files ?? []).filter((f) => f && typeof f.path === "string" && typeof f.sha === "string" && Number.isFinite(f.size));
+  return { files, uploads: raw.uploads };
 }
 
 /** The storage index into rows (the blobs stay where they are). `exact`: the
@@ -298,14 +299,15 @@ function readIndexFile(file: string): FileRecord[] {
  *  its row too. An index that cannot be read stops the workspace's move. */
 async function copyIndex(tenant: string, workspace: string, fence: Fence, force: boolean, exact: boolean): Promise<number> {
   const file = indexFileOf(tenant, workspace);
-  let files: FileRecord[];
+  let index: ReturnType<typeof readIndexFile>;
   try {
-    files = readIndexFile(file);
+    index = readIndexFile(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
     opsLog("warn", "records.import_skipped", { tenant, workspace, kind: "storage_index", reason: "unreadable" });
     throw new Error(`the storage index of ${tenant}/${workspace} cannot be read`);
   }
+  const { files, uploads } = index;
   for (let i = 0; i < files.length; i += CHUNK) {
     await tx(async (t) => {
       await assertFence(t, fence);
@@ -319,12 +321,21 @@ async function copyIndex(tenant: string, workspace: string, fence: Fence, force:
         });
     });
   }
-  if (exact) {
-    await tx(async (t) => {
-      await assertFence(t, fence);
+  await tx(async (t) => {
+    await assertFence(t, fence);
+    // Publish the same registration state that was committed with the local
+    // index. The settle repeats this copy if a registration landed meanwhile.
+    if (uploads) {
+      await t.execute(sql`INSERT INTO workspace_docs (tenant, workspace, kind, key, data)
+        VALUES (${tenant}, ${workspace}, ${STORAGE_UPLOADS_DOC}, ${workspace}, ${JSON.stringify(uploads)}::jsonb)
+        ON CONFLICT (tenant, workspace, kind, key) DO UPDATE SET data = excluded.data, updated_at = now()`);
+    } else {
+      await t.execute(sql`DELETE FROM workspace_docs WHERE tenant = ${tenant} AND workspace = ${workspace} AND kind = ${STORAGE_UPLOADS_DOC}`);
+    }
+    if (exact) {
       await t.execute(sql`DELETE FROM workspace_files WHERE tenant = ${tenant} AND workspace = ${workspace} AND path NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(files.map((f) => f.path))}::jsonb))`);
-    });
-  }
+    }
+  });
   return files.length;
 }
 
@@ -388,11 +399,12 @@ async function settleWorkspace(tenant: string, workspace: string, fence: Fence, 
         const n = await copyIndex(tenant, workspace, fence, true, !before);
         if (!seen) counts.storageFiles += n;
       }
-    } else if (!before) {
-      // No index on files means no stored files: so none in the rows either.
+    } else {
+      // No file index issued any current upload ids. Keep legacy file rows.
       await tx(async (t) => {
         await assertFence(t, fence);
-        await t.execute(sql`DELETE FROM workspace_files WHERE tenant = ${tenant} AND workspace = ${workspace}`);
+        if (!before) await t.execute(sql`DELETE FROM workspace_files WHERE tenant = ${tenant} AND workspace = ${workspace}`);
+        await t.execute(sql`DELETE FROM workspace_docs WHERE tenant = ${tenant} AND workspace = ${workspace} AND kind = ${STORAGE_UPLOADS_DOC}`);
       });
     }
   };
@@ -479,7 +491,7 @@ async function setAsideWorkspace(tenant: string, workspace: string, counts: Impo
   if (fs.existsSync(index)) {
     let same = false;
     try {
-      const files = readIndexFile(index);
+      const { files } = readIndexFile(index);
       const r = await p.query("SELECT path, sha, size FROM workspace_files WHERE tenant = $1 AND workspace = $2", [tenant, workspace]);
       const have = new Map(r.rows.map((x) => [x.path as string, `${x.sha}:${Number(x.size)}`]));
       same = files.length === have.size && files.every((f) => have.get(f.path) === `${f.sha}:${f.size}`);

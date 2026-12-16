@@ -98,11 +98,19 @@ if (!url) {
 
   test("runs, trigger log and storage index move; the files are set aside; the unreadable one is set aside by name", async () => {
     const { importRecordsFiles } = await import("../src/records-import.ts");
+    const file = path.join(root, T, "storage", "desk", "index.json");
+    const index = JSON.parse(fs.readFileSync(file, "utf8"));
+    const ticket = { path: "a.txt", sha: "a".repeat(64), size: 5, expiresAt: Date.now() + 60_000 };
+    const uploads = { [crypto.randomUUID()]: ticket, [crypto.randomUUID()]: { ...ticket, consumed: true } };
+    fs.writeFileSync(file, JSON.stringify({ ...index, uploads }));
     const c = (await importRecordsFiles()).counts;
     assert.deepEqual(c, { runs: 3, runsSkipped: 1, triggerEvents: 2, storageFiles: 2, strays: 0 });
     assert.equal(await count("run_records"), 3);
     assert.equal(await count("trigger_events"), 2);
     assert.equal(await count("workspace_files"), 2);
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { STORAGE_UPLOADS_DOC } = await import("../../foldrun-core/src/storage.ts");
+    assert.deepEqual(pgRecords({ routed: false }).docs!.get(T, "desk", STORAGE_UPLOADS_DOC, "desk"), uploads);
     const runs = path.join(ws("desk"), "runs");
     assert.deepEqual(fs.readdirSync(runs).filter((f) => f.endsWith(".json") && !f.startsWith(".")), [], "nothing is left that a list would read as a run");
     assert.ok(fs.existsSync(path.join(runs, `run-torn.json.unreadable-${day}`)), "the unreadable one is kept to look at, under another name");
