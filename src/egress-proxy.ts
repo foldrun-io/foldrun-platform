@@ -3921,8 +3921,9 @@ async function forwardExchange(
       }
       gatewayBody = Buffer.concat(chunks);
       // FOL-603: a run's Claude Code asks for the same betas; their parts go with them.
+      // On Messages, keep fast speed for admission and forward its beta only on an admitted fast call.
       if (SUPPLY_PROVIDERS[providerName].format === "anthropic") {
-        const kept = withoutDroppedBetaParts(req.headers, gatewayBody);
+        const kept = withoutDroppedBetaParts(req.headers, gatewayBody, pathname.endsWith("/v1/messages"));
         logDroppedParts(kept.dropped, lease.tenant, "egress");
         gatewayBody = kept.body ?? gatewayBody;
       }
@@ -4086,10 +4087,6 @@ async function forwardExchange(
     const authName = supplyProvider.auth === "x-api-key" ? "x-api-key" : "authorization";
     const authValue = Object.entries(headers).find(([name]) => name.toLowerCase() === authName)?.[1];
     const credentials: Record<string, string> = typeof authValue === "string" ? { [authName]: authValue } : {};
-    const upstreamHeaders = modelRequestHeaders(headers, credentials, supplyProvider.format === "anthropic" ? "anthropic" : "other");
-    if (supplyProvider.format === "anthropic") logDroppedBetas(headers, lease.tenant, "egress");
-    for (const name of Object.keys(headers)) delete headers[name];
-    Object.assign(headers, upstreamHeaders);
     const admitted = await admitCall(
       // The run's or the job's, as at foldrun's door: the cloud on top-ups (owner, 16 Dec 2026; Codex). A job's customer
       // was never on this path's payer; kept so.
@@ -4101,6 +4098,11 @@ async function forwardExchange(
     );
     // Every 503 admission gives is a read that failed just now (model-gateway.ts).
     if ("refuse" in admitted) return supplyCall.refuse(admitted.refuse.status, admitted.refuse.message, admitted.refuse.status === 503);
+    const fastMode = "metered" in admitted && admitted.call.fastMode;
+    const upstreamHeaders = modelRequestHeaders(headers, credentials, supplyProvider.format === "anthropic" ? "anthropic" : "other", fastMode);
+    if (supplyProvider.format === "anthropic") logDroppedBetas(headers, lease.tenant, "egress", fastMode);
+    for (const name of Object.keys(headers)) delete headers[name];
+    Object.assign(headers, upstreamHeaders);
     // FOL-508: only the route's documented query parameters go on.
     {
       const cut = url.text.search(/[?#]/);

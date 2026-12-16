@@ -47,7 +47,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
@@ -2293,7 +2293,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     // Already read by the caller: checked here too (FOL-508), whatever
     // credential it goes out on. A body that is not a JSON object is the
     // route's own 400 below.
-    const kept = withoutDroppedBetaParts(req.headers, opts.body);
+    const kept = withoutDroppedBetaParts(req.headers, opts.body, opts.pathname === "/v1/messages");
     logDroppedParts(kept.dropped, who.tenant, "gateway");
     const ref = providerStateRef(jsonObjectOf(kept.body ?? opts.body) ?? {}, "pooled");
     if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, ref.slice(0, 80));
@@ -2307,7 +2307,8 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // mode's speed) leaves with the beta, before any check reads the body: a
   // 400 for a feature the gateway never turns on helps nobody. Auto mode's
   // safeguards is not one of them (gateway-identity.ts).
-  const kept = withoutDroppedBetaParts(req.headers, raw);
+  // Messages now keeps an explicit fast speed so admission can check its price.
+  const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
   const body = kept.body ?? raw;
   let json: Record<string, unknown> | null = null;
@@ -2646,9 +2647,6 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The key's own limits as written; a subscriber's key has none in dollars,
   // taken off below once the route says so (planKeyLimitsOf, onPlanKey).
   let meterAs: CallWho = opts.meterAs ?? { tenant: who.tenant, kind: "coding", job: meterJobOf(who.keyId, who.grant), jobLimits: { capUsd: who.grant.capUsd ?? null, dailyUsd: who.grant.dailyUsd ?? null, ...(who.grant.credential === "account" && typeof who.grant.walletUsd === "number" ? { walletUsd: Math.max(0, who.grant.walletUsd) } : {}) }, ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
-  // On a login key, what reaches the platform's API keys is extra usage the
-  // wallet pays: never the plan's allowance (Codex review, 20 Nov 2026).
-  let meterPaid: CallWho = who.grant.credential === "login" ? { ...meterAs, planCover: false } : meterAs;
   let poolOnly = opts.poolOnly === true;
   // An account key put on the subscription's login by the account's route.
   let routedLogin = false;
@@ -2689,7 +2687,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // door was handed, as a round's tools are paid; else the key's own, as /v1/browse and /v1/docs are paid).
     // On the call's own provider, as a server-tool round's tools are held (Codex): an install that does not offer
     // Anthropic still holds a read.
-    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
+    const payer = async () => {
+      const toolWho = opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined);
+      return { who: asSentRoute.fastMode ? { ...toolWho, topUpsOnly: true as const } : toolWho, provider: asSentRoute.provider };
+    };
     // Nor read, where reads are charged, for a call the door will refuse whatever it reads (Codex): a model with no
     // price (not for sale, model_unavailable), or another provider's on a Claude login key (its 403).
     // A token count another provider cannot answer is estimated with no body (routeOf): its model is the request's.
@@ -2705,6 +2706,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const route = routeOf(method, pathname, mapped, opts.fromLease?.provider);
   if ("error" in route) return fail(res, route.status, route.error, {}, route.code);
   const provider = route.provider;
+  if (route.fastMode) meterAs = { ...meterAs, topUpsOnly: true };
+  // On a login key, what reaches the platform's API keys is extra usage the
+  // wallet pays: never the plan's allowance (Codex review, 20 Nov 2026).
+  // Fast mode draws on bought top-ups even when the call stays on a pooled login.
+  let meterPaid: CallWho = who.grant.credential === "login" ? { ...meterAs, planCover: false } : meterAs;
   // A round's tools are paid as the round is (FOL-313): the login's own
   // until something below meters it otherwise.
   if (res instanceof CaptureResponse) res.meterWho = { who: who.grant.credential === "login" ? loginTools(meterAs) : meterPaid, provider };
@@ -2911,7 +2917,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // A login key's call naming an end customer is the wallet's in full too,
   // never inside the plan's share: its customer's limits count every dollar
   // (Codex, 2 Dec 2026).
-  if (who.grant.credential === "login" && !meteredOnLogin && (customer || who.requireCustomer)) {
+  // Fast mode also needs a wallet hold when the login key names no customer.
+  if (who.grant.credential === "login" && !meteredOnLogin && (route.fastMode || customer || who.requireCustomer)) {
     meteredOnLogin = true;
     meterPaid = { ...meterAs, planCover: false };
   }
@@ -3062,7 +3069,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Admitted and metered above; sent on the operator's credential.
       credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
       if (operator.kind === "login") betaExtra = OAUTH_BETA;
-    } else if (!extraOnLogin && !(meteredOnLogin && !onWallet)) {
+    } else if (!extraOnLogin && !(meteredOnLogin && !onWallet && !onPlatform)) {
       const key = supplyKeyOf(provider);
       // A subscription login for this provider first, where the operator has
       // one with room for the model; the key when none has (FOL-549).
@@ -3165,8 +3172,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // was dropped, and every translated call (OpenAI, Gemini) went out with
     // none (since FOL-337; found in FOL-416's review).
     ? modelRequestHeaders({ "content-type": "application/json" }, credential, "other")
-    : modelRequestHeaders(req.headers, credential, SUPPLY_PROVIDERS[provider].format === "anthropic" ? "anthropic" : "other");
-  if (!xlate && SUPPLY_PROVIDERS[provider].format === "anthropic") logDroppedBetas(req.headers, who.tenant, "gateway");
+    : modelRequestHeaders(req.headers, credential, SUPPLY_PROVIDERS[provider].format === "anthropic" ? "anthropic" : "other", metered?.fastMode);
+  if (!xlate && SUPPLY_PROVIDERS[provider].format === "anthropic") logDroppedBetas(req.headers, who.tenant, "gateway", metered?.fastMode);
   if (betaExtra) {
     const have = (headers["anthropic-beta"] ?? "").split(",").map((b) => b.trim()).filter(Boolean);
     if (!have.includes(betaExtra)) headers["anthropic-beta"] = [...have, betaExtra].join(",");
@@ -3424,7 +3431,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           const onKey = poolOnly && next.refuse.supply === true;
           // No foldrun API key to go on: the logins are busy, said with when.
           const isBusy = (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
-          const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey) : next.refuse;
+          const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey && !route.fastMode) : next.refuse;
           if (isBusy || no) {
             // UNSENT, and "nothing was charged", only once the hold's close
             // at nothing has landed: one that did not may still settle at
@@ -4576,7 +4583,7 @@ export function withClaudeCodeIdentity(body: Buffer | null): Buffer | null {
 const SERVED = new Set<SupplyProviderName>(["anthropic", "deepseek", "moonshot", "openai", "gemini", "zai", "qwen", "minimax", "mimo", "bedrock"]);
 
 type Route =
-  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number }
+  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number; fastMode?: true }
   | { error: string; status: number; code?: string };
 
 /** Where a call goes: the provider, its path, and the body with the model
@@ -4748,13 +4755,15 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
   if (!r) return { code: "model_unavailable", error: `${named}: no provider of that name — write anthropic/, openai/, gemini/, deepseek/, kimi/, zai/, qwen/, minimax/, mimo/ or bedrock/ before the model, or a model name with a known prefix (claude-, gpt-, gemini-, deepseek-, kimi-, glm-, qwen, minimax-, mimo-)`, status: 400 };
   if (!SERVED.has(r.provider)) return { code: "model_unavailable", error: `${r.provider}'s models are not offered through the gateway`, status: 400 };
   const sp = SUPPLY_PROVIDERS[r.provider];
+  const { fast, refuse } = messageSpeed(r.provider, r.model, pathname === "/v1/messages" ? json.speed : undefined);
+  if (refuse) return { error: refuse.message, status: refuse.status, code: refuse.code };
   if (pathname === "/v1/messages/count_tokens") {
     if (r.provider === "anthropic") return { provider: "anthropic", path: pathname, body: rewrite(json, named, r.model, body) };
     // No count route there: about four bytes a token, marked as an estimate.
     return { provider: r.provider, path: pathname, body: null, estimate: Math.ceil((body?.byteLength ?? 0) / 4) };
   }
   const path = r.provider === "anthropic" ? pathname : sp.metered[0]!;
-  return { provider: r.provider, path, body: rewrite(json, named, r.model, body) };
+  return { provider: r.provider, path, body: rewrite(json, named, r.model, body), ...(fast ? { fastMode: true } : {}) };
 }
 
 function rewrite(json: Record<string, unknown>, named: string, model: string, body: Buffer | null): Buffer | null {

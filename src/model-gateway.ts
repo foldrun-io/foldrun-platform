@@ -252,7 +252,31 @@ let deps: GatewayDeps = realDeps;
 /** A model's price on foldrun's list, by the same lookup admitCall refuses
  *  with: the door's model list keeps only what this says yes to. */
 export function listedPrice(provider: SupplyProviderName, model: string): ModelPrice | null {
-  return deps.price(provider, model);
+  return isFastPriceRow(provider, model) ? null : deps.price(provider, model);
+}
+
+/** In billing.model_prices, anthropic/fast:<model> has the same token,
+ *  cache and output-limit columns as anthropic/<model>. Only the latter
+ *  is a model ID the caller can send. */
+export function isFastPriceRow(provider: string, model: string): boolean {
+  return provider === "anthropic" && model.startsWith("fast:");
+}
+
+interface FastPrice {
+  standard: ModelPrice;
+  rate: ModelPrice;
+}
+
+/** Check the wallet margin and snapshot both prices before reserving the call. */
+export function messageSpeed(provider: SupplyProviderName, model: string, speed: unknown): { fast?: FastPrice; refuse?: Refusal } {
+  if (isFastPriceRow(provider, model)) return { refuse: { status: 400, message: 'name the Claude model and send speed: "fast" to use fast mode', code: "model_unavailable" } };
+  if (speed !== "fast") return {};
+  const rate = provider === "anthropic" ? deps.price(provider, `fast:${model}`) : null;
+  const standard = rate && listedPrice(provider, model);
+  if (!rate || !standard || priceProblem(SUPPLY_PROVIDERS[provider], rate) || priceProblem(SUPPLY_PROVIDERS[provider], standard) || chargeMargin() < 1.20) {
+    return { refuse: { status: 400, message: `foldrun's models: fast mode is not offered for ${provider}/${model} — send the request at standard speed`, code: "premium_not_offered", detail: "speed" } };
+  }
+  return { fast: { standard, rate } };
 }
 
 /** For tests: replace what the gateway asks the outside world. */
@@ -646,7 +670,8 @@ const OPENAI_PARTS = new Set(["text", "image_url"]);
  * call on a Claude login or the operator's unmetered credential is checked
  * with this alone, because there the rest of the body is the
  * subscription's to judge (FOL-340). The answer names the field, never the
- * caller's value. Null when the body is not JSON or asks for none. */
+ * caller's value. Null when the body is not JSON or asks for none.
+ * Metered Anthropic Messages calls can now buy fast speed at its listed price. */
 export function premiumAsk(body: Buffer | null): string | null {
   const j = jsonObject(body);
   if (!j) return null;
@@ -685,7 +710,10 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): Bod
     return null;
   }
   const allowed = p.format === "anthropic" ? ANTHROPIC_FIELDS : p.format === "responses" ? RESPONSES_FIELDS : OPENAI_FIELDS;
-  for (const k of Object.keys(json)) if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
+  for (const k of Object.keys(json)) {
+    if (k === "speed" && p.name === "anthropic" && (json.speed === "fast" || json.speed === "standard")) continue;
+    if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
+  }
   // Only the standard tier is the price list's.
   const tier = json.service_tier;
   if (tier !== undefined && !(p.format === "anthropic" ? tier === "standard_only" : tier === "auto" || tier === "default")) {
@@ -832,6 +860,8 @@ export class UsageReader {
   private jsonBytes = 0;
   private overflow = false;
   private usage: UsageTokens | null = null;
+  /** A later usage chunk may omit the speed reported at message_start. */
+  fast?: boolean;
   /** The reply said its last word on usage: Anthropic's message_delta,
    *  OpenAI's usage chunk, a JSON reply's usage. A stream that stopped
    *  before it (an error event, then a clean end) is not complete. */
@@ -1070,6 +1100,7 @@ export class UsageReader {
     }
     // Anthropic: message_start carries input and cache, message_delta the
     // running output (and, on newer APIs, the inputs again): later wins.
+    if (x.speed === "fast" || x.speed === "standard") this.fast = x.speed === "fast";
     const input = n(x.input_tokens);
     const output = n(x.output_tokens);
     const cw = n(x.cache_creation_input_tokens);
@@ -1089,6 +1120,7 @@ export interface MeteredCall {
   id: string;
   provider: SupplyProviderName;
   model: string;
+  fastMode?: true;
   /** The reply's headers are in: its content type decides how it is read. */
   start(contentType: string | null): void;
   feed(chunk: Uint8Array): void;
@@ -1142,7 +1174,8 @@ export interface CallWho {
    *  draft, the assistant), paid from the wallet's top-ups alone, as a
    *  wallet-only model is: no plan credit, no pay-as-you-go switch, refused
    *  up front with nothing topped up (owner, 16 Dec 2026: "every thing in
-   *  cloud pays from cloud"; the subscription is the /v1/messages door). */
+   *  cloud pays from cloud"; the subscription is the /v1/messages door).
+   *  Fast Messages calls and their tools also draw on top-ups alone. */
   topUpsOnly?: true;
   /** True: past the plan this call reaches the wallet only by the account's
    *  own pay-as-you-go switch — no "a run in flight finishes" exception. A
@@ -1486,14 +1519,19 @@ export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, u
  * kept on the provider's side, or whose body cannot be read as a JSON object
  * (it is not sent on for the provider to read its own way). Null when the
  * call is none of the Anthropic-shaped message routes or is clean.
- */
+ * A Messages request for fast speed must also pass the fast price check. */
 export function bodyStateRefusal(provider: SupplyProviderName, pathname: string, body: Buffer | null): Refusal | null {
-  if (SUPPLY_PROVIDERS[provider].format !== "anthropic") return null;
-  if (!pathname.endsWith("/v1/messages") && !pathname.endsWith("/v1/messages/count_tokens")) return null;
+  return inspectMessage(provider, pathname, body).refuse ?? null;
+}
+
+function inspectMessage(provider: SupplyProviderName, pathname: string, body: Buffer | null): { refuse?: Refusal; fast?: FastPrice } {
+  if (SUPPLY_PROVIDERS[provider].format !== "anthropic") return {};
+  if (!pathname.endsWith("/v1/messages") && !pathname.endsWith("/v1/messages/count_tokens")) return {};
   const json = jsonObject(body);
-  if (!json) return { status: 400, message: "the request body is not a JSON object", code: PROVIDER_STATE_CODE };
+  if (!json) return { refuse: { status: 400, message: "the request body is not a JSON object", code: PROVIDER_STATE_CODE } };
   const ref = providerStateRef(json, "pooled");
-  return ref ? { status: 400, message: providerStateMessage(ref), code: PROVIDER_STATE_CODE } : null;
+  if (ref) return { refuse: { status: 400, message: providerStateMessage(ref), code: PROVIDER_STATE_CODE } };
+  return typeof json.model === "string" ? messageSpeed(provider, json.model.trim(), pathname.endsWith("/v1/messages") ? json.speed : undefined) : {};
 }
 
 export async function admitCall(
@@ -1515,10 +1553,8 @@ export async function admitCall(
   // FOL-508: a call on the platform's key is pooled supply — nothing kept on
   // the provider's side, on the free route too (a token count reaches the
   // provider as well; readCall below runs on the metered one only).
-  if (!fixed) {
-    const stateRefusal = bodyStateRefusal(provider, pathname, body);
-    if (stateRefusal) return { refuse: stateRefusal };
-  }
+  const { fast, refuse } = fixed ? {} : inspectMessage(provider, pathname, body);
+  if (refuse) return { refuse };
   const standing = supplyStanding(who.tenant);
   if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
   const stands = await standingOf(who.tenant, provider);
@@ -1559,7 +1595,7 @@ export async function admitCall(
   // same top-ups-only rule, no switch — topping up is the consent.
   const toolTopUp = !!fixed && billing().planClaudeOnly?.() === true;
   const cloudCall = who.topUpsOnly === true;
-  const walletOnlyCall = cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
+  const walletOnlyCall = !!fast || cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
   let toppedUp: number | null = null;
   if (walletOnlyCall && !exemptAccount) {
@@ -1568,7 +1604,10 @@ export async function admitCall(
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
-    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: cloudCall ? cloudTopUpRefusal() : toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
+    if (!(toppedUp !== null && toppedUp > 0)) {
+      if (fast) return { refuse: walletOnlyRefusal(provider, `${readModelName(body)} fast mode`) };
+      return { refuse: cloudCall ? cloudTopUpRefusal() : toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
+    }
   }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and
@@ -1634,9 +1673,10 @@ export async function admitCall(
   // read above only says whether there is a plan.
   const planned = cover !== null;
   if (planRefusal && !planned) return { refuse: planRefusal };
-  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), (model) => deps.price(provider, model)?.maxOutputTokens ?? null, (model) => deps.price(provider, model)?.cacheWritePerMTok != null);
+  const ceiling = (model: string) => fast ? Math.min(fast.standard.maxOutputTokens, fast.rate.maxOutputTokens) : deps.price(provider, model)?.maxOutputTokens ?? null;
+  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), ceiling, (model) => deps.price(provider, model)?.cacheWritePerMTok != null);
   if ("status" in read) return { refuse: read };
-  const modelPrice = fixed ? null : deps.price(provider, read.model);
+  const modelPrice = fixed ? null : fast?.standard ?? deps.price(provider, read.model);
   // A model the console's price list does not name is not for sale. Its
   // code says so, so the answer leads with "pick a model foldrun offers",
   // not "check your plan and wallet" (FOL-591: Claude Code's Sonnet 5 calls
@@ -1654,11 +1694,19 @@ export async function admitCall(
   // prompt bound: every byte a token, each image and a document at their
   // own bounds (FOL-604) — the card is never chosen on a guess.
   const promptBound = fixed ? 0 : read.inline?.documents ? WALLET_BOUND_DOCUMENT_TOKENS : promptBoundOf(read.body.byteLength, read.mediaTokens + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS);
-  const estimate = fixed ? fixed.usd : estimateOf(read.body.byteLength, read.maxTokens, price, read.mediaTokens, true, promptBound);
+  const estimateAt = (rate: ModelPrice) => estimateOf(read.body.byteLength, read.maxTokens, rate, read.mediaTokens, true, promptBound);
+  const standardEstimate = fixed ? fixed.usd : estimateAt(price);
+  const fastEstimate = fast ? estimateAt(fast.rate) : standardEstimate;
+  // The provider can serve either speed. Reserve enough for either reply.
+  const estimate = Math.max(standardEstimate, fastEstimate);
   // A call an account key's wallet budget pays is held at a true upper
   // bound — every input byte a token — so a close can never take the key
   // past what its owner allowed (Codex review, FOL-208).
-  const trueBound = fixed ? fixed.usd : read.inline?.documents ? estimateOf(0, read.maxTokens, price, WALLET_BOUND_DOCUMENT_TOKENS, false, promptBound) : estimateOf(read.body.byteLength * 3, read.maxTokens, price, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false, promptBound);
+  const boundAt = (rate: ModelPrice) => read.inline?.documents
+    ? estimateOf(0, read.maxTokens, rate, WALLET_BOUND_DOCUMENT_TOKENS, false, promptBound)
+    : estimateOf(read.body.byteLength * 3, read.maxTokens, rate, read.mediaTokens + WALLET_BOUND_EXTRA_TOKENS + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS, false, promptBound);
+  const standardBound = fixed ? fixed.usd : boundAt(price);
+  const trueBound = fast ? Math.max(standardBound, boundAt(fast.rate)) : standardBound;
   const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had
@@ -1858,6 +1906,7 @@ export async function admitCall(
     id: held.id,
     provider,
     model: read.model,
+    ...(fast ? { fastMode: true } : {}),
     start(contentType) {
       reader = new UsageReader(p.format, contentType);
       streamed = /text\/event-stream/i.test(contentType ?? "");
@@ -1888,6 +1937,7 @@ export async function admitCall(
           // client that hangs up nothing for free: it is billed every token
           // it was sent, and what it was not sent it never had.
           const usage = reader?.billable(complete, () => Math.min(read.maxTokens ?? price.maxOutputTokens, price.maxOutputTokens)) ?? null;
+          const fastPrice = reader?.fast === false ? undefined : fast;
           if (call.freeEmptyStream === true && streamed && reader && !reader.deliveredOutput()) {
             // A pot account's streamed login reply that delivered no output
             // (FOL-713 B3c): nothing, whether or not it said its usage — the
@@ -1896,10 +1946,11 @@ export async function admitCall(
             result = { costUsd: 0, estimated: false };
           } else if (!usage) {
             // Billed at the estimate, never at a wallet bound held above it (Codex).
-            decided = { estimated: true, costUsd: estimate };
-            result = { costUsd: estimate, estimated: true };
+            const costUsd = fastPrice ? fastEstimate : standardEstimate;
+            decided = { estimated: true, costUsd };
+            result = { costUsd, estimated: true };
           } else {
-            const cost = costOf(usage, price);
+            const cost = costOf(usage, fastPrice?.rate ?? price);
             decided = { tokens: usage, costUsd: cost };
             result = { costUsd: cost, estimated: false };
           }
