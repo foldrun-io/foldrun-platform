@@ -410,6 +410,52 @@ test("file ops: view shows whole lines up to the stream cap, and says how many",
   }
 });
 
+test("file ops: str_replace's diff is the whole lines touched, from the file's own line boundaries (Codex review)", async () => {
+  const { s, post } = await service();
+  const ed = async (id: string, start: string, old_str: string, new_str: string) => {
+    await post({ id: `${id}c`, op: "create", path: `${id}.txt`, file_text: start });
+    const r = cj.readCodeStream(await post({ id, op: "str_replace", path: `${id}.txt`, old_str, new_str }), JOB);
+    assert.ok("result" in r && r.result.file, JSON.stringify(r));
+    return r.result.file;
+  };
+  try {
+    assert.deepEqual(await ed("d1", "aaa\n", "aaa\n", "bbb\n"), { old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: ["-aaa", "+bbb"] }, "at the end of the file: no phantom line");
+    assert.deepEqual(await ed("d2", "x\naaa\ny\n", "aaa\n", ""), { old_start: 2, old_lines: 1, new_start: 2, new_lines: 0, lines: ["-aaa"] }, "a deleted line is zero new lines");
+    assert.deepEqual(await ed("d3", "a\nb\n", "a\n", "x"), { old_start: 1, old_lines: 2, new_start: 1, new_lines: 1, lines: ["-a", "-b", "+xb"] }, "a line break removed joins the next line, and the diff says so");
+    assert.deepEqual(await ed("d4", "one\ntwo", "two", "2"), { old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-two", "+2"] }, "no newline at the end of the file");
+  } finally {
+    s.close();
+  }
+});
+
+test("file ops: a BOM, a long line and a long file name (Codex review)", async () => {
+  const { s, post } = await service({ streamMax: 1000 });
+  const run = async (id: string, body: Record<string, unknown>) => {
+    const r = cj.readCodeStream(await post({ id, ...body }), JOB);
+    assert.ok("result" in r, JSON.stringify(r));
+    return r.result;
+  };
+  try {
+    await run("b1", { command: "printf '\\xef\\xbb\\xbfkeep\\nchange\\n' > bom.txt", timeout_s: 5 });
+    assert.equal((await run("b2", { op: "str_replace", path: "bom.txt", old_str: "change", new_str: "changed" })).exit_code, 0);
+    const bytes = await run("b3", { command: "head -c 3 bom.txt | od -An -tx1 | tr -d ' \\n'", timeout_s: 5 });
+    assert.equal(bytes.stdout, "efbbbf", "the BOM stays: an edit changes only what it names");
+    await run("l1", { command: "head -c 5000 /dev/zero | tr '\\0' a > long.txt", timeout_s: 5 });
+    assert.match((await run("l2", { op: "view", path: "long.txt" })).file_error!.message, /line 1 is longer than 1000 bytes/);
+    const big = await run("l3", { op: "str_replace", path: "long.txt", old_str: "aaaa", new_str: "b" });
+    assert.match(big.file_error?.message ?? "", /occurs/);
+    await run("l4", { command: "{ printf 'x%.0s' $(seq 1 3000); printf 'MARK'; } > one.txt", timeout_s: 5 });
+    const cut = await run("l5", { op: "str_replace", path: "one.txt", old_str: "MARK", new_str: "y" });
+    const f = cut.file as { lines: string[]; old_lines: number; new_lines: number } | undefined;
+    assert.ok(f && f.old_lines === 1 && f.new_lines === 1, JSON.stringify(cut).slice(0, 200));
+    assert.ok(f!.lines.join("\n").length <= 1000 && /\[line cut\]/.test(f!.lines[0]), "the diff is bounded, the counts exact");
+    const name = "n".repeat(240) + ".txt";
+    assert.deepEqual((await run("n1", { op: "create", path: name, file_text: "ok" })).file, { is_file_update: false }, "a long but valid name is writable");
+  } finally {
+    s.close();
+  }
+});
+
 test("checkFileOp: the gateway's check of a file op, before anything is held", () => {
   assert.deepEqual(cj.checkFileOp({ op: "view", path: "a" }), { op: { op: "view", path: "a" } });
   assert.deepEqual(cj.checkFileOp({ op: "view", path: "a", view_range: [3, -1] }), { op: { op: "view", path: "a", view_range: [3, -1] } });
@@ -419,6 +465,8 @@ test("checkFileOp: the gateway's check of a file op, before anything is held", (
     { op: "view", path: "a", view_range: [3, 2] }, { op: "create", path: "a" }, { op: "create", path: "a", file_text: "x\0" },
     { op: "create", path: "a", file_text: "x".repeat(cj.CODE_LIMITS.fileTextMax + 1) }, { op: "str_replace", path: "a", old_str: "", new_str: "b" },
     { op: "str_replace", path: "a", old_str: "x", new_str: "x" }, { op: "view", path: "a", command: "ls" },
+    { op: "constructor", path: "a" }, { op: "toString", path: "a" }, { op: "view", path: "p".repeat(4097) },
+    { op: "str_replace", path: "a", old_str: "\u0001".repeat(cj.CODE_LIMITS.fileTextMax), new_str: "\u0002".repeat(cj.CODE_LIMITS.fileTextMax) },
   ]) assert.ok("error" in cj.checkFileOp(bad), JSON.stringify(bad)?.slice(0, 80));
 });
 

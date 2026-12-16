@@ -189,6 +189,8 @@ async function call(req, res, opts) {
 // ---------------------------------------------------------------- file ops
 
 const FILE_OPS = new Set(["view", "create", "str_replace"]);
+const CUT_MARK = "… [line cut]";
+const CUT_MARK_BYTES = Buffer.byteLength(CUT_MARK, "utf8");
 
 class FileOpError extends Error {
   constructor(code, message) {
@@ -247,7 +249,7 @@ function readText(file, max) {
   const buf = fs.readFileSync(file);
   let text;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); // a BOM is kept: an edit changes only what it names
   } catch {
     throw bad("not a UTF-8 text file: read it with bash");
   }
@@ -258,7 +260,8 @@ function readText(file, max) {
 /** Write through a temporary file in the same directory, then rename: a cut write never leaves half a file. */
 function writeText(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  // A short name of its own: a long file name plus a suffix could pass the file system's 255-byte limit.
+  const tmp = path.join(path.dirname(file), `.fr-${crypto.randomBytes(6).toString("hex")}.tmp`);
   try {
     let mode = 0o644;
     try { mode = fs.statSync(file).mode & 0o777; } catch {}
@@ -310,7 +313,10 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
     for (let i = from; i <= to; i++) {
       const l = lines[i - 1];
       const add = Buffer.byteLength(l, "utf8") + (shown.length ? 1 : 0);
-      if (shown.length && size + add > streamMax) break;
+      if (size + add > streamMax) {
+        if (!shown.length) throw bad(`line ${i} is longer than ${streamMax} bytes: read it with bash (head -c, cut)`);
+        break;
+      }
       shown.push(l);
       size += add;
     }
@@ -340,20 +346,34 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   const at = starts(text, from);
   if (at.length === 0) throw bad("old_str was not found in the file: view it and copy the text exactly");
   if (at.length > 1) throw bad(`old_str occurs ${at.length} times: add surrounding lines so it matches once`);
-  writeText(file, text.slice(0, at[0]) + to + text.slice(at[0] + from.length));
-  const line = text.slice(0, at[0]).split("\n").length;
-  // The lines touched, whole: the first and last may run past the replaced text.
-  const before = text.slice(0, at[0]).split("\n").pop();
-  const after = text.slice(at[0] + from.length).split("\n")[0];
-  const wholeOld = (before + from + after).split("\n");
-  const wholeNew = (before + to + after).split("\n");
-  return {
-    old_start: line,
-    old_lines: wholeOld.length,
-    new_start: line,
-    new_lines: wholeNew.length,
-    lines: [...wholeOld.map((l) => `-${l}`), ...wholeNew.map((l) => `+${l}`)],
-  };
+  const after = text.slice(0, at[0]) + to + text.slice(at[0] + from.length);
+  // The whole lines the change touches, from the file's own line boundaries: from the start of the match's line to the
+  // end of the line it ends in. A match that ends at a line break stays there only when the new text does too (or is
+  // empty); otherwise what follows on that line joins the new text and is part of the change.
+  const ls = text.lastIndexOf("\n", at[0] - 1) + 1;
+  const end = at[0] + from.length;
+  let le;
+  if (end > ls && text[end - 1] === "\n" && (to === "" || to.endsWith("\n"))) le = end;
+  else {
+    const n = text.indexOf("\n", end);
+    le = n < 0 ? text.length : n + 1;
+  }
+  const oldLines = splitLines(text.slice(ls, le));
+  const newLines = splitLines(after.slice(ls, le + to.length - from.length));
+  const line = text.slice(0, ls).split("\n").length;
+  // The diff is bounded before the file is touched: whole lines up to the stream cap, a long line cut, the counts exact.
+  const lines = [];
+  let size = 0;
+  for (const l of [...oldLines.map((x) => `-${x}`), ...newLines.map((x) => `+${x}`)]) {
+    const left = streamMax - size;
+    const whole = Buffer.byteLength(l, "utf8") <= left;
+    if (!whole && left < CUT_MARK_BYTES + 2) break;
+    const cut = whole ? l : `${Buffer.from(l, "utf8").subarray(0, left - CUT_MARK_BYTES - 1).toString("utf8").replace(/\uFFFD+$/, "")}${CUT_MARK}`;
+    lines.push(cut);
+    size += Buffer.byteLength(cut, "utf8") + 1;
+  }
+  writeText(file, after);
+  return { old_start: line, old_lines: oldLines.length, new_start: line, new_lines: newLines.length, lines };
 }
 
 function fileCall(res, op, body, o) {

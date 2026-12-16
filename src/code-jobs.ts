@@ -102,6 +102,8 @@ export const CODE_LIMITS = {
   commandMax: 64 * 1024,
   /** A file op's text (file_text, old_str, new_str), each, in bytes: under the pod's 512 KiB body with JSON's worst escaping. */
   fileTextMax: 64 * 1024,
+  /** One call's JSON body, under the pod's 512 KiB (code-service.mjs BODY_MAX) with room to spare. */
+  callBodyMax: 448 * 1024,
   /** Each stream kept (the pod's own cap, code-service.mjs). */
   streamMax: 100 * 1024,
   /** What of each stream a model is shown (D7): the rest is counted. */
@@ -158,14 +160,20 @@ export function checkCodeInput(rawInput: unknown, rawOptions: unknown = {}): { i
 /** A file op's input, checked as the pod will check it, before anything is queued or held. The path's containment
  *  (the work directory or /tmp, no link out) is the pod's to check: only it sees the files. */
 export function checkFileOp(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool_input"; message: string } {
+  const r = fileOpFields(raw);
+  // The whole call as the pod will read it, JSON escaping and the longest id included, under its body limit.
+  if ("op" in r && Buffer.byteLength(JSON.stringify(codeCallBody("x".repeat(128), r.op, 1)), "utf8") > CODE_LIMITS.callBodyMax) return { error: "invalid_tool_input", message: `the file op is more than ${CODE_LIMITS.callBodyMax / 1024} KB as sent: write the text in smaller parts` };
+  return r;
+}
+function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool_input"; message: string } {
   const bad = (message: string) => ({ error: "invalid_tool_input" as const, message });
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad("a file op is {op, path, …}");
   const i = raw as Record<string, unknown>;
   const fields: Record<string, string[]> = { view: ["op", "path", "view_range"], create: ["op", "path", "file_text"], str_replace: ["op", "path", "old_str", "new_str"] };
-  const allowed = typeof i.op === "string" ? fields[i.op] : undefined;
+  const allowed = typeof i.op === "string" && Object.hasOwn(fields, i.op) ? fields[i.op] : undefined;
   if (!allowed) return bad("op is view, create or str_replace");
   for (const k of Object.keys(i)) if (!allowed.includes(k)) return bad(`${k} is not a field of ${i.op}`);
-  if (typeof i.path !== "string" || !i.path || i.path.includes("\0")) return bad("path is a non-empty string");
+  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || Buffer.byteLength(i.path, "utf8") > 4096) return bad("path is a non-empty string, at most 4096 bytes");
   const text = (k: string, empty: boolean): string | null => {
     const v = i[k];
     if (typeof v !== "string" || (!empty && !v) || v.includes("\0")) return null;
