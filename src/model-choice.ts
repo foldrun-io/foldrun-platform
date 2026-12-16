@@ -28,7 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
-import { bedrockReady } from "./bedrock.ts";
+import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -320,10 +320,9 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
   // Bedrock: no key — the gateway and egress pods sign with their own AWS
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
-  // operator's tier map is the deployment's word that the role is there
-  // (infra gives it with the same change); the door says "not available"
-  // (503) where it has none (Codex review).
-  if (provider === "bedrock") return Object.keys(supplyTiers("bedrock")).length > 0;
+  // tier map names the configured models. The door checks its own invoke
+  // capability and pod identity before listing or calling them.
+  if (provider === "bedrock") return bedrockInvokeEnabled() && Object.keys(supplyTiers("bedrock")).length > 0;
   if (supplyKeySet(provider)) return true;
   try {
     return billing().providerLogins?.()?.has(provider) === true;

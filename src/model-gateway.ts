@@ -697,7 +697,7 @@ export function standardTier(body: Buffer | null): Buffer | null {
   return Buffer.from(JSON.stringify({ ...j, service_tier: "standard_only" }));
 }
 
-function jsonObject(body: Buffer | null): Record<string, unknown> | null {
+export function jsonObject(body: Buffer | null): Record<string, unknown> | null {
   if (!body?.length) return null;
   try {
     const v: unknown = JSON.parse(body.toString("utf8"));

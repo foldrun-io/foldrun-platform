@@ -198,6 +198,15 @@ function lookup(tenant: string, workspace: string): Entry {
 /** A moving row whose import is long past its deadline: the import gave up (or died), the files stand. */
 const abandoned = (e: Entry) => e.state === "moving" && e.until !== null && Date.now() > e.until + MOVING_SKEW_MS;
 
+/** Model requests can retry after the next routing beat when the file route is stale. */
+export function watchedReadRoute(tenant: string, workspace: string): "files" | "database" {
+  const entry = snap && lookup(tenant, workspace);
+  if (entry?.state === "database") return "database";
+  if (!entry || performance.now() - freshAt > routingLeaseMs()) throw new RoutingUnavailable();
+  if (entry.state === "moving" && !abandoned(entry)) throw new RecordsBusy(tenant, workspace);
+  return "files";
+}
+
 /**
  * Where this workspace's records are, for a record call about to read or
  * write them. `database` is answered from memory for good; `files` only

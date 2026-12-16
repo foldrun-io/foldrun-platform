@@ -44,6 +44,46 @@ if (!url) {
     return { port: pgRecords({ routed: false }), done() {} };
   });
 
+  test("[postgres] attachment lookup isolates tenant, project and file ID", async () => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { apiFilePath, newFileId } = await import("../../foldrun-core/src/api-files.ts");
+    const port = pgRecords({ routed: false });
+    const wanted = newFileId();
+    const record = { path: apiFilePath(wanted, "notes.txt"), sha: "abc", size: 5, mime: "text/plain", updatedAt: new Date().toISOString(), by: "user:test", secret: "marked" };
+    const other = { ...record, path: apiFilePath(newFileId(), "other.txt") };
+    const fixtures = [
+      ["file-lookup", "desk", record], ["file-lookup", "desk", other],
+      ["file-lookup", "elsewhere", record], ["file-lookup-other", "desk", record],
+    ] as const;
+    try {
+      for (const [tenant, project, row] of fixtures) port.filePut(tenant, project, row);
+      const rows = await port.async!.fileRecordsForIds!("file-lookup", "desk", [wanted], new AbortController().signal);
+      assert.deepEqual(rows, [record]);
+    } finally {
+      for (const [tenant, project, row] of fixtures) port.fileDelete(tenant, project, row.path);
+    }
+  });
+
+  test("[postgres] the attachment lookup indexes the requested IDs within the project", async () => {
+    const { FILE_RECORDS_FOR_IDS } = await import("../src/records-pg.ts");
+    const { db } = await import("../src/db.ts");
+    const client = await db()!.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by")
+        SELECT 'file-index-plan', 'desk', 'api-files/file_' || n || '/notes.txt', 'abc', 1, 'text/plain', now(), 'test'
+        FROM generate_series(1, 4000) n`);
+      await client.query("ANALYZE workspace_files");
+      const result = await client.query(`EXPLAIN (COSTS OFF) ${FILE_RECORDS_FOR_IDS}`, ["file-index-plan", "desk", ["file_1", "file_4000"]]);
+      const plan = result.rows.map(r => r["QUERY PLAN"]).join("\n");
+      assert.match(plan, /workspace_files_api_id_idx/);
+      assert.match(plan, /Index Cond:.*split_part.*ANY/);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
   test("[postgres] stepClaim: one winner per key, even when every claim is sent at once (FOL-669 budget answers)", async () => {
     const { pgRecords } = await import("../src/records-pg.ts");
     const { pgSyncOne } = await import("../src/pg-sync.ts");

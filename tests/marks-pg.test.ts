@@ -8,6 +8,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
@@ -110,4 +112,25 @@ test("an avatar and an assistant reply's end are rows: set on one pod, read on a
   const id = Object.keys(jobs).includes("newJobId") ? (jobs as unknown as { newJobId(): string }).newJobId() : "job_" + "a".repeat(24);
   await jobs.appendJobEvent("marks-f", id, { type: "error", error: "x", status: 500 });
   assert.deepEqual(jobs.readJobEnd("marks-f", id), { type: "error", error: "x", status: 500 });
+});
+
+test("replacement workers resume the database expiry cursor with separate data roots", live, async () => {
+  const { markGet, markDelete } = await import("../src/marks.ts");
+  const queue = new URL("../src/queue.ts", import.meta.url).href;
+  const sweep = `import(${JSON.stringify(queue)}).then(({ sweepProjectFiles }) => sweepProjectFiles(["acme"]))`;
+  try {
+    for (const expected of ["099", "199", undefined]) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "expiry-worker-"));
+      try {
+        for (let i = 0; i < 201; i++) fs.mkdirSync(path.join(root, "acme/workspaces", String(i).padStart(3, "0")), { recursive: true });
+        await promisify(execFile)(process.execPath, ["-e", sweep], { env: { ...process.env, FOLDRUN_DATA: root } });
+        assert.deepEqual(markGet("", "file-expiry"), expected && { tenant: "acme", project: expected });
+        assert.equal(fs.existsSync(path.join(root, ".file-expiry-cursor")), false);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    markDelete("", "file-expiry", "");
+  }
 });

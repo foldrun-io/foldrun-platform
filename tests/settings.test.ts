@@ -300,7 +300,8 @@ test("foldrun-infra's list of setting variables is the registry's (when infra is
   const list = path.join(import.meta.dirname, "../../foldrun-infra/dev/ci/settings-env.txt");
   if (!fs.existsSync(list)) return t.skip("no ../foldrun-infra/dev/ci/settings-env.txt here");
   const hosted = fs.existsSync(path.join(import.meta.dirname, "../src/settings-hosted.ts"));
-  if (hosted) await import("../src/settings-hosted.ts" as string);
+  // Hosted pricing loads both the price settings and the plan-limit settings.
+  if (hosted) await import("../src/pricing.ts" as string);
   const listed = new Set(fs.readFileSync(list, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
   const registered = new Set(s.settingDefs().map((d) => d.env));
   assert.deepEqual([...registered].filter((e) => !listed.has(e)), [], "a setting whose variable infra does not know");
