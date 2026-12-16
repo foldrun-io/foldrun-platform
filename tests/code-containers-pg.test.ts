@@ -556,4 +556,15 @@ if (!url) {
     await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
     assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
+
+  test("on Postgres: a pod's stop never cuts the idle before a call that ran (its stop in whole seconds, on another clock)", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "st");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = 'pod-st' WHERE id = ${c.id}`);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', charged_secs = 2, sent_at = now() - interval '240 seconds', finished_at = now() - interval '230 seconds' WHERE id = ${next}`);
+    // The cluster says the pod stopped 20 s after the last call: before the send, which the call that ran disproves.
+    const stop = Date.now() - 280_000;
+    await boxes.closeSentTails({ "pod-st": stop }, null);
+    assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+  });
 }

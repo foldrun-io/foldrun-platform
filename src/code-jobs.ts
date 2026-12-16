@@ -775,6 +775,11 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
       }
       // A container whose pod is up already holds its room: its next call takes none more.
       const room = hasPod ? ({ ok: true } as const) : await deps.room(structuredClone(j));
+      // Changed during that wait (expired on a read, cancelled): not this claim's any more; its container let go.
+      if (j.state !== "queued" || j.cancelRequested || j.startDeadline <= Date.now()) {
+        if (j.containerId) await containerCallReleased(j.containerId, j.id);
+        continue;
+      }
       if ("never" in room) {
         if (j.containerId) await containerCallReleased(j.containerId, j.id);
         Object.assign(j, { state: "failed", chargeUsd: 0, error: `too_large: ${room.never}`, input: { command: "" } });

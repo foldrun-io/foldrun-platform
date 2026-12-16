@@ -1036,3 +1036,20 @@ test("in-process: a container call marked sent with no send time, past its start
   assert.equal(a.ok, false);
   assert.equal((await cj.getCodeJob("cj_ux"))?.state, "failed");
 });
+
+test("in-process: a job expired on a read while its claim waits for room is never taken back to running; its container is let go", async () => {
+  const c = await box();
+  await inBox("cj_rv", c.id);
+  const f = fakeDeps({
+    room: async () => {
+      // Its start deadline passes during the room check, and a reader answers it failed.
+      cj.patchJobForTests("cj_rv", { startDeadline: Date.now() - 1 });
+      await cj.waitCodeJob("cj_rv", 0);
+      return { ok: true };
+    },
+  });
+  // A fresh container (no pod yet), so its claim asks for room.
+  assert.equal(await cj.claimForTests(f.deps, "acme"), null);
+  assert.equal((await cj.getCodeJob("cj_rv"))?.state, "failed");
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, null);
+});
