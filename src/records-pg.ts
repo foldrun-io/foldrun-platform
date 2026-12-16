@@ -743,12 +743,15 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
         ...(x.secret ? { secret: x.secret as string } : {}),
       }));
     },
-    filePut(tenant, workspace, f: FileRecord) {
-      one(
-        `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by", secret) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    filePutCommitsDoc: true,
+    filePut(tenant, workspace, f: FileRecord, doc) {
+      const statements: Stmt[] = [{
+        text: `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by", secret) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha = EXCLUDED.sha, size = EXCLUDED.size, mime = EXCLUDED.mime, updated_at = EXCLUDED.updated_at, "by" = EXCLUDED."by", secret = EXCLUDED.secret`,
-        [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by, f.secret ?? null],
-      );
+        values: [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by, f.secret ?? null],
+      }];
+      if (doc) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, doc.kind, doc.key, JSON.stringify(doc.data)] });
+      pgSync(statements, { fence: held.getStore() });
     },
     fileDelete(tenant, workspace, path) {
       return one("DELETE FROM workspace_files WHERE tenant = $1 AND workspace = $2 AND path = $3", [tenant, workspace, path]).rowCount > 0;

@@ -894,6 +894,7 @@ export async function releaseSchedulerLease(): Promise<void> {
 }
 
 let sweepingWebhooks = false;
+let sweepingContainers = false;
 /** One reconcile of the held trigger connections at a time (FOL-686). */
 let reconcilingSockets = false;
 
@@ -1503,6 +1504,23 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   if (sweepDue) {
     void withHousekeeping("reconcile-pass", () => housekeepingPass(now.getTime())).catch((err) => opsError("scheduler.housekeeping_failed", err));
   }
+  // code_execution's containers idle past five minutes go every tick (and their last calls are settled), not at the five-minute housekeeping pass: a
+  // pod held past its charged idle is room no one pays for. One SQL statement; off the tick's path.
+  if (started && !sweepingContainers) {
+    sweepingContainers = true;
+    void (async () => {
+      const jobs = await import("./code-jobs.ts");
+      const deps = await jobs.codeJobDeps();
+      const boxes = await import("./code-containers.ts");
+      const n = await boxes.sweepCodeContainers(deps.deletePod, () => true, Date.now(), (await import("./code-pods.ts")).codePodStates);
+      if (n) opsLog("info", "scheduler.code_containers_ended", { count: n });
+      // Container calls whose idle after them is over (closed at the next call's take or the container's end) are
+      // settled at their whole charge.
+      await jobs.settleContainerJobs(deps.settle);
+    })()
+      .catch((err) => opsError("scheduler.code_container_sweep_failed", err))
+      .finally(() => { sweepingContainers = false; });
+  }
   // FOL-58: the daily security rescan. Off the tick: a tenant's slow MCP
   // server or OSV must never hold back the next minute's flows. It asks
   // before each workspace whether this pod is still the scheduler.
@@ -1602,7 +1620,18 @@ export async function housekeepingPass(now: number): Promise<void> {
       const n = await m.sweepCodeJobs(deps.settle);
       if (n) opsLog("info", "scheduler.code_jobs_swept", { count: n });
       const live = await m.liveCodeJobIds();
-      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => live.has(job));
+      // code_execution's containers (code-containers.ts): idle past five minutes, past their pod's life or expiry, or
+      // whose call's worker was lost, end and their pods go. After the jobs' sweep, which ends a lost worker's job.
+      const boxes = await import("./code-containers.ts");
+      const ended = await boxes.sweepCodeContainers(deps.deletePod, (job) => live.has(job), Date.now(), (await import("./code-pods.ts")).codePodStates);
+      if (ended) opsLog("info", "scheduler.code_containers_ended", { count: ended });
+      const asOf = Date.now();
+      const liveBoxes = await boxes.liveContainerPods();
+      // Read again after the container sweep (its pod deletions take time): a job started meanwhile is kept.
+      const liveNow = await m.liveCodeJobIds();
+      // A container's pod carries its container's id as its code-job label: kept while the container is live and
+      // names it (or is busy making it); a pod of a live container that names another is no one's.
+      const pods = await (await import("./code-pods.ts")).sweepCodePods((job, pod) => liveNow.has(job) || boxes.keepContainerPod(liveBoxes, job, pod), 60_000, asOf);
       if (pods) opsLog("info", "scheduler.code_job_pods_swept", { count: pods });
     })
     .catch((err) => opsError("scheduler.code_job_sweep_failed", err));

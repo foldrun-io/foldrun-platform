@@ -1,12 +1,8 @@
 // The one decision on whether an account may start new paid work (23 Nov
 // 2026, SUBSCRIPTION-BILLING-PLAN.md).
 //
-// A hosted account needs an active subscription — Pro or Max — for every
-// kind of new paid work: a direct model call, foldrun code on this computer
-// or in the cloud, a cloud agent, a scheduled or hooked automation, and the
-// compute under any of them. A positive balance alone no longer authorises
-// any of it: the balance is extra usage, spent only past the allowance and
-// only when the account turned that on.
+// A hosted account may pay from its wallet with or without a subscription.
+// Past the subscription allowance, credits pay automatically (owner, 16 Dec 2026).
 //
 // Asked at every door before anything costs money:
 //   - a run's admission (reservations.ts), whoever starts it;
@@ -24,7 +20,7 @@
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
-import { billing, type Entitlement } from "./billing.ts";
+import { billing, type CreditError, type Entitlement } from "./billing.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 
 export type { Entitlement };
@@ -39,7 +35,7 @@ export const SUBSCRIPTION_REQUIRED_MESSAGE =
  *  15 Dec 2026: subscriptions are CloudAgent's only): the way in is a top-up. */
 export const TOP_UP_REQUIRED = "top_up_required";
 export const TOP_UP_REQUIRED_MESSAGE =
-  "no top-up has been paid into this team's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run (with pay as you go on: `foldrun billing pay-as-you-go on`)";
+  "no top-up has been paid into this team's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run";
 /** What an account with no entitlement is told, and the code: a plan to
  *  choose, or (its brand sells none) a top-up. */
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
@@ -74,6 +70,34 @@ export class BillingRefusal extends Error {
 /** What a billing_unreadable refusal tells the caller to wait (s): a read
  *  that failed under load (9 Dec 2026, a pool timeout) is worth a retry soon. */
 export const BILLING_UNREADABLE_RETRY_AFTER = 3;
+
+/** Only money refusals carry balances. A key limit, a budget or a
+ *  provider failure keeps its own answer (owner, 16 Dec 2026). */
+export function needsCredits(code?: string): boolean {
+  return code === "wallet_only_unfunded" || code === TOP_UP_REQUIRED || code === SUBSCRIPTION_REQUIRED ||
+    code === "extra_usage_unfunded" || code === "insufficient_credit" || code === "payment_required";
+}
+
+export async function creditErrorFor(tenant: string, name?: string, claude = false): Promise<CreditError | undefined> {
+  const b = billing();
+  if (!b.enabled() || !b.creditError) return;
+  try {
+    return await b.creditError(tenant, name, claude);
+  } catch (err) {
+    opsError("billing.credits_unreadable", err, { tenant });
+    throw new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
+  }
+}
+
+/** Read after admission has released its locks. Keep the original code
+ *  for older API pins and internal callers (owner, 16 Dec 2026). */
+export async function creditFailure(tenant: string, err: unknown, name?: string): Promise<never> {
+  const e = err as { status?: number; code?: string };
+  if (err instanceof Error && e.status === 402 && needsCredits(e.code)) {
+    Object.assign(err, { creditError: await creditErrorFor(tenant, name) });
+  }
+  throw err;
+}
 
 /** The account's standing now. A build without billing, or with billing off,
  *  is exempt; a throw from the billing module reads as unreadable. */
@@ -113,6 +137,7 @@ export function refusalOf(e: Entitlement): BillingRefusal | null {
 export async function requireSubscription(tenant: string, opts: { fresh?: boolean; door?: "run" | "model" } = { fresh: true }): Promise<Entitlement> {
   const e = await entitlementOf(tenant, opts);
   const refused = refusalOf(e);
+  if (refused && opts.door !== "run") return creditFailure(tenant, refused);
   if (refused) throw refused;
   return e;
 }
@@ -134,7 +159,7 @@ export async function dispatchRefusal(tenant: string, runId?: string, /** The ru
   if (e.kind !== "active") return null;
   // A run funded on the plan pot (FOL-713 B3b-4): its admission and each of
   // its steps' goes are funded by the pot's own rule, so neither the
-  // allowance nor the wallet's switch is asked again here.
+  // allowance nor the wallet's limit is asked again here.
   if (runId && b.runIsPot) {
     try {
       if (await b.runIsPot(tenant, runId)) return null;
@@ -180,8 +205,8 @@ export async function dispatchRefusal(tenant: string, runId?: string, /** The ru
   }
   if (cover?.kind === "unreadable") return "retry";
   if (cover?.kind === "refused") return new BillingRefusal(cover.message, 402, "allowance_used");
-  // A wallet-only account (FOL-385): its switch, its limit and its money,
-  // again — a refund or a switch turned off since admission stops it here.
+  // A wallet-only account (FOL-385): its limit and its money,
+  // again — a refund or a lower limit since admission stops it here.
   if (e.source === "wallet") {
     try {
       const over = await b.extraUsageRoom?.(tenant, 0, { wallet: true });
@@ -218,5 +243,5 @@ export async function assertStorageFunded(tenant: string, addBytes = 0): Promise
     // 503, not kept for an Idempotency-Key's replay (Codex r4).
     throw new BillingRefusal("this account's wallet could not be read just now — nothing was stored; try again in a moment", 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
   }
-  if (no) throw new BillingRefusal(no.message, no.status, no.code);
+  if (no) return creditFailure(tenant, new BillingRefusal(no.message, no.status, no.code), "storage");
 }

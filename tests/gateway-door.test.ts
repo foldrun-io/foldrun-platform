@@ -805,7 +805,7 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({}, table, async ({ url, up }) => {
@@ -876,7 +876,7 @@ test("extra usage on a login (owner, 15 Nov 2026): past its share while a login 
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0, "nothing sent");
     });
   } finally {
@@ -2855,6 +2855,57 @@ async function withRetryEnv(env: Record<string, string>, body: () => Promise<voi
   }
 }
 
+test("advisor distinguishes missing models, provider timeouts and connection failures", async (t) => {
+  const { hop_ } = await import("../src/ssrf.ts");
+  const upstream = t.mock.method(hop_, "fetch");
+  await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, () => withDoor({}, {}, async () => {
+    const ask = async (model: string) => {
+      const result = await door.callSecondModel(
+        { req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "k1", grant: { credential: "account", capUsd: null, dailyUsd: null } }, customer: null, isGone: () => false },
+        { tenant: "acme", kind: "coding", job: "gateway:k1" }, "anthropic", { model, system: "s", prompt: "p", maxTokens: 1024, sameProvider: true },
+      );
+      assert.ok("error" in result);
+      return result.error;
+    };
+    const missing = (error: object) => Response.json({ error }, { status: 404 });
+    upstream.mock.mockImplementation(async () => missing({ type: "not_found_error", message: "model: claude-x" }));
+    assert.equal(await ask("claude-x"), "model_not_found");
+    upstream.mock.mockImplementation(async () => missing({ code: "model_not_found", message: "No such deployment" }));
+    assert.equal(await ask("openai/gpt-x"), "model_not_found");
+    for (const message of ["UNKNOWN MODEL: claude-x", "No Such Model: gpt-x"]) {
+      upstream.mock.mockImplementation(async () => missing({ message }));
+      for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "model_not_found", message);
+    }
+    upstream.mock.mockImplementation(async () => missing({ type: "not_found_error", message: "Route missing" }));
+    assert.equal(await ask("claude-x"), "unavailable");
+    assert.equal(await ask("openai/gpt-x"), "unavailable");
+    upstream.mock.mockImplementation(async () => { throw new Error("no reply from the model provider"); });
+    assert.equal(await ask("claude-x"), "unavailable");
+    const bodyTimeout = Object.assign(new Error("Body Timeout Error"), { code: "UND_ERR_BODY_TIMEOUT" });
+    for (const [status, error] of [[200, new TypeError("terminated", { cause: bodyTimeout })], [404, bodyTimeout]] as const) {
+      upstream.mock.mockImplementation(async () => new Response(new ReadableStream({
+        start(controller) { controller.error(error); },
+      }), { status }));
+      for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "execution_time_exceeded", model);
+    }
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    upstream.mock.mockImplementation(async (_url: string, init: RequestInit) => {
+      t.mock.timers.tick(10 * 60_000);
+      init.signal!.throwIfAborted();
+      assert.fail("the idle timer should abort the provider request");
+    });
+    assert.equal(await ask("claude-x"), "execution_time_exceeded");
+    upstream.mock.mockImplementation(async (_url: string, init: RequestInit) => new Response(new ReadableStream({
+      pull(controller) {
+        t.mock.timers.tick(10 * 60_000);
+        controller.error(init.signal!.reason);
+      },
+    }, { highWaterMark: 0 })));
+    for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "execution_time_exceeded", model);
+    t.mock.timers.reset();
+  }));
+});
+
 test("a busy provider is asked again and the call is charged once; one that stays busy comes back as it was, charged nothing", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_retry", { id: "kretry" });
@@ -2991,10 +3042,11 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
   let cooled = false;
   let then: "extra" | "refuse" | "plan" = "extra";
   door.setGatewayLoginPoolForTests(() => ({
-    async pick() {
+    async pick(_who, _model, _now, _metered, extraHeld) {
+      assert.equal(!!extraHeld, cooled, "only a retry reuses the wallet hold");
       if (!cooled) return { login: "a", token: "sk-ant-oat01-pool-a", extra: "your Claude Code Pro limit is reached" };
       if (then === "plan") return { login: "b", token: "sk-ant-oat01-pool-b" };
-      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "extra usage is off now" } };
+      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "the monthly spending limit was reached" } };
     },
     async record(_who, c) {
       if (c.status === 529) cooled = true;
@@ -3018,7 +3070,7 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
       await withDoor({}, table, async ({ url, up }) => {
         const res = await call(url, { "x-api-key": "mda_login" }, "flaky-login");
         assert.equal(res.status, 402);
-        assert.match(await res.text(), /extra usage is off now/);
+        assert.match(await res.text(), /the monthly spending limit was reached/);
         assert.equal(up.seen.length, 1);
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "the hold closed at nothing: the 529 was not billed");
       });
@@ -3862,7 +3914,7 @@ test("one real call through the door shows up in /metrics counts, with no conten
   });
 });
 
-test("Claude Code with /advisor on: the advisor tool goes with its dropped beta and the call goes through; auto mode's safeguards is refused with its cause in the log (FOL-603)", async () => {
+test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a server tool), its beta stays dropped, the call goes through; auto mode's safeguards is refused with its cause in the log (FOL-603)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
   const send = (url: string, beta: string, extra: object) =>
@@ -3877,7 +3929,8 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
       const advisor = await send(url, "claude-code-20250219,advisor-tool-2026-03-01", { tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] });
       assert.equal(advisor.status, 200, await advisor.clone().text());
       await advisor.text();
-      assert.doesNotMatch(up.seen.at(-1)!.body, /advisor_20260301/);
+      assert.doesNotMatch(up.seen.at(-1)!.body, /advisor_20260301|advisor-tool/);
+      assert.match(up.seen.at(-1)!.body, /"name":"advisor"/, "offered to the model as a plain tool foldrun answers");
       assert.match(up.seen.at(-1)!.body, /"Bash"/, "the coding tools went on");
       const sent = up.seen.length;
       // Amir's Opus calls, 29-30 Nov: auto mode's classifier request. Still
@@ -3894,13 +3947,13 @@ test("Claude Code with /advisor on: the advisor tool goes with its dropped beta 
     const r = await fetch(`${url}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.332 (external, cli)", "x-api-key": "mda_good", "anthropic-beta": "claude-code-20250219,advisor-tool-2026-03-01,afk-mode-2026-01-31" },
-      body: JSON.stringify({ model: "openai/gpt-x", max_tokens: 400, messages: [{ role: "user", content: "hi" }], safeguards: [{ type: "dangerous_tool_use" }], tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor" }] }),
+      body: JSON.stringify({ model: "openai/gpt-x", max_tokens: 400, messages: [{ role: "user", content: "hi" }], safeguards: [{ type: "dangerous_tool_use" }], tools: [{ name: "Bash", input_schema: { type: "object" } }, { type: "advisor_20260301", name: "advisor", model: "claude-fable-5-2" }] }),
     });
     assert.equal(r.status, 400, await r.clone().text());
     assert.equal(JSON.parse(await r.text()).error.code, "unpriced_field");
     assert.equal(up.seen.length, 0);
   });
-  assert.match(lines.filter((l) => /gateway\.tool_dropped/.test(l)).join("\n"), /kind=advisor/);
+  assert.doesNotMatch(lines.filter((l) => /gateway\.tool_dropped/.test(l)).join("\n"), /kind=advisor/, "foldrun runs it: not dropped");
   const refused = lines.find((l) => /gateway\.refused/.test(l) && /status=400/.test(l)) ?? "";
   assert.match(refused, /reason=unpriced_field/);
   assert.match(refused, /kind=safeguards/);
@@ -3942,6 +3995,17 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   });
 });
 
+test("forcing either code_execution sub-tool selects its paid preflight", async () => {
+  const { serverToolsOf, EXEC_BASH, EXEC_EDITOR } = await import("../src/server-tools.ts");
+  const exec = { type: "code_execution_20260521", name: "code_execution" };
+  const client = { name: "lookup", input_schema: { type: "object" } };
+  for (const name of [exec.name, EXEC_BASH, EXEC_EDITOR]) {
+    const body = { tools: name === exec.name ? [exec] : [exec, client], tool_choice: { type: "tool", name } };
+    assert.equal(door.forcedPaidTool(body, serverToolsOf(body)!)?.name, exec.name);
+    assert.equal(door.forcedPaidTool(body, []), undefined);
+  }
+});
+
 test("a call that offers a server tool is counted on the caller's response too, not only on its rounds (FOL-581)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_srv");
@@ -3967,7 +4031,7 @@ test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan
   try {
     const dash = await door.keyPayerOfForTests(who({}));
     assert.deepEqual(dash.jobLimits, { capUsd: null, dailyUsd: null }, "the dashboard key's $20 cap is not read");
-    assert.equal(dash.optInOnly, true, "paid as a login key's tools are (loginTools)");
+    assert.equal(dash.noWalletGrace, true, "paid as a login key's tools are (loginTools)");
     const planOnly = await door.keyPayerOfForTests(who({ credential: "account", walletUsd: 0 }));
     assert.deepEqual(planOnly.jobLimits, { capUsd: null, dailyUsd: null, walletUsd: 0 }, "the plan-only choice stands");
     const tagged = await door.keyPayerOfForTests(who({}), "c1");

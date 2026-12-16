@@ -26,6 +26,7 @@ import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
 import { readDocs, safeText } from "./docs-read.ts";
+import { needsCredits } from "./entitlement.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -36,6 +37,10 @@ import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
 import { domainAllowed } from "./server-tools.ts";
 import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
+import { createCodeContainer, getCodeContainer } from "./code-containers.ts";
+import { codeSize } from "./code-jobs.ts";
+import { runExecTool } from "./code-run.ts";
+import { flagOn } from "./flags.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
 
@@ -505,7 +510,7 @@ function extractErrorCode(err: unknown): ExtractToolError {
  *  never "unavailable"; null for any other failure. */
 function walletRefusalOf(err: unknown): WalletRefusal | null {
   const code = err instanceof ExtractError || err instanceof MediaReadFailed ? err.code : null;
-  return code === "wallet_only_unfunded" ? { error: "wallet_only_unfunded", message: err instanceof Error ? err.message : undefined } : null;
+  return needsCredits(code ?? undefined) ? { error: "wallet_only_unfunded", message: err instanceof Error ? err.message : undefined } : null;
 }
 
 export interface ExtractDeps {
@@ -649,17 +654,22 @@ async function reserved(
 /** The ladder for one account's request, held to the caps on searches and
  *  fetches at once (tool-limits.ts), its searches behind the account's short
  *  cache (tool-cache.ts). Each rung's own failure moves to the next. */
-export function platformRunners(tenant: string, keyId: string | null = null): ToolRunners {
+export function platformRunners(tenant: string, keyId: string | null = null, runExec = runExecTool, lookup = getCodeContainer): ToolRunners {
   // The cache key names which engines this ladder may use, so turning the
   // account's own engine off (or changing its image) never serves its answers.
   const rungs = `${searxngEnabled() ? `searxng:${process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE}` : "-"}|${process.env.SERPAPI_API_KEY ? "serpapi" : "-"}`;
   // The caps (tool-limits.ts) sit under the cache: a hit takes no slot.
-  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId)), { rungs });
+  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId, runExec, lookup)), { rungs });
 }
 
-function ladder(tenant: string, keyId: string | null): ToolRunners {
+function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool, lookup: typeof getCodeContainer): ToolRunners {
   const own = searxngEnabled();
+  const liveContainer = async (id: string) => {
+    const box = await lookup(tenant, id);
+    return box?.state === "live" ? { id, expires_at: new Date(box.expiresAt).toISOString() } : null;
+  };
   return {
+    liveContainer,
     // A browse job (browse-jobs.ts): a worker's single-use pod; the limits
     // per key and per account are the job queue's. A resent /v1/messages
     // request runs the model again, so its browses are new calls, as a
@@ -699,6 +709,26 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     async code(input, ctx) {
       const { runCodeTool } = await import("./code-run.ts");
       return runCodeTool({ tenant, keyId, input, payer: ctx.payer ?? null, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    },
+    async exec(call, ctx) {
+      const payer = ctx.payer ?? null;
+      let id = ctx.container;
+      if (id === null) {
+        if (!(await flagOn(tenant, "code-run"))) return { error: "not_enabled" };
+        const made = await createCodeContainer({ tenant, keyId, customer: payer?.who.customer ?? null, size: codeSize("small") });
+        if ("refused" in made) return { error: made.refused.code, message: made.refused.message };
+        id = made.id;
+      }
+      const box = await lookup(tenant, id).catch(() => undefined);
+      if (box === undefined) return { error: "unavailable", unconfirmedContainerId: id };
+      if (!box || box.state === "ended") return { error: "invalid_tool_input" };
+      const answer = await runExec({ tenant, keyId, payer, call, containerId: id, size: box.size, signal: ctx.signal })
+        .catch(() => ({ error: "unavailable" as const }));
+      // A cut job can be visible before its worker marks the container ended.
+      if ("result" in answer && answer.result.cut) return answer;
+      const container = await liveContainer(id).catch(() => undefined);
+      if (container === undefined) return { ...answer, unconfirmedContainerId: id };
+      return container ? { ...answer, container } : answer;
     },
   };
 }

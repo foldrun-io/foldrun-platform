@@ -147,7 +147,7 @@ import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo 
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
-import { entitlementOf, runPlanGone } from "./entitlement.ts";
+import { BillingRefusal, creditErrorFor, needsCredits, entitlementOf, runPlanGone } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
@@ -2936,6 +2936,25 @@ export const SECOND_DOOR_MAX_BYTES = 2 * 1024 * 1024;
 /** Calls a minute one step may make through it. */
 export const SECOND_DOOR_PER_MINUTE = 20;
 
+/** A run's three proxy doors share retry semantics. The sandbox's
+ *  second-tool client also reads a top-level message (owner, 16 Dec 2026). */
+export async function answerCreditRefusal(res: http.ServerResponse, tenant: string, name: string, second = false): Promise<boolean> {
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  try {
+    const error = await creditErrorFor(tenant, name);
+    if (!error) return false;
+    if (res.headersSent || res.destroyed) return true;
+    res.writeHead(402, { ...headers, "x-should-retry": "false" });
+    res.end(JSON.stringify({ type: "error", error, ...(second ? { message: error.message } : {}) }));
+  } catch (err) {
+    if (!(err instanceof BillingRefusal) || err.status !== 503) throw err;
+    if (res.headersSent || res.destroyed) return true;
+    res.writeHead(err.status, { ...headers, "retry-after": String(err.retryAfter) });
+    res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", code: err.code, message: err.message }, message: err.message }));
+  }
+  return true;
+}
+
 /**
  * The second door (FOL-444). A cloud step runs on the Agent SDK, which cannot
  * declare foldrun's server tools, so its `debate` and `review` are tools in
@@ -3028,6 +3047,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
       const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return answer(409, { error: e.code, message: e.message });
       const gone = runPlanGone(e);
+      if (e.kind === "none" && await answerCreditRefusal(res, lease.tenant, tool, true)) return;
       if (gone) return answer(402, { error: gone.code, message: gone.message });
       return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
     }
@@ -3058,6 +3078,9 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
     await store()
       .append(lease.key, { kind: "call", key: `POST second/${tool} → ${out.status} (${grant.model})${cost}`, ms: Date.now() - started, secrets: [] })
       .catch(() => {});
+    if (out.status === 402 && typeof out.body.error === "string" && needsCredits(out.body.error)) {
+      if (await answerCreditRefusal(res, lease.tenant, tool, true)) return;
+    }
     answer(out.status, out.body);
   } finally {
     await slot.release();
@@ -3341,6 +3364,9 @@ async function handleTextDoor(req: http.IncomingMessage, res: http.ServerRespons
         await store()
           .append(l.key, { kind: "line", text: `text: ${name} → refused ${err.status} (${err.code}) after ${((Date.now() - started) / 1000).toFixed(1)} s` })
           .catch(() => undefined);
+        if (err.status === 402 && needsCredits(err.code)) {
+          if (await answerCreditRefusal(res, l.tenant, "extract")) return;
+        }
         return answer(err.status, { error: err.message, code: err.code }, err.retryAfter !== undefined ? { "retry-after": String(err.retryAfter) } : {});
       }
       opsError("egress.text_door_failed", err, { tenant: l.tenant });
@@ -4310,8 +4336,7 @@ async function forwardExchange(
  * - foldrun's models (no `via`): the account's call, admitted, held and
  *   metered as the run's own, the provider by the model's name;
  * - "login", the account's Claude subscription (16 Nov 2026): a login from
- *   the pool, the plan's windows, extra usage when the account turned it
- *   on — so a plan's automations and its Claude Code draw on one allowance,
+ *   the pool, the plan's windows, then the wallet — so a plan's automations and its Claude Code draw on one allowance,
  *   counted once; the plan is asked again on every call;
  * - "operator", the operator's own credential: only for an account the
  *   platform lets use it, asked again here (the marker grants nothing); not
@@ -4346,6 +4371,7 @@ async function forwardToDoor(
       const e = await entitlementOf(lease.tenant, { door: "model" });
       if (e.kind === "held") return refuse(409, e.message);
       const gone = runPlanGone(e);
+      if (e.kind === "none" && await answerCreditRefusal(res, lease.tenant, lease.runId)) return;
       if (gone) return refuse(402, gone.message);
       return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
     }

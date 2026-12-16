@@ -40,6 +40,7 @@
 // (503 not_priced) before any work. Every caller says who pays, or that the
 // read is free and why (ExtractCharge): the type makes each one decide.
 
+import { needsCredits } from "./entitlement.ts";
 import { cloudPayerMark, toolsMessage, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -723,7 +724,7 @@ async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOp
   if (!held.ok) {
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
     // The meter's own code where it is the wallet's (FOL-784): "top up" is told apart from any other refusal.
-    const code = held.code === WALLET_ONLY_UNFUNDED ? WALLET_ONLY_UNFUNDED : status === 402 ? "payment_required" : status === 429 ? "too_many_requests" : "tool_refused";
+    const code = held.code === WALLET_ONLY_UNFUNDED ? WALLET_ONLY_UNFUNDED : status === 402 && (!held.code || needsCredits(held.code)) ? "payment_required" : status === 429 ? "too_many_requests" : "tool_refused";
     throw new ExtractError(status, code, toolsMessage(held.message), status === 429 || status === 503 ? 5 : undefined);
   }
   const hold = held;

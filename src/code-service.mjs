@@ -55,6 +55,11 @@ const TOKEN_ID = (process.env.FOLDRUN_CODE_TOKEN_ID ?? "").trim().toLowerCase();
 const WORK = process.env.FOLDRUN_CODE_WORK || "/work";
 /** The longest a command may run, whatever a call asks (the worker's own ceiling, plus none). */
 const TIMEOUT_MAX_S = Number(process.env.FOLDRUN_CODE_TIMEOUT_MAX_S) || 900;
+// A container's pod (code_execution): what a command starts in the background lives on to the next call (owner,
+// 16 Dec 2026) and ends with the pod. A one-call pod (code_run) ends the command's whole process group.
+const KEEP_PROCS = process.env.FOLDRUN_CODE_KEEP_PROCS === "1";
+/** After the shell exits, how long its pipes may still drain before the call ends (a background process holding them). */
+const DRAIN_MS = 250;
 /** The worst JSON escaping of the gateway's 64 KiB command (6 bytes a byte, "\u0000") with room to spare: the pod
  *  never refuses a script the gateway accepted and held a price for. */
 const BODY_MAX = 512 * 1024;
@@ -90,9 +95,13 @@ export function commandEnv(work = WORK) {
   };
 }
 
+/** On every answer to a call: the worker counts an answer as this pod's word only with it (another service at a
+ *  reused address never sends it). */
+const MARK = { "x-foldrun-code-service": "1" };
+
 function refuse(res, status, message) {
   if (res.headersSent) return;
-  res.writeHead(status, { "content-type": "application/json" });
+  res.writeHead(status, { "content-type": "application/json", ...MARK });
   res.end(JSON.stringify({ error: { type: "code", message } }));
 }
 
@@ -151,7 +160,7 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
     seen.delete(id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
-  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  res.writeHead(200, { "content-type": "application/x-ndjson", ...MARK });
   const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
   const notStarted = (why) => {
     // Never started: said as a start-failure with no time, so the worker charges it nothing, and its id is free again.
@@ -185,7 +194,9 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
   child.stdout.on("data", pass("out"));
   child.stderr.on("data", pass("err"));
   let timedOut = false;
-  // The whole process group goes: what the command started does not outlive it.
+  const keepProcs = opts.keepProcs ?? KEEP_PROCS;
+  // The whole process group goes on a timeout or a caller gone, and (one-call pods) at the end: what the command
+  // started does not outlive it there.
   const kill = () => {
     try { process.kill(-child.pid, "SIGKILL"); } catch {}
   };
@@ -197,9 +208,18 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
     const fin = (code, signal) => { if (!done) { done = true; ok({ code, signal }); } };
     child.on("error", () => fin(null, null));
     child.on("close", (code, signal) => fin(code, signal));
+    // In a container the call ends when the shell does: a background process still holding its pipes is not waited
+    // for past a short drain, then its pipes are cut (it should send its output to a file).
+    if (keepProcs) child.on("exit", (code, signal) => {
+      // The command is over: its timeout no longer applies (it would kill what it left running).
+      clearTimeout(timer);
+      setTimeout(() => fin(code, signal), DRAIN_MS).unref?.();
+    });
   });
   clearTimeout(timer);
-  kill();
+  if (!keepProcs || timedOut) kill();
+  child.stdout.destroy();
+  child.stderr.destroy();
   const secs = Number(process.hrtime.bigint() - t0) / 1e9;
   send({ t: "exit", code: end.code, signal: end.signal, timed_out: timedOut, secs, out_bytes: bytes.out, err_bytes: bytes.err });
   res.end();
@@ -431,7 +451,7 @@ async function fileCall(res, op, body, o) {
     seen.delete(body.id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
-  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  res.writeHead(200, { "content-type": "application/x-ndjson", ...MARK });
   const send = (m) => { if (!res.destroyed) res.write(JSON.stringify(m) + "\n"); };
   const t0 = process.hrtime.bigint();
   send({ t: "start", at: Date.now() });
