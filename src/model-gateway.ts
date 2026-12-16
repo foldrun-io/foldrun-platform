@@ -1594,21 +1594,25 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall };
+
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
-export async function admitCall(...args: Parameters<typeof admit>): ReturnType<typeof admit> {
+export async function admitCall(...args: Parameters<typeof admit>): Promise<Admission> {
   const result = await admit(...args);
-  if ("refuse" in result && result.refuse.status === 402 && needsCredits(result.refuse.code)) {
-    const [who, provider, , path, body, fixed] = args;
-    const claude = !fixed && provider === "anthropic" && path === "/v1/messages" && who.kind === "coding" && !who.topUpsOnly;
+  if (!("refuse" in result)) return result;
+  if (result.refuse.status === 402 && needsCredits(result.refuse.code)) {
+    const [who, , , , body, fixed] = args;
     try {
-      const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), claude);
+      // Only admission knows whether this call could spend subscription
+      // credit. A customer's Claude call spends credits (owner, 16 Dec 2026).
+      const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), result.directClaude);
       if (error) result.refuse.creditError = error;
     } catch {
       return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
     }
   }
-  return result;
+  return { refuse: result.refuse };
 }
 
 async function admit(
@@ -1622,7 +1626,7 @@ async function admit(
    *  is provider "foldrun", model "tool:<name>", at this price, margin 1;
    *  `provider` is the round's, for the account's standing on it. */
   fixed?: FixedCall,
-): Promise<{ refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall }> {
+): Promise<Admission & { directClaude?: boolean }> {
   const p = SUPPLY_PROVIDERS[provider];
   const rule = fixed ? "metered" : routeRule(p, method, pathname);
   if (!rule) return { refuse: { status: 403, message: `foldrun's models: ${method} ${pathname} is not a ${provider} model route` } };
@@ -1756,7 +1760,7 @@ async function admit(
   // below. A cached zero here must not hide a just-completed top-up.
   if (!funded && !planned) {
     const refused = await walletRefusal();
-    if (refused) return { refuse: refused };
+    if (refused) return { refuse: refused, directClaude };
   }
   const customerDailyUsd = who.customer ? (await customerLimits(who.tenant)).dailyModelUsd : null;
   // Why the payer is who it is, kept on the row (FOL-208): the plan with
@@ -1893,10 +1897,10 @@ async function admit(
             return { held: await reserve(false, WALLET_TOPUP_REASON, bound) };
           })
         : { held: await reserve(walletOnlyCall ? false : onPlan) };
-  if ("refuse" in outcome) return { refuse: outcome.refuse };
+  if ("refuse" in outcome) return { refuse: outcome.refuse, directClaude };
   const held = outcome.held;
   // The pot's own refusal is said as it is (its status and code).
-  if (!held.ok) return { refuse: held.refusal ?? { status: 429, message: `foldrun's models: ${held.reason}` } };
+  if (!held.ok) return { refuse: held.refusal ?? { status: 429, message: `foldrun's models: ${held.reason}` }, directClaude };
 
   let reader: UsageReader | null = null;
   // The outcome is decided by the first finish; its write is retried by any
