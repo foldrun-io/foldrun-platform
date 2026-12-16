@@ -51,7 +51,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { jsonObject, accountStands, admitCall, premiumAsk, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
@@ -65,6 +65,8 @@ import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
+import { inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
+import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
@@ -94,8 +96,6 @@ import { checkDirectCall, cleanText, messageOf, runFetch, runSearch, TOOL_BODY_M
 
 
 const port = () => Number(process.env.FOLDRUN_GATEWAY_PORT) || 8091;
-/** The most a request body may be (a long transcript with images). */
-const MAX_BODY = 32 * 1024 * 1024;
 const IDLE_MS = 10 * 60_000;
 
 /** A reply stream that goes quiet this long gets a `ping` event: Cloudflare
@@ -331,6 +331,7 @@ const NOT_THE_WALLET = new Set(["model_unavailable", "unpriced_field", "server_t
 const notTheWallet = (code: string | undefined): boolean => code !== undefined && NOT_THE_WALLET.has(code);
 
 export interface GatewayWho {
+  fileAccess?: FileAccess;
   keyId: string;
   /** When this request's key was read (plan limits slice 1b): an account
    *  deleted after it never has its customers recorded by this request. */
@@ -434,7 +435,8 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
-  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
+  const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer" } : undefined;
+  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true, fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
 async function readBody(req: http.IncomingMessage, max = MAX_BODY): Promise<Buffer | "too-large"> {
@@ -2074,13 +2076,13 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
       const body = await readBody(req, bytes);
       if (body === "too-large") return fail(res, 413, `the batch body exceeds ${bytes} bytes`);
       const kept: Record<string, string> = {};
-      for (const name of ["anthropic-beta", "user-agent", "foldrun-server-tools", "host"]) {
+      for (const name of ["anthropic-beta", "user-agent", "foldrun-server-tools", "host", PROJECT_HEADER]) {
         const v = req.headers[name];
         if (typeof v === "string") kept[name] = v;
       }
       const version = req.headers["anthropic-version"];
       const search = allowedQuery("/v1/messages", new URL(req.url!, "http://localhost").search, "anthropic");
-      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body), search,
+      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObject(body), search,
         async params => (await historyExtras(who.tenant, params)).entries()), base);
     } else if (!id && method === "GET") reply = await listBatches(who.tenant, new URLSearchParams(req.url?.split("?")[1]), base);
     else if (id && !action && method === "GET") reply = batchView(await getBatch(who.tenant, id), base);
@@ -2132,7 +2134,7 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
   } finally { signal.removeEventListener("abort", stop); }
   const raw = await reading;
   const status = loggedStatus(res);
-  const body = jsonObjectOf(raw);
+  const body = jsonObject(raw);
   if (status === 200 && body?.type === "message") return { status, body, toolExtras: extras.size ? extras.entries() : undefined };
   const failure = status >= 400 ? status : 502;
   return { status: failure, body: JSON.parse(keptErrorBody(failure, raw).toString()) as Record<string, unknown>, retryAfter: cap.getHeader("retry-after"), retryable: cap.batchRetryable };
@@ -2145,6 +2147,7 @@ export interface ModelCallOptions {
   batch?: Pick<BatchWork, "attempt" | "continuation" | "loginRecordPending" | "settleLogin">;
   /** Provider metadata shared across the rounds of one batch tool loop. */
   toolCallExtras?: ToolCallExtras;
+  hasProjectFiles?: boolean;
   method: string;
   pathname: string;
   /** The query as it came ("" or "?…"): only the route's allowed parameters
@@ -2438,54 +2441,52 @@ export async function serveModelCall(req: http.IncomingMessage, res: http.Server
   return serveModelCallRouted(req, res, who, opts);
 }
 
-function jsonObjectOf(body: Buffer): Record<string, unknown> | null {
-  try {
-    const j = JSON.parse(body.toString("utf8")) as unknown;
-    return j && typeof j === "object" && !Array.isArray(j) ? (j as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+export function fileReadFailure(res: http.ServerResponse, tenant: string, err: unknown): void {
+  if (err instanceof FileRequestError) return fail(res, err.status, err.message, { "x-should-retry": String(err.status >= 500) }, undefined, undefined, undefined, { verbatim: true });
+  opsError("gateway.file_read_failed", err, { tenant });
+  return fail(res, 503, "project storage could not be read — try again");
 }
 
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
-  if (opts.body) {
-    // FOL-695: a held run's call never takes this path unchecked.
-    if (opts.fromLease?.runHeld && mediaUrlIn(opts.body)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
-    // Already read by the caller: checked here too (FOL-508), whatever
-    // credential it goes out on. A body that is not a JSON object is the
-    // route's own 400 below.
-    const kept = withoutDroppedBetaParts(req.headers, opts.body, opts.pathname === "/v1/messages");
-    logDroppedParts(kept.dropped, who.tenant, "gateway");
-    const ref = providerStateRef(jsonObjectOf(kept.body ?? opts.body) ?? {}, "pooled");
-    if (ref) return fail(res, 400, providerStateMessage(ref), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, ref.slice(0, 80));
-    return serveModelCallOnce(req, res, who, { ...opts, body: kept.body ?? opts.body });
-  }
-  const raw = await readBody(req);
-  if (raw === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
+  const raw = opts.body ?? await readBody(req);
+  if (raw === "too-large" || raw.length > MAX_BODY) return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
-  const body = kept.body ?? raw;
-  let json: Record<string, unknown> | null = null;
-  try {
-    const j = JSON.parse(body.toString("utf8")) as unknown;
-    if (j && typeof j === "object" && !Array.isArray(j)) json = j as Record<string, unknown>;
-  } catch {
-    // not JSON: the call below answers it as it always has
-  }
+  let body = kept.body ?? raw;
+  const json = jsonObject(body);
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
+  const reading = new AbortController();
+  const stop = () => reading.abort();
+  res.once("close", stop);
+  try {
+    if (res.destroyed || opts.isGone()) return;
+    const expanded = await inlineFileSources(json, who.tenant, who.fileAccess, req.headers[PROJECT_HEADER], reading.signal);
+    if (reading.signal.aborted) return;
+    if (expanded) {
+      body = expanded;
+      opts = { ...opts, hasProjectFiles: true };
+    }
+  } catch (err) {
+    if (reading.signal.aborted) return;
+    return fileReadFailure(res, who.tenant, err);
+  } finally {
+    res.off("close", stop);
+  }
   // FOL-508: nothing kept on the provider's side (a container, a file id, MCP
   // servers, an earlier message's id), before a hold, a tool or a send. Every
   // credential this door sends on is pooled — the platform's key, a login of
   // the pool or the install, the operator's — so every call here is checked;
   // a caller's own key never comes through the door (see gateway-body-checks.ts).
-  // A container beside code_execution is foldrun's own (code_containers), read here, never sent on (lowerRequest drops
-  // it); anything else keeps the FOL-508 refusal.
-  const stateRef = providerStateRef(namesCodeExecution(json) ? { ...json, container: undefined } : json, "pooled");
+  // Only the server-tool path below resolves a foldrun container and removes it before sending.
+  // An already-read body goes straight to serveModelCallOnce and needs the full provider-state check.
+  const handlesContainer = !opts.body && namesCodeExecution(json);
+  const stateRef = providerStateRef(handlesContainer ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
+  if (opts.body) return serveModelCallOnce(req, res, who, { ...opts, body });
   const optIn = opts.pathname === "/v1/messages" && json.stream === true && !opts.fromLease &&
     req.headers["foldrun-add-tools"] === "deferred" && !noServerTools(req);
   let configs: ServerToolConfig[] | null;
@@ -2496,7 +2497,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
       const offered = String(res.getHeader("foldrun-server-tools") ?? "").split(",").filter(Boolean);
       const route = routeOf("POST", opts.pathname, mapModel(Buffer.from(JSON.stringify({ model: json.model })), who.grant.models));
       const ruled = withBrowserRules(body);
-      const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObjectOf(ruled)! : json, offered,
+      const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObject(ruled)! : json, offered,
         "provider" in route && route.provider === "anthropic");
       lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
       return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
@@ -2954,6 +2955,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // Codex): reading leaves the model's name as it was, so the route of the body as sent is the route after.
     const asSentRoute = routeOf(method, pathname, mapModel(body, who.grant.models), opts.fromLease?.provider);
     if ("error" in asSentRoute) return fail(res, asSentRoute.status, asSentRoute.error, {}, asSentRoute.code);
+    if (opts.hasProjectFiles && SUPPLY_PROVIDERS[asSentRoute.provider].format !== "anthropic") {
+      // A PDF may become text. A content-source document survives extraction.
+      const unsupported = unsupportedDocument(JSON.parse(body.toString("utf8")), true);
+      if (unsupported) return fileReadFailure(res, who.tenant, new FileRequestError(400, `${asSentRoute.provider}'s model endpoint cannot take ${unsupported}`));
+    }
     // Stopped when the caller leaves: no reading goes on for nobody (Codex).
     const gone = new AbortController();
     const stop = () => gone.abort();
@@ -2997,6 +3003,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Only the old operator/self-host path can still put a second opinion on the plan.
   const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true && meterAs.topUpsOnly !== true;
   const sp = SUPPLY_PROVIDERS[provider];
+  if (opts.hasProjectFiles && sp.format !== "anthropic" && mediaBody) {
+    const acceptsPdf = sp.format !== "openai" || providerPreset(sp.preset)?.media?.pdf === true;
+    const unsupported = unsupportedDocument(JSON.parse(mediaBody.toString("utf8")), acceptsPdf);
+    if (unsupported) return fileReadFailure(res, who.tenant, new FileRequestError(400, `${provider}'s model endpoint cannot take ${unsupported}`));
+  }
   if (opts.fromLease) {
     if (provider !== opts.fromLease.provider) return fail(res, 403, `this step's calls are on ${opts.fromLease.provider} — ${provider} is not granted to it`, { "x-should-retry": "false" });
     // Test mode, as the proxy decides it for any host: a model call only to
@@ -3324,7 +3335,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Auto mode's classifier request has no counterpart in another
       // provider's format: the translator would leave it behind and the
       // answer would come back as if checked (Codex review, FOL-603).
-      if (jsonObjectOf(routedBody)?.safeguards !== undefined) {
+      if (jsonObject(routedBody)?.safeguards !== undefined) {
         return fail(res, 400, `foldrun's models: the request field safeguards is not offered on ${provider} (it asks the provider to run a safety classifier) — pick a Claude model, or turn auto mode off`, {}, "unpriced_field", "safeguards");
       }
       xlate = await translateRequest(who.tenant, provider, routedBody, opts.toolCallExtras);
@@ -4276,7 +4287,7 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
   const out =
     wire === "responses"
       ? toResponses(json, { reasoningEffort: preset?.reasoningEffort, stream })
-      : toChatCompletions(json, { maxTokensParam: preset?.maxTokensParam, reasoningEffort: preset?.reasoningEffort, stream, extras });
+      : toChatCompletions(json, { maxTokensParam: preset?.maxTokensParam, reasoningEffort: preset?.reasoningEffort, media: preset?.media, stream, extras });
   return { wire, body: Buffer.from(JSON.stringify(out)), stream, model: String(json.model ?? ""), stops: json.stop_sequences, extras };
 }
 

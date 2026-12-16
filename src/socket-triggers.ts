@@ -63,7 +63,7 @@ export interface SocketState {
   url: string;
   /** connecting · connected · reconnecting (nextTryAt) · refused (why) · closed */
   state: "connecting" | "connected" | "reconnecting" | "refused" | "closed";
-  /** For refused: not-priced | no-funds | config | secret | held-elsewhere. */
+  /** For refused: not-priced | no-funds | config | secret | held-elsewhere | suspended | limit. */
   reason?: string;
   /** When it entered this state. */
   since: string;
@@ -298,6 +298,8 @@ export interface SocketDeps {
   /** USD per connection-hour; null: not for sale; undefined: an install that
    *  bills nothing (held free). */
   price(): number | null | undefined;
+  /** Why a suspended account holds none (the operator's lever), or null. */
+  halted(tenant: string): Promise<string | null>;
   /** Why this account may not hold one now (out of funds), or null. `ask`:
    *  what the connection may cost until it is next asked about (FOL-784) —
    *  held from top-ups once plan credit pays Claude only. */
@@ -340,10 +342,23 @@ export interface SocketDeps {
   meterSliceMs: number;
 }
 
+/** The most connections one account holds at once, across its projects: past
+ *  it a flow is refused (reason `limit`), so an account cannot fan out into
+ *  every socket this process can open. Those already held keep their place. */
+export const MAX_HELD_PER_ACCOUNT = 20;
+
 export const OWNER = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 const LEASE_MS = 90_000;
 
 const realDeps: SocketDeps = {
+  halted: async (tenant) => {
+    try {
+      const h = await (await import("./admin.ts")).accountHalt(tenant);
+      return h?.kind === "suspended" ? h.message : null;
+    } catch {
+      return null; // unreadable: the funds and delivery checks still stand
+    }
+  },
   price: () => {
     const b = billing();
     if (!b.socketHourPrice) return undefined;
@@ -1867,6 +1882,17 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     await deps.writeState(r.tenant, r.workspace, r.flow, null).catch(() => {});
   }
 
+  // At most MAX_HELD_PER_ACCOUNT an account: the ones already held first,
+  // then the rest by name, so the same flows win every tick.
+  const overCap = new Set<string>();
+  const perAccount = new Map<string, number>();
+  for (const k of [...want.keys()].sort((a, b) => Number(held.has(b)) - Number(held.has(a)) || (a < b ? -1 : a > b ? 1 : 0))) {
+    const t = want.get(k)!.tenant;
+    const n = (perAccount.get(t) ?? 0) + 1;
+    perAccount.set(t, n);
+    if (n > MAX_HELD_PER_ACCOUNT) overCap.add(k);
+  }
+
   const price = deps.price();
   for (const [k, w] of want) {
     if (moved()) return;
@@ -1881,6 +1907,17 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         await refuse(w, reason, why);
       })());
     };
+    // A suspended account holds no connection: it starts no runs either.
+    const suspended = await deps.halted(w.tenant);
+    if (moved()) return;
+    if (suspended) {
+      await close(`${suspended} — nothing is held open for it`, "suspended");
+      continue;
+    }
+    if (overCap.has(k)) {
+      await close(`this account already holds ${MAX_HELD_PER_ACCOUNT} connections — close one (undeploy a flow) to open this`, "limit");
+      continue;
+    }
     // Not for sale on this platform: never opened.
     if (price === null) {
       await close("this platform has not priced a held connection yet (console: pricing.trigger_socket_hour), so trigger: websocket is not for sale here — nothing is opened", "not-priced");

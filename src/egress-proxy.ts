@@ -77,11 +77,11 @@ import { decryptValue, encryptValue, getSecret, isOAuth2Value, materializeSecret
 import { SUPPLY_DOOR_HOST, SUPPLY_PROVIDERS, isSupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { allowedQuery } from "./gateway-body-checks.ts";
 import { mediaUrlIn, RUN_HOSTS_MEDIA } from "./model-gateway.ts";
-import { admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
+import { jsonObject, admitCall, bodyStateRefusal, placementProblem, supplyHostOf, supplyKeyOf, supplySchemeOk, type MeteredCall } from "./model-gateway.ts";
 
-/** The largest model request the gateway reads (it must read the whole body
- *  to know the model and hold the call's estimate). */
-const GATEWAY_BODY_MAX = 32 * 1024 * 1024;
+import { inlineFileSources, MESSAGE_BYTES as GATEWAY_BODY_MAX, type FileAccess } from "./gateway-files.ts";
+import { PROJECT_HEADER } from "./file-project.ts";
+
 import { egressCaPrk, hkdfExpand, leaseId, openForLease, sealForLease, signLeaseRecord, signRecoveryRecord, unwrapTokenForWorker, verifyLeaseRecord, verifyRecoveryRecord, wrapTokenForWorker } from "./egress-keys.ts";
 import { noteSecretUse } from "../../foldrun-core/src/secret-health.ts";
 import { cache, cacheEnabled, rateLimit } from "./cache.ts";
@@ -146,12 +146,16 @@ import {
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
-import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
+import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import { BillingRefusal, creditErrorFor, needsCredits, entitlementOf, runPlanGone } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
+
+function leaseFileAccess(lease: Lease): FileAccess | undefined {
+  return lease.who?.workspace ? { workspaces: [lease.who.workspace], mayReadMarked: false } : undefined;
+}
 
 interface Lease {
   token: string;
@@ -4091,6 +4095,20 @@ async function forwardExchange(
     // Before the body is written out again for its identity (on Node 22 a
     // deeply nested one overflows the stack there): a call that names provider
     // state gets its field-named refusal first (FOL-508).
+    if (gatewayBody && method === "POST" && SUPPLY_PROVIDERS[supplyCall.provider].format === "anthropic"
+      && /\/v1\/messages(?:\/count_tokens)?$/.test(supplyCall.pathname) && lease.who?.workspace) {
+      const json = jsonObject(gatewayBody);
+      if (json) {
+        try {
+          if (res.destroyed) return;
+          const files = await inlineFileSources(json, lease.tenant, leaseFileAccess(lease), req.headers[PROJECT_HEADER], abort.signal);
+          if (files) gatewayBody = files;
+        } catch (err) {
+          if (res.destroyed) return;
+          return fileReadFailure(res, lease.tenant, err);
+        }
+      }
+    }
     const stateRefusal = method === "POST" ? bodyStateRefusal(supplyCall.provider, supplyCall.pathname, gatewayBody ?? null) : null;
     if (stateRefusal) return supplyCall.refuse(stateRefusal.status, stateRefusal.message);
     if (gatewayBody) {
@@ -4392,7 +4410,7 @@ async function forwardToDoor(
   // One caller per account: every run of it prefers the same login (the
   // pool's rendezvous pick), so the prompt cache a run writes is there for
   // the next. A plan account is counted under acct:<tenant> whatever this is.
-  const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
+  const who: GatewayWho = { tenant: lease.tenant, fileAccess: leaseFileAccess(lease), keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   // Metered as the run's own call (its row carries the run), or the job's.
   const meterAs: CallWho = leaseMeterAs(lease, customer, via);
   // The same load limits as a gateway key, for the account's runs together
@@ -4840,7 +4858,12 @@ export function connectTarget(raw: string | undefined): { host: string; port: nu
   if (!m) return null;
   const port = Number(m[2]);
   if (!(port > 0 && port < 65536)) return null;
-  return { host: m[1].toLowerCase(), port };
+  const host = m[1].toLowerCase();
+  // A colon belongs to an IPv6 address only: `listed.example:80:443` is no
+  // host (normalHost would read it as `listed.example` and a held run's list
+  // would take it, while the connect looks up the whole string).
+  if (host.includes(":") && !net.isIPv6(host)) return null;
+  return { host, port };
 }
 
 /** Sites already named in a lease's trace as "would be refused", so a

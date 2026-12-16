@@ -22,9 +22,9 @@ import { pgSync, pgSyncOne, RecordsTimeout, StaleFence, timeoutDefault, type Stm
 import { withFencedLock } from "./fenced-lock.ts";
 import { databaseEnabled, connectionConfig, guardPool, type Db } from "./db.ts";
 import { sql } from "drizzle-orm";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
-import { routeOf, routeForLifecycle, anyInDatabase } from "./records-routing.ts";
+import { routeOf, watchedReadRoute, routeForLifecycle, anyInDatabase } from "./records-routing.ts";
 import { RUN_CHANNEL, RUN_NOTIFY_PAYLOAD_SQL } from "./run-notify.ts";
 
 const KEEP_TRIGGER_EVENTS = 500;
@@ -113,6 +113,53 @@ function reads(): Pool {
   return readPool;
 }
 
+function fileRecord(x: Record<string, unknown>): FileRecord {
+  return {
+    path: x.path as string,
+    sha: x.sha as string,
+    size: Number(x.size),
+    mime: x.mime as string,
+    updatedAt: (x.updated_at as Date).toISOString(),
+    by: x.by as string,
+    ...(x.secret ? { secret: x.secret as string } : {}),
+  };
+}
+
+// The predicate and expression match workspace_files_api_id_idx.
+export const FILE_RECORDS_FOR_IDS = `SELECT path, sha, size, mime, updated_at, "by", secret FROM workspace_files
+  WHERE tenant = $1 AND workspace = $2 AND path LIKE 'api-files/%'
+    AND split_part(path, '/', 2) = ANY($3::text[])`;
+
+// Include pool checkout in the caller's deadline. Release a late checkout
+// unused, and close a connection with an outstanding read when aborted.
+function readFileRecords(tenant: string, workspace: string, ids: string[], signal: AbortSignal): Promise<FileRecord[]> {
+  signal.throwIfAborted();
+  const pool = reads();
+  return new Promise((resolve, reject) => {
+    let active: PoolClient | undefined;
+    const fail = (err: unknown) => {
+      active?.release(true);
+      active = undefined;
+      reject(err);
+    };
+    const stop = () => fail(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    pool.connect().then(async client => {
+      if (signal.aborted) return client.release();
+      active = client;
+      const result = await queryWithDeadline(
+        client,
+        FILE_RECORDS_FOR_IDS,
+        [tenant, workspace, ids],
+      );
+      resolve(result.rows.map(fileRecord));
+    }).catch(fail).finally(() => {
+      signal.removeEventListener("abort", stop);
+      active?.release();
+    });
+  });
+}
+
 /** Close the async reads' pool (tests, shutdown). */
 export async function closeRecordsReads(): Promise<void> {
   const p = readPool;
@@ -128,23 +175,27 @@ function setDeadline(): string {
 
 /** One statement with the server's deadline: BEGIN and SET LOCAL in one trip,
  *  the statement, COMMIT. */
+async function queryWithDeadline(c: PoolClient, text: string, values: unknown[]): Promise<{ rows: Record<string, unknown>[] }> {
+  await c.query(`BEGIN; ${setDeadline()}`);
+  try {
+    const r = await c.query(text, values);
+    // A COMMIT whose answer never came may have applied: said so on the
+    // error, so the caller is told to read it back (Codex r9).
+    await c.query("COMMIT").catch((e: unknown) => {
+      if (e && typeof e === "object") Object.assign(e, { atCommit: true });
+      throw e;
+    });
+    return r;
+  } catch (err) {
+    await c.query("ROLLBACK").catch(() => {});
+    throw err;
+  }
+}
+
 export async function readWithDeadline(text: string, values: unknown[]): Promise<{ rows: Record<string, unknown>[] }> {
   const c = await reads().connect();
   try {
-    await c.query(`BEGIN; ${setDeadline()}`);
-    try {
-      const r = await c.query(text, values);
-      // A COMMIT whose answer never came may have applied: said so on the
-      // error, so the caller is told to read it back (Codex r9).
-      await c.query("COMMIT").catch((e: unknown) => {
-        if (e && typeof e === "object") Object.assign(e, { atCommit: true });
-        throw e;
-      });
-      return r;
-    } catch (err) {
-      await c.query("ROLLBACK").catch(() => {});
-      throw err;
-    }
+    return await queryWithDeadline(c, text, values);
   } finally {
     c.release();
   }
@@ -398,6 +449,10 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
     onFiles: (tenant, workspace) => routed && routeOf(tenant, workspace) !== "database",
     // The hot reads, off the bridge: one run, the list, the live runs.
     async: {
+      async fileRecordsForIds(tenant, workspace, ids, signal) {
+        if (routed && watchedReadRoute(tenant, workspace) === "files") return null;
+        return readFileRecords(tenant, workspace, ids, signal);
+      },
       async runGet(tenant, workspace, id) {
         const r = await ask("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
         return r.rows[0] ? asRun(r.rows[0].record) : null;
@@ -733,15 +788,7 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
 
     fileList(tenant, workspace) {
       const r = pgSyncOne(`SELECT path, sha, size, mime, updated_at, "by", secret FROM workspace_files WHERE tenant = $1 AND workspace = $2`, [tenant, workspace]);
-      return r.rows.map((x) => ({
-        path: x.path as string,
-        sha: x.sha as string,
-        size: Number(x.size),
-        mime: x.mime as string,
-        updatedAt: (x.updated_at as Date).toISOString(),
-        by: x.by as string,
-        ...(x.secret ? { secret: x.secret as string } : {}),
-      }));
+      return r.rows.map(fileRecord);
     },
     filePutCommitsDoc: true,
     filePut(tenant, workspace, f: FileRecord, doc) {

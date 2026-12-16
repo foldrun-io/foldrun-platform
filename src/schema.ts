@@ -1680,7 +1680,11 @@ export const workspaceFiles = pgTable(
      *  one of its secrets in them. Null for any other file. */
     secret: text("secret"),
   },
-  (t) => [primaryKey({ columns: [t.tenant, t.workspace, t.path] }), index("workspace_files_sha_idx").on(t.tenant, t.sha)],
+  (t) => [
+    primaryKey({ columns: [t.tenant, t.workspace, t.path] }),
+    index("workspace_files_sha_idx").on(t.tenant, t.sha),
+    index("workspace_files_api_id_idx").on(t.tenant, t.workspace, sql`split_part(${t.path}, '/', 2)`).where(sql`${t.path} LIKE 'api-files/%'`),
+  ],
 );
 
 /** "This holder still needs this object": what a blob sweeper must never

@@ -381,6 +381,10 @@ export function startBrowseRelay(egress, user, token) {
   });
   // A tunnel (CONNECT) or an upgrade: the head rewritten, then bytes both ways.
   const raw = (req, client, head) => {
+    // First, before any refusal: once the server hands a CONNECT or upgrade
+    // over, the socket has no error listener of the server's, and a browser
+    // that resets a refused tunnel (ECONNRESET) would end the whole service.
+    client.on("error", () => client.destroy());
     if (!own(req)) return void client.end('HTTP/1.1 407 Proxy Authentication Required\r\nproxy-authenticate: Basic realm="foldrun"\r\ncontent-length: 0\r\n\r\n');
     // A tunnel names host:port; an upgrade an absolute http:// URL.
     const ok = req.method === "CONNECT" ? /^[^\s/]+:\d{1,5}$/.test(req.url ?? "") : /^http:\/\//i.test(req.url ?? "");
@@ -394,7 +398,6 @@ export function startBrowseRelay(egress, user, token) {
     sockets.add(out);
     const end = () => { client.destroy(); out.destroy(); };
     out.on("error", end);
-    client.on("error", end);
     out.on("close", () => { sockets.delete(out); client.destroy(); });
     client.on("close", () => out.destroy());
     out.on("connect", () => {

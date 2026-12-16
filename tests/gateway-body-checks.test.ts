@@ -11,8 +11,20 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { Readable } from "node:stream";
+import { Pool } from "pg";
+import { buffer } from "node:stream/consumers";
+import { setBedrockCredentialsForTests } from "../src/bedrock.ts";
+import { hop_ } from "../src/ssrf.ts";
 import os from "node:os";
 import path from "node:path";
+import { apiFilePath, newFileId } from "../../foldrun-core/src/api-files.ts";
+import { platform } from "../../foldrun-core/src/platform.ts";
+import { closeRecordsReads, pgRecords } from "../src/records-pg.ts";
+import { inlineFileSources, MESSAGE_BYTES } from "../src/gateway-files.ts";
+import { setMediaToTextForTests } from "../src/gateway-media.ts";
+import { deleteFile, getFile, putFile } from "../../foldrun-core/src/storage.ts";
+import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateRef } from "../src/gateway-body-checks.ts";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-bodychecks-"));
@@ -250,6 +262,314 @@ const post = (url: string, route: string, key: string, body: unknown, query = ""
     body: JSON.stringify(body),
   });
 
+test("project files reach the provider inline and only from the selected project", async (t) => {
+  const save = async (project: string, name: string, bytes: Buffer, id = newFileId()) => {
+    fs.mkdirSync(workspaceDir("acme", project), { recursive: true });
+    await putFile("acme", project, apiFilePath(id, name), bytes, "user:test", { filesApi: true });
+    return id;
+  };
+  const pdf = Buffer.from([37, 80, 68, 70, 0, 255]);
+  const id = await save("desk", "notes.pdf", pdf);
+  const markdown = await save("desk", "notes.md", Buffer.from("## café"));
+  const disappearing = await save("desk", "deleted.txt", Buffer.from("removed during GET"));
+  const image = await save("desk", "tiny.png", Buffer.from([0, 128, 255]));
+  const foreign = await save("elsewhere", "other.pdf", pdf);
+  const expired = await save("desk", "old.pdf", pdf, newFileId(Math.floor(Date.now() / 1000) - 1));
+  const block = (id: string, type = "document") => ({ type, source: { type: "file", file_id: id } });
+  const seen: Seen[] = [];
+  const access = { capUsd: null, dailyUsd: null, credential: "account" as const };
+  const keys = [
+    record({ id: "desk", hash: sha("fr_desk"), purpose: undefined, workspaces: ["desk"], gateway: access }),
+    record({ id: "read", hash: sha("fr_read"), purpose: undefined, workspaces: ["desk"], gateway: { ...access, mediaToText: true } }),
+    record({ id: "wide", hash: sha("fr_wide"), purpose: undefined, gateway: access }),
+    record({ id: "legacy", hash: sha("mda_legacy"), workspaces: ["desk"] }),
+  ];
+  door.setGatewayKeyLookupForTests(async (h) => keys.find((r) => r.hash === h) ?? null);
+  door.setGatewayTouchForTests(async () => {});
+  t.after(() => { door.setGatewayKeyLookupForTests(null); door.setGatewayTouchForTests(null); gw.setGatewayDepsForTests(null); });
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 1000, toppedUp: async () => 1000, walletOnlyRoom: async () => null, key: () => "provider-fixture", host: () => "provider.example" });
+  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+    seen.push({ path: new URL(url).pathname, method: init.method!, body: String(init.body), headers: Object.fromEntries(new Headers(init.headers)) });
+    // A deterministic provider error ends these requests after we capture
+    // their actual wire bodies, without needing a Bedrock event stream.
+    if (seen.at(-1)!.path !== "/v1/messages" && seen.at(-1)!.path !== "/v1/messages/count_tokens") {
+      return Response.json({ error: { message: "provider fixture" } }, { status: 400 });
+    }
+    return Response.json({ id: "msg_fixture", type: "message", content: [], usage: { input_tokens: 5, output_tokens: 1 } });
+  });
+  const send = async (content: unknown[], key = "fr_desk", project?: string, route = "/v1/messages", model = plain.model, res = new door.GatewayResponseForTests()) => {
+    const body = Buffer.from(JSON.stringify({ ...plain, model, messages: [user(content)] }));
+    const req = Object.assign(Readable.from([body]), { method: "POST", url: route, headers: {
+      "content-type": "application/json", "x-api-key": key, ...(project ? { "anthropic-workspace-id": project } : {}),
+    } });
+    const output = buffer(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    return new Response(new Uint8Array(await output), { status: res.statusCode, headers: (await res.head).headers });
+  };
+  const response = await send([{ ...block(id), title: "Evidence" }, block(markdown), { type: "tool_result", tool_use_id: "t1", content: [block(image, "image")] }]);
+  assert.equal(response.status, 200, await response.text());
+  const sent = JSON.parse(seen[0]!.body).messages[0].content;
+  assert.deepEqual(sent[0], { type: "document", title: "Evidence", source: { type: "base64", media_type: "application/pdf", data: pdf.toString("base64") } });
+  assert.deepEqual(sent[1].source, { type: "text", media_type: "text/plain", data: "## café" });
+  assert.deepEqual(sent[2].content[0].source, { type: "base64", media_type: "image/png", data: "AID/" });
+  assert.doesNotMatch(seen[0]!.body, /file_id/);
+  const count = await send([block(id)], "fr_wide", "desk", "/v1/messages/count_tokens");
+  assert.equal(count.status, 200, await count.text());
+  assert.equal(seen[1]!.headers["anthropic-workspace-id"], undefined);
+  for (const missing of [newFileId(), expired, foreign]) {
+    const r = await send([block(missing)]);
+    assert.equal(r.status, 404);
+    const j = await r.json();
+    assert.equal(j.error.type, "not_found_error");
+    assert.equal(j.error.message, `File \`${missing}\` not found.`);
+  }
+  assert.equal((await send([block(foreign)], "fr_desk", "elsewhere")).status, 403);
+  assert.equal((await send([block(id)], "fr_wide")).status, 400);
+  const legacy = await send([block(id)], "mda_legacy", "desk");
+  assert.equal(legacy.status, 400);
+  assert.equal((await legacy.json()).error.code, PROVIDER_STATE_CODE);
+  const malformed = await send([{ type: "image", source: { type: "file" } }]);
+  assert.equal(malformed.status, 400);
+  assert.equal((await malformed.json()).error.code, PROVIDER_STATE_CODE);
+  const wrong = await send([block(id, "image")]);
+  assert.equal(wrong.status, 400);
+  assert.match(await wrong.text(), /application\/pdf cannot be used in image blocks/);
+  const tooBig = await save("desk", "big.png", Buffer.alloc(5 * 1024 * 1024 + 1));
+  assert.equal((await send([block(tooBig, "image")])).status, 413);
+  const large = await save("desk", "pages.pdf", Buffer.alloc(8 * 1024 * 1024));
+  assert.equal((await send([block(large), block(large), block(large)])).status, 413, "base64 and the JSON envelope count for each reference");
+  const unsupported = await send([block(id)], "fr_desk", undefined, "/v1/messages", "gemini/gemini-x");
+  assert.equal(unsupported.status, 400);
+  assert.match(await unsupported.text(), /cannot take a PDF/);
+  const container = await send([{ type: "container_upload", file_id: id }]);
+  assert.equal(container.status, 400);
+  assert.match(await container.text(), /code execution/);
+  assert.equal(seen.length, 2);
+  const openai = await send([block(id)], "fr_desk", undefined, "/v1/messages", "openai/gpt-x");
+  assert.equal(seen.at(-1)!.path, "/v1/responses", await openai.text());
+  assert.equal(JSON.parse(seen.at(-1)!.body).input[0].content[0].file_data, `data:application/pdf;base64,${pdf.toString("base64")}`);
+  const before = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+  process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "test", expiresAt: Date.now() + 3600_000 }));
+  try {
+    const bedrock = await send([block(image, "image")], "fr_desk", undefined, "/v1/messages", "bedrock/us.amazon.ergo-1.0");
+    assert.match(seen.at(-1)!.path, /converse-stream$/, await bedrock.text());
+    assert.equal(JSON.parse(seen.at(-1)!.body).messages[0].content[0].image.source.bytes, "AID/");
+  } finally {
+    setBedrockCredentialsForTests(undefined);
+    if (before === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+    else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = before;
+  }
+  await t.test("Gemini counts and sends only after a file PDF is successfully read", async t => {
+    t.after(() => setMediaToTextForTests(null));
+    const before = seen.length;
+    setMediaToTextForTests({ configured: () => false, viaWorker: () => false });
+    for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const r = await send([block(id)], "fr_read", undefined, route, "gemini/gemini-x");
+      assert.equal(r.status, 400);
+      assert.match(await r.text(), /cannot take a PDF/);
+    }
+    assert.equal(seen.length, before);
+    setMediaToTextForTests({ configured: () => true, extract: async () => ({ text: "extracted evidence" }) });
+    const count = await send([block(id)], "fr_read", undefined, "/v1/messages/count_tokens", "gemini/gemini-x");
+    assert.equal(count.status, 200, await count.text());
+    await send([block(id)], "fr_read", undefined, "/v1/messages", "gemini/gemini-x");
+    assert.equal(seen.length, before + 1);
+    assert.match(seen.at(-1)!.body, /extracted evidence/);
+  });
+  await t.test("translated routes refuse nested document files before sending or estimating", async () => {
+    const before = seen.length;
+    const content = [{ type: "text", text: "Describe this" }, { type: "document", source: { type: "content", content: [block(image, "image")] } }];
+    for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const r = await send(content, "fr_desk", undefined, route, "openai/gpt-x");
+      assert.equal(r.status, 400);
+      assert.match(await r.text(), /nested document/);
+    }
+    assert.equal(seen.length, before);
+    await send(content);
+    assert.deepEqual(JSON.parse(seen.at(-1)!.body).messages[0].content[1].source.content[0].source, sent[2].content[0].source);
+  });
+  await t.test("a translated content-source document is refused before extracting a project image", async t => {
+    const extract = t.mock.fn(async () => ({ text: "image description" }));
+    setMediaToTextForTests({ configured: () => true, extract });
+    t.after(() => setMediaToTextForTests(null));
+    const before = seen.length;
+    const content = [block(image, "image"), { type: "document", source: { type: "content", content: [] } }];
+    for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const r = await send(content, "fr_read", undefined, route, "gemini/gemini-x");
+      assert.equal(r.status, 400);
+      assert.match(await r.text(), /cannot take a nested document/);
+    }
+    assert.equal(extract.mock.callCount(), 0);
+    assert.equal(seen.length, before);
+  });
+  await t.test("distinct files and repeats read the project index once", async t => {
+    const read = t.mock.method(fs.promises, "readFile");
+    const r = await send([block(id), block(markdown), block(image, "image"), block(id)]);
+    assert.equal(r.status, 200, await r.text());
+    const indexes = read.mock.calls.filter(c => String(c.arguments[0]).endsWith("/storage/desk/index.json"));
+    assert.equal(indexes.length, 1);
+  });
+  await t.test("database-routed attachments use one asynchronous lookup for just the distinct IDs", async t => {
+    const rows = [getFile("acme", "desk", apiFilePath(id, "notes.pdf"))!, getFile("acme", "desk", apiFilePath(markdown, "notes.md"))!];
+    const query = t.mock.fn(async (_sql: string, _params: unknown[]) => ({
+      rows: rows.map(r => ({ ...r, updated_at: new Date(r.updatedAt) })),
+    }));
+    t.mock.method(Pool.prototype, "connect", async () => ({ query, release() {} }));
+    const prev = platform.records;
+    platform.records = pgRecords({ routed: false });
+    t.mock.method(platform.records, "fileList", () => assert.fail("blocking list"));
+    process.env.FOLDRUN_DATABASE_URL = "postgres://test@db.test/records";
+    t.after(async () => { platform.records = prev; delete process.env.FOLDRUN_DATABASE_URL; await closeRecordsReads(); });
+    const body = { messages: [user([block(id), block(markdown), block(id)])] };
+    const wire = await inlineFileSources(body, "acme", { workspaces: ["desk"], mayReadMarked: false }, undefined, new AbortController().signal);
+    assert.doesNotMatch(wire!.toString(), /file_id/);
+    const selects = query.mock.calls.filter(c => c.arguments[0].startsWith("SELECT"));
+    assert.deepEqual(selects.map(c => c.arguments[1]), [["acme", "desk", [id, markdown]]]);
+    assert.match(selects[0].arguments[0], /ANY\(\$3::text\[\]\)/);
+  });
+  await t.test("a model pod with a private data volume retries a file-routed attachment", async t => {
+    const prev = platform.records;
+    const flag = process.env.FOLDRUN_FILE_INDEX;
+    platform.records = pgRecords({ routed: false });
+    const lookup = t.mock.method(platform.records.async!, "fileRecordsForIds", async () => null);
+    process.env.FOLDRUN_FILE_INDEX = "database";
+    t.after(() => {
+      platform.records = prev;
+      if (flag === undefined) delete process.env.FOLDRUN_FILE_INDEX;
+      else process.env.FOLDRUN_FILE_INDEX = flag;
+    });
+    for (const route of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      const r = await send([block(id)], "fr_desk", undefined, route);
+      assert.equal(r.status, 503);
+      assert.equal(r.headers.get("x-should-retry"), "true");
+      assert.match(await r.text(), /file reads are not configured on this install/);
+    }
+    assert.equal(lookup.mock.callCount(), 2);
+  });
+  await t.test("an unreadable project index is retryable and a missing index is a 404", async () => {
+    const index = path.join(process.env.FOLDRUN_DATA!, "acme/storage/desk/index.json");
+    const saved = fs.readFileSync(index);
+    try {
+      for (const contents of ["{", '{"files":null}']) {
+        fs.writeFileSync(index, contents);
+        const r = await send([block(id)]);
+        assert.equal(r.status, 503);
+        assert.notEqual(r.headers.get("x-should-retry"), "false");
+      }
+      fs.unlinkSync(index);
+      assert.equal((await send([block(id)])).status, 404);
+    } finally {
+      fs.writeFileSync(index, saved);
+    }
+  });
+  await t.test("the final expanded size is independent of reference order", async () => {
+    const text = "x".repeat(300);
+    const full = await save("desk", "full.txt", Buffer.from(text));
+    const empty = await save("desk", "empty.txt", Buffer.alloc(0));
+    const inline = (data: string) => ({ type: "document", source: { type: "text", media_type: "text/plain", data } });
+    const message = (content: unknown[], padding = "") => ({ messages: [user(content)], padding });
+    const padding = "p".repeat(MESSAGE_BYTES - Buffer.byteLength(JSON.stringify(message([inline(text), inline("")]))));
+    for (const ids of [[full, empty], [empty, full]]) {
+      const body = message(ids.map(id => block(id)), padding);
+      assert.ok(Buffer.byteLength(JSON.stringify(body)) < MESSAGE_BYTES);
+      const out = await inlineFileSources(body, "acme", { workspaces: ["desk"], mayReadMarked: false }, undefined, new AbortController().signal);
+      assert.equal(out?.length, MESSAGE_BYTES);
+    }
+  });
+  const s3Env = {
+    FOLDRUN_STORAGE_DRIVER: "s3", FOLDRUN_S3_BUCKET: "files", FOLDRUN_S3_ENDPOINT: "https://store.example",
+    FOLDRUN_S3_ACCESS_KEY_ID: "fixture", FOLDRUN_S3_SECRET_ACCESS_KEY: "fixture",
+  };
+  const previous = Object.fromEntries(Object.keys(s3Env).map(k => [k, process.env[k]]));
+  Object.assign(process.env, s3Env);
+  t.after(() => {
+    for (const [k, value] of Object.entries(previous)) value === undefined ? delete process.env[k] : process.env[k] = value;
+  });
+  await t.test("only a missing blob gets a permanent 404", async t => {
+    let status = 503;
+    const get = t.mock.method(globalThis, "fetch", async () => new Response(null, { status }));
+    const outage = await send([block(id)]);
+    assert.equal(outage.status, 503);
+    assert.notEqual(outage.headers.get("x-should-retry"), "false");
+    status = 404;
+    const missing = await send([block(id)]);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("x-should-retry"), "false");
+    assert.deepEqual(get.mock.calls.map(c => c.arguments[1]?.method), ["GET", "GET"]);
+  });
+  await t.test("S3 reader credentials are optional until a request references a file", async t => {
+    const names = ["FOLDRUN_S3_ACCESS_KEY_ID", "FOLDRUN_S3_SECRET_ACCESS_KEY", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"];
+    for (const name of names) {
+      const prev = process.env[name];
+      delete process.env[name];
+      t.after(() => { if (prev !== undefined) process.env[name] = prev; });
+    }
+    const plain = await send([{ type: "text", text: "hi" }]);
+    assert.equal(plain.status, 200, await plain.text());
+    const r = await send([block(id)]);
+    assert.equal(r.status, 503);
+    assert.match(await r.text(), /file reads are not configured on this install/);
+    assert.notEqual(r.headers.get("x-should-retry"), "false");
+  });
+  await t.test("a GetObject 403 is a miss only if the project record disappeared", async t => {
+    let removeDuringGet = false;
+    t.mock.method(globalThis, "fetch", async (_url, init) => {
+      if (init.method === "DELETE") return new Response(null, { status: 204 });
+      if (removeDuringGet) await deleteFile("acme", "desk", apiFilePath(disappearing, "deleted.txt"));
+      return new Response(null, { status: 403 });
+    });
+    const denied = await send([block(disappearing)]);
+    assert.equal(denied.status, 503);
+    assert.notEqual(denied.headers.get("x-should-retry"), "false");
+    removeDuringGet = true;
+    const missing = await send([block(disappearing)]);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("x-should-retry"), "false");
+  });
+  await t.test("one deadline cancels an in-flight GET and replies to the connected caller", async t => {
+    const deadline = new AbortController();
+    const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+    const before = seen.length;
+    let first: AbortSignal | undefined;
+    const get = t.mock.method(globalThis, "fetch", async (_url, init) => {
+      if (!first) {
+        first = init.signal;
+        return new Response(new Uint8Array(pdf));
+      }
+      assert.equal(init.signal, first);
+      const aborted = new Promise<never>((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+      deadline.abort(new Error("file resolution deadline"));
+      return aborted;
+    });
+    const r = await send([block(id), block(image, "image"), block(large)]);
+    assert.equal(r.status, 503);
+    assert.notEqual(r.headers.get("x-should-retry"), "false");
+    assert.equal(timeout.mock.callCount(), 1);
+    assert.equal(get.mock.callCount(), 2);
+    assert.ok(first?.aborted);
+    assert.equal(seen.length, before);
+  });
+  await t.test("closing the caller aborts its in-flight S3 read and skips the remaining files", async t => {
+    const res = new door.GatewayResponseForTests();
+    const before = seen.length;
+    const get = t.mock.method(globalThis, "fetch", async () => {
+      res.destroy();
+      await new Promise<void>(resolve => res.once("close", resolve));
+      // A read completing as the caller leaves must still stop the next GET.
+      return new Response(new Uint8Array(pdf));
+    });
+    await send([block(id), block(markdown)], "fr_desk", undefined, "/v1/messages", plain.model, res);
+    assert.equal(get.mock.callCount(), 1);
+    assert.ok(get.mock.calls[0]!.arguments[1]?.signal?.aborted);
+    assert.equal(seen.length, before);
+  });
+  for (const call of seen) assert.doesNotMatch(call.body, /file_id/);
+});
+
 // Metered (a key on foldrun's models, the platform's key) and unmetered (a
 // key on a pooled Claude login): both pooled, both checked.
 const KEYS = { "metered (the platform's key)": "mda_metered", "unmetered (a pooled Claude login)": "mda_login" } as const;
@@ -329,7 +649,9 @@ test("a body the caller's code already read is checked at the same door, on a lo
     const srv = http.createServer((req, res) => {
       void door.serveModelCall(req, res, { tenant: "acme", keyId: "k2", grant: { capUsd: null, dailyUsd: null, credential: "login" } }, {
         method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false,
-        body: Buffer.from(JSON.stringify({ ...plain, container: "container_OTHER_ORG" })),
+        body: Buffer.from(JSON.stringify({
+          ...plain, container: "container_OTHER_ORG", tools: [{ type: "code_execution_20250825", name: "code_execution" }],
+        })),
       });
     });
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));

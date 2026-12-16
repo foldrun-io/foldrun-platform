@@ -1,6 +1,6 @@
 {
-  "id": "a705cb88-a1c8-4742-9cab-ef47950cb364",
-  "prevId": "ca4c8c67-0bc1-4dc7-b9de-0bdac5fc1959",
+  "id": "ca4c8c67-0bc1-4dc7-b9de-0bdac5fc1959",
+  "prevId": "c215bb48-d7e5-42a1-8bc7-de189f824088",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4131,60 +4131,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.message_batch_login_settlements": {
-      "name": "message_batch_login_settlements",
-      "schema": "",
-      "columns": {
-        "attempt": {
-          "name": "attempt",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "uses": {
-          "name": "uses",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "billable": {
-          "name": "billable",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "retry_at": {
-          "name": "retry_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "message_batch_login_due_idx": {
-          "name": "message_batch_login_due_idx",
-          "columns": [
-            {
-              "expression": "retry_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.message_batch_requests": {
       "name": "message_batch_requests",
       "schema": "",
@@ -4380,12 +4326,6 @@
         },
         "api_version": {
           "name": "api_version",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "search": {
-          "name": "search",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -4755,18 +4695,6 @@
         "batch_billable": {
           "name": "batch_billable",
           "type": "boolean",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "batch_last_seen_at": {
-          "name": "batch_last_seen_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "batch_settle_after": {
-          "name": "batch_settle_after",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -11099,6 +11027,34 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "workspace_files_api_id_idx": {
+          "name": "workspace_files_api_id_idx",
+          "columns": [
+            {
+              "expression": "tenant",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "workspace",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "split_part(\"path\", '/', 2)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"workspace_files\".\"path\" LIKE 'api-files/%'",
           "concurrently": false,
           "method": "btree",
           "with": {}

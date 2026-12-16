@@ -1,6 +1,6 @@
 {
-  "id": "738be178-e6b2-4523-a506-f5486e9f6d80",
-  "prevId": "a705cb88-a1c8-4742-9cab-ef47950cb364",
+  "id": "a705cb88-a1c8-4742-9cab-ef47950cb364",
+  "prevId": "ca4c8c67-0bc1-4dc7-b9de-0bdac5fc1959",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4207,19 +4207,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "tool_extras": {
-          "name": "tool_extras",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "busy_retries": {
-          "name": "busy_retries",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
         "state": {
           "name": "state",
           "type": "text",
@@ -4770,13 +4757,6 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": false
-        },
-        "batch_artifact_saved": {
-          "name": "batch_artifact_saved",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "batch_last_seen_at": {
           "name": "batch_last_seen_at",
@@ -11119,6 +11099,34 @@
             }
           ],
           "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "workspace_files_api_id_idx": {
+          "name": "workspace_files_api_id_idx",
+          "columns": [
+            {
+              "expression": "tenant",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "workspace",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "split_part(\"path\", '/', 2)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"workspace_files\".\"path\" LIKE 'api-files/%'",
           "concurrently": false,
           "method": "btree",
           "with": {}

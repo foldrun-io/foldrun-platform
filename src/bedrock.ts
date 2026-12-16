@@ -64,11 +64,14 @@ async function fromPodIdentity(): Promise<AwsCredentials> {
   return { accessKeyId: j.AccessKeyId, secretAccessKey: j.SecretAccessKey, ...(j.Token ? { sessionToken: j.Token } : {}), expiresAt: Number.isFinite(exp) ? exp : Date.now() + 15 * 60_000 };
 }
 
-/** Whether this process can call Bedrock at all: it runs under a pod
- *  identity (or a test gave it credentials). */
+/** Older manifests leave this unset and use tiers plus the door's identity. */
+export function bedrockInvokeEnabled(): boolean {
+  const capability = process.env.FOLDRUN_BEDROCK_INVOKE;
+  return capability === undefined || capability === "enabled";
+}
+
 export function bedrockReady(): boolean {
-  if (sourceForTests !== undefined) return sourceForTests !== null;
-  return podIdentity() !== null;
+  return bedrockInvokeEnabled() && (sourceForTests !== undefined ? sourceForTests !== null : podIdentity() !== null);
 }
 
 /** Fresh credentials, shared by the calls at once. */

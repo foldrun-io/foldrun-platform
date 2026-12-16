@@ -178,7 +178,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   };
   const spend = async () => Number((await orm.execute(sql`SELECT coalesce(sum(cost_usd),0) AS n FROM model_usage WHERE tenant = ${tenant} AND status <> 'open'`)).rows[0].n);
   await t.test("the pending index serves claim order without sorting", async () => {
-    const migration = fs.readFileSync(new URL("../drizzle/0113_message_batches.sql", import.meta.url), "utf8");
+    const migration = fs.readFileSync(new URL("../drizzle/0114_message_batches.sql", import.meta.url), "utf8");
     const index = migration.split("--> statement-breakpoint").find(stmt => stmt.includes('CREATE INDEX "message_batch_pending_idx"'));
     assert.ok(index);
     await orm.transaction(async tx => {

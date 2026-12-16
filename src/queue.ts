@@ -21,6 +21,8 @@
 // The timestamp prefix makes a plain directory listing FIFO. The tenant in
 // the name is cosmetic — the job body is authoritative.
 
+import { WORKSPACES_DIRS } from "../../foldrun-core/src/layout.ts";
+import { SWEEP_PER_CALL, sweepExpiredApiFiles } from "../../foldrun-core/src/api-files.ts";
 import { flowStartHooks, type AutoStart } from "../../foldrun-core/src/start-hooks.ts";
 import { autoStartCheck } from "./start-check.ts";
 import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
@@ -113,7 +115,7 @@ import { setting, settingText } from "./settings.ts";
 import { pruneA2aTasks } from "./a2a-tasks.ts";
 import { pruneRunRequests, withRequestLock } from "./run-requests.ts";
 import { runOfRequest } from "./run-lookup.ts";
-import { markGet, markPut, marksInDatabase } from "./marks.ts";
+import { markGet, markPut, markDelete, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
 
 export interface QueueJob {
@@ -2130,6 +2132,90 @@ const POLL_MS = 1000;
 /** How often the worker tries shared-agent turns that wait with nothing to start them (kickWaitingShared). */
 const SHARED_KICK_MS = Number(process.env.FOLDRUN_SHARED_KICK_MS) || 30_000;
 
+type FileSweepCursor = { tenant: string; project: string };
+
+const FILE_SWEEP_PROJECTS = 100;
+
+/** Directory order varies between pods. Keep only the next page in name order
+ *  across both layouts, yielding the event loop between directory buffers. */
+async function fileProjectPage(tenants: string[], after?: FileSweepCursor): Promise<FileSweepCursor[]> {
+  const page: FileSweepCursor[] = [];
+  for (const tenant of tenants) {
+    if (after && tenant < after.tenant) continue;
+    const limit = FILE_SWEEP_PROJECTS - page.length;
+    let names = new Set<string>();
+    for (const layout of WORKSPACES_DIRS) {
+      const dir = path.join(accountDir(tenant), layout);
+      try {
+        for await (const entry of await fs.promises.opendir(dir)) {
+          const name = entry.name;
+          if (name.startsWith(".") || (after?.tenant === tenant && name <= after.project)) continue;
+          if (!entry.isDirectory()) {
+            if (!entry.isSymbolicLink()) continue;
+            const target = await fs.promises.stat(path.join(dir, name)).catch(() => null);
+            if (!target?.isDirectory()) continue;
+          }
+          names.add(name);
+          if (names.size >= 2 * limit) names = new Set([...names].sort().slice(0, limit));
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") opsError("storage.expired_files_sweep_failed", err, { tenant });
+      }
+    }
+    for (const project of [...names].sort().slice(0, limit)) page.push({ tenant, project });
+    if (page.length === FILE_SWEEP_PROJECTS) break;
+  }
+  return page;
+}
+
+export async function sweepProjectFiles(tenants: string[]): Promise<void> {
+  const file = path.join(dataRoot(), ".file-expiry-cursor");
+  const db = databaseEnabled();
+  let after: FileSweepCursor | undefined;
+  if (db) {
+    after = markGet<FileSweepCursor>("", "file-expiry");
+  } else {
+    try {
+      after = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+
+  let projects = await fileProjectPage(tenants, after);
+  if (!projects.length && after) projects = await fileProjectPage(tenants);
+  let remaining = 100;
+  const now = Date.now();
+  let last: FileSweepCursor | undefined;
+  for (const cursor of projects) {
+    last = cursor;
+    const { tenant, project } = cursor;
+    try {
+      while (remaining > 0) {
+        const batch = Math.min(SWEEP_PER_CALL, remaining);
+        const n = await sweepExpiredApiFiles(tenant, project, now, batch);
+        remaining -= n;
+        if (n < batch) break;
+      }
+    } catch (err) {
+      opsError("storage.expired_files_sweep_failed", err, { tenant, workspace: project });
+    }
+    if (!remaining) break;
+  }
+  if (last && (remaining === 0 || projects.length === FILE_SWEEP_PROJECTS)) {
+    if (db) markPut("", "file-expiry", "", last);
+    else {
+      const tmp = `${file}.${process.pid}.tmp`;
+      await fs.promises.writeFile(tmp, JSON.stringify(last));
+      await fs.promises.rename(tmp, file);
+    }
+  } else if (after) {
+    if (db) markDelete("", "file-expiry", "");
+    else await fs.promises.rm(file, { force: true });
+  }
+}
+
 /**
  * The worker's hourly pass over every account.
  *
@@ -2149,6 +2235,7 @@ export async function hourlyHousekeeping(): Promise<void> {
   const day = new Date().toISOString().slice(0, 10);
   const guarded: Record<string, number> = {};
   const tenants = listTenants();
+  await sweepProjectFiles(tenants).catch(err => opsError("storage.expired_files_sweep_failed", err));
   for (const tenant of tenants) {
     try {
       // Holds whose run is over some other way — stopped, deleted, a

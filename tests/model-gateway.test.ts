@@ -268,7 +268,7 @@ function fakeProvider() {
 }
 
 async function withGateway(
-  opts: { provider?: "anthropic" | "openai" | "gemini"; plainHttp?: boolean; price?: (p: string, m: string) => ModelPrice | null; balance?: number | null; denied?: string[]; daily?: Record<string, number>; customer?: string; entitlement?: import("../src/billing.ts").Entitlement },
+  opts: { project?: string; provider?: "anthropic" | "openai" | "gemini"; plainHttp?: boolean; price?: (p: string, m: string) => ModelPrice | null; balance?: number | null; denied?: string[]; daily?: Record<string, number>; customer?: string; entitlement?: import("../src/billing.ts").Entitlement },
   body: (ctx: { url: string; up: { host: string; seen: Seen[] }; lease: { release: () => Promise<void> } }) => Promise<void>,
 ) {
   const up = await fakeProvider();
@@ -289,7 +289,7 @@ async function withGateway(
   const provider = opts.provider ?? "anthropic";
   const grant: EgressGrant = { secrets: {}, ...(opts.customer ? { customer: opts.customer } : {}) };
   addSupplyGrant(grant, SUPPLY_KEY_NAME, provider, up.host);
-  const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-1", grant, step: 2 } as Parameters<typeof egressHooks.lease>[0]))!;
+  const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-1", grant, step: 2, ...(opts.project ? { who: { workspace: opts.project, agent: "writer" } } : {}) } as Parameters<typeof egressHooks.lease>[0]))!;
   try {
     await body({ url: `${lease.url}/http://${up.host}`, up, lease });
   } finally {
@@ -310,6 +310,28 @@ const anthropicCall = (url: string, model = "claude-x", headers: Record<string, 
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify({ model, max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
   });
+
+test("a pooled lease resolves files only in the runner's project", async () => {
+  const { newFileId, apiFilePath } = await import("../../foldrun-core/src/api-files.ts");
+  const { putFile } = await import("../../foldrun-core/src/storage.ts");
+  const { workspaceDir } = await import("../../foldrun-core/src/store.ts");
+  const id = newFileId();
+  fs.mkdirSync(workspaceDir("acme", "desk"), { recursive: true });
+  await putFile("acme", "desk", apiFilePath(id, "notes.pdf"), Buffer.from("PDF"), "user:test", { filesApi: true });
+  await withGateway({ project: "desk" }, async ({ url, up }) => {
+    const send = (file: string, project?: string) => fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": PH, ...(project ? { "anthropic-workspace-id": project } : {}) },
+      body: JSON.stringify({ model: "claude-x", max_tokens: 10, messages: [{ role: "user", content: [{ type: "document", source: { type: "file", file_id: file } }] }] }),
+    });
+    const ok = await send(id);
+    assert.equal(ok.status, 200, await ok.text());
+    assert.deepEqual(JSON.parse(up.seen[0].body).messages[0].content[0].source, { type: "base64", media_type: "application/pdf", data: "UERG" });
+    assert.equal((await send(newFileId())).status, 404);
+    assert.equal((await send(id, "elsewhere")).status, 403);
+    assert.equal(up.seen.length, 1);
+  });
+});
 
 test("FOL-508, the older path (a script's own curl on a pooled lease): only the route's query goes on, a body it cannot read is a 400, and thread and fallback tokens are refused — nothing of it reaches the provider", async () => {
   await withGateway({}, async ({ url, up }) => {

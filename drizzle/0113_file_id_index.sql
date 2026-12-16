@@ -1,0 +1,1 @@
+CREATE INDEX "workspace_files_api_id_idx" ON "workspace_files" USING btree ("tenant","workspace",split_part("path", '/', 2)) WHERE "workspace_files"."path" LIKE 'api-files/%';
