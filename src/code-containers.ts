@@ -327,19 +327,23 @@ function idleEndMem(c: CodeContainer): number {
 
 /** The container ends (its pod lost, broken, idle, past its life or expiry): nothing runs in it again. Its pod's name,
  *  for the caller to delete; null when it had none or was already ended. */
-export async function endContainer(id: string): Promise<string | null> {
+export async function endContainer(id: string, stoppedAt: number | null = null): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || c.state !== "live") return null;
     const pod = c.podName;
-    Object.assign(c, { state: "ended", busyJob: null, endedAt: idleEndMem(c), podName: null, podIp: null, tokenSealed: null, podAt: null });
+    const bound = idleEndMem(c);
+    const endedAt = stoppedAt === null ? bound : Math.min(bound, Math.max(c.lastEndAt ?? c.createdAt, stoppedAt));
+    Object.assign(c, { state: "ended", busyJob: null, endedAt, podName: null, podIp: null, tokenSealed: null, podAt: null });
     return pod;
   }
   // Its end, for its last call's idle (closeEndedTails): a call sent into it ended that idle at its send — the
   // boundary kept in the same write that clears the busy call, so the idle never runs over the next call's run.
   const r = await ormRequired().execute(sql`
     WITH old AS (SELECT pod_name FROM code_containers WHERE id = ${id} AND state = 'live' FOR UPDATE)
-    UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = ${IDLE_END_SQL}, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
+    UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
+      -- Its pod's stop, when the cluster told one earlier (a pod that died before this call reached it).
+      ended_at = least(${IDLE_END_SQL}, greatest(coalesce(c.last_end_at, c.created_at), coalesce(${stoppedAt === null ? null : new Date(stoppedAt)}::timestamptz, ${IDLE_END_SQL})))
     FROM old WHERE c.id = ${id} RETURNING old.pod_name`);
   return (r.rows as { pod_name: string | null }[])[0]?.pod_name ?? null;
 }
@@ -518,7 +522,7 @@ async function closeTail(id: string): Promise<string | null> {
  *  there, charged to that call, which is then no longer named (and is settled). The idle is measured on the database's
  *  clock from that call's end to this one's send, so a call taken back before it went never moves it. Locks the tail's
  *  job row first, then the container's (a team's deletion's order). The tail's id, or null when none was due. */
-export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null, stops: Record<string, number> | null = null): Promise<string | null> {
+export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null, stops: Record<string, number> | null = null, skipLocked = false): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt || (busy !== null && c.busyJob !== busy)) return null;
@@ -536,13 +540,15 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     const peek = (await t.execute(sql`SELECT tail_job FROM code_containers WHERE id = ${id} AND busy_job IS NOT NULL AND busy_job IS DISTINCT FROM tail_job`)).rows as { tail_job: string | null }[];
     const tail = peek[0]?.tail_job;
     if (!tail) return null;
-    await t.execute(sql`SELECT 1 FROM code_jobs WHERE id = ${tail} FOR UPDATE`);
+    // The sweep's: a row someone holds (a deletion, a worker) is left for the next pass, never waited on.
+    const got = await t.execute(skipLocked ? sql`SELECT 1 FROM code_jobs WHERE id = ${tail} FOR UPDATE SKIP LOCKED` : sql`SELECT 1 FROM code_jobs WHERE id = ${tail} FOR UPDATE`);
+    if (!got.rows.length) return null;
     const r = await t.execute(sql`
       SELECT c.tail_job, extract(epoch FROM (least(b.sent_at, greatest(c.last_end_at,
           coalesce(CASE WHEN ${S}::jsonb ? c.pod_name AND (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
         FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))
-      WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job AND (${busy}::text IS NULL OR c.busy_job = ${busy}) FOR UPDATE OF c`);
+      WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job AND (${busy}::text IS NULL OR c.busy_job = ${busy}) FOR UPDATE OF c ${sql.raw(skipLocked ? "SKIP LOCKED" : "")}`);
     const row = (r.rows as { tail_job: string | null; idle_s: number | null }[])[0];
     if (!row || row.tail_job !== tail) return null;
     await chargeTail(tail, Number(row.idle_s ?? 0), t);
@@ -560,7 +566,7 @@ export async function closeSentTails(stops: Record<string, number> | null = null
         SELECT c.id FROM code_containers c JOIN code_jobs b ON b.id = c.busy_job
         WHERE c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND b.sent_at IS NOT NULL AND b.state IN ('done', 'failed', 'unknown', 'cancelled') LIMIT 500`)).rows as { id: string }[]).map((x) => x.id);
   let n = 0;
-  for (const id of ids) if (await closeTailBeforeNext(id, true, null, stops).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
+  for (const id of ids) if (await closeTailBeforeNext(id, true, null, stops, true).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
   return n;
 }
 

@@ -717,6 +717,9 @@ export interface CodeJobDeps {
   settle(holdId: string, costUsd: number): Promise<void>;
   /** A sign of life on a hold (touchCall), so the meter's sweep never charges it whole. */
   touch(holdId: string): Promise<void>;
+  /** When a pod's program stopped, if it has (the cluster's word); null when it runs or cannot be told. Asked of a
+   *  container's pod found broken, before it is deleted: the last idle ends there if earlier. */
+  podStop?(pod: string): Promise<number | null>;
 }
 
 const WORKER = `${process.env.HOSTNAME ?? "worker"}-${process.pid}`;
@@ -1121,6 +1124,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
    *  pod is no use to anyone and goes, the container kept with none. */
   let fresh = false;
   let madePod: string | null = null;
+  /** A broken container pod's stop, as the cluster told it before the pod was deleted. */
+  let podStoppedAt: number | null = null;
   const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
@@ -1129,6 +1134,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     if (pod && (!kept || containerEnd === "broken")) {
       const p = pod;
       pod = null;
+      // A container's pod found broken may have died long before this call reached it: its stop, asked before it goes,
+      // bounds the last call's idle (bounded wait; unknown leaves the send as the bound).
+      if (job.containerId && containerEnd === "broken" && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
       // Not deleted: logged, and the pod sweep deletes it (its job is no longer live) on its next pass.
       await deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
     }
@@ -1148,7 +1156,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // Retried: one failed update must not leave a good container busy until the sweep ends it (and its files).
       for (let i = 0; ; i++) {
         try {
-          await settleContainer(job, how, madePod);
+          await settleContainer(job, how, madePod, podStoppedAt);
           break;
         } catch (err) {
           if (i >= 4) {
@@ -1216,7 +1224,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     }
     // A container call is the persistent sandbox's: a cancel (or the deadline) that came while it was being marked
     // sent is read again now, not left to the watcher's next poll, so a cancelled command never runs in it.
-    if (job.containerId && !abort.signal.aborted && (await cancelled(job.id).catch(() => false))) abort.abort();
+    // Unreadable: taken as cancelled (fails closed: nothing goes out unchecked; the call is freed, its send taken back).
+    if (job.containerId && !abort.signal.aborted && (await cancelled(job.id).catch(() => true))) abort.abort();
     // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet. Its
     // send time is taken back, so the container's last call's idle (still named on the container, its charge not
     // settled) runs on past it, from where it began.
@@ -1270,12 +1279,12 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
 
 /** A container's call is over: free again (its idle clock started when the pod ran it), or ended when its pod can no
  *  longer be trusted — then its pod is deleted by whoever ends it (here, or the container sweep). */
-async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken" | "unmade", podMade: string | null = null): Promise<void> {
+async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken" | "unmade", podMade: string | null = null, stoppedAt: number | null = null): Promise<void> {
   if (!job.containerId) return;
   if (how === "unmade") return containerPodDropped(job.containerId, job.id, podMade);
   if (how === "good") return containerCallEnded(job.containerId, job.id);
   if (how === "untouched") return containerCallReleased(job.containerId, job.id);
-  await endContainer(job.containerId);
+  await endContainer(job.containerId, stoppedAt);
 }
 
 /** A container call's result with the idle seconds after it: charged at the size given, with its command's seconds,
@@ -1493,5 +1502,6 @@ export async function codeJobDeps(): Promise<CodeJobDeps> {
       if (!r.landed) throw new Error("the hold's close has not landed yet");
     },
     touch: (holdId) => touchCall(holdId),
+    podStop: async (pod) => (await import("./code-pods.ts")).codePodStop(pod),
   };
 }

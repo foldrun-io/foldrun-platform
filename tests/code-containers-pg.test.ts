@@ -503,4 +503,14 @@ if (!url) {
     await boxes.sweepCodeContainers(e.f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t2}-s`, { phase: "Running", stoppedAt: null }]]));
     assert.ok([79, 80, 81].includes(Number(await idleOf(e.tailId))), String(await idleOf(e.tailId)));
   });
+
+  test("on Postgres: a container ended with its pod's stop (a broken call found it dead) charges the last idle only to that stop", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "k");
+    await orm().execute(sql`UPDATE code_jobs SET state = 'sent', sent_at = now() - interval '5 seconds' WHERE id = ${next}`);
+    const lastEnd = (await boxes.readContainer(c.id))!.lastEndAt!;
+    await boxes.endContainer(c.id, lastEnd + 20_000);
+    await boxes.closeEndedTails();
+    assert.ok([19, 20, 21].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+  });
 }

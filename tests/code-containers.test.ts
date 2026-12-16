@@ -914,3 +914,28 @@ test("a lost call's last idle is closed at its pod's stop when the pod died befo
   await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-a", { phase: "Failed", stoppedAt: end + 20_000 }]]));
   assert.equal((await cj.getCodeJob("cj_ta"))?.result?.idle_seconds, 20);
 });
+
+test("a call that finds its container's pod dead: the last idle ends at the pod's stop (asked before it is deleted), not at the send", async () => {
+  const c = await box();
+  let lastEnd = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      if ((o.body as { id?: string; job?: string } | null) && JSON.stringify(o.body).includes("cj_dead2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => lastEnd + 20_000,
+  });
+  await inBox("cj_dead1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // The pod died 20 s after that call; the next call reaches it 100 s later.
+  lastEnd = Date.now() - 100_000;
+  boxes.patchContainerForTests(c.id, { lastEndAt: lastEnd });
+  await inBox("cj_dead2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_dead1"))?.result?.idle_seconds, 20);
+});

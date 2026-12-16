@@ -274,6 +274,16 @@ export async function codePodStates(): Promise<Map<string, { phase: string; stop
   return out;
 }
 
+/** When one code pod's program stopped (an OOM kill, a crash), if the cluster says it has; null otherwise or when it
+ *  cannot be told (bounded at 10 s). */
+export async function codePodStop(name: string): Promise<number | null> {
+  if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return null;
+  const r = await kcRaw(["--request-timeout=8s", "get", "pod", name, "-n", namespace(), "-o", "jsonpath={.status.containerStatuses[0].state.terminated.finishedAt}"], undefined, { timeoutMs: 10_000 });
+  if (r.status !== 0) return null;
+  const at = Date.parse(r.out.trim());
+  return Number.isFinite(at) ? at : null;
+}
+
 /** Every code pod of an account being deleted. */
 export async function deleteAccountCodePods(seg: string): Promise<void> {
   const r = await kcRaw(["--request-timeout=20s", "delete", "pods", "-n", namespace(), "-l", `app=${CODE_APP},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false", "--grace-period=0"]);
