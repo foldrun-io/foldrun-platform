@@ -148,7 +148,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   const errs = blocks.filter((b) => b.type === "web_fetch_tool_result").map((b) => (b.content as Json).error_code ?? "ok");
   assert.deepEqual(errs, ["url_not_in_prior_context", "ok", "ok"]);
   assert.deepEqual(log, ["fetch:https://given.com/doc", "search:a", "fetch:https://a.com/page"], "the unseen URL was never fetched");
-  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
+  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
 });
 
 test("max_uses, pause_turn after the round limit, and a client tool handed back", async () => {
@@ -218,7 +218,7 @@ test("streaming: text relayed, our tool_use sent as server_tool_use, indexes run
     },
   });
   assert.equal(started, 200);
-  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
+  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
   const events: { event: string; data: Json }[] = [];
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   assert.equal(events.filter((e) => e.event === "message_start").length, 1);
@@ -456,7 +456,7 @@ test("a forced tool_choice decides the first round only", async () => {
 test("max_uses counts the searches already made in the turn being continued", async () => {
   const prior = { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "1" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [] }] };
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }], messages: [{ role: "user", content: "go" }, prior] };
-  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
+  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
   const log: string[] = [];
   const answers = [reply([{ type: "tool_use", id: "b", name: "web_search", input: { query: "2" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
@@ -471,7 +471,7 @@ test("error blocks use the SDK's names; a changed encrypted_content is refused",
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
   const res = ((r.body as Json).content as Json[]).find((b) => b.type === "web_fetch_tool_result")!;
   assert.deepEqual(res.content, { type: "web_fetch_tool_result_error", error_code: "invalid_tool_input" });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 }, "a refused call is not counted for the meter");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 }, "a refused call is not counted for the meter");
   const forged = Buffer.from(JSON.stringify({ v: 1, t: "other text", m: "x" })).toString("base64");
   assert.throws(() => st.lowerMessages([{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }]), /changed/);
 });
@@ -1063,7 +1063,7 @@ test("no server tools asked: a call the model makes is not run, not charged, and
   const m = r.body as Json;
   assert.deepEqual(log, [], "the tool did not run");
   assert.equal(sent.length, 1, "no round after it");
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
   assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
   assert.equal(m.stop_reason, "tool_use");
   // the same request without the flag runs it
@@ -1121,7 +1121,7 @@ test("foldrun_debate: the second model is sent the call's input only; its answer
   assert.equal(res.tool_use_id, (m.content as Json[])[1]!.id);
   assert.deepEqual(res.content, { type: "foldrun_debate_result", model: "openai/gpt-x", text: "200 writes a second is past one writer.\nVerdict: does not stand", usage: { input_tokens: 50, output_tokens: 20 } });
   assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0, foldrun_debate_requests: 1 });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
   // What the second model got: the three parts of the input, the fixed brief, the named model — and nothing of the conversation.
   assert.equal(asked.length, 1);
   assert.equal(asked[0]!.model, "openai/gpt-x");
@@ -3166,4 +3166,292 @@ test("POST /v1/docs, FOL-629: a library read with no price is not for sale on a 
     gw.setGatewayDepsForTests(null);
     await d.close();
   }
+});
+
+// ------------------------------------------------------------ Anthropic's newer tool versions (T1, anthropic-tools-parity-plan.md)
+
+test("T1: the newer web versions are the same tools, run directly; their options are checked per version", () => {
+  for (const type of ["web_search_20260209", "web_search_20260318"]) assert.equal(st.serverToolsOf({ tools: [{ type, name: "web_search" }] })![0]!.kind, "search");
+  for (const type of ["web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318"]) assert.equal(st.serverToolsOf({ tools: [{ type, name: "web_fetch" }] })![0]!.kind, "fetch");
+  // allowed_callers: every web version accepts it; code execution as a caller is served directly.
+  assert.ok(st.serverToolsOf({ tools: [{ ...SEARCH, allowed_callers: ["direct"] }] }));
+  assert.ok(st.serverToolsOf({ tools: [{ type: "web_search_20260318", name: "web_search", allowed_callers: ["code_execution_20260120"] }] }));
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...SEARCH, allowed_callers: [] }] }), /allowed_callers/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...SEARCH, allowed_callers: ["someone"] }] }), /allowed_callers/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "docs_read_20261201", name: "docs_read", allowed_callers: ["direct"] }] }), /allowed_callers is not offered/);
+  // response_inclusion: 20260318 only.
+  assert.ok(st.serverToolsOf({ tools: [{ type: "web_fetch_20260318", name: "web_fetch", response_inclusion: "excluded" }] }));
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_search_20260209", name: "web_search", response_inclusion: "full" }] }), /response_inclusion needs/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_search_20260318", name: "web_search", response_inclusion: "some" }] }), /full or excluded/);
+  // use_cache: fetch from 20260309.
+  assert.ok(st.serverToolsOf({ tools: [{ type: "web_fetch_20260309", name: "web_fetch", use_cache: false }] }));
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_fetch_20260209", name: "web_fetch", use_cache: false }] }), /use_cache needs/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_search_20260318", name: "web_search", use_cache: false }] }), /use_cache needs/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "web_fetch_20260318", name: "web_fetch", use_cache: "no" }] }), /true or false/);
+  // Two versions of one tool are still one tool.
+  assert.throws(() => st.serverToolsOf({ tools: [SEARCH, { type: "web_search_20260318", name: "web_search" }] }), /once/);
+});
+
+test("T1: Anthropic's newer client tools pass through as the caller's own", () => {
+  for (const type of ["computer_toolset_20260801", "browser_toolset_20260801", "wait_20261101"]) {
+    assert.equal(st.serverToolsOf({ tools: [{ type }] }), null, `${type} is the caller's to run`);
+    assert.equal(st.serverToolsOf({ tools: [{ type }, SEARCH] })!.length, 1, `${type} beside a server tool`);
+  }
+});
+
+test("T1: koder is not offered the newer web versions (its requests stay as they are)", () => {
+  const adv = st.advertisedServerToolTypes();
+  assert.ok(adv.includes("web_search_20250305") && adv.includes("web_fetch_20250910"));
+  for (const t of adv) assert.doesNotMatch(t, /^web_(search|fetch)_2026/);
+});
+
+test("T1: a newer web version's options never reach the provider, and its blocks are Anthropic's", async () => {
+  const sent: Json[] = [];
+  const answers = [
+    reply([{ type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "a" } }], "tool_use"),
+    reply([{ type: "text", text: "done" }], "end_turn"),
+  ];
+  const body = { model: "m", max_tokens: 100, tools: [{ type: "web_search_20260318", name: "web_search", allowed_callers: ["code_execution_20260120"], response_inclusion: "excluded" }], messages: [{ role: "user", content: "a?" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), answers.shift()!), fakeRunners([]));
+  assert.deepEqual(((r.body as Json).content as Json[]).map((b) => b.type), ["server_tool_use", "web_search_tool_result", "text"]);
+  for (const b of sent) assert.doesNotMatch(JSON.stringify(b), /20260318|allowed_callers|response_inclusion/);
+});
+
+// ------------------------------------------------------------ tool search, run by foldrun (T2)
+
+const ts = await import("../src/tool-search.ts");
+const WEATHER = { name: "get_weather", description: "Get the weather at a place", input_schema: { type: "object", properties: { location: { type: "string", description: "A city" } }, required: ["location"] }, defer_loading: true };
+const FILES = { name: "search_files", description: "Search through files in the workspace", input_schema: { type: "object", properties: { query: { type: "string" } } }, defer_loading: true };
+const REGEX = { type: "tool_search_tool_regex_20251119", name: "tool_search_tool_regex" };
+
+test("T2 matcher: regex as Python reads it, case-insensitive, over name, description and arguments; limits", async () => {
+  const tools = new Map([["get_weather", WEATHER], ["search_files", FILES]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "WEATHER" }, tools), { names: ["get_weather"] });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "a city" }, tools), { names: ["get_weather"] }, "an argument's description");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "(?P<w>get)_.*" }, tools), { names: ["get_weather"] }, "Python's named group");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "e", limit: 1 }, tools), { names: ["get_weather"] });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "nothing-like-it" }, tools), { names: [] });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "(" }, tools), { error: "invalid_tool_input" });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "x".repeat(201) }, tools), { error: "invalid_tool_input" });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "a", limit: 0 }, tools), { error: "invalid_tool_input" });
+  assert.equal(((await ts.searchTools("bm25", { query: "weather in a city" }, tools)) as { names: string[] }).names[0], "get_weather", "best first");
+  assert.deepEqual(await ts.searchTools("bm25", { query: "files" }, tools), { names: ["search_files"] });
+  assert.ok(ts.terms("getWeatherData").includes("weather") && ts.terms("slack_post_message").includes("post"));
+});
+
+test("T2 matcher: a pattern that backtracks without end is stopped at its deadline as unavailable", async () => {
+  const t0 = Date.now();
+  const got = await ts.regexMatches("(a+)+$", [["a".repeat(40) + "b"]], 5, 300);
+  assert.deepEqual(got, { error: "unavailable" });
+  assert.ok(Date.now() - t0 < 3000, "the gateway is not held");
+});
+
+test("T2 request: tool search is a server tool; it cannot be deferred; a deferred foldrun tool is marked", () => {
+  const got = st.serverToolsOf({ tools: [REGEX, { ...FETCH, defer_loading: true }, WEATHER] })!;
+  assert.deepEqual(got.map((c) => [c.kind, c.name, c.deferred ?? false]), [["tool_search", "tool_search_tool_regex", false], ["fetch", "web_fetch", true]]);
+  assert.equal(st.serverToolsOf({ tools: [{ type: "tool_search_tool_bm25", name: "tool_search_tool_bm25" }] })![0]!.name, "tool_search_tool_bm25");
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...REGEX, defer_loading: true }] }), /cannot be deferred/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...REGEX, name: "tool_search_tool_bm25" }] }), /its name is tool_search_tool_regex/);
+});
+
+test("T2 lowering: deferred tools are left out until found; without a search tool they keep defer_loading", () => {
+  const withSearch = st.lowerRequest({ tools: [REGEX, WEATHER, { ...FETCH, defer_loading: true }, { name: "always", input_schema: {} }], messages: [] }, st.serverToolsOf({ tools: [REGEX, { ...FETCH, defer_loading: true }] })!);
+  assert.deepEqual((withSearch.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "always"]);
+  assert.doesNotMatch(JSON.stringify(withSearch), /defer_loading|tool_search_tool_regex_2025/);
+  const plain = st.lowerRequest({ tools: [{ ...FETCH, defer_loading: true }, WEATHER], messages: [] }, st.serverToolsOf({ tools: [{ ...FETCH, defer_loading: true }] })!);
+  assert.deepEqual((plain.tools as Json[]).map((t) => [t.name, t.defer_loading]), [["web_fetch", true], ["get_weather", true]]);
+});
+
+test("T2 turn: search, the found tool given next round at the end, the caller's tool handed back; free; replayed", async () => {
+  const sent: Json[] = [];
+  const answers = [
+    reply([{ type: "tool_use", id: "toolu_s", name: "tool_search_tool_regex", input: { pattern: "weather" } }], "tool_use"),
+    reply([{ type: "tool_use", id: "toolu_w", name: "get_weather", input: { location: "Sydney" } }], "tool_use"),
+  ];
+  const body = { model: "m", max_tokens: 100, tools: [REGEX, WEATHER, FILES, SEARCH], messages: [{ role: "user", content: "weather in Sydney?" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), answers.shift()!), fakeRunners());
+  const m = r.body as Json;
+  const content = m.content as Json[];
+  assert.deepEqual(content.map((b) => b.type), ["server_tool_use", "tool_search_tool_result", "tool_use"]);
+  assert.equal(content[0]!.name, "tool_search_tool_regex");
+  assert.deepEqual(content[1]!.content, { type: "tool_search_tool_search_result", tool_references: [{ type: "tool_reference", tool_name: "get_weather" }] });
+  assert.equal(content[1]!.tool_use_id, content[0]!.id);
+  assert.equal(m.stop_reason, "tool_use");
+  assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0 }, "not counted, as Anthropic");
+  assert.deepEqual((sent[0]!.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "web_search"]);
+  assert.deepEqual((sent[1]!.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "web_search", "get_weather"], "appended, the cached prefix kept");
+  // The caller sends it all back with its result: the found tool is given again, the search lowered to a plain pair.
+  const again = { ...body, messages: [...body.messages, { role: "assistant", content }, { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_w", content: "22C" }] }] };
+  const low = st.lowerRequest(again, st.serverToolsOf(again)!);
+  assert.deepEqual((low.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "web_search", "get_weather"]);
+  assert.match(JSON.stringify(low.messages), /Tool search loaded 1 tool, now ready to call: get_weather/);
+  assert.doesNotMatch(JSON.stringify(low), /tool_search_tool_result|tool_reference|defer_loading/);
+});
+
+test("T2 turn: a found foldrun tool runs here; a bad pattern is an error result the model reads", async () => {
+  const log: string[] = [];
+  const answers = [
+    reply([{ type: "tool_use", id: "t1", name: "tool_search_tool_regex", input: { pattern: "(" } }], "tool_use"),
+    reply([{ type: "tool_use", id: "t2", name: "tool_search_tool_regex", input: { pattern: "search the web" } }], "tool_use"),
+    reply([{ type: "tool_use", id: "t3", name: "web_search", input: { query: "a" } }], "tool_use"),
+    reply([{ type: "text", text: "done" }], "end_turn"),
+  ];
+  const sent: Json[] = [];
+  const body = { model: "m", max_tokens: 100, tools: [REGEX, { ...SEARCH, defer_loading: true }], messages: [{ role: "user", content: "a?" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), answers.shift()!), fakeRunners(log));
+  const content = (r.body as Json).content as Json[];
+  assert.deepEqual((content[1]!.content as Json), { type: "tool_search_tool_result_error", error_code: "invalid_tool_input", error_message: null });
+  assert.deepEqual(content.map((b) => b.type), ["server_tool_use", "tool_search_tool_result", "server_tool_use", "tool_search_tool_result", "server_tool_use", "web_search_tool_result", "text"]);
+  assert.deepEqual(log, ["search:a"]);
+  assert.deepEqual((sent[0]!.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex"]);
+  assert.deepEqual((sent[2]!.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "web_search"]);
+});
+
+test("T2 stream: the next round is given the found tool", async () => {
+  const round1 = sse([
+    ["message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 10, output_tokens: 1 } } }],
+    ["content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_s", name: "tool_search_tool_bm25", input: {} } }],
+    ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: '{"query":"weather"}' } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }],
+    ["message_stop", {}],
+  ]);
+  const round2 = sse([
+    ["message_start", { message: { id: "msg_2", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 10, output_tokens: 1 } } }],
+    ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
+    ["content_block_delta", { index: 0, delta: { type: "text_delta", text: "ok" } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }],
+    ["message_stop", {}],
+  ]);
+  const rounds = [round1, round2];
+  const sent: Json[] = [];
+  let out = "";
+  const body = { model: "m", max_tokens: 100, stream: true, tools: [{ type: "tool_search_tool_bm25_20251119", name: "tool_search_tool_bm25" }, WEATHER], messages: [{ role: "user", content: "weather?" }] };
+  await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), { status: 200, headers: {}, chunks: chunked(rounds.shift()!) }), fakeRunners(), { start() {}, write: (t) => void (out += t) });
+  assert.deepEqual((sent[1]!.tools as Json[]).map((t) => t.name), ["tool_search_tool_bm25", "get_weather"]);
+  assert.match(out, /"tool_search_tool_result"/);
+  assert.match(out, /"caller":{"type":"direct"}/);
+  assert.match(out, /"tool_name":"get_weather"/);
+});
+
+test("T2 review fixes: per-field anchors, Python escapes, names unique, SDK error shape, callers", async () => {
+  const tools = new Map([["get_weather", WEATHER], ["search_files", FILES]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "^get_weather$" }, tools), { names: ["get_weather"] }, "an anchor holds per field");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "^location$" }, tools), { names: ["get_weather"] }, "an argument's name alone");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "\\Aget_" }, tools), { names: ["get_weather"] }, "\\A is the start");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "\\Gx" }, tools), { error: "invalid_tool_input" }, "an escape read differently is refused");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "search\\_files" }, tools), { names: ["search_files"] }, "a punctuation escape is literal");
+  // A client tool may not share a server tool's name, deferred or not.
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...SEARCH, defer_loading: true }, { name: "web_search", input_schema: {} }] }), /used by another tool/);
+  assert.throws(() => st.serverToolsOf({ tools: [REGEX, { name: "tool_search_tool_regex", input_schema: {} }] }), /used by another tool/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...REGEX, max_uses: 2 }] }), /max_uses is not offered/);
+  assert.ok(st.serverToolsOf({ tools: [{ ...REGEX, allowed_callers: ["direct"] }] }));
+  assert.ok(st.serverToolsOf({ tools: [{ ...FETCH, allowed_callers: ["code_execution_20250825"] }] }));
+  const answers = [reply([{ type: "tool_use", id: "t1", name: "tool_search_tool_regex", input: { pattern: "(" } }], "tool_use"), reply([{ type: "text", text: "x" }], "end_turn")];
+  const body = { model: "m", max_tokens: 100, tools: [REGEX, WEATHER], messages: [{ role: "user", content: "a" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
+  assert.deepEqual(((r.body as Json).content as Json[])[1]!.content, { type: "tool_search_tool_result_error", error_code: "invalid_tool_input", error_message: null });
+});
+
+test("T2 review r2: resolved names, guessed hidden tools not run, Unicode classes, composed schemas, caller", async () => {
+  // A server tool with no name given still owns its default name.
+  assert.throws(() => st.serverToolsOf({ tools: [REGEX, { type: "web_search_20260318", defer_loading: true }, { name: "web_search", input_schema: {} }] }), /used by another tool/);
+  // A deferred foldrun tool the model names before any search found it is not run: it goes back as a client call.
+  const log: string[] = [];
+  const answers = [reply([{ type: "tool_use", id: "t1", name: "web_search", input: { query: "a" } }], "tool_use")];
+  const body = { model: "m", max_tokens: 100, tools: [REGEX, { ...SEARCH, defer_loading: true }], messages: [{ role: "user", content: "a" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
+  assert.deepEqual(log, [], "not run");
+  assert.equal(r.ran.search, 0);
+  // Python's \w and \d are Unicode; a short \x is refused.
+  const meteo = new Map([["meteo", { name: "meteo", description: "météo du jour" }]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "^m\\w+o du" }, meteo), { names: ["meteo"] });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "\\xZ" }, meteo), { error: "invalid_tool_input" });
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "[\\w-]+" }, meteo), { names: ["meteo"] });
+  // Arguments inside oneOf and a local $ref are searched.
+  const composed = { name: "pay", description: "x", input_schema: { type: "object", $defs: { card: { type: "object", properties: { iban: { type: "string", description: "bank account number" } } } }, oneOf: [{ $ref: "#/$defs/card" }] } };
+  const cyc: Json = { type: "object", properties: {} };
+  (cyc.properties as Json).self = cyc;
+  const cat = new Map([["pay", composed], ["loop", { name: "loop", input_schema: cyc }]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "^iban$" }, cat), { names: ["pay"] });
+  assert.deepEqual(await ts.searchTools("bm25", { query: "bank account" }, cat), { names: ["pay"] }, "BM25 runs in the worker");
+  // Every server_tool_use names its caller, as Anthropic's SDK types it.
+  const a2 = [reply([{ type: "tool_use", id: "t1", name: "tool_search_tool_regex", input: { pattern: "x" } }], "tool_use"), reply([{ type: "text", text: "x" }], "end_turn")];
+  const b2 = { model: "m", max_tokens: 100, tools: [REGEX, WEATHER], messages: [{ role: "user", content: "a" }] };
+  const r2 = await st.runServerToolLoop(b2, st.serverToolsOf(b2)!, async () => a2.shift()!, fakeRunners());
+  assert.deepEqual(((r2.body as Json).content as Json[])[0]!.caller, { type: "direct" });
+});
+
+test("T2: BM25 over 10,000 tools leaves the event loop free", async () => {
+  const many = new Map<string, Json>();
+  for (let i = 0; i < 10_000; i++) many.set(`tool_${i}`, { name: `tool_${i}`, description: `does thing number ${i} with widgets and gadgets for the account ${"x".repeat(200)}` });
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 10);
+  const t0 = Date.now();
+  const got = await ts.searchTools("bm25", { query: "thing number 4242" }, many);
+  clearInterval(timer);
+  assert.ok("names" in got && got.names[0] === "tool_4242");
+  // Scored in a worker: the event loop runs while it scores (scored in-process, the search would block from start to
+  // answer and no tick could land). A count of ticks against time is load-dependent; that the loop ran at all is not.
+  assert.ok(ticks > 0, `the event loop ran during the search (${ticks} ticks in ${Date.now() - t0} ms)`);
+});
+
+test("T2 review r3: caller-loaded deferred tools, toolsets, duplicate names, $ref descriptions", async () => {
+  // No foldrun search: a deferred foldrun tool runs only once the caller's own search loaded it (a tool_reference).
+  const LOOKUP = { name: "lookup", input_schema: { type: "object" } };
+  const call = [{ type: "tool_use", id: "t1", name: "web_search", input: { query: "a" } }];
+  const log: string[] = [];
+  const b1 = { model: "m", max_tokens: 100, tools: [LOOKUP, { ...SEARCH, defer_loading: true }], messages: [{ role: "user", content: "a" }] };
+  const a1 = [reply(call, "tool_use")];
+  await st.runServerToolLoop(b1, st.serverToolsOf(b1)!, async () => a1.shift()!, fakeRunners(log));
+  assert.deepEqual(log, [], "guessed before it was loaded: not run");
+  const b2 = { ...b1, messages: [{ role: "user", content: "a" }, { role: "assistant", content: [{ type: "tool_use", id: "l1", name: "lookup", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "l1", content: [{ type: "tool_reference", tool_name: "web_search" }] }] }] };
+  const a2 = [reply(call, "tool_use"), reply([{ type: "text", text: "x" }], "end_turn")];
+  await st.runServerToolLoop(b2, st.serverToolsOf(b2)!, async () => a2.shift()!, fakeRunners(log));
+  assert.deepEqual(log, ["search:a"], "loaded by the caller's tool_reference: run");
+  // Toolsets with deferred members beside foldrun's search; two tools of one name.
+  assert.throws(() => st.serverToolsOf({ tools: [REGEX, { type: "browser_toolset_20260801", configs: { navigate: { defer_loading: true } } }] }), /deferred toolset members/);
+  assert.ok(st.serverToolsOf({ tools: [REGEX, { type: "browser_toolset_20260801" }] }));
+  assert.throws(() => st.serverToolsOf({ tools: [REGEX, WEATHER, { ...WEATHER, defer_loading: false }] }), /two tools in this request are named get_weather/);
+  // A description reached through a $ref is searched.
+  const fly = { name: "fly", input_schema: { type: "object", $defs: { Code: { type: "string", description: "Airport code" } }, properties: { to: { $ref: "#/$defs/Code" } } } };
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "airport" }, new Map([["fly", fly]] as [string, Json][])), { names: ["fly"] });
+});
+
+test("T2 review r4: Unicode word edges, typed tools given up front, caller-loaded kept, caller on results, no thread", async () => {
+  const fr = new Map([["a", { name: "a", description: "été" }], ["b", { name: "b", description: "météo" }]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "\\bété\\b" }, fr), { names: ["a"] }, "Python's answer");
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "\\Bté" }, fr), { names: ["a", "b"] });
+  // A deferred Anthropic-typed tool is given up front, never reported as found.
+  const low = st.lowerRequest({ tools: [REGEX, { type: "memory_20250818", name: "memory", defer_loading: true }, WEATHER], messages: [] }, st.serverToolsOf({ tools: [REGEX] })!);
+  assert.deepEqual((low.tools as Json[]).map((t) => [t.name, t.defer_loading]), [["tool_search_tool_regex", undefined], ["memory", undefined]]);
+  // With foldrun's search on, a tool the caller's own search loaded earlier is given again.
+  const again = st.lowerRequest({ tools: [REGEX, WEATHER, LOOKUP_TOOL], messages: [{ role: "user", content: "a" }, { role: "assistant", content: [{ type: "tool_use", id: "l1", name: "lookup", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "l1", content: [{ type: "tool_reference", tool_name: "get_weather" }] }] }] }, st.serverToolsOf({ tools: [REGEX] })!);
+  assert.deepEqual((again.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "lookup", "get_weather"]);
+  // Results carry the direct caller.
+  const answers = [reply([{ type: "tool_use", id: "t1", name: "web_search", input: { query: "a" } }], "tool_use"), reply([{ type: "text", text: "x" }], "end_turn")];
+  const body = { model: "m", max_tokens: 100, tools: [SEARCH], messages: [{ role: "user", content: "a" }] };
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
+  assert.deepEqual(((r.body as Json).content as Json[])[1]!.caller, { type: "direct" });
+});
+const LOOKUP_TOOL = { name: "lookup", input_schema: { type: "object" } };
+
+test("T2 review r5: forced choice, replay order, back-references, acronyms", async () => {
+  const forced = st.lowerRequest({ tools: [REGEX, WEATHER], tool_choice: { type: "tool", name: "get_weather" }, messages: [] }, st.serverToolsOf({ tools: [REGEX] })!);
+  assert.deepEqual((forced.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "get_weather"]);
+  // The caller's search loaded B before foldrun's loaded A: replay gives B, then A.
+  const A = { ...WEATHER, name: "a_tool" };
+  const B = { ...WEATHER, name: "b_tool" };
+  const msgs = [
+    { role: "user", content: "x" },
+    { role: "assistant", content: [{ type: "tool_use", id: "l1", name: "lookup", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "l1", content: [{ type: "tool_reference", tool_name: "b_tool" }] }] },
+    { role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_x", name: "tool_search_tool_regex", input: { pattern: "a" } }, { type: "tool_search_tool_result", tool_use_id: "srvtoolu_x", content: { type: "tool_search_tool_search_result", tool_references: [{ type: "tool_reference", tool_name: "a_tool" }] } }] },
+  ];
+  const low = st.lowerRequest({ tools: [REGEX, LOOKUP_TOOL, A, B], messages: msgs }, st.serverToolsOf({ tools: [REGEX] })!);
+  assert.deepEqual((low.tools as Json[]).map((t) => t.name), ["tool_search_tool_regex", "lookup", "b_tool", "a_tool"]);
+  const w = new Map([["weather", { name: "weather" }]] as [string, Json][]);
+  assert.deepEqual(await ts.searchTools("regex", { pattern: "^(get_)?weather\\1$" }, w), { error: "invalid_tool_input" });
+  assert.ok(ts.terms("getHTTPStatus").includes("status") && ts.terms("getHTTPStatus").includes("http"));
 });

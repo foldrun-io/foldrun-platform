@@ -586,7 +586,7 @@ function mediaOf(p: SupplyProvider, json: Record<string, unknown>): number | str
  *  only. Anything else with a `type` is a provider-run tool (web search,
  *  web fetch, code execution, MCP) billed per use, which the price list
  *  does not price yet (Codex review, 3 Nov 2026). */
-const CLIENT_TOOL = /^(custom|bash_\d+|text_editor_\d+|computer_\d+)$/;
+const CLIENT_TOOL = /^(custom|bash_\d+|text_editor_\d+|computer_\d+|memory_\d+|computer_toolset_\d+|browser_toolset_\d+|wait_\d+)$/;
 
 /** Whether any cache_control in the request asks for a ttl other than 5m. */
 function longCache(v: unknown, depth = 0): boolean {
