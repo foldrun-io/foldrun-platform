@@ -35,9 +35,7 @@ import type { SignupOffer } from "./signup.ts";
 /** One model on foldrun's models' price list, as an account pays for it:
  *  USD per million tokens, the margin applied. Null: a cache price this
  *  model has none of. */
-export interface CustomerModelPrice {
-  provider: string;
-  model: string;
+interface CustomerModelRates {
   inputPerMTok: number;
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
@@ -46,6 +44,13 @@ export interface CustomerModelPrice {
    *  read and cache write together), where the model has a second rate card
    *  (FOL-604: Claude Haiku 5.5); absent: one price at any length. */
   over?: { overPromptTokens: number; inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok: number | null; cacheWritePerMTok: number | null };
+}
+
+export interface CustomerModelPrice extends CustomerModelRates {
+  provider: string;
+  model: string;
+  /** The customer rates for a Messages request served at fast speed. */
+  fast?: CustomerModelRates;
 }
 
 /** What the meters cost, in dollars, as the account is charged now (7 Nov
@@ -475,7 +480,7 @@ export interface LoginPool {
    *  a pool that is not told counts as before. */
   /** `meter`: the meter row (model_usage id) the call was metered on, kept
    *  with the call's record (FOL-713 B3c: the report reads what it drew). */
-  record(who: LoginCaller, call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
+  record(who: LoginCaller, call: { login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
   /** Provisional batch rounds count toward subsequent picks immediately. The pool returns a
    *  JSON receipt for the original windows. Each operation commits atomically with its batch usage record or settlement receipt. */
   batchUsage?: {
@@ -500,7 +505,7 @@ export interface LoginPool {
   operatorPick?(keyId: string, now: Date, skip?: ReadonlySet<string>): Promise<{ login: string; token: string } | { refuse: { freeAt: string | null; when: string | null } } | null>;
   /** What such a call got back: a used-up refusal cools the login, and its
    *  tokens count on the login's own windows, never on a plan's share. */
-  operatorRecord?(call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; keyId: string; tenant: string }, now: Date): Promise<void>;
+  operatorRecord?(call: { login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; keyId: string; tenant: string }, now: Date): Promise<void>;
 }
 
 /** A subscription login the gateway may send one provider's call on in
@@ -844,8 +849,9 @@ export interface Billing {
    *  it no longer is. `finishing`: a run the wallet already paid for —
    *  past the switch. `grace`: and on its finishing allowance past zero —
    *  past the money, never the limit. `startUsd`: the least free room to
-   *  start. */
-  extraUsageRoom?(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; startUsd?: number }): Promise<{ status: number; code: string; message: string } | null>;
+   *  start. `usage`: extraUsage() as the caller just read it under the same
+   *  lock — judged on that, not read again (absent: read here). */
+  extraUsageRoom?(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; startUsd?: number; usage?: ExtraUsage | null }): Promise<{ status: number; code: string; message: string } | null>;
   /** The plan's cover for an account's compute (a run at dispatch, an
    *  account pod): like planCover, for no provider. Null: no plan. */
   computeCover?(tenant: string): Promise<PlanCover | null>;

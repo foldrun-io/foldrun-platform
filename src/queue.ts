@@ -1436,10 +1436,6 @@ export async function rerunFrom(
     context: f.context, inputs: f.inputs, reuse: f.reuse,
     // FOL-708: the command as the flow says now, never the source run's (a fixed run: must run fixed).
     run: f.run,
-    // The step's own output limit, else the flow's — as createFlowRun
-    // snapshots it on a fresh run.
-    maxOutputTokens: f.maxOutputTokens ?? f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
-    flowMaxOutputTokens: f.flowMaxOutputTokens ?? currentFlow?.maxOutputTokens,
   });
 
   // In/Out S3: what its run.before hooks are told, asked inside admit (after the waiting room, before money is held).

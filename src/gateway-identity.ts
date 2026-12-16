@@ -28,6 +28,7 @@ export const ANTHROPIC_VERSION = "2023-06-01";
  * - what spends or bills on the provider's side beyond a call's tokens:
  *   fast-mode (premium price), advisor-tool (a second model call the
  *   provider runs), fallback-credit, server-side-fallback-*;
+ *   A metered fast call can forward the supported fast-mode beta.
  * - the provider login beta: the platform adds its own when it uses a login.
  * Read from Claude Code 2.1.332 (26 Nov 2026). A new beta stays out until it
  * is added here; the drop log says which ones callers ask for. */
@@ -65,13 +66,17 @@ export const ALLOWED_BETAS: ReadonlySet<string> = new Set([
   "tool-search-tool-2025-10-19",
 ]);
 
+/** Only a metered fast call may send the preview beta. */
+const FAST_BETA = "fast-mode-2026-02-01";
+
 const one = (v: string | string[] | undefined): string => (Array.isArray(v) ? v.join(",") : v ?? "");
 
 /** A caller's beta list read against ALLOWED_BETAS: what goes upstream, and
  * what was asked for and left out (names only, for the drop log). */
-export function betasFor(incoming: IncomingHttpHeaders): { kept: string[]; dropped: string[] } {
+export function betasFor(incoming: IncomingHttpHeaders, fastMode = false): { kept: string[]; dropped: string[] } {
   const asked = [...new Set(one(incoming["anthropic-beta"]).split(",").map((b) => b.trim().toLowerCase()).filter(Boolean))];
-  return { kept: asked.filter((b) => ALLOWED_BETAS.has(b)), dropped: asked.filter((b) => !ALLOWED_BETAS.has(b)).map((b) => b.slice(0, 80)) };
+  const allowed = (b: string) => ALLOWED_BETAS.has(b) || (fastMode && b === FAST_BETA);
+  return { kept: asked.filter(allowed), dropped: asked.filter((b) => !allowed(b)).map((b) => b.slice(0, 80)) };
 }
 
 /** The headers of a call to a model provider, every one set here: the
@@ -80,7 +85,7 @@ export function betasFor(incoming: IncomingHttpHeaders): { kept: string[]; dropp
  * caller's headers) the platform's API version and the allowed betas.
  * Content type and accept are the platform's values, picked by what the call
  * is (a body, a stream). No header a caller sent is copied. */
-export function modelRequestHeaders(incoming: IncomingHttpHeaders, credentials: Record<string, string> = {}, format: "anthropic" | "other" = "anthropic"): Record<string, string> {
+export function modelRequestHeaders(incoming: IncomingHttpHeaders, credentials: Record<string, string> = {}, format: "anthropic" | "other" = "anthropic", fastMode = false): Record<string, string> {
   // A credential map carries credentials only: any version, beta, user agent,
   // content type or accept in it is dropped whatever its case (Codex).
   const out: Record<string, string> = {};
@@ -91,7 +96,7 @@ export function modelRequestHeaders(incoming: IncomingHttpHeaders, credentials: 
   if (accept) out.accept = accept.includes("text/event-stream") ? "text/event-stream" : "application/json";
   if (format === "anthropic") {
     out["anthropic-version"] = ANTHROPIC_VERSION;
-    const { kept } = betasFor(incoming);
+    const { kept } = betasFor(incoming, fastMode);
     if (kept.length) out["anthropic-beta"] = kept.join(",");
   }
   return out;
@@ -128,8 +133,8 @@ const BETA_SHAPE = /^[a-z][a-z0-9-]{1,60}-20\d{2}-?\d{2}-?\d{2}$/;
  * by name, the rest only counted, never as text (a caller's header is not
  * written to the operator log). The login beta is the platform's own and
  * not a drop. */
-export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | undefined, surface: "gateway" | "egress"): void {
-  const dropped = betasFor(incoming).dropped.filter((b) => b !== "oauth-2025-04-20");
+export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | undefined, surface: "gateway" | "egress", fastMode = false): void {
+  const dropped = betasFor(incoming, fastMode).dropped.filter((b) => b !== "oauth-2025-04-20");
   if (!dropped.length) return;
   const named = dropped.filter((b) => BETA_SHAPE.test(b));
   for (const beta of named.slice(0, 20)) opsLog("info", "gateway.beta_dropped", { surface, tenant, beta });
@@ -145,6 +150,7 @@ export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | 
  * /advisor adds an `advisor_*` server tool, fast mode `speed: "fast"` (Claude
  * Code 2.1.332, 30 Nov 2026). Matched by the beta's name without its date, so
  * the next dated version is dropped the same way.
+ * Messages keeps fast speed for pricing even when the beta date is unknown.
  *
  * Not here on purpose: auto mode's `safeguards`. It asks the provider to run
  * Claude Code's dangerous-tool-use classifier; dropped silently, the client
@@ -186,7 +192,7 @@ function advisorRequired(json: Record<string, unknown>, names: Set<string>): boo
  * was taken (for gateway.tool_dropped / gateway.field_dropped). The body
  * comes back as it came when nothing is dropped, so a cached prefix stays
  * byte-stable for a caller that never asks for these betas. */
-export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buffer | null): { body: Buffer | null; dropped: DroppedPart[] } {
+export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buffer | null, messages = false): { body: Buffer | null; dropped: DroppedPart[] } {
   if (!body?.length) return { body, dropped: [] };
   const asked = betasFor(incoming).dropped;
   const rules = BETA_PARTS.filter((r) => asked.some((b) => r.family.test(b)));
@@ -202,6 +208,7 @@ export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buf
   const dropped: DroppedPart[] = [];
   for (const r of rules) {
     for (const f of r.fields ?? []) {
+      if (messages && f === "speed" && json.speed === "fast") continue;
       if (f in json) {
         delete json[f];
         dropped.push({ kind: "field", part: r.label });

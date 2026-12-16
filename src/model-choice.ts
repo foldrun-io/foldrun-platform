@@ -21,7 +21,7 @@ import { accountModelChoice } from "./schema.ts";
 import { SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
-import { offeredProviders } from "./model-gateway.ts";
+import { isFastPriceRow, offeredProviders } from "./model-gateway.ts";
 import { MODEL_CONFIG_CHANNEL, supplyKeySet } from "./model-keys.ts";
 import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
@@ -723,7 +723,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   } catch {
     spent = 0;
   }
-  const prices = hosted ? (billing().modelPriceList?.() ?? []) : [];
+  const prices = hosted ? (billing().modelPriceList?.() ?? []).filter((row) => !isFastPriceRow(row.provider, row.model)) : [];
   // Through the API a model is named outright: offered and its key here is
   // enough, no tier map (Codex review, round 5).
   const apiReady = new Set(hosted ? offeredProviders().filter((p) => supplyCredentialSet(p)) : []);
