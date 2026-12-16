@@ -436,7 +436,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
         // wait on each other, but a counter's fill (the same lock, exclusive)
         // waits for this close and reads its cost, so a close's move is never
         // lost to a fill running beside it (Codex).
-        await t.execute(sql`SELECT tenant, day, job, customer, provider, model, payer_reason, batch_attempt, batch_billable, batch_outcome, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL${silent} FOR UPDATE`)
+        await t.execute(sql`SELECT tenant, day, job, customer, provider, model, payer_reason, batch_attempt, batch_billable, batch_outcome, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL${silent} FOR UPDATE ${opts.skipLocked ? sql`SKIP LOCKED` : sql``}`)
       ).rows as { tenant: string; day: string; job: string | null; customer: string | null; provider: string; model: string; payer_reason: string | null; batch_attempt: string | null; batch_billable: boolean | null; batch_outcome: Outcome | null; cost: string; estimate: string | null; margin: string | null; covered: boolean }[];
       if (!r) return false;
       const pendingBatch = r.batch_attempt !== null && r.batch_billable === null;
@@ -509,7 +509,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
  *  silent since before this instant, re-checked under its row lock (the
  *  sweep's close of an abandoned call). `atEstimate`: an estimated close at
  *  what the row says it is billed at (estimate_usd) when below its hold. */
-export type CloseOpts = { silentBefore?: Date; atEstimate?: boolean };
+export type CloseOpts = { silentBefore?: Date; atEstimate?: boolean; skipLocked?: boolean };
 
 /** The payer reason of a call whose money is on the plan pot (FOL-713 B3c);
  *  `POT_KEY_REASON` when its admission also counted it on its key's wallet

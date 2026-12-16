@@ -1190,6 +1190,27 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     } finally { Object.assign(billing, { resizeHold, meterCloseFacts, meterClose }); }
   });
 
+  await t.test("a locked hold and stalled maintenance leave other holds and dispatch moving", async t => {
+    const b = await create([item("ready")]);
+    const locked = b.id + "/1", available = b.id + "/2";
+    t.after(() => orm.execute(sql`DELETE FROM model_usage WHERE id IN (${locked}, ${available})`));
+    await orm.execute(sql`INSERT INTO model_usage (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt, batch_billable)
+      SELECT id, ${tenant}, '2026-12-01', 'assistant', 'test', 'test', 0, 'open', 1, id, false FROM (VALUES (${locked}::text), (${available})) holds(id)`);
+    await orm.transaction(async tx => {
+      await tx.execute(sql`SELECT 1 FROM model_usage WHERE id = ${locked} FOR UPDATE`);
+      // Keep login maintenance blocked even after the unlocked hold settles.
+      await tx.execute(sql`LOCK TABLE message_batch_login_settlements IN ACCESS EXCLUSIVE MODE`);
+      await Promise.race([tick(), delay(5000, undefined, { ref: false }).then(() => assert.fail("maintenance blocked the poll"))]);
+      assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+      assert.deepEqual((await tx.execute(sql`SELECT status FROM model_usage WHERE id IN (${locked}, ${available}) ORDER BY id`)).rows,
+        [{ status: "open" }, { status: "closed" }]);
+    });
+    await until(async () => {
+      await tick();
+      return (await orm.execute(sql`SELECT status FROM model_usage WHERE id = ${locked}`)).rows[0].status;
+    }, status => status === "closed");
+  });
+
   await t.test("a full page of failing holds leaves later settlement work eligible", async t => {
     const { meterClose, meterCloseFacts } = billing;
     const attempt = crypto.randomUUID();

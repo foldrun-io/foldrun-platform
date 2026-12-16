@@ -474,12 +474,12 @@ async function settleBatchCalls(stopped: () => boolean) {
     AND (NOT batch_billable OR batch_outcome IS NOT NULL OR (
       coalesce(batch_last_seen_at, created_at) < ${silentBefore} AND NOT (provider = 'foldrun' AND model = 'tool:code_run')
       AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE hold_id = model_usage.id AND NOT hold_settled)))
-    ORDER BY coalesce(batch_settle_after, created_at), id LIMIT 100`);
+    ORDER BY coalesce(batch_settle_after, created_at), id LIMIT 100 FOR UPDATE SKIP LOCKED`);
   for (const row of ready.rows) {
     if (stopped()) return;
     const outcome = row.abandoned && row.provider === "foldrun" ? { estimated: true as const, costUsd: 0 } : { estimated: true as const };
     try {
-      await closeCall(String(row.id), outcome, new Date(), row.abandoned ? { silentBefore, atEstimate: true } : {});
+      await closeCall(String(row.id), outcome, new Date(), { skipLocked: true, silentBefore: row.abandoned ? silentBefore : undefined, atEstimate: !!row.abandoned });
     } catch (e) {
       opsError("gateway.batch_charge_close_failed", e);
       await ormRequired().execute(sql`UPDATE model_usage SET batch_settle_after = now() + interval '1 minute'
@@ -521,6 +521,7 @@ async function maintenance(staleMs: number, stopped: () => boolean) {
 }
 
 const active = new Map<BatchWork, AbortController>();
+let maintaining = false;
 let watchingStops = false;
 function watchStops() {
   if (watchingStops) return;
@@ -536,7 +537,13 @@ export async function tickMessageBatches(staleMs: number, call: Executor, stoppe
   watchStops();
   if (active.size) await ormRequired().execute(sql`UPDATE message_batch_requests SET heartbeat = now() WHERE state = 'running'
     AND attempt IN (${sql.join([...active.keys()].map(w => sql`${w.attempt}`), sql`,`)}) AND heartbeat < now() - ${staleMs / 3} * interval '1 millisecond'`);
-  if (!stopped()) await maintenance(staleMs, stopped);
+  if (!stopped() && !maintaining) {
+    // Give recovery a head start, but keep claiming while a slow pass finishes.
+    maintaining = true;
+    const pass = maintenance(staleMs, stopped).catch(e => opsError("gateway.batch_maintenance_failed", e))
+      .finally(() => { maintaining = false; });
+    await Promise.race([pass, delay(1000, undefined, { ref: false })]);
+  }
   // LISTEN can miss a commit during reconnect (or be disabled). Check the
   // snapshot only: another local tick can claim new work during this read.
   const snapshot = [...active];
