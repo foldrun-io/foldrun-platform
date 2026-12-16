@@ -543,7 +543,7 @@ test("an approval claims the cli login first: one of two claims wins, and the po
   assert.equal(got.state, "decided");
 });
 
-test("an approved sign-in nobody collected hands its grant back as it is swept, or as a late poll finds it ended; a denied one is deleted at once", opts, async () => {
+test("an approved sign-in nobody collected stays for retry until revoked or a day past expiry", opts, async () => {
   const q = await freshShortLived();
   const s = await import("../src/short-lived-db.ts");
   const past = new Date(Date.now() - 1000);
@@ -553,12 +553,21 @@ test("an approved sign-in nobody collected hands its grant back as it is swept, 
   await s.decideCliLoginDb("UNCO-LLE1", "approved", { key: "sealed", tenant: "a", keyId: "k1" });
   await s.decideCliLoginDb("UNCO-LLE2", "approved", { key: "sealed", tenant: "a", keyId: "k2" });
   await q.execute(sql`UPDATE cli_logins SET expires_at = ${past}`);
-  const late = await s.pollCliLoginDb("u-2");
-  assert.equal(late.state, "expired");
-  assert.equal((late as { uncollected?: { keyId?: string } }).uncollected?.keyId, "k2", "a late poll hands back what it ended");
-  const swept = await s.sweepCliLoginsUncollectedDb();
-  assert.equal(swept.waiting, 0);
-  assert.deepEqual(swept.uncollected.map((g) => g.keyId), ["k1"], "only the approved one, not the pending");
+  assert.deepEqual(await s.pollCliLoginDb("u-2"), { state: "expired" });
+  assert.equal(await s.findCliLoginByCodeDb("UNCO-LLE1"), null);
+  assert.equal(await s.decideCliLoginDb("UNCO-LLE3", "approved", {}), false);
+  assert.deepEqual(await s.sweepCliLoginsUncollectedDb(), { waiting: 0, uncollected: [] });
+  const waiting = async () => (await s.listUncollectedCliLoginsDb()).map((r) => [r.code, r.grant.keyId]).sort();
+  assert.deepEqual(await waiting(), [["UNCO-LLE1", "k1"], ["UNCO-LLE2", "k2"]]);
+  // Only k1 was revoked. The next sweep must still find k2 (16 Dec 2026).
+  await s.deleteCliLoginDb("UNCO-LLE1");
+  assert.equal(await s.sweepCliLoginsDb(), 0);
+  assert.deepEqual(await waiting(), [["UNCO-LLE2", "k2"]]);
+  await q.execute(sql`UPDATE cli_logins SET expires_at = now() - interval '25 hours' WHERE id = 'u-2'`);
+  const last = await s.sweepCliLoginsUncollectedDb();
+  assert.deepEqual(last.uncollected.map((g) => g.keyId), ["k2"]);
+  assert.deepEqual(await waiting(), []);
+  assert.deepEqual((await s.sweepCliLoginsUncollectedDb()).uncollected, []);
   await s.insertCliLoginDb({ id: "d-1", code: "DENY-NOW1", hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
   await s.deleteCliLoginDb("DENY-NOW1");
   assert.equal(await s.findCliLoginByCodeDb("DENY-NOW1"), null);
