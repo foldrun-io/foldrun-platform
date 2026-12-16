@@ -1408,8 +1408,16 @@ export const modelUsage = pgTable(
      *  then (records spliced in later move it). NULL: not a run step's call,
      *  or a row from before. */
     meter: text("meter"),
+    // A batch releases all its round and tool holds once its result is durable.
+    batchAttempt: text("batch_attempt"),
+    batchBillable: boolean("batch_billable"),
+    batchArtifactSaved: boolean("batch_artifact_saved").notNull().default(false),
+    batchLastSeenAt: timestamp("batch_last_seen_at", { withTimezone: true }),
+    batchSettleAfter: timestamp("batch_settle_after", { withTimezone: true }),
+    batchOutcome: jsonb("batch_outcome"),
   },
   (t) => [
+    index("model_usage_batch_attempt_idx").on(t.batchAttempt).where(sql`${t.batchAttempt} IS NOT NULL`),
     index("model_usage_tenant_day_idx").on(t.tenant, t.day),
     index("model_usage_run_idx").on(t.tenant, t.runId),
     index("model_usage_unsettled_idx").on(t.settledKey, t.status),
@@ -2767,3 +2775,56 @@ export const feedback = pgTable(
     check("feedback_status_chk", sql`${t.status} IN ('new', 'seen', 'closed')`),
   ],
 );
+
+export type BatchCounts = { processing: number; succeeded: number; errored: number; canceled: number; expired: number };
+export const messageBatches = pgTable("message_batches", {
+  id: text("id").primaryKey(),
+  tenant: text("tenant").notNull(),
+  keyId: text("key_id").notNull(),
+  customer: text("customer"),
+  apiVersion: text("api_version"),
+  search: text("search"),
+  headers: jsonb("headers").$type<Record<string, string>>().notNull(),
+  status: text("status").$type<"in_progress" | "canceling" | "ended">().notNull(),
+  counts: jsonb("counts").$type<BatchCounts>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull().default(sql`now() + interval '24 hours'`),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+  cancelInitiatedAt: timestamp("cancel_initiated_at", { withTimezone: true }),
+  purged: boolean("purged").notNull().default(false),
+}, (t) => [
+  index("message_batches_list_idx").on(t.tenant, t.createdAt, t.id),
+  index("message_batches_active_idx").on(t.tenant, t.expiresAt).where(sql`${t.status} <> 'ended'`),
+  index("message_batches_retention_idx").on(t.createdAt).where(sql`NOT ${t.purged}`),
+]);
+
+export const messageBatchRequests = pgTable("message_batch_requests", {
+  batchId: text("batch_id").notNull().references(() => messageBatches.id, { onDelete: "cascade" }),
+  customId: text("custom_id").notNull(),
+  params: jsonb("params").notNull(),
+  toolExtras: jsonb("tool_extras").$type<[string, Record<string, unknown>][] | string>(),
+  busyRetries: integer("busy_retries").notNull().default(0),
+  state: text("state").notNull(),
+  result: jsonb("result"),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+  retryAt: timestamp("retry_at", { withTimezone: true }),
+  attempts: integer("attempts").notNull().default(0),
+  attempt: text("attempt"),
+  heartbeat: timestamp("heartbeat", { withTimezone: true }),
+  continuation: jsonb("continuation").$type<import("./server-tools.ts").ToolContinuation | string>(),
+  loginUsage: jsonb("login_usage").$type<import("./message-batches.ts").BatchLoginUse[]>(),
+}, (t) => [
+  primaryKey({ columns: [t.batchId, t.customId] }),
+  index("message_batch_pending_idx").on(t.batchId, t.customId, t.retryAt).where(sql`${t.state} = 'pending'`),
+  index("message_batch_running_idx").on(t.attempt, t.heartbeat).where(sql`${t.state} = 'running'`),
+]);
+
+// Independent of result retention and batch deletion. The usage and its decision
+// are removed together once the login pool has committed settlement.
+export const messageBatchLoginSettlements = pgTable("message_batch_login_settlements", {
+  attempt: text("attempt").primaryKey(),
+  uses: jsonb("uses").$type<import("./message-batches.ts").BatchLoginUse[]>().notNull(),
+  billable: boolean("billable").notNull(),
+  retryAt: timestamp("retry_at", { withTimezone: true }).notNull().default(now()),
+}, t => [index("message_batch_login_due_idx").on(t.retryAt)]);

@@ -280,6 +280,12 @@ export async function findApiKeyByHashDb(hash: string, on?: Db): Promise<ApiKeyR
   return r ? toRow(r) : null;
 }
 
+/** Queued calls recheck the submitting key without storing its bearer secret. */
+export async function findBatchKey(tenant: string, id: string): Promise<ApiKeyRow | null> {
+  const [r] = await ormRequired().select().from(apiKeys).where(and(eq(apiKeys.tenant, tenant), eq(apiKeys.id, id), isNull(apiKeys.deletedAt)));
+  return r ? toRow(r) : null;
+}
+
 /** The account's keys, live and revoked; a deleted key is never listed. */
 export async function listApiKeysDb(tenant: string, on?: Db): Promise<ApiKeyRow[]> {
   const rows = await (on ?? ormRequired()).select().from(apiKeys).where(and(eq(apiKeys.tenant, tenant), isNull(apiKeys.deletedAt))).orderBy(asc(apiKeys.createdAt));

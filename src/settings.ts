@@ -173,6 +173,14 @@ const NOTICE_TEXT = /^[^<>\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]*$/;
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
 export const OPEN_SETTINGS: SettingDef[] = [
+  { key: "gateway.batch_concurrency", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY", consoleOnly: true, type: "integer", min: 0, default: 8, group: "limits", label: "Concurrent batch requests", help: "Maximum batch requests running across all workers." },
+  { key: "gateway.batch_concurrency_per_team", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY_PER_TEAM", consoleOnly: true, type: "integer", min: 0, default: 2, group: "limits", label: "Concurrent batch requests per team", help: "Maximum batch requests one team can run at once." },
+  { key: "gateway.batch_max_requests", env: "FOLDRUN_GATEWAY_BATCH_MAX_REQUESTS", consoleOnly: true, type: "integer", min: 1, default: 10000, group: "limits", label: "Requests per batch", help: "Maximum requests accepted in one Messages batch." },
+  { key: "gateway.batch_max_bytes", env: "FOLDRUN_GATEWAY_BATCH_MAX_BYTES", consoleOnly: true, type: "integer", min: 1, default: 33554432, group: "limits", label: "Batch body bytes", help: "Maximum size of the entire batch JSON body in bytes." },
+  { key: "gateway.batch_in_progress_per_team", env: "FOLDRUN_GATEWAY_BATCH_IN_PROGRESS_PER_TEAM", consoleOnly: true, type: "integer", min: 1, default: 5, group: "limits", label: "Active batches per team", help: "Maximum unfinished batches belonging to one team." },
+  { key: "gateway.batch_retries", env: "FOLDRUN_GATEWAY_BATCH_RETRIES", consoleOnly: true, type: "integer", min: 0, default: 3, group: "limits", label: "Batch busy retries", help: "Maximum deferred retries after a busy Messages answer." },
+  // TODO(owner, 16 Dec 2026): "only ever down to >= 1.20 x foldrun's cost".
+  // Billing needs a provable cost for pooled login tokens before a discount can take effect.
   // Sign-up and access
   { key: "signup.open", env: "FOLDRUN_OPEN_SIGNUP", type: "boolean", default: false, group: "access", label: "Open sign-up", help: "Strangers may create accounts. Off: invite-only once the first account exists.", confirm: "on", owner: true },
   // Own model keys (BYOK), 22 Nov 2026 (owner): off unless a platform admin
@@ -636,7 +644,7 @@ export function parseSettingValue(def: SettingDef, raw: unknown): { value: Setti
  *  boolean, "1" is on and anything else set is off; for a number, what
  *  Number() makes of it. null when unset, empty or unreadable. */
 export function parseEnvValue(def: SettingDef, text: string | undefined): SettingValue | null {
-  if (text === undefined || text.trim() === "") return null;
+  if (def.consoleOnly || text === undefined || text.trim() === "") return null;
   if (def.type === "boolean") return text.trim() === "1";
   if (def.type === "number" || def.type === "integer") {
     const n = Number(text.trim());
@@ -1032,7 +1040,7 @@ export function settingText(env: string): string | undefined {
   const def = reg.byEnv.get(env);
   const row = def ? reg.snap?.rows.get(def.key) : undefined;
   if (def && row && row.value !== null) return envText(def, row.value);
-  return process.env[env];
+  return def?.consoleOnly ? undefined : process.env[env];
 }
 
 /** process.env with the operator's rows laid over it, for code that takes

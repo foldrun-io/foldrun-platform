@@ -78,6 +78,45 @@ test("a result as the assistant's last block (a turn resumed after pause_turn) e
   assert.equal(tr.is_error, true);
 });
 
+test("a batch worker and a supply-key-only gateway can resume each other's signed search results", async t => {
+  const { supplySealKeyFrom } = await import("../src/egress-keys.ts");
+  const vars = ["FOLDRUN_SECRET_KEY", "FOLDRUN_SUPPLY_SEAL_KEY", "FOLDRUN_INSTALL_KEY_ABSENT"] as const;
+  const saved = vars.map(k => process.env[k]);
+  t.after(() => vars.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; }));
+  const lower = (encrypted_content: string) => JSON.stringify(st.lowerMessages([
+    { role: "user", content: "search" },
+    { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} },
+      { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", encrypted_content }] }] },
+  ]));
+  const secret = "test-worker-install-secret";
+  process.env.FOLDRUN_SECRET_KEY = secret;
+  delete process.env.FOLDRUN_SUPPLY_SEAL_KEY;
+  const batch = st.seal("from the worker");
+  const legacyKey = crypto.createHash("sha256").update(`foldrun-server-tools:${secret}`).digest();
+  const m = crypto.createHmac("sha256", legacyKey).update("old result").digest("base64url").slice(0, 32);
+  assert.match(lower(Buffer.from(JSON.stringify({ v: 1, t: "old result", m })).toString("base64")), /old result/);
+
+  delete process.env.FOLDRUN_SECRET_KEY;
+  process.env.FOLDRUN_INSTALL_KEY_ABSENT = "1";
+  const minimal = st.seal("minimal gateway");
+  const legacyMac = crypto.createHmac("sha256", crypto.createHash("sha256").update("foldrun-server-tools:dev").digest())
+    .update("minimal gateway").digest("base64url").slice(0, 32);
+  assert.deepEqual(JSON.parse(Buffer.from(minimal, "base64").toString()), { v: 1, t: "minimal gateway", m: legacyMac });
+  assert.match(lower(minimal), /minimal gateway/);
+  assert.throws(() => lower(batch), /was changed/);
+
+  process.env.FOLDRUN_SUPPLY_SEAL_KEY = supplySealKeyFrom(secret).toString("hex");
+  assert.throws(() => lower(minimal), /was changed/);
+  assert.match(lower(batch), /from the worker/);
+  const direct = st.seal("from the gateway");
+  const changed = { ...JSON.parse(Buffer.from(direct, "base64").toString()), t: "changed text" };
+  assert.throws(() => lower(Buffer.from(JSON.stringify(changed)).toString("base64")), /was changed/);
+
+  delete process.env.FOLDRUN_SUPPLY_SEAL_KEY;
+  process.env.FOLDRUN_SECRET_KEY = secret;
+  assert.match(lower(direct), /from the gateway/);
+});
+
 test("domains: a domain covers its subdomains, not look-alikes", () => {
   assert.ok(st.domainMatches("https://docs.example.com/x", "example.com"));
   assert.ok(!st.domainMatches("https://badexample.com/", "example.com"));
@@ -100,6 +139,26 @@ function fakeRunners(log: string[] = []) {
     },
   };
 }
+
+test("a resumed dispatch logs its own tools and providers and returns cumulative tool usage", async () => {
+  const body = { tools: [SEARCH, FETCH], messages: [{ role: "user", content: "search then fetch" }] };
+  const batch = { continuation: null as import("../src/server-tools.ts").ToolContinuation | null };
+  const answers = [
+    reply([{ type: "tool_use", id: "search", name: "web_search", input: { query: "a" } }], "tool_use"),
+    { status: 529, headers: {}, body: Buffer.from("busy") },
+    reply([{ type: "tool_use", id: "fetch", name: "web_fetch", input: { url: "https://a.com/page" } }], "tool_use"),
+    reply([], "end_turn"),
+  ];
+  const runners = fakeRunners();
+  const dispatch = () => st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, {
+    ...runners, fetchPage: async url => ({ ...await runners.fetchPage(url), via: "reader" }),
+  }, { batch });
+  const first = await dispatch();
+  assert.deepEqual([first.ran.search, first.ran.fetch, first.vias], [1, 0, ["fake"]]);
+  const second = await dispatch();
+  assert.deepEqual([second.ran.search, second.ran.fetch, second.vias], [0, 1, ["reader"]]);
+  assert.deepEqual(second.body.usage.server_tool_use, { web_search_requests: 1, web_fetch_requests: 1 });
+});
 
 test("search then answer: one message back, server blocks inline, usage summed, nothing of ours sent to the provider", async () => {
   const sent: Json[] = [];

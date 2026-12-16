@@ -490,14 +490,14 @@ test("the account must stand: out of credit is a 402, nothing sent", async () =>
   });
 });
 
-test("only the three routes are served; an unpriced model and a bad key are refused", async () => {
+test("unknown routes, malformed batches, unpriced models and bad keys are refused", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
   await withDoor({}, table, async ({ url, up }) => {
     const other = await fetch(`${url}/v1/files`, { headers: { "x-api-key": "mda_good" } });
     assert.equal(other.status, 404);
     const batch = await fetch(`${url}/v1/messages/batches`, { method: "POST", headers: { "x-api-key": "mda_good" }, body: "{}" });
-    assert.equal(batch.status, 404);
+    assert.equal(batch.status, 400);
     const bad = await call(url, { "x-api-key": "mda_wrong" });
     assert.equal(bad.status, 401);
     const unpriced = await call(url, { "x-api-key": "mda_good" }, "claude-unknown");

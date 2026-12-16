@@ -45,12 +45,13 @@ import { cloudPayerMark, toolsMessage, WALLET_ONLY_UNFUNDED } from "./wallet-onl
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountDir, assertSafeName } from "../../foldrun-core/src/store.ts";
 import { putFile } from "../../foldrun-core/src/storage.ts";
-import { databaseEnabled, orm, tx } from "./db.ts";
-import { extractArtifacts, extractJobs } from "./schema.ts";
+import { databaseEnabled, orm, tx, type Db } from "./db.ts";
+import { batchMeterAttempt, lockLiveBatchAttempt } from "./model-usage.ts";
+import { extractArtifacts, extractJobs, modelUsage } from "./schema.ts";
 import { rateLimit } from "./cache.ts";
 import { SEGMENT_TIMEOUT_MS, speechConfiguredFor, TranscribeError, transcribeWav } from "./transcribe.ts";
 import { onDemandFor, TOOL_CHANNEL, ToolStartError, toolsOnDemand, waitForTool } from "./tool-pod.ts";
@@ -267,10 +268,23 @@ async function readArtifact(tenant: string, sha: string, key: string): Promise<E
 
 /** Kept once: a row that exists is never replaced (an engine upgrade makes
  *  new rows under a new key, it never rewrites what an account already has). */
-async function writeArtifact(tenant: string, sha: string, key: string, engineSpec: string, result: ExtractResult): Promise<void> {
+async function writeArtifact(tenant: string, sha: string, key: string, engineSpec: string, result: ExtractResult, hold?: ExtractMeter["hold"]): Promise<void> {
   const stored = { ...result, cached: false };
   if (databaseEnabled() && orm()) {
-    await orm()!.insert(extractArtifacts).values({ tenant, sha256: sha, optionsKey: key, engineSpec, result: stored }).onConflictDoNothing();
+    const insert = (db: Db) => db.insert(extractArtifacts).values({ tenant, sha256: sha, optionsKey: key, engineSpec, result: stored }).onConflictDoNothing();
+    const attempt = batchMeterAttempt.getStore();
+    if (attempt && hold?.holdId) {
+      const ids = hold.splitHoldId ? [hold.holdId, hold.splitHoldId] : [hold.holdId];
+      await tx(async t => {
+        const held = and(eq(modelUsage.batchAttempt, attempt), inArray(modelUsage.id, ids));
+        // A successful zero-cost close has already released its hold. Fence publication
+        // on the request itself, in the same lock order as cancellation and settlement.
+        if (!await lockLiveBatchAttempt(t, tenant, attempt)) return;
+        // Only the extraction that published the artifact earns the failed-item exception.
+        if ((await insert(t)).rowCount) await t.update(modelUsage).set({ batchArtifactSaved: true })
+          .where(held);
+      });
+    } else await insert(orm()!);
     return;
   }
   const file = artifactFile(tenant, sha, key);
@@ -652,7 +666,7 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
   if (meter && charged) await meter.hold.settle(charged.usd).catch((e) => opsError("extract.charge_failed", e, { tenant }));
   const { billed: _billed, ...result } = made.result;
   try {
-    await writeArtifact(tenant, sha256, key, made.engineSpec, result);
+    await writeArtifact(tenant, sha256, key, made.engineSpec, result, meter?.hold);
   } catch (err) {
     // The text is still the caller's; the next ask extracts it again.
     opsError("extract.artifact_write_failed", err, { tenant });

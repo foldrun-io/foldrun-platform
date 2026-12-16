@@ -147,6 +147,40 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
   for (const b of sent) assert.doesNotMatch(JSON.stringify(b), /server_tool_use|code_execution_2025/);
 });
 
+test("a resumed batch keeps its execution container and advisor usage across workers", async () => {
+  const body = { tools: [EXEC, { type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" }], messages: [{ role: "user", content: "go" }] };
+  const rounds = [
+    reply([
+      { type: "tool_use", id: "b1", name: st.EXEC_BASH, input: { command: "pwd" } },
+      { type: "tool_use", id: "a1", name: "advisor", input: {} },
+    ], "tool_use"),
+    { status: 529, headers: {}, body: Buffer.from("busy") },
+    reply([{ type: "tool_use", id: "b2", name: st.EXEC_BASH, input: { command: "pwd" } }], "tool_use"),
+    reply([], "end_turn"),
+  ];
+  const log: { call: CodeCall; container: string | null }[] = [];
+  const runners = {
+    ...execRunners(log, () => ({ result: base(), via: "fake", container: C1 })),
+    consult: async () => ({ result: { model: "claude-opus-5-5", text: "Continue", usage: { input_tokens: 40, output_tokens: 2 } }, via: "fake" }),
+  };
+  const dispatch = (batch: { continuation: import("../src/server-tools.ts").ToolContinuation | null }) =>
+    st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, runners, { batch });
+  const batch = { continuation: null };
+  assert.equal((await dispatch(batch)).status, 529);
+  const resumed = await dispatch(JSON.parse(JSON.stringify(batch)));
+  assert.equal(resumed.status, 200);
+  assert.deepEqual(log.map(entry => entry.container), [null, C1.id]);
+  assert.equal(resumed.ran.exec, 1);
+  assert.equal(resumed.ran.advisor, 0);
+  const msg = resumed.body as Json;
+  assert.deepEqual(msg.container, C1);
+  const usage = msg.usage as Json;
+  assert.equal((usage.server_tool_use as Json).code_execution_requests, 2);
+  assert.deepEqual((usage.iterations as Json[]).map(i => [i.type, i.input_tokens]), [
+    ["message", 10], ["advisor_message", 40], ["message", 10], ["message", 10],
+  ]);
+});
+
 test("a cut, a failed lookup after execution, and a container ending during the final round", async () => {
   const { platformRunners } = await import("../src/server-tool-runners.ts");
   const { codeSize } = await import("../src/code-jobs.ts");

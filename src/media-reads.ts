@@ -16,6 +16,7 @@
 // `queued_paid`, a state a worker older than FOL-569 never claims: it is held and charged by the worker that reads
 // it (extract.ts extractFile), never read free by one that cannot charge it. Past its deadline it fails, free.
 
+import { batchMeterAttempt } from "./model-usage.ts";
 import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -42,10 +43,10 @@ export const MEDIA_READ_RAW_MAX = Math.floor((MEDIA_READ_DATA_MAX * 3) / 4);
 /** How long the gateway waits on one database statement before it gives the block up (Codex). */
 const DB_WAIT_MS = 5000;
 
-type State = "queued" | "queued_paid" | "running" | "done" | "failed" | "cancelled";
-const LIVE: State[] = ["queued", "queued_paid", "running"];
+type State = "queued" | "queued_paid" | "queued_batch" | "running" | "done" | "failed" | "cancelled";
+const LIVE: State[] = ["queued", "queued_paid", "queued_batch", "running"];
 /** Who pays for a read (FOL-569): the gateway round's payer, as the meter takes it. */
-export interface ReadCharge { who: CallWho; provider: SupplyProviderName }
+export interface ReadCharge { who: CallWho; provider: SupplyProviderName; batchAttempt?: string }
 /** The parser's facts about a file, beside its text (foldrun_extract, FOL-519). */
 export interface ReadFacts {
   kind?: string;
@@ -64,11 +65,12 @@ const KINDS_PAID = new Set(["run", "grade", "judge", "draft", "assistant", "codi
 /** A row's `charge`, believed only as far as its shape and only for the row's own account: null otherwise. */
 export function chargeOf(v: unknown, tenant: string): ReadCharge | null {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-  const o = v as { who?: unknown; provider?: unknown };
+  const o = v as { who?: unknown; provider?: unknown; batchAttempt?: unknown };
   const w = o.who as Record<string, unknown> | null | undefined;
   if (!w || typeof w !== "object" || w.tenant !== tenant || typeof w.kind !== "string" || !KINDS_PAID.has(w.kind)) return null;
   if (typeof o.provider !== "string" || !isSupplyProvider(o.provider)) return null;
-  return { who: w as unknown as CallWho, provider: o.provider };
+  if (o.batchAttempt !== undefined && typeof o.batchAttempt !== "string") return null;
+  return { who: w as unknown as CallWho, provider: o.provider, ...(o.batchAttempt ? { batchAttempt: o.batchAttempt } : {}) };
 }
 
 interface Job {
@@ -184,8 +186,10 @@ async function queue(o: { id: string; tenant: string; actor: string; name: strin
   if (data.length > MEDIA_READ_DATA_MAX) throw new MediaReadTooLarge(`the file is too large to hand to the worker (at most ${MEDIA_READ_RAW_MAX} bytes)`);
   const lang = optionWord(o.lang);
   const ocr = optionWord(o.ocr);
-  const charge = o.charge ?? null;
-  const state: State = charge ? "queued_paid" : "queued";
+  const attempt = batchMeterAttempt.getStore();
+  const charge = o.charge && attempt ? { ...o.charge, batchAttempt: attempt } : o.charge ?? null;
+  // Older read workers cannot bind this hold to the batch outcome.
+  const state: State = charge?.batchAttempt ? "queued_batch" : charge ? "queued_paid" : "queued";
   if (!databaseEnabled()) {
     const live = [...mem.values()].filter((j) => LIVE.includes(j.state) && j.deadline > now);
     if (live.length >= MEDIA_READS_TOTAL || live.filter((j) => j.tenant === o.tenant).length >= MEDIA_READS_PER_ACCOUNT) throw new MediaReadRefused("too many files being read now");
@@ -199,7 +203,7 @@ async function queue(o: { id: string; tenant: string; actor: string; name: strin
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('media-reads'))`);
     const c = await t.execute(sql`
       SELECT count(*)::int AS total, count(*) FILTER (WHERE tenant = ${o.tenant})::int AS account FROM media_reads
-      WHERE state IN ('queued', 'queued_paid', 'running') AND deadline > now()`);
+      WHERE state IN ('queued', 'queued_paid', 'queued_batch', 'running') AND deadline > now()`);
     const n = (c.rows as { total: number; account: number }[])[0] ?? { total: 0, account: 0 };
     if (n.total >= MEDIA_READS_TOTAL || n.account >= MEDIA_READS_PER_ACCOUNT) throw new MediaReadRefused("too many files being read now");
     await t.execute(sql`
@@ -217,7 +221,7 @@ async function cancel(id: string): Promise<void> {
     memWake();
     return;
   }
-  await ormRequired().execute(sql`UPDATE media_reads SET state = 'cancelled', data = NULL, finished_at = now() WHERE id = ${id} AND state IN ('queued', 'queued_paid', 'running')`);
+  await ormRequired().execute(sql`UPDATE media_reads SET state = 'cancelled', data = NULL, finished_at = now() WHERE id = ${id} AND state IN ('queued', 'queued_paid', 'queued_batch', 'running')`);
 }
 
 /**
@@ -301,7 +305,7 @@ const WORKER = `${process.env.HOSTNAME ?? "worker"}-${process.pid}`;
 async function claim(): Promise<Job | null> {
   if (!databaseEnabled()) {
     const now = Date.now();
-    const j = [...mem.values()].filter((x) => (x.state === "queued" || x.state === "queued_paid") && x.deadline > now).sort((a, b) => a.createdAt - b.createdAt)[0];
+    const j = [...mem.values()].filter((x) => (x.state === "queued" || x.state === "queued_paid" || x.state === "queued_batch") && x.deadline > now).sort((a, b) => a.createdAt - b.createdAt)[0];
     if (!j) return null;
     const copy = { ...j, state: "running" as State };
     Object.assign(j, { state: "running", data: null });
@@ -310,7 +314,7 @@ async function claim(): Promise<Job | null> {
   // The bytes leave the row as they are claimed: a worker that dies leaves nothing to read in the table (Codex).
   const r = await ormRequired().execute(sql`
     WITH picked AS (
-      SELECT id, data FROM media_reads WHERE state IN ('queued', 'queued_paid') AND deadline > now() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+      SELECT id, data FROM media_reads WHERE state IN ('queued', 'queued_paid', 'queued_batch') AND deadline > now() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
     UPDATE media_reads m SET state = 'running', worker = ${WORKER}, started_at = now(), data = NULL
     FROM picked WHERE m.id = picked.id
     RETURNING m.id, m.tenant, m.actor, m.name, picked.data AS data, m.state, m.text, m.error, m.deadline, m.created_at, m.lang, m.ocr, m.charge`);
@@ -389,7 +393,7 @@ export async function runMediaRead(job: Job, read: ReadFn): Promise<void> {
     }, 2000);
     watch.unref?.();
     try {
-      const r = await read(job.tenant, Buffer.from(job.data, "base64"), { name: job.name, actor: job.actor, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]), charge: job.charge, ...(job.lang ? { lang: job.lang } : {}), ...(job.ocr ? { ocr: job.ocr } : {}) });
+      const r = await batchMeterAttempt.run(job.charge?.batchAttempt, read, job.tenant, Buffer.from(job.data, "base64"), { name: job.name, actor: job.actor, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]), charge: job.charge, ...(job.lang ? { lang: job.lang } : {}), ...(job.ocr ? { ocr: job.ocr } : {}) });
       await finish(job, { ...r, text: String(r.text ?? "") });
     } finally {
       clearInterval(watch);
@@ -464,9 +468,9 @@ export async function sweepMediaReads(now = Date.now()): Promise<number> {
   const r = await ormRequired().execute(sql`
     WITH up AS (
       UPDATE media_reads SET state = 'failed', error = 'its worker was lost', data = NULL, finished_at = now()
-      WHERE state IN ('queued', 'queued_paid', 'running') AND deadline < now() - interval '10 seconds' RETURNING id)
+      WHERE state IN ('queued', 'queued_paid', 'queued_batch', 'running') AND deadline < now() - interval '10 seconds' RETURNING id)
     SELECT pg_notify(${READ_DONE_CHANNEL}, id) FROM up`);
-  await ormRequired().execute(sql`DELETE FROM media_reads WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'queued_paid', 'running')`);
+  await ormRequired().execute(sql`DELETE FROM media_reads WHERE created_at < now() - interval '1 hour' AND state NOT IN ('queued', 'queued_paid', 'queued_batch', 'running')`);
   return r.rowCount ?? 0;
 }
 

@@ -304,7 +304,8 @@ test("foldrun-infra's list of setting variables is the registry's (when infra is
   if (hosted) await import("../src/pricing.ts" as string);
   const listed = new Set(fs.readFileSync(list, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
   const registered = new Set(s.settingDefs().map((d) => d.env));
-  assert.deepEqual([...registered].filter((e) => !listed.has(e)), [], "a setting whose variable infra does not know");
+  const envBacked = s.settingDefs().filter(d => !d.consoleOnly).map(d => d.env);
+  assert.deepEqual(envBacked.filter(e => !listed.has(e)), [], "a setting whose variable infra does not know");
   if (hosted) {
     const extra = [...listed].filter((e) => !registered.has(e) && e !== "FOLDRUN_PLATFORM_KEY_ACCOUNTS" && e !== "FOLDRUN_SETTINGS_SEED");
     assert.deepEqual(extra, [], "a listed variable no setting reads");

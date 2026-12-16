@@ -27,7 +27,10 @@
 
 import crypto from "node:crypto";
 import os from "node:os";
+import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { StringDecoder } from "node:string_decoder";
+import { ToolCallExtras } from "../../foldrun-core/src/translator.ts";
+import { hkdfExpand, supplySealKey } from "./egress-keys.ts";
 import { checkBrowseInput, type BrowseErrorCode, type BrowseInput, type BrowseResult } from "./browse-jobs.ts";
 import { checkCodeInput, checkFileOp, CODE_LIMITS, type CodeCall, type CodeErrorCode, type CodeInput, type CodeResult } from "./code-jobs.ts";
 import { checkDocsInput, type DocsRefusal, type DocsToolError, type DocsToolInput, type DocsToolResult } from "./docs-read.ts";
@@ -285,7 +288,7 @@ export interface ExecContainer { id: string; expires_at: string }
 
 /** One model call: the request body (a lowered, non-streaming Messages
  *  request) in, the provider's answer out. */
-export type ModelCall = (body: Json) => Promise<{ status: number; headers: Record<string, string>; body: Buffer }>;
+export type ModelCall = (body: Json, extras?: ToolCallExtras) => Promise<{ provider?: SupplyProviderName; status: number; headers: Record<string, string>; body: Buffer }>;
 
 export class ServerToolRefusal extends Error {}
 
@@ -679,11 +682,15 @@ const resultTypeOf = (kind: ToolKind, called: string) => (kind === "exec" && cal
 export const RESULT_TYPES: ReadonlySet<string> = new Set([...Object.values(RESULT_TYPE), EXEC_EDITOR_RESULT]);
 const isResultBlock = (b: Block) => RESULT_TYPES.has(b.type);
 
-/** encrypted_content: the snippet, signed so a changed one is refused (as
- *  Anthropic refuses it). The key comes from the install's secret. */
-const sealKey = () => crypto.createHash("sha256").update(`foldrun-server-tools:${process.env.FOLDRUN_SECRET_KEY ?? "dev"}`).digest();
-const mac = (t: string) => crypto.createHmac("sha256", sealKey()).update(t).digest("base64url").slice(0, 32);
-export const seal = (text: string) => Buffer.from(JSON.stringify({ v: 1, t: text, m: mac(text) }), "utf8").toString("base64");
+/** Workers derive the supply key and split gateways can receive it directly. */
+const hasSharedSnippetKey = () => process.env.FOLDRUN_INSTALL_KEY_ABSENT !== "1" || !!process.env.FOLDRUN_SECRET_KEY || !!process.env.FOLDRUN_SUPPLY_SEAL_KEY?.trim();
+const snippetKey = () => hkdfExpand(supplySealKey(), "foldrun web search snippets v2", 32);
+const legacySnippetKey = () => crypto.createHash("sha256").update(`foldrun-server-tools:${process.env.FOLDRUN_SECRET_KEY ?? "dev"}`).digest();
+const mac = (t: string, key: Buffer) => crypto.createHmac("sha256", key).update(t).digest("base64url").slice(0, 32);
+export function seal(text: string): string {
+  const shared = hasSharedSnippetKey();
+  return Buffer.from(JSON.stringify({ v: shared ? 2 : 1, t: text, m: mac(text, shared ? snippetKey() : legacySnippetKey()) }), "utf8").toString("base64");
+}
 /** The snippet back; null when it is not foldrun's (another service's result:
  *  its text cannot be read here); throws when foldrun's and changed. */
 function unseal(s: unknown): string | null {
@@ -694,8 +701,11 @@ function unseal(s: unknown): string | null {
   } catch {
     return null;
   }
-  if (o?.v !== 1 || typeof o.t !== "string") return null;
-  if (o.m !== mac(o.t)) throw new ServerToolRefusal("a web_search_result's encrypted_content was changed: send the results back as they were given");
+  if ((o?.v !== 1 && o?.v !== 2) || typeof o.t !== "string") return null;
+  // Only a minimal gateway without a shared key accepts the keyless legacy derivation.
+  const shared = hasSharedSnippetKey();
+  const key = o.v === 2 ? shared && snippetKey() : (process.env.FOLDRUN_SECRET_KEY || !shared) && legacySnippetKey();
+  if (!key || o.m !== mac(o.t, key)) throw new ServerToolRefusal("a web_search_result's encrypted_content was changed: send the results back as they were given");
   return o.t;
 }
 
@@ -1137,16 +1147,16 @@ interface ToolState {
 export type Ran = Record<ToolKind, number>;
 /** usage.server_tool_use: Anthropic's two counts, and each of foldrun's
  *  own tools' count when the request offered it. */
-const serverUsage = (st: ToolState, configs: ServerToolConfig[]): Json => ({
-  web_search_requests: st.ran.search,
-  web_fetch_requests: st.ran.fetch,
-  ...(configs.some((c) => c.kind === "browse") ? { foldrun_web_browse_requests: st.ran.browse } : {}),
-  ...(configs.some((c) => c.kind === "debate") ? { foldrun_debate_requests: st.ran.debate } : {}),
-  ...(configs.some((c) => c.kind === "review") ? { foldrun_review_requests: st.ran.review } : {}),
-  ...(configs.some((c) => c.kind === "extract") ? { foldrun_extract_requests: st.ran.extract } : {}),
-  ...(configs.some((c) => c.kind === "docs") ? { docs_read_requests: st.ran.docs } : {}),
-  ...(configs.some((c) => c.kind === "code") ? { code_run_requests: st.ran.code } : {}),
-  ...(configs.some((c) => c.kind === "exec") ? { code_execution_requests: st.ran.exec } : {}),
+const serverUsage = ({ ran }: Pick<ToolState, "ran">, configs: ServerToolConfig[]): Json => ({
+  web_search_requests: ran.search,
+  web_fetch_requests: ran.fetch,
+  ...(configs.some((c) => c.kind === "browse") ? { foldrun_web_browse_requests: ran.browse } : {}),
+  ...(configs.some((c) => c.kind === "debate") ? { foldrun_debate_requests: ran.debate } : {}),
+  ...(configs.some((c) => c.kind === "review") ? { foldrun_review_requests: ran.review } : {}),
+  ...(configs.some((c) => c.kind === "extract") ? { foldrun_extract_requests: ran.extract } : {}),
+  ...(configs.some((c) => c.kind === "docs") ? { docs_read_requests: ran.docs } : {}),
+  ...(configs.some((c) => c.kind === "code") ? { code_run_requests: ran.code } : {}),
+  ...(configs.some((c) => c.kind === "exec") ? { code_execution_requests: ran.exec } : {}),
 });
 
 /** usage.iterations (Anthropic's), only when an advisor answered: each model round (`message`) and each advisor call
@@ -1816,6 +1826,24 @@ function givenTools(body: Json, configs: ServerToolConfig[], lowered: Json): { d
   };
 }
 
+/** A batch can wait for a busy model after a tool has changed the outside world. */
+export interface ToolContinuation {
+  round: number;
+  /** A paid model reply whose next consultation is waiting for login accounting. */
+  pendingTools?: { message: Json; assistant: Block[]; results: Block[]; provider?: SupplyProviderName; foundAtStart: string[] };
+  extras?: [string, Json][];
+  container?: string | null;
+  containerUsed?: boolean;
+  iterations?: Json[];
+  turns: Message[];
+  content: Block[];
+  usage: Usage;
+  used: Ran;
+  ran: Ran;
+  urls: string[];
+  found: string[];
+}
+
 export interface LoopResult {
   status: number;
   /** The final message (200), or the provider's own error body. */
@@ -1854,7 +1882,7 @@ async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> 
   }
 }
 
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null } = {}): Promise<LoopResult> {
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
@@ -1865,34 +1893,67 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   let byName = all;
   const st = startState(body, opts.signal, opts.container);
   st.deferred = given.deferred;
+  const saved = opts.batch?.continuation;
+  const extras = opts.toolCallExtras ?? (opts.batch ? new ToolCallExtras() : undefined);
+  if (saved) {
+    for (const [id, value] of saved.extras ?? []) extras!.keep(id, value);
+    st.used = { ...st.used, ...saved.used };
+    if (saved.container !== undefined) st.container = saved.container;
+    st.containerUsed = saved.containerUsed ?? false;
+    st.iterations = saved.iterations ?? [];
+    st.allowedUrls = new Set(saved.urls);
+    st.found = new Set(saved.found);
+  }
+  // The response accumulates usage across dispatches. Each dispatch logs its own work.
+  const totalRan = () => {
+    if (!saved) return st.ran;
+    const total = { ...st.ran };
+    for (const kind of Object.keys(total) as ToolKind[]) total[kind] += saved.ran[kind] ?? 0;
+    return total;
+  };
   const runOne = toolRunner(runners, st);
-  const usage = zeroUsage();
-  const content: Block[] = [];
+  const usage = saved?.usage ?? zeroUsage();
+  const content: Block[] = saved?.content ?? [];
   const convo = [...(lowered.messages as Message[])];
+  const originalLength = convo.length;
+  if (saved) convo.push(...saved.turns);
   let last: Json | null = null;
   let headers: Record<string, string> = {};
   const maxRounds = opts.maxRounds ?? MAX_ROUNDS;
   const done = (status: number, b: Buffer): LoopResult => ({ status, body: b, headers, ran: st.ran, vias: [...st.vias] });
 
-  for (let round = 0; round < maxRounds; round++) {
+  for (let round = saved?.round ?? 0; round < maxRounds; round++) {
     if (opts.isGone?.()) break;
-    const tools = given.now(st);
+    const pending = round === saved?.round ? saved.pendingTools : undefined;
+    const foundAtStart = pending?.foundAtStart ?? (opts.batch ? [...st.found] : []);
+    const tools = given.now(pending ? { ...st, found: new Set(foundAtStart) } : st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
-    const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo });
-    headers = reply.headers;
-    // A refusal is the caller's answer as the provider gave it. Tool calls
-    // already run are in `ran` (metered all the same).
-    if (reply.status !== 200) return done(reply.status, reply.body);
-    let msg: Json;
-    try {
-      msg = JSON.parse(reply.body.toString("utf8")) as Json;
-    } catch {
-      return done(502, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply could not be read" } })));
+    const checkpoint = (): ToolContinuation => ({
+      round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: totalRan(),
+      urls: [...st.allowedUrls], found: [...st.found],
+      container: st.container, containerUsed: st.containerUsed, iterations: st.iterations,
+      ...(extras?.size ? { extras: extras.entries() } : {}),
+    });
+    let msg = pending?.message;
+    let provider = pending?.provider;
+    if (!msg) {
+      const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
+      headers = reply.headers;
+      if (reply.status !== 200) {
+        if (opts.batch && round > 0) opts.batch.continuation = checkpoint();
+        return done(reply.status, reply.body);
+      }
+      try {
+        msg = JSON.parse(reply.body.toString("utf8")) as Json;
+      } catch {
+        return done(502, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply could not be read" } })));
+      }
+      provider = reply.provider;
+      const u = (msg.usage ?? {}) as Partial<Usage>;
+      for (const k of USAGE_KEYS) usage[k] += u[k] ?? 0;
+      st.iterations.push(roundIteration(u, msg.model ?? body.model, (msg.usage as Json | undefined)?.cache_creation));
     }
     last = msg;
-    const u = (msg.usage ?? {}) as Partial<Usage>;
-    for (const k of USAGE_KEYS) usage[k] += u[k] ?? 0;
-    st.iterations.push(roundIteration(u, msg.model ?? body.model, (msg.usage as Json | undefined)?.cache_creation));
     const blocks = (Array.isArray(msg.content) ? msg.content : []) as Block[];
     const ours = blocks.filter((b) => b.type === "tool_use" && byName.has(String(b.name)));
     const theirs = blocks.some((b) => b.type === "tool_use" && !byName.has(String(b.name)));
@@ -1903,15 +1964,20 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     // What an advisor called this round is shown: the conversation so far and this round's reply, all of it.
     st.view = () => ({ system: lowered.system, tools, messages: [...convo, { role: "assistant", content: blocks }] });
     // The model's order kept; each of our calls followed by its result.
-    const roundAssistant: Block[] = [];
-    const roundResults: Block[] = [];
-    for (const b of blocks) {
+    const roundAssistant = pending?.assistant ?? [];
+    const roundResults = pending?.results ?? [];
+    for (let i = roundAssistant.length; i < blocks.length; i++) {
+      const b = blocks[i]!;
       if (!(b.type === "tool_use" && byName.has(String(b.name)))) {
         content.push(b);
         roundAssistant.push(b);
         continue;
       }
       const c = byName.get(String(b.name))!;
+      if (opts.batch?.loginRecordPending && (c.kind === "advisor" || c.kind === "debate" || c.kind === "review")) {
+        opts.batch.continuation = { ...checkpoint(), pendingTools: { message: msg, assistant: roundAssistant, results: roundResults, provider, foundAtStart } };
+        return done(503, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "waiting for login usage" } })));
+      }
       const { prov, pub } = callIds(b);
       const input = (b.input ?? {}) as Json;
       const called = String(b.name);
@@ -1932,7 +1998,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       content,
       stop_reason: stop,
       stop_sequence: stop === "stop_sequence" ? (last?.stop_sequence ?? null) : null,
-      usage: { ...((last?.usage as Json) ?? {}), ...usage, server_tool_use: serverUsage(st, configs), ...advisorIterations(st) },
+      usage: { ...((last?.usage as Json) ?? {}), ...usage, server_tool_use: serverUsage({ ran: totalRan() }, configs), ...advisorIterations(st) },
       ...await containerOut(st, runners),
     };
     return { status: 200, body: message, headers, ran: st.ran, vias: [...st.vias] };

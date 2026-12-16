@@ -46,6 +46,7 @@ import { deleteTenantFlags } from "./flags.ts";
 import { deleteApiUsageFor } from "./api-usage.ts";
 import { deleteGatewayCallsFor } from "./gateway-calls.ts";
 import { deleteGatewayTraceFor } from "./gateway-trace.ts";
+import { cancelTenantBatchRequests, deleteTenantBatches } from "./message-batches.ts";
 import { deleteTenantInvites } from "./invites.ts";
 import { deleteTenantA2aTasks } from "./a2a-tasks.ts";
 import { deleteTenantSessionMessages } from "./session-messages.ts";
@@ -196,7 +197,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // all (FOL-469): a person whose first account this was moves on to the
     // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
     // the rows kept for the spend and audit that name them).
-    await q.transaction(async (t) => {
+    await q.transaction(async t => {
       // Under the people lock (FOL-572), as key minting is: a mint already under way commits before the
       // key sweep below and is swept; one after it finds no person on the team and is refused.
       await t.execute(sql`select pg_advisory_xact_lock(${PEOPLE_LOCK})`);
@@ -217,6 +218,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       // keys), so the two never deadlock (Codex). Their keys are revoked just below.
       await t.delete(serviceAccounts).where(eq(serviceAccounts.tenant, tenant));
       report.keysRevoked = await revokeTenantKeysDb(tenant, t);
+      await cancelTenantBatchRequests(t, tenant);
 
       // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
       // cancelled here (free before its start; one running is stopped, charged its seconds as any cut call), and one
@@ -243,6 +245,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       report.peopleRemoved = people.removed;
       report.peopleMoved = people.moved;
     });
+    await deleteTenantBatches(tenant);
 
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
       const seg = accountSegment(tenant);
