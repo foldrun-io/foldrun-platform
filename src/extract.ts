@@ -40,7 +40,7 @@
 // (503 not_priced) before any work. Every caller says who pays, or that the
 // read is free and why (ExtractCharge): the type makes each one decide.
 
-import { toolsMessage, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
+import { cloudPayerMark, toolsMessage, WALLET_ONLY_UNFUNDED } from "./wallet-only.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1221,7 +1221,8 @@ async function runInputPayer(ask: { tenant: string; workspace: string; runId: st
   }
   // No such run: nothing to charge it to, so nothing is read (Codex review: never past its customer's limit).
   if (!run) throw new ExtractError(404, "not_found", "the run this input belongs to was not found");
-  return { tenant: ask.tenant, kind: "run", runId: ask.runId, ...(run?.customer ? { customer: run.customer } : {}), ...(run?.payer ? { payer: run.payer } : {}) };
+  // A run's input is the cloud's, as the run's own calls are: top-ups only (owner, 16 Dec 2026; Codex).
+  return { tenant: ask.tenant, kind: "run", runId: ask.runId, ...(run?.customer ? { customer: run.customer } : {}), ...(run?.payer ? { payer: run.payer } : {}), ...cloudPayerMark(ask.tenant) };
 }
 
 /** What index.ts registers with core: extractText for run inputs' `.txt`,

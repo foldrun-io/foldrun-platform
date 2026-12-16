@@ -39,7 +39,7 @@ import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { POT_KEY_REASON, POT_REASON, callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -1138,6 +1138,12 @@ export interface CallWho {
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
   planCover?: false;
+  /** True: work in the cloud (a run's step, a host job: judge, grader,
+   *  draft, the assistant), paid from the wallet's top-ups alone, as a
+   *  wallet-only model is: no plan credit, no pay-as-you-go switch, refused
+   *  up front with nothing topped up (owner, 16 Dec 2026: "every thing in
+   *  cloud pays from cloud"; the subscription is the /v1/messages door). */
+  topUpsOnly?: true;
   /** True: past the plan this call reaches the wallet only by the account's
    *  own pay-as-you-go switch — no "a run in flight finishes" exception. A
    *  run's call moved onto the platform's key because the Claude logins
@@ -1229,7 +1235,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName): Promise
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover">): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly">): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1241,14 +1247,16 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (sub) return sub;
   // A wallet-only model (owner, 10 Dec 2026): top-ups, or nothing — the
   // plan, its pot and the pay-as-you-go switch do not enter into it.
-  if (walletOnlyProvider(provider)) {
+  // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
+  // them (Codex review).
+  if (who?.topUpsOnly === true || walletOnlyProvider(provider)) {
     let topped: number | null;
     try {
       topped = await deps.toppedUp(tenant);
     } catch {
       return { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
     }
-    return topped !== null && topped > 0 ? null : walletOnlyRefusal(provider);
+    return topped !== null && topped > 0 ? null : who?.topUpsOnly === true ? cloudTopUpRefusal() : walletOnlyRefusal(provider);
   }
   // Money on the plan pot (FOL-713 B3c): an estimate costs nothing, and the
   // call itself is funded on the pot when it is made.
@@ -1436,7 +1444,8 @@ export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, u
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
   };
   const planKind = isPlanKind(who.kind);
-  const room = planKind && who.planCover !== false ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
+  // A cloud call is the credits' alone: no plan room to split on (Codex).
+  const room = planKind && who.planCover !== false && who.topUpsOnly !== true ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
   const micro6 = (n: number) => Math.round(n * 1e6) / 1e6;
   const planPart = room !== null ? micro6(room) : 0;
   if (planPart > 0 && planPart < usd) {
@@ -1549,7 +1558,8 @@ export async function admitCall(
   // Claude only (owner, 8 and 10 Dec 2026; billing().planClaudeOnly): the
   // same top-ups-only rule, no switch — topping up is the consent.
   const toolTopUp = !!fixed && billing().planClaudeOnly?.() === true;
-  const walletOnlyCall = toolTopUp || (!fixed && walletOnlyProvider(provider));
+  const cloudCall = who.topUpsOnly === true;
+  const walletOnlyCall = cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
   let toppedUp: number | null = null;
   if (walletOnlyCall && !exemptAccount) {
@@ -1558,7 +1568,7 @@ export async function admitCall(
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
-    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
+    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: cloudCall ? cloudTopUpRefusal() : toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
   }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and

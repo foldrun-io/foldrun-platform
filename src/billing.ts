@@ -545,7 +545,9 @@ export interface Billing {
   /** The prices in force now, to stamp on a run as it is admitted (and on
    *  an account pod or an assistant job as it starts), so it is charged at
    *  what it started under (30 Oct 2026). null where nothing is priced. */
-  priceSnapshot?(): PriceSnapshot | null;
+  /** With a team: its run's payer rule stamped too (S8: a cloud payer's run
+   *  is the top-ups', CLAUDE_ONLY_KEY 1, whatever the switch says). */
+  priceSnapshot?(tenant?: string): PriceSnapshot | null;
   /** What a run's meter is charged, with any legs the operator waived, at
    *  the run's own snapshot when it has one (else the live prices).
    *  Pure and synchronous: core asks it for every run it lists. */

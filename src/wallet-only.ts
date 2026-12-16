@@ -27,7 +27,8 @@
 
 import { isSupplyProvider, SUPPLY_PROVIDER_NAMES, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { billing } from "./billing.ts";
-import { setting } from "./settings.ts";
+import { platformKeyAllowedFor, setting } from "./settings.ts";
+import { edition } from "./ledger.ts";
 import { entitlementOf } from "./entitlement.ts";
 
 /** The answer's code where the refusal is "top up first". */
@@ -118,6 +119,22 @@ export function toolTopUpRefusal(model: string, needUsd?: number): { status: num
   const tool = model.startsWith("tool:") ? model.slice(5) : model;
   const need = needUsd !== undefined && needUsd > 0 ? ` (this call needs up to ${sayAmount(needUsd, true)})` : "";
   return { status: 402, message: `foldrun's tools: ${tool} is paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance${need} — top up under Billing (\`koder billing top-up <usd>\`), or carry on without the tool`, code: WALLET_ONLY_UNFUNDED };
+}
+
+/** The mark on a cloud payer (a run's step, a host job, a run's input):
+ *  paid from wallet top-ups alone (owner, 16 Dec 2026: "every thing in cloud
+ *  pays from cloud"). Not on a self-hosted install (it bills nothing), nor
+ *  for a team the operator still runs on its own credential (the console's
+ *  platform-key lever) until it moves to the waiver. */
+export function cloudPayerMark(tenant: string): { topUpsOnly?: true } {
+  return edition() === "hosted" && !platformKeyAllowedFor(tenant, true) ? { topUpsOnly: true } : {};
+}
+
+/** Work in the cloud (a run's model or tool call, a host job) with no
+ *  top-up to pay it (owner, 16 Dec 2026: the cloud pays from the wallet; a
+ *  plan's credit is the /v1/messages door's). */
+export function cloudTopUpRefusal(): { status: number; message: string; code: string } {
+  return { status: 402, message: "foldrun's cloud: runs, agents and flows are paid from wallet top-ups, not from a plan's credit, and your wallet has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to run them", code: WALLET_ONLY_UNFUNDED };
 }
 
 /** A tool refusal's message under "foldrun's tools:" once: the wallet refusals
