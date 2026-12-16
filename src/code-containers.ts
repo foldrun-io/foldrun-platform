@@ -29,7 +29,7 @@ import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
 // The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
-import { chargeTail, getCodeJob } from "./code-jobs.ts";
+import { chargeTail, codeAtOnce, getCodeJob, liveOneCallJobs } from "./code-jobs.ts";
 
 /** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
 export const CONTAINER_IDLE_S = 300;
@@ -84,19 +84,41 @@ const fromRow = (r: Row): CodeContainer => ({
   busyJob: r.busy_job, lastEndAt: r.last_end_at ? ms(r.last_end_at) : null, createdAt: ms(r.created_at), expiresAt: ms(r.expires_at), endedAt: r.ended_at ? ms(r.ended_at) : null,
 });
 
-/** A new container, with no pod yet: the first call makes it. */
-export async function createCodeContainer(o: { tenant: string; keyId: string | null; customer: string | null; size: CodeSize }, now = Date.now()): Promise<{ id: string; expiresAt: number }> {
+/** A team's live containers (each holds one of its "code_run at once" places, between calls too). */
+export async function liveContainerCount(tenant: string): Promise<number> {
+  const now = Date.now();
+  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && c.expiresAt > now).length;
+  const r = await ormRequired().execute(sql`SELECT count(*)::int AS n FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND expires_at > now()`);
+  return Number((r.rows as { n: number }[])[0]?.n ?? 0);
+}
+
+/** A new container, with no pod yet: the first call makes it. Refused (429) when the team already holds as many code
+ *  sandboxes as its "code_run at once" (owner, 16 Dec 2026): live one-call code_run calls and live containers. */
+export async function createCodeContainer(o: { tenant: string; keyId: string | null; customer: string | null; size: CodeSize }, now = Date.now()): Promise<{ id: string; expiresAt: number } | { refused: { status: 429; code: "too_many_requests"; message: string; limit: number } }> {
   const id = newContainerId();
+  const cap = codeAtOnce();
+  const refused = (n: number) => ({ refused: { status: 429 as const, code: "too_many_requests" as const, limit: cap, message: `this team may hold ${cap} code sandbox${cap === 1 ? "" : "es"} at once (code_run at once: ${n} in use) — reuse a container, or wait for one to end` } });
   if (!databaseEnabled()) {
+    const n = (await liveContainerCount(o.tenant)) + liveOneCallJobs(o.tenant);
+    if (n >= cap) return refused(n);
     const expiresAt = now + CONTAINER_DAYS * 86_400_000;
     mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, tailJob: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
     return { id, expiresAt };
   }
-  const r = await ormRequired().execute(sql`
-    INSERT INTO code_containers (id, tenant, key_id, customer, size, state, created_at, expires_at)
-    VALUES (${id}, ${o.tenant}, ${o.keyId}, ${o.customer}, ${JSON.stringify(o.size)}::jsonb, 'live', now(), now() + make_interval(days => ${CONTAINER_DAYS}))
-    RETURNING expires_at`);
-  return { id, expiresAt: ms((r.rows as { expires_at: Date }[])[0]!.expires_at) };
+  // Counted and inserted under the code queue's lock, so two at once never both take the last place.
+  return ormRequired().transaction(async (t) => {
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
+    const c = await t.execute(sql`
+      SELECT ((SELECT count(*) FROM code_containers WHERE tenant = ${o.tenant} AND state = 'live' AND expires_at > now())
+        + (SELECT count(*) FROM code_jobs WHERE tenant = ${o.tenant} AND container_id IS NULL AND state IN ('holding', 'queued', 'running', 'sent')))::int AS n`);
+    const n = Number((c.rows as { n: number }[])[0]?.n ?? 0);
+    if (n >= cap) return refused(n);
+    const r = await t.execute(sql`
+      INSERT INTO code_containers (id, tenant, key_id, customer, size, state, created_at, expires_at)
+      VALUES (${id}, ${o.tenant}, ${o.keyId}, ${o.customer}, ${JSON.stringify(o.size)}::jsonb, 'live', now(), now() + make_interval(days => ${CONTAINER_DAYS}))
+      RETURNING expires_at`);
+    return { id, expiresAt: ms((r.rows as { expires_at: Date }[])[0]!.expires_at) };
+  });
 }
 
 /** A team's container, as a request's `container` names it: null when it is not this team's or does not exist. */
@@ -108,7 +130,7 @@ export async function getCodeContainer(tenant: string, id: string): Promise<{ id
   // the claim and the sweep read.
   const now = databaseEnabled() ? await dbNow() : Date.now();
   const free = !c.busyJob;
-  const idle = free && !!c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
+  const idle = free && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
   const old = free && !!c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
   const live = c.state === "live" && c.expiresAt > now && !idle && !old;
   return { id: c.id, state: live ? "live" : "ended", expiresAt: c.expiresAt, size: c.size };
@@ -143,14 +165,14 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
     if (c.state !== "live" || c.expiresAt <= now) return { gone: "the container has ended or expired" };
     if (c.busyJob && c.busyJob !== job.id) return { wait: true };
     if (c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000) return { gone: "the container's sandbox reached its longest life" };
-    if (c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) return { gone: "the container has ended or expired (idle past five minutes)" };
+    if ((c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) return { gone: "the container has ended or expired (idle past five minutes)" };
     c.busyJob = job.id;
     return { take: true, hasPod: !!c.podName };
   }
   const q = t ?? ormRequired();
   const r = await q.execute(sql`
     SELECT *, expires_at <= now() AS expired, coalesce(pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
-      (pod_name IS NOT NULL AND coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
+      (coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
     FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
   const row = (r.rows as (Row & { expired: boolean; old: boolean; idle: boolean })[])[0];
   if (!row || row.tenant !== job.tenant) return { gone: "no such container" };
@@ -280,7 +302,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       if (c.state === "ended" && !c.tailJob && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
       if (c.state !== "live") continue;
       const free = !c.busyJob;
-      const idle = free && c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
+      // Idle with a pod or none (made and never called, or its pod dropped): either way it holds a place.
+      const idle = free && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
       const old = free && c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
       const lost = c.busyJob && !jobLive(c.busyJob);
       if (lost) {
@@ -300,7 +323,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
         LEFT JOIN code_jobs bj ON bj.id = c.busy_job AND bj.state = 'done' AND bj.settled_at IS NULL
         WHERE c.state = 'live' AND (
           c.expires_at <= now()
-          OR (c.busy_job IS NULL AND c.pod_name IS NOT NULL AND coalesce(c.last_end_at, c.created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S}))
+          OR (c.busy_job IS NULL AND coalesce(c.last_end_at, c.created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S}))
           OR (c.busy_job IS NULL AND c.pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))
           -- Lost: its job is over and a while ago (a worker writes the outcome, then frees the container, in two steps).
           OR (c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job

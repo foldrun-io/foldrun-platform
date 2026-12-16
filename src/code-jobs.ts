@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCount, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -118,7 +118,6 @@ export const CODE_LIMITS = {
   /** The longest timeout any call may ask (D4). */
   timeoutMaxS: 900,
   liveJobsPerKey: 1,
-  liveJobsPerAccount: 2,
   /** Calls one account may start a minute (D8). */
   startsPerMinute: 30,
   /** The most a turn may run when the request raises max_uses (D10). */
@@ -129,6 +128,13 @@ export const CODE_LIMITS = {
 export function codeTimeouts(): { defaultS: number; maxS: number } {
   const d = Number(setting("pods.code_timeout_s")) || 300;
   return { defaultS: Math.min(d, CODE_LIMITS.timeoutMaxS), maxS: CODE_LIMITS.timeoutMaxS };
+}
+/** Code sandboxes one team may hold at once (owner, 16 Dec 2026: the plan's "code_run at once"): live one-call
+ *  code_run jobs and live code_execution containers together. */
+export const codeAtOnce = (): number => Number(setting("limits.code_run_at_once")) || 2;
+/** In-process only: a team's live one-call code_run jobs (the database counts them in SQL). */
+export function liveOneCallJobs(tenant: string): number {
+  return [...mem.values()].filter((j) => j.tenant === tenant && !j.containerId && LIVE.includes(j.state)).length;
 }
 /** Code jobs live at once, install-wide (the code share of the runner pool, D8). */
 export const codeJobsMax = (): number => Number(setting("pods.code_jobs_max")) || 20;
@@ -389,15 +395,19 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     deadline: now + CODE_LIMITS.startMs + o.options.timeout_s * 1000 + 30_000,
     createdAt: now, finishedAt: null, settledAt: null,
   };
+  // A call into a container the team already has is never refused by the team's or the key's limit (the container is
+  // its sandbox, already counted; its calls run one at a time): only by the install-wide one.
+  const inBox = !!job.containerId;
   const tooMany = (account: number, key: number, total: number) =>
-    total >= codeJobsMax() || account >= CODE_LIMITS.liveJobsPerAccount || (o.keyId !== null && key >= CODE_LIMITS.liveJobsPerKey);
+    total >= codeJobsMax() || (!inBox && (account >= codeAtOnce() || (o.keyId !== null && key >= CODE_LIMITS.liveJobsPerKey)));
   const dup = () => new CodeRefusal("duplicate", "this Idempotency-Key already made a code call");
   const busy = () => new CodeRefusal("too_many_requests", "a code call is already running for this key or account, or the code sandboxes are all busy — wait for it");
   if (!databaseEnabled()) {
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state));
-    const live = all.filter((j) => j.tenant === o.tenant);
-    if (tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw busy();
+    const live = all.filter((j) => j.tenant === o.tenant && !j.containerId);
+    const boxes = await liveContainerCount(o.tenant);
+    if (tooMany(live.length + boxes, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw busy();
     mem.set(job.id, structuredClone(job));
     memWake();
     return job;
@@ -417,8 +427,9 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     }
     const c = await t.execute(sql`
       SELECT count(*)::int AS total,
-        count(*) FILTER (WHERE tenant = ${o.tenant})::int AS account,
-        count(*) FILTER (WHERE tenant = ${o.tenant} AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM code_jobs
+        (count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL)
+          + (SELECT count(*) FROM code_containers WHERE tenant = ${o.tenant} AND state = 'live' AND expires_at > now()))::int AS account,
+        count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM code_jobs
       WHERE state IN ('holding', 'queued', 'running', 'sent')`);
     const row = (c.rows as { account: number; key: number; total: number }[])[0] ?? { account: 0, key: 0, total: 0 };
     if (tooMany(row.account, row.key, row.total)) throw busy();

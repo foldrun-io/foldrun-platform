@@ -10,6 +10,8 @@ import { sql } from "drizzle-orm";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+// Room for the many containers these tests make; the cap has its own test.
+process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1000";
 takeTurnsOnLiveDb(url);
 
 if (!url) {
@@ -70,6 +72,10 @@ if (!url) {
     };
     return { d, madePods, tokens, deleted };
   }
+  const created = <T,>(r: T): Exclude<T, { refused: unknown }> => {
+    if (r && typeof r === "object" && "refused" in r) throw new Error(JSON.stringify(r));
+    return r as Exclude<T, { refused: unknown }>;
+  };
   const queue = (t: string, id: string, containerId: string, keyId = `k-${id}`) =>
     cj.queueCodeJob({ id, tenant: t, keyId, customer: null, invocation: null, input: { command: "echo" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: `hold-${id}`, containerId });
   const run = async (f: ReturnType<typeof deps>, t: string) => {
@@ -81,7 +87,7 @@ if (!url) {
 
   test("the migration made the table; a container is created live and read back; another team's is not found", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: "k1", customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: "k1", customer: null, size: SMALL }));
     const got = await boxes.getCodeContainer(t, c.id);
     assert.equal(got?.state, "live");
     assert.deepEqual(got?.size, SMALL);
@@ -91,7 +97,7 @@ if (!url) {
 
   test("two calls: the pod made once, its token sealed on the row and opened for the second; the idle clock on the database's", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     const f = deps();
     await queue(t, `cj_${t}_1`, c.id);
     await run(f, t);
@@ -129,7 +135,7 @@ if (!url) {
 
   test("one call at a time: while one holds the container, a second claim leaves its job queued; a failed claim lets it go", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     const f = deps();
     await queue(t, `cj_${t}_a`, c.id);
     const a = await cj.claimForTests(f.d, t);
@@ -152,7 +158,7 @@ if (!url) {
 
   test("an expired container fails its call free and is let go; the sweep ends it", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await orm().execute(sql`UPDATE code_containers SET expires_at = now() - interval '1 second', pod_name = 'pod-old' WHERE id = ${c.id}`);
     const f = deps();
     await queue(t, `cj_${t}_x`, c.id);
@@ -168,9 +174,9 @@ if (!url) {
 
   test("the sweep: idle past five minutes ends and deletes its pod; idle less stays; busy with a lost job ends", async () => {
     const t = tenant();
-    const idle = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
-    const fresh = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
-    const lost = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const idle = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const fresh = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const lost = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-idle', last_end_at = now() - interval '301 seconds' WHERE id = ${idle.id}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-fresh', last_end_at = now() - interval '30 seconds' WHERE id = ${fresh.id}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-lost', busy_job = 'cj_dead' WHERE id = ${lost.id}`);
@@ -184,7 +190,7 @@ if (!url) {
 
   test("the sweep decides on the row as it is: a container idle in the past but taken by a live call now is never ended", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await queue(t, `cj_${t}_l`, c.id);
     await orm().execute(sql`UPDATE code_jobs SET state = 'running' WHERE id = ${`cj_${t}_l`}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-taken', busy_job = ${`cj_${t}_l`}, last_end_at = now() - interval '1 hour' WHERE id = ${c.id}`);
@@ -197,7 +203,7 @@ if (!url) {
 
   test("a container whose job finished a moment ago is not lost: the worker frees it next; past the grace it is", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await queue(t, `cj_${t}_d`, c.id);
     await orm().execute(sql`UPDATE code_jobs SET state = 'done', finished_at = now() WHERE id = ${`cj_${t}_d`}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-done', busy_job = ${`cj_${t}_d`}, last_end_at = now() WHERE id = ${c.id}`);
@@ -212,7 +218,7 @@ if (!url) {
 
   test("a worker lost after writing a call's outcome: the sweep charges that call the idle since it finished", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await queue(t, `cj_${t}_lw`, c.id);
     await orm().execute(sql`UPDATE code_jobs SET state = 'done', charged_secs = 1, charge_usd = ${cj.codeCost(1, SMALL, RATES)}, finished_at = now() - make_interval(secs => ${boxes.LOST_GRACE_S + 30}) WHERE id = ${`cj_${t}_lw`}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-lw', busy_job = ${`cj_${t}_lw`} WHERE id = ${c.id}`);
@@ -225,7 +231,7 @@ if (!url) {
 
   test("a call after five minutes idle runs nothing; the sweep ends the container and deletes its pod", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-i', pod_ip = '10.0.0.9', pod_at = now(), last_end_at = now() - interval '301 seconds' WHERE id = ${c.id}`);
     await queue(t, `cj_${t}_i`, c.id);
     const j = await cj.claimForTests(deps().d, t);
@@ -238,7 +244,7 @@ if (!url) {
 
   test("a pod near its life: its container takes no call, and once free the sweep ends it", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-aged', pod_ip = '10.0.0.9', last_end_at = now(), pod_at = now() - make_interval(secs => ${boxes.CONTAINER_POD_LIFE_S - boxes.CONTAINER_POD_RETIRE_S + 5}) WHERE id = ${c.id}`);
     await queue(t, `cj_${t}_g`, c.id);
     const j = await cj.claimForTests(deps().d, t);
@@ -250,7 +256,7 @@ if (!url) {
 
   test("a broken pod ends the container in the database, and its pod is deleted", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     const f = deps({ call: async (o) => (o.onStart?.(), { lines: [line({ t: "start" })], startAt: 1000, endAt: 3000 }) });
     await queue(t, `cj_${t}_c`, c.id);
     await run(f, t);
@@ -260,7 +266,7 @@ if (!url) {
 
   test("a team deleted ends its containers; reservations skip a job whose container's pod is listed", async () => {
     const t = tenant();
-    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await queue(t, `cj_${t}_r`, c.id);
     await orm().execute(sql`UPDATE code_jobs SET state = 'running' WHERE id = ${`cj_${t}_r`}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'p', busy_job = ${`cj_${t}_r`} WHERE id = ${c.id}`);
@@ -269,5 +275,20 @@ if (!url) {
     assert.equal((await cj.codeReservations(t, [])).count, 1);
     await boxes.endTenantContainers(t);
     assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  });
+
+  test("code_run at once on Postgres: two creations at once never both take the last place", async () => {
+    const t = tenant();
+    const was = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+    try {
+      const both = await Promise.all([1, 2].map(() => boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL })));
+      assert.equal(both.filter((r) => "refused" in r).length, 1, JSON.stringify(both));
+      await assert.rejects(cj.queueCodeJob({ id: `cj_${t}_one`, tenant: t, keyId: "k9", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: "h" }), /already running/);
+      const got = both.find((r) => !("refused" in r)) as { id: string };
+      await queue(t, `cj_${t}_in`, got.id);
+    } finally {
+      process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+    }
   });
 }

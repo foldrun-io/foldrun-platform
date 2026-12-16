@@ -14,6 +14,8 @@ import crypto from "node:crypto";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-code-containers-"));
 delete process.env.FOLDRUN_DATABASE_URL;
+// Room for the many containers these tests make; the cap has its own test.
+process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1000";
 
 const cj = await import("../src/code-jobs.ts");
 const boxes = await import("../src/code-containers.ts");
@@ -62,7 +64,11 @@ function fakeDeps(over: Partial<import("../src/code-jobs.ts").CodeJobDeps> = {})
 async function inBox(id: string, containerId: string, input: import("../src/code-jobs.ts").CodeCall = { command: "echo ok" }, keyId = `k-${id}`) {
   return cj.queueCodeJob({ id, tenant: "acme", keyId, customer: null, invocation: null, input, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: `hold-${id}`, containerId });
 }
-const box = () => boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: SMALL });
+const made = <T,>(r: T): Exclude<T, { refused: unknown }> => {
+  if (r && typeof r === "object" && "refused" in r) throw new Error(JSON.stringify(r));
+  return r as Exclude<T, { refused: unknown }>;
+};
+const box = async () => made(await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: SMALL }));
 
 test("ids fit the request's container pattern; a container is the team's own; it expires in 30 days", async () => {
   const c = await box();
@@ -233,7 +239,7 @@ test("an ended or expired container, or another team's: the call fails free, not
   assert.equal(j?.chargeUsd, 0);
   assert.match(j?.error ?? "", /^invalid_tool_input: the container has ended or expired/);
   assert.equal(f.made.length, 0);
-  const other = await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: SMALL });
+  const other = made(await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: SMALL }));
   await inBox("cj_y", other.id);
   await cj.drainCodeJobs(f.deps);
   await settle();
@@ -353,7 +359,7 @@ test("the container's stored size is what is admitted, held, made and charged, w
   f0.resetFlagCache();
   // Stored when the container was made; the console's "small" is 1 vCPU / 1 GiB.
   const odd = { name: "small" as const, vcpu: 3, memGiB: 5, diskGiB: 2 };
-  const c = await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: odd });
+  const c = made(await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: odd }));
   const got = await startCodeCall({ tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "x" }, containerId: c.id, containerSize: odd, options: { size: "small", timeout_s: 60 }, payer: null, hold: async () => ({ ok: true, holdId: null, release: async () => {} }) } as never);
   assert.ok("job" in got, JSON.stringify(got));
   assert.deepEqual(got.job.size, odd);
@@ -613,4 +619,35 @@ test("a container's pod: background processes kept, bash stays PID 1 to reap the
   assert.ok(box.env.some((e) => e.name === "FOLDRUN_CODE_KEEP_PROCS" && e.value === "1"));
   assert.match(one.command[2]!, /exec node \S+\/service\.mjs$/);
   assert.ok(!one.env.some((e) => e.name === "FOLDRUN_CODE_KEEP_PROCS"));
+});
+
+test("code_run at once (owner, 16 Dec 2026): containers and one-call code_run share the team's cap; a new one past it is 429; a call into one it has is never refused", async () => {
+  const was = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+  process.env.FOLDRUN_CODE_RUN_AT_ONCE = "2";
+  try {
+    const a = await box();
+    await box();
+    const third = await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: SMALL });
+    assert.ok("refused" in third && third.refused.status === 429 && third.refused.limit === 2, JSON.stringify(third));
+    assert.match((third as { refused: { message: string } }).refused.message, /2 code sandboxes at once/);
+    assert.ok(!("refused" in (await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: SMALL }))), "another team's cap is its own");
+    // A one-call code_run counts the containers too.
+    await assert.rejects(cj.queueCodeJob({ id: "cj_one", tenant: "acme", keyId: "k9", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: "h" }), /already running/);
+    // Calls into containers it has: never refused by the cap, several queued at once on one key.
+    await inBox("cj_in1", a.id, { command: "x" }, "k1");
+    await inBox("cj_in2", a.id, { command: "x" }, "k1");
+    // A container ended frees its place.
+    await boxes.endTenantContainers("acme");
+    assert.ok(!("refused" in (await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: SMALL }))));
+  } finally {
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+  }
+});
+
+test("a container made and never called ends after five idle minutes too (it holds a place)", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { createdAt: Date.now() - 301_000 });
+  assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "ended");
+  await boxes.sweepCodeContainers(async () => {}, () => true);
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
 });
