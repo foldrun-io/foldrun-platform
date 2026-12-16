@@ -414,7 +414,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
   // written) and is closed again with its account and waiver read once
   // through the pool, its ledger lock taken before the row and the counters.
   // A wallet row's close reads nothing more than before.
-  let pot: { tenant: string; waived: unknown } | null = null;
+  let pot: { tenant: string; waived: import("./billing.ts").OperatorWaive | null } | null = null;
   for (let attempt = 0; ; attempt++) {
     const again = await tx(async (t) => {
       await counting(t);
@@ -442,16 +442,24 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
       const pendingBatch = r.batch_attempt !== null && r.batch_billable === null;
       if (pendingBatch && opts.silentBefore) return false;
       if (r.batch_attempt && !pendingBatch) outcome = r.batch_billable ? r.batch_outcome ?? outcome : { tokens: ZERO, costUsd: 0 };
+      if (isPotReason(r.payer_reason) && !pot) return true;
       if (pendingBatch && outcome.costUsd !== 0) {
         // Keep only this round's measured spend against the key while later rounds run.
         // The funded hold stays refundable until the batch records the outcome.
         const cost = "estimated" in outcome ? Math.min(Number(r.cost), outcome.costUsd ?? Number(r.cost)) : outcome.costUsd;
         const measured = round6(cost);
+        if (pot) {
+          const { billing } = await import("./billing.ts");
+          const b = billing();
+          const waived = r.provider === "foldrun" && r.model === "tool:code_run" ? pot.waived?.compute : pot.waived?.models;
+          const margin = r.margin ?? b.meterRates?.().margin ?? 1;
+          const amount = waived ? 0 : round6(measured * Number(margin));
+          if (!await b.resizeHold?.(t, r.tenant, `meter:${id}`, amount)) throw new Error(`missing open funding for batch call ${id}`);
+        }
         await moveHeld(t, r, measured);
         await t.update(modelUsage).set({ batchOutcome: outcome, costUsd: measured.toFixed(6), lastSeenAt: now }).where(eq(modelUsage.id, id));
         return false;
       }
-      if (isPotReason(r.payer_reason) && !pot) return true;
       if (r.batch_attempt) await t.update(modelUsage).set({ batchAttempt: null, batchBillable: null, batchOutcome: null }).where(eq(modelUsage.id, id));
       let final: number;
       if ("estimated" in outcome) {
@@ -594,7 +602,7 @@ async function holdCall(
       const batchAttempt = batchMeterAttempt.getStore();
       if (batchAttempt) {
         const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
-          WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${tenant} FOR SHARE OF r`);
+          WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${tenant} AND b.expires_at > clock_timestamp() FOR SHARE OF r`);
         if (!live.rowCount) throw new Error("the batch attempt has ended");
       }
       await counting(t, tenant);

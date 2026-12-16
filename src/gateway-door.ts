@@ -81,7 +81,7 @@ import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { buffer as streamBuffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
-import { BatchError, deferBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
+import { BatchError, recordBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
 import { PassThrough, Readable, Writable } from "node:stream";
 import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type ToolContinuation, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
@@ -163,13 +163,13 @@ function keptErrorBody(status: number, body: string | Buffer): string | Buffer {
   return JSON.stringify({ type: "error", error: { type: ERR_TYPES[status] ?? "api_error", message: `the model provider answered ${status}` } });
 }
 
-export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
+export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number; captured?: boolean } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
   const afterMs = o.afterMs ?? (Number(process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS) || JSON_COMMIT_MS);
   const everyMs = o.everyMs ?? (Number(process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS) || KEEPALIVE_MS);
   const start = Date.now();
   let last = start;
   let committed = false;
-  const timer = setInterval(() => {
+  const timer = o.captured ? undefined : setInterval(() => {
     if (res.destroyed || res.writableEnded) return;
     const now = Date.now();
     if (!committed) {
@@ -182,7 +182,7 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
     last = now;
     res.write(" ");
   }, Math.max(10, Math.floor(Math.min(afterMs, everyMs) / 3)));
-  timer.unref();
+  timer?.unref();
   return {
     committed: () => committed,
     reply(status, headers, body) {
@@ -2574,6 +2574,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     cap.on("close", () => rounds.delete(cap));
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
+      if (opts.batch && cap.writableEnded) return err;
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
       cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
@@ -2590,7 +2591,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     // (Codex review, FOL-416).
     const chunks = (async function* () {
       yield* cap.out as AsyncIterable<Buffer>;
-      await served;
+      const failure = await served;
+      if (failure) throw failure;
       // What the door saw of this round is on the capture, not on the caller's response that watchCall reads
       // (FOL-581): the caller's request is the first round's; the last round's reply is what the caller got.
       const seen = observed.get(cap);
@@ -2692,7 +2694,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   };
   // FOL-719: past JSON_COMMIT_MS the reply is 200 and kept alive, so a
   // browse waiting for a cold machine outlasts Cloudflare's quiet cut.
-  const keep = jsonKeepAlive(res);
+  const keep = jsonKeepAlive(res, { captured: !!opts.batch });
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
     done = await runServerToolLoop(json, configs, call, runners, { isGone, batch: opts.batch, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
@@ -3660,7 +3662,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const now = new Date();
     const batchAttempt = batchMeterAttempt.getStore();
     if (batchAttempt && !metered && call.usage) {
-      await deferBatchLogin(batchAttempt, { who: caller, call, at: now.toISOString() });
+      await recordBatchLogin(pooled.pool, batchAttempt, { who: caller, call, at: now.toISOString() });
     } else {
       await pooled.pool.record(caller, call, now).catch((e) => opsError("gateway.login_record_failed", e));
     }

@@ -476,6 +476,12 @@ export interface LoginPool {
   /** `meter`: the meter row (model_usage id) the call was metered on, kept
    *  with the call's record (FOL-713 B3c: the report reads what it drew). */
   record(who: LoginCaller, call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
+  /** Provisional batch rounds count toward subsequent picks immediately. The pool returns a
+   *  JSON receipt for the original windows. Both operations run on the request's transaction. */
+  batchUsage?: {
+    record(who: LoginCaller, call: Parameters<LoginPool["record"]>[1], now: Date): Promise<Record<string, unknown>>;
+    finish(receipt: Record<string, unknown>, billable: boolean): Promise<void>;
+  };
   /** The key's share now, for GET /v1/usage. Null: no share is kept. */
   shareOf(who: LoginCaller, now: Date): Promise<LoginShare | null>;
   /** Whether this account may use a login key for a reason of the pool's
@@ -748,7 +754,7 @@ export interface Billing {
   /** FOL-713 B3c: before a pot call's close transaction (its row says
    *  payer_reason 'pot', whatever the switch says now): its account and the
    *  waiver, read once; null when the row is not the pot's. */
-  meterCloseFacts?(id: string): Promise<{ tenant: string; waived: unknown } | null>;
+  meterCloseFacts?(id: string): Promise<{ tenant: string; waived: OperatorWaive | null } | null>;
   /** FOL-713 B3c: on the close's transaction (its ledger lock taken before
    *  the row's), after the row is written: the charge frozen on its hold at
    *  `at`, the close's one instant. Throws when the hold is missing. */

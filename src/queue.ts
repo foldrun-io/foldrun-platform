@@ -79,6 +79,7 @@ import { BillingRefusal, dispatchRefusal } from "./entitlement.ts";
 import { accountUsage } from "./usage.ts";
 import { noteRunStarted } from "./trigger-gate.ts";
 import { databaseEnabled, orm, tx, poolStats, resetPool, type Db } from "./db.ts";
+import { activeBatchCalls, tickMessageBatches } from "./message-batches.ts";
 import { backoffTick } from "./backoff-tick.ts";
 import { dbFailureReason } from "./db-failure.ts";
 import { queue as queueTable } from "./schema.ts";
@@ -2553,25 +2554,21 @@ export function startWorker() {
   // The jobs this process is driving, so a shutdown can hand them back.
   const driving = new Map<string, { job: QueueJob; token?: string }>();
 
-  let batchTick: Promise<void> | undefined;
-  const tickOnce = async () => {
+  let stopping = false;
+  let batchPolls = 0;
+  const tickOnce = async (abandoned: () => boolean) => {
     // Not the holder → not a worker this tick. A web replica pointed at the
     // same data, or a second worker from a misapplied manifest, idles here
     // instead of double-driving runs.
-    if (!(await holdsWorkerLease())) return;
-    if (databaseEnabled() && !batchTick) {
-      batchTick = Promise.all([import("./message-batches.ts"), import("./gateway-door.ts")])
-        .then(([batches, door]) => batches.tickMessageBatches(CLAIM_STALE_MS, door.runBatchMessage))
-        .catch(err => opsError("worker.batch_tick_failed", err))
-        .finally(() => { batchTick = undefined; });
-    }
+    if (!(await holdsWorkerLease()) || stopping || abandoned()) return;
+    if (databaseEnabled()) void batchTick();
     void refreshWaitingCaps().catch((err) => opsError("worker.cap_refresh_failed", err));
-    while (inFlight < concurrency()) {
+    while (!stopping && !abandoned() && inFlight < concurrency()) {
       // In-process only: who may write an agent can change after boot without
       // a guarded write (in-process-trust.ts). Asked fresh before each claim;
       // while refused, claim nothing. Capacity is read again after the wait.
       if (await inProcessClaimRefusal()) return;
-      if (inFlight >= concurrency()) return;
+      if (stopping || abandoned() || inFlight >= concurrency()) return;
       // Reserve the slot BEFORE awaiting the claim. The await yields, and a
       // second tick arriving in that window would read the same inFlight and
       // claim past the concurrency cap — the file queue never showed this
@@ -2842,25 +2839,30 @@ export function startWorker() {
   // dead sockets, every tick failed or hung for good, and only liveness ended it
   // (8 min). Now one tick runs at a time, a tick past its deadline counts as a
   // failure, failures wait longer each time, and the third in a row drops the pool.
-  const { tick: guardedTick } = backoffTick(
-    async () => {
-      await tickOnce();
-      lastTickAt = Date.now();
+  const recovery = (loop: "worker" | "worker.batch"): Parameters<typeof backoffTick>[1] => ({
+    deadlineMs: 20_000,
+    resetEvery: 3,
+    skip: () => stopping,
+    failed: (err, tries, ms) => opsError(`${loop}.tick_failed`, err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
+    recovered: (tries) => opsLog("info", `${loop}.tick_recovered`, { tries }),
+    reset: (tries) => {
+      opsLog("warn", `${loop}.pool_reset`, { tries });
+      void resetPool();
+    },
+  });
+  const { tick: batchTick } = backoffTick(async abandoned => {
+    batchPolls++;
+    try {
+      const { runBatchMessage } = await import("./gateway-door.ts");
+      await tickMessageBatches(CLAIM_STALE_MS, runBatchMessage, () => stopping || abandoned());
       return true;
-    },
-    {
-      deadlineMs: 20_000,
-      resetEvery: 3,
-      failed: (err, tries, ms) => opsError("worker.tick_failed", err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
-      recovered: (tries) => opsLog("info", "worker.tick_recovered", { tries }),
-      reset: (tries) => {
-        opsLog("warn", "worker.pool_reset", { tries });
-        // Not awaited: end() waits for every lent client, and one stuck on a
-        // dead socket would keep the loop from trying the new pool.
-        void resetPool();
-      },
-    },
-  );
+    } finally { batchPolls--; }
+  }, recovery("worker.batch"));
+  const { tick: guardedTick } = backoffTick(async abandoned => {
+    await tickOnce(abandoned);
+    lastTickAt = Date.now();
+    return true;
+  }, recovery("worker"));
   const tick = async () => {
     await guardedTick();
   };
@@ -2880,6 +2882,7 @@ export function startWorker() {
   sharedKicker.unref?.();
   ticker.unref();
   stopTimers = () => {
+    stopping = true;
     clearInterval(ticker);
     clearInterval(undertaker);
     clearInterval(sharedKicker);
@@ -2895,17 +2898,16 @@ export function startWorker() {
   // then abandoned the rest to a thirty-minute stale-claim sweep that
   // re-ran their steps from the start; the deploy guard existed for that.
   // A short grace first, for a step that is a second from its done line.
-  let stopping = false;
   let detached = false;
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
     clearInterval(ticker);
-    opsLog("info", "worker.stopping", { signal, count: inFlight });
+    opsLog("info", "worker.stopping", { signal, count: inFlight + activeBatchCalls() });
     const started = Date.now();
     const graceMs = Number(process.env.FOLDRUN_SHUTDOWN_GRACE_MS) || 3_000;
     const poll = setInterval(async () => {
-      if (inFlight > 0 && Date.now() - started < graceMs) return;
+      if ((inFlight || activeBatchCalls() || batchPolls) && Date.now() - started < graceMs) return;
       clearInterval(poll);
       if (inFlight > 0) {
         detached = true;

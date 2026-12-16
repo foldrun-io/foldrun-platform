@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -64,6 +65,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   t.after(() => { billing.toolPrice = previousPrice; });
   let balance = 100, busy = 0, busyFollowup = 0, searches = 0;
   const seen: string[] = [];
+  const drainReply = Promise.withResolvers<void>();
   const provider = http.createServer(async (req, res) => {
     assert.equal(req.url, "/v1/messages");
     let raw = "";
@@ -71,10 +73,12 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const p = JSON.parse(raw);
     const prompt = p.messages[0].content;
     seen.push(prompt);
+    if (prompt === "shutdown drain") await drainReply.promise;
     res.setHeader("content-type", "application/json");
+    if (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup) await delay(60);
     if ((prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
       const limited = prompt === "busy";
-      res.writeHead(limited ? 429 : 529, { "retry-after": "10" });
+      res.writeHead(limited ? 429 : 529, { "retry-after": prompt === "retry second round" ? "600" : "10" });
       return res.end(JSON.stringify({ type: "error", error: { type: limited ? "rate_limit_error" : "overloaded_error", message: "busy" } }));
     }
     if (prompt === "reject second round" && p.messages.length > 1) {
@@ -115,9 +119,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     return b;
   };
   const tick = () => batches.tickMessageBatches(60000, door.runBatchMessage);
-  const get = (id: string) => request("GET", "/" + id).then(r => r.json());
-  async function until<T>(read: () => Promise<T>, done: (v: T) => boolean) {
-    const end = Date.now() + 5000;
+  const get = (id: string, keyIndex = 0) => request("GET", "/" + id, undefined, keyIndex).then(r => r.json());
+  async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, timeout = 15000) {
+    const end = Date.now() + timeout;
     for (;;) {
       const value = await read();
       if (done(value)) return value;
@@ -125,7 +129,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await delay(15);
     }
   }
-  const ended = (id: string) => until(() => get(id), b => b.processing_status === "ended");
+  const ended = (id: string, keyIndex = 0) => until(() => get(id, keyIndex), b => b.processing_status === "ended");
   const results = async (id: string) => {
     const r = await request("GET", `/${id}/results`);
     assert.equal(r.headers.get("content-type"), "application/binary");
@@ -222,12 +226,16 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     balance = 100;
   });
 
-  await t.test("a busy follow-up resumes the tool conversation and charges each successful round once", async () => {
+  await t.test("a slow busy follow-up preserves Retry-After and resumes the tool conversation once", async t => {
+    const previous = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
+    process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "10";
+    t.after(() => { if (previous === undefined) delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS; else process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = previous; });
     const calls = searches;
     const before = await spend();
     const b = await create([item("resume", { ...params("retry second round"), tools: [{ type: "web_search_20250305", name: "web_search" }] })]);
     await tick();
     await until(async () => (await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'pending' AND continuation IS NOT NULL`)).rowCount, n => n === 1);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND retry_at >= started_at + interval '9 minutes'`)).rowCount, 1);
     await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
     await tick();
     await ended(b.id);
@@ -259,6 +267,58 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       assert.equal(lines.failed.error.error.message, "provider refused round two");
       assert.deepEqual(plan, [100]);
       assert.deepEqual(operator, [100]);
+    } finally {
+      billing.loginPool = original;
+      door.setGatewayLoginAllowedForTests(null);
+    }
+  });
+
+  await t.test("follow-up picks see earlier plan usage, including while the conversation is suspended", async () => {
+    const original = billing.loginPool;
+    let used = 0;
+    let suspend = true;
+    const picks: number[] = [], decisions: boolean[] = [];
+    const pool: import("../src/billing.ts").LoginPool = {
+      pick: async () => {
+        picks.push(used);
+        if (!used) return { login: "pool-a", token: "test-login" };
+        return { refuse: { status: suspend ? 529 : 402, message: "the round used this share" } };
+      },
+      record: async (_, call) => { assert.equal(call.usage, null); },
+      batchUsage: {
+        record: async (_, call) => {
+          const input = call.usage!.input;
+          used += input;
+          return { input };
+        },
+        finish: async (receipt, billable) => {
+          decisions.push(billable);
+          if (!billable) used -= Number(receipt.input);
+        },
+      },
+      shareOf: async () => null,
+    };
+    billing.loginPool = () => pool;
+    door.setGatewayLoginAllowedForTests(() => true);
+    try {
+      const b = await create([item("tools", { ...params(), tools: [{ type: "web_search_20250305", name: "web_search" }] })], 3);
+      await tick();
+      await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND continuation IS NOT NULL AND state = 'pending'`), r => !!r.rowCount);
+      assert.deepEqual(picks, [0, 100]);
+      assert.equal(used, 100);
+      assert.deepEqual(decisions, []);
+      suspend = false;
+      await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+      await tick();
+      assert.equal((await ended(b.id)).request_counts.errored, 1);
+      assert.deepEqual(picks, [0, 100, 100]);
+      assert.deepEqual(decisions, [false]);
+      assert.equal(used, 0);
+      const plain = await create([item("plain")], 3);
+      await tick();
+      assert.equal((await ended(plain.id)).request_counts.succeeded, 1);
+      assert.deepEqual(decisions, [false, true]);
+      assert.equal(used, 100);
     } finally {
       billing.loginPool = original;
       door.setGatewayLoginAllowedForTests(null);
@@ -300,20 +360,168 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await results(a.id)).c.type, "canceled");
   });
 
+  await t.test("a completion after the deadline and a live heartbeat both expire and refund their holds", async () => {
+    const { reserveCall, closeCall } = await import("../src/model-usage.ts");
+    for (const sweep of [false, true]) {
+      const b = await create([item("running")]);
+      const claimed = Promise.withResolvers<string>();
+      const gate = Promise.withResolvers<void>();
+      const call = async () => {
+        const hold = await reserveCall({ tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 1, priceVersion: 1 }, 0);
+        assert.ok(hold.ok);
+        claimed.resolve(hold.id);
+        await gate.promise;
+        await closeCall(hold.id, { estimated: true, costUsd: 0.5 });
+        return { status: 200, body: { type: "message" } };
+      };
+      await batches.tickMessageBatches(60000, call);
+      const id = await claimed.promise;
+      try {
+        if (sweep) await request("POST", "/" + b.id + "/cancel");
+        await orm.execute(sql`UPDATE message_batches SET expires_at = now() - interval '1 minute' WHERE id = ${b.id}`);
+        if (sweep) {
+          await tick();
+          assert.equal((await get(b.id)).request_counts.expired, 1);
+          assert.equal((await orm.execute(sql`SELECT cost_usd::float AS cost FROM model_usage WHERE id = ${id} AND status = 'closed'`)).rows[0].cost, 0);
+        }
+      } finally { gate.resolve(); }
+      assert.equal((await ended(b.id)).request_counts.expired, 1);
+      await until(async () => batches.activeBatchCalls(), n => n === 0);
+      await tick();
+      assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${id}`)).rows, [{ status: "closed", cost: 0 }]);
+    }
+  });
+
+  await t.test("one broken recovery leaves other requests, settlement, and new claims running", async () => {
+    const { reserveCall, closeCall, batchMeterAttempt } = await import("../src/model-usage.ts");
+    const broken = await create([item("bad")]);
+    const stale = await create([item("lost")], 1);
+    const next = await create([item("next")], 1);
+    const attempt = crypto.randomUUID();
+    await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${attempt}, attempts = 1, heartbeat = now() WHERE batch_id = ${stale.id}`);
+    const hold = await batchMeterAttempt.run(attempt, () => reserveCall({ tenant: other, kind: "assistant", provider: "test", model: "test", estimateUsd: 1, priceVersion: 1 }, 0));
+    assert.ok(hold.ok);
+    await closeCall(hold.id, { estimated: true, costUsd: 0.3 });
+    const use = { who: { tenant, keyId: keys[0].slice(0, 8) }, at: new Date().toISOString(), call: { login: "missing-pool", model: "m", status: 200, headers: {}, usage: null } };
+    await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${crypto.randomUUID()}, attempts = 1, login_usage = ${JSON.stringify([use])}::jsonb WHERE batch_id = ${broken.id}`);
+    await orm.execute(sql`UPDATE message_batch_requests SET heartbeat = now() - interval '1 hour' WHERE batch_id IN (${broken.id}, ${stale.id})`);
+    await tick();
+    assert.equal((await ended(stale.id, 1)).request_counts.errored, 1);
+    assert.equal((await ended(next.id, 1)).request_counts.succeeded, 1);
+    assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${hold.id}`)).rows, [{ status: "closed", cost: 0 }]);
+    assert.equal((await get(broken.id)).request_counts.processing, 1);
+    await orm.execute(sql`UPDATE message_batch_requests SET login_usage = NULL WHERE batch_id = ${broken.id}`);
+    await tick();
+    assert.equal((await ended(broken.id)).request_counts.errored, 1);
+  });
+
+  await t.test("a claim that commits after its poll is abandoned is returned without dispatch or a spent retry", async () => {
+    const b = await create([item("waiting")]);
+    let stopped = false, calls = 0;
+    let polling!: Promise<void>;
+    await orm.transaction(async t => {
+      await t.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} FOR UPDATE`);
+      polling = batches.tickMessageBatches(60000, async () => { calls++; return { status: 200, body: { type: "message" } }; }, () => stopped);
+      await until(() => t.execute(sql`SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`), r => !!r.rowCount);
+      stopped = true;
+    });
+    await polling;
+    assert.equal(calls, 0);
+    assert.deepEqual((await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows, [{ state: "pending", attempts: 0 }]);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+  });
+
+  await t.test("a cheap pot-funded round resizes its open hold until the item's final decision", async () => {
+    const { reserveCall, closeCall } = await import("../src/model-usage.ts");
+    const { resizeHold, meterCloseFacts, meterClose } = billing;
+    const funding = new Map<string, number>();
+    const resized: number[] = [], settled: number[] = [];
+    billing.meterCloseFacts = async () => ({ tenant, waived: null });
+    billing.resizeHold = async (_t, _tenant, hold, amount) => {
+      assert.ok(funding.has(hold));
+      funding.set(hold, amount);
+      resized.push(amount);
+      return { hold, gen: 1, planPart: amount, boughtPart: 0, boughtOnly: false, state: "open", billableUsd: null };
+    };
+    billing.meterClose = async (_t, _tenant, id, o) => {
+      assert.equal(funding.get("meter:" + id), 0.15);
+      funding.delete("meter:" + id);
+      settled.push(o.costUsd);
+    };
+    try {
+      for (const status of [200, 400]) {
+        const b = await create([item("funded")]);
+        await batches.tickMessageBatches(60000, async () => {
+          const h = await reserveCall({ tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 2, priceVersion: 1, payerReason: "pot", margin: 1.5,
+            fund: async (_t, id) => { funding.set("meter:" + id, 3); return null; } }, 0);
+          assert.ok(h.ok);
+          await closeCall(h.id, { estimated: true, costUsd: 0.1 });
+          assert.equal(funding.get("meter:" + h.id), 0.15);
+          return { status, body: { type: status === 200 ? "message" : "error" } };
+        });
+        assert.equal((await ended(b.id)).request_counts[status === 200 ? "succeeded" : "errored"], 1);
+        await tick();
+      }
+      assert.deepEqual(resized, [0.15, 0.15]);
+      assert.deepEqual(settled, [0.1, 0]);
+      assert.equal(funding.size, 0);
+    } finally { Object.assign(billing, { resizeHold, meterCloseFacts, meterClose }); }
+  });
+
+  await t.test("SIGTERM drains a dispatched provider call and leaves new work pending", async () => {
+    const b = await create([item("running", params("shutdown drain"))]);
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+      import { startWorker } from "./src/queue.ts";
+      import { loadSettings } from "./src/settings.ts";
+      import { setGatewayAccountRouteForTests } from "./src/gateway-door.ts";
+      import { setGatewayDepsForTests } from "./src/model-gateway.ts";
+      setGatewayAccountRouteForTests((_tenant, want) => want ? { kind: "supply", provider: want.provider } : { kind: "operator" });
+      setGatewayDepsForTests({ price: () => ({ version: 1, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 }),
+        balance: async () => 100, key: () => "test-key", host: () => process.env.BATCH_TEST_PROVIDER, plainHttp: () => true });
+      if (!await loadSettings()) throw new Error("worker settings unavailable");
+      startWorker();
+      setInterval(() => {}, 1000);
+    `], { cwd: path.resolve(import.meta.dirname, ".."), env: { ...process.env, BATCH_TEST_PROVIDER: `127.0.0.1:${(provider.address() as { port: number }).port}`,
+      FOLDRUN_RUN_ISOLATION: "container", FOLDRUN_REDIS_URL: "", FOLDRUN_SHUTDOWN_GRACE_MS: "8000" }, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", d => { output += d; });
+    child.stderr.on("data", d => { output += d; });
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    try {
+      await until(async () => seen.includes("shutdown drain") || child.exitCode !== null, Boolean, 30000)
+        .catch(e => assert.fail(`${e.message}\n${output}`));
+      assert.ok(seen.includes("shutdown drain"), output);
+      child.kill("SIGTERM");
+      await until(async () => output.includes("worker.stopping"), Boolean);
+      const queued = await create([item("next")]);
+      await delay(500); // Past shutdown's first 250 ms check, with only the batch call in flight.
+      drainReply.resolve();
+      assert.equal(await exited, 0, output);
+      assert.equal((await get(b.id)).request_counts.succeeded, 1);
+      assert.equal((await get(queued.id)).request_counts.processing, 1);
+      await request("POST", "/" + queued.id + "/cancel");
+    } finally {
+      drainReply.resolve();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+    }
+  });
+
   await t.test("expiry, retention and a revoked submitting key", async () => {
     const echo = await create([item("unicode", params("echo\0"))]);
     await tick();
     await ended(echo.id);
     assert.equal((await results(echo.id)).unicode.message.content[0].text, "echo\0");
     const lateCancel = await create([item("late")]);
-    await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${lateCancel.id}`);
+    await orm.execute(sql`UPDATE message_batches SET expires_at = now() - interval '1 minute' WHERE id = ${lateCancel.id}`);
     await request("POST", "/" + lateCancel.id + "/cancel");
     assert.equal((await results(lateCancel.id)).late.type, "expired");
     const b = await create([item("old")]);
-    await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${b.id}`);
+    await orm.execute(sql`UPDATE message_batches SET expires_at = now() - interval '1 minute' WHERE id = ${b.id}`);
     await tick();
     assert.equal((await results(b.id)).old.type, "expired");
-    await orm.execute(sql`UPDATE message_batches SET created_at = now() - interval '29 days' WHERE id = ${b.id}`);
+    await orm.execute(sql`UPDATE message_batches SET created_at = now() - interval '29 days 1 minute' WHERE id = ${b.id}`);
     await tick();
     assert.equal((await request("GET", "/" + b.id + "/results")).status, 404);
     assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
