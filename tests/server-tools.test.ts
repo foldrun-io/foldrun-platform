@@ -685,9 +685,15 @@ test("code_execution through the door reuses the team's container and runs each 
   const calls: Parameters<typeof import("../src/code-run.ts").runExecTool>[0][] = [];
   door.setServerToolRunnersForTests((tenant, key) => runnersMod.platformRunners(tenant, key, async (o) => {
     calls.push(o);
+    const cut = "command" in o.call && o.call.command === "simulate cut";
+    if (cut) await boxes.endContainer(o.containerId);
+    if ("command" in o.call && o.call.command === "simulate lost call") {
+      await boxes.endContainer(o.containerId);
+      throw new Error("lost call");
+    }
     return { via: "test", result: {
       stdout: "ok", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false,
-      stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: o.size, cost_usd: 1, idle_seconds: 4,
+      stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: o.size, cost_usd: 1, idle_seconds: 4, cut,
       ...("op" in o.call ? { file: { is_file_update: false } } : {}),
     } };
   }));
@@ -742,9 +748,23 @@ test("code_execution through the door reuses the team's container and runs each 
   assert.equal(refused.container, undefined);
   assert.equal(calls.length, 3);
 
+  const cut = { ...bash, id: "cut", input: { command: "simulate cut" } };
+  rounds.push(reply([cut], "tool_use"), reply([edit], "tool_use"));
+  const recovered = await (await post(id)).json();
+  assert.equal(recovered.content[1].content.error_code, "unavailable");
+  assert.equal(recovered.content[3].content.type, "text_editor_code_execution_create_result");
+  assert.equal(calls[3]?.containerId, id);
+  assert.notEqual(recovered.container.id, id);
+  assert.equal(calls[4]?.containerId, recovered.container.id);
+
+  const lost = { ...bash, id: "lost", input: { command: "simulate lost call" } };
+  rounds.push(reply([edit], "tool_use"), reply([lost], "tool_use"));
+  const ended = await (await post(recovered.container.id)).json();
+  assert.equal(ended.content[3].content.error_code, "unavailable");
+  assert.equal(ended.container, undefined);
+
   const stranger = await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: codeSize("small") });
   assert.ok("id" in stranger);
-  await boxes.endContainer(id);
   const before = seen.length;
   for (const [badId, reason] of [[boxes.newContainerId(), "not found"], [stranger.id, "not found"], [id, "has expired"]]) {
     const res = await post(badId);

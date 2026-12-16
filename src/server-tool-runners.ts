@@ -715,11 +715,12 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
       }
       const box = await getCodeContainer(tenant, id);
       if (!box || box.state === "ended") return { error: "invalid_tool_input" };
-      const container = { id, expires_at: new Date(box.expiresAt).toISOString() };
-      // An engine failure still returns the allocated container for the next call or resend.
       const answer = await runExec({ tenant, keyId, payer, call, containerId: id, size: box.size, signal: ctx.signal })
         .catch(() => ({ error: "unavailable" as const }));
-      return { ...answer, container };
+      const current = await getCodeContainer(tenant, id);
+      return current?.state === "live"
+        ? { ...answer, container: { id, expires_at: new Date(current.expiresAt).toISOString() } }
+        : answer;
     },
   };
 }
