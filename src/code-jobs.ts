@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, containerHoldsJobMem, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -992,6 +992,8 @@ export async function settleContainerJobs(settle: CodeJobDeps["settle"], budgetM
 
 /** Whether a container still counts this finished call: running in it (not freed yet), or its idle after it. */
 async function containerHoldsJob(jobId: string): Promise<boolean> {
+  // In-process: both read at one moment (a release between two awaits moves the job from busy to tail).
+  if (!databaseEnabled()) return containerHoldsJobMem(jobId);
   return (await isTailPending(jobId)) || (await busyContainerOf(jobId));
 }
 
@@ -1137,6 +1139,10 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let madePod: string | null = null;
   /** A broken container pod's stop, as the cluster told it before the pod was deleted. */
   let podStoppedAt: number | null = null;
+  /** The command was seen to start (its pod alive at the send): no stop is asked then. */
+  let started = false;
+  /** The last check before the send could not be read: refused as unavailable (not a deadline). */
+  let checkUnread = false;
   const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
@@ -1147,7 +1153,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       pod = null;
       // A container's pod found broken may have died long before this call reached it: its stop, asked before it goes,
       // bounds the last call's idle (bounded wait; unknown leaves the send as the bound).
-      if (job.containerId && containerEnd === "broken" && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
+      // Only for a call never seen to start: one that started proves the pod alive at its send.
+      if (job.containerId && containerEnd === "broken" && !started && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
       // The pod goes at once, whatever the database is doing. Not deleted: logged, and the pod sweep deletes it (its
       // job is no longer live) on its next pass.
       const deleting = deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
@@ -1254,7 +1261,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // A container call is the persistent sandbox's: a cancel (or the deadline) that came while it was being marked
     // sent is read again now, not left to the watcher's next poll, so a cancelled command never runs in it.
     // Unreadable: taken as cancelled (fails closed: nothing goes out unchecked; the call is freed, its send taken back).
-    if (job.containerId && !abort.signal.aborted && !(await mayStillSend(job.id).catch(() => false))) abort.abort();
+    if (job.containerId && !abort.signal.aborted && !(await mayStillSend(job.id).catch(() => ((checkUnread = true), false)))) abort.abort();
     // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet. Its
     // send time is taken back, so the container's last call's idle (still named on the container, its charge not
     // settled) runs on past it, from where it began.
@@ -1263,7 +1270,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // write itself, so a failure here never leaves it standing.
       if (job.containerId) await unmarkSent(job.id).catch((err) => opsError("code_job.unmark_failed", err, { tenant: job.tenant }));
       const c = await cancelled(job.id).catch(() => false);
-      return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran", true));
+      return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : checkUnread ? "unavailable: the sandbox could not confirm the call before sending it; nothing ran" : "timeout: the sandbox started past its start deadline; nothing ran", true));
     }
     sent = true;
     let got: CallLines;
@@ -1281,6 +1288,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     }
     const read = readCodeStream(got, job);
     if ("result" in read) {
+      started = true;
       // A stream cut mid-way (the pod died, the command stopped its program, a cancel) leaves a pod no one can vouch
       // for: the container ends. A whole answer, any exit code or a timeout included, leaves it good.
       containerEnd = read.cut ? "broken" : "good";

@@ -990,3 +990,16 @@ test("a pod's stop lookup: only the cluster's own NotFound means gone; any other
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("in-process: a settle racing a release never settles the call before its idle is known", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_rc", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // As between the outcome's write and the release: busy with a finished call.
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_rc", tailJob: null });
+  await Promise.all([boxes.containerCallEnded(c.id, "cj_rc"), cj.settleContainerJobs(f.deps.settle)]);
+  assert.equal((await boxes.readContainer(c.id))?.tailJob, "cj_rc");
+  assert.deepEqual(f.settled, []);
+});

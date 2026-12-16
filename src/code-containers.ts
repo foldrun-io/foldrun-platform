@@ -482,6 +482,11 @@ export async function isTailPending(jobId: string): Promise<boolean> {
   return r.rows.length > 0;
 }
 
+/** In-process only, synchronous: whether any container names this job, as running in it or as its last call. */
+export function containerHoldsJobMem(jobId: string): boolean {
+  return [...mem.values()].some((c) => c.busyJob === jobId || c.tailJob === jobId);
+}
+
 /** Whether a container still names this job as the one running in it. */
 export async function busyContainerOf(jobId: string): Promise<boolean> {
   if (!databaseEnabled()) return [...mem.values()].some((c) => c.busyJob === jobId);
