@@ -422,7 +422,10 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
           CASE WHEN ${L}::jsonb ? c.pod_name THEN to_timestamp((${L}::jsonb ->> c.pod_name)::float8 / 1000) END AS stop_at,
           -- The idle being charged began at the lost call's end only when that call becomes the last (done_job); else
           -- where the named idle began (a call lost before it sent never moves it).
-          coalesce(bj.finished_at, c.last_end_at, c.created_at) AS base
+          coalesce(bj.finished_at, c.last_end_at, c.created_at) AS base,
+          -- A lost call that never sent but learned where the idle ended (its pod's stop, kept with its outcome when the
+          -- container's own end could not be written): that bound, before any guess.
+          CASE WHEN ${lostSql} THEN (SELECT k.idle_end_at FROM code_jobs k WHERE k.id = c.busy_job AND k.sent_at IS NULL) END AS kept_end
         FROM code_containers c
         -- A lost worker's call that is done (its outcome written, the container never freed): its idle since is charged.
         -- Not a cut one (its pod was deleted when its stream broke, so no idle came after it), nor a cancelled one (its
@@ -441,7 +444,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
           OR ((c.busy_job IS NULL OR ${lostSql}) AND ${deadSql}))
         ORDER BY c.id LIMIT 500 FOR UPDATE OF c SKIP LOCKED)
       UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
-        ended_at = CASE WHEN due.dead THEN least(now(), greatest(due.base, coalesce(due.stop_at, due.base))) ELSE now() END,
+        ended_at = CASE WHEN due.kept_end IS NOT NULL THEN least(now(), greatest(due.base, due.kept_end))
+          WHEN due.dead THEN least(now(), greatest(due.base, coalesce(due.stop_at, due.base))) ELSE now() END,
         tail_job = coalesce(due.done_job, c.tail_job), last_end_at = coalesce(due.done_at, c.last_end_at)
       FROM due WHERE c.id = due.id RETURNING due.pod_name`).catch((err) => (opsError("code_container.sweep_failed", err), { rows: [] }));
     for (const row of r.rows as { pod_name: string | null }[]) pods.push(row.pod_name);

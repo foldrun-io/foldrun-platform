@@ -585,4 +585,19 @@ if (!url) {
     await boxes.closeSentTails({}, Date.now());
     assert.ok([49, 50, 51].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
+
+  test("on Postgres: a lost call that never sent but kept its pod's stop ends its container there, not at the sweep", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "ku");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = 'pod-ku', pod_at = now() - interval '600 seconds' WHERE id = ${c.id}`);
+    // Its token could not be opened (never sent), the cluster said the pod stopped 30 s after the last call, and every
+    // try to end the container failed before its worker was lost.
+    await orm().execute(sql`UPDATE code_jobs SET state = 'failed', sent_at = NULL, result = NULL, charged_secs = 0,
+      idle_end_at = now() - interval '270 seconds', finished_at = now() - interval '200 seconds' WHERE id = ${next}`);
+    // The cluster still lists the pod as running: only the kept boundary says otherwise.
+    await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-ku", { phase: "Running", stoppedAt: null }]]));
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    await boxes.closeEndedTails();
+    assert.ok([29, 30, 31].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+  });
 }
