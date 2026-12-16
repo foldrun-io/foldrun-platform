@@ -538,7 +538,7 @@ async function growPool(k: AccountPodKind, seg: string, want: number, log: (line
   // top-ups': each new pod's first interval is held from them before it is
   // made, and with no room for it none is (the step goes on without the
   // service, as when the cluster gives none).
-  const snapshot = billing().priceSnapshot?.() ?? null;
+  const snapshot = billing().priceSnapshot?.(tenant ?? undefined) ?? null;
   const funded = !!tenant && billing().claudeOnlyAt?.(snapshot) === true;
   // Holds for pods that were never made go (Codex review); one the cluster
   // made after all (an apply that failed part way) keeps its hold. Only

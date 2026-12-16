@@ -151,6 +151,7 @@ import { entitlementOf, runPlanGone } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
+import { cloudPayerMark } from "./wallet-only.ts";
 
 interface Lease {
   token: string;
@@ -3032,9 +3033,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
     }
   }
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
-  const meterAs: CallWho = lease.job
-    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
+  const meterAs: CallWho = leaseMeterAs(lease, customer, via);
   // A plan's allowance pays a tool call first, as at the API door (loginTools).
   const payer = via === "login" ? loginTools(meterAs) : meterAs;
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
@@ -3193,15 +3192,31 @@ export const textDoorUploadMs = () => {
 /** The longest one call is given — the tool's own wait (core TEXT_TIMEOUT_MS). */
 export const TEXT_DOOR_TIMEOUT_MS = 15 * 60_000;
 
+/** Who a lease's call is metered as: the run's step, or the host job.
+ *  Work in the cloud pays from the wallet's top-ups alone (owner, 16 Dec
+ *  2026: "every thing in cloud pays from cloud"; a plan's credit is the
+ *  /v1/messages door's): topUpsOnly, so no plan stands behind it. A lease
+ *  from before, on the plan's logins (via "login"), keeps its own path to
+ *  the end of its run (loginTools, the login door). `via` is the lease's
+ *  supply route, as the caller read it. */
+export function leaseMeterAs(lease: Lease, customer: string | null, via: "login" | "operator" | null): CallWho {
+  // On the operator's credential (the console's platform-key lever) the
+  // account pays as it always did until it moves to the waiver (S8 step 3).
+  // The lever is read itself (cloudPayerMark), not only the lease: a lease
+  // marks "operator" only where the model door is on.
+  const cloud = via === null ? cloudPayerMark(lease.tenant) : {};
+  return lease.job
+    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}), ...cloud }
+    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}), ...cloud };
+}
+
 /** Who pays a platform tool a step calls through its lease (extract, FOL-569): the run's step (or the host job), as
  *  its model calls are metered; a step on the plan's Claude logins pays its tools as a login key does (loginTools:
  *  the plan's credit, then the wallet by the account's pay-as-you-go switch). */
 export function leaseToolPayer(lease: Lease): CallWho {
   const customer = lease.grant.customer ?? null;
-  const meterAs: CallWho = lease.job
-    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
   const via = Object.values(lease.grant.secrets ?? {}).find((x) => x?.supply)?.supply?.via ?? null;
+  const meterAs: CallWho = leaseMeterAs(lease, customer, via);
   return via === "login" ? loginTools(meterAs) : meterAs;
 }
 
@@ -3837,7 +3852,7 @@ async function forwardExchange(
   let gatewayBody: Buffer | null = null;
   // Admitted (and its estimate held) only just before it is sent, after
   // every other check here, so no refusal in between leaves a held call.
-  let supplyCall: { provider: SupplyProviderName; pathname: string; refuse: (status: number, message: string, transient?: boolean) => Promise<void> } | null = null;
+  let supplyCall: { provider: SupplyProviderName; pathname: string; refuse: (status: number, message: string, transient?: boolean) => Promise<void>; via: "login" | "operator" | null } | null = null;
   const supplyUsed = [...used].filter((n) => lease.grant.secrets[n]?.supply);
   // FOL-695: a run held to its hosts reaches another host only with the
   // model call itself, checked below as every supply call is.
@@ -3913,7 +3928,7 @@ async function forwardExchange(
       }
     }
     if (lease.grant.runAllow && gatewayBody && mediaUrlIn(gatewayBody)) return refuse(403, RUN_HOSTS_MEDIA);
-    supplyCall = { provider: providerName, pathname, refuse };
+    supplyCall = { provider: providerName, pathname, refuse, via };
     // The body is sent as bytes now: its length is fetch's to set.
     for (const k of Object.keys(headers)) if (k.toLowerCase() === "content-length") delete headers[k];
   }
@@ -4076,9 +4091,9 @@ async function forwardExchange(
     for (const name of Object.keys(headers)) delete headers[name];
     Object.assign(headers, upstreamHeaders);
     const admitted = await admitCall(
-      lease.job
-        ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null }
-        : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(lease.grant.customer ? { customer: lease.grant.customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) },
+      // The run's or the job's, as at foldrun's door: the cloud on top-ups (owner, 16 Dec 2026; Codex). A job's customer
+      // was never on this path's payer; kept so.
+      lease.job ? leaseMeterAs(lease, null, supplyCall.via) : leaseMeterAs(lease, lease.grant.customer ?? null, supplyCall.via),
       supplyCall.provider,
       method,
       supplyCall.pathname,
@@ -4354,9 +4369,7 @@ async function forwardToDoor(
   // the next. A plan account is counted under acct:<tenant> whatever this is.
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   // Metered as the run's own call (its row carries the run), or the job's.
-  const meterAs: CallWho = lease.job
-    ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}) }
-    : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}) };
+  const meterAs: CallWho = leaseMeterAs(lease, customer, via);
   // The same load limits as a gateway key, for the account's runs together
   // (Codex review): the pool reads usage before a call and records it after,
   // so many calls at once could all pass one allowance check. A 429 here is

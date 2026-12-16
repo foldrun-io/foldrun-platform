@@ -29,6 +29,7 @@
 // sale, nothing is opened, and the flow's page says so. Open time is put on
 // the ledger in slices (billing().socketSession), the runs as any run.
 
+import { cloudPayerMark } from "./wallet-only.ts";
 import { flowStartHooks } from "../../foldrun-core/src/start-hooks.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import crypto from "node:crypto";
@@ -306,7 +307,8 @@ export interface SocketDeps {
   /** The payer rule a slice beginning now is under (FOL-784): true, plan
    *  credit pays Claude only, the slice is the top-ups'; undefined: an
    *  install with no such rule. */
-  claudeOnly(): boolean | undefined;
+  /** The payer rule for this team now: the switch, or the cloud's (S8). */
+  claudeOnly(tenant: string): boolean | undefined;
   /** One slice of open time on the ledger. */
   meter(tenant: string, s: { workspace: string; flow: string; protocol: "websocket" | "sse"; id: string; from: string; secs: number; perHour?: number; claudeOnly?: boolean }): Promise<void>;
   /** The flow's own lease: false, or held — true (for leaseMs from the ask)
@@ -357,14 +359,14 @@ const realDeps: SocketDeps = {
       // past the top-ups; refused, the connection closes.
       // By the rule the work it holds for is under: a slice begun while the
       // switch was on still owes the top-ups after it goes off (Codex review).
-      const rule = ask?.claudeOnly ?? billing().planClaudeOnly?.() === true;
+      const rule = ask?.claudeOnly ?? (billing().planClaudeOnly?.() === true || cloudPayerMark(tenant).topUpsOnly === true);
       if (rule) {
         if (ask) {
           const { holdInterval } = await import("./reservations.ts");
           const no = await holdInterval(tenant, ask.workspace, ask.key, ask.usd);
           return no ? no.message : null;
         }
-        await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true });
+        await billing().assertFunds(tenant, { heldUsd: 0, inFlight: 0, expectedUsd: 0, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true });
         return null;
       }
       // Off: the older call, unchanged (no balance read; Codex review); a
@@ -377,7 +379,9 @@ const realDeps: SocketDeps = {
     }
   },
   release: async (tenant, key) => (await import("./reservations.ts")).releaseInterval(tenant, key),
-  claudeOnly: () => (billing().claudeOnlyAt ? billing().planClaudeOnly?.() === true : undefined),
+  // The cloud pays from credits (owner, 16 Dec 2026; S8): a connection of a
+  // cloud payer is the top-ups' whatever the switch says (Codex).
+  claudeOnly: (tenant) => (billing().claudeOnlyAt ? billing().planClaudeOnly?.() === true || cloudPayerMark(tenant).topUpsOnly === true : undefined),
   meter: async (tenant, s) => {
     const entry = await billing().socketSession?.(tenant, s);
     if (entry) await billing().afterCharge(tenant, entry).catch(() => {});
@@ -1170,7 +1174,7 @@ class Held {
     if (this.stopped) return;
     this.connectedAt = Date.now();
     this.meteredFrom = this.connectedAt;
-    this.claudeOnly = deps.claudeOnly();
+    this.claudeOnly = deps.claudeOnly(this.tenant);
     // Opened (or reopened) under the rule with no top-up hold yet — the
     // switch went on since it was last asked: asked now, not at the next
     // reconcile (Codex r4).
@@ -1507,7 +1511,7 @@ class Held {
     this.slices.push({ id: this.connId, from: this.meteredFrom, until, perHour: this.perHour, ...(this.claudeOnly !== undefined ? { claudeOnly: this.claudeOnly } : {}) });
     this.meteredFrom = until;
     // The next slice is under the rule as it is now.
-    this.claudeOnly = deps.claudeOnly();
+    this.claudeOnly = deps.claudeOnly(this.tenant);
   }
 
   /** Each cut slice onto the ledger, oldest first, one write at a time; a
@@ -1622,7 +1626,7 @@ class Held {
     // A slice ahead while the slice open now is the top-ups' (it runs on
     // under the rule it began with until it is cut, whatever the switch
     // says now; Codex r3) or the next one will be.
-    const ahead = this.claudeOnly === true || deps.claudeOnly() === true;
+    const ahead = this.claudeOnly === true || deps.claudeOnly(this.tenant) === true;
     const usd = this.owedUsd(Date.now(), true) + (ahead ? (deps.meterSliceMs / 3_600_000) * price : 0);
     const key = this.holdKey;
     this.funding = (async () => {

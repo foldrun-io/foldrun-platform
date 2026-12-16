@@ -2396,7 +2396,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
+  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -2712,7 +2712,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // (debate or review) is a Claude call like any other: the plan's share pays it first, as the account's own Claude
   // calls are paid, and past the plan the top-ups (by the pay-as-you-go switch, as any Claude call past its plan).
   // With the switch off it keeps the rule it had: metered on a login, the wallet paying it in full.
-  const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true;
+  // Never for the cloud's own calls (owner, 16 Dec 2026: the cloud pays from the wallet; Codex).
+  const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true && meterAs.topUpsOnly !== true;
   const sp = SUPPLY_PROVIDERS[provider];
   if (opts.fromLease) {
     if (provider !== opts.fromLease.provider) return fail(res, 403, `this step's calls are on ${opts.fromLease.provider} — ${provider} is not granted to it`, { "x-should-retry": "false" });
@@ -2765,7 +2766,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       poolOnly = true;
       routedLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
-    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider)) {
+    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider) && !(opts.secondModel && meterAs.topUpsOnly === true)) {
       // Not on the plan (those calls are counted against limits a login call
       // is not), but with no foldrun API key the pool still carries them:
       // metered on a login, the wallet pays the list price, the key's and
@@ -2777,6 +2778,22 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       meteredOnLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
     }
+  }
+  // A cloud call on Claude with no Anthropic key here (dev and prod hold
+  // none: owner, 2 Dec 2026, everything through the pool): the login pool
+  // carries it, metered every call and paid from the wallet's top-ups alone
+  // (owner, 16 Dec 2026: "every thing in cloud pays from cloud"). Not the
+  // plan's share and not asked for a plan: the payer is the cloud's
+  // (topUpsOnly), admitted as a wallet-only call below.
+  let cloudOnPool = false;
+  // A cloud run's second opinion on Claude goes the same way (Codex).
+  if ((opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !supplyKeyOf(provider) && loginPoolFn()) {
+    who = { ...who, grant: { ...who.grant, credential: "login" } };
+    meterPaid = { ...meterAs, planCover: false };
+    poolOnly = true;
+    meteredOnLogin = true;
+    cloudOnPool = true;
+    if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
   // 2026): metered on the plan, then the wallet, with no dollar limit of
@@ -2834,7 +2851,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // business (owner, 23 Nov 2026), and Anthropic refuses a login call
   // without it — the account's cloud step, Claude Code itself, sends it.
   const onLoginCredential = who.grant.credential === "login" || operator?.kind === "login";
-  const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin) ? withClaudeCodeIdentity(namedBody) : namedBody;
+  const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin || cloudOnPool) ? withClaudeCodeIdentity(namedBody) : namedBody;
   // Every cache point leaves the door five minutes long, on every key and every call (owner, 6 Dec 2026: "we have
   // unified door every where … it should be 5 mins every where"). An hour asked for by the caller (Claude Code and
   // Claude Desktop ask for it) is made five minutes; a point with no ttl is five minutes already. Replaces the hour
@@ -2908,7 +2925,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // metered or billed (the subscription is flat-rate) and no limits; the
     // token is read fresh each call, as the runner reads it, so a refresh
     // reaches the next call with no restart.
-    const standing = await loginStandingOf(who.tenant);
+    // A cloud call on the pool is the wallet's: no plan is asked (above).
+    const standing = cloudOnPool ? "yes" : await loginStandingOf(who.tenant);
     if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5", [UNSENT]: "1" }, "billing_unreadable");
     if (standing === "no") {
       // Held (FOL-713 B3): said as that, a 409 to try later, not "no plan".

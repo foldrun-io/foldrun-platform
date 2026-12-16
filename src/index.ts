@@ -319,7 +319,8 @@ export function installPlatform(): void {
     // offers nothing, and every call is refused at the gateway anyway.
     modelSupply: (tenant, want) => {
       if (edition() !== "hosted") return { kind: "none" };
-      const answer = modelSupplyFor(tenant, want);
+      // A run: never on the team's subscription (owner, 16 Dec 2026).
+      const answer = modelSupplyFor(tenant, want, "run");
       return answer.kind === "foldrun" && modelDoorOn() ? { ...answer, door: true } : answer;
     },
     // Own model keys (BYOK) as a platform admin set them (models.byok, off

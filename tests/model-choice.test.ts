@@ -16,6 +16,8 @@ delete process.env.FOLDRUN_DATABASE_URL;
 // These tests are of the choice between an own key and foldrun's models, so
 // own keys are allowed here (models.byok); the tests at the end turn it off.
 process.env.FOLDRUN_BYOK = "1";
+// foldrun's model door, as dev and prod run it (a subscriber's run without it keeps its login route).
+process.env.FOLDRUN_MODEL_DOOR = "1";
 
 const mc = await import("../src/model-choice.ts");
 const { setSupplyLeversForTest } = await import("../src/settings.ts");
@@ -49,7 +51,7 @@ const ON = { FOLDRUN_MODEL_SUPPLY: "1" };
 
 test("no choice, or the own key: the runner is told none", () => {
   mc.resetModelChoicesForTests();
-  assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "none" });
+  assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "none" });
 });
 
 test(
@@ -74,24 +76,24 @@ test(
     await platformKeys(["anthropic", "openai"]);
     setSupplyLeversForTest([]);
     await mc.setModelChoice("acme", { source: "foldrun", provider: "anthropic" }, "user:1");
-    assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "anthropic", tiers: {} });
+    assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} });
 
     setSupplyLeversForTest(["acme"]);
-    const denied = mc.modelSupplyFor("acme");
+    const denied = mc.modelSupplyFor("acme", undefined, "run");
     assert.equal(denied.kind, "refused");
     setSupplyLeversForTest([]);
 
     await env({ FOLDRUN_MODEL_SUPPLY: "0" }, () => {
-      const off = mc.modelSupplyFor("acme");
+      const off = mc.modelSupplyFor("acme", undefined, "run");
       assert.ok(off.kind === "refused" && /switched off/.test(off.reason));
     })();
 
     // OpenAI without its tiers set is not offered: the tier words would mean nothing there.
     await mc.setModelChoice("acme", { source: "foldrun", provider: "openai" }, "user:1");
-    const noTiers = mc.modelSupplyFor("acme");
+    const noTiers = mc.modelSupplyFor("acme", undefined, "run");
     assert.ok(noTiers.kind === "refused" && /not set up/.test(noTiers.reason));
     await env({ FOLDRUN_MODEL_SUPPLY_OPENAI_TIERS: "fast=gpt-mini,default=gpt-x" }, () => {
-      assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "openai", tiers: { fast: "gpt-mini", default: "gpt-x" } });
+      assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "foldrun", provider: "openai", tiers: { fast: "gpt-mini", default: "gpt-x" } });
       assert.deepEqual(mc.availableProviders().sort(), ["anthropic", "openai"], "gemini, deepseek and moonshot hold no key here");
     })();
     // A Claude family's own id in the map (FOL-753): fable named apart from max's Opus.
@@ -102,11 +104,11 @@ test(
     // The platform's key removed in the console: refused, not run on something else.
     await mc.setModelChoice("acme", { source: "foldrun", provider: "anthropic" }, "user:1");
     await keys.setModelKey("anthropic", null, "operator:test");
-    const gone = mc.modelSupplyFor("acme");
+    const gone = mc.modelSupplyFor("acme", undefined, "run");
     assert.ok(gone.kind === "refused" && /not available/.test(gone.reason));
     await keys.setModelKey("anthropic", "sk-anthropic-platform-0123456789", "operator:test");
     await env({ FOLDRUN_MODEL_SUPPLY_PROVIDERS: "openai" }, () => {
-      const unlisted = mc.modelSupplyFor("acme");
+      const unlisted = mc.modelSupplyFor("acme", undefined, "run");
       assert.ok(unlisted.kind === "refused" && /not offered/.test(unlisted.reason));
     })();
   }),
@@ -126,47 +128,47 @@ test(
     // Not read yet; no plan; a plan with no bought credit; nothing billed
     // here at all: it runs as before, and is not refused.
     await mc.setSupplyFundsForTests(async () => ({ usd: 5, plan: "pro" }));
-    assert.deepEqual(mc.modelSupplyFor("lab"), none);
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     for (const f of [{ usd: 5, plan: null }, { usd: 0, plan: "pro" }, { usd: null, plan: null }]) {
       await mc.setSupplyFundsForTests(async () => f, "lab");
-      assert.deepEqual(mc.modelSupplyFor("lab"), none);
+      assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     }
 
     // A live plan, credit bought, no key of its own, never chose: the default.
     await mc.setSupplyFundsForTests(async () => ({ usd: 5, plan: "pro" }), "lab");
     assert.equal(mc.defaultSupplyProvider("lab"), "deepseek");
-    assert.deepEqual(mc.modelSupplyFor("lab"), { kind: "foldrun", provider: "deepseek", tiers });
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), { kind: "foldrun", provider: "deepseek", tiers });
 
     // Its own stored key wins: bring-your-own is not taken over.
     setSecret("lab", ACCOUNT_MODEL_SECRETS.key, "sk-own-key-0123456789");
-    assert.deepEqual(mc.modelSupplyFor("lab"), none);
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     deleteSecret("lab", ACCOUNT_MODEL_SECRETS.key);
     assert.equal(mc.defaultSupplyProvider("lab"), "deepseek");
 
     // Refused to this account, or the provider's key gone: as before, not refused.
     setSupplyLeversForTest(["lab"]);
-    assert.deepEqual(mc.modelSupplyFor("lab"), none);
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     setSupplyLeversForTest([]);
     await keys.setModelKey("deepseek", null, "operator:test");
-    assert.deepEqual(mc.modelSupplyFor("lab"), none);
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     await keys.setModelKey("deepseek", "sk-deepseek-platform-0123456789", "operator:test");
 
     // A choice on record is a choice: "own" stays own, another provider stays.
     const own = await mc.setModelChoice("lab", { source: "own" }, "user:1");
-    assert.deepEqual(mc.modelSupplyFor("lab"), none);
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none);
     await mc.setModelChoice("lab", { source: "foldrun", provider: "anthropic" }, "user:1", own.version);
-    assert.deepEqual(mc.modelSupplyFor("lab"), { kind: "foldrun", provider: "anthropic", tiers: {} });
+    assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} });
 
     // The setting empty, or naming nothing we know: nothing changes.
     mc.resetModelChoicesForTests();
-    await env({ FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN: undefined }, () => assert.deepEqual(mc.modelSupplyFor("lab"), none))();
-    await env({ FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN: "mistral" }, () => assert.deepEqual(mc.modelSupplyFor("lab"), none))();
+    await env({ FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN: undefined }, () => assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none))();
+    await env({ FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN: "mistral" }, () => assert.deepEqual(mc.modelSupplyFor("lab", undefined, "run"), none))();
     await mc.setSupplyFundsForTests(null);
   }),
 );
 
 test(
-  "an account holding a Claude Code plan runs on its Claude subscription (16 Nov 2026) — unless it brought a key, chose foldrun's models, or is the operator's",
+  "an account holding a Claude Code plan calls on its Claude subscription at the /v1/messages door — unless it brought a key, chose foldrun's models, or is the operator's; its runs never do (owner, 16 Dec 2026)",
   env({ FOLDRUN_EDITION: "hosted", FOLDRUN_PLATFORM_KEY_ACCOUNTS: "ops" }, async () => {
     const { setSecret, deleteSecret } = await import("../../foldrun-core/src/secrets.ts");
     const { ACCOUNT_MODEL_SECRETS } = await import("../../foldrun-core/src/model-credential.ts");
@@ -179,17 +181,22 @@ test(
       const { billing, freeBilling } = await import("../src/billing.ts");
       if (billing() === freeBilling) {
         assert.equal(mc.onSubscription("planned"), false);
-        assert.deepEqual(mc.modelSupplyFor("planned"), { kind: "none" });
+        assert.deepEqual(mc.modelSupplyFor("planned", undefined, "run"), { kind: "none" });
         return;
       }
-      assert.deepEqual(mc.modelSupplyFor("planned"), { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" });
+      assert.deepEqual(mc.modelSupplyFor("planned", undefined, "messages"), { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" });
+      // A run never rides the subscription (owner, 16 Dec 2026): foldrun's models on the wallet.
+      const run = mc.modelSupplyFor("planned", undefined, "run");
+      assert.ok(!(run.kind === "foldrun" && run.via === "login"), "a run is never on the plan's logins");
+      const runClaude = mc.modelSupplyFor("planned", { provider: "anthropic" }, "run");
+      assert.ok(!(runClaude.kind === "foldrun" && runClaude.via === "login"), "nor a run's step naming Claude");
       assert.equal(mc.onSubscription("planned"), true);
       // Without a plan: as before.
-      assert.deepEqual(mc.modelSupplyFor("someone"), { kind: "none" });
+      assert.deepEqual(mc.modelSupplyFor("someone", undefined, "run"), { kind: "none" });
       // Its own key stands.
       setSecret("keyed", ACCOUNT_MODEL_SECRETS.key, "sk-ant-api03-own-key-0000000000");
       assert.equal(mc.onSubscription("keyed"), false);
-      assert.deepEqual(mc.modelSupplyFor("keyed"), { kind: "none" });
+      assert.deepEqual(mc.modelSupplyFor("keyed", undefined, "run"), { kind: "none" });
       deleteSecret("keyed", ACCOUNT_MODEL_SECRETS.key);
       // A written choice of foldrun's models stands; a written "own" with no key does not keep it off Claude.
       await platformKeys(["openai"]);
@@ -215,18 +222,18 @@ test(
     await platformKeys(["anthropic"]);
     setSupplyLeversForTest([]);
     assert.equal(mc.ownModelKeysOn(), false, "off unless a platform admin turns it on");
-    assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "no choice: the first provider offered");
+    assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "no choice: the first provider offered");
     await mc.setModelChoice("acme", { source: "own" }, "user:1");
-    assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "a written own is no choice while own keys are off");
+    assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "a written own is no choice while own keys are off");
     await env({ FOLDRUN_MODEL_SUPPLY_OPENAI_TIERS: "default=gpt-x" }, async () => {
       await platformKeys(["anthropic", "openai"]);
       await mc.setModelChoice("acme", { source: "foldrun", provider: "openai" }, "user:1");
-      assert.deepEqual(mc.modelSupplyFor("acme"), { kind: "foldrun", provider: "openai", tiers: { default: "gpt-x" } }, "a provider it chose stands");
+      assert.deepEqual(mc.modelSupplyFor("acme", undefined, "run"), { kind: "foldrun", provider: "openai", tiers: { default: "gpt-x" } }, "a provider it chose stands");
     })();
     // Nothing to run on: refused with why, never "none" (which would reach for a stored key).
     await mc.setModelChoice("acme", { source: "own" }, "user:1");
     await platformKeys([]);
-    const none = mc.modelSupplyFor("acme");
+    const none = mc.modelSupplyFor("acme", undefined, "run");
     assert.ok(none.kind === "refused" && /no model provider is available/.test(none.reason), JSON.stringify(none));
   }),
 );
@@ -238,16 +245,16 @@ test(
     await platformKeys(["anthropic", "deepseek"]);
     setSupplyLeversForTest([]);
     // On its own key: never moved, whatever the step names.
-    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek" }), { kind: "none" });
+    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek" }, "run"), { kind: "none" });
     await mc.setModelChoice("acme", { source: "foldrun", provider: "anthropic" }, "user:1");
-    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek", model: "deepseek-chat" }), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
-    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "anthropic" }), { kind: "foldrun", provider: "anthropic", tiers: {} }, "the account's own provider: as it is");
+    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek", model: "deepseek-chat" }, "run"), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
+    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "anthropic" }, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "the account's own provider: as it is");
     // A provider with no key here: refused with why, not run elsewhere.
-    const gone = mc.modelSupplyFor("acme", { provider: "moonshot" });
+    const gone = mc.modelSupplyFor("acme", { provider: "moonshot" }, "run");
     assert.ok(gone.kind === "refused" && /not available|not offered|not set up/.test(gone.reason), JSON.stringify(gone));
     // The account refused foldrun's models: refused for the named one too.
     setSupplyLeversForTest(["acme"]);
-    assert.equal(mc.modelSupplyFor("acme", { provider: "deepseek" }).kind, "refused");
+    assert.equal(mc.modelSupplyFor("acme", { provider: "deepseek" }, "run").kind, "refused");
     setSupplyLeversForTest([]);
     // On the Claude subscription: a deepseek step goes on DeepSeek's key,
     // a Claude one stays on the login.
@@ -258,10 +265,10 @@ test(
       await env({ FOLDRUN_EDITION: "hosted" }, () => {
         // Only the hosted build (billing overlaid) has subscriptions.
         if (edition() !== "hosted") return;
-        const base = mc.modelSupplyFor("subbed");
+        const base = mc.modelSupplyFor("subbed", undefined, "messages");
         assert.equal(base.kind === "foldrun" ? base.via : base.kind, "login");
-        assert.deepEqual(mc.modelSupplyFor("subbed", { provider: "deepseek", model: "deepseek-chat" }), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
-        assert.deepEqual(mc.modelSupplyFor("subbed", { provider: "anthropic" }), { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" });
+        assert.deepEqual(mc.modelSupplyFor("subbed", { provider: "deepseek", model: "deepseek-chat" }, "messages"), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
+        assert.deepEqual(mc.modelSupplyFor("subbed", { provider: "anthropic" }, "messages"), { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" });
       })();
     } finally {
       mc.setSubscribedForTests(null);
@@ -283,10 +290,10 @@ test(
     await platformKeys(["deepseek"]);
     setSupplyLeversForTest([]);
     await mc.setModelChoice("acme", { source: "foldrun", provider: "openai" }, "user:1");
-    assert.equal(mc.modelSupplyFor("acme").kind, "refused", "OpenAI holds no key here");
-    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek", model: "deepseek-chat" }), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
+    assert.equal(mc.modelSupplyFor("acme", undefined, "run").kind, "refused", "OpenAI holds no key here");
+    assert.deepEqual(mc.modelSupplyFor("acme", { provider: "deepseek", model: "deepseek-chat" }, "run"), { kind: "foldrun", provider: "deepseek", tiers: { default: "deepseek-chat" } });
     setSupplyLeversForTest(["acme"]);
-    assert.equal(mc.modelSupplyFor("acme", { provider: "deepseek" }).kind, "refused", "a refused account stays refused");
+    assert.equal(mc.modelSupplyFor("acme", { provider: "deepseek" }, "run").kind, "refused", "a refused account stays refused");
     setSupplyLeversForTest([]);
   }),
 );
@@ -320,7 +327,7 @@ test(
     // Refused there: the same reason the runner fails a step with.
     setSupplyLeversForTest(["route-sup"]);
     const denied = mc.accountRoute("route-sup", { provider: "anthropic" });
-    const step = mc.modelSupplyFor("route-sup", { provider: "anthropic" });
+    const step = mc.modelSupplyFor("route-sup", { provider: "anthropic" }, "run");
     assert.ok(denied.kind === "refused" && step.kind === "refused" && denied.reason === step.reason);
     setSupplyLeversForTest([]);
     // On the Claude subscription: the login pool.
@@ -349,6 +356,32 @@ test(
       assert.doesNotMatch(r.reason, /model key|Settings → Models/);
     } finally {
       setPlatformKeyAccountsForTest([]);
+    }
+  }),
+);
+
+test(
+  "a subscriber's run with no key and no choice goes on foldrun's models (the wallet's), own keys on or off — never on the plan's logins, never nothing (owner, 16 Dec 2026; Codex review)",
+  env({ ...ON, FOLDRUN_EDITION: "hosted", FOLDRUN_PLATFORM_KEY_ACCOUNTS: undefined }, async () => {
+    const { billing, freeBilling } = await import("../src/billing.ts");
+    if (billing() === freeBilling) return; // subscriptions are the hosted build's
+    mc.resetModelChoicesForTests();
+    await mc.loadModelChoices();
+    await platformKeys(["anthropic"]);
+    setSupplyLeversForTest([]);
+    mc.setSubscribedForTests(["subbed"]);
+    try {
+      assert.equal(mc.ownModelKeysOn(), true);
+      assert.deepEqual(mc.modelSupplyFor("subbed", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "own keys on");
+      assert.deepEqual(mc.modelSupplyFor("subbed", { provider: "anthropic" }, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "a step naming Claude");
+      await env({ FOLDRUN_BYOK: undefined }, async () => {
+        assert.deepEqual(mc.modelSupplyFor("subbed", undefined, "run"), { kind: "foldrun", provider: "anthropic", tiers: {} }, "own keys off");
+      })();
+      // The /v1/messages door still rides the plan.
+      assert.equal(mc.accountRoute("subbed", { provider: "anthropic" }).kind, "login");
+    } finally {
+      mc.setSubscribedForTests(null);
+      mc.resetModelChoicesForTests();
     }
   }),
 );

@@ -23,6 +23,7 @@
 // that — a 503 to try again — never as "no subscription" and never as room.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import { cloudPayerMark } from "./wallet-only.ts";
 import { billing, type Entitlement } from "./billing.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 
@@ -146,11 +147,17 @@ export async function dispatchRefusal(tenant: string, runId?: string, /** The ru
   // By the rule the run was admitted under (FOL-784): one admitted before the
   // switch went on keeps the older checks, one admitted after it keeps this
   // one should the switch go off again. No snapshot: the rule now.
-  const claudeOnly = pricing !== undefined ? (b.claudeOnlyAt?.(pricing) ?? b.planClaudeOnly?.() === true) : b.planClaudeOnly?.() === true;
+  // The cloud's rule (owner, 16 Dec 2026): every step's go is the top-ups'
+  // (cloudPayerMark), before its sandbox starts (Codex).
+  // A run's snapshot carries the cloud's rule too (priceSnapshot(tenant)):
+  // judged by what it was admitted under, as settlement is (Codex).
+  const claudeOnly = pricing != null ? (b.claudeOnlyAt?.(pricing) ?? b.planClaudeOnly?.() === true) : b.planClaudeOnly?.() === true || cloudPayerMark(tenant).topUpsOnly === true;
   if (claudeOnly && b.walletOnlyRoom) {
     let waived: boolean;
     try {
-      waived = (await b.waive(tenant, pricing))?.compute === true;
+      // An operator's waiver, never a plan's room read as one (Codex).
+      const w = await b.waive(tenant, pricing);
+      waived = w?.compute === true && (w as { plan?: boolean }).plan !== true;
     } catch {
       return "retry";
     }

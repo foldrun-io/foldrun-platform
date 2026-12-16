@@ -429,7 +429,8 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   const ns = namespace();
   const name = `foldrun-warm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   // The rates in force when the pod is made are the ones it is billed at.
-  const pricing = billing().priceSnapshot?.() ?? null;
+  // The team's payer rule stamped too: a cloud payer's build is the credits' (S8; Codex).
+  const pricing = billing().priceSnapshot?.(tenant) ?? null;
   const startedAt = new Date();
   let net: { netBytes: number; netInBytes?: number; netOutBytes?: number } = { netBytes: 0 };
   let ran = false;
