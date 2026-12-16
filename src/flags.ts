@@ -50,6 +50,7 @@ import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { featureFlags } from "./schema.ts";
+import { edition } from "./ledger.ts";
 
 export interface FlagDef {
   /** kebab-case; what flagOn() and the API name it by. */
@@ -103,8 +104,9 @@ export const FLAGS = [
     owner: "platform",
     default: false,
     // Only the hosted platform runs code workers (cluster + gVisor, boot.ts); a self-hosted install would offer a tool
-    // whose every call times out (Codex review, 16 Dec 2026). Every hosted pod sets FOLDRUN_EDITION=hosted.
-    defaultWhen: () => process.env.FOLDRUN_EDITION === "hosted",
+    // whose every call times out (Codex review, 16 Dec 2026). edition(): a build without hosted billing is self-hosted
+    // whatever FOLDRUN_EDITION says; every hosted pod sets FOLDRUN_EDITION=hosted.
+    defaultWhen: () => edition() === "hosted",
   },
 ] as const satisfies readonly FlagDef[];
 
@@ -200,11 +202,16 @@ export async function flagRows(): Promise<FlagRow[]> {
 
 // ------------------------------------------------------------- evaluating
 
+/** The default in force on this install: `defaultWhen` where the flag has one, else `default`. */
+export function flagDefault(def: FlagDef): boolean {
+  return def.defaultWhen ? def.defaultWhen() : def.default;
+}
+
 function evaluate(def: FlagDef, tenant: string, rows: FlagRow[]): EffectiveFlag {
   const mine = rows.find((r) => r.flag === def.name && r.tenant === tenant && tenant !== "");
   const global = rows.find((r) => r.flag === def.name && r.tenant === "");
   const rollout = global?.rollout ?? def.rollout ?? null;
-  const dflt = def.defaultWhen ? def.defaultWhen() : def.default;
+  const dflt = flagDefault(def);
   const base = { name: def.name, description: def.description, owner: def.owner, default: dflt, beta: def.beta === true, rollout };
   if (mine && mine.enabled !== null) return { ...base, on: mine.enabled, source: "account" };
   if (global && global.enabled !== null) return { ...base, on: global.enabled, source: "global" };

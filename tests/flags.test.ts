@@ -157,9 +157,15 @@ test("code-run: on for every account of the hosted platform, off on a self-hoste
   fresh();
   const was = process.env.FOLDRUN_EDITION;
   try {
-    delete process.env.FOLDRUN_EDITION;
+    process.env.FOLDRUN_EDITION = "self-hosted";
     assert.equal(await f.flagOn("acme", "code-run"), false, "self-hosted: no gVisor sandboxes, so not offered");
     process.env.FOLDRUN_EDITION = "hosted";
+    const { billing, freeBilling } = await import("../src/billing.ts");
+    if (billing() === freeBilling) {
+      // The public build: FOLDRUN_EDITION=hosted does not make it hosted (ledger.ts edition()), so no code workers.
+      assert.equal(await f.flagOn("acme", "code-run"), false, "a public build stays off whatever the environment says");
+      return;
+    }
     assert.equal(await f.flagOn("acme", "code-run"), true, "hosted: on with nothing set");
     const row = (await f.effectiveFlags("acme")).find((x) => x.name === "code-run")!;
     assert.deepEqual([row.on, row.source, row.beta, row.default], [true, "default", false, true]);
