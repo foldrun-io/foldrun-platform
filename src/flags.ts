@@ -96,10 +96,9 @@ export const FLAGS = [
   },
   {
     name: "code-run",
-    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. Off until the account is in the beta or the operator turns it on (owner, 1 Dec 2026: D10).",
+    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every account; the operator may turn it off for everyone or for one account (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off).",
     owner: "platform",
-    default: false,
-    beta: true,
+    default: true,
   },
 ] as const satisfies readonly FlagDef[];
 
