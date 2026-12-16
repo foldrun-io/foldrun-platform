@@ -98,7 +98,15 @@ test("a batch worker and a supply-key-only gateway can resume each other's signe
 
   delete process.env.FOLDRUN_SECRET_KEY;
   process.env.FOLDRUN_INSTALL_KEY_ABSENT = "1";
+  const minimal = st.seal("minimal gateway");
+  const legacyMac = crypto.createHmac("sha256", crypto.createHash("sha256").update("foldrun-server-tools:dev").digest())
+    .update("minimal gateway").digest("base64url").slice(0, 32);
+  assert.deepEqual(JSON.parse(Buffer.from(minimal, "base64").toString()), { v: 1, t: "minimal gateway", m: legacyMac });
+  assert.match(lower(minimal), /minimal gateway/);
+  assert.throws(() => lower(batch), /was changed/);
+
   process.env.FOLDRUN_SUPPLY_SEAL_KEY = supplySealKeyFrom(secret).toString("hex");
+  assert.throws(() => lower(minimal), /was changed/);
   assert.match(lower(batch), /from the worker/);
   const direct = st.seal("from the gateway");
   const changed = { ...JSON.parse(Buffer.from(direct, "base64").toString()), t: "changed text" };

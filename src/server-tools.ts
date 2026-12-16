@@ -27,6 +27,7 @@
 
 import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { ToolCallExtras } from "../../foldrun-core/src/translator.ts";
 import { hkdfExpand, supplySealKey } from "./egress-keys.ts";
 import { checkBrowseInput, type BrowseErrorCode, type BrowseInput, type BrowseResult } from "./browse-jobs.ts";
 import { checkCodeInput, CODE_LIMITS, type CodeErrorCode, type CodeInput, type CodeResult } from "./code-jobs.ts";
@@ -217,7 +218,7 @@ export interface ToolRunners {
 
 /** One model call: the request body (a lowered, non-streaming Messages
  *  request) in, the provider's answer out. */
-export type ModelCall = (body: Json) => Promise<{ status: number; headers: Record<string, string>; body: Buffer }>;
+export type ModelCall = (body: Json, extras?: ToolCallExtras) => Promise<{ status: number; headers: Record<string, string>; body: Buffer }>;
 
 export class ServerToolRefusal extends Error {}
 
@@ -511,9 +512,14 @@ export const RESULT_TYPES: ReadonlySet<string> = new Set(Object.values(RESULT_TY
 const isResultBlock = (b: Block) => RESULT_TYPES.has(b.type);
 
 /** Workers derive the supply key and split gateways can receive it directly. */
+const hasSharedSnippetKey = () => process.env.FOLDRUN_INSTALL_KEY_ABSENT !== "1" || !!process.env.FOLDRUN_SECRET_KEY || !!process.env.FOLDRUN_SUPPLY_SEAL_KEY?.trim();
 const snippetKey = () => hkdfExpand(supplySealKey(), "foldrun web search snippets v2", 32);
+const legacySnippetKey = () => crypto.createHash("sha256").update(`foldrun-server-tools:${process.env.FOLDRUN_SECRET_KEY ?? "dev"}`).digest();
 const mac = (t: string, key: Buffer) => crypto.createHmac("sha256", key).update(t).digest("base64url").slice(0, 32);
-export const seal = (text: string) => Buffer.from(JSON.stringify({ v: 2, t: text, m: mac(text, snippetKey()) }), "utf8").toString("base64");
+export function seal(text: string): string {
+  const shared = hasSharedSnippetKey();
+  return Buffer.from(JSON.stringify({ v: shared ? 2 : 1, t: text, m: mac(text, shared ? snippetKey() : legacySnippetKey()) }), "utf8").toString("base64");
+}
 /** The snippet back; null when it is not foldrun's (another service's result:
  *  its text cannot be read here); throws when foldrun's and changed. */
 function unseal(s: unknown): string | null {
@@ -525,9 +531,9 @@ function unseal(s: unknown): string | null {
     return null;
   }
   if ((o?.v !== 1 && o?.v !== 2) || typeof o.t !== "string") return null;
-  // Existing v1 results can still be verified where their original install secret is available.
-  const secret = process.env.FOLDRUN_SECRET_KEY;
-  const key = o.v === 2 ? snippetKey() : secret && crypto.createHash("sha256").update(`foldrun-server-tools:${secret}`).digest();
+  // Only a minimal gateway without a shared key accepts the keyless legacy derivation.
+  const shared = hasSharedSnippetKey();
+  const key = o.v === 2 ? shared && snippetKey() : (process.env.FOLDRUN_SECRET_KEY || !shared) && legacySnippetKey();
   if (!key || o.m !== mac(o.t, key)) throw new ServerToolRefusal("a web_search_result's encrypted_content was changed: send the results back as they were given");
   return o.t;
 }
@@ -1405,6 +1411,7 @@ function givenTools(body: Json, configs: ServerToolConfig[], lowered: Json): { d
 /** A batch can wait for a busy model after a tool has changed the outside world. */
 export interface ToolContinuation {
   round: number;
+  extras?: [string, Json][];
   turns: Message[];
   content: Block[];
   usage: Usage;
@@ -1442,7 +1449,9 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   const st = startState(body, opts.signal);
   st.deferred = given.deferred;
   const saved = opts.batch?.continuation;
+  const extras = opts.batch ? new ToolCallExtras() : undefined;
   if (saved) {
+    for (const [id, value] of saved.extras ?? []) extras!.keep(id, value);
     st.used = saved.used;
     st.ran = saved.ran;
     st.allowedUrls = new Set(saved.urls);
@@ -1464,7 +1473,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     if (opts.isGone?.()) break;
     const tools = given.now(st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
-    const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo });
+    const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
     headers = reply.headers;
     // A refusal is the caller's answer as the provider gave it. Tool calls
     // already run are in `ran` (metered all the same).
@@ -1472,6 +1481,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       if (opts.batch && round > 0) opts.batch.continuation = {
         round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: st.ran,
         urls: [...st.allowedUrls], vias: [...st.vias], found: [...st.found],
+        ...(extras?.size ? { extras: extras.entries() } : {}),
       };
       return done(reply.status, reply.body);
     }

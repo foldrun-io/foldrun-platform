@@ -2084,6 +2084,8 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
  *  came through the egress proxy — the run and its step. */
 export interface ModelCallOptions {
   batch?: { attempt: string; continuation: ToolContinuation | null };
+  /** Provider metadata shared across the rounds of one batch tool loop. */
+  toolCallExtras?: ToolCallExtras;
   method: string;
   pathname: string;
   /** The query as it came ("" or "?…"): only the route's allowed parameters
@@ -2548,6 +2550,11 @@ function noServerTools(req: http.IncomingMessage): boolean {
   return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
 }
 
+let forcedToolCreditCheck = toolCreditRefusal;
+export function setForcedToolCreditCheckForTests(check: typeof toolCreditRefusal | null): void {
+  forcedToolCreditCheck = check ?? toolCreditRefusal;
+}
+
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[]): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
@@ -2555,7 +2562,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // Claude can answer on subscription credit unless a paid tool is forced
   // (owner, 16 Dec 2026). Optional calls check credits when the model asks.
   const choice = json.tool_choice as { type?: string; name?: string } | undefined;
-  if (!none && (choice?.type === "tool" || choice?.type === "any")) {
+  if (!none && !opts.batch?.continuation && (choice?.type === "tool" || choice?.type === "any")) {
     // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
     const paid = configs.filter((c) => c.kind === "docs"
       ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
@@ -2564,7 +2571,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const forced = choice.type === "tool" ? paid.find((c) => c.name === choice.name)
       : Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
     if (forced) {
-      const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
+      const refused = await forcedToolCreditCheck(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
       if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
     }
   }
@@ -2580,13 +2587,13 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for (const r of rounds) r.destroy();
   });
   const isGone = () => gone || opts.isGone();
-  const round = async (b: Record<string, unknown>) => {
+  const round = async (b: Record<string, unknown>, toolCallExtras?: ToolCallExtras) => {
     const cap = new CaptureResponse();
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
     rounds.add(cap);
     cap.on("close", () => rounds.delete(cap));
-    const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
+    const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, toolCallExtras, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (opts.batch && cap.writableEnded) return err;
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
@@ -2696,8 +2703,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     return log(done.ran, done.vias, true);
   }
 
-  const call = async (b: Record<string, unknown>) => {
-    const r = await round(b);
+  const call = async (b: Record<string, unknown>, extras?: ToolCallExtras) => {
+    const r = await round(b, extras);
     // On the caller's answer as soon as a round says it, so a reply kept alive (committed before the loop ends) still
     // carries it (D13, Codex).
     const media = r.headers["foldrun-media-to-text"];
@@ -3135,7 +3142,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (jsonObjectOf(routedBody)?.safeguards !== undefined) {
         return fail(res, 400, `foldrun's models: the request field safeguards is not offered on ${provider} (it asks the provider to run a safety classifier) — pick a Claude model, or turn auto mode off`, {}, "unpriced_field", "safeguards");
       }
-      xlate = await translateRequest(who.tenant, provider, routedBody);
+      xlate = await translateRequest(who.tenant, provider, routedBody, opts.toolCallExtras);
       outBody = xlate.body;
     }
     const admitted = await admitCall(
@@ -4023,11 +4030,10 @@ export function collectResponse(text: string): { response: Record<string, unknow
 }
 
 /** Claude Code's Anthropic request in the provider's format. */
-async function translateRequest(tenant: string, provider: SupplyProviderName, body: Buffer): Promise<Translated> {
+async function translateRequest(tenant: string, provider: SupplyProviderName, body: Buffer, extras = new ToolCallExtras()): Promise<Translated> {
   const json = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
   const preset = providerPreset(SUPPLY_PROVIDERS[provider].preset);
   const stream = json.stream === true;
-  const extras = new ToolCallExtras();
   // Bedrock: Converse, always asked as a stream (one shape for the meter);
   // a caller that did not ask for one is answered whole (collect).
   if (SUPPLY_PROVIDERS[provider].format === "converse") {
@@ -4038,7 +4044,7 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
     // The tool calls this request carries back: their kept extras.
     const ids: string[] = [];
     for (const m of Array.isArray(json.messages) ? (json.messages as Record<string, unknown>[]) : []) {
-      for (const b of Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : []) if (b.type === "tool_use" && typeof b.id === "string") ids.push(b.id);
+      for (const b of Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : []) if (b.type === "tool_use" && typeof b.id === "string" && !extras.get(b.id)) ids.push(b.id);
     }
     if (ids.length) {
       try {

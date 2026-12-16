@@ -24,9 +24,18 @@ test("custom IDs belong to the envelope and Messages validation belongs to each 
   assert.throws(() => batches.validateBatch({ requests: [item("same"), item("same")] }), /duplicate/);
   const bad = [{ stream: true }, { speed: "fast" }, { max_tokens: 0 }, { fallbacks: [] }, { tools: [{ type: "wait_20261101" }] },
     { messages: [{ content: [{ type: "tool_result", status: "running" }] }] }];
-  const rows = batches.validateBatch({ requests: [item("good_-"), ...bad.map((p, i) => item(String(i), p))] });
+  const rows = batches.validateBatch({ requests: [item("good_-"), ...bad.map((p, i) => item(String(i), { ...params(), ...p }))] });
   assert.equal(rows[0].result, null);
   for (const r of rows.slice(1)) assert.equal(r.result?.error.type, "error");
+});
+
+test("batch items require a positive integer max_tokens", () => {
+  for (const max_tokens of [undefined, null, 0, -1, 1.5, "12", true]) {
+    const [row] = batches.validateBatch({ requests: [item("bad", { ...params(), max_tokens })] });
+    assert.equal(row.result?.error.error.type, "invalid_request_error");
+    assert.match(row.result.error.error.message, /max_tokens/);
+  }
+  assert.equal(batches.validateBatch({ requests: [item("one", { ...params(), max_tokens: 1 })] })[0].result, null);
 });
 
 test("Messages batches through the HTTP door and competing Postgres workers", { skip: !url && "set FOLDRUN_TEST_DATABASE_URL" }, async t => {
@@ -64,12 +73,31 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   billing.toolPrice = () => 0.01;
   t.after(() => { billing.toolPrice = previousPrice; });
   let balance = 100, busy = 0, busyFollowup = 0, searches = 0;
+  let geminiKey: string | null = "test-key";
+  const signatures: (string | undefined)[] = [];
   const seen: string[] = [];
   const drainReply = Promise.withResolvers<void>();
   const provider = http.createServer(async (req, res) => {
     let raw = "";
     for await (const c of req) raw += c;
     const p = JSON.parse(raw);
+    if (req.url === "/v1beta/openai/chat/completions") {
+      res.setHeader("content-type", "application/json");
+      const replay = p.messages.find(m => m.role === "assistant");
+      if (replay) {
+        signatures.push(replay.tool_calls[0].extra_content?.google?.thought_signature);
+        if (signatures.length === 1) {
+          res.writeHead(429, { "retry-after": "60" });
+          return res.end(JSON.stringify({ error: { message: "busy" } }));
+        }
+      }
+      const tool = p.tools && !replay;
+      const message = tool ? { role: "assistant", tool_calls: [{ id: "gemini_search", type: "function",
+        function: { name: "web_search", arguments: JSON.stringify({ query: "news" }) },
+        extra_content: { google: { thought_signature: "signed search" } } }] } : { role: "assistant", content: "done" };
+      return res.end(JSON.stringify({ model: p.model, choices: [{ message, finish_reason: tool ? "tool_calls" : "stop" }],
+        usage: { prompt_tokens: 100, completion_tokens: 10 } }));
+    }
     const content = p.messages[0].content;
     const prompt = Array.isArray(content) ? content[0].text : content;
     assert.equal(req.url, prompt === "beta query" ? "/v1/messages?beta=true" : "/v1/messages");
@@ -98,10 +126,13 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   const base = `http://127.0.0.1:${d.port}`;
   process.env.FOLDRUN_GATEWAY_URL = base;
   const root = base + "/v1/messages/batches";
-  door.setGatewayAccountRouteForTests((_t, want) => want ? { kind: "supply", provider: want.provider } : { kind: "operator" });
+  const configureDoor = (worker: typeof door) => {
+    worker.setGatewayAccountRouteForTests((_t, want) => want ? { kind: "supply", provider: want.provider } : { kind: "operator" });
+    worker.setServerToolRunnersForTests(() => ({ search: async () => { searches++; return { results: [], via: "test" }; }, fetchPage: async () => ({ error: "unavailable" }) }));
+  };
+  configureDoor(door);
   gw.setGatewayDepsForTests({ price: () => ({ version: 1, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 }),
-    balance: async () => balance, key: () => "test-key", host: () => `127.0.0.1:${(provider.address() as { port: number }).port}`, plainHttp: () => true });
-  door.setServerToolRunnersForTests(() => ({ search: async () => { searches++; return { results: [], via: "test" }; }, fetchPage: async () => ({ error: "unavailable" }) }) as never);
+    balance: async () => balance, key: p => p === "gemini" ? geminiKey : "test-key", host: () => `127.0.0.1:${(provider.address() as { port: number }).port}`, plainHttp: () => true });
   t.after(async () => {
     await orm.execute(sql`DELETE FROM platform_settings WHERE updated_by = 'batch-test'`);
     await d.close();
@@ -281,6 +312,26 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${id}`)).rows, [{ status: "estimated", cost: 0.1 }]);
   });
 
+  await t.test("a translated provider waits for a busy login and fails immediately for missing credentials", async t => {
+    geminiKey = null;
+    door.setGatewayProviderLoginsForTests(() => ({
+      has: p => p === "gemini", pick: async () => null, serves: async (_p, model) => model === "gemini-busy", record: async () => {},
+    }));
+    t.after(() => { geminiKey = "test-key"; door.setGatewayProviderLoginsForTests(null); });
+    const b = await create(["busy", "missing"].map(id => item(id, { ...params(), model: "gemini-" + id })));
+    await tick();
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND attempts = 1 AND
+      ((custom_id = 'busy' AND state = 'pending' AND retry_at >= started_at + interval '59 seconds') OR
+       (custom_id = 'missing' AND state = 'errored'))`), r => r.rowCount === 2);
+    geminiKey = "test-key";
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id} AND state = 'pending'`);
+    await tick();
+    await ended(b.id);
+    const lines = await results(b.id);
+    assert.equal(lines.busy.type, "succeeded");
+    assert.equal(lines.missing.error.error.code, "no_supply_key");
+  });
+
   await t.test("server tools run in the door and a later refusal releases every round's charge", async () => {
     await tick();
     const before = await spend();
@@ -335,6 +386,36 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(seen.filter(s => s === "retry second round").length, 3);
     await tick();
     assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
+  });
+
+  await t.test("Gemini resumes a forced search on a worker with an empty signature cache", async t => {
+    // With Redis off, each gateway module instance has only its own in-memory signatures.
+    const redis = process.env.FOLDRUN_REDIS_URL;
+    delete process.env.FOLDRUN_REDIS_URL;
+    t.after(() => { if (redis !== undefined) process.env.FOLDRUN_REDIS_URL = redis; });
+    const resumeDoor: typeof door = await import(new URL("../src/gateway-door.ts?resume", import.meta.url).href);
+    configureDoor(resumeDoor);
+    const creditChecks: string[] = [];
+    door.setForcedToolCreditCheckForTests(async (_who, tool) => {
+      creditChecks.push(tool);
+      return null;
+    });
+    resumeDoor.setForcedToolCreditCheckForTests(async () => ({ status: 402, message: "no tool credits left" }));
+    t.after(() => door.setForcedToolCreditCheckForTests(null));
+    const p = { ...params(), model: "gemini-search", tools: [{ type: "web_search_20250305", name: "web_search" }],
+      tool_choice: { type: "tool", name: "web_search" } };
+    const before = searches;
+    const b = await create([item("search", p)]);
+    await tick();
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
+      AND state = 'pending' AND continuation IS NOT NULL`), r => !!r.rowCount);
+    assert.deepEqual(signatures, ["signed search"]);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await batches.tickMessageBatches(60000, resumeDoor.runBatchMessage);
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    assert.deepEqual(creditChecks, ["web_search"]);
+    assert.deepEqual(signatures, ["signed search", "signed search"]);
+    assert.equal(searches - before, 1);
   });
 
   await t.test("a record-only pool charges each completed round before the next pick, even if the item fails", async () => {
@@ -620,6 +701,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await polling;
     assert.equal(calls, 0);
     assert.deepEqual((await orm.execute(sql`SELECT state, attempts FROM message_batch_requests WHERE batch_id = ${b.id}`)).rows, [{ state: "pending", attempts: 0 }]);
+    // The gateway timestamps the retry and Postgres decides when it is due.
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND retry_at <= now()`), r => !!r.rowCount);
     await tick();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
   });

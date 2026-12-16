@@ -105,7 +105,7 @@ function paramsProblem(p: unknown): string | null {
   if (!object(p)) return "params must be a Messages object";
   if (p.stream === true) return "stream: true is unavailable in batches";
   for (const field of ["speed", "fallbacks"]) if (field in p) return `${field} is unavailable in batches`;
-  if (p.max_tokens === 0) return "max_tokens must be positive";
+  if (typeof p.max_tokens !== "number" || !Number.isInteger(p.max_tokens) || p.max_tokens < 1) return "max_tokens must be a positive integer";
   if (Array.isArray(p.tools) && p.tools.some(t => t?.type === "wait_20261101")) return "async tools are unavailable in batches";
   if (Array.isArray(p.messages) && p.messages.some(m => Array.isArray(m?.content) &&
     m.content.some((b: unknown) => object(b) && b.type === "tool_result" && "status" in b))) return "async tool_result status is unavailable in batches";
@@ -348,7 +348,9 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   const succeeded = reply.status === 200 && reply.body.type === "message";
   const result: Result = succeeded ? { type: "succeeded", message: reply.body } : { type: "errored", error: reply.body };
   let retryAt: Date | undefined;
-  if ((reply.status === 429 || reply.status === 529 || (reply.status === 503 && (reply.body.error as Json)?.code === "supply_busy")) && w.attempts <= limit("retries")) {
+  const code = (reply.body.error as Json)?.code;
+  const busy = reply.status === 503 && (code === "supply_busy" || (code === "unavailable" && !!reply.retryAfter));
+  if ((reply.status === 429 || reply.status === 529 || busy) && w.attempts <= limit("retries")) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
     retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.attempts, 12), ms || 0)));
