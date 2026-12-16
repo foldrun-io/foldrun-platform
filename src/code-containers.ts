@@ -397,11 +397,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       // The named idle's start: the lost call's end only when it became the last (done), else where it began.
       const base = c.lastEndAt ?? c.createdAt;
       const stopAt = dead ? (listed ? stopOf(listed) : base) : null;
-      const pod = c.podName;
-      const ended = await endContainer(c.id).catch((err) => (opsError("code_container.end_failed", err), null));
-      const row = mem.get(c.id);
-      if (row && stopAt !== null && row.state === "ended") row.endedAt = Math.min(row.endedAt ?? Date.now(), Math.max(base, stopAt));
-      pods.push(ended ?? (row?.state === "ended" ? pod : null));
+      // The stop bound goes in with the end itself (no moment where the end is seen unbounded).
+      pods.push(await endContainer(c.id, stopAt).catch((err) => (opsError("code_container.end_failed", err), null)));
     }
   } else {
     // Ended containers are kept a day (a late request naming one is told it ended), then gone.
@@ -538,8 +535,9 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     // A pod the cluster says stopped before that send: the idle ended at its stop. One it no longer lists (named before
     // `missingBefore`): gone, when unknown — no idle charged past the last call's end.
     const listedStop = stops && c.podName ? stops[c.podName] : undefined;
+    // A next call that ran (its result kept) proves the pod alive at its send: no fallback then.
     const stop = listedStop !== undefined ? (listedStop >= 0 ? listedStop : Infinity)
-      : stops && c.podName && missingBefore !== null && c.podAt !== null && c.podAt < missingBefore ? c.lastEndAt : Infinity;
+      : stops && c.podName && missingBefore !== null && c.podAt !== null && c.podAt < missingBefore && !next.result ? c.lastEndAt : Infinity;
     await chargeTail(tail, (Math.min(next.sentAt, Math.max(c.lastEndAt, stop)) - c.lastEndAt) / 1000);
     return tail;
   }
@@ -556,7 +554,8 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
           coalesce(CASE
             WHEN ${S}::jsonb ? c.pod_name THEN CASE WHEN (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END
             -- Not listed, and named before the listing's minute: gone, when unknown (no idle past the last call's end).
-            WHEN ${S}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${missingBefore === null ? null : new Date(missingBefore)}::timestamptz THEN c.last_end_at
+            -- (Unless the next call ran, its result kept: the pod was alive at its send.)
+            WHEN ${S}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${missingBefore === null ? null : new Date(missingBefore)}::timestamptz AND b.result IS NULL THEN c.last_end_at
           END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
         FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))

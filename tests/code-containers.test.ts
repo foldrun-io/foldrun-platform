@@ -1003,3 +1003,13 @@ test("in-process: a settle racing a release never settles the call before its id
   assert.equal((await boxes.readContainer(c.id))?.tailJob, "cj_rc");
   assert.deepEqual(f.settled, []);
 });
+
+test("a lost call that ran (its result kept) proves its pod alive at its send: a pod missing later never zeroes the idle before it", async () => {
+  const { c } = await tailThenNext("cj_tr", "cj_nr");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_nr", lastEndAt: end, podName: "pod-r", podAt: Date.now() - 600_000 });
+  const t = (await cj.getCodeJob("cj_tr"))!;
+  cj.patchJobForTests("cj_nr", { state: "done", sentAt: end + 60_000, finishedAt: end + 70_000, result: t.result });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
+  assert.equal((await cj.getCodeJob("cj_tr"))?.result?.idle_seconds, 60);
+});

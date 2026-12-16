@@ -1076,9 +1076,14 @@ const cancelled = async (id: string) => (await getCodeJob(id))?.cancelRequested 
 async function mayStillSend(id: string): Promise<boolean> {
   if (!databaseEnabled()) {
     const j = mem.get(id);
-    return !!j && j.state === "sent" && !j.cancelRequested && j.startDeadline > Date.now() + 2000;
+    if (!j || j.state !== "sent" || j.cancelRequested || j.startDeadline <= Date.now() + 2000) return false;
+    j.sentAt = Date.now();
+    return true;
   }
-  const r = await ormRequired().execute(sql`SELECT 1 FROM code_jobs WHERE id = ${id} AND state = 'sent' AND NOT cancel_requested AND start_deadline > clock_timestamp() + interval '2 seconds'`);
+  // Its send time is set here, at the final decision (markSent's was its transaction's start, before any wait).
+  const r = await ormRequired().execute(sql`
+    UPDATE code_jobs SET sent_at = clock_timestamp()
+    WHERE id = ${id} AND state = 'sent' AND NOT cancel_requested AND start_deadline > clock_timestamp() + interval '2 seconds' RETURNING id`);
   return r.rows.length > 0;
 }
 
@@ -1160,7 +1165,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       const deleting = deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
       // Ended now, with that bound, before the outcome is written (retried, as the release is): a sweep that sees the
       // outcome finds the container already ended at the pod's stop, never closing the last idle at the send instead.
-      if (job.containerId && containerEnd === "broken") {
+      // Only for a call never seen to start (the one case a stop bounds); one that started keeps its outcome first.
+      if (job.containerId && containerEnd === "broken" && !started) {
         for (let i = 0; ; i++) {
           try {
             await endContainer(job.containerId, podStoppedAt);
