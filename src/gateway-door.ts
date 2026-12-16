@@ -49,8 +49,8 @@ import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
 import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
-import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
-import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, entitlementOf } from "./entitlement.ts";
+import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
+import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
 const TOP_UP_HINT = "top up under Billing → Balance (or `foldrun billing top-up <usd>`)";
 import { fetchPublic } from "./ssrf.ts";
@@ -78,7 +78,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -210,7 +210,7 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
 /** What it does not hand back: hop-by-hop, and what names the platform's own
  *  Anthropic organisation and rate state. */
 // x-foldrun-notice*: the operator's notice is the gateway's own (FOL-402); an upstream never sets or replaces it.
-const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|content-length|set-cookie|anthropic-organization-id|anthropic-workspace-id|anthropic-ratelimit-.*|retry-after-ms|x-foldrun-notice(-id)?)$/i;
+const DROP_BACK = /^(connection|keep-alive|transfer-encoding|content-encoding|content-length|set-cookie|anthropic-organization-id|anthropic-workspace-id|anthropic-ratelimit-.*|retry-after-ms|foldrun-paid-from|x-foldrun-notice(-id)?)$/i;
 
 const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "authentication_error", 402: "billing_error", 403: "permission_error", 404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large", 422: "invalid_request_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error", 503: "overloaded_error" };
 
@@ -260,7 +260,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
+  const body = () => JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -273,6 +273,19 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   // and, from the catalog (FOL-402), the message leads with what to do and
   // error.foldrun says it again for a program (error-catalog.ts).
   res.end(body());
+}
+
+// The billing sentence is ready to show. Do not prefix it with the
+// catalog's old plan advice (owner, 16 Dec 2026).
+async function paymentFail(res: http.ServerResponse, tenant: string, name: string | undefined,
+  refusal: { message: string; code?: string; creditError?: CreditError }, headers: Record<string, string> = {}, tool = false, claude = false): Promise<void> {
+  try {
+    const error = refusal.creditError ?? (needsCredits(refusal.code) ? await creditErrorFor(tenant, name, claude) : undefined);
+    if (error) return fail(res, 402, error.message, headers, error.type, undefined, error);
+  } catch {
+    return fail(res, 503, "Credits could not be read. Try again in a moment.", { ...headers, "retry-after": "3" }, "billing_unreadable");
+  }
+  return fail(res, 402, tool ? toolsMessage(refusal.message) : refusal.message, headers, tool ? toolRefusalCode(refusal.code) : refusal.code);
 }
 
 /** Every customer door's refusal (FOL-168; plan limits slice 1b), in one
@@ -944,7 +957,7 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
   const held = await holdToolCall(await toolPayerOf(who, customer), "web_browse", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
   if (!held.ok) {
     const status = held.status === 503 || held.status === 429 ? held.status : 402;
-    if (status === 402) return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode("code" in held ? held.code : undefined));
+    if (status === 402) return paymentFail(res, who.tenant, "web_browse", held, {}, true);
     // A limit's 429 says which limit and when it resets in its own words (a key's day, a lifetime budget): no short
     // retry is offered for it (Codex); only a meter that did not answer is a moment's wait.
     if (status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
@@ -970,7 +983,11 @@ async function browseCall(res: http.ServerResponse, who: Extract<Awaited<ReturnT
 }
 
 /** What a review's refusal is as an HTTP status on the laptop route. */
-const REVIEW_STATUS: Record<string, number> = { invalid_tool_input: 400, model_not_allowed: 400, input_too_long: 413, payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, unavailable: 503 };
+const UNSENT_STATUS: Record<string, number> = {
+  ...Object.fromEntries(Object.keys(SECOND_LIMITS).map((code) => [code, 402])),
+  payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400,
+};
+const REVIEW_STATUS: Record<string, number> = { ...UNSENT_STATUS, invalid_tool_input: 400, input_too_long: 413, unavailable: 503 };
 /** A review request may weigh this much: the diff and files are capped at REVIEW_INPUT_MAX characters inside it. */
 const REVIEW_BODY_MAX = 1024 * 1024;
 
@@ -1081,7 +1098,8 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
       await finishReview(who.tenant, bound, owner, reviewOf(got.result, made.sent)).catch((err) => opsError("gateway.review_finish_failed", err, { tenant: who.tenant }));
     }
     if (gone) return;
-    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : got.error === WALLET_ONLY_UNFUNDED ? ("message" in got && got.message) || "this reviewer is paid from wallet top-ups and there is not enough topped up — top up under Billing" : got.error, {}, got.error);
+    if ("error" in got && needsCredits(got.error)) return paymentFail(res, who.tenant, "review", { code: got.error, message: "message" in got && got.message || got.error });
+    if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) ? messageOf(got.error) : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "review", count: 1, provider: got.via, streaming: false });
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -1180,8 +1198,8 @@ export async function secondOpinionOfRun(
           ? (("message" in got && got.message) || `${c.model} is paid from wallet top-ups and there is not enough topped up — top up under Billing`)
           : got.error === "model_not_allowed"
           ? `${c.model} may not answer: a second opinion comes from another provider than this step's${c.testRun ? ", and a test run reaches read-safe hosts only" : ""}`
-          : got.error === "payment_required"
-            ? "the account's plan and wallet do not cover this call: upgrade or top up under Billing"
+          : got.error === "payment_required" || Object.hasOwn(SECOND_LIMITS, got.error)
+            ? messageOf(got.error)
             : got.error === "too_many_requests"
               ? "too many model calls at once: try again in a moment"
               : `${c.model} cannot be reached here now (no key or no price for it on this platform, or the call failed)`;
@@ -1331,7 +1349,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       // The meter's own status (FOL-784): a billing read that failed is a 503, a limit a 429, money a 402 with its code.
       if (held.status === 429) return fail(res, 429, toolsMessage(held.message), {}, "too_many_requests");
       if (held.status === 503) return fail(res, 503, `${toolsMessage(held.message)} — try again in a moment`, { "retry-after": "5" }, "unavailable");
-      return fail(res, 402, toolsMessage(held.message), {}, toolRefusalCode(held.code));
+      return paymentFail(res, who.tenant, "docs_read", held, {}, true);
     }
     let charge = false;
     try {
@@ -1495,6 +1513,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       payer: { who: await toolPayerOf(who, customer || undefined), provider: "anthropic" },
       hold: holdCodeCall,
     });
+    if ("refused" in started && started.status === 402) return paymentFail(res, who.tenant, "code_run", started);
     if ("refused" in started) return fail(res, started.status, started.message, started.retryAfter ? { "retry-after": String(started.retryAfter) } : {}, started.code);
     opsLog("info", "gateway.server_tools", { tenant: who.tenant, key: who.keyId, kind: "code", requestId: started.job.id, outcome: started.replayed ? "replayed" : "accepted", count: 1, provider: "foldrun-code", streaming: false });
     await answerCode(res, started.job.id, waitS, cancel.signal, started.replayed);
@@ -1607,16 +1626,13 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
   // Only the door's own refusals prove nothing was sent (callSecondModel: 402 and 429 come before the send, another
   // provider is refused before the call). "unavailable" without maybeCharged may be a reset after the request went
   // out (the meter closed at nothing, UNSENT), so it is a failed call kept under its key, never run again (Codex).
-  const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && (got.error === "payment_required" || got.error === WALLET_ONLY_UNFUNDED || got.error === "too_many_requests" || got.error === "model_not_allowed");
+  const unsent = "error" in got && !("maybeCharged" in got && got.maybeCharged) && Object.hasOwn(UNSENT_STATUS, got.error);
   if ("error" in got) return { state: "failed", error: { type: got.error, message: got.error === WALLET_ONLY_UNFUNDED && "message" in got && got.message ? sayInBrand(got.message, brand) : messageOf(got.error) }, usage: { input_tokens: 0, output_tokens: 0 }, ...(unsent ? { unsent: true as const } : {}) };
   const usage = { input_tokens: got.result.usage.input_tokens, output_tokens: got.result.usage.output_tokens };
   const text = cleanText(got.result.text.trim().slice(0, RESULT_TEXT_MAX));
   if (!text) return { state: "failed", error: { type: "unavailable", message: `${got.result.model} gave no answer` }, usage };
   return { state: "succeeded", result: { model: got.result.model, text }, usage };
 }
-
-/** A debate refused at the door before anything was sent, as an HTTP status. */
-const UNSENT_STATUS: Record<string, number> = { payment_required: 402, wallet_only_unfunded: 402, too_many_requests: 429, model_not_allowed: 400 };
 
 /**
  * POST /v1/search, /v1/fetch, /v1/debate (FOL-520): `{input, options}` in, the tool routes' one envelope out —
@@ -1697,12 +1713,13 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     if (tool === "debate") {
       // A detached call (wait=0) would otherwise answer 202 before the second model's admission.
       const refused = await toolCreditRefusal(payer, tool);
+      if (refused?.status === 402) return paymentFail(res, who.tenant, tool, refused);
       if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
     } else {
       const h = await directHold(payer, tool === "search" ? "web_search" : "web_fetch", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
       if (!h.ok) {
         const status = h.status === 503 || h.status === 429 ? h.status : 402;
-        if (status === 402) return fail(res, 402, toolsMessage(h.message), {}, toolRefusalCode((h as { code?: string }).code));
+        if (status === 402) return paymentFail(res, who.tenant, tool, h, {}, true);
         return fail(res, status, `${toolsMessage(h.message)} — try again in a moment`, { "retry-after": "5" }, status === 429 ? "too_many_requests" : "unavailable");
       }
       hold = h;
@@ -1777,6 +1794,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
         if (idem) freeKey = true;
         const status = UNSENT_STATUS[ended.error.type] ?? 503;
         directInFlight.delete(id);
+        if (status === 402) return paymentFail(res, who.tenant, tool, { code: ended.error.type, message: ended.error.message });
         return fail(res, status, ended.error.message, status === 429 || status === 503 ? { "retry-after": "5" } : {}, ended.error.type);
       }
       const env = envelope(ended);
@@ -2079,7 +2097,10 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     const h = await hold(p.who, tool, p.provider).catch(() => ({ ok: false as const, message: "the meter did not answer" }));
     // Refused for want of top-ups (FOL-784): said as that, with the meter's sentence (how to top up), never as
     // "unavailable"; nothing ran and nothing is charged. Any other refusal answers as before.
-    if (!h.ok) return (h as { code?: string }).code === WALLET_ONLY_UNFUNDED ? { error: WALLET_ONLY_UNFUNDED, message: toolsMessage(h.message) } : refused;
+    if (!h.ok) {
+      if (!("code" in h) || !needsCredits(h.code)) return refused;
+      return { error: WALLET_ONLY_UNFUNDED, message: toolsMessage(h.message), ...(h.creditError ? { creditError: h.creditError } : {}) };
+    }
     let ok = false;
     try {
       const r = await run();
@@ -2092,6 +2113,10 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
   };
   const browse = inner.browse;
   return {
+    creditError: async (name) => {
+      const p = payerOf();
+      return p && await creditErrorFor(p.who.tenant, name);
+    },
     search: (q, ctx) => priced("web_search", () => inner.search(q, ctx), { error: "unavailable" as const }),
     fetchPage: (url, opts) => priced("web_fetch", () => inner.fetchPage(url, opts), { error: "unavailable" as const }),
     // Charged only when the page came back (a cut-off or failed browse is free).
@@ -2465,7 +2490,7 @@ export async function callSecondModel(
     if (head.status === 402) {
       const e = (() => {
         try {
-          return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { code?: unknown; message?: unknown } }).error;
+          return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { type?: unknown; code?: unknown; message?: unknown } }).error;
         } catch {
           return undefined;
         }
@@ -2473,9 +2498,12 @@ export async function callSecondModel(
       // An amount-free sentence of its own, never the answer's message: that one has been through the catalog
       // already (Codex r1), and the meter's may carry the account's balance and holds, which a delegated key and a
       // run's model must not be shown (Codex r4).
-      if (e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletRefusalText(`${target.provider}/${target.model}`) };
+      if (e?.type === "credits_empty" || e?.type === "subscription_credit_used" || e?.code === WALLET_ONLY_UNFUNDED) return { error: WALLET_ONLY_UNFUNDED, message: walletRefusalText(`${target.provider}/${target.model}`) };
+      const code = typeof e?.code === "string" ? e.code : undefined;
+      if (needsCredits(code)) return refused("payment_required");
+      return refused(code && Object.hasOwn(SECOND_LIMITS, code) ? code as keyof typeof SECOND_LIMITS : "billing_error");
     }
-    if (head.status !== 200) return head.status === 402 ? refused("payment_required") : head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
+    if (head.status !== 200) return head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
     const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { content?: { type?: string; text?: unknown }[]; usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
     const text = (Array.isArray(msg.content) ? msg.content : []).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
@@ -2517,6 +2545,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const forced = none ? undefined : forcedPaidTool(json, configs);
   if (forced) {
     const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
+    if (refused?.status === 402) return paymentFail(res, who.tenant, forced.name, refused);
     if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
   }
   const rounds = new Set<CaptureResponse>();
@@ -2599,7 +2628,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const passBack = (h: Record<string, string>) => {
     const out: Record<string, string> = {};
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
-    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text"]) if (h[k]) out[k] = h[k]!;
+    for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from"]) if (h[k]) out[k] = h[k]!;
     return out;
   };
   const log = (ran: Ran, vias: string[], stream: boolean) => {
@@ -2652,6 +2681,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       if (header && !res.headersSent) res.setHeader("foldrun-media-to-text", header);
       mediaPending = false;
     });
+    if (r.headers["foldrun-paid-from"] && !res.headersSent) res.setHeader("foldrun-paid-from", "credits");
     const chunks: Buffer[] = [];
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
@@ -2959,6 +2989,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // allowance the pool reads (planCoverOf counts acct:<tenant> too), so the
   // payer is unchanged and nothing is covered twice.
   let onPlatform = false;
+  // The pool can refuse before the meter sees the body, including on
+  // retry. Only direct Claude messages can use subscription credit.
+  const poolPaymentFail = (refusal: { message: string; code?: string; creditError?: CreditError }) =>
+    paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, refusal, { [UNSENT]: "1" }, false,
+      pathname === "/v1/messages" && !meteredOnLogin && !opts.fromLease && !opts.secondModel);
   // A login key's call naming an end customer is the wallet's in full too,
   // never inside the plan's share: its customer's limits count every dollar
   // (Codex, 2 Dec 2026).
@@ -2994,7 +3029,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // the plan has ended, never to sign in again (Codex).
       if (opts.fromLease && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 402, "the plan this run started on has ended — run it again: the team now pays as it goes from its wallet", { [UNSENT]: "1" }, "plan_ended");
       if (routedLogin && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 503, "this team's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
-      if (e.kind === "none" && e.plansSold === false && (routedLogin || opts.fromLease)) return fail(res, 402, TOP_UP_REQUIRED_MESSAGE, { [UNSENT]: "1" }, TOP_UP_REQUIRED);
+      if (e.kind === "none" && (routedLogin || opts.fromLease)) return paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, { code: TOP_UP_REQUIRED, message: TOP_UP_REQUIRED_MESSAGE }, { [UNSENT]: "1" });
       if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, "login_key_unfunded");
       if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
       return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
@@ -3021,6 +3056,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if ("refuse" in picked && ((picked.refuse.supply && !poolOnly) || ((picked.refuse.wallet || (poolOnly && picked.refuse.supply)) && !supplyKeyOf(provider)))) {
         return fail(res, 503, busyMessage(picked.refuse, freeCall), { "retry-after": retryAfterOf(busyAt(picked.refuse.freeAt)), [UNSENT]: "1" }, "supply_busy");
       }
+      if ("refuse" in picked && picked.refuse.status === 402 && needsCredits(picked.refuse.code)) return poolPaymentFail(picked.refuse);
       if ("refuse" in picked && poolOnly && picked.refuse.supply) {
         opsLog("warn", "gateway.run_on_platform_key", { tenant: who.tenant, status: picked.refuse.status });
         onPlatform = true;
@@ -3028,6 +3064,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } else if ("refuse" in picked && !picked.refuse.wallet) return fail(res, picked.refuse.status, picked.refuse.message, { [UNSENT]: "1" }, picked.refuse.code ?? "login_share"); // nothing sent: a second model frees what it held (D12, Codex)
       else if ("refuse" in picked) {
         onWallet = { message: picked.refuse.message };
+        if (picked.refuse.creditUsed) meterPaid = { ...meterPaid, pooledCreditUsed: true };
         // A pot account with every login full (FOL-713 B3c): metered on the
         // key, its refusal the pot's own, said alone.
         if (picked.refuse.pot) potLogin = true;
@@ -3036,6 +3073,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         token = picked.token;
         pooled = { pool, login: picked.login, model };
         if (picked.extra) extraOnLogin = picked.extra;
+        if (picked.creditUsed) meterPaid = { ...meterPaid, pooledCreditUsed: true };
         if (picked.pot) potLogin = true;
       }
     } else if (poolOnly) return fail(res, 503, "the Claude subscription cannot be served on this installation", { "x-should-retry": "false" });
@@ -3074,6 +3112,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // count_tokens on a provider with no such route: an estimate, said so —
       // after the same account checks every call gets (Codex review).
       const refused = await accountStands(who.tenant, provider, meterHere);
+      if (refused?.status === 402 && needsCredits(refused.code)) return paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, refused);
       if (refused) return fail(res, refused.status, refused.message, {}, refused.code, refused.detail);
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-foldrun-estimate": "1" });
       return void res.end(JSON.stringify({ input_tokens: route.estimate }));
@@ -3098,13 +3137,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       outBody,
     );
     if ("refuse" in admitted) {
+      if (admitted.refuse.creditError) return paymentFail(res, who.tenant, undefined, admitted.refuse, { [UNSENT]: "1" });
       // The wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
       const message = limit && !potLogin && !notTheWallet(admitted.refuse.code) ? `${limit}; the wallet cannot pay: ${admitted.refuse.message}` : admitted.refuse.message;
       // Refused before any hold or send: said so, so a caller inside the
       // door (review, debate) keeps nothing claimed (Codex).
-      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code, admitted.refuse.detail);
+      return fail(res, admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message, { [UNSENT]: "1" }, admitted.refuse.code ?? (opts.secondModel && admitted.refuse.status === 429 ? "key_limit" : undefined), admitted.refuse.detail);
     }
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
@@ -3250,7 +3290,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Which payer the hold above was taken for: extra usage (the wallet), or
   // the run's own call on the plan (a covered move to the platform's key).
   let admittedCovered = false;
-  type Refused = { status: number; message: string; code?: string; detail?: string; headers?: Record<string, string> };
+  type Refused = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string; headers?: Record<string, string> };
   // `covered`: a run's call the logins could not serve, on the plan's
   // allowance as the run's own (not extra usage the wallet pays).
   const meterExtra = async (limit: string, covered = false): Promise<Refused | null> => {
@@ -3280,6 +3320,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       route.path,
       customerBody(),
     );
+    if ("refuse" in admitted && admitted.refuse.creditError) return admitted.refuse;
     if ("refuse" in admitted) return { status: admitted.refuse.status === 429 ? 402 : admitted.refuse.status, message: covered || potLogin || notTheWallet(admitted.refuse.code) ? admitted.refuse.message : `${limit}; the wallet cannot pay: ${admitted.refuse.message}`, ...(admitted.refuse.code ? { code: admitted.refuse.code } : {}), ...(admitted.refuse.detail ? { detail: admitted.refuse.detail } : {}) };
     admittedExtra = true;
     admittedCovered = covered;
@@ -3475,6 +3516,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           // covered, as on the first pick.
           const onKey = poolOnly && next.refuse.supply === true;
           // No foldrun API key to go on: the logins are busy, said with when.
+          meterPaid = { ...meterPaid, pooledCreditUsed: next.refuse.creditUsed };
           const isBusy = (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
           const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey && !route.fastMode) : next.refuse;
           if (isBusy || no) {
@@ -3484,13 +3526,16 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
             const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
             clearTimeout(idle);
             if (isBusy) return fail(res, 503, busyMessage(next.refuse, freeCall, free), { "retry-after": retryAfterOf(busyAt(next.refuse.freeAt)), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
+            if (no?.status === 402 && (no.creditError || needsCredits(no.code))) return poolPaymentFail(no);
             return fail(res, no!.status, no!.message, no!.headers ?? {}, no!.code ?? "login_share", no!.detail);
           }
         } else {
           // Past the share now: metered from this try on.
+          meterPaid = { ...meterPaid, pooledCreditUsed: next.creditUsed };
           const no = next.extra ? await meterExtra(next.extra) : null;
           if (no) {
             clearTimeout(idle);
+            if (no.creditError) return paymentFail(res, who.tenant, undefined, no, { [UNSENT]: "1" });
             return fail(res, no.status, no.message, no.headers ?? {}, no.code ?? "login_share", no.detail);
           }
           if (!next.extra && metered && !meteredOnLogin) {
@@ -3546,6 +3591,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   const out: Record<string, string> = {};
+  if (metered?.paidFromCredits && upstream.ok) out["foldrun-paid-from"] = "credits";
   upstream.headers.forEach((v, k) => {
     if (!DROP_BACK.test(k)) out[k] = v;
   });

@@ -26,6 +26,7 @@ import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
 import { readDocs, safeText } from "./docs-read.ts";
+import { needsCredits } from "./entitlement.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -509,7 +510,7 @@ function extractErrorCode(err: unknown): ExtractToolError {
  *  never "unavailable"; null for any other failure. */
 function walletRefusalOf(err: unknown): WalletRefusal | null {
   const code = err instanceof ExtractError || err instanceof MediaReadFailed ? err.code : null;
-  return code === "wallet_only_unfunded" ? { error: "wallet_only_unfunded", message: err instanceof Error ? err.message : undefined } : null;
+  return needsCredits(code ?? undefined) ? { error: "wallet_only_unfunded", message: err instanceof Error ? err.message : undefined } : null;
 }
 
 export interface ExtractDeps {

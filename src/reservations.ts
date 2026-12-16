@@ -37,7 +37,7 @@ import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
-import { requireSubscription } from "./entitlement.ts";
+import { creditFailure, requireSubscription } from "./entitlement.ts";
 import { accountBudget, workspaceBudget, budgetCalendar, workspaceWindowSpendUsd, accountWindowSpendUsd } from "./limits.ts";
 import { settingText } from "./settings.ts";
 
@@ -178,6 +178,10 @@ export async function reserveAdmission(
    *  rollback (topUpsOnlyHeldUsd). Absent: the rule now. */
   claudeOnly?: boolean,
 ): Promise<string | null> {
+  return reserve(tenant, workspace, flow, payer, claudeOnly).catch((err) => creditFailure(tenant, err, flow ?? undefined));
+}
+
+async function reserve(tenant: string, workspace: string, flow: string | null | undefined, payer: string | null, claudeOnly?: boolean): Promise<string | null> {
   const wsBudget = workspaceBudget(tenant, workspace);
   const acBudget = accountBudget(tenant);
   const money = billing().enabled();

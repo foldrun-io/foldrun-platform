@@ -8,7 +8,7 @@
 // rule on the URL and on every redirect hop (a credential in a URL is allowed only where the caller wrote it, never
 // one a redirect adds). Here: the checks of the body, and the call itself as an outcome for the envelope.
 
-import { credentialsIn, debatePrompt, domainAllowed, DEBATE_MAX_TOKENS, RESULT_TEXT_MAX, type SearchResult, type ToolRunners } from "./server-tools.ts";
+import { SECOND_LIMITS, credentialsIn, debatePrompt, domainAllowed, DEBATE_MAX_TOKENS, RESULT_TEXT_MAX, type SearchResult, type ToolRunners } from "./server-tools.ts";
 import type { DirectTool, ToolOutcome } from "./tool-calls.ts";
 
 type Json = Record<string, unknown>;
@@ -132,6 +132,7 @@ export function checkDirectCall(tool: DirectTool, body: unknown, providers: { mo
 }
 
 const MESSAGES: Readonly<Record<string, string>> = {
+  ...SECOND_LIMITS,
   too_many_requests: "the search or fetch engine is busy for this account — try again in a moment",
   url_not_accessible: "the page could not be read: the site refused it, did not answer, or is not a public address",
   url_not_allowed: "a redirect led outside options.allowed_domains, inside options.blocked_domains, or to a URL carrying a credential you did not write",
