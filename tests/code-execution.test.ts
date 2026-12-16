@@ -1,0 +1,225 @@
+// Anthropic's code_execution on foldrun's code sandbox (plan: foldrun-infra docs/code-execution-compat-plan.md, S1):
+// the request in Anthropic's shape, the model given Anthropic's two sub-tools, the caller Anthropic's blocks, the
+// container named back. The container engine is faked here (the runner); its own tests are in code-run.test.ts.
+//
+//   node --test tests/code-execution.test.ts
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-codeexec-"));
+delete process.env.FOLDRUN_DATABASE_URL;
+
+const st = await import("../src/server-tools.ts");
+type Json = Record<string, unknown>;
+type CodeCall = import("../src/code-jobs.ts").CodeCall;
+type CodeResult = import("../src/code-jobs.ts").CodeResult;
+
+const EXEC = { type: "code_execution_20250825", name: "code_execution" };
+const C1 = { id: "container_abc123def456", expires_at: "2026-12-16T12:05:00.000Z" };
+
+const reply = (content: Json[], stop: string) => ({ status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "m", content, stop_reason: stop, usage: { input_tokens: 10, output_tokens: 5 } })) });
+
+const base = (over: Partial<CodeResult> = {}): CodeResult => ({ stdout: "", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false, stdout_bytes: 0, stderr_bytes: 0, seconds: 1, size: { name: "small", vcpu: 1, memory_gib: 1, disk_gib: 2 }, cost_usd: 0.0001, ...over });
+
+function execRunners(log: { call: CodeCall; container: string | null }[], answer: (call: CodeCall) => Awaited<ReturnType<NonNullable<import("../src/server-tools.ts").ToolRunners["exec"]>>>) {
+  return {
+    async search() {
+      return { error: "unavailable" as const };
+    },
+    async fetchPage() {
+      return { error: "unavailable" as const };
+    },
+    async exec(call: CodeCall, ctx: { container: string | null }) {
+      log.push({ call, container: ctx.container });
+      return answer(call);
+    },
+  };
+}
+
+test("code_execution: its three dated types are one tool named code_execution, run here, never sent on", () => {
+  for (const type of ["code_execution_20250825", "code_execution_20260120", "code_execution_20260521"]) {
+    const cfg = st.serverToolsOf({ tools: [{ type, name: "code_execution" }] });
+    assert.equal(cfg?.[0]?.kind, "exec");
+  }
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_execution_20250825", name: "code_run" }] }), /its name is code_execution/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...EXEC, allowed_domains: ["a.com"] }] }), /no domain lists/);
+  assert.throws(() => st.serverToolsOf({ tools: [{ ...EXEC, max_uses: st.EXEC_MAX_USES + 1 }] }), /at most/);
+  // The legacy Python-only one is not this tool: refused, never passed on.
+  assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_execution_20250522", name: "code_execution" }] }), /not offered/);
+  assert.ok(st.advertisedServerToolTypes().includes("code_execution_20260521"));
+  assert.ok(!st.advertisedServerToolTypes().includes("code_execution_20250825"), "the newest of a kind is said, the older still run");
+  // code_run keeps its own name beside it.
+  assert.equal(st.serverToolsOf({ tools: [EXEC, { type: "code_run_20261201", name: "code_run" }] })?.length, 2);
+});
+
+test("code_execution: the model gets Anthropic's two sub-tools, the provider never sees the server tool or the container", () => {
+  const body = { model: "m", max_tokens: 100, container: C1.id, tools: [EXEC], messages: [{ role: "user", content: "hi" }] };
+  const lowered = st.lowerRequest(body, st.serverToolsOf(body)!);
+  assert.deepEqual((lowered.tools as Json[]).map((t) => t.name), ["bash_code_execution", "text_editor_code_execution"]);
+  assert.equal(lowered.container, undefined);
+  assert.doesNotMatch(JSON.stringify(lowered), /code_execution_2025|container_abc/);
+  const editor = (lowered.tools as Json[])[1]!;
+  assert.deepEqual(((editor.input_schema as Json).properties as Json).command, { type: "string", enum: ["view", "create", "str_replace"], description: "What to do" });
+});
+
+test("container: an id or {id}, only beside code_execution; skills and other fields refused, never dropped", () => {
+  const tools = st.serverToolsOf({ tools: [EXEC] });
+  assert.equal(st.requestedContainer({ container: C1.id }, tools), C1.id);
+  assert.equal(st.requestedContainer({ container: { id: C1.id } }, tools), C1.id);
+  assert.equal(st.requestedContainer({ container: { id: C1.id, skills: [] } }, tools), C1.id);
+  assert.equal(st.requestedContainer({ container: null }, tools), null);
+  assert.equal(st.requestedContainer({}, tools), null);
+  assert.throws(() => st.requestedContainer({ container: C1.id }, null), /with the code_execution tool/);
+  assert.throws(() => st.requestedContainer({ container: { id: C1.id, skills: [{ type: "anthropic", skill_id: "xlsx" }] } }, tools), /skills is not offered/);
+  assert.throws(() => st.requestedContainer({ container: { id: C1.id, other: 1 } }, tools), /not a field/);
+  assert.throws(() => st.requestedContainer({ container: "cntr_x" }, tools), /not a container id/);
+  assert.throws(() => st.requestedContainer({ container: "container_../../x" }, tools), /not a container id/);
+});
+
+test("a turn: bash then a file op in one container; Anthropic's blocks, the container named back, the count in usage", async () => {
+  const log: { call: CodeCall; container: string | null }[] = [];
+  const rounds = [
+    reply([{ type: "tool_use", id: "toolu_1", name: "bash_code_execution", input: { command: "echo hi > a.txt; echo done" } }], "tool_use"),
+    reply([{ type: "tool_use", id: "toolu_2", name: "text_editor_code_execution", input: { command: "view", path: "a.txt" } }], "tool_use"),
+    reply([{ type: "text", text: "it says hi" }], "end_turn"),
+  ];
+  const sent: Json[] = [];
+  const body = { model: "m", max_tokens: 100, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), rounds.shift()!), execRunners(log, (call) =>
+    "op" in call
+      ? { result: base({ file: { file_type: "text", content: "hi", num_lines: 1, start_line: 1, total_lines: 1 } }), via: "fake", container: C1 }
+      : { result: base({ stdout: "done\n", stdout_bytes: 5 }), via: "fake", container: C1 },
+  ));
+  assert.deepEqual(log.map((l) => l.container), [null, C1.id], "the first call makes the container, the second runs in it");
+  assert.deepEqual(log[1]!.call, { op: "view", path: "a.txt" });
+  const msg = out.body as Json;
+  const content = msg.content as Json[];
+  assert.deepEqual(content.map((b) => [b.type, b.name ?? null]), [
+    ["server_tool_use", "bash_code_execution"],
+    ["bash_code_execution_tool_result", null],
+    ["server_tool_use", "text_editor_code_execution"],
+    ["text_editor_code_execution_tool_result", null],
+    ["text", null],
+  ]);
+  assert.deepEqual(content[1]!.content, { type: "bash_code_execution_result", stdout: "done\n", stderr: "", return_code: 0, content: [] });
+  assert.deepEqual(content[3]!.content, { type: "text_editor_code_execution_view_result", file_type: "text", content: "hi", num_lines: 1, start_line: 1, total_lines: 1 });
+  assert.equal(content[1]!.tool_use_id, content[0]!.id);
+  assert.match(String(content[0]!.id), /^srvtoolu_/);
+  assert.deepEqual(msg.container, C1);
+  assert.equal(((msg.usage as Json).server_tool_use as Json).code_execution_requests, 2);
+  assert.equal(out.ran.exec, 2);
+  // The provider was handed plain tool_use / tool_result turns under the sub-tool's own name.
+  const third = sent[2]!.messages as { role: string; content: Json[] }[];
+  assert.ok(third.some((m) => m.content.some?.((b) => b.type === "tool_use" && b.name === "text_editor_code_execution")));
+  for (const b of sent) assert.doesNotMatch(JSON.stringify(b), /server_tool_use|code_execution_2025/);
+});
+
+test("a request naming a container runs its first call there", async () => {
+  const log: { call: CodeCall; container: string | null }[] = [];
+  const rounds = [reply([{ type: "tool_use", id: "toolu_1", name: "bash_code_execution", input: { command: "ls" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
+  const body = { model: "m", max_tokens: 100, tools: [EXEC], container: C1.id, messages: [{ role: "user", content: "go" }] };
+  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, execRunners(log, () => ({ result: base(), via: "fake", container: C1 })), { container: C1 });
+  assert.deepEqual(log.map((l) => l.container), [C1.id]);
+  assert.deepEqual((out.body as Json).container, C1);
+});
+
+test("no call ran: no container in the reply", async () => {
+  const body = { model: "m", max_tokens: 100, tools: [EXEC], messages: [{ role: "user", content: "hi" }] };
+  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => reply([{ type: "text", text: "hello" }], "end_turn"), execRunners([], () => assert.fail("no call")));
+  assert.equal((out.body as Json).container, undefined);
+  assert.equal((((out.body as Json).usage as Json).server_tool_use as Json).code_execution_requests, 0);
+});
+
+test("results and errors in Anthropic's codes: return code from a signal, time limit, file not found, a bad op, str_replace, create", async () => {
+  const cases: [Json, string, Awaited<ReturnType<NonNullable<import("../src/server-tools.ts").ToolRunners["exec"]>>>, Json][] = [
+    [{ command: "kill -9 $$" }, "bash_code_execution", { result: base({ exit_code: null, signal: "SIGKILL" }), via: "f", container: C1 }, { type: "bash_code_execution_result", stdout: "", stderr: "", return_code: 137, content: [] }],
+    [{ command: "sleep 999" }, "bash_code_execution", { result: base({ exit_code: null, signal: "SIGKILL", timed_out: true }), via: "f", container: C1 }, { type: "bash_code_execution_tool_result_error", error_code: "execution_time_exceeded" }],
+    [{ command: "x" }, "bash_code_execution", { error: "timeout" }, { type: "bash_code_execution_tool_result_error", error_code: "execution_time_exceeded" }],
+    [{ command: "x" }, "bash_code_execution", { error: "outcome_unknown" }, { type: "bash_code_execution_tool_result_error", error_code: "unavailable" }],
+    [{ command: "view", path: "nope.txt" }, "text_editor_code_execution", { result: base({ exit_code: 1, file_error: { code: "file_not_found", message: "no such file" } }), via: "f", container: C1 }, { type: "text_editor_code_execution_tool_result_error", error_code: "file_not_found" }],
+    [{ command: "insert", path: "a.txt" }, "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
+    [{ command: "view", path: "../etc/passwd" }, "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
+    [{ command: "str_replace", path: "a.txt", old_str: "a", new_str: "b" }, "text_editor_code_execution", { result: base({ file: { old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-a", "+b"] } }), via: "f", container: C1 }, { type: "text_editor_code_execution_str_replace_result", old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-a", "+b"] }],
+    [{ command: "create", path: "a.txt", file_text: "x" }, "text_editor_code_execution", { result: base({ file: { is_file_update: true } }), via: "f", container: C1 }, { type: "text_editor_code_execution_create_result", is_file_update: true }],
+  ];
+  for (const [input, name, answer, want] of cases) {
+    const log: { call: CodeCall; container: string | null }[] = [];
+    const rounds = [reply([{ type: "tool_use", id: "toolu_1", name, input }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
+    const body = { model: "m", max_tokens: 100, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+    const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, execRunners(log, () => answer));
+    const blocks = (out.body as Json).content as Json[];
+    assert.deepEqual(blocks[1]!.content, want, `${name} ${JSON.stringify(input)}`);
+  }
+});
+
+test("an error after the container was made still names it: the caller can carry on in it", async () => {
+  const rounds = [reply([{ type: "tool_use", id: "toolu_1", name: "bash_code_execution", input: { command: "x" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
+  const body = { model: "m", max_tokens: 100, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const log: { call: CodeCall; container: string | null }[] = [];
+  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, execRunners(log, () => ({ error: "timeout", container: C1 })));
+  assert.deepEqual((out.body as Json).container, C1);
+  assert.equal(out.ran.exec, 0, "an error is not counted as a call that ran");
+});
+
+test("an earlier turn's code_execution blocks are handed to the provider as plain turns, the model reading their result", () => {
+  const messages = [
+    { role: "user", content: "go" },
+    {
+      role: "assistant",
+      content: [
+        { type: "server_tool_use", id: "srvtoolu_x", name: "bash_code_execution", input: { command: "echo hi" } },
+        { type: "bash_code_execution_tool_result", tool_use_id: "srvtoolu_x", content: { type: "bash_code_execution_result", stdout: "hi\n", stderr: "", return_code: 0, content: [] } },
+        { type: "server_tool_use", id: "srvtoolu_y", name: "text_editor_code_execution", input: { command: "view", path: "a" } },
+        { type: "text_editor_code_execution_tool_result", tool_use_id: "srvtoolu_y", content: { type: "text_editor_code_execution_tool_result_error", error_code: "file_not_found" } },
+        { type: "text", text: "done" },
+      ],
+    },
+  ];
+  const lowered = st.lowerMessages(messages as never);
+  const results = lowered.flatMap((m) => (typeof m.content === "string" ? [] : m.content.filter((b) => b.type === "tool_result")));
+  assert.equal(results.length, 2);
+  assert.match(JSON.stringify(results[0]), /return_code: 0[\s\S]*hi/);
+  assert.equal(results[1]!.is_error, true);
+  assert.match(JSON.stringify(results[1]), /file_not_found/);
+  assert.deepEqual(st.priorUses([...messages, { role: "user", content: "next" }] as never).exec, 0, "a finished turn's calls are not this turn's");
+  assert.equal(st.priorUses(messages.slice(0, 2) as never).exec, 2, "a paused turn's calls count toward max_uses");
+});
+
+test("streaming: the sub-tool's own name on server_tool_use, Anthropic's result block, the container on message_delta", async () => {
+  const sse = (events: [string, Json][]) => events.map(([e, d]) => `event: ${e}\ndata: ${JSON.stringify({ type: e, ...d })}\n\n`).join("");
+  async function* chunked(text: string) {
+    for (let i = 0; i < text.length; i += 41) yield Buffer.from(text.slice(i, i + 41));
+  }
+  const r1 = sse([
+    ["message_start", { message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 10, output_tokens: 1 } } }],
+    ["content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "bash_code_execution", input: {} } }],
+    ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: '{"command":"echo hi"}' } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } }],
+    ["message_stop", {}],
+  ]);
+  const r2 = sse([
+    ["message_start", { message: { id: "msg_2", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 20, output_tokens: 1 } } }],
+    ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
+    ["content_block_delta", { index: 0, delta: { type: "text_delta", text: "hi" } }],
+    ["content_block_stop", { index: 0 }],
+    ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }],
+    ["message_stop", {}],
+  ]);
+  const rounds = [r1, r2];
+  let out = "";
+  const body = { model: "m", max_tokens: 100, stream: true, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const log: { call: CodeCall; container: string | null }[] = [];
+  await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => ({ status: 200, headers: {}, chunks: chunked(rounds.shift()!) }), execRunners(log, () => ({ result: base({ stdout: "hi\n" }), via: "f", container: C1 })), { start() {}, write: (t) => void (out += t) });
+  const events: { event: string; data: Json }[] = [];
+  for await (const e of st.sseEvents(chunked(out))) events.push(e);
+  const starts = events.filter((e) => e.event === "content_block_start").map((e) => e.data.content_block as Json);
+  assert.deepEqual(starts.map((b) => [b.type, b.name ?? null]), [["server_tool_use", "bash_code_execution"], ["bash_code_execution_tool_result", null], ["text", null]]);
+  const delta = events.find((e) => e.event === "message_delta")!.data;
+  assert.deepEqual((delta.delta as Json).container, C1);
+  assert.equal(((delta.usage as Json).server_tool_use as Json).code_execution_requests, 1);
+});
