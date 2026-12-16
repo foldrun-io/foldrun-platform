@@ -365,7 +365,7 @@ if (!url) {
     const oom = await mk(`${t}-oom`), miss = await mk(`${t}-miss`), alive = await mk(`${t}-alive`);
     const oomEnd = (await boxes.readContainer(oom.c.id))!.lastEndAt!;
     const pods = new Map([[`${t}-oom`, { phase: "Failed", stoppedAt: oomEnd + 30_000 }], [`${t}-alive`, { phase: "Running", stoppedAt: null }]]);
-    const n = await boxes.reconcileContainerPods(pods, f.d.deletePod);
+    const n = await boxes.sweepCodeContainers(f.d.deletePod, () => true, Date.now(), async () => pods);
     assert.ok(n >= 2);
     assert.ok([29, 30, 31].includes(Number(await idleOf(oom.id))), String(await idleOf(oom.id)));
     assert.equal(await idleOf(miss.id), 0);
@@ -473,5 +473,16 @@ if (!url) {
     await boxes.sweepCodeContainers(f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t}-lp`, { phase: "Failed", stoppedAt: fin + 40_000 }]]));
     assert.equal((await boxes.readContainer(c.id))?.state, "ended");
     assert.ok([39, 40, 41].includes(Number(await idleOf(id))), String(await idleOf(id)));
+  });
+
+  test("on Postgres: a worker lost before it sent: the idle still named ends at the pod's stop, from where it began", async () => {
+    const t = tenant();
+    const { c, tailId, next, f } = await tailAndNext(t, "u");
+    await orm().execute(sql`UPDATE code_jobs SET state = 'failed', finished_at = now() - interval '200 seconds', sent_at = NULL WHERE id = ${next}`);
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = ${`${t}-u`}, pod_at = now() - interval '600 seconds' WHERE id = ${c.id}`);
+    const lastEnd = (await boxes.readContainer(c.id))!.lastEndAt!;
+    await boxes.sweepCodeContainers(f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t}-u`, { phase: "Failed", stoppedAt: lastEnd + 100_000 }]]));
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    assert.ok([99, 100, 101].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
 }

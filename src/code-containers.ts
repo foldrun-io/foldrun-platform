@@ -341,63 +341,79 @@ export async function endContainer(id: string): Promise<string | null> {
 }
 
 /** The sweep: a container ends, and its pod is deleted, when it is past its expiry; free and idle past
- *  CONTAINER_IDLE_S with a pod; free with a pod near its life (CONTAINER_POD_RETIRE_S); or busy with a job that is over
- *  (its worker lost; the code_jobs sweep ended the job). Each is decided and ended in one statement under the row's
- *  lock, so a call that takes the container meanwhile is never cut. `jobLive` is for the in-process rows alone.
+ *  CONTAINER_IDLE_S; free with a pod near its life (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S); busy with a job
+ *  that is over (its worker lost; the code_jobs sweep ended the job); or free (or lost) with a pod that died — the
+ *  cluster's listing (`podStates`) says it stopped, or no longer lists it. Each is decided and ended in ONE statement
+ *  under the rows' locks (one clock for every cutoff), so a call that takes the container meanwhile is never cut. Its
+ *  end, for the last call's idle: when its pod stopped if it died (no idle past it; a pod the cluster no longer lists
+ *  charges none), else now. `jobLive`: for the in-process rows (a job still live in this process is never lost).
  *  Returns how many ended. */
 export async function sweepCodeContainers(deletePod: (pod: string) => Promise<void>, jobLive: (id: string) => boolean, now = Date.now(), podStates?: () => Promise<Map<string, { phase: string; stoppedAt: number | null }> | null>): Promise<number> {
   const pods: (string | null)[] = [];
-  // Pods that died between calls first (each sweep, the tick's and housekeeping's): their containers end when the
-  // pod stopped, so idle is charged only while a pod lived. One cluster listing, only when a container holds a pod.
   // First: the last call's idle in each container whose next call is over is closed (to its send), so a lost one is
   // judged below with nothing open behind it.
   await closeSentTails().catch((err) => opsError("code_container.tail_failed", err));
-  // The cluster not answering: the sweep goes on (at most the idle allowance is charged, as without the check). The
-  // check failing on what the cluster said: the sweep stops for this pass, so a pod known dead is never ended late.
-  let reconciled = 0;
+  // One cluster listing (each sweep, the tick's and housekeeping's), only when a container holds a pod. The cluster
+  // not answering: no pod is judged (at most the idle allowance is charged, as without it). A pod named less than a
+  // minute before the listing is not judged (it may not be listed yet).
+  let listing: Map<string, { phase: string; stoppedAt: number | null }> | null = null;
+  let asOf = Date.now();
   if (podStates && [...(await liveContainerPods()).values()].some((c) => c.pod)) {
-    const asOf = Date.now();
-    const states = await podStates().catch(() => null);
-    if (states) {
-      let stop = false;
-      reconciled = await reconcileContainerPods(states, deletePod, asOf).catch((err) => {
-        opsError("code_container.reconcile_failed", err);
-        stop = true;
-        return Number((err as { ended?: number }).ended ?? 0);
-      });
-      if (stop) return reconciled;
-    }
+    asOf = Date.now();
+    listing = await podStates().catch(() => null);
   }
+  // Each listed pod: its stop (ms), or -1 while it runs; a pod not in it is gone.
+  const stopOf = (p: { phase: string; stoppedAt: number | null }) => (p.phase === "Failed" || p.phase === "Succeeded" || p.stoppedAt !== null ? p.stoppedAt ?? asOf : -1);
   if (!databaseEnabled()) {
     for (const c of [...mem.values()]) {
       // Ended containers are kept a day (a late request naming one is told it ended), then gone.
       if (c.state === "ended" && !c.tailJob && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
       if (c.state !== "live") continue;
       const free = !c.busyJob;
+      const busy = c.busyJob ? await getCodeJob(c.busyJob).catch(() => null) : null;
+      // A container whose last call's idle is still open behind a sent call waits for it to be closed (above).
+      if (c.busyJob && c.tailJob && c.tailJob !== c.busyJob && busy?.sentAt) continue;
       // Idle with a pod or none (made and never called, or its pod dropped): either way it holds a place.
       const idle = free && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
       const old = free && c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
-      const lost = c.busyJob && !jobLive(c.busyJob);
-      // A container whose last call's idle is still open behind a sent call waits for it to be closed (above).
-      if (c.busyJob && c.tailJob && c.tailJob !== c.busyJob && (await getCodeJob(c.busyJob).catch(() => null))?.sentAt) continue;
-      if (lost) {
-        // Its worker wrote the outcome and was lost before freeing it: the idle since that call ended is charged to it.
-        const j = await getCodeJob(c.busyJob!).catch(() => null);
-        if (j?.state === "done" && j.settledAt === null && j.finishedAt && j.result && !j.cancelRequested && !(j.result as { cut?: boolean }).cut) Object.assign(c, { tailJob: j.id, lastEndAt: j.finishedAt });
-      }
-      if (idle || old || lost || c.expiresAt <= now) pods.push(await endContainer(c.id).catch((err) => (opsError("code_container.end_failed", err), null)));
+      // Lost: its job is over (read now, not from a list made before the listing) and no worker here runs it.
+      const lost = !!c.busyJob && !jobLive(c.busyJob) && (!busy || isFinal(busy.state));
+      const judged = !!listing && !!c.podName && !!c.podAt && c.podAt < asOf - 60_000;
+      const listed = judged ? listing!.get(c.podName!) : undefined;
+      const dead = judged && (free || lost) && (!listed || stopOf(listed) >= 0);
+      if (!(idle || old || lost || dead || c.expiresAt <= now)) continue;
+      const done = lost && busy?.state === "done" && busy.settledAt === null && busy.finishedAt && busy.result && !busy.cancelRequested && !(busy.result as { cut?: boolean }).cut ? busy : null;
+      if (done) Object.assign(c, { tailJob: done.id, lastEndAt: done.finishedAt });
+      const base = (lost && busy?.finishedAt) || c.lastEndAt || c.createdAt;
+      const stopAt = dead ? (listed ? stopOf(listed) : base) : null;
+      const pod = c.podName;
+      const ended = await endContainer(c.id).catch((err) => (opsError("code_container.end_failed", err), null));
+      const row = mem.get(c.id);
+      if (row && stopAt !== null && row.state === "ended") row.endedAt = Math.min(row.endedAt ?? Date.now(), Math.max(base, stopAt));
+      pods.push(ended ?? (row?.state === "ended" ? pod : null));
     }
   } else {
     // Ended containers are kept a day (a late request naming one is told it ended), then gone.
     await ormRequired().execute(sql`DELETE FROM code_containers WHERE state = 'ended' AND tail_job IS NULL AND ended_at < now() - interval '1 day'`).catch((err) => opsError("code_container.prune_failed", err));
+    const L = listing ? JSON.stringify(Object.fromEntries([...listing].map(([k, v]) => [k, stopOf(v)]))) : null;
+    const lostSql = sql`(c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
+                AND (j.state IN ('holding', 'queued', 'running', 'sent') OR j.finished_at > now() - make_interval(secs => ${LOST_GRACE_S}))))`;
+    const deadSql = sql`(${L}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${new Date(asOf - 60_000)}
+                AND (NOT (${L}::jsonb ? c.pod_name) OR (${L}::jsonb ->> c.pod_name)::float8 >= 0))`;
     const r = await ormRequired().execute(sql`
       WITH due AS (
-        SELECT c.id, c.pod_name, bj.id AS done_job, bj.finished_at AS done_at FROM code_containers c
+        SELECT c.id, c.pod_name, bj.id AS done_job, bj.finished_at AS done_at,
+          -- Its pod died (free, or its worker lost): its end is the pod's stop; a pod no longer listed, its last end.
+          ((c.busy_job IS NULL OR ${lostSql}) AND ${deadSql}) AS dead,
+          CASE WHEN ${L}::jsonb ? c.pod_name THEN to_timestamp((${L}::jsonb ->> c.pod_name)::float8 / 1000) END AS stop_at,
+          coalesce(lb.finished_at, c.last_end_at, c.created_at) AS base
+        FROM code_containers c
         -- A lost worker's call that is done (its outcome written, the container never freed): its idle since is charged.
         -- Not a cut one (its pod was deleted when its stream broke, so no idle came after it), nor a cancelled one (its
         -- output, and with it whether it was cut, is not kept).
         LEFT JOIN code_jobs bj ON bj.id = c.busy_job AND bj.state = 'done' AND bj.settled_at IS NULL
           AND bj.result IS NOT NULL AND NOT bj.cancel_requested AND NOT coalesce((bj.result->>'cut')::boolean, false)
+        LEFT JOIN code_jobs lb ON lb.id = c.busy_job AND lb.state NOT IN ('holding', 'queued', 'running', 'sent')
         WHERE c.state = 'live'
           -- Its last call's idle still open behind a sent call: closed first (closeSentTails), never ended over it.
           AND NOT (c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND EXISTS (SELECT 1 FROM code_jobs s WHERE s.id = c.busy_job AND s.sent_at IS NOT NULL))
@@ -406,10 +422,11 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
           OR (c.busy_job IS NULL AND coalesce(c.last_end_at, c.created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S}))
           OR (c.busy_job IS NULL AND c.pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))
           -- Lost: its job is over and a while ago (a worker writes the outcome, then frees the container, in two steps).
-          OR (c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
-                AND (j.state IN ('holding', 'queued', 'running', 'sent') OR j.finished_at > now() - make_interval(secs => ${LOST_GRACE_S})))))
+          OR ${lostSql}
+          OR ((c.busy_job IS NULL OR ${lostSql}) AND ${deadSql}))
         ORDER BY c.id LIMIT 500 FOR UPDATE OF c SKIP LOCKED)
-      UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
+      UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
+        ended_at = CASE WHEN due.dead THEN least(now(), greatest(due.base, coalesce(due.stop_at, due.base))) ELSE now() END,
         tail_job = coalesce(due.done_job, c.tail_job), last_end_at = coalesce(due.done_at, c.last_end_at)
       FROM due WHERE c.id = due.id RETURNING due.pod_name`).catch((err) => (opsError("code_container.sweep_failed", err), { rows: [] }));
     for (const row of r.rows as { pod_name: string | null }[]) pods.push(row.pod_name);
@@ -422,80 +439,9 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   }));
   // The idle after each ended container's last call, to its end: charged to that call (and any left by a crash).
   await closeEndedTails().catch((err) => opsError("code_container.tail_failed", err));
-  return pods.length + reconciled;
+  return pods.length;
 }
 
-/** Free containers whose pod died between calls (OOM-killed, crashed, deleted): ended, at the moment it stopped, so
- *  the last call's idle is charged only while the pod lived. A pod the cluster no longer lists at all ends its
- *  container at its last call's end (no idle charged: when it went is unknown). `pods`: the cluster's listing, read at
- *  `asOf`; a pod named less than a minute before it is not judged (it may not be listed yet). Returns how many ended. */
-export async function reconcileContainerPods(pods: Map<string, { phase: string; stoppedAt: number | null }>, deletePod: (pod: string) => Promise<void>, asOf = Date.now()): Promise<number> {
-  const dead = (pod: string): { at: number | null } | null => {
-    const p = pods.get(pod);
-    if (!p) return { at: null };
-    if (p.phase === "Failed" || p.phase === "Succeeded" || p.stoppedAt !== null) return { at: p.stoppedAt ?? asOf };
-    return null;
-  };
-  const gone: string[] = [];
-  // Free containers, and those whose call's worker was lost (its call over a while ago, no idle still open behind it):
-  // a lost one's call becomes its last (its idle from its end, as the sweep's lost path does), bounded by the stop.
-  const lostMem = async (c: CodeContainer) => {
-    if (!c.busyJob || c.tailJob) return null;
-    const j = await getCodeJob(c.busyJob).catch(() => null);
-    return j && isFinal(j.state) && j.finishedAt && j.finishedAt < Date.now() - LOST_GRACE_S * 1000 ? j : null;
-  };
-  const rows = !databaseEnabled()
-    ? [...mem.values()].filter((c) => c.state === "live" && c.podName && c.podAt && c.podAt < asOf - 60_000).map((c) => ({ id: c.id, pod: c.podName! }))
-    : ((await ormRequired().execute(sql`
-        SELECT c.id, c.pod_name AS pod FROM code_containers c
-        WHERE c.state = 'live' AND c.pod_name IS NOT NULL AND c.pod_at < ${new Date(asOf - 60_000)}
-          AND (c.busy_job IS NULL OR (c.tail_job IS NULL AND EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
-            AND j.state NOT IN ('holding', 'queued', 'running', 'sent') AND j.finished_at < now() - make_interval(secs => ${LOST_GRACE_S}))))`)).rows as { id: string; pod: string }[]);
-  let failed: unknown = null;
-  for (const { id, pod } of rows) {
-    if (failed) break;
-    const d = dead(pod);
-    if (!d) continue;
-    // The end: when it stopped, never before the last call's end nor after now; unknown → the last call's end.
-    if (!databaseEnabled()) {
-      const c0 = mem.get(id);
-      const lost = c0?.busyJob ? await lostMem(c0) : null;
-      const c = mem.get(id);
-      if (!c || c.state !== "live" || c.podName !== pod || (c.busyJob && (!lost || c.busyJob !== lost.id))) continue;
-      const idleAfter = !!lost && lost.state === "done" && lost.settledAt === null && !!lost.result && !lost.cancelRequested && !(lost.result as { cut?: boolean }).cut;
-      const from = lost?.finishedAt ?? c.lastEndAt ?? c.createdAt;
-      Object.assign(c, { state: "ended", busyJob: null, endedAt: Math.min(Date.now(), Math.max(from, d.at ?? from)), podName: null, podIp: null, tokenSealed: null, podAt: null },
-        lost ? { lastEndAt: lost.finishedAt, tailJob: idleAfter ? lost.id : c.tailJob } : {});
-      gone.push(pod);
-      continue;
-    }
-    const at = d.at === null ? null : new Date(d.at);
-    const r = await ormRequired().execute(sql`
-      WITH b AS (
-        SELECT j.id, j.finished_at, (j.state = 'done' AND j.settled_at IS NULL AND j.result IS NOT NULL AND NOT j.cancel_requested
-          AND NOT coalesce((j.result->>'cut')::boolean, false)) AS idle_after
-        FROM code_containers c JOIN code_jobs j ON j.id = c.busy_job WHERE c.id = ${id}),
-      base AS (SELECT coalesce((SELECT finished_at FROM b), c.last_end_at, c.created_at) AS t FROM code_containers c WHERE c.id = ${id})
-      UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
-        tail_job = CASE WHEN coalesce((SELECT idle_after FROM b), false) THEN (SELECT id FROM b) ELSE c.tail_job END,
-        last_end_at = coalesce((SELECT finished_at FROM b), c.last_end_at),
-        ended_at = least(now(), greatest((SELECT t FROM base), coalesce(${at}::timestamptz, (SELECT t FROM base))))
-      WHERE c.id = ${id} AND c.state = 'live' AND c.pod_name = ${pod}
-        AND (c.busy_job IS NULL OR (c.tail_job IS NULL AND EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
-          AND j.state NOT IN ('holding', 'queued', 'running', 'sent') AND j.finished_at < now() - make_interval(secs => ${LOST_GRACE_S}))))`).catch((err) => ((failed = err), { rowCount: 0 }));
-    if ((r.rowCount ?? 0) === 1) gone.push(pod);
-  }
-  // Those ended before a failure are finished all the same (their pods and charges): ended, they are not found again.
-  // Eight at a time (as the sweep): a slow cluster never holds the rest of the sweep for minutes. Not deleted: the pod
-  // sweep deletes it (its container no longer live).
-  const todo = gone.filter((p) => pods.has(p));
-  await Promise.all(Array.from({ length: Math.min(8, todo.length) }, async () => {
-    for (let p = todo.shift(); p; p = todo.shift()) await deletePod(p).catch((err) => opsError("code_container.pod_delete_failed", err));
-  }));
-  if (gone.length) await closeEndedTails().catch((err) => opsError("code_container.tail_failed", err));
-  if (failed) throw Object.assign(failed instanceof Error ? failed : new Error(String(failed)), { ended: gone.length });
-  return gone.length;
-}
 
 /** The live containers' pods, for the pod sweep (a container's pod carries the container's id as its code-job label):
  *  a pod is kept only when its container is live and names it, or names none and is busy (its pod being made). */

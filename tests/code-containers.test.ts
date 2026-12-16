@@ -755,13 +755,13 @@ test("a pod that died between calls ends its container when it stopped: idle cha
   const alive = await mk("cj_alive", "pod-alive", null, "Running");
   const pods = new Map<string, { phase: string; stoppedAt: number | null }>([[oom.entry![0], oom.entry![1]], [alive.entry![0], alive.entry![1]]]);
   const deleted: string[] = [];
-  assert.equal(await boxes.reconcileContainerPods(pods, async (p) => void deleted.push(p)), 2);
+  assert.equal(await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true, Date.now(), async () => pods), 2);
   const idle = async (id: string) => (await cj.getCodeJob(id))?.result?.idle_seconds;
   assert.ok([29, 30].includes(Number(await idle("cj_oom"))), String(await idle("cj_oom")));
   assert.equal(await idle("cj_miss"), 0, "no listing, no proof it lived: no idle");
   assert.equal((await boxes.readContainer(alive.c.id))?.state, "live");
   assert.equal((await boxes.readContainer(missing.c.id))?.state, "ended");
-  assert.deepEqual(deleted, ["pod-oom"]);
+  assert.deepEqual(deleted.sort(), ["pod-miss", "pod-oom"], "a pod no longer listed is deleted by name too (harmless)");
 });
 
 test("the cluster's pod listing: kubectl is given escaped separators (no raw tab or newline in its JSONPath) and read back", async () => {
@@ -857,4 +857,23 @@ test("a release retried after another call took the container never closes that 
   const row = await boxes.readContainer(c.id);
   assert.equal(row?.tailJob, "cj_t6");
   assert.equal(row?.busyJob, "cj_n6");
+});
+
+test("a worker lost before it sent its call: the last call's idle (still named) ends at the pod's stop, from where it began", async () => {
+  const { c } = await tailThenNext("cj_t7", "cj_n7");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n7", lastEndAt: end, podName: "pod-u", podAt: Date.now() - 600_000 });
+  cj.patchJobForTests("cj_n7", { state: "failed", finishedAt: Date.now() - 200_000, sentAt: null });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-u", { phase: "Failed", stoppedAt: end + 100_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_t7"))?.result?.idle_seconds, 100);
+});
+
+test("a call still live in this process is never taken for lost, whatever the list of live jobs said before", async () => {
+  const { c } = await tailThenNext("cj_t8", "cj_n8");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n8" });
+  cj.patchJobForTests("cj_n8", { state: "sent", sentAt: Date.now() });
+  // A stale list: cj_n8 not in it.
+  await boxes.sweepCodeContainers(async () => {}, () => false);
+  assert.equal((await boxes.readContainer(c.id))?.state, "live");
 });

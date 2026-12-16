@@ -1252,7 +1252,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     opsError("code_job.failed", err, { tenant: job.tenant });
     if (sent) containerEnd = "broken";
     // Only when no outcome was decided: one that was is retried as it is (finishSure), never replaced by a free one.
-    if (outcome === null) await end(sent ? "unknown" : "failed", { error: sent ? "outcome_unknown: the worker lost the call" : "unavailable: the code call failed; nothing ran", chargeUsd: 0 }).catch(() => undefined);
+    // Not sent (markSent's write may have landed unseen): its send time is cleared in the same write.
+    if (outcome === null) await end(sent ? "unknown" : "failed", { error: sent ? "outcome_unknown: the worker lost the call" : "unavailable: the code call failed; nothing ran", chargeUsd: 0, ...(sent ? {} : { unsent: true as const }) }).catch(() => undefined);
   } finally {
     clearTimeout(kill);
     clearInterval(watch);
