@@ -593,6 +593,9 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
     // Listed: its own pod, by name. One being made (no pod named yet) is counted until its row names it — a pod
     // under its label may be a stray from a failed try, so it is never taken for it (at worst counted twice briefly).
     if (c.pod && listedNames.has(c.pod)) continue;
+    // Named a minute ago or more and not in a listing: the pod is gone (evicted, deleted) and holds no room; its next
+    // call finds it unreachable and ends the container.
+    if (c.pod && pods && c.podAt !== null && c.podAt < Date.now() - 60_000) continue;
     t.gib += c.size.memGiB;
     t.cpu += c.size.vcpu;
     t.disk += c.size.diskGiB;
@@ -1013,7 +1016,13 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     }
     // The outcome is written first: a container is never free again before its call's result and charge are kept.
     // Not kept (lost, or the row already over): it stays busy with a finished job, and the sweep ends it.
-    const landed = await finishSure(job, state, out);
+    let landed = await finishSure(job, state, out);
+    // Not moved: either another writer ended it, or this write landed and its answer was lost. Read: the row with
+    // this very outcome is this call's, landed.
+    if (!landed && job.containerId) {
+      const now = await getCodeJob(job.id).catch(() => null);
+      landed = !!now && now.state === state && (now.chargeUsd ?? 0) === out.chargeUsd;
+    }
     // A call the pod ran is released only once its outcome is kept; one never sent (nothing ran) or a broken pod is
     // settled whatever the row says (another writer may have ended the job first).
     if (job.containerId && (landed || containerEnd !== "good")) await settleContainer(job, fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd, madePod).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));

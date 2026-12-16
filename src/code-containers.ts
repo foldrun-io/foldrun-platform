@@ -319,10 +319,10 @@ export const keepContainerPod = (boxes: Map<string, { pod: string | null; busy: 
 };
 
 /** A team's live containers that hold a pod's room: with a pod, or busy (making one). */
-export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id: string; size: CodeSize; pod: string | null }[]> {
-  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size, pod: c.podName }));
-  const r = await (q ?? ormRequired()).execute(sql`SELECT id, size, pod_name AS pod FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
-  return r.rows as { id: string; size: CodeSize; pod: string | null }[];
+export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id: string; size: CodeSize; pod: string | null; podAt: number | null }[]> {
+  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size, pod: c.podName, podAt: c.podAt }));
+  const r = await (q ?? ormRequired()).execute(sql`SELECT id, size, pod_name AS pod, pod_at FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
+  return (r.rows as { id: string; size: CodeSize; pod: string | null; pod_at: Date | string | null }[]).map((x) => ({ id: x.id, size: x.size, pod: x.pod, podAt: x.pod_at ? ms(x.pod_at) : null }));
 }
 
 /** The ids of live containers. */

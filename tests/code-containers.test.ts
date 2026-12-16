@@ -349,8 +349,8 @@ test("room: a container's pod is counted once, between calls too, at its size; n
   await inBox("cj_r", c.id);
   await cj.drainCodeJobs(f.deps);
   await settle();
-  // Its call is over; its pod still holds the room.
-  let r = await cj.codeReservations("acme", []);
+  // Its call is over; its pod still holds the room (no listing read: counted).
+  let r = await cj.codeReservations("acme", null);
   assert.deepEqual(r, { gib: 1, cpu: 1, disk: 2, count: 1 });
   r = await cj.codeReservations("acme", [{ metadata: { name: "pod-1", labels: { "foldrun.io/code-job": c.id } } }] as never);
   assert.equal(r.count, 0, "counted from the listing");
@@ -361,6 +361,10 @@ test("room: a container's pod is counted once, between calls too, at its size; n
   void cj.drainCodeJobs(fakeDeps({ call: async (o) => (o.onStart?.(), await gate, okLines()) }).deps);
   await settle();
   assert.equal((await cj.codeReservations("acme", [])).count, 1);
+  // A pod named over a minute ago that a listing does not show is gone: it holds no room.
+  boxes.patchContainerForTests(c.id, { podAt: Date.now() - 61_000 });
+  assert.equal((await cj.codeReservations("acme", [])).count, 0);
+  assert.equal((await cj.codeReservations("acme", null)).count, 1, "no listing: still counted");
   // Its worker slot back for the tests after.
   open();
   await settle();
