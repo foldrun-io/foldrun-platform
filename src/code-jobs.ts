@@ -555,7 +555,10 @@ export async function expireLateCodeJobs(q: { execute: ReturnType<typeof ormRequ
       UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'timeout: it did not start before its start deadline; nothing ran', finished_at = now()
       -- Rows a claim holds are skipped (it fails a late one itself): an admission here never waits on a claim that
       -- waits on the container rows the admission locked.
-      WHERE id IN (SELECT id FROM code_jobs WHERE state IN ('queued', 'running') AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE SKIP LOCKED)
+      -- A container call marked sent with no send time sent nothing (its time is set at the final check, which refuses
+      -- past this deadline anyway): its worker was lost before it, and it expires as unsent.
+      WHERE id IN (SELECT id FROM code_jobs WHERE (state IN ('queued', 'running') OR (state = 'sent' AND sent_at IS NULL AND container_id IS NOT NULL))
+        AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE SKIP LOCKED)
       RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   // A claim whose price was never held, or whose gateway died at the meter: failed, free, after two minutes (when
@@ -579,7 +582,7 @@ export async function waitCodeJob(id: string, waitMs: number, signal?: AbortSign
       let j = await getCodeJob(id);
       // Asked of the database on its own clock (markSent's check is the same, so no worker is raced): a job past its
       // start deadline is answered failed now.
-      if (j && (j.state === "queued" || j.state === "running" || j.state === "holding")) {
+      if (j && (j.state === "queued" || j.state === "running" || j.state === "holding" || (j.state === "sent" && j.containerId && !j.sentAt))) {
         await expireLateCodeJobs(undefined, id).catch(() => undefined);
         j = await getCodeJob(id);
       }
@@ -1162,7 +1165,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // A container's pod found broken may have died long before this call reached it: its stop, asked before it goes,
       // bounds the last call's idle (bounded wait; unknown leaves the send as the bound).
       // Only for a call never seen to start: one that started proves the pod alive at its send.
-      if (job.containerId && containerEnd === "broken" && !started && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
+      // A pod made for this call has no earlier idle to bound: it goes at once.
+      if (job.containerId && containerEnd === "broken" && !started && !fresh && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
       // The pod goes at once, whatever the database is doing. Not deleted: logged, and the pod sweep deletes it (its
       // job is no longer live) on its next pass.
       const deleting = deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));

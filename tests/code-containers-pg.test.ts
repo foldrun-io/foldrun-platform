@@ -527,6 +527,12 @@ if (!url) {
     const row = (await orm().execute(sql`SELECT state, sent_at FROM code_jobs WHERE id = ${job.id}`)).rows[0] as { state: string; sent_at: unknown };
     assert.equal(row.state, "sent");
     assert.equal(row.sent_at, null);
+    // Its worker lost there: past its start deadline it expires as unsent, never left for the long unknown.
+    await orm().execute(sql`UPDATE code_jobs SET start_deadline = now() - interval '1 second' WHERE id = ${job.id}`);
+    await cj.expireLateCodeJobs();
+    const late = (await orm().execute(sql`SELECT state, error FROM code_jobs WHERE id = ${job.id}`)).rows[0] as { state: string; error: string };
+    assert.equal(late.state, "failed");
+    assert.match(late.error, /nothing ran/);
   });
 
   test("on Postgres: a lost call that ran and was cancelled (output not kept, seconds charged) keeps the idle before it when its pod is gone", async () => {

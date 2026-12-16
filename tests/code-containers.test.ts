@@ -1013,3 +1013,17 @@ test("a lost call that ran (its result kept) proves its pod alive at its send: a
   await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
   assert.equal((await cj.getCodeJob("cj_tr"))?.result?.idle_seconds, 60);
 });
+
+test("a broken first call on a fresh pod: no pod-stop lookup (no earlier idle to bound); the pod goes at once", async () => {
+  const c = await box();
+  let asked = 0;
+  const f = fakeDeps({
+    call: async () => ({ lines: [], startAt: null, endAt: null }),
+    podStop: async () => (asked++, null),
+  });
+  await inBox("cj_fr1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal(asked, 0);
+  assert.deepEqual(f.deleted, ["pod-1"]);
+});
