@@ -477,7 +477,7 @@ export interface LoginPool {
    *  with the call's record (FOL-713 B3c: the report reads what it drew). */
   record(who: LoginCaller, call: { login: string; model: string | null; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
   /** Provisional batch rounds count toward subsequent picks immediately. The pool returns a
-   *  JSON receipt for the original windows. Both operations run on the request's transaction. */
+   *  JSON receipt for the original windows. Each operation commits atomically with its batch usage record or settlement receipt. */
   batchUsage?: {
     record(who: LoginCaller, call: Parameters<LoginPool["record"]>[1], now: Date): Promise<Record<string, unknown>>;
     finish(receipt: Record<string, unknown>, billable: boolean): Promise<void>;

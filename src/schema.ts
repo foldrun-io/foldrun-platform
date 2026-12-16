@@ -1411,6 +1411,8 @@ export const modelUsage = pgTable(
     // A batch releases all its round and tool holds once its result is durable.
     batchAttempt: text("batch_attempt"),
     batchBillable: boolean("batch_billable"),
+    batchLastSeenAt: timestamp("batch_last_seen_at", { withTimezone: true }),
+    batchSettleAfter: timestamp("batch_settle_after", { withTimezone: true }),
     batchOutcome: jsonb("batch_outcome"),
   },
   (t) => [
@@ -2738,6 +2740,7 @@ export const messageBatches = pgTable("message_batches", {
   keyId: text("key_id").notNull(),
   customer: text("customer"),
   apiVersion: text("api_version"),
+  search: text("search"),
   headers: jsonb("headers").$type<Record<string, string>>().notNull(),
   status: text("status").$type<"in_progress" | "canceling" | "ended">().notNull(),
   counts: jsonb("counts").$type<BatchCounts>().notNull(),
@@ -2771,3 +2774,12 @@ export const messageBatchRequests = pgTable("message_batch_requests", {
   index("message_batch_pending_idx").on(t.batchId, t.retryAt, t.customId).where(sql`${t.state} = 'pending'`),
   index("message_batch_running_idx").on(t.attempt, t.heartbeat).where(sql`${t.state} = 'running'`),
 ]);
+
+// Independent of result retention and batch deletion. The usage and its decision
+// are removed together once the login pool has committed settlement.
+export const messageBatchLoginSettlements = pgTable("message_batch_login_settlements", {
+  attempt: text("attempt").primaryKey(),
+  uses: jsonb("uses").$type<import("./message-batches.ts").BatchLoginUse[]>().notNull(),
+  billable: boolean("billable").notNull(),
+  retryAt: timestamp("retry_at", { withTimezone: true }).notNull().default(now()),
+}, t => [index("message_batch_login_due_idx").on(t.retryAt)]);

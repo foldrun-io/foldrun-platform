@@ -430,7 +430,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
       }
       // The sweep's close of an abandoned call: still silent, and still no
       // direct tool call's to settle, re-checked under its row lock.
-      const silent = opts.silentBefore ? sql` AND coalesce(last_seen_at, created_at) < ${opts.silentBefore} AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${id} AND NOT tc.hold_settled)` : sql``;
+      const silent = opts.silentBefore ? sql` AND coalesce(CASE WHEN batch_attempt IS NULL THEN last_seen_at ELSE batch_last_seen_at END, created_at) < ${opts.silentBefore} AND NOT EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${id} AND NOT tc.hold_settled)` : sql``;
       const [r] = (
         // The account's spend lock, shared, in the same statement: closes never
         // wait on each other, but a counter's fill (the same lock, exclusive)
@@ -1163,11 +1163,11 @@ export async function markSettled(ids: string[], key: string): Promise<number> {
     // One transaction: a sweep's charge sees the whole claim or none.
     return tx(async (t) => {
       await counting(t);
-      const lowering = and(inArray(modelUsage.id, ids), isNull(modelUsage.settledKey), eq(modelUsage.status, "open"), sql`${modelUsage.estimateUsd} < ${modelUsage.costUsd}`);
+      const lowering = and(inArray(modelUsage.id, ids), isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt), eq(modelUsage.status, "open"), sql`${modelUsage.estimateUsd} < ${modelUsage.costUsd}`);
       const tenants = (await t.selectDistinct({ tenant: modelUsage.tenant }).from(modelUsage).where(lowering)).map((r) => r.tenant).sort();
       for (const tenant of tenants) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"model-spend:" + tenant}))`);
       const held = (
-        await t.execute(sql`SELECT id, tenant, day, job, customer, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered FROM model_usage WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) AND settled_key IS NULL AND status = 'open' AND estimate_usd < cost_usd ORDER BY id FOR UPDATE`)
+        await t.execute(sql`SELECT id, tenant, day, job, customer, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered FROM model_usage WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`, `)}) AND settled_key IS NULL AND batch_attempt IS NULL AND status = 'open' AND estimate_usd < cost_usd ORDER BY id FOR UPDATE`)
       ).rows as { id: string; tenant: string; day: string; job: string | null; customer: string | null; cost: string; estimate: string; margin: string | null; covered: boolean }[];
       // The batch's counter moves, summed, then made in one order over the
       // whole batch — every day counter, then every key counter — so rows
@@ -1192,7 +1192,7 @@ export async function markSettled(ids: string[], key: string): Promise<number> {
           status: sql`CASE WHEN ${modelUsage.status} = 'open' THEN 'estimated' ELSE ${modelUsage.status} END`,
           closedAt: sql`coalesce(${modelUsage.closedAt}, now())`,
         })
-        .where(and(inArray(modelUsage.id, ids), isNull(modelUsage.settledKey)))
+        .where(and(inArray(modelUsage.id, ids), isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt)))
         .returning({ id: modelUsage.id });
       return res.length + lowered.length;
     });
@@ -1218,6 +1218,7 @@ export async function markSettled(ids: string[], key: string): Promise<number> {
 }
 
 function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
+  const lastSeenAt = r.batchAttempt ? r.batchLastSeenAt : r.lastSeenAt;
   return {
     id: r.id,
     tenant: r.tenant,
@@ -1236,7 +1237,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     closedAt: r.closedAt ? r.closedAt.toISOString() : null,
     settledKey: r.settledKey,
     settledAt: r.settledAt ? r.settledAt.toISOString() : null,
-    ...(r.lastSeenAt ? { lastSeenAt: r.lastSeenAt.toISOString() } : {}),
+    ...(lastSeenAt ? { lastSeenAt: lastSeenAt.toISOString() } : {}),
     margin: r.margin === null || r.margin === undefined ? null : Number(r.margin),
     ...(r.covered ? { covered: true } : {}),
     ...(r.payerReason ? { payerReason: r.payerReason } : {}),

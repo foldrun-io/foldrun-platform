@@ -21,7 +21,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { orm, databaseEnabled, txHolding } from "./db.ts";
+import { orm, databaseEnabled } from "./db.ts";
 import { auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
@@ -195,7 +195,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // all (FOL-469): a person whose first account this was moves on to the
     // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
     // the rows kept for the spend and audit that name them).
-    await txHolding(async (t, client) => {
+    await q.transaction(async t => {
       // Under the people lock (FOL-572), as key minting is: a mint already under way commits before the
       // key sweep below and is swept; one after it finds no person on the team and is refused.
       await t.execute(sql`select pg_advisory_xact_lock(${PEOPLE_LOCK})`);
@@ -216,7 +216,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       // keys), so the two never deadlock (Codex). Their keys are revoked just below.
       await t.delete(serviceAccounts).where(eq(serviceAccounts.tenant, tenant));
       report.keysRevoked = await revokeTenantKeysDb(tenant, t);
-      await cancelTenantBatchRequests(t, client, tenant);
+      await cancelTenantBatchRequests(t, tenant);
 
       // code_run (FOL-303), under the queue's own lock and after the keys are revoked: a claim before this is
       // cancelled here (free before its start; one running is stopped, charged its seconds as any cut call), and one

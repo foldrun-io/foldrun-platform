@@ -9,7 +9,8 @@ import type { ToolContinuation } from "./server-tools.ts";
 import { billing, type LoginPool } from "./billing.ts";
 import { ormRequired, onConnection, txHolding, type Db } from "./db.ts";
 import { batchMeterAttempt, closeCall } from "./model-usage.ts";
-import { messageBatches as batches, messageBatchRequests as requests, type BatchCounts } from "./schema.ts";
+import { messageBatches as batches, messageBatchRequests as requests, messageBatchLoginSettlements as loginSettlements, type BatchCounts } from "./schema.ts";
+import { listen } from "./pg-listen.ts";
 import { setting } from "./settings.ts";
 
 type Batch = typeof batches.$inferSelect;
@@ -18,7 +19,7 @@ type Result = { type: "succeeded"; message: Json } | { type: "errored"; error: J
 export interface BatchWork {
   batch_id: string; custom_id: string; attempt: string; attempts: number; params: Json;
   continuation: ToolContinuation | null;
-  tenant: string; key_id: string; customer: string | null; api_version: string | null; headers: Record<string, string>;
+  tenant: string; key_id: string; customer: string | null; api_version: string | null; search: string | null; headers: Record<string, string>;
 }
 export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string; receipt?: Json };
 
@@ -54,6 +55,31 @@ async function recordLoginUsage(client: PoolClient, uses: BatchLoginUse[] | null
       else await pool.operatorRecord?.({ ...call, tenant: who.tenant, keyId: who.keyId }, new Date(at));
     }
   });
+}
+async function queueLoginSettlement(t: Db, attempt: string, uses: BatchLoginUse[] | null, billable: boolean) {
+  if (uses?.length) await t.insert(loginSettlements).values({ attempt, uses, billable });
+}
+
+async function settleBatchLogins(stopped: () => boolean) {
+  const db = ormRequired();
+  const due = sql`retry_at <= now()`;
+  const ready = await db.select({ attempt: loginSettlements.attempt }).from(loginSettlements)
+    .where(due).orderBy(loginSettlements.retryAt).limit(100);
+  for (const { attempt } of ready) {
+    if (stopped()) return;
+    const target = eq(loginSettlements.attempt, attempt);
+    try {
+      await txHolding(async (t, client) => {
+        const [row] = await t.select().from(loginSettlements).where(and(target, due)).for("update", { skipLocked: true });
+        if (!row) return;
+        await recordLoginUsage(client, row.uses, row.billable);
+        await t.delete(loginSettlements).where(target);
+      });
+    } catch (e) {
+      opsError("gateway.batch_login_settlement_failed", e);
+      await db.update(loginSettlements).set({ retryAt: sql`now() + interval '1 minute'` }).where(target);
+    }
+  }
 }
 type Reply = { status: number; body: Json; retryAfter?: string };
 
@@ -99,7 +125,7 @@ export function validateBatch(raw: unknown) {
   });
 }
 
-export async function createBatch(tenant: string, keyId: string, customer: string | null, apiVersion: string | null, headers: Record<string, string>, raw: unknown) {
+export async function createBatch(tenant: string, keyId: string, customer: string | null, apiVersion: string | null, headers: Record<string, string>, raw: unknown, search = "") {
   const items = validateBatch(raw);
   const errored = items.filter(i => i.result).length;
   const counts = { processing: items.length - errored, succeeded: 0, errored, expired: 0, canceled: 0 };
@@ -112,7 +138,7 @@ export async function createBatch(tenant: string, keyId: string, customer: strin
     if (!key.rowCount) throw new BatchError(401, "the submitting API key is no longer active");
     const active = await t.$count(batches, and(eq(batches.tenant, tenant), sql`status <> 'ended'`));
     if (active >= limit("in_progress_per_team")) throw new BatchError(429, "this team has reached its limit of batches in progress");
-    const [b] = await t.insert(batches).values({ id: "msgbatch_" + crypto.randomUUID().replaceAll("-", ""), tenant, keyId, customer, headers, apiVersion,
+    const [b] = await t.insert(batches).values({ id: "msgbatch_" + crypto.randomUUID().replaceAll("-", ""), tenant, keyId, customer, headers, apiVersion, search,
       counts, status: counts.processing ? "in_progress" : "ended", endedAt: counts.processing ? null : sql`now()` }).returning();
     // Chunk the insert so the operator's request limit is independent of Postgres's parameter limit.
     for (let i = 0; i < items.length; i += 500) {
@@ -162,7 +188,7 @@ async function moveCounts(t: Db, b: Batch, type: keyof Omit<BatchCounts, "proces
     endedAt: counts.processing ? null : sql`now()`, cancelInitiatedAt: b.cancelInitiatedAt }).where(eq(batches.id, b.id)).returning();
   return updated;
 }
-async function stopRequests(t: Db, client: PoolClient, b: Batch, type: "canceled" | "expired", states: ("pending" | "running")[] = type === "expired" ? ["pending", "running"] : ["pending"]) {
+async function stopRequests(t: Db, b: Batch, type: "canceled" | "expired", states: ("pending" | "running")[] = type === "expired" ? ["pending", "running"] : ["pending"]) {
   const target = and(eq(requests.batchId, b.id), inArray(requests.state, states));
   // reserveCall holds a share lock on the running request until its hold commits.
   // Lock the attempt before looking for its holds, so a late reserve cannot escape.
@@ -170,28 +196,29 @@ async function stopRequests(t: Db, client: PoolClient, b: Batch, type: "canceled
     .where(and(target, sql`attempt IS NOT NULL`)).for("update");
   for (const row of attempts) {
     await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE tenant = ${b.tenant} AND batch_attempt = ${row.attempt}`);
-    await recordLoginUsage(client, row.loginUsage, false);
+    await queueLoginSettlement(t, row.attempt!, row.loginUsage, false);
   }
   const r = await t.update(requests).set({ state: type, continuation: null, loginUsage: null, attempt: null, result: { type }, endedAt: sql`now()` })
     .where(target);
+  if (states.includes("running") && attempts.length) await t.execute(sql`SELECT pg_notify('message_batch_stopped', ${b.id})`);
   return moveCounts(t, b, type, r.rowCount ?? 0);
 }
 export function cancelBatch(tenant: string, id: string) {
-  return txHolding(async (t, client) => {
+  return ormRequired().transaction(async t => {
     const b = await getBatch(tenant, id, t);
     if (b.status === "ended") throw new BatchError(400, "this batch has already ended");
     const [clock] = (await t.execute(sql`SELECT clock_timestamp() AS at, expires_at <= clock_timestamp() AS expired
       FROM message_batches WHERE id = ${id}`)).rows as { at: Date | string; expired: boolean }[];
     b.cancelInitiatedAt ??= new Date(clock.at);
     b.status = "canceling";
-    return stopRequests(t, client, b, clock.expired ? "expired" : "canceled");
+    return stopRequests(t, b, clock.expired ? "expired" : "canceled");
   });
 }
 
 /** Called in the transaction that revokes the team's keys, taking the same parent locks as the workers. */
-export async function cancelTenantBatchRequests(t: Db, client: PoolClient, tenant: string) {
+export async function cancelTenantBatchRequests(t: Db, tenant: string) {
   const active = await t.select().from(batches).where(and(eq(batches.tenant, tenant), sql`status <> 'ended'`)).orderBy(batches.id).for("update");
-  for (const b of active) await stopRequests(t, client, b, "canceled", ["pending", "running"]);
+  for (const b of active) await stopRequests(t, b, "canceled", ["pending", "running"]);
 }
 
 export async function deleteTenantBatches(tenant: string) {
@@ -241,7 +268,7 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
     const selected = await t.execute(sql`WITH running AS MATERIALIZED (
       SELECT b.tenant FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id WHERE r.state = 'running'
     )
-    SELECT b.id, b.tenant, b.key_id, b.customer, b.api_version, b.headers, p.custom_id
+    SELECT b.id, b.tenant, b.key_id, b.customer, b.api_version, b.search, b.headers, p.custom_id
     FROM message_batches b CROSS JOIN LATERAL (
       SELECT r.custom_id FROM message_batch_requests r WHERE r.batch_id = b.id AND r.state = 'pending'
         AND (r.retry_at IS NULL OR r.retry_at <= now()) ORDER BY r.custom_id LIMIT 1
@@ -259,11 +286,12 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
   });
 }
 
+type Executor = (w: BatchWork, signal: AbortSignal) => Promise<Reply>;
 type Claim = Pick<BatchWork, "tenant" | "batch_id" | "custom_id" | "attempt" | "attempts">;
 
 async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continuation?: ToolContinuation | null; staleMs?: number; undispatched?: boolean } = {}) {
   const { retryAt, continuation, staleMs, undispatched } = opts;
-  await txHolding(async (t, client) => {
+  await ormRequired().transaction(async t => {
     const b = await getBatch(w.tenant, w.batch_id, t);
     const live = and(eq(requests.batchId, b.id), eq(requests.customId, w.custom_id), eq(requests.state, "running"), eq(requests.attempt, w.attempt), eq(requests.attempts, w.attempts),
       staleMs === undefined ? undefined : sql`heartbeat < now() - ${staleMs} * interval '1 millisecond'`);
@@ -277,19 +305,27 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
       retry = undefined;
     }
     const resume = retry ? continuation : null;
+    const keepAttempt = !!retry && (!!resume || !!undispatched);
+    const nextAttempt = retry ? (keepAttempt ? w.attempt : crypto.randomUUID()) : null;
     await t.update(requests).set({ state: retry ? "pending" : result.type, result: retry ? null : forStorage(result),
-      attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: resume ? w.attempt : null, continuation: resume ? forStorage(resume) : null, loginUsage: resume ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`now()` })
+      attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`now()` })
       .where(live);
-    if (resume) return;
-    await recordLoginUsage(client, r.loginUsage, result.type === "succeeded");
+    // A retry before the first model reply can already own a paid media read.
+    // Carry that hold into the next attempt, including a close still in flight.
+    // The refused model round and any login usage retain their own decision.
+    if (keepAttempt) return;
+    if (nextAttempt) await t.execute(sql`UPDATE model_usage SET batch_attempt = ${nextAttempt}
+      WHERE batch_attempt = ${w.attempt} AND provider = 'foldrun' AND model = 'tool:extract'
+      AND status = 'open' AND settled_key IS NULL AND batch_billable IS NULL`);
+    await queueLoginSettlement(t, w.attempt, r.loginUsage, result.type === "succeeded");
     await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} WHERE batch_attempt = ${w.attempt}`);
     if (!retry) await moveCounts(t, b, result.type, 1);
   });
 }
 
-async function run(w: BatchWork, call: (w: BatchWork) => Promise<Reply>) {
+async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   let reply: Reply;
-  try { reply = await batchMeterAttempt.run(w.attempt, () => call(w)); }
+  try { reply = await batchMeterAttempt.run(w.attempt, () => call(w, signal)); }
   catch (e) {
     opsError("gateway.batch_call_failed", e, { tenant: w.tenant });
     reply = { status: 500, body: error("the batch call could not be completed", "api_error") };
@@ -316,16 +352,22 @@ async function run(w: BatchWork, call: (w: BatchWork) => Promise<Reply>) {
 async function settleBatchCalls(stopped: () => boolean) {
   const silentBefore = new Date(Date.now() - 15 * 60_000);
   const ready = await ormRequired().execute(sql`SELECT id, provider, batch_billable AND batch_outcome IS NULL AS abandoned
-    FROM model_usage WHERE batch_attempt IS NOT NULL AND batch_billable IS NOT NULL
+    FROM model_usage WHERE batch_attempt IS NOT NULL AND batch_billable IS NOT NULL AND status = 'open' AND settled_key IS NULL
+    AND (batch_settle_after IS NULL OR batch_settle_after <= now())
     AND (NOT batch_billable OR batch_outcome IS NOT NULL OR (
-      coalesce(last_seen_at, created_at) < ${silentBefore} AND NOT (provider = 'foldrun' AND model = 'tool:code_run')
+      coalesce(batch_last_seen_at, created_at) < ${silentBefore} AND NOT (provider = 'foldrun' AND model = 'tool:code_run')
       AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE hold_id = model_usage.id AND NOT hold_settled)))
-    ORDER BY created_at LIMIT 100`);
+    ORDER BY coalesce(batch_settle_after, created_at), id LIMIT 100`);
   for (const row of ready.rows) {
     if (stopped()) return;
     const outcome = row.abandoned && row.provider === "foldrun" ? { estimated: true as const, costUsd: 0 } : { estimated: true as const };
-    await closeCall(String(row.id), outcome, new Date(), row.abandoned ? { silentBefore, atEstimate: true } : {})
-      .catch(e => opsError("gateway.batch_charge_close_failed", e));
+    try {
+      await closeCall(String(row.id), outcome, new Date(), row.abandoned ? { silentBefore, atEstimate: true } : {});
+    } catch (e) {
+      opsError("gateway.batch_charge_close_failed", e);
+      await ormRequired().execute(sql`UPDATE model_usage SET batch_settle_after = now() + interval '1 minute'
+        WHERE id = ${row.id} AND batch_attempt IS NOT NULL AND status = 'open' AND settled_key IS NULL`);
+    }
   }
 }
 
@@ -346,10 +388,10 @@ async function maintenance(staleMs: number, stopped: () => boolean) {
     const candidates = await db.select({ id: batches.id }).from(batches).where(condition).limit(10);
     for (const { id } of candidates) {
       if (stopped()) return;
-      await txHolding(async (t, client) => {
+      await db.transaction(async t => {
         const [b] = await t.select().from(batches).where(and(eq(batches.id, id), condition)).for("update", { skipLocked: true });
         if (!b) return;
-        if (b.status !== "ended") await stopRequests(t, client, b, "expired");
+        if (b.status !== "ended") await stopRequests(t, b, "expired");
         else {
           await t.delete(requests).where(eq(requests.batchId, id));
           await t.update(batches).set({ purged: true }).where(eq(batches.id, id));
@@ -358,16 +400,35 @@ async function maintenance(staleMs: number, stopped: () => boolean) {
     }
   }
   if (!stopped()) await settleBatchCalls(stopped);
+  if (!stopped()) await settleBatchLogins(stopped);
 }
 
-const active = new Set<BatchWork>();
+const active = new Map<BatchWork, AbortController>();
+let watchingStops = false;
+function watchStops() {
+  if (watchingStops) return;
+  watchingStops = true;
+  listen("message_batch_stopped", id => {
+    for (const [w, controller] of active) if (w.batch_id === id) controller.abort();
+  });
+}
 export function activeBatchCalls() { return active.size; }
 // Called by the existing queue tick. It waits for claims, never for a provider.
-export async function tickMessageBatches(staleMs: number, call: (w: BatchWork) => Promise<Reply>, stopped = () => false) {
+export async function tickMessageBatches(staleMs: number, call: Executor, stopped = () => false) {
   if (stopped()) return;
+  watchStops();
   if (active.size) await ormRequired().execute(sql`UPDATE message_batch_requests SET heartbeat = now() WHERE state = 'running'
-    AND attempt IN (${sql.join([...active].map(w => sql`${w.attempt}`), sql`,`)}) AND heartbeat < now() - ${staleMs / 3} * interval '1 millisecond'`);
+    AND attempt IN (${sql.join([...active.keys()].map(w => sql`${w.attempt}`), sql`,`)}) AND heartbeat < now() - ${staleMs / 3} * interval '1 millisecond'`);
   if (!stopped()) await maintenance(staleMs, stopped);
+  // LISTEN can miss a commit during reconnect (or be disabled). Check the
+  // snapshot only: another local tick can claim new work during this read.
+  const snapshot = [...active];
+  if (snapshot.length) {
+    const live = await ormRequired().select({ attempt: requests.attempt }).from(requests)
+      .where(and(eq(requests.state, "running"), inArray(requests.attempt, snapshot.map(([w]) => w.attempt))));
+    const running = new Set(live.map(r => r.attempt));
+    for (const [w, controller] of snapshot) if (!running.has(w.attempt)) controller.abort();
+  }
   for (let i = 0; !stopped() && i < limit("concurrency"); i++) {
     const w = await claim(stopped);
     if (!w) break;
@@ -376,7 +437,10 @@ export async function tickMessageBatches(staleMs: number, call: (w: BatchWork) =
       await finish(w, { type: "canceled" }, { retryAt: new Date(), continuation: w.continuation, undispatched: true });
       break;
     }
-    active.add(w);
-    void run(w, call).catch(e => opsError("gateway.batch_finish_failed", e, { tenant: w.tenant })).finally(() => active.delete(w));
+    const controller = new AbortController();
+    active.set(w, controller);
+    void run(w, call, controller.signal).catch(e => opsError("gateway.batch_finish_failed", e, { tenant: w.tenant })).finally(() => {
+      active.delete(w);
+    });
   }
 }

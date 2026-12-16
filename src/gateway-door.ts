@@ -2025,7 +2025,8 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
         if (typeof v === "string") kept[name] = v;
       }
       const version = req.headers["anthropic-version"];
-      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body)), base);
+      const search = allowedQuery("/v1/messages", new URL(req.url!, "http://localhost").search, "anthropic");
+      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body), search), base);
     } else if (!id && method === "GET") reply = await listBatches(who.tenant, new URLSearchParams(req.url?.split("?")[1]), base);
     else if (id && !action && method === "GET") reply = batchView(await getBatch(who.tenant, id), base);
     else if (id && !action && method === "DELETE") reply = await deleteBatch(who.tenant, id);
@@ -2046,10 +2047,11 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
 }
 
 /** Re-enter the public door with the submitting key's current grant. Its secret never enters the queue. */
-export async function runBatchMessage(w: BatchWork) {
+export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
+  signal.throwIfAborted();
   const payload = Buffer.from(JSON.stringify(w.params));
   const req = Object.assign(Readable.from([payload]), {
-    method: "POST", url: "/v1/messages", complete: true,
+    method: "POST", url: "/v1/messages" + (w.search ?? ""), complete: true,
     headers: { ...w.headers, "content-type": "application/json", "content-length": String(payload.length),
       ...(w.api_version ? { "anthropic-version": w.api_version } : {}), ...(w.customer ? { "x-foldrun-customer": w.customer } : {}) },
   }) as unknown as http.IncomingMessage;
@@ -2057,6 +2059,8 @@ export async function runBatchMessage(w: BatchWork) {
   const res = cap as unknown as http.ServerResponse;
   answerBrands.set(res, brandOfHost(req.headers.host));
   const reading = streamBuffer(cap.out);
+  const stop = () => cap.destroy();
+  signal.addEventListener("abort", stop, { once: true });
   try { await handle(req, res, w); }
   catch (e) {
     opsError("gateway.batch_door_failed", e, { tenant: w.tenant });
@@ -2066,7 +2070,7 @@ export async function runBatchMessage(w: BatchWork) {
       await reading;
       throw e;
     }
-  }
+  } finally { signal.removeEventListener("abort", stop); }
   const raw = await reading;
   const status = loggedStatus(res);
   const body = jsonObjectOf(raw);

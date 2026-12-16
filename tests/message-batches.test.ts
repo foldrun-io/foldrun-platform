@@ -67,16 +67,18 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   const seen: string[] = [];
   const drainReply = Promise.withResolvers<void>();
   const provider = http.createServer(async (req, res) => {
-    assert.equal(req.url, "/v1/messages");
     let raw = "";
     for await (const c of req) raw += c;
     const p = JSON.parse(raw);
-    const prompt = p.messages[0].content;
+    const content = p.messages[0].content;
+    const prompt = Array.isArray(content) ? content[0].text : content;
+    assert.equal(req.url, prompt === "beta query" ? "/v1/messages?beta=true" : "/v1/messages");
+    if (prompt === "media retry") assert.match(content[1].text, /cached extract/);
     seen.push(prompt);
     if (prompt === "shutdown drain") await drainReply.promise;
     res.setHeader("content-type", "application/json");
     if (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup) await delay(60);
-    if ((prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
+    if ((prompt === "media retry" && seen.filter(s => s === prompt).length === 1) || (prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
       const limited = prompt === "busy";
       res.writeHead(limited ? 429 : 529, { "retry-after": prompt === "retry second round" ? "600" : "10" });
       return res.end(JSON.stringify({ type: "error", error: { type: limited ? "rate_limit_error" : "overloaded_error", message: "busy" } }));
@@ -106,6 +108,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     provider.close();
     await orm.execute(sql`DELETE FROM message_batches WHERE tenant IN (${tenant}, ${other})`);
     await orm.execute(sql`DELETE FROM api_keys WHERE tenant IN (${tenant}, ${other})`);
+    await (await import("../src/pg-listen.ts")).stopListening();
     await db.resetPool();
   });
   const request = (method: string, suffix = "", data?: unknown, i = 0) => fetch(root + suffix, {
@@ -164,6 +167,15 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
   });
 
+  await t.test("batch dispatch replays the allowed Messages query", async () => {
+    const r = await request("POST", "?extra=drop&beta=true", { requests: [item("beta", params("beta query"))] });
+    const b = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal((await batches.getBatch(tenant, b.id)).search, "?beta=true");
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+  });
+
   await t.test("limits apply before creation and cursor pages stay newest first", async () => {
     await configure("max_bytes", 48);
     assert.equal((await request("POST", "", { requests: [item("long")] })).status, 413);
@@ -202,6 +214,42 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await configure("retries", null);
   });
 
+  await t.test("a cached media read keeps its measured charge across a first-round overload", async t => {
+    const { reserveCall, closeCall } = await import("../src/model-usage.ts");
+    const { setMediaToTextForTests } = await import("../src/gateway-media.ts");
+    const { patchGatewayGrantDb } = await import("../src/api-keys-db.ts");
+    const keyId = keys[0].slice(0, 8);
+    await patchGatewayGrantDb(tenant, keyId, "mediaToText", true);
+    let id: string | undefined, reads = 0;
+    setMediaToTextForTests({ configured: () => true, priced: () => true, slot: (_t, _a, read) => read(),
+      extract: async (_tenant, _bytes, opts) => {
+        reads++;
+        assert.ok("who" in opts.charge);
+        if (!id) {
+          const hold = await reserveCall({ tenant, kind: "assistant", provider: "foldrun", model: "tool:extract", estimateUsd: 1, priceVersion: 1 }, 0);
+          assert.ok(hold.ok);
+          id = hold.id;
+          await closeCall(id, { estimated: true, costUsd: 0.1 });
+        }
+        return { text: "cached extract" };
+      } });
+    t.after(async () => { setMediaToTextForTests(null); await patchGatewayGrantDb(tenant, keyId, "mediaToText", null); });
+    const b = await create([item("read", { ...params(), messages: [{ role: "user", content: [
+      { type: "text", text: "media retry" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "YQ==" } },
+    ] }] })]);
+    await tick();
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'pending' AND attempts = 1`), r => !!r.rowCount);
+    assert.ok(id);
+    await tick();
+    assert.deepEqual((await orm.execute(sql`SELECT status, batch_billable FROM model_usage WHERE id = ${id}`)).rows, [{ status: "open", batch_billable: null }]);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    await tick();
+    assert.equal(reads, 2);
+    assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${id}`)).rows, [{ status: "estimated", cost: 0.1 }]);
+  });
+
   await t.test("server tools run in the door and a later refusal releases every round's charge", async () => {
     await tick();
     const before = await spend();
@@ -236,6 +284,16 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     await until(async () => (await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'pending' AND continuation IS NOT NULL`)).rowCount, n => n === 1);
     assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND retry_at >= started_at + interval '9 minutes'`)).rowCount, 1);
+    const { touchCall, markSettled } = await import("../src/model-usage.ts");
+    const holds = await orm.execute(sql`SELECT u.id FROM model_usage u JOIN message_batch_requests r ON r.attempt = u.batch_attempt
+      WHERE r.batch_id = ${b.id} AND u.status = 'open'`);
+    assert.ok(holds.rows.length >= 2);
+    for (const { id } of holds.rows) await touchCall(String(id), new Date(Date.now() - 3600_000));
+    const ids = sql.join(holds.rows.map(({ id }) => sql`${id}`), sql`,`);
+    // Rollback runs the previous release's query with no batch_attempt predicate.
+    assert.equal((await orm.execute(sql`SELECT id FROM model_usage WHERE id IN (${ids}) AND settled_key IS NULL
+      AND (status <> 'open' OR coalesce(last_seen_at, created_at) < now() - interval '15 minutes')`)).rowCount, 0);
+    assert.equal(await markSettled(holds.rows.map(r => String(r.id)), "premature"), 0);
     await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
     await tick();
     await ended(b.id);
@@ -265,6 +323,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       const lines = await results(b.id);
       assert.equal(lines.plain.type, "succeeded", JSON.stringify(lines));
       assert.equal(lines.failed.error.error.message, "provider refused round two");
+      await tick();
       assert.deepEqual(plan, [100]);
       assert.deepEqual(operator, [100]);
     } finally {
@@ -312,11 +371,13 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       await tick();
       assert.equal((await ended(b.id)).request_counts.errored, 1);
       assert.deepEqual(picks, [0, 100, 100]);
+      await tick();
       assert.deepEqual(decisions, [false]);
       assert.equal(used, 0);
       const plain = await create([item("plain")], 3);
       await tick();
       assert.equal((await ended(plain.id)).request_counts.succeeded, 1);
+      await tick();
       assert.deepEqual(decisions, [false, true]);
       assert.equal(used, 100);
     } finally {
@@ -392,9 +453,48 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     }
   });
 
-  await t.test("one broken recovery leaves other requests, settlement, and new claims running", async t => {
+  await t.test("expiry and team revocation abort a live server tool, while ordinary cancel lets it finish", async t => {
+    t.after(() => door.setServerToolRunnersForTests(() => ({ search: async () => ({ results: [], via: "test" }) }) as never));
+    for (const reason of ["expiry", "revocation"]) {
+      const started = Promise.withResolvers<AbortSignal>();
+      const release = Promise.withResolvers<void>();
+      door.setServerToolRunnersForTests(() => ({
+        search: async (_input: unknown, { signal }: { signal: AbortSignal }) => {
+          signal.addEventListener("abort", () => release.resolve(), { once: true });
+          started.resolve(signal);
+          await release.promise;
+          return { results: [], via: "test" };
+        },
+      }) as never);
+      const b = await create([item("stop", { ...params(reason), tools: [{ type: "web_search_20250305", name: "web_search" }] })]);
+      try {
+        await tick();
+        const signal = await started.promise;
+        await batches.cancelBatch(tenant, b.id);
+        assert.equal(signal.aborted, false);
+        if (reason === "expiry") {
+          await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${b.id}`);
+          await tick();
+        } else {
+          // This is the same transaction boundary as key revocation. With no worker
+          // tick, the executor must hear the committed stop across connections.
+          await orm.transaction(async t => {
+            await batches.cancelTenantBatchRequests(t, tenant);
+            assert.equal(signal.aborted, false);
+          });
+        }
+        await until(async () => signal.aborted, Boolean);
+        await until(async () => batches.activeBatchCalls(), n => !n);
+        assert.equal((await results(b.id)).stop.type, reason === "expiry" ? "expired" : "canceled");
+        assert.equal(seen.filter(prompt => prompt === reason).length, 1);
+      } finally { release.resolve(); }
+    }
+  });
+
+  await t.test("a login outage releases stale and expired claims and its receipts survive batch deletion", async t => {
     const { reserveCall, closeCall, batchMeterAttempt } = await import("../src/model-usage.ts");
     const broken = await create([item("bad")]);
+    const expired = await create([item("expired")]);
     const stale = await create([item("lost")], 1);
     const next = await create([item("next")], 1);
     const attempt = crypto.randomUUID();
@@ -403,7 +503,13 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.ok(hold.ok);
     await closeCall(hold.id, { estimated: true, costUsd: 0.3 });
     const use = { who: { tenant, keyId: keys[0].slice(0, 8) }, at: new Date().toISOString(), call: { login: "missing-pool", model: "m", status: 200, headers: {}, usage: null } };
-    await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${crypto.randomUUID()}, attempts = 1, login_usage = ${JSON.stringify([use])}::jsonb WHERE batch_id = ${broken.id}`);
+    const attempts = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const [i, b] of [broken, expired].entries()) {
+      const uses = [{ ...use, receipt: { round: i } }];
+      await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${attempts[i]}, attempts = 1,
+        heartbeat = now(), login_usage = ${JSON.stringify(uses)}::jsonb WHERE batch_id = ${b.id}`);
+    }
+    await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${expired.id}`);
     await orm.execute(sql`UPDATE message_batch_requests SET heartbeat = now() - interval '1 hour' WHERE batch_id IN (${broken.id}, ${stale.id})`);
     const original = billing.loginPool;
     billing.loginPool = () => null;
@@ -412,10 +518,24 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await ended(stale.id, 1)).request_counts.errored, 1);
     assert.equal((await ended(next.id, 1)).request_counts.succeeded, 1);
     assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${hold.id}`)).rows, [{ status: "closed", cost: 0 }]);
-    assert.equal((await get(broken.id)).request_counts.processing, 1);
-    await orm.execute(sql`UPDATE message_batch_requests SET login_usage = NULL WHERE batch_id = ${broken.id}`);
-    await tick();
     assert.equal((await ended(broken.id)).request_counts.errored, 1);
+    assert.equal((await ended(expired.id)).request_counts.expired, 1);
+    await batches.deleteBatch(tenant, broken.id);
+    await batches.deleteBatch(tenant, expired.id);
+    const ids = sql.join(attempts.map(a => sql`${a}`), sql`,`);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_login_settlements WHERE attempt IN (${ids}) AND retry_at > now()`)).rowCount, 2);
+    const settled: number[] = [];
+    billing.loginPool = () => ({
+      pick: async () => assert.fail("unexpected login pick"), shareOf: async () => null, record: async () => {},
+      batchUsage: { record: async () => ({}), finish: async (receipt, billable) => {
+        assert.equal(billable, false);
+        settled.push(Number(receipt.round));
+      } },
+    });
+    await orm.execute(sql`UPDATE message_batch_login_settlements SET retry_at = now() WHERE attempt IN (${ids})`);
+    await Promise.all([tick(), tick()]);
+    assert.deepEqual(settled.sort(), [0, 1]);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_login_settlements WHERE attempt IN (${ids})`)).rowCount, 0);
   });
 
   await t.test("a claim that commits after its poll is abandoned is returned without dispatch or a spent retry", async () => {
@@ -470,6 +590,33 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       assert.deepEqual(settled, [0.1, 0]);
       assert.equal(funding.size, 0);
     } finally { Object.assign(billing, { resizeHold, meterCloseFacts, meterClose }); }
+  });
+
+  await t.test("a full page of failing holds leaves later settlement work eligible", async t => {
+    const { meterClose, meterCloseFacts } = billing;
+    const attempt = crypto.randomUUID();
+    const pageTenant = "settle-" + attempt;
+    t.after(async () => {
+      Object.assign(billing, { meterClose, meterCloseFacts });
+      await orm.execute(sql`DELETE FROM model_usage WHERE tenant = ${pageTenant}`);
+    });
+    let failures = 0;
+    billing.meterClose = async () => assert.fail("funding facts are unavailable");
+    billing.meterCloseFacts = async () => { failures++; throw new Error("funding offline"); };
+    // The first hundred are unclosable. Historical settled rows cannot take
+    // page slots, even if they still carry metadata from an earlier worker.
+    await orm.execute(sql`INSERT INTO model_usage
+      (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt, batch_billable, payer_reason, settled_key, created_at)
+      SELECT ${attempt} || ':' || n, ${pageTenant}, '2026-12-01', 'assistant', 'test', 'test', 1,
+        CASE WHEN n < 0 THEN 'closed' ELSE 'open' END, 1, ${attempt}, false,
+        CASE WHEN n BETWEEN 1 AND 100 THEN 'pot' END, CASE WHEN n = 0 THEN 'already-settled' END,
+        now() - interval '1 day' + n * interval '1 second' FROM generate_series(-100, 101) n`);
+    await tick();
+    assert.equal(failures, 100);
+    await tick();
+    assert.equal(failures, 100);
+    assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${attempt + ":101"}`)).rows,
+      [{ status: "closed", cost: 0 }]);
   });
 
   await t.test("SIGTERM drains a dispatched provider call and leaves new work pending", async () => {
