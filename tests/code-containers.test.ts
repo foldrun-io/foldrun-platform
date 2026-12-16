@@ -97,28 +97,53 @@ test("two calls in one container: one pod, made once with the container's label 
   assert.equal((await cj.getCodeJob("cj_2"))?.state, "done");
 });
 
-test("the idle seconds before a call are charged with it, at most five minutes; the first call is charged none", async () => {
+test("each call is charged the idle after it, to the next call or the container's end, at most five minutes — the last one too", async () => {
   const c = await box();
   const f = fakeDeps();
   await inBox("cj_1", c.id);
   await cj.drainCodeJobs(f.deps);
   await settle();
   const first = await cj.getCodeJob("cj_1");
-  assert.equal(first?.result?.idle_seconds, 0);
-  assert.equal(first?.chargeUsd, cj.codeCost(2, SMALL, RATES), "its command's 2 started seconds, nothing for the pod's start");
+  assert.equal(first?.chargeUsd, cj.codeCost(2, SMALL, RATES), "its command's 2 started seconds so far");
+  assert.equal(f.settled.length, 0, "not settled while the container still holds the pod for it");
+  assert.equal(await boxes.isTailPending("cj_1"), true);
+  // 90 s idle, then the next call takes the container: the first call is charged them.
   boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 90_000 });
   await inBox("cj_2", c.id);
   await cj.drainCodeJobs(f.deps);
   await settle();
-  const second = await cj.getCodeJob("cj_2");
-  assert.ok(second?.result?.idle_seconds === 90 || second?.result?.idle_seconds === 91, String(second?.result?.idle_seconds));
-  assert.equal(second?.chargeUsd, cj.codeCost(2 + second!.result!.idle_seconds!, SMALL, RATES));
+  const one = await cj.getCodeJob("cj_1");
+  assert.ok(one?.result?.idle_seconds === 90 || one?.result?.idle_seconds === 91, String(one?.result?.idle_seconds));
+  assert.equal(one?.chargeUsd, cj.codeCost(2 + one!.result!.idle_seconds!, SMALL, RATES));
+  assert.equal(await boxes.isTailPending("cj_1"), false);
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 1);
+  assert.deepEqual(f.settled, [["hold-cj_1", one!.chargeUsd]], "settled at its whole charge");
+  // The second (last) call: the container sits idle past five minutes and the sweep ends it — charged 300 s, no more.
   boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 3_600_000 });
-  assert.equal(await boxes.idleSecondsBefore(c.id), boxes.CONTAINER_IDLE_S, "never more than the idle limit");
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => true);
+  const two = await cj.getCodeJob("cj_2");
+  assert.equal(two?.result?.idle_seconds, boxes.CONTAINER_IDLE_S, "never more than the idle limit");
+  assert.equal(two?.chargeUsd, cj.codeCost(2 + 300, SMALL, RATES));
+  await cj.settleContainerJobs(f.deps.settle);
+  assert.deepEqual(f.settled.at(-1), ["hold-cj_2", two!.chargeUsd]);
   // The hold covers it: the timeout and the idle limit.
   assert.equal(cj.codeHoldUsd({ size: "small", timeout_s: 60 }, SMALL, RATES, boxes.CONTAINER_IDLE_S), cj.codeCost(60 + 300, SMALL, RATES));
   const capped = cj.withIdle({ ...first!.result!, seconds: 60 }, 10_000, { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 60 } });
   assert.equal(capped.cost_usd, cj.codeCost(360, SMALL, RATES), "never past what the hold covers");
+});
+
+test("a container ended early (a broken pod, a team deleted) charges its last call's idle only to that end", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_e", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 40_000 });
+  await boxes.endTenantContainers("acme");
+  assert.equal(await boxes.closeEndedTails(), 1);
+  const j = await cj.getCodeJob("cj_e");
+  assert.ok(j?.result?.idle_seconds === 40 || j?.result?.idle_seconds === 41, String(j?.result?.idle_seconds));
+  assert.equal(await boxes.closeEndedTails(), 0, "once");
 });
 
 test("one call at a time: a call while another runs in the container waits in the queue, then runs", async () => {

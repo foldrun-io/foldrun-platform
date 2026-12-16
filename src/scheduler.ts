@@ -1504,14 +1504,18 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   if (sweepDue) {
     void withHousekeeping("reconcile-pass", () => housekeepingPass(now.getTime())).catch((err) => opsError("scheduler.housekeeping_failed", err));
   }
-  // code_execution's containers idle past five minutes go every tick, not at the five-minute housekeeping pass: a
+  // code_execution's containers idle past five minutes go every tick (and their last calls are settled), not at the five-minute housekeeping pass: a
   // pod held past its charged idle is room no one pays for. One SQL statement; off the tick's path.
   if (started && !sweepingContainers) {
     sweepingContainers = true;
     void (async () => {
-      const deps = await (await import("./code-jobs.ts")).codeJobDeps();
+      const jobs = await import("./code-jobs.ts");
+      const deps = await jobs.codeJobDeps();
       const n = await (await import("./code-containers.ts")).sweepCodeContainers(deps.deletePod, () => true);
       if (n) opsLog("info", "scheduler.code_containers_ended", { count: n });
+      // Container calls whose idle after them is over (closed at the next call's take or the container's end) are
+      // settled at their whole charge.
+      await jobs.settleContainerJobs(deps.settle);
     })()
       .catch((err) => opsError("scheduler.code_container_sweep_failed", err))
       .finally(() => { sweepingContainers = false; });

@@ -101,18 +101,30 @@ if (!url) {
     assert.equal(row?.busyJob, null);
     assert.ok(row?.lastEndAt);
     assert.ok(row?.podAt && Math.abs(row.podAt - Date.now()) < 60_000, "its pod's start is kept");
-    assert.equal((await cj.getCodeJob(`cj_${t}_1`))?.result?.idle_seconds, 0);
-    // 40 s of idle, as the database sees it.
+    assert.equal(row?.tailJob, `cj_${t}_1`, "its idle after it is being counted");
+    const pending = (await orm().execute(sql`SELECT settled_at FROM code_jobs WHERE id = ${`cj_${t}_1`}`)).rows as { settled_at: unknown }[];
+    assert.equal(pending[0]!.settled_at, null, "not settled while its idle is counted");
+    // 40 s of idle, as the database sees it, then the next call takes the container: charged to the first.
     await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '40 seconds' WHERE id = ${c.id}`);
     await queue(t, `cj_${t}_2`, c.id);
     await run(f, t);
     assert.deepEqual(f.madePods, [c.id], "made once, labelled with the container");
     assert.equal(f.tokens[1], f.tokens[0], "the second call opened the sealed token");
+    const one = await cj.getCodeJob(`cj_${t}_1`);
+    assert.ok(one?.result?.idle_seconds === 40 || one?.result?.idle_seconds === 41, String(one?.result?.idle_seconds));
+    assert.equal(one?.chargeUsd, cj.codeCost(1 + one!.result!.idle_seconds!, SMALL, RATES));
+    const secs = (await orm().execute(sql`SELECT charged_secs FROM code_jobs WHERE id = ${`cj_${t}_1`}`)).rows as { charged_secs: number }[];
+    assert.equal(Number(secs[0]!.charged_secs), 1 + one!.result!.idle_seconds!, "the Usage meter counts the idle seconds too");
+    const settled: [string, number][] = [];
+    await cj.settleContainerJobs(async (id, usd) => void settled.push([id, usd]));
+    assert.ok(settled.some(([id, usd]) => id === `hold-cj_${t}_1` && usd === one!.chargeUsd), JSON.stringify(settled));
+    assert.ok(!settled.some(([id]) => id === `hold-cj_${t}_2`), "the second's idle is still being counted");
+    // The container ends (idle past five minutes): the last call is charged its 300 s.
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '1 hour' WHERE id = ${c.id}`);
+    await boxes.sweepCodeContainers(async () => {}, () => true);
     const two = await cj.getCodeJob(`cj_${t}_2`);
-    assert.ok(two?.result?.idle_seconds === 40 || two?.result?.idle_seconds === 41, String(two?.result?.idle_seconds));
-    assert.equal(two?.chargeUsd, cj.codeCost(1 + two!.result!.idle_seconds!, SMALL, RATES));
-    const secs = (await orm().execute(sql`SELECT charged_secs FROM code_jobs WHERE id = ${`cj_${t}_2`}`)).rows as { charged_secs: number }[];
-    assert.equal(Number(secs[0]!.charged_secs), 1 + two!.result!.idle_seconds!, "the Usage meter counts the idle seconds too");
+    assert.equal(two?.result?.idle_seconds, 300);
+    assert.equal(two?.chargeUsd, cj.codeCost(301, SMALL, RATES));
   });
 
   test("one call at a time: while one holds the container, a second claim leaves its job queued; a failed claim lets it go", async () => {

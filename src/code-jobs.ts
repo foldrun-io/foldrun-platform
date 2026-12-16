@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -85,8 +85,9 @@ export interface CodeResult {
   stderr_bytes: number;
   /** The seconds charged (the command's own time, at least one). */
   seconds: number;
-  /** In a container (code_execution): the idle seconds since its last call, charged with this one at the size given
-   *  (owner, 16 Dec 2026: the pod holds its room while it waits). Absent for a one-call code_run. */
+  /** In a container (code_execution): the idle seconds AFTER this call (until the next call took the container, or it
+   *  ended; at most CONTAINER_IDLE_S), charged with it at the size given (owner, 16 Dec 2026: charged as long as they
+   *  hold the resources). Written when that idle is over; absent before, and for a one-call code_run. */
   idle_seconds?: number;
   /** A file op's answer (absent for bash). */
   file?: CodeFileResult;
@@ -249,7 +250,7 @@ export const chargedSeconds = (secs: number): number => Math.max(1, Math.ceil(Nu
 export function codeCost(secs: number, size: PodSize, rates: Pick<CodeRates, "usdPerCoreSec" | "usdPerGibSec" | "usdPerDiskGibSec">): number {
   return micro(secs * (size.vcpu * rates.usdPerCoreSec + size.memGiB * rates.usdPerGibSec + size.diskGiB * (rates.usdPerDiskGibSec ?? 0)));
 }
-/** The hold: the most the call can be charged — its whole timeout, and in a container the idle seconds before it
+/** The hold: the most the call can be charged — its whole timeout, and in a container the idle seconds after it
  *  (at most CONTAINER_IDLE_S: pass `idleS`). */
 export const codeHoldUsd = (o: CodeOptions, size: PodSize, rates: CodeRates, idleS = 0): number => codeCost(o.timeout_s + Math.max(0, idleS), size, rates);
 
@@ -874,6 +875,49 @@ async function markSettled(id: string): Promise<void> {
   await ormRequired().execute(sql`UPDATE code_jobs SET settled_at = now() WHERE id = ${id} AND settled_at IS NULL`);
 }
 
+/** A container call's idle after it is over (`idleS`, the seconds from its end to the next call's take or the
+ *  container's end): added to its charge, never past its hold (the timeout plus CONTAINER_IDLE_S). `q`: the caller's
+ *  transaction. Its hold is settled afterwards (settleContainerJobs, or the sweep). */
+export async function chargeTail(jobId: string, idleS: number, q?: { execute: ReturnType<typeof ormRequired>["execute"] }): Promise<void> {
+  const idle = Math.max(0, Math.min(CONTAINER_IDLE_S, Math.floor(Number.isFinite(idleS) ? idleS : 0)));
+  if (!databaseEnabled()) {
+    const j = mem.get(jobId);
+    if (!j || j.state !== "done" || !j.result) return;
+    j.result = withIdle(j.result, idle, j);
+    j.chargeUsd = j.result.cost_usd;
+    return;
+  }
+  const db = q ?? ormRequired();
+  const r = await db.execute(sql`SELECT charged_secs, options, size, rates FROM code_jobs WHERE id = ${jobId} AND state = 'done' AND settled_at IS NULL FOR UPDATE`);
+  const row = (r.rows as { charged_secs: number; options: CodeOptions; size: CodeSize; rates: CodeRates | null }[])[0];
+  if (!row) return;
+  const secs = Number(row.charged_secs) || 0;
+  const total = Math.min(secs + idle, row.options.timeout_s + CONTAINER_IDLE_S);
+  const usd = row.rates ? codeCost(total, row.size, row.rates) : 0;
+  await db.execute(sql`
+    UPDATE code_jobs SET charge_usd = ${usd}, charged_secs = ${secs + idle},
+      result = CASE WHEN result IS NULL THEN NULL ELSE jsonb_set(jsonb_set(result, '{idle_seconds}', to_jsonb(${idle}::int)), '{cost_usd}', to_jsonb(${usd}::float8)) END
+    WHERE id = ${jobId}`);
+}
+
+/** Container calls that are over and whose idle after them is over too: settled now (each tick), not at the
+ *  five-minute sweep. */
+export async function settleContainerJobs(settle: CodeJobDeps["settle"]): Promise<number> {
+  let n = 0;
+  if (!databaseEnabled()) {
+    for (const j of mem.values()) {
+      if (!j.containerId || !isFinal(j.state) || j.settledAt !== null || (await isTailPending(j.id))) continue;
+      await settleCodeJob(j, settle).then(() => n++, (err) => opsError("code_job.settle_failed", err, { tenant: j.tenant }));
+    }
+    return n;
+  }
+  const rows = (await ormRequired().execute(sql`
+    SELECT * FROM code_jobs j WHERE container_id IS NOT NULL AND state NOT IN ('holding', 'queued', 'running', 'sent') AND settled_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id) LIMIT 200`)).rows as Row[];
+  for (const row of rows) await settleCodeJob(fromRow(row), settle).then(() => n++, (err) => opsError("code_job.settle_failed", err, { tenant: row.tenant }));
+  return n;
+}
+
 /** What one call to a pod gave back: its NDJSON lines, and when — by the
  *  WORKER's clock — the "start" line arrived and the stream ended. */
 export interface CallLines {
@@ -970,7 +1014,8 @@ export async function runCodeJob(job: CodeJob, deps: CodeJobDeps): Promise<void>
   // finish is left to the sweep.
   try {
     const now = await getCodeJob(job.id);
-    if (now && isFinal(now.state) && now.settledAt === null) await settleCodeJob(now, deps.settle);
+    // A container's call whose idle after it is still being counted is settled when that idle is over.
+    if (now && isFinal(now.state) && now.settledAt === null && !(now.containerId && (await isTailPending(now.id)))) await settleCodeJob(now, deps.settle);
   } catch (err) {
     opsError("code_job.settle_failed", err, { tenant: job.tenant });
   }
@@ -1091,8 +1136,6 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "unavailable: the sandbox could not be started; nothing ran"));
     }
     pod = made.pod;
-    // The idle seconds this call is charged (a container's): read before the call, on the database's clock.
-    const idle = job.containerId ? await idleSecondsBefore(job.containerId) : 0;
     if (!(await markSent(job, made.pod))) {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
@@ -1121,7 +1164,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // A stream cut mid-way (the pod died, the command stopped its program, a cancel) leaves a pod no one can vouch
       // for: the container ends. A whole answer, any exit code or a timeout included, leaves it good.
       containerEnd = read.cut ? "broken" : "good";
-      const result = job.containerId ? withIdle(read.result, idle, job) : read.result;
+      const result = read.result;
       // The seconds are capped at the timeout once (readCodeStream), so the result's price and the charge are one number.
       await end("done", { result, chargeUsd: result.cost_usd });
       return;
@@ -1152,7 +1195,7 @@ async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken
   await endContainer(job.containerId);
 }
 
-/** A container call's result with the idle seconds before it: charged at the size given, with its command's seconds,
+/** A container call's result with the idle seconds after it: charged at the size given, with its command's seconds,
  *  never past what its hold covers (the timeout plus CONTAINER_IDLE_S). */
 export function withIdle(r: CodeResult, idleS: number, job: Pick<CodeJob, "size" | "rates" | "options">): CodeResult {
   const idle = Math.max(0, Math.min(CONTAINER_IDLE_S, Math.floor(idleS)));
@@ -1175,7 +1218,7 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
         Object.assign(j, { state: sent ? "unknown" : "failed", chargeUsd: 0, error: sent ? "outcome_unknown: its worker was lost after the call went out" : "timeout: its worker was lost; nothing ran" });
         n++;
       }
-      if (isFinal(j.state) && j.settledAt === null) await settleCodeJob(j, settle).catch((err) => opsError("code_job.settle_failed", err, { tenant: j.tenant }));
+      if (isFinal(j.state) && j.settledAt === null && !(j.containerId && (await isTailPending(j.id)))) await settleCodeJob(j, settle).catch((err) => opsError("code_job.settle_failed", err, { tenant: j.tenant }));
       if (j.state === "holding" && j.createdAt + 120_000 < now) Object.assign(j, { state: "failed", chargeUsd: 0, input: { command: "" }, error: "unavailable: its price was never held; nothing ran" });
       if (isFinal(j.state) && j.settledAt !== null && j.createdAt + 86_400_000 < now) mem.delete(j.id);
     }
@@ -1202,10 +1245,13 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   // meter settles an open row it has not heard from in fifteen minutes at its
   // whole estimate, and a job may live longer than that (a worker lost early
   // in a long command is only swept at the job's deadline).
-  const live = (await db.execute(sql`SELECT hold_id, hold2_id FROM code_jobs WHERE state IN ('holding', 'queued', 'running', 'sent') AND hold_id IS NOT NULL`)).rows as { hold_id: string; hold2_id: string | null }[];
+  const live = (await db.execute(sql`SELECT hold_id, hold2_id FROM code_jobs j WHERE hold_id IS NOT NULL AND (state IN ('holding', 'queued', 'running', 'sent')
+    OR EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id))`)).rows as { hold_id: string; hold2_id: string | null }[];
   for (const h of live) for (const id of [h.hold_id, h.hold2_id]) if (id) await touchCall(id).catch(() => undefined);
   // A worker settles its own job at once; one that has not after a minute is the sweep's.
-  const due = (await db.execute(sql`SELECT * FROM code_jobs WHERE state NOT IN ('queued', 'running', 'sent') AND settled_at IS NULL AND finished_at < now() - interval '1 minute' LIMIT 200`)).rows as Row[];
+  // (A container's call whose idle after it is still being counted waits for that idle to be over.)
+  const due = (await db.execute(sql`SELECT * FROM code_jobs j WHERE state NOT IN ('queued', 'running', 'sent') AND settled_at IS NULL AND finished_at < now() - interval '1 minute'
+    AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id) LIMIT 200`)).rows as Row[];
   for (const row of due) await settleCodeJob(fromRow(row), settle).catch((err) => opsError("code_job.settle_failed", err, { tenant: row.tenant }));
   // Holds no job took: open code_run rows on the meter older than five
   // minutes with no code job naming them. Closed at zero — nothing ran.

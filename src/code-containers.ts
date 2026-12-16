@@ -28,6 +28,8 @@ import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
+// The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
+import { chargeTail } from "./code-jobs.ts";
 
 /** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
 export const CONTAINER_IDLE_S = 300;
@@ -54,6 +56,8 @@ export interface CodeContainer {
   podIp: string | null;
   tokenSealed: string | null;
   podAt: number | null;
+  /** The last call whose idle after it is still being counted (closed at the next take, or the container's end). */
+  tailJob: string | null;
   busyJob: string | null;
   lastEndAt: number | null;
   createdAt: number;
@@ -72,11 +76,11 @@ export const isContainerId = (id: unknown): id is string => typeof id === "strin
 
 type Row = {
   id: string; tenant: string; key_id: string | null; customer: string | null; size: CodeSize; state: ContainerState; pod_name: string | null; pod_ip: string | null;
-  token_sealed: string | null; pod_at: Date | string | null; busy_job: string | null; last_end_at: Date | string | null; created_at: Date | string; expires_at: Date | string; ended_at: Date | string | null;
+  token_sealed: string | null; pod_at: Date | string | null; tail_job?: string | null; busy_job: string | null; last_end_at: Date | string | null; created_at: Date | string; expires_at: Date | string; ended_at: Date | string | null;
 };
 const ms = (d: Date | string) => new Date(d).getTime();
 const fromRow = (r: Row): CodeContainer => ({
-  id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, size: r.size, state: r.state, podName: r.pod_name, podIp: r.pod_ip, tokenSealed: r.token_sealed, podAt: r.pod_at ? ms(r.pod_at) : null,
+  id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, size: r.size, state: r.state, podName: r.pod_name, podIp: r.pod_ip, tokenSealed: r.token_sealed, podAt: r.pod_at ? ms(r.pod_at) : null, tailJob: r.tail_job ?? null,
   busyJob: r.busy_job, lastEndAt: r.last_end_at ? ms(r.last_end_at) : null, createdAt: ms(r.created_at), expiresAt: ms(r.expires_at), endedAt: r.ended_at ? ms(r.ended_at) : null,
 });
 
@@ -85,7 +89,7 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
   const id = newContainerId();
   if (!databaseEnabled()) {
     const expiresAt = now + CONTAINER_DAYS * 86_400_000;
-    mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
+    mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, tailJob: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
     return { id, expiresAt };
   }
   const r = await ormRequired().execute(sql`
@@ -141,14 +145,20 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
     if (c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000) return { gone: "the container's sandbox reached its longest life" };
     if (c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) return { gone: "the container has ended or expired (idle past five minutes)" };
     c.busyJob = job.id;
+    // The last call's idle ends here: charged to it.
+    if (c.tailJob) {
+      await chargeTail(c.tailJob, c.lastEndAt ? (now - c.lastEndAt) / 1000 : 0);
+      c.tailJob = null;
+    }
     return { take: true, hasPod: !!c.podName };
   }
   const q = t ?? ormRequired();
   const r = await q.execute(sql`
     SELECT *, expires_at <= now() AS expired, coalesce(pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
-      (pod_name IS NOT NULL AND coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
+      (pod_name IS NOT NULL AND coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle,
+      extract(epoch FROM now() - last_end_at)::float8 AS idle_s
     FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
-  const row = (r.rows as (Row & { expired: boolean; old: boolean; idle: boolean })[])[0];
+  const row = (r.rows as (Row & { expired: boolean; old: boolean; idle: boolean; idle_s: number | null })[])[0];
   if (!row || row.tenant !== job.tenant) return { gone: "no such container" };
   if (row.state !== "live" || row.expired) return { gone: "the container has ended or expired" };
   if (row.busy_job && row.busy_job !== job.id) return { wait: true };
@@ -156,7 +166,10 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
   // Idle past five minutes: its pod is due to go (the sweep, every tick, ends it and deletes the pod by name) and its
   // idle is no longer charged, so no call runs in it.
   if (row.idle && !row.busy_job) return { gone: "the container has ended or expired (idle past five minutes)" };
-  await q.execute(sql`UPDATE code_containers SET busy_job = ${job.id} WHERE id = ${job.containerId}`);
+  await q.execute(sql`UPDATE code_containers SET busy_job = ${job.id}, tail_job = NULL WHERE id = ${job.containerId}`);
+  // The last call's idle ends here: charged to it, in this same transaction (a claim that waits instead commits
+  // nothing of it: it never reaches this line).
+  if (row.tail_job) await chargeTail(row.tail_job, Number(row.idle_s ?? 0), q);
   return { take: true, hasPod: !!row.pod_name };
 }
 
@@ -211,10 +224,10 @@ export async function idleSecondsBefore(id: string, now = Date.now()): Promise<n
 export async function containerCallEnded(id: string, job: string): Promise<void> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
-    if (c && c.busyJob === job) Object.assign(c, { busyJob: null, lastEndAt: Date.now() });
+    if (c && c.busyJob === job) Object.assign(c, { busyJob: null, lastEndAt: Date.now(), tailJob: job });
     return;
   }
-  await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL, last_end_at = now() WHERE id = ${id} AND busy_job = ${job}`);
+  await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL, last_end_at = now(), tail_job = ${job} WHERE id = ${id} AND busy_job = ${job}`);
 }
 
 /** A call before which nothing ran (no pod made, past its start deadline): the container is free again, its idle
@@ -271,7 +284,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   if (!databaseEnabled()) {
     for (const c of [...mem.values()]) {
       // Ended containers are kept a day (a late request naming one is told it ended), then gone.
-      if (c.state === "ended" && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
+      if (c.state === "ended" && !c.tailJob && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
       if (c.state !== "live") continue;
       const free = !c.busyJob;
       const idle = free && c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
@@ -281,7 +294,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
     }
   } else {
     // Ended containers are kept a day (a late request naming one is told it ended), then gone.
-    await ormRequired().execute(sql`DELETE FROM code_containers WHERE state = 'ended' AND ended_at < now() - interval '1 day'`).catch((err) => opsError("code_container.prune_failed", err));
+    await ormRequired().execute(sql`DELETE FROM code_containers WHERE state = 'ended' AND tail_job IS NULL AND ended_at < now() - interval '1 day'`).catch((err) => opsError("code_container.prune_failed", err));
     const r = await ormRequired().execute(sql`
       WITH due AS (
         SELECT c.id, c.pod_name FROM code_containers c
@@ -297,6 +310,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       FROM due WHERE c.id = due.id RETURNING due.pod_name`).catch((err) => (opsError("code_container.sweep_failed", err), { rows: [] }));
     for (const row of r.rows as { pod_name: string | null }[]) pods.push(row.pod_name);
   }
+  // The idle after each ended container's last call, to its end: charged to that call (and any left by a crash).
+  await closeEndedTails().catch((err) => opsError("code_container.tail_failed", err));
   // Eight at a time: a slow delete never holds the rest. Not deleted: the pod sweep deletes it (its container is no
   // longer live) on its next pass.
   const todo = pods.filter((p): p is string => !!p);
@@ -323,6 +338,43 @@ export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id
   if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size, pod: c.podName, podAt: c.podAt }));
   const r = await (q ?? ormRequired()).execute(sql`SELECT id, size, pod_name AS pod, pod_at FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
   return (r.rows as { id: string; size: CodeSize; pod: string | null; pod_at: Date | string | null }[]).map((x) => ({ id: x.id, size: x.size, pod: x.pod, podAt: x.pod_at ? ms(x.pod_at) : null }));
+}
+
+/** Whether a finished call's idle after it is still being counted (its hold not to be settled yet). */
+export async function isTailPending(jobId: string): Promise<boolean> {
+  if (!databaseEnabled()) return [...mem.values()].some((c) => c.tailJob === jobId);
+  const r = await ormRequired().execute(sql`SELECT 1 FROM code_containers WHERE tail_job = ${jobId} LIMIT 1`);
+  return r.rows.length > 0;
+}
+
+/** Ended containers whose last call's idle is not charged yet: charged to it, from that call's end to the container's
+ *  end (at most CONTAINER_IDLE_S), once each. */
+export async function closeEndedTails(): Promise<number> {
+  let n = 0;
+  if (!databaseEnabled()) {
+    for (const c of mem.values()) {
+      if (c.state !== "ended" || !c.tailJob) continue;
+      const tail = c.tailJob;
+      c.tailJob = null;
+      await chargeTail(tail, c.lastEndAt && c.endedAt ? (c.endedAt - c.lastEndAt) / 1000 : 0);
+      n++;
+    }
+    return n;
+  }
+  const ids = (await ormRequired().execute(sql`SELECT id FROM code_containers WHERE state = 'ended' AND tail_job IS NOT NULL LIMIT 500`)).rows as { id: string }[];
+  for (const { id } of ids) {
+    await ormRequired().transaction(async (t) => {
+      const r = await t.execute(sql`
+        SELECT tail_job, extract(epoch FROM coalesce(ended_at, now()) - last_end_at)::float8 AS idle_s
+        FROM code_containers WHERE id = ${id} AND state = 'ended' AND tail_job IS NOT NULL FOR UPDATE SKIP LOCKED`);
+      const row = (r.rows as { tail_job: string; idle_s: number | null }[])[0];
+      if (!row) return;
+      await chargeTail(row.tail_job, Number(row.idle_s ?? 0), t);
+      await t.execute(sql`UPDATE code_containers SET tail_job = NULL WHERE id = ${id}`);
+      n++;
+    });
+  }
+  return n;
 }
 
 /** The ids of live containers. */

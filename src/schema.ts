@@ -2391,6 +2391,9 @@ export const codeContainers = pgTable(
     tokenSealed: text("token_sealed"),
     /** When its pod was made: past CONTAINER_POD_LIFE_S the cluster stops it, so the sweep ends the container first. */
     podAt: timestamp("pod_at", { withTimezone: true }),
+    /** The last call whose idle after it is still being counted: its charge is closed (idle added, at most
+     *  CONTAINER_IDLE_S) when the next call takes the container or the container ends, then its hold is settled. */
+    tailJob: text("tail_job"),
     /** The job running in it now: one call at a time. */
     busyJob: text("busy_job"),
     /** When its last call ended: the idle clock, and where the next call's charge starts. */
