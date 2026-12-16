@@ -664,7 +664,7 @@ export function platformRunners(tenant: string, keyId: string | null = null, run
 function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool, lookup: typeof getCodeContainer): ToolRunners {
   const own = searxngEnabled();
   const liveContainer = async (id: string) => {
-    const box = await lookup(tenant, id).catch(() => null);
+    const box = await lookup(tenant, id);
     return box?.state === "live" ? { id, expires_at: new Date(box.expiresAt).toISOString() } : null;
   };
   return {
@@ -718,13 +718,15 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
         if ("refused" in made) return { error: made.refused.code, message: made.refused.message };
         id = made.id;
       }
-      const box = await lookup(tenant, id);
+      const box = await lookup(tenant, id).catch(() => undefined);
+      if (box === undefined) return { error: "unavailable", unconfirmedContainerId: id };
       if (!box || box.state === "ended") return { error: "invalid_tool_input" };
       const answer = await runExec({ tenant, keyId, payer, call, containerId: id, size: box.size, signal: ctx.signal })
         .catch(() => ({ error: "unavailable" as const }));
       // A cut job can be visible before its worker marks the container ended.
       if ("result" in answer && answer.result.cut) return answer;
-      const container = await liveContainer(id);
+      const container = await liveContainer(id).catch(() => undefined);
+      if (container === undefined) return { ...answer, unconfirmedContainerId: id };
       return container ? { ...answer, container } : answer;
     },
   };

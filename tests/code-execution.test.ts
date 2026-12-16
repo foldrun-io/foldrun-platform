@@ -179,6 +179,52 @@ test("a cut, a failed lookup after execution, and a container ending during the 
   }
 });
 
+test("the next exec call revalidates the same container after a lookup throws", async () => {
+  const { platformRunners } = await import("../src/server-tool-runners.ts");
+  const { codeSize } = await import("../src/code-jobs.ts");
+  const body = { tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  for (const failedRead of [1, 2]) { // Before or after the first execution.
+    const reads: string[] = [];
+    const runs: string[] = [];
+    const runners = platformRunners("team", null, async ({ containerId }) => {
+      runs.push(containerId);
+      return { via: "test", result: base() };
+    }, async (_tenant, id) => {
+      reads.push(id);
+      if (reads.length === failedRead) throw new Error("lookup failed");
+      return { id, expiresAt: Date.parse(C1.expires_at), size: codeSize("small"), state: "live" };
+    });
+    const rounds = [
+      ...["a", "b"].map((id) => reply([{ type: "tool_use", id, name: st.EXEC_BASH, input: { command: "ls" } }], "tool_use")),
+      reply([{ type: "text", text: "ok" }], "end_turn"),
+    ];
+    const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, runners, { container: C1 });
+    assert.deepEqual(runs, failedRead === 1 ? [C1.id] : [C1.id, C1.id]);
+    assert.deepEqual(reads, Array(failedRead + 3).fill(C1.id));
+    assert.deepEqual((out.body as Json).container, C1);
+  }
+});
+
+test("a hung final container lookup lets the completed reply through after two seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const body = { tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const rounds = [
+    reply([{ type: "tool_use", id: "b", name: st.EXEC_BASH, input: { command: "ls" } }], "tool_use"),
+    reply([{ type: "text", text: "done" }], "end_turn"),
+  ];
+  const started = Promise.withResolvers<void>();
+  const pending = st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, {
+    ...execRunners([], () => ({ result: base(), via: "test", container: C1 })),
+    liveContainer() { started.resolve(); return new Promise<never>(() => {}); },
+  });
+  await started.promise;
+  t.mock.timers.tick(2_000);
+  const msg = (await pending).body as Json;
+  assert.equal(msg.container, undefined);
+  assert.equal(msg.stop_reason, "end_turn");
+  assert.deepEqual((msg.content as Json[]).at(-1), { type: "text", text: "done" });
+});
+
 test("truncated bash streams retain their original byte counts in the caller's block, the next round, and replay", async () => {
   const { modelStreamMax, streamMax } = (await import("../src/code-jobs.ts")).CODE_LIMITS;
   // A UTF-8 character crosses the model's smaller display boundary.

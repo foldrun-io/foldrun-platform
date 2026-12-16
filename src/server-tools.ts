@@ -242,7 +242,7 @@ export type ExecAnswer = (
   | { result: CodeResult; via: string }
   | { error: CodeErrorCode | "not_enabled"; message?: string }
   | WalletRefusal
-) & { container?: ExecContainer };
+) & { container?: ExecContainer; unconfirmedContainerId?: string };
 export interface ExecContainer { id: string; expires_at: string }
 
 /** One model call: the request body (a lowered, non-streaming Messages
@@ -1051,7 +1051,7 @@ interface ToolState {
   vias: Set<string>;
   signal?: AbortSignal;
   /** The container to use for the next call, or null to allocate one. */
-  container: ExecContainer | null;
+  container: string | null;
   containerUsed: boolean;
   deferred: Map<string, Json>;
   found: Set<string>;
@@ -1461,9 +1461,9 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
         call = checked.op;
       }
       if (!runners.exec) return err("unavailable");
-      const got = await runners.exec(call, { container: st.container?.id ?? null, ...(st.signal ? { signal: st.signal } : {}) }).catch((): ExecAnswer => ({ error: "unavailable" }));
-      st.container = got.container ?? null;
-      st.containerUsed = st.container !== null;
+      const got = await runners.exec(call, { container: st.container, ...(st.signal ? { signal: st.signal } : {}) }).catch((): ExecAnswer => ({ error: "unavailable" }));
+      st.container = got.container?.id ?? got.unconfirmedContainerId ?? null;
+      st.containerUsed = got.container !== undefined;
       if ("error" in got) return err(got.error, "message" in got ? got.message : undefined);
       st.ran.exec++;
       st.vias.add(got.via);
@@ -1607,7 +1607,7 @@ function checkToolUrl(input: Json, c: ServerToolConfig, st: ToolState): { url: s
 
 function startState(body: Json, signal?: AbortSignal, container?: ExecContainer | null): ToolState {
   const messages = (Array.isArray(body.messages) ? body.messages : []) as Message[];
-  return { personText: personText(body), allowedUrls: urlsInConversation(messages), used: priorUses(messages), ran: zeroCounts(), vias: new Set<string>(), ...(signal ? { signal } : {}), container: container ?? null, containerUsed: false, deferred: new Map(), found: new Set<string>() };
+  return { personText: personText(body), allowedUrls: urlsInConversation(messages), used: priorUses(messages), ran: zeroCounts(), vias: new Set<string>(), ...(signal ? { signal } : {}), container: container?.id ?? null, containerUsed: false, deferred: new Map(), found: new Set<string>() };
 }
 
 /** What each round gives the model: the lowered tools, then every tool a search in this request loaded, appended
@@ -1657,9 +1657,19 @@ function callableTools(configs: ServerToolConfig[], none?: boolean): Map<string,
 
 /** A container used this turn may have ended during a later model round. */
 async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> {
-  if (!st.containerUsed || !st.container) return {};
-  const container = await runners.liveContainer?.(st.container.id);
-  return container ? { container } : {};
+  if (!st.containerUsed || !st.container || !runners.liveContainer) return {};
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const container = await Promise.race([
+      runners.liveContainer(st.container),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 2_000); }),
+    ]);
+    return container ? { container } : {};
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null } = {}): Promise<LoopResult> {
