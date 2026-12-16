@@ -24,6 +24,7 @@ import {
   addressOf,
   closeAllSocketTriggers,
   heldSocketTriggers,
+  MAX_HELD_PER_ACCOUNT,
   reconcileSocketTriggers,
   setSocketDepsForTest,
   socketSecrets,
@@ -103,6 +104,7 @@ function fake(over: Partial<SocketDeps> = {}): Fake {
   const f: Fake = { delivered: [], states: new Map(), history: [], meters: [], leases: new Set(), lease: true, cursors: new Map() };
   setSocketDepsForTest({
     price: () => 0.01,
+    halted: async () => null,
     funds: async () => null,
     meter: async (_t, s) => void f.meters.push({ secs: s.secs, from: s.from, id: s.id, ...(s.perHour !== undefined ? { perHour: s.perHour } : {}) }),
     readCursor: async (_t, w, flow) => f.cursors.get(`${w}/${flow}`) ?? null,
@@ -1215,6 +1217,50 @@ test("FOL-784: a stopped holder whose last slices could not reach the ledger kee
     ledgerUp = true;
     await reconcileSocketTriggers([]); // settles the orphans
     await until("released", () => released.includes(key));
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a suspended account holds no connection: one held is closed at the next pass, a new one never opened; resumed, it opens again", async () => {
+  const srv = await wsServer();
+  let suspended: string | null = null;
+  const f = fake({ halted: async () => suspended });
+  try {
+    const flow = flowOf(`trigger: websocket\nurl: ${srv.url}`);
+    await reconcileSocketTriggers([want(flow)]);
+    await until("connected", () => stateOf(f)?.state === "connected");
+    suspended = "account acme is suspended: abuse";
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(stateOf(f)?.state, "refused");
+    assert.equal(stateOf(f)?.reason, "suspended");
+    assert.equal(heldSocketTriggers().length, 0, "closed");
+    const peers = srv.peers.length;
+    await reconcileSocketTriggers([want(flow)]);
+    assert.equal(srv.peers.length, peers, "not opened again while suspended");
+    suspended = null;
+    await reconcileSocketTriggers([want(flow)]);
+    await until("reopened", () => stateOf(f)?.state === "connected");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("one account holds at most MAX_HELD_PER_ACCOUNT connections across its projects; the ones held keep their place; another account is not counted against it", async () => {
+  const srv = await wsServer();
+  const f = fake();
+  try {
+    const flows = Array.from({ length: MAX_HELD_PER_ACCOUNT + 3 }, (_, i) => want(flowOf(`trigger: websocket\nurl: ${srv.url}`, `f${String(i).padStart(2, "0")}`), "acme", `w${i % 3}`));
+    const other = want(flowOf(`trigger: websocket\nurl: ${srv.url}`, "z"), "other", "desk");
+    await reconcileSocketTriggers([...flows.slice(3), other]); // 20 held, ordered by name
+    assert.equal(heldSocketTriggers().filter((h) => h.key.startsWith("acme/")).length, MAX_HELD_PER_ACCOUNT);
+    assert.ok(heldSocketTriggers().some((h) => h.key.startsWith("other/")), "another account has its own count");
+    await reconcileSocketTriggers([...flows, other]); // three more, names sorting first
+    const mine = heldSocketTriggers().filter((h) => h.key.startsWith("acme/"));
+    assert.equal(mine.length, MAX_HELD_PER_ACCOUNT, "never past the cap");
+    const first = f.states.get("w0/f00");
+    assert.equal(first?.state, "refused");
+    assert.equal(first?.reason, "limit");
   } finally {
     await srv.close();
   }
