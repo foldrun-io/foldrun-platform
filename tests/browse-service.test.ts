@@ -341,6 +341,35 @@ test("the service: a call that cannot start fails alone; files that cannot come 
   }
 });
 
+// ------------------------------------------------------------ the call's relay
+
+test("the relay survives a browser that resets a tunnel it was refused: a socket's error is that call's, never the service's (FOL-798)", async () => {
+  const { startBrowseRelay } = await import("../src/browse-service.mjs");
+  const relay = await startBrowseRelay("http://127.0.0.1:9", `browse.${"a".repeat(43)}`, "x".repeat(20));
+  const port = Number(new URL(relay.url).port);
+  const uncaught: unknown[] = [];
+  const seen = (e: unknown) => uncaught.push(e);
+  process.on("uncaughtException", seen);
+  try {
+    // A CONNECT with no login is refused (407); Chromium then drops the
+    // socket, sometimes with a reset. The refused socket had no error
+    // listener, so the reset ended the whole browse service (seen once in
+    // ten runs of the Chromium suite, "the connection dropped mid-call").
+    for (let i = 0; i < 20; i++) {
+      await new Promise<void>((done) => {
+        const c = net.connect(port, "127.0.0.1", () => c.write("CONNECT example.test:443 HTTP/1.1\r\nhost: example.test:443\r\n\r\n"));
+        c.once("data", () => { c.resetAndDestroy(); setTimeout(done, 5); });
+        c.on("error", () => {});
+      });
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(uncaught, [], "no socket error went unhandled");
+  } finally {
+    process.off("uncaughtException", seen);
+    relay.close();
+  }
+});
+
 // ------------------------------------------------------------------ the door
 
 async function withProxy<T>(fn: (port: number) => Promise<T>): Promise<T> {
