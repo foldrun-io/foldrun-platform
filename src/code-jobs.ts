@@ -1179,6 +1179,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let podStoppedAt: number | null = null;
   /** The last call's idle being closed to this send (the pod answered): awaited, bounded, before the outcome. */
   let tailClosing: Promise<void> | null = null;
+  // One close for this call (its start and its answer share it); a held row is skipped, never waited on (no
+  // connection kept), and the release or the sweep closes that idle instead.
+  const closeTail = () => closeTailBeforeNext(job.containerId!, false, job.id, null, true).then(() => undefined, (err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
   /** The pod answered the call (a start, or a refusal: alive at the send): no stop is asked then. */
   let started = false;
   /** The last check before the send could not be read: refused as unavailable (not a deadline). */
@@ -1331,7 +1334,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
           kill.unref?.();
           // Seen to start: its pod was alive at the send, so the last call's idle closes now, to that send (kept even
           // if this worker is lost before its outcome is written). Not closed here: its release closes it.
-          if (job.containerId) void closeTailBeforeNext(job.containerId, false, job.id).catch((err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
+          if (job.containerId) tailClosing ??= closeTail();
         },
       });
     } catch {
@@ -1342,7 +1345,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     if (got.answered || got.startAt !== null) {
       started = true;
       // Beside the pod's deletion, never before it (end() waits for it, bounded, before writing the outcome).
-      if (job.containerId) tailClosing = closeTailBeforeNext(job.containerId, false, job.id).then(() => undefined, (err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
+      if (job.containerId) tailClosing ??= closeTail();
     }
     const read = readCodeStream(got, job);
     if ("result" in read) {
@@ -1554,10 +1557,10 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
     const req = http.request({ host: target.host, port: target.port, method: "POST", path: "/call", headers: { "content-type": "application/json", "content-length": data.length, "x-foldrun-code-token": token }, signal }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
-        // Proof of this container's pod only past its token check (400, 409, 413): a 401/403 is another pod at a reused
-        // address, a 5xx not the pod's program.
+        // Proof of this container's pod only from code-service's own refusals past its token check (400, 409, 413):
+        // anything else (another pod's 403, a 404, a redirect, a 5xx) may be someone else at a reused address.
         const s = res.statusCode ?? 0;
-        return refused(s !== 401 && s !== 403 && s < 500);
+        return refused(s === 400 || s === 409 || s === 413);
       }
       answered = true;
       res.setEncoding("utf8");

@@ -1138,6 +1138,8 @@ test("postCodeCall: a refused address is no answer, nor another pod's 403; a ref
     assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, true);
     status = 403;
     assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+    status = 404;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
     status = 502;
     assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
   } finally {
