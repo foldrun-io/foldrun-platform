@@ -160,7 +160,10 @@ export function codePodManifest(o: CodePodSpec, now = new Date()): object {
           // The process limit is the shell's, set before the service starts,
           // so every command and all it forks inherit it.
           // Fails closed: a shell that cannot set the limit starts nothing, and the pod never becomes ready.
-          command: ["/bin/bash", "-c", `ulimit -u ${CODE_PROCESS_MAX} || exit 1; [ "$(ulimit -u)" = "${CODE_PROCESS_MAX}" ] || exit 1; exec node ${PROGRAM_DIR}/service.mjs`],
+          // A container's pod: bash stays PID 1 (no exec; `exit $?` keeps bash from exec-ing its last command), so the
+          // background processes calls leave behind are reaped when they end (bash waits on any child), never
+          // left as zombies filling the process limit.
+          command: ["/bin/bash", "-c", `ulimit -u ${CODE_PROCESS_MAX} || exit 1; [ "$(ulimit -u)" = "${CODE_PROCESS_MAX}" ] || exit 1; ${o.keepProcs ? `node ${PROGRAM_DIR}/service.mjs; exit $?` : `exec node ${PROGRAM_DIR}/service.mjs`}`],
           env: [
             { name: "HOME", value: "/work/home" },
             { name: "FOLDRUN_CODE_TOKEN_ID", value: codeTokenHash(o.token) },
@@ -237,7 +240,9 @@ export async function deleteCodePod(name: string): Promise<void> {
 
 /** Code pods whose job is no longer live (a worker that died): deleted.
  *  Pending ones too, after a grace — a deadline only bounds a started pod. */
-export async function sweepCodePods(keep: (job: string, pod: string) => boolean, graceMs = 60_000): Promise<number> {
+/** `asOf`: when the caller read what `keep` knows: a pod is old enough to go only if it was older than the grace
+ *  THEN (a pod made after that read is never judged by it, however long the deletions take). */
+export async function sweepCodePods(keep: (job: string, pod: string) => boolean, graceMs = 60_000, asOf = Date.now()): Promise<number> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return 0;
   const pods = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.labels.foldrun\\.io/code-job}{"\\t"}{.metadata.creationTimestamp}{"\\n"}{end}`]);
   if (pods.status !== 0) return 0;
@@ -245,7 +250,7 @@ export async function sweepCodePods(keep: (job: string, pod: string) => boolean,
   for (const line of pods.out.split("\n")) {
     const [name, job, createdAt] = line.trim().split("\t");
     if (!name || !job || keep(job, name)) continue;
-    if (!(Date.now() - Date.parse(createdAt ?? "") > graceMs)) continue;
+    if (!(asOf - Date.parse(createdAt ?? "") > graceMs)) continue;
     // A failed delete is not counted; the next sweep tries again.
     if (await deleteCodePod(name).then(() => true, () => false)) n++;
   }

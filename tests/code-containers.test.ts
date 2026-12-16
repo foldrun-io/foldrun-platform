@@ -300,9 +300,11 @@ test("a call after five minutes idle finds its container ended, even before the 
   await settle();
   assert.match((await cj.getCodeJob("cj_i"))?.error ?? "", /idle past five minutes/);
   assert.equal(f.calls.length, 0, "nothing sent to a pod whose idle is no longer charged");
+  // The next tick's sweep ends it and deletes its pod by name.
+  const deleted: string[] = [];
+  await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true);
+  assert.deepEqual(deleted, ["pod-idle"]);
   assert.equal((await boxes.readContainer(c.id))?.state, "ended");
-  // Its pod is no one's now: the pod sweep deletes it.
-  assert.equal(boxes.keepContainerPod(await boxes.liveContainerPods(), c.id, "pod-idle"), false);
 });
 
 test("the pod sweep keeps a live container's own pod and one being made, never another pod under its label", async () => {
@@ -314,6 +316,9 @@ test("the pod sweep keeps a live container's own pod and one being made, never a
   boxes.patchContainerForTests(c.id, { podName: null, busyJob: "cj_making" });
   pods = await boxes.liveContainerPods();
   assert.equal(boxes.keepContainerPod(pods, c.id, "pod-new"), true, "a busy container may be making its pod");
+  boxes.patchContainerForTests(c.id, { podName: "pod-own", busyJob: "cj_running" });
+  pods = await boxes.liveContainerPods();
+  assert.equal(boxes.keepContainerPod(pods, c.id, "pod-stray"), false, "busy with a pod named: a stray beside it still goes");
   assert.equal(boxes.keepContainerPod(pods, "container_gone0000", "pod-x"), false);
 });
 
@@ -332,6 +337,25 @@ test("a worker that has not loaded the team's key yet frees the container untouc
   assert.equal(row?.busyJob, null);
   assert.deepEqual(f.deleted, []);
   assert.match((await cj.getCodeJob("cj_k"))?.error ?? "", /^unavailable: .*try again/);
+});
+
+test("room: a container's pod is counted once, between calls too, at its size; not again when listed", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_r", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // Its call is over; its pod still holds the room.
+  let r = await cj.codeReservations("acme", []);
+  assert.deepEqual(r, { gib: 1, cpu: 1, disk: 2, count: 1 });
+  r = await cj.codeReservations("acme", [{ metadata: { name: "pod-1", labels: { "foldrun.io/code-job": c.id } } }] as never);
+  assert.equal(r.count, 0, "counted from the listing");
+  // A call running in it is not counted twice.
+  await inBox("cj_r2", c.id);
+  const gate = new Promise<void>(() => {});
+  void cj.drainCodeJobs(fakeDeps({ call: async (o) => (o.onStart?.(), await gate, okLines()) }).deps);
+  await settle();
+  assert.equal((await cj.codeReservations("acme", [])).count, 1);
 });
 
 test("a team deleted: its containers end", async () => {
@@ -408,4 +432,17 @@ test("background processes live between a container's calls; one holding the out
     if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {}
     server.close();
   }
+});
+
+test("a container's pod: background processes kept, bash stays PID 1 to reap them; a one-call pod execs node as before", async () => {
+  const pods = await import("../src/code-pods.ts");
+  const spec = { token: "t".repeat(32), seg: "acme", job: "container_abcdef12", size: SMALL, configMap: "cm", deadlineSec: 100, timeoutMaxS: 900 };
+  type M = { spec: { containers: { command: string[]; env: { name: string; value: string }[] }[] } };
+  const box = (pods.codePodManifest({ ...spec, keepProcs: true }) as M).spec.containers[0]!;
+  const one = (pods.codePodManifest(spec) as M).spec.containers[0]!;
+  assert.match(box.command[2]!, /; node \S+\/service\.mjs; exit \$\?$/);
+  assert.ok(!box.command[2]!.includes("exec node"));
+  assert.ok(box.env.some((e) => e.name === "FOLDRUN_CODE_KEEP_PROCS" && e.value === "1"));
+  assert.match(one.command[2]!, /exec node \S+\/service\.mjs$/);
+  assert.ok(!one.env.some((e) => e.name === "FOLDRUN_CODE_KEEP_PROCS"));
 });

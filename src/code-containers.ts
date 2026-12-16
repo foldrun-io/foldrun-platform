@@ -127,10 +127,7 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
     if (c.state !== "live" || c.expiresAt <= now) return { gone: "the container has ended or expired" };
     if (c.busyJob && c.busyJob !== job.id) return { wait: true };
     if (c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000) return { gone: "the container's sandbox reached its longest life" };
-    if (c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) {
-      Object.assign(c, { state: "ended", endedAt: now, podName: null, podIp: null, tokenSealed: null, podAt: null });
-      return { gone: "the container has ended or expired (idle past five minutes)" };
-    }
+    if (c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) return { gone: "the container has ended or expired (idle past five minutes)" };
     c.busyJob = job.id;
     return { take: true, hasPod: !!c.podName };
   }
@@ -144,12 +141,9 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
   if (row.state !== "live" || row.expired) return { gone: "the container has ended or expired" };
   if (row.busy_job && row.busy_job !== job.id) return { wait: true };
   if (row.old) return { gone: "the container's sandbox reached its longest life" };
-  // Idle past five minutes: its pod is due to go (the sweep may not have come yet) and its idle is no longer charged,
-  // so it ends here; the pod sweep deletes the pod of a container no longer live.
-  if (row.idle && !row.busy_job) {
-    await q.execute(sql`UPDATE code_containers SET state = 'ended', ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL WHERE id = ${job.containerId}`);
-    return { gone: "the container has ended or expired (idle past five minutes)" };
-  }
+  // Idle past five minutes: its pod is due to go (the sweep, every tick, ends it and deletes the pod by name) and its
+  // idle is no longer charged, so no call runs in it.
+  if (row.idle && !row.busy_job) return { gone: "the container has ended or expired (idle past five minutes)" };
   await q.execute(sql`UPDATE code_containers SET busy_job = ${job.id} WHERE id = ${job.containerId}`);
   return { take: true, hasPod: !!row.pod_name };
 }
@@ -279,7 +273,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
 }
 
 /** The live containers' pods, for the pod sweep (a container's pod carries the container's id as its code-job label):
- *  a pod is kept only when its container is live and names it, or is busy (its pod being made). */
+ *  a pod is kept only when its container is live and names it, or names none and is busy (its pod being made). */
 export async function liveContainerPods(): Promise<Map<string, { pod: string | null; busy: boolean }>> {
   if (!databaseEnabled()) return new Map([...mem.values()].filter((c) => c.state === "live").map((c) => [c.id, { pod: c.podName, busy: !!c.busyJob }]));
   const r = await ormRequired().execute(sql`SELECT id, pod_name, busy_job FROM code_containers WHERE state = 'live'`);
@@ -287,8 +281,15 @@ export async function liveContainerPods(): Promise<Map<string, { pod: string | n
 }
 export const keepContainerPod = (boxes: Map<string, { pod: string | null; busy: boolean }>, label: string, name: string): boolean => {
   const c = boxes.get(label);
-  return !!c && (c.pod === name || c.busy);
+  return !!c && (c.pod === name || (c.busy && c.pod === null));
 };
+
+/** A team's live containers that hold a pod's room: with a pod, or busy (making one). */
+export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id: string; size: CodeSize }[]> {
+  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size }));
+  const r = await (q ?? ormRequired()).execute(sql`SELECT id, size FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
+  return r.rows as { id: string; size: CodeSize }[];
+}
 
 /** The ids of live containers. */
 export async function liveCodeContainerIds(): Promise<Set<string>> {

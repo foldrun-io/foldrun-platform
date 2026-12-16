@@ -198,15 +198,17 @@ if (!url) {
     assert.ok(deleted.includes("pod-done"));
   });
 
-  test("a call after five minutes idle ends the container at its claim, in the database", async () => {
+  test("a call after five minutes idle runs nothing; the sweep ends the container and deletes its pod", async () => {
     const t = tenant();
     const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-i', pod_ip = '10.0.0.9', pod_at = now(), last_end_at = now() - interval '301 seconds' WHERE id = ${c.id}`);
     await queue(t, `cj_${t}_i`, c.id);
     const j = await cj.claimForTests(deps().d, t);
     assert.equal(j?.state, "failed");
+    const deleted: string[] = [];
+    await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true);
+    assert.ok(deleted.includes("pod-i"), "the next sweep ends it and deletes its pod by name");
     assert.equal((await boxes.readContainer(c.id))?.state, "ended");
-    assert.equal(boxes.keepContainerPod(await boxes.liveContainerPods(), c.id, "pod-i"), false);
   });
 
   test("a pod near its life: its container takes no call, and once free the sweep ends it", async () => {
@@ -236,6 +238,7 @@ if (!url) {
     const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
     await queue(t, `cj_${t}_r`, c.id);
     await orm().execute(sql`UPDATE code_jobs SET state = 'running' WHERE id = ${`cj_${t}_r`}`);
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'p', busy_job = ${`cj_${t}_r`} WHERE id = ${c.id}`);
     const listed = [{ metadata: { name: "p", labels: { "foldrun.io/code-job": c.id } } }] as never;
     assert.equal((await cj.codeReservations(t, listed)).count, 0, "counted from the pod's listing, not twice");
     assert.equal((await cj.codeReservations(t, [])).count, 1);

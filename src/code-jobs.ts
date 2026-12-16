@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containerCallEnded, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -577,11 +577,20 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
     : ((await (q ?? ormRequired()).execute(sql`SELECT * FROM code_jobs WHERE tenant = ${tenant} AND state IN ('running', 'sent')`)).rows as Row[]).map(fromRow);
   const t = { gib: 0, cpu: 0, disk: 0, count: 0 };
   for (const j of jobs) {
-    // A container's pod carries the container's id as its code-job label: once listed it is counted from the listing.
-    if (seen.has(j.id) || (j.containerId && seen.has(j.containerId))) continue;
+    // A container's call is counted by its container, below, once.
+    if (seen.has(j.id) || j.containerId) continue;
     t.gib += j.size.memGiB;
     t.cpu += j.size.vcpu;
     t.disk += j.size.diskGiB;
+    t.count += 1;
+  }
+  // code_execution's containers holding a pod, or making one (busy), between calls too: the pod keeps its room while
+  // it waits. Counted from the listing once listed (its pod carries the container's id as its code-job label).
+  for (const c of await containersHoldingRoom(tenant, q)) {
+    if (seen.has(c.id)) continue;
+    t.gib += c.size.memGiB;
+    t.cpu += c.size.vcpu;
+    t.disk += c.size.diskGiB;
     t.count += 1;
   }
   // Steps' pods admitted on any worker and not listed yet (pod_reservations, reserveFlowPod).
