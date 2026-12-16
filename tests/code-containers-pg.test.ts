@@ -210,6 +210,19 @@ if (!url) {
     assert.ok(deleted.includes("pod-done"));
   });
 
+  test("a worker lost after writing a call's outcome: the sweep charges that call the idle since it finished", async () => {
+    const t = tenant();
+    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    await queue(t, `cj_${t}_lw`, c.id);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', charged_secs = 1, charge_usd = ${cj.codeCost(1, SMALL, RATES)}, finished_at = now() - make_interval(secs => ${boxes.LOST_GRACE_S + 30}) WHERE id = ${`cj_${t}_lw`}`);
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-lw', busy_job = ${`cj_${t}_lw`} WHERE id = ${c.id}`);
+    await boxes.sweepCodeContainers(async () => {}, () => false);
+    const j = (await orm().execute(sql`SELECT charged_secs FROM code_jobs WHERE id = ${`cj_${t}_lw`}`)).rows as { charged_secs: number }[];
+    const idle = Number(j[0]!.charged_secs) - 1;
+    assert.ok(idle >= boxes.LOST_GRACE_S + 30 - 1 && idle <= boxes.LOST_GRACE_S + 32, String(idle));
+    assert.equal((await boxes.readContainer(c.id))?.tailJob, null);
+  });
+
   test("a call after five minutes idle runs nothing; the sweep ends the container and deletes its pod", async () => {
     const t = tenant();
     const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });

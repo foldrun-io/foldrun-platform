@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, endContainer, closeTailAtSend, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -781,6 +781,11 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
 
 /** One claim, of one account's jobs only: the Postgres tests' way in. */
 export const claimForTests = (deps: CodeJobDeps, tenant: string) => claim(deps, Date.now(), tenant);
+/** For tests: change an in-process job's row as time would. */
+export function patchJobForTests(id: string, patch: Partial<CodeJob>): void {
+  const j = mem.get(id);
+  if (j) Object.assign(j, patch);
+}
 
 /** running → sent, only for a job still ours, not cancelled, before its
  *  start deadline: the conditional write before the one call. */
@@ -919,10 +924,13 @@ export async function settleContainerJobs(settle: CodeJobDeps["settle"], budgetM
     const rows = (await ormRequired().execute(sql`
       SELECT * FROM code_jobs j WHERE container_id IS NOT NULL AND state NOT IN ('holding', 'queued', 'running', 'sent') AND settled_at IS NULL
         AND NOT (${JSON.stringify(failed)}::jsonb ? id)
-        AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id OR c.busy_job = j.id)
+        AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.id = j.container_id AND (c.tail_job = j.id OR c.busy_job = j.id))
       ORDER BY finished_at LIMIT 200`)).rows as Row[];
-    for (const row of rows) await settleCodeJob(fromRow(row), settle).then(() => n++, (err) => (failed.push(row.id), opsError("code_job.settle_failed", err, { tenant: row.tenant })));
-    if (rows.length < 200 || Date.now() > until) return n;
+    for (const row of rows) {
+      if (Date.now() > until) return n;
+      await settleCodeJob(fromRow(row), settle).then(() => n++, (err) => (failed.push(row.id), opsError("code_job.settle_failed", err, { tenant: row.tenant })));
+    }
+    if (rows.length < 200) return n;
   }
 }
 
@@ -1154,13 +1162,20 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }
+    // The idle after the container's last call ends now, charged to that call — only for a call that will still go
+    // out (not cancelled, not at its start deadline): one that will not leaves that idle counting.
+    let closedTail: string | null = null;
+    if (job.containerId) {
+      const t = await closeTailAtSend(job.containerId, job.id);
+      if ("refused" in t) abort.abort();
+      else closedTail = t.closed;
+    }
     // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet.
     if (abort.signal.aborted) {
+      if (job.containerId && closedTail) await reopenTail(job.containerId, job.id, closedTail);
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }
-    // The idle after the container's last call ends now: charged to that call.
-    if (job.containerId) await closeTailAtSend(job.containerId, job.id);
     sent = true;
     let got: CallLines;
     try {
@@ -1262,12 +1277,12 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   // whole estimate, and a job may live longer than that (a worker lost early
   // in a long command is only swept at the job's deadline).
   const live = (await db.execute(sql`SELECT hold_id, hold2_id FROM code_jobs j WHERE hold_id IS NOT NULL AND (state IN ('holding', 'queued', 'running', 'sent')
-    OR EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id))`)).rows as { hold_id: string; hold2_id: string | null }[];
+    OR EXISTS (SELECT 1 FROM code_containers c WHERE c.id = j.container_id AND c.tail_job = j.id))`)).rows as { hold_id: string; hold2_id: string | null }[];
   for (const h of live) for (const id of [h.hold_id, h.hold2_id]) if (id) await touchCall(id).catch(() => undefined);
   // A worker settles its own job at once; one that has not after a minute is the sweep's.
   // (A container's call whose idle after it is still being counted waits for that idle to be over.)
   const due = (await db.execute(sql`SELECT * FROM code_jobs j WHERE state NOT IN ('queued', 'running', 'sent') AND settled_at IS NULL AND finished_at < now() - interval '1 minute'
-    AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.tail_job = j.id OR c.busy_job = j.id) LIMIT 200`)).rows as Row[];
+    AND NOT EXISTS (SELECT 1 FROM code_containers c WHERE c.id = j.container_id AND (c.tail_job = j.id OR c.busy_job = j.id)) LIMIT 200`)).rows as Row[];
   for (const row of due) await settleCodeJob(fromRow(row), settle).catch((err) => opsError("code_job.settle_failed", err, { tenant: row.tenant }));
   // Holds no job took: open code_run rows on the meter older than five
   // minutes with no code job naming them. Closed at zero — nothing ran.

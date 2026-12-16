@@ -138,16 +138,34 @@ test("a call that takes the container but is never sent leaves the last call's i
   await inBox("cj_a", c.id);
   await cj.drainCodeJobs(f.deps);
   await settle();
-  // The next call is cancelled after it took the container, before it was sent.
-  const g = fakeDeps({ call: async () => { throw new Error("never sent"); } });
+  // The next call takes the container (claimed), then is cancelled before it is sent.
+  const g = fakeDeps();
   await inBox("cj_b", c.id);
-  const realTake = g.deps.room;
-  g.deps.room = realTake;
+  const claimed = await cj.claimForTests(g.deps, "acme");
+  assert.equal(claimed?.id, "cj_b");
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, "cj_b", "it holds the container");
+  assert.equal(await boxes.isTailPending("cj_a"), true, "taking it does not end the last call's idle");
   await cj.cancelCodeJob("cj_b");
-  await cj.drainCodeJobs(g.deps);
-  await settle();
+  await cj.runCodeJob(claimed!, g.deps);
+  assert.equal(g.calls.length, 0);
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, null);
   assert.equal(await boxes.isTailPending("cj_a"), true, "still counted: no call took over the pod");
   assert.equal((await cj.getCodeJob("cj_a"))?.result?.idle_seconds, undefined);
+});
+
+test("a worker lost after writing a call's outcome: the sweep charges that call the idle since it finished", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_lost", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // As if its worker died before freeing the container: busy with a done call, finished 60 s ago, no tail.
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_lost", tailJob: null, lastEndAt: null });
+  cj.patchJobForTests("cj_lost", { finishedAt: Date.now() - 60_000 });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
+  const after = await cj.getCodeJob("cj_lost");
+  assert.ok(after?.result?.idle_seconds === 60 || after?.result?.idle_seconds === 61, String(after?.result?.idle_seconds));
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 1);
 });
 
 test("a finished call is never settled while its container still names it as running (before its idle is registered)", async () => {
