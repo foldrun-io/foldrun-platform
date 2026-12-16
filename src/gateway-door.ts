@@ -61,6 +61,7 @@ import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
+import { normalizeToolNames } from "./tool-names.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
@@ -2245,7 +2246,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     fetchPage: (url, opts) => priced("web_fetch", () => inner.fetchPage(url, opts), { error: "unavailable" as const }),
     // Charged only when the page came back (a cut-off or failed browse is free).
     ...(browse ? { browse: (input, ctx) => priced("web_browse", () => browse(input, ctx), { error: "unavailable" as const }) } : {}),
-    // foldrun_extract (FOL-569): held and charged inside the extraction (extract.ts extractFile) — the parser's
+    // file_extract (FOL-569): held and charged inside the extraction (extract.ts extractFile) — the parser's
     // bound held before the work, settled at the pages and minutes it read — on the round's payer, as code_run is.
     ...(inner.extract ? { extract: (input, ctx) => inner.extract!(input, { ...ctx, payer: payerOf() }) } : {}),
     // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
@@ -2457,15 +2458,24 @@ export function fileReadFailure(res: http.ServerResponse, tenant: string, err: u
 
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
-  const raw = opts.body ?? await readBody(req);
+  let raw = opts.body ?? await readBody(req);
   if (raw === "too-large" || raw.length > MAX_BODY) return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
+  const parsed = jsonObject(raw);
+  let names: ReturnType<typeof normalizeToolNames>;
+  try {
+    names = parsed ? normalizeToolNames(parsed) : undefined;
+  } catch (err) {
+    if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, "server_tool_not_offered");
+    throw err;
+  }
+  if (names) raw = Buffer.from(JSON.stringify(parsed));
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
   let body = kept.body ?? raw;
-  const json = jsonObject(body);
+  const json = body === raw ? parsed : jsonObject(body);
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
   const reading = new AbortController();
   const stop = () => reading.abort();
@@ -2508,7 +2518,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
       const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObject(ruled)! : json, offered,
         "provider" in route && route.provider === "anthropic");
       lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
-      return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
+      return serveServerTools(req, res, who, opts, request, configs, null, names, { optIn, prepareRound });
     }
     configs = serverToolsOf(json);
     const id = requestedContainer(json, configs);
@@ -2546,7 +2556,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
   if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
-  return serveServerTools(req, res, who, opts, json, configs, container);
+  return serveServerTools(req, res, who, opts, json, configs, container, names);
 }
 
 /** The request names Anthropic's code_execution among its tools. */
@@ -2721,7 +2731,7 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
 }
 
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
-  added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
+  names: ReturnType<typeof normalizeToolNames>, added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
@@ -2796,7 +2806,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // web_browse is a no-run job with its own grant, so a step's own model
   // calls (through its lease, network-held) never get it (Codex): only the
   // step's own tools reach the web for it, under its network: list. Nor
-  // foldrun_extract: a step reads files with its own extract tool (the
+  // file_extract: a step reads files with its own extract tool (the
   // egress proxy's /text door, its lease's place and network: list). Nor
   // docs_read: a step has the gallery docs tool, under its network: list.
   const base = serverToolRunnersFn(who.tenant, who.keyId ?? null);
@@ -2851,7 +2861,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       },
       write(text) {
         if (res.destroyed || res.writableEnded) return;
-        const ok = res.write(text);
+        const ok = res.write(names?.event(text) ?? text);
         keep?.wrote(text);
         // The caller's socket is full: the loop waits, and so the round's
         // provider stream waits behind it, instead of piling up here.
@@ -2908,6 +2918,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   }
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
+  if (!Buffer.isBuffer(done.body)) names?.message(done.body);
   // Once the keepalive has sent the headers, carry Retry-After verbatim in the error.
   const retryAfter = json.speed === "fast" && done.status === 429 && keep.committed() ? done.headers["retry-after"] : undefined;
   if (creditsInBody || retryAfter) {
