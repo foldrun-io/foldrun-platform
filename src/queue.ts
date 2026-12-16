@@ -246,7 +246,8 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
   // The prices it starts under (30 Oct 2026), taken before its hold, so the
   // payer rule stamped on it (FOL-784) is the one the hold was judged by,
   // not one a settings change made while a run.before hook ran (Codex review).
-  const snapshot = billing().priceSnapshot?.() ?? null;
+  // Stamped with the cloud's payer rule for this team (S8, cloudPayerMark).
+  const snapshot = billing().priceSnapshot?.(tenant) ?? null;
   // FOL-595: the member it is admitted for, on the hold (recorded only).
   const hold = await reserveAdmission(tenant, workspace, flow, payer, billing().claudeOnlyAt?.(snapshot));
   // A run admitted on the plan pot names its reservation (FOL-713 B3b-4):
@@ -911,7 +912,7 @@ export async function enqueueSharedRun(
   let hold: string | null;
   // The prices, and the payer rule its hold is judged by (FOL-784), taken
   // before the hold, as admitNow does.
-  const pricing = billing().priceSnapshot?.() ?? null;
+  const pricing = billing().priceSnapshot?.(tenant) ?? null;
   try {
     await assertAccountActive(tenant);
     await assertNotPaused(tenant, workspace);

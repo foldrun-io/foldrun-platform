@@ -226,7 +226,7 @@ export async function ensureBrowsePod(o: { token: string; tenant: string; runPod
   }
   const name = browsePodName(o.token);
   const uid = await runPodUid(o.runPod);
-  const snapshot = billing().priceSnapshot?.() ?? null;
+  const snapshot = billing().priceSnapshot?.(o.tenant) ?? null;
   // The manifests first: one that cannot be built takes no hold (Codex r5).
   const pod = stampPricing(browsePodManifest({ token: o.token, seg, runPod: o.runPod, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, ...(uid ? { runPodUid: uid } : {}) }), snapshot);
   const docs = [browsePolicyManifest(), browseHeadlessService(), pod].map((x) => JSON.stringify(x)).join("\n---\n");

@@ -1541,6 +1541,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "pod_at": {
+          "name": "pod_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tail_job": {
+          "name": "tail_job",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "busy_job": {
           "name": "busy_job",
           "type": "text",

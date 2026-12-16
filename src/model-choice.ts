@@ -27,7 +27,7 @@ import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
-import { knownFunded, knownUnfunded, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 import { bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -335,18 +335,44 @@ export function supplyCredentialSet(provider: SupplyProviderName): boolean {
 /** Why a provider cannot be offered now, or null when it can: listed, the
  *  platform can carry its calls (its key or a login, supplyCredentialSet), and (except Anthropic, whose tier words the
  *  runtime knows) its tiers are set. */
-export function providerUnavailable(provider: SupplyProviderName): string | null {
+export function providerUnavailable(provider: SupplyProviderName, door: SupplyDoor = "messages"): string | null {
   if (!offeredProviders().includes(provider)) return `${provider} is not offered on this platform`;
-  if (!supplyCredentialSet(provider)) return `${provider} is not available on this platform right now`;
+  if (!supplyCredentialSet(provider) && !(door === "run" && provider === "anthropic" && claudePoolReady() && process.env.FOLDRUN_MODEL_DOOR === "1")) return `${provider} is not available on this platform right now`;
   if (provider !== "anthropic" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
   // Bedrock is spoken only at foldrun's door: a step must go there (Codex review).
   if (provider === "bedrock" && process.env.FOLDRUN_MODEL_DOOR !== "1") return `${SUPPLY_TITLES.bedrock}'s models run only through foldrun's model door, which this platform has not turned on`;
   return null;
 }
 
-/** The providers an account could choose now. */
-export function availableProviders(): SupplyProviderName[] {
-  return (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).filter((p) => providerUnavailable(p) === null);
+/** The providers an account could choose now. At the run door, Claude
+ *  carried by the login pool alone comes after every provider with its own
+ *  credential: a pool the database holds may have no login in it, and must
+ *  not push out a provider that works (Codex). */
+export function availableProviders(door: SupplyDoor = "messages"): SupplyProviderName[] {
+  const all = (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).filter((p) => providerUnavailable(p, door) === null);
+  const poolOnly = (p: SupplyProviderName) => p === "anthropic" && !supplyCredentialSet(p);
+  return [...all.filter((p) => !poolOnly(p)), ...all.filter(poolOnly)];
+}
+
+/** Which door's reading a run of this team takes: the pool route is the
+ *  cloud payer's only (gateway-door cloudOnPool); a team on the operator's
+ *  credential is read as before (Codex). */
+function runDoorOf(tenant: string, door: SupplyDoor): SupplyDoor {
+  return door === "run" && cloudPayerMark(tenant).topUpsOnly ? "run" : "messages";
+}
+
+/** The platform keeps a pool of Claude logins (billing().loginPool): a run's
+ *  Claude calls go on it, metered to the wallet, where there is no Anthropic
+ *  API key (dev and prod hold none; owner, 16 Dec 2026) — only through
+ *  foldrun's model door, which carries them there (providerUnavailable;
+ *  Codex). A hosted install with a database but no logins is not told
+ *  apart here: its calls wait as "busy" (known, 16 Dec 2026). */
+function claudePoolReady(): boolean {
+  try {
+    return billing().loginPool?.() != null;
+  } catch {
+    return false;
+  }
 }
 
 const FUNDS_EVERY_MS = 15_000;
@@ -436,12 +462,12 @@ export async function setSupplyFundsForTests(reader: ((tenant: string) => Promis
  *  (no key, no tiers, foldrun's models off or refused to this account, no
  *  bought credit to pay for a call) the account runs as it did before, and
  *  is not refused. */
-export function defaultSupplyProvider(tenant: string): SupplyProviderName | null {
+export function defaultSupplyProvider(tenant: string, door: SupplyDoor = "messages"): SupplyProviderName | null {
   const name = String(setting("models.supply.default_provider.plan") ?? "").trim();
   if (!name || !isSupplyProvider(name)) return null;
   if (modelChoiceOf(tenant).version !== 0) return null;
   if (accountModelBlock((n) => getSecret(tenant, n)?.value ?? null)) return null;
-  if (!supplyStanding(tenant).ok || providerUnavailable(name) !== null) return null;
+  if (!supplyStanding(tenant).ok || providerUnavailable(name, runDoorOf(tenant, door)) !== null) return null;
   // A wallet-only default only for an account known to have top-ups: a
   // default is not a choice (Codex review).
   if (walletOnlyProvider(name) && !knownFunded(tenant)) return null;
@@ -462,10 +488,10 @@ export function ownModelKeysOn(): boolean {
 
 /** The provider an account runs on when own keys are off and it chose none:
  *  the plan's default provider, else the first foldrun's models offers. */
-function forcedProvider(): SupplyProviderName | null {
+function forcedProvider(door: SupplyDoor): SupplyProviderName | null {
   const named = String(setting("models.supply.default_provider.plan") ?? "").trim();
-  if (named && isSupplyProvider(named) && providerUnavailable(named) === null) return named;
-  return availableProviders()[0] ?? null;
+  if (named && isSupplyProvider(named) && providerUnavailable(named, door) === null) return named;
+  return availableProviders(door)[0] ?? null;
 }
 
 /** core platform.modelSupply: the runner's answer for one account — and,
@@ -474,8 +500,8 @@ function forcedProvider(): SupplyProviderName | null {
  *  answered only for an account that runs on foldrun's models at all, on
  *  the same terms as a chosen provider: its standing, the provider
  *  offered; Claude on the account's subscription stays on its login. */
-export function modelSupplyFor(tenant: string, want?: { provider: SupplyProviderName; model?: string }): SupplyAnswer {
-  const base = accountSupply(tenant);
+export function modelSupplyFor(tenant: string, want: { provider: SupplyProviderName; model?: string } | undefined, door: SupplyDoor): SupplyAnswer {
+  const base = accountSupply(tenant, door);
   if (!want || !isSupplyProvider(want.provider)) return base;
   if (base.kind === "none") return base;
   if (base.kind === "refused") {
@@ -488,16 +514,18 @@ export function modelSupplyFor(tenant: string, want?: { provider: SupplyProvider
     // Own keys off and no choice: the refusal was the forced default's (a
     // wallet-only one with no top-ups, say); a step naming another provider
     // is answered for that one (Codex review).
-    if (!ownModelKeysOn() && (chosen.source !== "foldrun" || !chosen.provider)) return supplyAnswer(tenant, want.provider, want.model);
+    if (!ownModelKeysOn() && (chosen.source !== "foldrun" || !chosen.provider)) return supplyAnswer(tenant, want.provider, want.model, door);
     if (chosen.source !== "foldrun" || !chosen.provider) return base;
-    return supplyAnswer(tenant, want.provider, want.model);
+    return supplyAnswer(tenant, want.provider, want.model, door);
   }
-  // Claude on the account's subscription stays on its login.
-  if (base.via === "login" && want.provider === "anthropic") return base;
-  if (want.provider === "anthropic" && onSubscription(tenant)) return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
+  // Claude on the account's subscription stays on its login — at the
+  // /v1/messages door, and for a run only where foldrun's model door is off
+  // (accountSupply keeps it there; Codex). Otherwise a run never (16 Dec 2026).
+  if (base.via === "login" && want.provider === "anthropic" && (door === "messages" || process.env.FOLDRUN_MODEL_DOOR !== "1")) return base;
+  if (door === "messages" && want.provider === "anthropic" && onSubscription(tenant)) return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
   // The same provider too: the answer then carries the named model's own
   // output ceiling, which a tier map may not hold (Codex review).
-  return supplyAnswer(tenant, want.provider, want.model);
+  return supplyAnswer(tenant, want.provider, want.model, door);
 }
 
 /**
@@ -522,7 +550,8 @@ export type AccountRoute =
   | { kind: "refused"; reason: string };
 
 export function accountRoute(tenant: string, want?: { provider: SupplyProviderName; model?: string }): AccountRoute {
-  const answer = modelSupplyFor(tenant, want);
+  // The gateway's own door: a direct /v1/messages call, where a plan pays.
+  const answer = modelSupplyFor(tenant, want, "messages");
   if (answer.kind === "foldrun") return answer.via === "login" ? { kind: "login" } : { kind: "supply", provider: answer.provider };
   if (answer.kind === "refused") return { kind: "refused", reason: answer.reason };
   // Not on foldrun's models: the account's stored key where own keys are on,
@@ -535,7 +564,14 @@ export function accountRoute(tenant: string, want?: { provider: SupplyProviderNa
   return { kind: "refused", reason: "this account has no model key — add one in Settings → Models, or choose foldrun's models there" };
 }
 
-function accountSupply(tenant: string): SupplyAnswer {
+/** Who asks: a direct `/v1/messages` call on the team's key (the
+ *  subscription door: Claude Code, koder on a laptop, the team's apps), or
+ *  a run in the cloud (owner, 16 Dec 2026: "we have one subscription which
+ *  is /v1/messages … the rest is platform"). Only the first may ride the
+ *  team's Claude subscription; a run is foldrun's models on the wallet. */
+export type SupplyDoor = "messages" | "run";
+
+function accountSupply(tenant: string, door: SupplyDoor): SupplyAnswer {
   // Never read yet (the store would not answer at boot): which key this
   // account chose is unknown, so nothing runs as if it were "own" — the
   // account's stored key could be spent against its choice (Codex review).
@@ -545,32 +581,55 @@ function accountSupply(tenant: string): SupplyAnswer {
   // API key, and not metered — the egress proxy sends it through the
   // gateway's login path (SupplyGrant.via "login"), which asks the plan
   // again and counts the call in the plan's windows.
-  if (onSubscription(tenant)) return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
+  if (door === "messages" && onSubscription(tenant)) return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
+  // Without foldrun's model door the pool cannot carry a run's Claude
+  // metered: a subscriber's run keeps the login route it had, so its live
+  // sandboxes reattach (Codex). Dev and prod run the door.
+  if (door === "run" && onSubscription(tenant) && process.env.FOLDRUN_MODEL_DOOR !== "1") return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
   // Own keys off: an account that chose no provider runs on the default
   // one, unless it is one the operator runs on the platform's credential.
   if (!ownModelKeysOn() && (chosen.source !== "foldrun" || !chosen.provider)) {
     if (platformKeyAllowedFor(tenant, true)) return { kind: "none" };
-    const forced = forcedProvider();
+    // A subscriber ran on Claude: it stays there (on the pool, the wallet's),
+    // so its agents' bare Claude pins keep their meaning (Codex).
+    const forced = door === "run" && onSubscription(tenant) && providerUnavailable("anthropic", "run") === null ? "anthropic" : forcedProvider(door);
     if (!forced) return { kind: "refused", reason: "no model provider is available on this platform right now — try again later" };
-    return supplyAnswer(tenant, forced);
+    return supplyAnswer(tenant, forced, undefined, door);
   }
-  const byDefault = chosen.source !== "foldrun" || !chosen.provider ? defaultSupplyProvider(tenant) : null;
+  // A subscriber's run with no key of the team's and no choice goes on
+  // foldrun's models on the wallet, as where own keys are off: the
+  // subscription that used to carry it is the /v1/messages door's now
+  // (owner, 16 Dec 2026; Codex). Only one that never chose: a written
+  // choice of its own key stands (Codex). Anyone else here is asked for a
+  // key, as before.
+  const runFallback = () =>
+    door === "run" && chosen.version === 0 && onSubscription(tenant) && !platformKeyAllowedFor(tenant, true) && !accountModelBlock((n) => getSecret(tenant, n)?.value ?? null)
+      // A subscriber ran on Claude: it stays there (now on the pool, the
+      // wallet's), so its agents' Claude pins keep their meaning (Codex).
+      ? (providerUnavailable("anthropic", "run") === null ? "anthropic" : forcedProvider(door))
+      : null;
+  const byDefault = chosen.source !== "foldrun" || !chosen.provider ? (runFallback() ?? defaultSupplyProvider(tenant, door)) : null;
   const choice = byDefault ? { ...chosen, source: "foldrun" as const, provider: byDefault } : chosen;
   if (choice.source !== "foldrun" || !choice.provider) return { kind: "none" };
-  return supplyAnswer(tenant, choice.provider);
+  return supplyAnswer(tenant, choice.provider, undefined, door);
 }
 
 /** The answer for one provider: refused when the account or the provider
  *  cannot have it now, else the provider's tiers and their ceilings. */
-function supplyAnswer(tenant: string, provider: SupplyProviderName, model?: string): SupplyAnswer {
+function supplyAnswer(tenant: string, provider: SupplyProviderName, model: string | undefined, door: SupplyDoor): SupplyAnswer {
   const standing = supplyStanding(tenant);
   if (!standing.ok) return { kind: "refused", reason: standing.reason };
-  const gone = providerUnavailable(provider);
+  // The pool route is the cloud payer's only (gateway-door cloudOnPool): a
+  // team on the operator's credential is read at the API door (Codex).
+  const gone = providerUnavailable(provider, runDoorOf(tenant, door));
   if (gone) return { kind: "refused", reason: gone };
   // Paid from top-ups only (wallet-only.ts): known to have none, the step is
   // refused with the reason up front; not known yet, it goes ahead and the
   // gateway decides its first call.
   if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
+  // No refusal here for a cloud run with no top-up: a worker resolving a
+  // live sandbox's supply again must reach its old lease, which keeps its
+  // payer; a new call is refused at the door (cloudTopUpRefusal; Codex).
   const choice = { provider };
   const tiers = supplyTiers(choice.provider);
   // Each tier model's output ceiling from the price list, so the runner
@@ -636,6 +695,10 @@ export interface CatalogModel {
   /** Why it is not available to this account now, where that is the
    *  account's to change (a wallet-only model with no top-up balance). */
   reason?: string;
+  /** Why the team's cloud runs cannot use it now (no top-up: the cloud pays
+   *  from top-ups, owner 16 Dec 2026), apart from `reason`, which a person's
+   *  own /v1/messages calls read too. */
+  cloudReason?: string;
   /** A top-up would make it available (the dashboard links to Billing). */
   topUp?: true;
   /** Through foldrun's API with an account key — `foldrun code` on a
@@ -645,6 +708,8 @@ export interface CatalogModel {
 
 export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsView> {
   const hosted = edition() === "hosted";
+  // The picker writes a choice, which also moves the team's /v1/messages
+  // calls off its plan (onSubscription): read at that door (Codex).
   const providers = (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).map((name) => {
     const reason = hosted ? providerUnavailable(name) : "foldrun's models are offered on foldrun's own platform only";
     return { name, title: SUPPLY_TITLES[name], available: reason === null, reason, tiers: reason === null ? supplyTiers(name) : {} };
@@ -663,31 +728,48 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // enough, no tier map (Codex review, round 5).
   const apiReady = new Set(hosted ? offeredProviders().filter((p) => supplyCredentialSet(p)) : []);
   const ready = new Set(providers.filter((p) => p.available).map((p) => p.name));
-  // Claude on the account's subscription is served by the login pool on its
-  // cloud steps, with or without an Anthropic API key here (Codex review,
-  // round 2); a call through the API uses the key (round 4).
-  if (hosted && onSubscription(tenant)) ready.add("anthropic");
+  // The cloud pays from the wallet (owner, 16 Dec 2026): a run's model is
+  // never on the plan, whatever the subscription; the step fields below say
+  // so. The API fields keep the /v1/messages door's plan. A team on the
+  // operator's credential (the console lever) keeps its old reading until
+  // it moves to the waiver.
+  const cloudRule = hosted && !platformKeyAllowedFor(tenant, true);
+  if (hosted && !cloudRule && onSubscription(tenant)) ready.add("anthropic");
+  // A run's Claude goes on the login pool, metered to the wallet, where the
+  // platform keeps one and holds no Anthropic key.
+  if (cloudRule && providerUnavailable("anthropic", "run") === null) ready.add("anthropic");
   const coveredOf = billing().coveredModel;
   const coverOf = (via: "steps" | "api") =>
     Promise.all(prices.map((p) => (coveredOf && isSupplyProvider(p.provider) ? coveredOf(tenant, p.provider, p.model, via).catch(() => false) : Promise.resolve(false))));
   const [covers, apiCovers] = await Promise.all([coverOf("steps"), coverOf("api")]);
   // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
   // never covered, whatever the plan. Read once, only when one is listed.
-  const anyWalletOnly = hosted && prices.some((p) => walletOnlyProvider(p.provider));
+  const anyWalletOnly = hosted && (cloudRule || prices.some((p) => walletOnlyProvider(p.provider)));
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
   const unfunded = !(typeof topped === "number" && topped > 0);
   const whyNot = topped === undefined ? "this account's wallet could not be read just now — try again in a moment" : walletOnlyReason();
+  // The cloud's own reading is the money alone: an account with no standing
+  // or a billing hold is refused at the door for that, never told to top up
+  // when it has paid (Codex).
+  // An account the operator charges nothing is funded, as admitCall says (Codex).
+  const exempt = cloudRule ? await walletOnlyFunds(tenant).then((v) => v === Number.POSITIVE_INFINITY, () => false) : false;
+  const cloudTopped = !cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await toppedUpUsd(tenant).then((v) => v, () => undefined);
+  const cloudUnfunded = cloudRule && cloudTopped !== null && !(typeof cloudTopped === "number" && cloudTopped > 0);
+  const cloudWhyNot = cloudTopped === undefined ? "this account's wallet could not be read just now — try again in a moment" : "runs, agents and flows are paid from wallet top-ups — top up to use it";
   // The provider picker says the same (Codex review).
   if (anyWalletOnly || providers.some((p) => walletOnlyProvider(p.name))) {
     const t = anyWalletOnly ? topped : await walletOnlyFunds(tenant).then((v) => v, () => undefined);
     const short = !(typeof t === "number" && t > 0);
     for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this account's wallet could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
   }
+  // The picker says what the cloud's rows say (Codex review).
+  if (cloudUnfunded) for (const p of providers) if (p.available) Object.assign(p, { available: false, reason: cloudWhyNot, tiers: {} });
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const wo = walletOnlyProvider(p.provider);
     const blocked = wo && unfunded;
+    const stepBlocked = blocked || cloudUnfunded;
     return [{
       id: `${p.provider}/${p.model}`,
       provider: p.provider,
@@ -698,10 +780,13 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: ready.has(p.provider) && !blocked,
-      covered: wo ? false : (covers[i] ?? false),
-      ...(wo ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER } : {}),
-      ...(blocked && ready.has(p.provider) ? { reason: whyNot, ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
+      available: ready.has(p.provider) && !stepBlocked,
+      covered: wo || cloudRule ? false : (covers[i] ?? false),
+      ...(wo || cloudRule ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER } : {}),
+      // A cloud-only refusal is said apart (cloudReason): the top-level reason
+      // also reads as the model's for the person's own /v1/messages calls,
+      // which the plan may still pay (koder's /model list; Codex).
+      ...(stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
       api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
@@ -749,6 +834,8 @@ export function choiceRefused(tenant: string, provider: string): string | null {
   if (!isSupplyProvider(provider)) return `supply is one of ${Object.keys(SUPPLY_PROVIDERS).join(", ")}`;
   const standing = supplyStanding(tenant);
   if (!standing.ok) return standing.reason;
+  // Read at the /v1/messages door: a choice moves the team's API calls too
+  // (onSubscription), so one that door cannot serve is not saved (Codex).
   const gone = providerUnavailable(provider);
   if (gone) return gone;
   // Known to have no top-ups: choosing it would only fail every step (Codex review).

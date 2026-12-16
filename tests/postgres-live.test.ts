@@ -543,6 +543,27 @@ test("an approval claims the cli login first: one of two claims wins, and the po
   assert.equal(got.state, "decided");
 });
 
+test("an approved sign-in nobody collected hands its grant back as it is swept, or as a late poll finds it ended; a denied one is deleted at once", opts, async () => {
+  const q = await freshShortLived();
+  const s = await import("../src/short-lived-db.ts");
+  const past = new Date(Date.now() - 1000);
+  for (const [id, code] of [["u-1", "UNCO-LLE1"], ["u-2", "UNCO-LLE2"], ["u-3", "UNCO-LLE3"]]) {
+    await s.insertCliLoginDb({ id, code, hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
+  }
+  await s.decideCliLoginDb("UNCO-LLE1", "approved", { key: "sealed", tenant: "a", keyId: "k1" });
+  await s.decideCliLoginDb("UNCO-LLE2", "approved", { key: "sealed", tenant: "a", keyId: "k2" });
+  await q.execute(sql`UPDATE cli_logins SET expires_at = ${past}`);
+  const late = await s.pollCliLoginDb("u-2");
+  assert.equal(late.state, "expired");
+  assert.equal((late as { uncollected?: { keyId?: string } }).uncollected?.keyId, "k2", "a late poll hands back what it ended");
+  const swept = await s.sweepCliLoginsUncollectedDb();
+  assert.equal(swept.waiting, 0);
+  assert.deepEqual(swept.uncollected.map((g) => g.keyId), ["k1"], "only the approved one, not the pending");
+  await s.insertCliLoginDb({ id: "d-1", code: "DENY-NOW1", hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
+  await s.deleteCliLoginDb("DENY-NOW1");
+  assert.equal(await s.findCliLoginByCodeDb("DENY-NOW1"), null);
+});
+
 test("expired cli logins are swept and never found", opts, async () => {
   const q = await freshShortLived();
   const s = await import("../src/short-lived-db.ts");

@@ -36,6 +36,7 @@ import { reservations } from "./schema.ts";
 import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
 import { billing } from "./billing.ts";
+import { cloudPayerMark } from "./wallet-only.ts";
 import { requireSubscription } from "./entitlement.ts";
 import { accountBudget, workspaceBudget, budgetCalendar, workspaceWindowSpendUsd, accountWindowSpendUsd } from "./limits.ts";
 import { settingText } from "./settings.ts";
@@ -185,7 +186,13 @@ export async function reserveAdmission(
   // money is read or held, whatever the balance says (entitlement.ts).
   // The run door (FOL-713 B3b-4): a switched account is answered as anyone.
   // The rule resolved once (Codex review): the estimate, the gate and the name read the same.
-  const rule = money ? (claudeOnly ?? billing().planClaudeOnly?.() === true) : false;
+  // The cloud pays from top-ups (owner, 16 Dec 2026; cloudPayerMark): its
+  // run is judged by the top-ups before anything starts, as the Claude-only
+  // rule judges compute — whatever a plan's credit says (Codex).
+  const cloud = money && cloudPayerMark(tenant).topUpsOnly === true;
+  // The caller's snapshot carries the rule (priceSnapshot(tenant) stamps the
+  // cloud's): honoured as given, so dispatch and settlement agree (Codex).
+  const rule = money ? (claudeOnly ?? (billing().planClaudeOnly?.() === true || cloud)) : false;
   if (money) await requireSubscription(tenant, { fresh: true, door: "run" });
   const expected = await expectedRunUsd(tenant, workspace, flow, rule);
   const id = `${rule ? "rco" : "rsv"}-${crypto.randomBytes(8).toString("hex")}`;
@@ -210,7 +217,10 @@ export async function reserveAdmission(
       // A switched account's run is funded on the plan pot here, under these
       // locks (FOL-713 B3b-4): the pot's rule decides, and the run is the
       // pot's from here. Any other account: the wallet's gate, as before.
-      const funded = money ? (await billing().fundRun?.(t, tenant, id, expected, facts)) ?? false : false;
+      // Never on the plan pot for the cloud's run: plan credit no longer pays
+      // the platform (owner, 16 Dec 2026; S8). The pot is off (its cutover
+      // never ran); turning it on needs this revisited (payg plan §0).
+      const funded = money && !(cloud && rule) ? (await billing().fundRun?.(t, tenant, id, expected, facts)) ?? false : false;
       const pot = funded !== false;
       if (money && !pot) {
         const balance = await billing().balanceUsd(tenant, t);

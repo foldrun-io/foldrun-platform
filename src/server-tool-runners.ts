@@ -36,6 +36,10 @@ import { DEFAULT_SEARCH_IMAGE, searchUrl } from "./search-k8s.ts";
 import { answerEngines, DOOR_AUDITED_IMAGE, DOOR_ENGINES, doorSearchParams, upstreamGet } from "./search-door.ts";
 import { domainAllowed } from "./server-tools.ts";
 import type { ExtractToolError, ExtractToolInput, ExtractToolResult, FetchError, FetchResult, SearchError, SearchResult, ToolRunners, WalletRefusal } from "./server-tools.ts";
+import { createCodeContainer, getCodeContainer } from "./code-containers.ts";
+import { codeSize } from "./code-jobs.ts";
+import { runExecTool } from "./code-run.ts";
+import { flagOn } from "./flags.ts";
 import { withToolCache } from "./tool-cache.ts";
 import { withToolLimits } from "./tool-limits.ts";
 
@@ -649,15 +653,15 @@ async function reserved(
 /** The ladder for one account's request, held to the caps on searches and
  *  fetches at once (tool-limits.ts), its searches behind the account's short
  *  cache (tool-cache.ts). Each rung's own failure moves to the next. */
-export function platformRunners(tenant: string, keyId: string | null = null): ToolRunners {
+export function platformRunners(tenant: string, keyId: string | null = null, runExec = runExecTool): ToolRunners {
   // The cache key names which engines this ladder may use, so turning the
   // account's own engine off (or changing its image) never serves its answers.
   const rungs = `${searxngEnabled() ? `searxng:${process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE}` : "-"}|${process.env.SERPAPI_API_KEY ? "serpapi" : "-"}`;
   // The caps (tool-limits.ts) sit under the cache: a hit takes no slot.
-  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId)), { rungs });
+  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId, runExec)), { rungs });
 }
 
-function ladder(tenant: string, keyId: string | null): ToolRunners {
+function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool): ToolRunners {
   const own = searxngEnabled();
   return {
     // A browse job (browse-jobs.ts): a worker's single-use pod; the limits
@@ -699,6 +703,23 @@ function ladder(tenant: string, keyId: string | null): ToolRunners {
     async code(input, ctx) {
       const { runCodeTool } = await import("./code-run.ts");
       return runCodeTool({ tenant, keyId, input, payer: ctx.payer ?? null, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+    },
+    async exec(call, ctx) {
+      const payer = ctx.payer ?? null;
+      let id = ctx.container;
+      if (id === null) {
+        if (!(await flagOn(tenant, "code-run"))) return { error: "not_enabled" };
+        const made = await createCodeContainer({ tenant, keyId, customer: payer?.who.customer ?? null, size: codeSize("small") });
+        if ("refused" in made) return { error: made.refused.code, message: made.refused.message };
+        id = made.id;
+      }
+      const box = await getCodeContainer(tenant, id);
+      if (!box || box.state === "ended") return { error: "invalid_tool_input" };
+      const container = { id, expires_at: new Date(box.expiresAt).toISOString() };
+      // An engine failure still returns the allocated container for the next call or resend.
+      const answer = await runExec({ tenant, keyId, payer, call, containerId: id, size: box.size, signal: ctx.signal })
+        .catch(() => ({ error: "unavailable" as const }));
+      return { ...answer, container };
     },
   };
 }

@@ -66,6 +66,19 @@ test("code_execution: the model gets Anthropic's two sub-tools, the provider nev
   assert.deepEqual(((editor.input_schema as Json).properties as Json).command, { type: "string", enum: ["view", "create", "str_replace"], description: "What to do" });
 });
 
+test("tool search always gives both execution tools up front and reserves their callable names", () => {
+  const search = { type: "tool_search_tool_bm25_20251119", name: "tool_search_tool_bm25" };
+  const hidden = { name: "mine", defer_loading: true, input_schema: { type: "object" } };
+  const body = { tools: [{ ...EXEC, defer_loading: true }, search, hidden] };
+  const { tools, deferred } = st.toolSet(body, st.serverToolsOf(body)!);
+  assert.deepEqual(tools.map((tool) => tool.name), [st.EXEC_BASH, st.EXEC_EDITOR, search.name]);
+  assert.ok(tools.every((tool) => tool.defer_loading === undefined));
+  assert.deepEqual([...deferred.keys()], [hidden.name]);
+  for (const name of [st.EXEC_BASH, st.EXEC_EDITOR, search.name]) {
+    assert.throws(() => st.serverToolsOf({ tools: [...body.tools, { name, input_schema: {} }] }), /used by another tool/);
+  }
+});
+
 test("container: an id or {id}, only beside code_execution; skills and other fields refused, never dropped", () => {
   const tools = st.serverToolsOf({ tools: [EXEC] });
   assert.equal(st.requestedContainer({ container: C1.id }, tools), C1.id);
@@ -219,6 +232,7 @@ test("streaming: the sub-tool's own name on server_tool_use, Anthropic's result 
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   const starts = events.filter((e) => e.event === "content_block_start").map((e) => e.data.content_block as Json);
   assert.deepEqual(starts.map((b) => [b.type, b.name ?? null]), [["server_tool_use", "bash_code_execution"], ["bash_code_execution_tool_result", null], ["text", null]]);
+  assert.deepEqual(starts.slice(0, 2).map((b) => b.caller), [{ type: "direct" }, { type: "direct" }]);
   const delta = events.find((e) => e.event === "message_delta")!.data;
   assert.deepEqual((delta.delta as Json).container, C1);
   assert.equal(((delta.usage as Json).server_tool_use as Json).code_execution_requests, 1);

@@ -27,10 +27,11 @@
 // balance and daily supply limit. Spend is booked against the job
 // `gateway:<key id>`, kind "coding", so a key's usage is its own.
 
-import { toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
+import { cloudPayerMark, toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, walletOnlyProvider } from "./wallet-only.ts";
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
+import { getCodeContainer } from "./code-containers.ts";
 import { startCodeCall } from "./code-run.ts";
 import { mediaToText } from "./gateway-media.ts";
 import crypto from "node:crypto";
@@ -47,7 +48,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { dayOf, spentByJob } from "./model-usage.ts";
-import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
@@ -77,7 +78,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -507,7 +508,7 @@ function planKeyLimitsOf(who: GatewayWho): { capUsd: null; dailyUsd: null; walle
 async function keyPayerOf(who: GatewayWho, customer: string | undefined): Promise<CallWho> {
   const base = { tenant: who.tenant, kind: "coding" as const, job: meterJobOf(who.keyId, who.grant), ...(customer ? { customer } : {}), ...(who.payer ? { payer: who.payer } : {}) };
   if (await onPlanKeyNow(who, customer)) return loginTools({ ...base, jobLimits: who.grant.credential === "login" ? writtenLimitsOf(who) : planKeyLimitsOf(who) });
-  return { ...base, jobLimits: writtenLimitsOf(who) };
+  return { ...base, jobLimits: writtenLimitsOf(who), ...cloudPayerMark(who.tenant) };
 }
 
 /** The account's figures for the status line, kept per account this long:
@@ -803,8 +804,8 @@ const BROWSE_STATUS: Record<string, number> = { duplicate: 409, invalid_tool_inp
  *  the same typed input as web_browse — `{url, text}` or `{url, screenshot}`
  *  out. One page in a cloud browser (a single-use pod run by the worker),
  *  for the laptop's browser=cloud. Priced by the browser-minute at the
- *  operator's price (pricing.tool_web_browse_minute, one minute at least), paid as a /v1/messages tool call is — the
- *  plan first where it has room, then the wallet or pay as you go — and
+ *  operator's price (pricing.tool_web_browse_minute, one minute at least), paid from
+ *  credits as a /v1/messages tool call is, and
  *  charged only when the page came back. */
 async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const cancel = new AbortController();
@@ -893,7 +894,7 @@ async function browseRoute(req: http.IncomingMessage, res: http.ServerResponse):
 }
 
 /** Who pays a tool route's call (POST /v1/browse, POST /v1/docs): the key's own job and limits, as its model calls;
- *  a login key's tools are its own pay as you go (loginTools), never the login's share. */
+ *  tools spend credits even on a login key. */
 function toolPayerOf(who: Extract<Awaited<ReturnType<typeof authenticate>>, { who: unknown }>["who"], customer: string | undefined): Promise<CallWho> {
   return keyPayerOf(who, customer);
 }
@@ -1053,10 +1054,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
     }
     const rate = await rateLimit(`gwr:${who.keyId}`, 30, 60);
     if (!rate.allowed) return fail(res, 429, "this key may ask for 30 reviews a minute — wait a moment", { "retry-after": String(rate.retryAfter) }, "too_many_requests");
-    // Paid as a tool call of the key is (as browse is): a login key's plan
-    // allowance first, then pay as you go by its own switch (one subscription
-    // pays for everything, owner 26 Nov 2026); the call itself is on the
-    // platform's API key, never the login (callSecondModel).
+    // A review spends credits at the second model's price (owner, 16 Dec 2026).
     const payer = await keyPayerOf(who, customer || undefined);
     const got = await callSecondModel({ req, who, customer, isGone: () => gone }, payer, (against as SupplyProviderName | undefined) ?? null, { ...(typeof model === "string" ? { model } : {}), maxTokens, system: REVIEW_SYSTEM, prompt: made.prompt }, cancel.signal);
     if ("error" in got && "maybeCharged" in got && got.maybeCharged && bound && claim) {
@@ -1209,7 +1207,7 @@ const DOCS_BODY_MAX = 16 * 1024;
  *  error envelope. The same runner as the server tool (the account's caps,
  *  one rate bucket per key), on foldrun's Context7 account; one look-up at
  *  the console's pricing.tool_docs, held and charged as the server tool's
- *  (holdToolCall: plan credit, then the wallet), a failed read free, a replay
+ *  (holdToolCall: credits only), a failed read free, a replay
  *  never charged again. An Idempotency-Key replays the first
  *  answer (bound to the key, the customer and the input; another input under
  *  it is 422, one still running 409), in review's claim store until FOL-520's
@@ -1303,8 +1301,8 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       if (freed) claim = null;
       return freed;
     };
-    // Held before it runs, as a docs_read server tool call is (pricedRunners): pricing.tool_docs from the plan's
-    // credit, then the wallet, under every limit a model call meets; charged only when the docs came back.
+    // Held before it runs, as a docs_read server tool call is (pricedRunners): pricing.tool_docs from credits,
+    // under every limit a model call meets; charged only when the docs came back.
     // A meter that did not answer is a 503 to retry, never a payment refusal (Codex review). foldrun's own docs are
     // free (FOL-628): no hold, no ledger row, the meter never asked.
     // Not for sale without a price (FOL-629): refused before the hold, so Context7 is never asked for free.
@@ -1615,7 +1613,7 @@ const UNSENT_STATUS: Record<string, number> = { payment_required: 402, wallet_on
  * before it is accepted (auth, a bad body, the key's rate, the meter, a debate the door refused before sending): the
  * API's error envelope, no id, nothing held, an Idempotency-Key freed. The call is the server tool's own engine
  * (search, fetch: ToolRunners; debate: the second model), held and metered once per invocation: search and fetch at
- * the console's pricing.tool_web_search / tool_web_fetch (holdToolCall: the plan's credit, then the wallet; charged
+ * the console's pricing.tool_web_search / tool_web_fetch (holdToolCall: credits only; charged
  * only when it worked), debate at its model's tokens. A caller that leaves does not stop it, and the end customer's
  * slot is held until it ends. An Idempotency-Key (bound to the key, the end customer and the tool) replays the first
  * answer, refuses another input with 422 and a call still running with 409 (tool-calls.ts).
@@ -1684,7 +1682,11 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
     // row before anything is sent, so whoever ends the row settles it. A meter that did not answer, or could not read
     // the account, is a 503 to retry, never a payment refusal.
     let hold: Extract<Awaited<ReturnType<typeof holdToolCall>>, { ok: true }> = { ok: true, close: async () => {} };
-    if (tool !== "debate") {
+    if (tool === "debate") {
+      // A detached call (wait=0) would otherwise answer 202 before the second model's admission.
+      const refused = await toolCreditRefusal(payer, tool);
+      if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
+    } else {
       const h = await directHold(payer, tool === "search" ? "web_search" : "web_fetch", "anthropic").catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503 }));
       if (!h.ok) {
         const status = h.status === 503 || h.status === 429 ? h.status : 402;
@@ -1874,6 +1876,9 @@ const MOVED_ROUTES: Readonly<Record<string, string>> = {
   "/v1/foldrun/review": "POST /v1/review",
 };
 
+// Exercise the HTTP routes and their real meter without opening a socket.
+export { handle as handleGatewayRequestForTests, CaptureResponse as GatewayResponseForTests };
+
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   // Watched from the start: a caller gone while the checks below wait on the
   // database must not be sent upstream (Codex review, 10 Nov 2026).
@@ -2036,26 +2041,20 @@ export interface ModelCallOptions {
   body?: Buffer;
   /** A call the door makes itself to a second model, for foldrun_debate and
    *  foldrun_review (FOL-416, FOL-417): admitted and metered at the price
-   *  list. A Claude second model goes on the login pool (owner, 2 Dec 2026:
-   *  no foldrun API key): metered on a login, the wallet paying it in full —
-   *  until plan credit pays Claude only (billing.plan_claude_only): then it
-   *  is a Claude call like any other, on the plan's share first (D12, owner
-   *  16 Dec 2026; secondOnPlan in serveModelCallOnce). */
+   *  list. A Claude second opinion can use the login pool, metered
+   *  separately from the requesting round. */
   secondModel?: boolean;
   /** A test run's call made by the door itself (a second model): held to
    *  read-safe hosts, so never sent on a subscription login (FOL-549). */
   testRun?: boolean;
 }
 
-/** Who answers the server tools' searches and fetches (a seam for tests). */
-/** Who pays for the tools of a round served on a Claude login inside its
- *  share (FOL-313; best practice, owner delegated 25 Nov 2026): a Claude
- *  subscription includes search, so the account's plan allowance pays first
- *  where it has room (planCover not refused), then pay as you go by its own
- *  switch and limit — never a run's finish grace (optInOnly, Codex). */
+/** A login round keeps its limits but its tools spend credits, even
+ *  inside the login's share (owner, 16 Dec 2026). On the operator's
+ *  credential keep the old cover and opt-in rules. */
 export const loginTools = (meterAs: CallWho): CallWho => {
   const { planCover: _drop, ...rest } = meterAs;
-  return { ...rest, optInOnly: true };
+  return { ...rest, optInOnly: true, ...cloudPayerMark(meterAs.tenant) };
 };
 
 /** The runners with each call held and charged (FOL-313, holdToolCall):
@@ -2096,6 +2095,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
     // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
     ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
+    ...(inner.exec ? { exec: (input, ctx) => inner.exec!(input, { ...ctx, payer: payerOf() }) } : {}),
   };
 }
 
@@ -2328,11 +2328,16 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   const stateRef = providerStateRef(namesCodeExecution(json) ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
   let configs: ServerToolConfig[] | null;
+  let container: ExecContainer | null = null;
   try {
     configs = serverToolsOf(json);
-    // Anthropic's container field: an id of foldrun's form, only beside code_execution, no skills (whose it is and
-    // whether it lives is read in serveServerTools).
-    requestedContainer(json, configs);
+    const id = requestedContainer(json, configs);
+    if (id) {
+      const box = await getCodeContainer(who.tenant, id);
+      if (!box) return fail(res, 400, `Container ${id} was not found.`, { "x-should-retry": "false" });
+      if (box.state === "ended") return fail(res, 400, `Container ${id} has expired. Send the request again without the container parameter to get a new container.`, { "x-should-retry": "false" });
+      container = { id, expires_at: new Date(box.expiresAt).toISOString() };
+    }
     // Read the earlier turns now (a changed encrypted_content is refused),
     // so a bad one is the caller's 400, not a 500 later.
     if (configs || hasServerBlocks(json)) lowerMessages(json.messages as Parameters<typeof lowerMessages>[0]);
@@ -2358,7 +2363,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
   if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
-  return serveServerTools(req, res, who, opts, json, configs);
+  return serveServerTools(req, res, who, opts, json, configs, container);
 }
 
 /** The request names Anthropic's code_execution among its tools. */
@@ -2376,13 +2381,8 @@ function namesCodeExecution(json: Record<string, unknown>): boolean {
  * or the console's pair for `firstProvider`; it is never `firstProvider`
  * itself, and nothing falls back. Answers its text, or a typed refusal.
  *
- * Who pays (FOL-784, owner 15 Dec 2026): its own model's rule, through admitCall. With billing.plan_claude_only on,
- * every provider but Anthropic is wallet-only (wallet-only.ts walletOnlyProviders), so a second model of another
- * provider is held on top-ups alone — never plan credit, never free — and refused wallet_only_unfunded (said as
- * that, with the door's sentence) when there is not enough topped up. A Claude second model (an OpenAI first model's
- * pair) is a Claude call (D12, owner 16 Dec 2026): with the switch on, the plan's credit pays it as it pays any other
- * Claude call, then the top-ups past the plan (serveModelCallOnce secondOnPlan); with it off, on a login it is
- * metered as pay as you go (planCover false), not on the plan, as before.
+ * A second opinion is a tool even when Claude answers (owner, 16 Dec
+ *  2026). Mark it before choosing a login so it cannot use the plan's share.
  */
 export async function callSecondModel(
   c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean },
@@ -2393,6 +2393,7 @@ export async function callSecondModel(
 ): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true } | WalletRefusal> {
   const refused = (error: ConsultError, maybeCharged = false) => (maybeCharged ? { error, maybeCharged: true as const } : { error });
   if (c.isGone() || signal?.aborted) return refused("unavailable");
+  payer = { ...payer, ...cloudPayerMark(payer.tenant) };
   const model = q.model ?? (firstProvider ? secondModelOf(setting("models.second") as string | null, firstProvider) : null);
   if (!model) return refused("unavailable");
   // Another provider, always: a second opinion from the same one is not what
@@ -2406,7 +2407,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login")) return refused("unavailable");
+  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -2446,8 +2447,7 @@ export async function callSecondModel(
     // any other answer may have been billed at the call's estimate.
     // So is a door that had nowhere to send it (no key, no login with room:
     // FOL-549, Codex review) — it says so in UNSENT.
-    // A second model paid from wallet top-ups only (every provider but Anthropic once plan credit pays Claude only,
-    // wallet-only.ts) with not enough topped up: said as that, with the door's sentence on how to top up (FOL-784).
+    // With not enough topped up, keep the top-up refusal (FOL-784).
     if (head.status === 402) {
       const e = (() => {
         try {
@@ -2481,10 +2481,26 @@ function noServerTools(req: http.IncomingMessage): boolean {
   return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
 }
 
-async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[]): Promise<void> {
+async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
+  // Claude can answer on subscription credit unless a paid tool is forced
+  // (owner, 16 Dec 2026). Optional calls check credits when the model asks.
+  const choice = json.tool_choice as { type?: string; name?: string } | undefined;
+  if (!none && (choice?.type === "tool" || choice?.type === "any")) {
+    // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
+    const paid = configs.filter((c) => c.kind === "docs"
+      ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
+      : ["search", "fetch", "browse", "code", "exec", "debate", "review"].includes(c.kind));
+    // "any" can also choose a client tool, which isn't in configs.
+    const forced = choice.type === "tool" ? paid.find((c) => c.name === choice.name)
+      : Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
+    if (forced) {
+      const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
+      if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
+    }
+  }
   const rounds = new Set<CaptureResponse>();
   // Ends a search or fetch in flight, and the ones not started, when the
   // caller leaves (Codex review, 25 Nov 2026).
@@ -2509,8 +2525,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
     const head = await cap.head;
-    // The latest round's payer pays for the tool calls it asked for.
-    if (cap.meterWho) payer = cap.meterWho;
+    // Copy the round's limits and attribution, never change how its tokens are paid.
+    if (cap.meterWho) payer = { ...cap.meterWho, who: { ...cap.meterWho.who, ...cloudPayerMark(who.tenant) } };
     const cancel = () => {
       cap.out.destroy();
       cap.destroy();
@@ -2548,9 +2564,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer);
   // foldrun_debate and foldrun_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
-  // and metered as the round that asked for it is (its payer, the plan and
-  // wallet behind it), at the second model's own price; no fee beside its
-  // tokens. A run's call through its lease may ask it too (FOL-418): the
+  // and metered to the same key at the second model's own price, paid
+  // from credits with no fee beside its tokens. A run's call through
+  // its lease may ask it too (FOL-418): the
   // lease grants its OWN calls one provider; the second model's call is the
   // door's, on the platform's key, metered to the run's step — and held to
   // test mode's read-safe hosts like everything a test run sends.
@@ -2604,7 +2620,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
         });
       },
       isGone,
-    }, { signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    }, { signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
     (keep as ReturnType<typeof sseKeepAlive> | null)?.stop();
     if (!res.writableEnded) res.end();
     return log(done.ran, done.vias, true);
@@ -2625,7 +2641,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res);
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).
@@ -2699,7 +2715,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // door was handed, as a round's tools are paid; else the key's own, as /v1/browse and /v1/docs are paid).
     // On the call's own provider, as a server-tool round's tools are held (Codex): an install that does not offer
     // Anthropic still holds a read.
-    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : opts.meterAs) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
+    const payer = async () => ({ who: opts.meterAs ? (who.grant.credential === "login" ? loginTools(opts.meterAs) : { ...opts.meterAs, ...cloudPayerMark(who.tenant) }) : await keyPayerOf(who, customer || undefined), provider: asSentRoute.provider });
     // Nor read, where reads are charged, for a call the door will refuse whatever it reads (Codex): a model with no
     // price (not for sale, model_unavailable), or another provider's on a Claude login key (its 403).
     // A token count another provider cannot answer is estimated with no body (routeOf): its model is the request's.
@@ -2715,14 +2731,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const route = routeOf(method, pathname, mapped, opts.fromLease?.provider);
   if ("error" in route) return fail(res, route.status, route.error, {}, route.code);
   const provider = route.provider;
-  // A round's tools are paid as the round is (FOL-313): the login's own
-  // until something below meters it otherwise.
+  // The round supplies the key and limits for its tools (serveServerTools).
   if (res instanceof CaptureResponse) res.meterWho = { who: who.grant.credential === "login" ? loginTools(meterAs) : meterPaid, provider };
-  // D12 (owner, 16 Dec 2026): once plan credit pays Claude only (billing.plan_claude_only), a Claude second model
-  // (debate or review) is a Claude call like any other: the plan's share pays it first, as the account's own Claude
-  // calls are paid, and past the plan the top-ups (by the pay-as-you-go switch, as any Claude call past its plan).
-  // With the switch off it keeps the rule it had: metered on a login, the wallet paying it in full.
-  const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true;
+  // Only the old operator/self-host path can still put a second opinion on the plan.
+  const secondOnPlan = opts.secondModel === true && provider === "anthropic" && billing().planClaudeOnly?.() === true && meterAs.topUpsOnly !== true;
   const sp = SUPPLY_PROVIDERS[provider];
   if (opts.fromLease) {
     if (provider !== opts.fromLease.provider) return fail(res, 403, `this step's calls are on ${opts.fromLease.provider} — ${provider} is not granted to it`, { "x-should-retry": "false" });
@@ -2775,7 +2787,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       poolOnly = true;
       routedLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
-    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider)) {
+    } else if (ar.kind === "login" && (opts.secondModel || who.requireCustomer || customer) && !supplyKeyOf(provider) && !(opts.secondModel && meterAs.topUpsOnly === true)) {
       // Not on the plan (those calls are counted against limits a login call
       // is not), but with no foldrun API key the pool still carries them:
       // metered on a login, the wallet pays the list price, the key's and
@@ -2787,6 +2799,22 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       meteredOnLogin = true;
       if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
     }
+  }
+  // A cloud call on Claude with no Anthropic key here (dev and prod hold
+  // none: owner, 2 Dec 2026, everything through the pool): the login pool
+  // carries it, metered every call and paid from the wallet's top-ups alone
+  // (owner, 16 Dec 2026: "every thing in cloud pays from cloud"). Not the
+  // plan's share and not asked for a plan: the payer is the cloud's
+  // (topUpsOnly), admitted as a wallet-only call below.
+  let cloudOnPool = false;
+  // A cloud run's second opinion on Claude goes the same way (Codex).
+  if ((opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !supplyKeyOf(provider) && loginPoolFn()) {
+    who = { ...who, grant: { ...who.grant, credential: "login" } };
+    meterPaid = { ...meterAs, planCover: false };
+    poolOnly = true;
+    meteredOnLogin = true;
+    cloudOnPool = true;
+    if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
   }
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
   // 2026): metered on the plan, then the wallet, with no dollar limit of
@@ -2844,7 +2872,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // business (owner, 23 Nov 2026), and Anthropic refuses a login call
   // without it — the account's cloud step, Claude Code itself, sends it.
   const onLoginCredential = who.grant.credential === "login" || operator?.kind === "login";
-  const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin) ? withClaudeCodeIdentity(namedBody) : namedBody;
+  const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin || cloudOnPool) ? withClaudeCodeIdentity(namedBody) : namedBody;
   // Every cache point leaves the door five minutes long, on every key and every call (owner, 6 Dec 2026: "we have
   // unified door every where … it should be 5 mins every where"). An hour asked for by the caller (Claude Code and
   // Claude Desktop ask for it) is made five minutes; a point with no ttl is five minutes already. Replaces the hour
@@ -2918,7 +2946,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // metered or billed (the subscription is flat-rate) and no limits; the
     // token is read fresh each call, as the runner reads it, so a refresh
     // reaches the next call with no restart.
-    const standing = await loginStandingOf(who.tenant);
+    // A cloud call on the pool is the wallet's: no plan is asked (above).
+    const standing = cloudOnPool ? "yes" : await loginStandingOf(who.tenant);
     if (standing === "unreadable") return fail(res, 503, LOGIN_STANDING_UNREADABLE, { "retry-after": "5", [UNSENT]: "1" }, "billing_unreadable");
     if (standing === "no") {
       // Held (FOL-713 B3): said as that, a 409 to try later, not "no plan".
@@ -3441,7 +3470,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
             metered = null;
             admittedExtra = false;
             sendBody = routedBody;
-            // Its tools follow it back inside the login's share (Codex review).
+            // Refresh the key limits for its tools along with the login.
             if (res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterAs), provider };
           }
           pooled = { ...pooled, login: next.login };
