@@ -2491,6 +2491,7 @@ export async function callSecondModel(
     // Its hold is closed before anything else asks for one: an open estimate
     // would count against the key's limit (Codex review, FOL-416).
     await served;
+    if (q.sameProvider && endNotes.get(cap) === "timeout") return refused("execution_time_exceeded", head.headers[UNSENT] !== "1");
     // 402 and 429 are the door's own refusals, made before anything is sent;
     // any other answer may have been billed at the call's estimate.
     // So is a door that had nowhere to send it (no key, no login with room:
@@ -3617,7 +3618,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (metered && (upstream.status < 200 || upstream.status >= 300)) await metered.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
   if (xlate) {
     try {
-      await relayTranslated(res, upstream, xlate, metered, who.tenant, quiet);
+      await relayTranslated(res, upstream, xlate, metered, who.tenant, quiet, abort.signal);
     } finally {
       clearTimeout(idle);
     }
@@ -3801,7 +3802,7 @@ export function providerReason(status: number, type: string | null, code: string
   // Case as the provider wrote it, either way. string_above_max_length is one field too long (a tool's name), not the
   // context: left to the words (Codex r7).
   const c = code.toLowerCase();
-  if (status === 404 && (type === "not_found_error" || c === "model_not_found" || c === "unknown_model")) return "unknown_model";
+  if (status === 404 && (c === "model_not_found" || c === "unknown_model")) return "unknown_model";
   if (c === "context_length_exceeded") return "prompt_too_long";
   if (c === "rate_limit_exceeded" || c === "insufficient_quota") return "rate_limit";
   if (c === "server_overloaded" || c === "overloaded" || c === "engine_overloaded") return "overloaded";
@@ -4102,14 +4103,17 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
 /** The provider's reply in Anthropic's format: its error as Anthropic's
  *  error, a stream through core's stream translator, a whole reply through
  *  its converter. Metered on the provider's own bytes, before translation. */
-async function relayTranslated(res: http.ServerResponse, upstream: Response, t: Translated, metered: MeteredCall | null, tenant: string, quiet: () => void): Promise<void> {
+async function relayTranslated(res: http.ServerResponse, upstream: Response, t: Translated, metered: MeteredCall | null, tenant: string, quiet: () => void, signal: AbortSignal): Promise<void> {
   // A stream that names no content type (a subscription login's address
   // sends none) is still read as the stream that was asked for, or its usage
   // would go unread and the call stand at its estimate.
   const ct = upstream.headers.get("content-type");
   metered?.start(ct ?? (t.stream || t.collect ? "text/event-stream" : null));
   if (upstream.status < 200 || upstream.status >= 300) {
-    const text = await upstream.text().catch(() => "");
+    const text = await upstream.text().catch(() => {
+      if (signal.reason?.name === "TimeoutError") noteEnd(res, "timeout");
+      return "";
+    });
     let message = `the provider answered ${upstream.status}`;
     let saidType: string | null = null;
     let saidCode = "";
@@ -4237,6 +4241,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
     }
   } catch {
     // The caller left or the provider cut off: charged at the estimate.
+    if (signal.reason?.name === "TimeoutError") noteEnd(res, "timeout");
     if (!res.headersSent) fail(res, 502, "the provider's reply could not be read");
     else {
       if (!res.destroyed) noteEnd(res, "upstream_cut");

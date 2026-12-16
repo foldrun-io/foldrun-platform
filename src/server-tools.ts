@@ -1066,16 +1066,17 @@ export function personText(body: Json): string {
   return parts.join("\n");
 }
 
+function startsUserTurn(m: Message): boolean {
+  return m.role === "user" && (typeof m.content === "string" || m.content.some((b) => b.type !== "tool_result"));
+}
+
 /** Uses of each tool already made in the turn being continued (pause_turn,
  *  or a client tool_result after a mixed round): they count toward
  *  max_uses, as Anthropic counts them. The turn starts at the last user
  *  message that is more than tool results. */
 export function priorUses(messages: Message[]): Record<ToolKind, number> {
   const n = zeroCounts();
-  let start = 0;
-  messages.forEach((m, i) => {
-    if (m.role === "user" && (typeof m.content === "string" || m.content.some((b) => b.type !== "tool_result"))) start = i + 1;
-  });
+  const start = messages.findLastIndex(startsUserTurn) + 1;
   for (const m of messages.slice(start)) {
     if (m.role !== "assistant" || typeof m.content === "string") continue;
     for (const b of m.content) {
@@ -1455,7 +1456,7 @@ export function advisorTranscriptParts(view: { system?: unknown; tools?: unknown
     if (typeof b.text === "string") return `[${b.type}]\n${b.text}`;
     return `[${b.type}]`;
   };
-  const lastUser = view.messages.findLastIndex((m) => m.role === "user");
+  const lastUser = view.messages.findLastIndex(startsUserTurn);
   for (const [i, m] of view.messages.entries()) {
     if (m.role === "system" && m.clear_at === "next_user_message" && i < lastUser) continue;
     const text = typeof m.content === "string" ? m.content : m.content.map(blockText).filter(Boolean).join("\n");

@@ -99,6 +99,8 @@ test("an optional advisor preserves system message controls; its transcript skip
     { role: "system", content: "Persistent instruction" } as const,
     { role: "user", content: "Continue" } as const,
     { ...temporary, content: [{ type: "text", text: "Current instruction" }] },
+    { role: "assistant" as const, content: [{ type: "tool_use", id: "t", name: "Bash", input: {} }] },
+    { role: "user" as const, content: [{ type: "tool_result", tool_use_id: "t", content: "Done" }] },
   ];
   const body = { messages, tools: [ADVISOR] };
   const lowered = st.lowerRequest(body, st.serverToolsOf(body)!);
@@ -107,6 +109,8 @@ test("an optional advisor preserves system message controls; its transcript skip
   assert.doesNotMatch(transcript, /Expired instruction/);
   assert.match(transcript, /Persistent instruction/);
   assert.match(transcript, /Current instruction/);
+  const next = st.advisorTranscript({ messages: [...messages, { role: "user", content: [{ type: "text", text: "What's next?" }] }] });
+  assert.doesNotMatch(next, /Current instruction/);
 });
 
 test("errors in Anthropic's codes; the executor carries on; max_uses counted across a paused turn", async () => {

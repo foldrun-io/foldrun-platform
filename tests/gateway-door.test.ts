@@ -2872,7 +2872,8 @@ test("advisor distinguishes missing models, the gateway idle timeout and connect
     assert.equal(await ask("claude-x"), "model_not_found");
     upstream.mock.mockImplementation(async () => missing({ code: "model_not_found", message: "No such deployment" }));
     assert.equal(await ask("openai/gpt-x"), "model_not_found");
-    upstream.mock.mockImplementation(async () => missing({ message: "Route missing" }));
+    upstream.mock.mockImplementation(async () => missing({ type: "not_found_error", message: "Route missing" }));
+    assert.equal(await ask("claude-x"), "unavailable");
     assert.equal(await ask("openai/gpt-x"), "unavailable");
     upstream.mock.mockImplementation(async () => { throw new Error("no reply from the model provider"); });
     assert.equal(await ask("claude-x"), "unavailable");
@@ -2883,6 +2884,13 @@ test("advisor distinguishes missing models, the gateway idle timeout and connect
       assert.fail("the idle timer should abort the provider request");
     });
     assert.equal(await ask("claude-x"), "execution_time_exceeded");
+    upstream.mock.mockImplementation(async (_url: string, init: RequestInit) => new Response(new ReadableStream({
+      pull(controller) {
+        t.mock.timers.tick(10 * 60_000);
+        controller.error(init.signal!.reason);
+      },
+    }, { highWaterMark: 0 })));
+    for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "execution_time_exceeded", model);
     t.mock.timers.reset();
   }));
 });
