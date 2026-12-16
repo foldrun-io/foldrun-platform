@@ -776,6 +776,23 @@ test("code_execution through the door reuses the team's container and runs each 
   assert.equal(seen.length, before);
 });
 
+test("pending media cannot delay the first JSON keepalive past 15 seconds", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+  const res = new http.ServerResponse({ method: "POST" } as http.IncomingMessage);
+  const writes = t.mock.method(res, "write", () => true);
+  const keep = door.jsonKeepAlive(res, { afterMs: 60_000, everyMs: 60_000, canCommit: () => false });
+  try {
+    t.mock.timers.tick(14_999);
+    assert.equal(res.headersSent, false);
+    t.mock.timers.tick(1);
+    assert.equal(keep.committed(), true);
+    assert.equal(res.getHeader("foldrun-media-to-text"), undefined);
+    assert.deepEqual(writes.mock.calls[0].arguments, [" "]);
+  } finally {
+    keep.stop();
+  }
+});
+
 test("D13 (Codex): a non-streamed tool loop kept alive past its commit still carries the media header the first round set", async () => {
   const up = http.createServer((req, res) => {
     let b = "";
@@ -968,9 +985,9 @@ test("holdToolCall: through admitCall at a fixed price — a row at the operator
   }
 });
 
-test("a login round's tools: the account's plan may pay (no planCover: false), never a run's finish grace (optInOnly)", () => {
+test("a login round's tools: the account's plan may pay (no planCover: false), never a run's finish grace (noWalletGrace)", () => {
   const who = door.loginTools({ tenant: "acme", kind: "coding", job: "gateway:k1", planCover: false, jobLimits: { capUsd: 5, dailyUsd: null } });
-  assert.deepEqual(who, { tenant: "acme", kind: "coding", job: "gateway:k1", jobLimits: { capUsd: 5, dailyUsd: null }, optInOnly: true });
+  assert.deepEqual(who, { tenant: "acme", kind: "coding", job: "gateway:k1", jobLimits: { capUsd: 5, dailyUsd: null }, noWalletGrace: true });
 });
 
 // ------------------------------------------------------------ web_browse (foldrun_web_browse_20251125)

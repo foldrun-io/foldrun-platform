@@ -281,11 +281,11 @@ for (const [kind, key] of Object.entries(KEYS)) {
   }
 }
 
-test("fast mode stays refused on a pooled login, as before", async () => {
+test("a pooled login refuses fast mode for a model with no fast price", async () => {
   await withDoor(async ({ url, up }) => {
     const r = await post(url, "/v1/messages", "mda_login", { ...plain, speed: "fast" });
     assert.equal(r.status, 400);
-    assert.match(await r.text(), /speed/);
+    assert.match(await r.text(), /fast mode is not offered for anthropic\/claude-x/);
     assert.equal(up.seen.length, 0);
   });
 });

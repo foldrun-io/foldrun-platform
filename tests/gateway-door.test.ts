@@ -254,6 +254,23 @@ function fakeAnthropic() {
         if (j.stream_options?.include_usage) res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 2000 } })}\n\n`);
         return void res.end("data: [DONE]\n\n");
       }
+      if (named === "claude-opus-5-5" && JSON.parse(body).speed === "fast") {
+        const j = JSON.parse(body);
+        const speed = j.messages[0].content;
+        if (speed === "429" || speed === "529") {
+          res.writeHead(Number(speed), { "content-type": "application/json", "retry-after": "60" });
+          return void res.end('{"type":"error","error":{"message":"fast capacity exhausted"}}');
+        }
+        const usage = { input_tokens: 1000, output_tokens: Math.min(2000, j.max_tokens), cache_read_input_tokens: 500, cache_creation_input_tokens: 100, ...(speed === "omit" ? {} : { speed }) };
+        if (!j.stream) {
+          res.writeHead(200, { "content-type": "application/json" });
+          return void res.end(JSON.stringify({ type: "message", usage }));
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { ...usage, output_tokens: 1 } } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: usage.output_tokens } })}\n\n`);
+        return void res.end('data: {"type":"message_stop"}\n\n');
+      }
       if (req.url === "/v1/messages" && body.includes("slow-reply")) {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
@@ -279,7 +296,7 @@ function fakeAnthropic() {
   });
 }
 
-async function withDoor(opts: { balance?: number | null; denied?: string[]; noKey?: boolean }, table: Record<string, ApiKeyRow>, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>) {
+async function withDoor(opts: { balance?: number | null; denied?: string[]; noKey?: boolean; deps?: Partial<import("../src/model-gateway.ts").GatewayDeps> }, table: Record<string, ApiKeyRow>, body: (ctx: { url: string; up: { host: string; seen: Seen[] } }) => Promise<void>) {
   const up = await fakeAnthropic();
   const d = await door.startGatewayDoor(0);
   usage.resetModelUsageForTests();
@@ -291,6 +308,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
     plainHttp: () => true,
+    ...opts.deps,
   });
   keys(table);
   door.setGatewayTouchForTests(async () => {});
@@ -787,7 +805,7 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({}, table, async ({ url, up }) => {
@@ -858,7 +876,7 @@ test("extra usage on a login (owner, 15 Nov 2026): past its share while a login 
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0, "nothing sent");
     });
   } finally {
@@ -922,7 +940,7 @@ test("a login key sends the operator's Claude login as a Bearer with the OAuth b
   }
 });
 
-test("a login key may not ask for fast mode or a priority tier: refused, nothing sent (FOL-340)", async () => {
+test("a login key refuses unpriced fast mode, a priority tier and a non-global region", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
   const tokenFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gw-login-")), "claude-oauth-token");
@@ -939,7 +957,7 @@ test("a login key may not ask for fast mode or a priority tier: refused, nothing
       for (const extra of [{ speed: "fast" }, { service_tier: "auto" }, { inference_geo: "us" }, { speed: { toString: 1 } }]) {
         const r = await ask(url, extra);
         assert.equal(r.status, 400, JSON.stringify(extra));
-        assert.match(await r.text(), /not offered on this key/);
+        assert.match(await r.text(), extra.speed === "fast" ? /fast mode is not offered for anthropic\/claude-x/ : /not offered on this key/);
       }
       assert.equal(up.seen.length, 0, "nothing reached the provider");
       const ok = await ask(url, { speed: "standard", service_tier: "standard_only", inference_geo: "global" });
@@ -950,6 +968,139 @@ test("a login key may not ask for fast mode or a priority tier: refused, nothing
     delete process.env.FOLDRUN_GATEWAY_LOGIN_FILE;
     door.setGatewayLoginAllowedForTests(null);
   }
+});
+
+test("fast mode uses the console rate and wallet top-ups on API keys and pooled logins", async (t) => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_metered", {});
+  add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
+  const model = "claude-opus-5-5";
+  const beta = "fast-mode-2026-02-01";
+  const fastRate = { ...PRICE, inputPerMTok: 9, outputPerMTok: 48, cacheReadPerMTok: 0.8, cacheWritePerMTok: 12 };
+  const prices = new Map([[model, PRICE]]);
+  const { billing } = await import("../src/billing.ts");
+  let margin = 1.25;
+  const loginSpeeds: (string | undefined)[] = [];
+  const operatorSpeeds: (string | undefined)[] = [];
+  const b = billing();
+  const oldCharge = b.modelChargeOf;
+  b.modelChargeOf = (usd) => usd * margin;
+  t.after(() => {
+    if (oldCharge) b.modelChargeOf = oldCharge;
+    else delete b.modelChargeOf;
+    door.setGatewayLoginAllowedForTests(null);
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
+  });
+  door.setGatewayLoginAllowedForTests(() => true);
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick(_who, _model, _now, metered) {
+      assert.equal(metered, true, "the login's subscription share is bypassed");
+      return { login: "a", token: "sk-ant-oat01-pool-a" };
+    },
+    async record(_who, reply) {
+      assert.equal(reply.extra, true);
+      if (reply.usage) loginSpeeds.push(reply.speed);
+    },
+    async operatorPick() { return { login: "op", token: "sk-ant-oat01-pool-op" }; },
+    async operatorRecord(reply) { if (reply.usage) operatorSpeeds.push(reply.speed); },
+    async shareOf() { return null; },
+  }));
+  let credits = 10;
+  let bound = 0;
+  const deps: Partial<import("../src/model-gateway.ts").GatewayDeps> = {
+    price: (provider, id) => provider === "anthropic" ? prices.get(id) ?? null : null,
+    toppedUp: async () => credits,
+    walletOnlyRoom: async (_tenant, charge) => { bound = charge; return null; },
+    planCover: async () => ({ kind: "covered" }),
+  };
+  await withDoor({ deps }, table, async ({ url, up }) => {
+    const ask = (token: string, replySpeed: string, stream = false, sendBeta = true, maxTokens = 4000) => fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": token, "user-agent": "claude-cli/2.1.3 (external, cli)", ...(sendBeta ? { "anthropic-beta": beta } : {}) },
+      body: JSON.stringify({ model, speed: "fast", max_tokens: maxTokens, stream, messages: [{ role: "user", content: replySpeed }] }),
+    });
+
+    const missing = await ask("mda_login", "fast");
+    assert.equal(missing.status, 400);
+    assert.match(await missing.text(), /fast mode is not offered for anthropic\/claude-opus-5-5/);
+    const standardCall = () => call(url, { "x-api-key": "mda_metered", "anthropic-beta": beta }, model);
+    await (await standardCall()).text();
+    const before = up.seen.at(-1)!;
+    prices.set(`fast:${model}`, fastRate);
+    await (await standardCall()).text();
+    const after = up.seen.at(-1)!;
+    assert.equal(after.body, before.body, "enabling fast pricing leaves standard request bytes intact");
+    assert.equal(after.headers["anthropic-beta"], undefined);
+    assert.equal(before.headers["anthropic-beta"], undefined);
+    margin = 1.19;
+    assert.equal((await ask("mda_metered", "fast")).status, 400, "below the minimum margin");
+    margin = 1.25;
+    credits = 0;
+    const empty = await ask("mda_login", "fast");
+    assert.equal(empty.status, 402);
+    assert.equal((await empty.json()).error.code, "wallet_only_unfunded");
+    assert.equal(up.seen.length, 2, "only the two standard calls were sent");
+    credits = 10;
+
+    const warm = await ask("mda_login", "fast", false, true, 0);
+    assert.equal(warm.status, 200);
+    const reply = await warm.json();
+    const sent = up.seen.at(-1)!;
+    assert.equal(sent.headers.authorization, "Bearer sk-ant-oat01-pool-a");
+    assert.equal(JSON.parse(sent.body).max_tokens, 0);
+    assert.equal(reply.usage.output_tokens, 0);
+    const inputBound = gw.estimateOf(Buffer.byteLength(sent.body) * 3, 0, fastRate, gw.WALLET_BOUND_EXTRA_TOKENS, false);
+    assert.equal(bound, inputBound * margin);
+    const [warmCost] = await usage.callCosts("acme", [warm.headers.get("foldrun-call-id")!]);
+    assert.equal(warmCost.status, "closed");
+    assert.equal(warmCost.tokens.output, 0);
+    const warmUsd = gw.costOf({ input: 1000, output: 0, cacheRead: 500, cacheWrite: 100 }, fastRate);
+    assert.equal(warmCost.chargedUsd, Number((warmUsd * margin).toFixed(6)));
+
+    await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, async () => {
+      for (const status of [429, 529]) {
+        const busy = await ask("mda_login", String(status));
+        assert.equal(busy.status, status);
+        assert.equal(busy.headers.get("retry-after"), "60");
+        await busy.text();
+        const [row] = await usage.callCosts("acme", [busy.headers.get("foldrun-call-id")!]);
+        assert.equal(row.chargedUsd, 0);
+      }
+    });
+
+    const tokens = { input: 1000, output: 2000, cacheRead: 500, cacheWrite: 100 };
+    for (const [token, replySpeed, stream, sendBeta] of [
+      ["mda_metered", "fast", false, true], ["mda_login", "fast", true, false],
+      ["mda_login", "standard", false, true], ["mda_metered", "omit", false, false], ["mda_login", "omit", false, false],
+    ] as const) {
+      const r = await ask(token, replySpeed, stream, sendBeta);
+      assert.equal(r.status, 200);
+      if (stream) assert.match(await r.text(), /"speed":"fast"/);
+      else assert.equal((await r.json()).usage.speed, replySpeed === "omit" ? undefined : replySpeed);
+      const sent = up.seen.at(-1)!;
+      assert.equal(JSON.parse(sent.body).speed, "fast");
+      assert.equal(JSON.parse(sent.body).model, model);
+      assert.equal(sent.headers["anthropic-beta"]?.includes(beta) ?? false, sendBeta);
+      if (token === "mda_login") assert.equal(sent.headers.authorization, "Bearer sk-ant-oat01-pool-a");
+      assert.ok(bound >= 4000 * fastRate.outputPerMTok / 1e6 * margin, "reserved at the fast rate");
+      const day = usage.dayOf(new Date());
+      const row = (await usage.callsInDays("acme", day, day)).find((c) => c.id === r.headers.get("foldrun-call-id"))!;
+      assert.equal(row.status, "closed");
+      assert.equal(row.payerReason, gw.WALLET_TOPUP_REASON);
+      assert.ok(!row.covered);
+      assert.equal(row.margin, margin);
+      assert.equal(row.costUsd, Number(gw.costOf(tokens, replySpeed === "standard" ? PRICE : fastRate).toFixed(6)));
+    }
+    assert.deepEqual(loginSpeeds, ["fast", "fast", "standard", "fast"]);
+
+    door.setGatewayAccountRouteForTests(() => ({ kind: "operator" }));
+    const operator = await ask("mda_metered", "omit");
+    assert.equal(operator.status, 200);
+    await operator.text();
+    assert.equal(up.seen.at(-1)!.headers.authorization, "Bearer sk-ant-oat01-pool-op");
+    assert.deepEqual(operatorSpeeds, ["fast"]);
+  });
 });
 
 test("Claude Code identity: a plan key's call from Claude Code opens with the line; one that has it, and other clients, are left alone", () => {
@@ -2840,10 +2991,11 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
   let cooled = false;
   let then: "extra" | "refuse" | "plan" = "extra";
   door.setGatewayLoginPoolForTests(() => ({
-    async pick() {
+    async pick(_who, _model, _now, _metered, extraHeld) {
+      assert.equal(!!extraHeld, cooled, "only a retry reuses the wallet hold");
       if (!cooled) return { login: "a", token: "sk-ant-oat01-pool-a", extra: "your Claude Code Pro limit is reached" };
       if (then === "plan") return { login: "b", token: "sk-ant-oat01-pool-b" };
-      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "extra usage is off now" } };
+      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "the monthly spending limit was reached" } };
     },
     async record(_who, c) {
       if (c.status === 529) cooled = true;
@@ -2867,7 +3019,7 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
       await withDoor({}, table, async ({ url, up }) => {
         const res = await call(url, { "x-api-key": "mda_login" }, "flaky-login");
         assert.equal(res.status, 402);
-        assert.match(await res.text(), /extra usage is off now/);
+        assert.match(await res.text(), /the monthly spending limit was reached/);
         assert.equal(up.seen.length, 1);
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "the hold closed at nothing: the 529 was not billed");
       });
@@ -3816,7 +3968,7 @@ test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan
   try {
     const dash = await door.keyPayerOfForTests(who({}));
     assert.deepEqual(dash.jobLimits, { capUsd: null, dailyUsd: null }, "the dashboard key's $20 cap is not read");
-    assert.equal(dash.optInOnly, true, "paid as a login key's tools are (loginTools)");
+    assert.equal(dash.noWalletGrace, true, "paid as a login key's tools are (loginTools)");
     const planOnly = await door.keyPayerOfForTests(who({ credential: "account", walletUsd: 0 }));
     assert.deepEqual(planOnly.jobLimits, { capUsd: null, dailyUsd: null, walletUsd: 0 }, "the plan-only choice stands");
     const tagged = await door.keyPayerOfForTests(who({}), "c1");

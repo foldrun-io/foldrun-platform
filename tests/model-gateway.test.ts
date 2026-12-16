@@ -5,7 +5,7 @@
 //
 //   node --test tests/model-gateway.test.ts
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -900,13 +900,15 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; toppedUp?: () => Promise<number | null>; walletOnlyRoom?: import("../src/model-gateway.ts").GatewayDeps["walletOnlyRoom"]; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({
     price: opts.price ?? (() => PRICE),
+    ...(opts.toppedUp && { toppedUp: opts.toppedUp }),
+    ...(opts.walletOnlyRoom && { walletOnlyRoom: opts.walletOnlyRoom }),
     balance: async () => opts.balance,
     runSpend: async () => opts.spent ?? 0,
     finishGraceUsd: () => opts.grace ?? 1,
@@ -985,7 +987,7 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
     assert.equal(gw.isPlanKind("assistant"), true);
     assert.equal(gw.isPlanKind("coding"), true);
   });
-  // Past it, extra usage off: a new run waits, with the plan's own words...
+  // An explicit plan refusal stops a new run with the plan's own words...
   await atBalance({ balance: 5, spent: 0, cover: { kind: "refused", message: "this plan's usage is at its limit" } }, async () => {
     const out = await call(run);
     assert.ok("refuse" in out && out.refuse.status === 402);
@@ -998,7 +1000,7 @@ test("a plan's allowance stands behind a run's calls in place of bought credit; 
     assert.ok("metered" in (await call(run)));
     assert.equal((await rowOf())?.covered, true);
   });
-  // Extra usage on: the wallet, by the wallet's own rules, and not marked.
+  // Past the allowance: the wallet, by the wallet's own rules, and not marked.
   await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
     assert.ok("metered" in (await call(run)));
     assert.notEqual((await rowOf())?.covered, true);
@@ -1075,7 +1077,7 @@ test("a call the plan stands behind is held at the price list, margin 1; one the
       assert.equal(r.covered, true);
       assert.equal(r.margin, 1);
     });
-    // Wallet-paid (extra usage on): the console's margin, as before.
+    // Wallet-paid: the console's margin, as before.
     await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
       assert.ok("metered" in (await call(coding)));
       const r = (await rows()).at(-1)!;
@@ -1105,7 +1107,7 @@ test("a coding agent's calls through a gateway key stand on the plan like a run'
     assert.match((out as { refuse: { message: string } }).refuse.message, /hit your Pro limit/);
   });
   await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
-    assert.ok("metered" in (await call(coding)), "extra usage on: the wallet");
+    assert.ok("metered" in (await call(coding)), "past subscription credit: the wallet");
   });
   await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
     const out = await call({ ...coding, planCover: false });
@@ -1269,41 +1271,79 @@ test("a document inline is seen: its wallet bound is the largest context window,
   assert.equal(gw.estimateOf(30_000_000, 10, price, 0, true), gw.estimateOf(3_000_000, 10, price, 0, true), "the ordinary estimate keeps its 1M cap");
 });
 
-test("a subscriber's run that crosses from a covered provider to one outside the plan needs pay as you go: covered spend is not the wallet's finish grace (23 Nov 2026, Codex review)", async () => {
+test("past subscription credit, a legacy off value cannot block a funded call (owner, 16 Dec 2026)", async () => {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
-  const asked: Array<boolean | undefined> = [];
-  let extraOn = false;
-  let extraFn = () => extraOn;
+  let capped = false;
   gw.setGatewayDepsForTests({
     price: () => PRICE,
     balance: async () => 50,
-    // $0.30 spent in this run, all of it on the plan; none on the wallet.
-    runSpend: async (_t, _r, walletOnly) => (asked.push(walletOnly), walletOnly ? 0 : 0.3),
-    finishGraceUsd: () => 1,
+    key: () => "real-key-0000",
+    host: () => "api.anthropic.com",
+    planCover: async () => ({ kind: "wallet" }),
+    planLock: async (_t, fn) => fn(),
+    entitlement: async () => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2026-12-23T00:00:00.000Z", renews: true }) as never,
+    extraUsage: async () => ({ on: false, capUsd: 5 }) as never,
+    extraUsageRoom: async () => capped ? { status: 402, code: "extra_usage_cap", message: "monthly limit reached" } : null,
+  });
+  try {
+    const paid = await call({ tenant: "acme", kind: "coding" });
+    assert.ok("metered" in paid, JSON.stringify(paid));
+    const [row] = await usage.callsInDays("acme", "2000-01-01", "2999-12-31");
+    assert.notEqual(row?.covered, true);
+    assert.equal(row?.payerReason, "wallet-extra-usage");
+    capped = true;
+    const over = await call({ tenant: "acme", kind: "coding" });
+    assert.ok("refuse" in over && over.refuse.code === "extra_usage_cap", "the monthly limit still applies");
+  } finally {
+    gw.setGatewayDepsForTests(null);
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = prev;
+  }
+});
+
+test("a wallet team's call reads its extra usage once under the plan lock and the room is judged on that read — calls at once wait on one read each, not three (16 Dec 2026)", async () => {
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY;
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  let locked = false;
+  let capUsd = 50;
+  const readsInLock: number[] = [];
+  let reads = 0;
+  const handed: unknown[] = [];
+  const x = { on: true, capUsd: 50, spentUsd: 1, heldUsd: 0, periodStart: "2026-12-01T00:00:00.000Z", periodEnd: "2027-01-01T00:00:00.000Z", wallet: true };
+  gw.setGatewayDepsForTests({
+    price: () => PRICE,
+    balance: async () => 50,
     key: () => "real-key-0000",
     host: () => "api.anthropic.com",
     planCover: async () => null,
-    planLock: async (_t, fn) => fn(),
-    entitlement: async () => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2026-12-23T00:00:00.000Z", renews: true }) as never,
-    extraUsage: async () => ({ on: extraFn(), capUsd: null }) as never,
-    extraUsageRoom: async () => null,
+    planLock: async (_t, fn) => { locked = true; try { return await fn(); } finally { locked = false; } },
+    entitlement: async () => ({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false }) as never,
+    // Only the read under the lock sees the latest hold and limit.
+    extraUsage: async () => { reads++; if (locked) readsInLock.push(reads); return locked ? { ...x, capUsd, heldUsd: 2 } : x; },
+    extraUsageRoom: async (_t, usd, opts) => {
+      handed.push(opts);
+      const u = opts?.usage;
+      return u?.capUsd != null && u.spentUsd + u.heldUsd + usd > u.capUsd ? { status: 402, code: "extra_usage_cap", message: "monthly limit reached" } : null;
+    },
   });
   try {
-    const off = await call({ tenant: "acme", kind: "run", runId: "r1" });
-    assert.ok("refuse" in off && off.refuse.status === 402, JSON.stringify(off));
-    assert.ok(asked.includes(true), "the run's wallet-paid spend is what is asked");
-    extraOn = true;
-    const on = await call({ tenant: "acme", kind: "run", runId: "r1" });
-    assert.ok("metered" in on, JSON.stringify(on));
-    // Turned off while the call waits for the plan lock: read again under
-    // it, refused (Codex review, round 2).
-    let reads = 0;
-    extraFn = () => reads++ === 0;
-    const raced = await call({ tenant: "acme", kind: "run", runId: "r1" });
-    assert.ok("refuse" in raced && raced.refuse.status === 402, JSON.stringify(raced));
+    const out = await call({ tenant: "acme", kind: "coding", job: "key:k1" });
+    assert.ok("metered" in out, JSON.stringify(out));
+    assert.equal(readsInLock.length, 1, `one read under the lock, not ${readsInLock.length}`);
+    assert.equal(handed.length, 1);
+    const opts = handed[0] as { wallet?: boolean; usage?: { capUsd: number; spentUsd: number; heldUsd: number } };
+    assert.equal(opts.wallet, true);
+    assert.deepEqual({ capUsd: opts.usage?.capUsd, spentUsd: opts.usage?.spentUsd, heldUsd: opts.usage?.heldUsd }, { capUsd: 50, spentUsd: 1, heldUsd: 2 }, "the room is handed the read made under the lock, not the one before it");
+    // The team lowered its limit while this call waited (owner, 16 Dec 2026).
+    capUsd = 3;
+    const raced = await call({ tenant: "acme", kind: "coding", job: "key:k1" });
+    assert.ok("refuse" in raced && raced.refuse.code === "extra_usage_cap", JSON.stringify(raced));
+    assert.equal(readsInLock.length, 2, "one read per call");
   } finally {
     gw.setGatewayDepsForTests(null);
     if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
@@ -1642,6 +1682,124 @@ test("premium asks are named by field, never by the caller's value; an omitted t
   assert.equal(gw.standardTier(null), null);
 });
 
+async function useModelCharge(t: TestContext, charge: (usd: number) => number = (usd) => usd * 1.2) {
+  const b = (await import("../src/billing.ts")).billing();
+  const oldCharge = b.modelChargeOf;
+  b.modelChargeOf = charge;
+  t.after(() => {
+    if (oldCharge) b.modelChargeOf = oldCharge;
+    else delete b.modelChargeOf;
+  });
+}
+
+const FAST_PRICE = { ...PRICE, outputPerMTok: 48 };
+const fastBody = Buffer.from(JSON.stringify({ model: "claude-x", speed: "fast", max_tokens: 100 }));
+const fastPrices = (_provider: string, model: string) => model === "fast:claude-x" ? FAST_PRICE : model === "claude-x" ? PRICE : null;
+
+test("a fast call uses its fast estimate or token rate until usage explicitly reports standard speed", async (t) => {
+  await useModelCharge(t);
+  await atBalance({ balance: 10, price: fastPrices }, async () => {
+    for (const [reply, rate] of [
+      [null, FAST_PRICE], [{}, FAST_PRICE], [{ usage: { speed: "standard" } }, PRICE],
+      [{ usage: { output_tokens: 50 } }, FAST_PRICE], [{ usage: { output_tokens: 50, speed: "standard" } }, PRICE],
+    ] as const) {
+      const admitted = await gw.admitCall({ tenant: "acme", kind: "run", runId: "r-fast" }, "anthropic", "POST", "/v1/messages", fastBody);
+      assert.ok("metered" in admitted);
+      if (reply) {
+        admitted.call.start("application/json");
+        admitted.call.feed(Buffer.from(JSON.stringify(reply)));
+      }
+      const result = await admitted.call.finish(200, true);
+      if (reply && "usage" in reply && "output_tokens" in reply.usage) {
+        assert.deepEqual(result, { estimated: false, costUsd: 50 * rate.outputPerMTok / 1e6 });
+      } else {
+        assert.deepEqual(result, { estimated: true, costUsd: gw.estimateOf(admitted.body.byteLength, 100, rate) });
+      }
+    }
+  });
+});
+
+test("an abandoned fast wallet call holds enough for standard and settles at the requested fast rate", async (t) => {
+  await useModelCharge(t);
+  const cheaperFast = { ...PRICE, outputPerMTok: 5 };
+  await atBalance({ balance: 10, price: (_p, model) => model === "fast:claude-x" ? cheaperFast : PRICE }, async () => {
+    const runId = "abandoned-fast";
+    const admitted = await gw.admitCall({ tenant: "acme", kind: "run", runId }, "anthropic", "POST", "/v1/messages", fastBody);
+    assert.ok("metered" in admitted);
+    const [held] = await usage.callsOfRun("acme", runId);
+    const bytes = admitted.body.byteLength;
+    assert.equal(held.costUsd, Number(gw.estimateOf(bytes * 3, 100, PRICE, gw.WALLET_BOUND_EXTRA_TOKENS, false).toFixed(6)));
+    await usage.markSettled([admitted.call.id], "abandoned");
+    const [settled] = await usage.callsOfRun("acme", runId);
+    assert.equal(settled.status, "estimated");
+    assert.equal(settled.costUsd, Number(gw.estimateOf(bytes, 100, cheaperFast).toFixed(6)));
+  });
+});
+
+test("egress offers fast mode when the console adds a fast row and forwards the requested fast beta", async (t) => {
+  await useModelCharge(t);
+  const prices = new Map([["claude-x", PRICE]]);
+  await withGateway({ price: (_provider, model) => prices.get(model) ?? null }, async ({ url, up }) => {
+    const beta = "fast-mode-2026-02-01";
+    const send = () => fetch(`${url}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json", "x-api-key": PH, "anthropic-beta": beta }, body: fastBody,
+    });
+    const missing = await send();
+    assert.equal(missing.status, 400);
+    assert.equal(up.seen.length, 0);
+    prices.set("fast:claude-x", FAST_PRICE);
+    const offered = await send();
+    assert.equal(offered.status, 200);
+    await offered.text();
+    assert.equal(up.seen[0].headers["anthropic-beta"], beta);
+    assert.equal(JSON.parse(up.seen[0].body).speed, "fast");
+  });
+});
+
+test("a fast call checks wallet room at the rounded billing charge and keeps its admission margin through reservation", async (t) => {
+  let margin = 1.2;
+  const rounded = (usd: number) => Number((usd * margin).toFixed(6));
+  await useModelCharge(t, rounded);
+  let checked = 0;
+  await atBalance({
+    balance: 10, price: fastPrices,
+    toppedUp: async () => { margin = 1.19; return 10; },
+    walletOnlyRoom: async (_tenant, charge) => {
+      checked = charge;
+      margin = 1.25;
+      return null;
+    },
+  }, async () => {
+    const admitted = await gw.admitCall({ tenant: "acme", kind: "run", runId: "r-fast" }, "anthropic", "POST", "/v1/messages", fastBody);
+    assert.ok("metered" in admitted);
+    const bound = gw.estimateOf(admitted.body.byteLength * 3, 100, FAST_PRICE, gw.WALLET_BOUND_EXTRA_TOKENS, false);
+    const heldListUsd = Math.round(bound * 1e6) / 1e6;
+    assert.equal(checked, Number((heldListUsd * 1.2).toFixed(6)));
+    const [row] = await usage.callsOfRun("acme", "r-fast");
+    assert.equal(row.margin, 1.2);
+    const [hold] = await usage.callCosts("acme", [admitted.call.id]);
+    assert.equal(hold.status, "open");
+    assert.equal(hold.listUsd, heldListUsd);
+    assert.equal(hold.chargedUsd, checked);
+    await admitted.call.finish(0, false);
+  });
+});
+
+test("direct admission preserves standard bytes and requires bought credit for fast speed", async (t) => {
+  await useModelCharge(t);
+  await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
+    const run = { tenant: "acme", kind: "run" as const, runId: "r-fast" };
+    const body = (speed: string) => Buffer.from(`{ "model": "claude-opus-5", "service_tier": "standard_only", "speed": "${speed}", "max_tokens": 100 }`);
+    const standard = body("standard");
+    const admitted = await gw.admitCall(run, "anthropic", "POST", "/v1/messages", standard);
+    assert.ok("metered" in admitted);
+    assert.equal(admitted.body, standard);
+    await admitted.call.finish(0, false);
+    const fast = await gw.admitCall(run, "anthropic", "POST", "/v1/messages", body("fast"));
+    assert.ok("refuse" in fast && fast.refuse.status === 402 && fast.refuse.code === "wallet_only_unfunded");
+  });
+});
+
 // ---- a model with two rate cards by prompt length (FOL-604) ------------------
 // Claude Haiku 5.5: $0.10 / $0.50 per MTok up to a 100,000-token prompt,
 // $0.50 / $2.50 above it; the list's flat $0.50 / $2.50 charged short calls 5×.
@@ -1782,7 +1940,7 @@ test("code_run's hold splits at the end of the plan's credit (D10): what the pla
     await h.release();
   });
   usage.resetModelUsageForTests();
-  // The plan's part held, the wallet's refused (pay as you go off): the call is refused and the plan's part released.
+  // The plan's part held, the wallet's refused: the call is refused and the plan's part released.
   await atBalance({ balance: 10, planRoom: 0.04, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "refused", message: "used" }, { kind: "refused", message: "used" }] }, async () => {
     const h = await gw.holdCodeCall(who, "anthropic", 0.1);
     assert.equal(h.ok, false);
@@ -1803,17 +1961,20 @@ test("code_run's hold splits at the end of the plan's credit (D10): what the pla
   }
 });
 
-test("pay as you go off on a wallet whose brand sells no plan: turn it on, never choose a plan (owner, 15 Dec 2026)", async () => {
+test("wallet-only calls ignore a legacy off value on both brands (owner, 16 Dec 2026)", async () => {
   const wallet = (plansSold?: false) => ({ kind: "active" as const, plan: "wallet", source: "wallet" as const, paidThrough: null, renews: false, ...(plansSold === false ? { plansSold } : {}) });
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   setSupplyLeversForTest([], {});
   try {
-    for (const [ent, plan] of [[wallet(false), false], [wallet(), true]] as const) {
-      gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 5, key: () => "real-key-0000", host: () => "api.anthropic.com", entitlement: async () => ent, extraUsage: async () => ({ on: false }) as never });
+    for (const ent of [wallet(false), wallet()]) {
+      usage.resetModelUsageForTests();
+      gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 5, key: () => "real-key-0000", host: () => "api.anthropic.com", entitlement: async () => ent, extraUsage: async () => ({ on: false, capUsd: null }) as never, extraUsageRoom: async () => null, planLock: async (_t, fn) => fn() });
       const r = await gw.accountStands("acme", "anthropic");
-      assert.equal(r?.code, "pay_as_you_go_off");
-      assert.equal(/choose a plan/.test(r!.message), plan, plan ? "a brand that sells plans still offers one" : "no plan offered");
+      assert.equal(r, null);
+      const paid = await call({ tenant: "acme", kind: "coding" });
+      assert.ok("metered" in paid, JSON.stringify(paid));
+      assert.equal((await usage.callsInDays("acme", "2000-01-01", "2999-12-31"))[0]?.payerReason, "wallet");
     }
   } finally {
     gw.setGatewayDepsForTests(null);
