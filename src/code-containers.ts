@@ -228,6 +228,17 @@ export async function containerCallReleased(id: string, job: string): Promise<vo
   await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL WHERE id = ${id} AND busy_job = ${job}`);
 }
 
+/** The pod made for a call that never ran it (cancelled, past its start deadline) was deleted: the container is free
+ *  again with no pod, its next call makes one; its idle clock where it was. */
+export async function containerPodDropped(id: string, job: string): Promise<void> {
+  if (!databaseEnabled()) {
+    const c = mem.get(id);
+    if (c && c.busyJob === job) Object.assign(c, { busyJob: null, podName: null, podIp: null, tokenSealed: null, podAt: null });
+    return;
+  }
+  await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL WHERE id = ${id} AND busy_job = ${job}`);
+}
+
 /** The container ends (its pod lost, broken, idle, past its life or expiry): nothing runs in it again. Its pod's name,
  *  for the caller to delete; null when it had none or was already ended. */
 export async function endContainer(id: string): Promise<string | null> {
@@ -281,8 +292,12 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       FROM due WHERE c.id = due.id RETURNING due.pod_name`).catch((err) => (opsError("code_container.sweep_failed", err), { rows: [] }));
     for (const row of r.rows as { pod_name: string | null }[]) pods.push(row.pod_name);
   }
-  // Not deleted: the pod sweep deletes it (its container is no longer live) on its next pass.
-  for (const pod of pods) if (pod) await deletePod(pod).catch((err) => opsError("code_container.pod_delete_failed", err));
+  // Eight at a time: a slow delete never holds the rest. Not deleted: the pod sweep deletes it (its container is no
+  // longer live) on its next pass.
+  const todo = pods.filter((p): p is string => !!p);
+  await Promise.all(Array.from({ length: Math.min(8, todo.length) }, async () => {
+    for (let p = todo.shift(); p; p = todo.shift()) await deletePod(p).catch((err) => opsError("code_container.pod_delete_failed", err));
+  }));
   return pods.length;
 }
 

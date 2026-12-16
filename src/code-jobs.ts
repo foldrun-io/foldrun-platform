@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -996,9 +996,14 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   // A container's call ends one of three ways: the pod is still good (free again, its idle clock started), nothing
   // ran (free again, its idle clock where it was), or the pod cannot be trusted any more (the container ends).
   let containerEnd: "good" | "untouched" | "broken" = "untouched";
+  /** The pod was made for this call (the container's first, or after its pod went): if the call is never sent, the
+   *  pod is no use to anyone and goes, the container kept with none. */
+  let fresh = false;
   const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
+    // A pod made for this call that never ran it: deleted, its container's row cleared of it (below).
+    if (fresh && !sent && containerEnd === "untouched") kept = false;
     if (pod && (!kept || containerEnd === "broken")) {
       const p = pod;
       pod = null;
@@ -1008,7 +1013,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // The outcome is written first: a container is never free again before its call's result and charge are kept.
     // Not kept (lost, or the row already over): it stays busy with a finished job, and the sweep ends it.
     const landed = await finishSure(job, state, out);
-    if (job.containerId && landed) await settleContainer(job, containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
+    // A call the pod ran is released only once its outcome is kept; one never sent (nothing ran) or a broken pod is
+    // settled whatever the row says (another writer may have ended the job first).
+    if (job.containerId && (landed || containerEnd !== "good")) await settleContainer(job, fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
   };
   const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
   try {
@@ -1049,6 +1056,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
           return void (await free("failed", "unavailable: the container changed while its sandbox was made; nothing ran"));
         }
         kept = true;
+        fresh = true;
       }
     }
     if ("error" in made) {
@@ -1105,8 +1113,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
 
 /** A container's call is over: free again (its idle clock started when the pod ran it), or ended when its pod can no
  *  longer be trusted — then its pod is deleted by whoever ends it (here, or the container sweep). */
-async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken"): Promise<void> {
+async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken" | "unmade"): Promise<void> {
   if (!job.containerId) return;
+  if (how === "unmade") return containerPodDropped(job.containerId, job.id);
   if (how === "good") return containerCallEnded(job.containerId, job.id);
   if (how === "untouched") return containerCallReleased(job.containerId, job.id);
   await endContainer(job.containerId);

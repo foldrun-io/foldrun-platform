@@ -397,6 +397,39 @@ test("ended containers are dropped from the process's store after a day", async 
   assert.equal(await boxes.readContainer(c.id), null);
 });
 
+test("a pod made for a call cancelled before it was sent goes; the container stays, with no pod, free", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  const ensure = f.deps.ensurePod;
+  f.deps.ensurePod = async (o) => {
+    await cj.cancelCodeJob(o.job.id);
+    return ensure(o);
+  };
+  await inBox("cj_c", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await cj.getCodeJob("cj_c"))?.state, "cancelled");
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.deleted, ["pod-1"], "no pod held uncharged for a call that never ran");
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.state, "live");
+  assert.equal(row?.podName, null);
+  assert.equal(row?.busyJob, null);
+  // A reused pod is never deleted that way.
+  const f2 = fakeDeps();
+  await inBox("cj_c2", c.id);
+  await cj.drainCodeJobs(f2.deps);
+  await settle();
+  const ensure2 = f2.deps.ensurePod;
+  f2.deps.ensurePod = async (o) => ensure2(o);
+  await inBox("cj_c3", c.id);
+  const origCall = f2.deps.call;
+  f2.deps.call = async (o) => origCall(o);
+  await cj.drainCodeJobs(f2.deps);
+  await settle();
+  assert.deepEqual(f2.deleted, []);
+});
+
 test("a team deleted: its containers end", async () => {
   const c = await box();
   await boxes.endTenantContainers("acme");
