@@ -1821,3 +1821,12 @@ test("pay as you go off on a wallet whose brand sells no plan: turn it on, never
     else process.env.FOLDRUN_MODEL_SUPPLY = prev;
   }
 });
+
+test("T1: Anthropic's client tools the caller runs are never refused as provider-run (memory, the toolsets, wait)", () => {
+  for (const type of ["bash_20250124", "text_editor_20250728", "computer_20251124", "memory_20250818", "computer_toolset_20260801", "browser_toolset_20260801", "wait_20261101"]) {
+    assert.equal(gw.paidExtra(SUPPLY_PROVIDERS.anthropic, { tools: [{ type, name: "x" }] }), null, `${type} is the caller's own`);
+  }
+  for (const type of ["web_search_20260318", "code_execution_20260521", "tool_search_tool_bm25_20251119", "advisor_20260301"]) {
+    assert.equal(gw.paidExtra(SUPPLY_PROVIDERS.anthropic, { tools: [{ type, name: "x" }] })?.code, "server_tool", `${type} is never sent on`);
+  }
+});
