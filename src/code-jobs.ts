@@ -593,9 +593,8 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
     // Listed: its own pod, by name. One being made (no pod named yet) is counted until its row names it — a pod
     // under its label may be a stray from a failed try, so it is never taken for it (at worst counted twice briefly).
     if (c.pod && listedNames.has(c.pod)) continue;
-    // Named a minute ago or more and not in a listing: the pod is gone (evicted, deleted) and holds no room; its next
-    // call finds it unreachable and ends the container.
-    if (c.pod && pods && c.podAt !== null && c.podAt < Date.now() - 60_000) continue;
+    // A named pod not listed is still counted, even if it may be gone (evicted): the listing may be older than the pod,
+    // and counting too much for a few minutes (its next call or the idle sweep ends it) beats admitting past the room.
     t.gib += c.size.memGiB;
     t.cpu += c.size.vcpu;
     t.disk += c.size.diskGiB;
@@ -1025,7 +1024,22 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     }
     // A call the pod ran is released only once its outcome is kept; one never sent (nothing ran) or a broken pod is
     // settled whatever the row says (another writer may have ended the job first).
-    if (job.containerId && (landed || containerEnd !== "good")) await settleContainer(job, fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd, madePod).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
+    if (job.containerId && (landed || containerEnd !== "good")) {
+      const how = fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd;
+      // Retried: one failed update must not leave a good container busy until the sweep ends it (and its files).
+      for (let i = 0; ; i++) {
+        try {
+          await settleContainer(job, how, madePod);
+          break;
+        } catch (err) {
+          if (i >= 4) {
+            opsError("code_job.container_release_failed", err, { tenant: job.tenant });
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 250 * 2 ** i));
+        }
+      }
+    }
   };
   const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
   try {

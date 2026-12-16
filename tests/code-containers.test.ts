@@ -361,10 +361,9 @@ test("room: a container's pod is counted once, between calls too, at its size; n
   void cj.drainCodeJobs(fakeDeps({ call: async (o) => (o.onStart?.(), await gate, okLines()) }).deps);
   await settle();
   assert.equal((await cj.codeReservations("acme", [])).count, 1);
-  // A pod named over a minute ago that a listing does not show is gone: it holds no room.
+  // A named pod a listing does not show is still counted (the listing may be older than it).
   boxes.patchContainerForTests(c.id, { podAt: Date.now() - 61_000 });
-  assert.equal((await cj.codeReservations("acme", [])).count, 0);
-  assert.equal((await cj.codeReservations("acme", null)).count, 1, "no listing: still counted");
+  assert.equal((await cj.codeReservations("acme", [])).count, 1);
   // Its worker slot back for the tests after.
   open();
   await settle();
