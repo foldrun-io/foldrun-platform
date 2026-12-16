@@ -3943,6 +3943,17 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   });
 });
 
+test("forcing either code_execution sub-tool selects its paid preflight", async () => {
+  const { serverToolsOf, EXEC_BASH, EXEC_EDITOR } = await import("../src/server-tools.ts");
+  const exec = { type: "code_execution_20260521", name: "code_execution" };
+  const client = { name: "lookup", input_schema: { type: "object" } };
+  for (const name of [exec.name, EXEC_BASH, EXEC_EDITOR]) {
+    const body = { tools: name === exec.name ? [exec] : [exec, client], tool_choice: { type: "tool", name } };
+    assert.equal(door.forcedPaidTool(body, serverToolsOf(body)!)?.name, exec.name);
+    assert.equal(door.forcedPaidTool(body, []), undefined);
+  }
+});
+
 test("a call that offers a server tool is counted on the caller's response too, not only on its rounds (FOL-581)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_srv");

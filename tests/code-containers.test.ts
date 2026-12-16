@@ -970,6 +970,20 @@ test("a lost call's last idle behind a pod the cluster no longer lists: closed w
   assert.equal((await cj.getCodeJob("cj_tm"))?.result?.idle_seconds, 0);
 });
 
+test("pod deletion bounds kubectl and stops waiting if a helper keeps its pipes open", async (t) => {
+  const { deleteCodePod } = await import("../src/code-pods.ts");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let processTimeout = 0;
+  const deletion = deleteCodePod("pod-stuck", (_args, _input, opts) => {
+    processTimeout = opts?.timeoutMs ?? 0;
+    return new Promise(() => {});
+  });
+  assert.equal(processTimeout, 12_000);
+  const failure = assert.rejects(deletion, /pod-stuck not deleted: timed out/);
+  t.mock.timers.tick(14_000);
+  await failure;
+});
+
 test("a pod's stop lookup: only the cluster's own NotFound means gone; any other failure is unknown", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-"));
   const bin = path.join(dir, "kubectl");

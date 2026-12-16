@@ -33,6 +33,7 @@ function execRunners(log: { call: CodeCall; container: string | null }[], answer
     async fetchPage() {
       return { error: "unavailable" as const };
     },
+    async liveContainer(id: string) { return id === C1.id ? C1 : null; },
     async exec(call: CodeCall, ctx: { container: string | null }) {
       log.push({ call, container: ctx.container });
       return answer(call);
@@ -146,6 +147,38 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
   for (const b of sent) assert.doesNotMatch(JSON.stringify(b), /server_tool_use|code_execution_2025/);
 });
 
+test("a cut, a failed lookup after execution, and a container ending during the final round", async () => {
+  const { platformRunners } = await import("../src/server-tool-runners.ts");
+  const { codeSize } = await import("../src/code-jobs.ts");
+  const body = { tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  for (const scenario of ["cut", "lookup failed", "ended during final round"]) {
+    let ran = false;
+    let ended = false;
+    let finalReads = 0;
+    const runners = platformRunners("team", null, async () => {
+      ran = true;
+      return { via: "test", result: base({ stdout: "done", cut: scenario === "cut" }) };
+    }, async (tenant, id) => {
+      assert.equal(tenant, "team");
+      assert.equal(id, C1.id);
+      if (ran && scenario === "lookup failed") throw new Error("lookup failed");
+      if (ended) finalReads++;
+      return { id, expiresAt: Date.parse(C1.expires_at), size: codeSize("small"), state: ended ? "ended" : "live" };
+    });
+    const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => {
+      if (!ran) return reply([{ type: "tool_use", id: "b", name: st.EXEC_BASH, input: { command: "echo done" } }], "tool_use");
+      ended = scenario === "ended during final round";
+      return reply([{ type: "text", text: "ok" }], "end_turn");
+    }, runners, { container: C1 });
+    const msg = out.body as Json;
+    const content = (msg.content as Json[])[1]!.content as Json;
+    if (scenario === "cut") assert.equal(content.error_code, "unavailable");
+    else assert.equal(content.stdout, "done", scenario);
+    assert.equal(msg.container, undefined, scenario);
+    assert.equal(finalReads, ended ? 1 : 0);
+  }
+});
+
 test("truncated bash streams retain their original byte counts in the caller's block, the next round, and replay", async () => {
   const { modelStreamMax, streamMax } = (await import("../src/code-jobs.ts")).CODE_LIMITS;
   // A UTF-8 character crosses the model's smaller display boundary.
@@ -200,6 +233,15 @@ test("editor views report only whole lines that fit the model budget, live and o
       assert.equal(blocks.find((b) => b.type === "tool_result")?.content, expected);
     }
   }
+});
+
+test("a replacement with zero new lines describes the deleted lines to the model", () => {
+  const content = [
+    { type: "server_tool_use", id: "srvtoolu_e", name: st.EXEC_EDITOR, input: { command: "str_replace", path: "a", old_str: "two\n", new_str: "" } },
+    { type: "text_editor_code_execution_tool_result", tool_use_id: "srvtoolu_e", content: { type: "text_editor_code_execution_str_replace_result", old_start: 2, old_lines: 1, new_start: 2, new_lines: 0, lines: ["-two"] } },
+  ];
+  const messages = st.lowerMessages([{ role: "assistant", content }]);
+  assert.equal((messages.at(-1)!.content as Json[])[0]!.content, "Deleted lines 2–2.\n-two");
 });
 
 test("a request naming a container runs its first call there", async () => {
@@ -301,17 +343,19 @@ test("streaming: the sub-tool's own name on server_tool_use, Anthropic's result 
     ["message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }],
     ["message_stop", {}],
   ]);
-  const rounds = [r1, r2];
-  let out = "";
-  const body = { model: "m", max_tokens: 100, stream: true, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
-  const log: { call: CodeCall; container: string | null }[] = [];
-  await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => ({ status: 200, headers: {}, chunks: chunked(rounds.shift()!) }), execRunners(log, () => ({ result: base({ stdout: "hi\n" }), via: "f", container: C1 })), { start() {}, write: (t) => void (out += t) });
-  const events: { event: string; data: Json }[] = [];
-  for await (const e of st.sseEvents(chunked(out))) events.push(e);
-  const starts = events.filter((e) => e.event === "content_block_start").map((e) => e.data.content_block as Json);
-  assert.deepEqual(starts.map((b) => [b.type, b.name ?? null]), [["server_tool_use", "bash_code_execution"], ["bash_code_execution_tool_result", null], ["text", null]]);
-  assert.deepEqual(starts.slice(0, 2).map((b) => b.caller), [{ type: "direct" }, { type: "direct" }]);
-  const delta = events.find((e) => e.event === "message_delta")!.data;
-  assert.deepEqual((delta.delta as Json).container, C1);
-  assert.equal(((delta.usage as Json).server_tool_use as Json).code_execution_requests, 1);
+  for (const live of [true, false]) {
+    const rounds = [r1, r2];
+    let out = "";
+    const body = { model: "m", max_tokens: 100, stream: true, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+    const log: { call: CodeCall; container: string | null }[] = [];
+    await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => ({ status: 200, headers: {}, chunks: chunked(rounds.shift()!) }), { ...execRunners(log, () => ({ result: base({ stdout: "hi\n" }), via: "f", container: C1 })), liveContainer: async () => live ? C1 : null }, { start() {}, write: (t) => void (out += t) });
+    const events: { event: string; data: Json }[] = [];
+    for await (const e of st.sseEvents(chunked(out))) events.push(e);
+    const starts = events.filter((e) => e.event === "content_block_start").map((e) => e.data.content_block as Json);
+    assert.deepEqual(starts.map((b) => [b.type, b.name ?? null]), [["server_tool_use", "bash_code_execution"], ["bash_code_execution_tool_result", null], ["text", null]]);
+    assert.deepEqual(starts.slice(0, 2).map((b) => b.caller), [{ type: "direct" }, { type: "direct" }]);
+    const delta = events.find((e) => e.event === "message_delta")!.data;
+    assert.deepEqual((delta.delta as Json).container, live ? C1 : undefined);
+    assert.equal(((delta.usage as Json).server_tool_use as Json).code_execution_requests, 1);
+  }
 });

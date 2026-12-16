@@ -78,7 +78,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -2107,6 +2107,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
     // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
     ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
+    ...(inner.liveContainer ? { liveContainer: inner.liveContainer.bind(inner) } : {}),
     ...(inner.exec ? { exec: (input, ctx) => inner.exec!(input, { ...ctx, payer: payerOf() }) } : {}),
   };
 }
@@ -2494,25 +2495,29 @@ function noServerTools(req: http.IncomingMessage): boolean {
   return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
 }
 
+/** The paid server tool forced by this choice, if any. */
+export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToolConfig[]): ServerToolConfig | undefined {
+  const choice = json.tool_choice as { type?: string; name?: string } | undefined;
+  if (choice?.type !== "tool" && choice?.type !== "any") return;
+  // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
+  const paid = configs.filter((c) => c.kind === "docs"
+    ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
+    : ["search", "fetch", "browse", "code", "exec", "debate", "review"].includes(c.kind));
+  if (choice.type === "tool") return paid.find((c) => c.name === choice.name || calledNamesOf(c).some((name) => name === choice.name));
+  // "any" can also choose a client tool, which isn't in configs.
+  return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
+}
+
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
   // Claude can answer on subscription credit unless a paid tool is forced
   // (owner, 16 Dec 2026). Optional calls check credits when the model asks.
-  const choice = json.tool_choice as { type?: string; name?: string } | undefined;
-  if (!none && (choice?.type === "tool" || choice?.type === "any")) {
-    // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
-    const paid = configs.filter((c) => c.kind === "docs"
-      ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
-      : ["search", "fetch", "browse", "code", "exec", "debate", "review"].includes(c.kind));
-    // "any" can also choose a client tool, which isn't in configs.
-    const forced = choice.type === "tool" ? paid.find((c) => c.name === choice.name)
-      : Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
-    if (forced) {
-      const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
-      if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
-    }
+  const forced = none ? undefined : forcedPaidTool(json, configs);
+  if (forced) {
+    const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
+    if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
   }
   const rounds = new Set<CaptureResponse>();
   // Ends a search or fetch in flight, and the ones not started, when the

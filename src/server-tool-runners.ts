@@ -653,17 +653,22 @@ async function reserved(
 /** The ladder for one account's request, held to the caps on searches and
  *  fetches at once (tool-limits.ts), its searches behind the account's short
  *  cache (tool-cache.ts). Each rung's own failure moves to the next. */
-export function platformRunners(tenant: string, keyId: string | null = null, runExec = runExecTool): ToolRunners {
+export function platformRunners(tenant: string, keyId: string | null = null, runExec = runExecTool, lookup = getCodeContainer): ToolRunners {
   // The cache key names which engines this ladder may use, so turning the
   // account's own engine off (or changing its image) never serves its answers.
   const rungs = `${searxngEnabled() ? `searxng:${process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE}` : "-"}|${process.env.SERPAPI_API_KEY ? "serpapi" : "-"}`;
   // The caps (tool-limits.ts) sit under the cache: a hit takes no slot.
-  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId, runExec)), { rungs });
+  return withToolCache(tenant, withToolLimits(tenant, ladder(tenant, keyId, runExec, lookup)), { rungs });
 }
 
-function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool): ToolRunners {
+function ladder(tenant: string, keyId: string | null, runExec: typeof runExecTool, lookup: typeof getCodeContainer): ToolRunners {
   const own = searxngEnabled();
+  const liveContainer = async (id: string) => {
+    const box = await lookup(tenant, id).catch(() => null);
+    return box?.state === "live" ? { id, expires_at: new Date(box.expiresAt).toISOString() } : null;
+  };
   return {
+    liveContainer,
     // A browse job (browse-jobs.ts): a worker's single-use pod; the limits
     // per key and per account are the job queue's. A resent /v1/messages
     // request runs the model again, so its browses are new calls, as a
@@ -713,14 +718,14 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
         if ("refused" in made) return { error: made.refused.code, message: made.refused.message };
         id = made.id;
       }
-      const box = await getCodeContainer(tenant, id);
+      const box = await lookup(tenant, id);
       if (!box || box.state === "ended") return { error: "invalid_tool_input" };
       const answer = await runExec({ tenant, keyId, payer, call, containerId: id, size: box.size, signal: ctx.signal })
         .catch(() => ({ error: "unavailable" as const }));
-      const current = await getCodeContainer(tenant, id);
-      return current?.state === "live"
-        ? { ...answer, container: { id, expires_at: new Date(current.expiresAt).toISOString() } }
-        : answer;
+      // A cut job can be visible before its worker marks the container ended.
+      if ("result" in answer && answer.result.cut) return answer;
+      const container = await liveContainer(id);
+      return container ? { ...answer, container } : answer;
     },
   };
 }

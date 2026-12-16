@@ -115,7 +115,7 @@ export const EXEC_BASH = "bash_code_execution";
 export const EXEC_EDITOR = "text_editor_code_execution";
 /** The names the model calls a tool by: its own, but code_execution's two sub-tools. */
 const CALLED_NAMES = [EXEC_BASH, EXEC_EDITOR];
-const calledNamesOf = (c: Pick<ServerToolConfig, "kind" | "name">) => c.kind === "exec" ? CALLED_NAMES : [c.name];
+export const calledNamesOf = (c: Pick<ServerToolConfig, "kind" | "name">) => c.kind === "exec" ? CALLED_NAMES : [c.name];
 const KIND_OF_NAME = new Map<string, ToolKind>([...KINDS.flatMap((k) => calledNamesOf({ kind: k, name: NAME_OF[k] }).map((n) => [n, k] as const)), ["tool_search_tool_bm25", "tool_search"]]);
 /** Tool search's name, by its type: `tool_search_tool_regex` or `tool_search_tool_bm25`. */
 const searchNameOf = (type: string) => (type.startsWith("tool_search_tool_bm25") ? "tool_search_tool_bm25" : "tool_search_tool_regex");
@@ -231,6 +231,8 @@ export interface ToolRunners {
   docs?(input: DocsToolInput, ctx: { maxChars: number; signal?: AbortSignal }): Promise<{ result: DocsToolResult; via: string } | DocsRefusal | WalletRefusal>;
   /** code_run (FOL-303): one code job (code-jobs.ts), held and charged there. Absent: refused as unavailable. */
   code?(input: CodeInput, ctx: { signal?: AbortSignal; payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: CodeResult; via: string } | { error: CodeErrorCode | "not_enabled" } | WalletRefusal>;
+  /** Fresh reply metadata for this team, or null if the container cannot be confirmed live. */
+  liveContainer?(id: string): Promise<ExecContainer | null>;
   /** code_execution (S1): one call, a bash command or a file op, in a container (`container` the one to use, null to
    *  make one), held and charged by its job. Returns the container only if it is still live after the call.
    *  Absent: refused as unavailable. */
@@ -682,7 +684,9 @@ function resultText(b: Block, exec?: CodeResult): { text: string; isError: boole
     if (cj.type === "text_editor_code_execution_create_result") return { text: cj.is_file_update === true ? "The file was replaced." : "The file was created.", isError: false };
     if (cj.type === "text_editor_code_execution_str_replace_result") {
       const lines = Array.isArray(cj.lines) ? cj.lines.map(String).join("\n") : "";
-      return { text: `Replaced: old lines ${String(cj.old_start)}–${Number(cj.old_start) + Number(cj.old_lines) - 1}, now lines ${String(cj.new_start)}–${Number(cj.new_start) + Number(cj.new_lines) - 1}.\n${lines}`, isError: false };
+      const oldRange = `${String(cj.old_start)}–${Number(cj.old_start) + Number(cj.old_lines) - 1}`;
+      if (cj.new_lines === 0) return { text: `Deleted lines ${oldRange}.\n${lines}`, isError: false };
+      return { text: `Replaced: old lines ${oldRange}, now lines ${String(cj.new_start)}–${Number(cj.new_start) + Number(cj.new_lines) - 1}.\n${lines}`, isError: false };
     }
     return { text: errLine(EXEC_EDITOR, cj), isError: true };
   }
@@ -1651,8 +1655,12 @@ function callableTools(configs: ServerToolConfig[], none?: boolean): Map<string,
   return new Map(none ? [] : configs.flatMap((c) => calledNamesOf(c).map((n) => [n, c] as const)));
 }
 
-/** The reply's top-level `container` (Anthropic's): set once a code_execution call ran in it. */
-const containerOut = (st: ToolState): Json => (st.containerUsed && st.container ? { container: st.container } : {});
+/** A container used this turn may have ended during a later model round. */
+async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> {
+  if (!st.containerUsed || !st.container) return {};
+  const container = await runners.liveContainer?.(st.container.id);
+  return container ? { container } : {};
+}
 
 export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
@@ -1722,7 +1730,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   }
   return finish("pause_turn");
 
-  function finish(stop: string): LoopResult {
+  async function finish(stop: string): Promise<LoopResult> {
     const base = last ?? { id: `msg_${crypto.randomBytes(12).toString("base64url")}`, type: "message", role: "assistant", model: String(body.model ?? "") };
     const message: Json = {
       ...base,
@@ -1730,7 +1738,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       stop_reason: stop,
       stop_sequence: stop === "stop_sequence" ? (last?.stop_sequence ?? null) : null,
       usage: { ...((last?.usage as Json) ?? {}), ...usage, server_tool_use: serverUsage(st, configs) },
-      ...containerOut(st),
+      ...await containerOut(st, runners),
     };
     return { status: 200, body: message, headers, ran: st.ran, vias: [...st.vias] };
   }
@@ -1938,7 +1946,7 @@ export async function runServerToolLoopStream(
     convo.push({ role: "assistant", content: ordered.map((b) => b.block) }, { role: "user", content: results });
     stop = "pause_turn";
   }
-  await write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: stop === "stop_sequence" ? stopSequence : null, ...containerOut(st) }, usage: { ...total, server_tool_use: serverUsage(st, configs) } }));
+  await write(sse("message_delta", { type: "message_delta", delta: { stop_reason: stop, stop_sequence: stop === "stop_sequence" ? stopSequence : null, ...await containerOut(st, runners) }, usage: { ...total, server_tool_use: serverUsage(st, configs) } }));
   await write(sse("message_stop", { type: "message_stop" }));
   return result();
 }

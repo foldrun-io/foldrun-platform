@@ -233,8 +233,8 @@ export async function ensureCodePod(o: { token: string; seg: string; job: string
 }
 
 /** Throws when kubectl could not delete it: the caller (and the sweep, which retries) knows the pod may still run. */
-export async function deleteCodePod(name: string): Promise<void> {
-  const r = await kcRaw(["--request-timeout=10s", "delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false", "--grace-period=0"]);
+export async function deleteCodePod(name: string, kc = kcRaw): Promise<void> {
+  const r = await bounded(kc(["--request-timeout=10s", "delete", "pod", name, "-n", namespace(), "--ignore-not-found", "--wait=false", "--grace-period=0"], undefined, { timeoutMs: 12_000 }), 14_000);
   if (r.status !== 0) throw new Error(`code pod ${name} not deleted: ${r.err.slice(0, 200)}`);
 }
 
