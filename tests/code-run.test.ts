@@ -312,25 +312,114 @@ async function service(opts: Record<string, unknown> = {}) {
   svc.resetCodeServiceForTests();
   const token = crypto.randomBytes(24).toString("base64url");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "code-svc-"));
-  const s = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(token).digest("hex"), work, ...opts })) as http.Server;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "code-svc-tmp-"));
+  const s = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(token).digest("hex"), work, tmp, ...opts })) as http.Server;
   const port = (s.address() as { port: number }).port;
   const post = (body: unknown, tok = token) => cj.postCodeCall({ host: "127.0.0.1", port }, tok, body, new AbortController().signal);
   const SVC = { size: SMALL, rates: RATES, options: { size: "small" as const, timeout_s: 5 } };
   void SVC;
-  return { s, post, token };
+  return { s, post, token, tmp };
 }
 
-test("service: only the worker's token is served, and only one call", async () => {
+test("service: only the worker's token is served; each call id runs once, and a pod serves many ids", async () => {
   const { s, post } = await service();
   try {
-    assert.deepEqual((await post({ command: "echo x", timeout_s: 5 }, "w".repeat(32))).lines, [line({ t: "refused" })]);
-    const first = await post({ command: "echo hi", timeout_s: 5 });
+    assert.deepEqual((await post({ id: "c1", command: "echo x", timeout_s: 5 }, "w".repeat(32))).lines, [line({ t: "refused" })]);
+    const first = await post({ id: "c1", command: "echo hi > note.txt; cat note.txt", timeout_s: 5 });
     const r = cj.readCodeStream(first, JOB);
     assert.ok("result" in r && r.result.stdout === "hi\n" && r.result.exit_code === 0, JSON.stringify(r));
-    assert.deepEqual((await post({ command: "echo again", timeout_s: 5 })).lines, [line({ t: "refused" })], "a pod answers one call");
+    assert.deepEqual((await post({ id: "c1", command: "echo again", timeout_s: 5 })).lines, [line({ t: "refused" })], "an id runs once: a retry never runs twice");
+    const second = cj.readCodeStream(await post({ id: "c2", command: "cat note.txt", timeout_s: 5 }), JOB);
+    assert.ok("result" in second && second.result.stdout === "hi\n", "a second id in the same pod sees the first one's files");
+    assert.deepEqual((await post({ command: "echo no id", timeout_s: 5 })).lines, [line({ t: "refused" })], "a call without an id is refused");
+    assert.deepEqual((await post({ id: "bad id!", command: "echo x", timeout_s: 5 })).lines, [line({ t: "refused" })]);
   } finally {
     s.close();
   }
+});
+
+test("service: the worker's body carries the job's id: codeCallBody", () => {
+  assert.deepEqual(cj.codeCallBody("cj_1", { command: "ls" }, 30), { id: "cj_1", command: "ls", timeout_s: 30 });
+  assert.deepEqual(cj.codeCallBody("cj_2", { op: "view", path: "a.txt" }, 30), { id: "cj_2", op: "view", path: "a.txt" });
+});
+
+test("file ops: create, view, str_replace, and bash in the same pod sees them (Anthropic's result shapes)", async () => {
+  const { s, post, tmp } = await service();
+  const run = async (id: string, body: Record<string, unknown>) => {
+    const r = cj.readCodeStream(await post({ id, ...body }), JOB);
+    assert.ok("result" in r, JSON.stringify(r));
+    return r.result;
+  };
+  try {
+    const made = await run("f1", { op: "create", path: "config.json", file_text: '{\n  "setting": "value",\n  "debug": true\n}' });
+    assert.deepEqual(made.file, { is_file_update: false });
+    assert.equal(made.exit_code, 0);
+    assert.deepEqual((await run("f2", { op: "create", path: "config.json", file_text: '{\n  "setting": "value",\n  "debug": true\n}\n' })).file, { is_file_update: true });
+    const seen = await run("f3", { op: "view", path: "config.json" });
+    assert.deepEqual(seen.file, { file_type: "text", content: '{\n  "setting": "value",\n  "debug": true\n}', num_lines: 4, start_line: 1, total_lines: 4 });
+    const part = await run("f4", { op: "view", path: "config.json", view_range: [2, -1] });
+    assert.deepEqual(part.file, { file_type: "text", content: '  "setting": "value",\n  "debug": true\n}', num_lines: 3, start_line: 2, total_lines: 4 });
+    const ed = await run("f5", { op: "str_replace", path: "config.json", old_str: '"debug": true', new_str: '"debug": false' });
+    assert.deepEqual(ed.file, { old_start: 3, old_lines: 1, new_start: 3, new_lines: 1, lines: ['-  "debug": true', '+  "debug": false'] });
+    const sh = await run("f6", { command: "cat config.json", timeout_s: 5 });
+    assert.match(sh.stdout, /"debug": false/);
+    const nested = await run("f7", { op: "create", path: `${tmp}/sub/dir/x.py`, file_text: "print(1)\n" });
+    assert.deepEqual(nested.file, { is_file_update: false }, "/tmp is a root too, and missing folders are made");
+  } finally {
+    s.close();
+  }
+});
+
+test("file ops: refusals are the pod's answer, with Anthropic's codes, and never a 500", async () => {
+  const { s, post } = await service();
+  const err = async (id: string, body: Record<string, unknown>) => {
+    const r = cj.readCodeStream(await post({ id, ...body }), JOB);
+    assert.ok("result" in r, JSON.stringify(r));
+    assert.equal(r.result.exit_code, 1);
+    return r.result.file_error;
+  };
+  try {
+    assert.equal((await err("e1", { op: "view", path: "missing.txt" }))?.code, "file_not_found");
+    assert.equal((await err("e2", { op: "str_replace", path: "missing.txt", old_str: "a", new_str: "b" }))?.code, "file_not_found");
+    assert.match((await err("e3", { op: "view", path: "/etc/passwd" }))!.message, /must be inside/);
+    assert.match((await err("e4", { op: "create", path: "../outside.txt", file_text: "x" }))!.message, /must be inside/);
+    await post({ id: "e5", command: "ln -s /etc link; printf 'aaa\\n' > rep.txt; head -c 8 /dev/urandom > bin.dat; printf 'a\\0b' > nul.txt; mkdir -p d", timeout_s: 5 });
+    assert.match((await err("e6", { op: "view", path: "link/passwd" }))!.message, /outside the work directory through a link/);
+    assert.match((await err("e7", { op: "create", path: "link/x", file_text: "x" }))!.message, /through a link/);
+    assert.match((await err("e8", { op: "str_replace", path: "rep.txt", old_str: "aa", new_str: "b" }))!.message, /occurs 2 times/, "overlaps counted, as core's strict Edit");
+    assert.match((await err("e9", { op: "str_replace", path: "rep.txt", old_str: "zz", new_str: "b" }))!.message, /not found/);
+    assert.match((await err("e10", { op: "str_replace", path: "rep.txt", old_str: "a", new_str: "a" }))!.message, /the same/);
+    assert.match((await err("e11", { op: "view", path: "nul.txt" }))!.message, /not a text file/);
+    assert.match((await err("e12", { op: "view", path: "d" }))!.message, /directory/);
+    assert.match((await err("e13", { op: "view", path: "rep.txt", view_range: [5, 9] }))!.message, /outside the file/);
+    assert.match((await err("e14", { op: "view", path: "rep.txt", extra: 1 }))!.message, /not a field/);
+  } finally {
+    s.close();
+  }
+});
+
+test("file ops: view shows whole lines up to the stream cap, and says how many", async () => {
+  const { s, post } = await service({ streamMax: 25 });
+  try {
+    await post({ id: "w1", op: "create", path: "big.txt", file_text: "0123456789\n0123456789\n0123456789\n" });
+    const r = cj.readCodeStream(await post({ id: "w2", op: "view", path: "big.txt" }), JOB);
+    assert.ok("result" in r);
+    assert.deepEqual(r.result.file, { file_type: "text", content: "0123456789\n0123456789", num_lines: 2, start_line: 1, total_lines: 3 });
+  } finally {
+    s.close();
+  }
+});
+
+test("checkFileOp: the gateway's check of a file op, before anything is held", () => {
+  assert.deepEqual(cj.checkFileOp({ op: "view", path: "a" }), { op: { op: "view", path: "a" } });
+  assert.deepEqual(cj.checkFileOp({ op: "view", path: "a", view_range: [3, -1] }), { op: { op: "view", path: "a", view_range: [3, -1] } });
+  assert.deepEqual(cj.checkFileOp({ op: "create", path: "a", file_text: "" }), { op: { op: "create", path: "a", file_text: "" } });
+  for (const bad of [
+    null, { op: "insert", path: "a" }, { op: "view" }, { op: "view", path: "" }, { op: "view", path: "a", view_range: [0, 2] },
+    { op: "view", path: "a", view_range: [3, 2] }, { op: "create", path: "a" }, { op: "create", path: "a", file_text: "x\0" },
+    { op: "create", path: "a", file_text: "x".repeat(cj.CODE_LIMITS.fileTextMax + 1) }, { op: "str_replace", path: "a", old_str: "", new_str: "b" },
+    { op: "str_replace", path: "a", old_str: "x", new_str: "x" }, { op: "view", path: "a", command: "ls" },
+  ]) assert.ok("error" in cj.checkFileOp(bad), JSON.stringify(bad)?.slice(0, 80));
 });
 
 test("service: the command sees no proxy, token or platform variable; its time limit kills its whole process group", async () => {
@@ -338,7 +427,7 @@ test("service: the command sees no proxy, token or platform variable; its time l
   process.env.FOLDRUN_SECRET_THING = "s3cret";
   const { s, post } = await service();
   try {
-    const r = cj.readCodeStream(await post({ command: "env; (sleep 30 &); sleep 30", timeout_s: 1 }), JOB);
+    const r = cj.readCodeStream(await post({ id: "env1", command: "env; (sleep 30 &); sleep 30", timeout_s: 1 }), JOB);
     assert.ok("result" in r);
     assert.ok(!/PROXY|FOLDRUN|s3cret/.test(r.result.stdout), r.result.stdout);
     assert.equal(r.result.timed_out, true);
@@ -353,7 +442,7 @@ test("service: the command sees no proxy, token or platform variable; its time l
 test("service: each stream is kept to its cap and counted past it", async () => {
   const { s, post } = await service({ streamMax: 1000 });
   try {
-    const r = cj.readCodeStream(await post({ command: "head -c 5000 /dev/zero | tr '\\0' a", timeout_s: 5 }), JOB);
+    const r = cj.readCodeStream(await post({ id: "cap1", command: "head -c 5000 /dev/zero | tr '\\0' a", timeout_s: 5 }), JOB);
     assert.ok("result" in r);
     assert.equal(r.result.stdout.length, 1000);
     assert.equal(r.result.stdout_bytes, 5000);
