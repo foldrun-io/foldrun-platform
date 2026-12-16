@@ -31,6 +31,7 @@ import { cloudPayerMark, toolsMessage, toolRefusalCode, WALLET_ONLY_UNFUNDED, wa
 import { checkBrowseInput, LIMITS as BROWSE_LIMITS, replayBrowse, runBrowse, type BrowseInput } from "./browse-jobs.ts";
 import { answerOf as codeAnswerOf, checkCodeInput, getCodeJob, waitCodeJob, type CodeJob } from "./code-jobs.ts";
 import { flagOn } from "./flags.ts";
+import { getCodeContainer } from "./code-containers.ts";
 import { startCodeCall } from "./code-run.ts";
 import { mediaToText } from "./gateway-media.ts";
 import crypto from "node:crypto";
@@ -77,7 +78,7 @@ import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
 import { PassThrough, Writable } from "node:stream";
-import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -1949,7 +1950,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // A request that sends `foldrun-server-tools: none` runs none, and every answer to it says so.
   // code_run is said only to an account it is on for (flag code-run), below once the key is known: koder offers every
   // tool a gateway says it runs, so an account without it is never offered a tool that would only refuse (FOL-303).
-  const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !t.startsWith("code_run_")).join(","));
+  const sayTools = (withCode: boolean) => res.setHeader("foldrun-server-tools", noServerTools(req) ? "none" : advertisedServerToolTypes().filter((t) => withCode || !/^code_(run|execution)_/.test(t)).join(","));
   if (known) sayTools(false);
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
@@ -2131,6 +2132,8 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
     // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
     ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
+    ...(inner.liveContainer ? { liveContainer: inner.liveContainer.bind(inner) } : {}),
+    ...(inner.exec ? { exec: (input, ctx) => inner.exec!(input, { ...ctx, payer: payerOf() }) } : {}),
   };
 }
 
@@ -2359,11 +2362,21 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // credential this door sends on is pooled — the platform's key, a login of
   // the pool or the install, the operator's — so every call here is checked;
   // a caller's own key never comes through the door (see gateway-body-checks.ts).
-  const stateRef = providerStateRef(json, "pooled");
+  // A container beside code_execution is foldrun's own (code_containers), read here, never sent on (lowerRequest drops
+  // it); anything else keeps the FOL-508 refusal.
+  const stateRef = providerStateRef(namesCodeExecution(json) ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
   let configs: ServerToolConfig[] | null;
+  let container: ExecContainer | null = null;
   try {
     configs = serverToolsOf(json);
+    const id = requestedContainer(json, configs);
+    if (id) {
+      const box = await getCodeContainer(who.tenant, id);
+      if (!box) return fail(res, 400, `Container ${id} was not found.`, { "x-should-retry": "false" });
+      if (box.state === "ended") return fail(res, 400, `Container ${id} has expired. Send the request again without the container parameter to get a new container.`, { "x-should-retry": "false" });
+      container = { id, expires_at: new Date(box.expiresAt).toISOString() };
+    }
     // Read the earlier turns now (a changed encrypted_content is refused),
     // so a bad one is the caller's 400, not a 500 later.
     if (configs || hasServerBlocks(json)) lowerMessages(json.messages as Parameters<typeof lowerMessages>[0]);
@@ -2389,7 +2402,12 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
   if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
-  return serveServerTools(req, res, who, opts, json, configs);
+  return serveServerTools(req, res, who, opts, json, configs, container);
+}
+
+/** The request names Anthropic's code_execution among its tools. */
+function namesCodeExecution(json: Record<string, unknown>): boolean {
+  return Array.isArray(json.tools) && json.tools.some((t) => SERVER_TOOL_TYPES[String((t as { type?: unknown })?.type ?? "")] === "exec");
 }
 
 /**
@@ -2505,26 +2523,30 @@ function noServerTools(req: http.IncomingMessage): boolean {
   return (Array.isArray(h) ? h.join(",") : h ?? "").trim().toLowerCase() === "none";
 }
 
-async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[]): Promise<void> {
+/** The paid server tool forced by this choice, if any. */
+export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToolConfig[]): ServerToolConfig | undefined {
+  const choice = json.tool_choice as { type?: string; name?: string } | undefined;
+  if (choice?.type !== "tool" && choice?.type !== "any") return;
+  // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
+  const paid = configs.filter((c) => c.kind === "docs"
+    ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
+    : ["search", "fetch", "browse", "code", "exec", "debate", "review"].includes(c.kind));
+  if (choice.type === "tool") return paid.find((c) => c.name === choice.name || calledNamesOf(c).some((name) => name === choice.name));
+  // "any" can also choose a client tool, which isn't in configs.
+  return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
+}
+
+async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
   // Claude can answer on subscription credit unless a paid tool is forced
   // (owner, 16 Dec 2026). Optional calls check credits when the model asks.
-  const choice = json.tool_choice as { type?: string; name?: string } | undefined;
-  if (!none && (choice?.type === "tool" || choice?.type === "any")) {
-    // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
-    const paid = configs.filter((c) => c.kind === "docs"
-      ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
-      : ["search", "fetch", "browse", "code", "debate", "review"].includes(c.kind));
-    // "any" can also choose a client tool, which isn't in configs.
-    const forced = choice.type === "tool" ? paid.find((c) => c.name === choice.name)
-      : Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
-    if (forced) {
-      const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
-      if (refused?.status === 402) return paymentFail(res, who.tenant, forced.name, refused);
-      if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
-    }
+  const forced = none ? undefined : forcedPaidTool(json, configs);
+  if (forced) {
+    const refused = await toolCreditRefusal(opts.meterAs ?? { tenant: who.tenant, kind: "coding" }, forced.name);
+    if (refused?.status === 402) return paymentFail(res, who.tenant, forced.name, refused);
+    if (refused) return fail(res, refused.status, refused.message, {}, refused.code);
   }
   const rounds = new Set<CaptureResponse>();
   // Ends a search or fetch in flight, and the ones not started, when the
@@ -2645,7 +2667,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
         });
       },
       isGone,
-    }, { signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    }, { signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
     (keep as ReturnType<typeof sseKeepAlive> | null)?.stop();
     if (!res.writableEnded) res.end();
     return log(done.ran, done.vias, true);
@@ -2669,7 +2691,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res, mediaPending ? { canCommit: () => !mediaPending } : {});
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).

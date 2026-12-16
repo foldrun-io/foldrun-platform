@@ -2360,6 +2360,11 @@ export const codeJobs = pgTable(
     sentAt: timestamp("sent_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
     settledAt: timestamp("settled_at", { withTimezone: true }),
+    /** The container it runs in (code_containers, Anthropic's code_execution): null for a one-call code_run. */
+    containerId: text("container_id"),
+    /** Where the previous call's idle ended, as this call learned it (its send, or its pod's stop): read before any
+     *  guess when that idle is closed. */
+    idleEndAt: timestamp("idle_end_at", { withTimezone: true }),
   },
   (t) => [
     index("code_jobs_state_idx").on(t.state, t.notBefore, t.createdAt),
@@ -2368,6 +2373,39 @@ export const codeJobs = pgTable(
     index("code_jobs_hold2_idx").on(t.hold2Id),
     uniqueIndex("code_jobs_invocation_idx").on(t.tenant, t.invocation),
   ],
+);
+
+/** A container of Anthropic's code_execution (plan docs/code-execution-compat-plan.md S1): one code pod serving many
+ *  calls, one at a time, from any worker. The pod's call token is sealed under the team's key (repo-connections.ts
+ *  sealFor), bound to the team and the container. */
+export const codeContainers = pgTable(
+  "code_containers",
+  {
+    id: text("id").primaryKey(),
+    tenant: text("tenant").notNull(),
+    keyId: text("key_id"),
+    customer: text("customer"),
+    /** The size given (name, vcpu, memGiB, diskGiB): every call in it runs and is charged on it. */
+    size: jsonb("size").notNull(),
+    /** live: its pod may be up (pod_name set) or not yet made; ended: nothing runs in it again. */
+    state: text("state").notNull(),
+    podName: text("pod_name"),
+    podIp: text("pod_ip"),
+    tokenSealed: text("token_sealed"),
+    /** When its pod was made: past CONTAINER_POD_LIFE_S the cluster stops it, so the sweep ends the container first. */
+    podAt: timestamp("pod_at", { withTimezone: true }),
+    /** The last call whose idle after it is still being counted: its charge is closed (idle added, at most
+     *  CONTAINER_IDLE_S) when the next call takes the container or the container ends, then its hold is settled. */
+    tailJob: text("tail_job"),
+    /** The job running in it now: one call at a time. */
+    busyJob: text("busy_job"),
+    /** When its last call ended: the idle clock, and where the next call's charge starts. */
+    lastEndAt: timestamp("last_end_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+  },
+  (t) => [index("code_containers_tenant_idx").on(t.tenant, t.state), index("code_containers_state_idx").on(t.state, t.lastEndAt)],
 );
 
 /**

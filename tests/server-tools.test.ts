@@ -148,7 +148,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   const errs = blocks.filter((b) => b.type === "web_fetch_tool_result").map((b) => (b.content as Json).error_code ?? "ok");
   assert.deepEqual(errs, ["url_not_in_prior_context", "ok", "ok"]);
   assert.deepEqual(log, ["fetch:https://given.com/doc", "search:a", "fetch:https://a.com/page"], "the unseen URL was never fetched");
-  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
 });
 
 test("max_uses, pause_turn after the round limit, and a client tool handed back", async () => {
@@ -218,7 +218,7 @@ test("streaming: text relayed, our tool_use sent as server_tool_use, indexes run
     },
   });
   assert.equal(started, 200);
-  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
+  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
   const events: { event: string; data: Json }[] = [];
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   assert.equal(events.filter((e) => e.event === "message_start").length, 1);
@@ -456,7 +456,7 @@ test("a forced tool_choice decides the first round only", async () => {
 test("max_uses counts the searches already made in the turn being continued", async () => {
   const prior = { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "1" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [] }] };
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }], messages: [{ role: "user", content: "go" }, prior] };
-  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
+  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
   const log: string[] = [];
   const answers = [reply([{ type: "tool_use", id: "b", name: "web_search", input: { query: "2" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
@@ -471,7 +471,7 @@ test("error blocks use the SDK's names; a changed encrypted_content is refused",
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
   const res = ((r.body as Json).content as Json[]).find((b) => b.type === "web_fetch_tool_result")!;
   assert.deepEqual(res.content, { type: "web_fetch_tool_result_error", error_code: "invalid_tool_input" });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 }, "a refused call is not counted for the meter");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 }, "a refused call is not counted for the meter");
   const forged = Buffer.from(JSON.stringify({ v: 1, t: "other text", m: "x" })).toString("base64");
   assert.throws(() => st.lowerMessages([{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }]), /changed/);
 });
@@ -608,6 +608,16 @@ test("end to end on a metered key: the provider sees a plain tool twice, the cal
     assert.equal(((await refused.json()) as { error: { code: string } }).error.code, "server_tool_not_offered");
     assert.equal(seen.length, 0);
 
+    const exec = { type: "code_execution_20260521", name: "code_execution" };
+    for (const other of [SEARCH, { name: "lookup", input_schema: { type: "object" } }]) {
+      const mixed = await post({ model: "claude-x", max_tokens: 10, tools: [exec, other], tool_choice: { type: "tool", name: exec.name }, messages: [{ role: "user", content: "go" }] });
+      assert.equal(mixed.status, 400);
+      const { error } = await mixed.json();
+      assert.equal(error.code, "server_tool_not_offered");
+      assert.match(error.message, /tool_choice.*code_execution.*only tool/);
+      assert.equal(seen.length, 0);
+    }
+
     // A changed encrypted_content is the caller's 400, before any model call.
     const forged = Buffer.from(JSON.stringify({ v: 1, t: "other", m: "x" })).toString("base64");
     const bad = await post({ model: "claude-x", max_tokens: 10, tools: [SEARCH], messages: [{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }, { role: "user", content: "and?" }] });
@@ -626,6 +636,144 @@ test("end to end on a metered key: the provider sees a plain tool twice, the cal
     await d.close();
     up.close();
   }
+});
+
+test("code_execution through the door reuses the team's container and runs each call on the round's payer", async (t) => {
+  const boxes = await import("../src/code-containers.ts");
+  const { codeSize } = await import("../src/code-jobs.ts");
+  const tools = [{ type: "code_execution_20260521", name: "code_execution" }];
+  const bash = { type: "tool_use", id: "b", name: st.EXEC_BASH, input: { command: "echo ok" } };
+  const edit = { type: "tool_use", id: "e", name: st.EXEC_EDITOR, input: { command: "create", path: "note", file_text: "ok" } };
+  const rounds: ReturnType<typeof reply>[] = [];
+  const seen: Json[] = [];
+  const up = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const next = rounds.shift() ?? reply([{ type: "text", text: "done" }], "end_turn");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(next.body);
+  });
+  await new Promise<void>((ok) => up.listen(0, "127.0.0.1", ok));
+  t.after(() => up.close());
+  const host = `127.0.0.1:${(up.address() as { port: number }).port}`;
+  const d = await door.startGatewayDoor(0);
+  t.after(() => d.close());
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  const flags = await import("../src/flags.ts");
+  const priorFlags = flags.readFlagFile();
+  flags.writeFlagFile([...priorFlags, { flag: "code-run", tenant: row.tenant, enabled: true, rollout: null, updatedBy: "test", updatedAt: new Date().toISOString() }]);
+  flags.resetFlagCache();
+  const cap = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+  process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+  t.after(() => {
+    if (cap === undefined) delete process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+    else process.env.FOLDRUN_CODE_RUN_AT_ONCE = cap;
+    flags.writeFlagFile(priorFlags);
+    flags.resetFlagCache();
+    boxes.resetCodeContainersForTests();
+    door.setServerToolRunnersForTests(null);
+    door.setGatewayTouchForTests(null);
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+  });
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 10, key: () => "real-anthropic-key-0000", host: () => host, plainHttp: () => true });
+  door.setGatewayKeyLookupForTests(async (hash) => hash === row.hash ? row : null);
+  door.setGatewayTouchForTests(async () => {});
+  const calls: Parameters<typeof import("../src/code-run.ts").runExecTool>[0][] = [];
+  door.setServerToolRunnersForTests((tenant, key) => runnersMod.platformRunners(tenant, key, async (o) => {
+    calls.push(o);
+    const cut = "command" in o.call && o.call.command === "simulate cut";
+    if (cut) await boxes.endContainer(o.containerId);
+    if ("command" in o.call && o.call.command === "simulate lost call") {
+      await boxes.endContainer(o.containerId);
+      throw new Error("lost call");
+    }
+    return { via: "test", result: {
+      stdout: "ok", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false,
+      stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: o.size, cost_usd: 1, idle_seconds: 4, cut,
+      ...("op" in o.call ? { file: { is_file_update: false } } : {}),
+    } };
+  }));
+  const userTurn = { role: "user", content: "go" };
+  const post = (container?: unknown, messages: Json[] = [userTurn]) => fetch(`http://127.0.0.1:${d.port}/v1/messages`, {
+    method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good", "x-foldrun-customer": "editor-user" },
+    body: JSON.stringify({ model: "claude-x", max_tokens: 100, messages, tools, container }),
+  });
+
+  const unused = await (await post()).json();
+  assert.equal(unused.container, undefined);
+  assert.equal(boxes.liveContainerCountMem(row.tenant), 0);
+
+  rounds.push(reply([bash], "tool_use"), reply([edit], "tool_use"), reply([], "pause_turn"));
+  const first = await post();
+  assert.equal(first.status, 200);
+  assert.ok(first.headers.get("foldrun-server-tools")?.split(",").includes(tools[0]!.type));
+  const msg = await first.json();
+  assert.equal(msg.stop_reason, "pause_turn");
+  const { id } = msg.container;
+  assert.equal((await boxes.readContainer(id))?.customer, "editor-user");
+  assert.match(id, /^container_[0-9a-f]{24}$/);
+  const stored = await boxes.getCodeContainer(row.tenant, id);
+  assert.deepEqual(msg.container, { id, expires_at: new Date(stored!.expiresAt).toISOString() });
+  assert.deepEqual(calls.map((o) => o.containerId), [id, id]);
+  assert.deepEqual(calls.map((o) => o.call), [{ command: "echo ok" }, { op: "create", path: "note", file_text: "ok" }]);
+  for (const o of calls) {
+    assert.equal(o.keyId, row.id);
+    assert.equal(o.payer?.who.tenant, row.tenant);
+    assert.equal(o.payer?.who.job, "gateway:k1");
+    assert.equal(o.payer?.who.customer, "editor-user");
+    assert.equal(o.payer?.provider, "anthropic");
+    assert.deepEqual(o.size, codeSize("small"));
+  }
+  for (const b of msg.content.slice(0, 4)) assert.deepEqual(b.caller, { type: "direct" });
+  assert.equal(msg.content[3].content.type, "text_editor_code_execution_create_result");
+  assert.doesNotMatch(JSON.stringify(msg), /cost_usd|idle_seconds/);
+
+  const storedSize = { ...codeSize("small"), vcpu: 3 };
+  boxes.patchContainerForTests(id, { size: storedSize });
+  rounds.push(reply([bash], "tool_use"));
+  const reused = await (await post({ id }, [userTurn, { role: "assistant", content: msg.content }])).json();
+  assert.deepEqual(reused.container, msg.container);
+  assert.equal(calls[2]?.containerId, id);
+  assert.deepEqual(calls[2]?.size, storedSize);
+  assert.ok(seen.every((body) => body.container === undefined));
+
+  rounds.push(reply([bash], "tool_use"));
+  const refused = await (await post()).json();
+  assert.equal(refused.content[1].content.error_code, "too_many_requests");
+  assert.match(refused.content[1].content.message, /1 code sandbox at once/);
+  assert.equal(refused.container, undefined);
+  assert.equal(calls.length, 3);
+
+  const cut = { ...bash, id: "cut", input: { command: "simulate cut" } };
+  rounds.push(reply([cut], "tool_use"), reply([edit], "tool_use"));
+  const recovered = await (await post(id)).json();
+  assert.equal(recovered.content[1].content.error_code, "unavailable");
+  assert.equal(recovered.content[3].content.type, "text_editor_code_execution_create_result");
+  assert.equal(calls[3]?.containerId, id);
+  assert.notEqual(recovered.container.id, id);
+  assert.equal(calls[4]?.containerId, recovered.container.id);
+
+  const lost = { ...bash, id: "lost", input: { command: "simulate lost call" } };
+  rounds.push(reply([edit], "tool_use"), reply([lost], "tool_use"));
+  const ended = await (await post(recovered.container.id)).json();
+  assert.equal(ended.content[3].content.error_code, "unavailable");
+  assert.equal(ended.container, undefined);
+
+  const stranger = await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: codeSize("small") });
+  assert.ok("id" in stranger);
+  const before = seen.length;
+  for (const [badId, reason] of [[boxes.newContainerId(), "not found"], [stranger.id, "not found"], [id, "has expired"]]) {
+    const res = await post(badId);
+    assert.equal(res.status, 400);
+    const { error } = await res.json();
+    assert.equal(error.type, "invalid_request_error");
+    assert.ok(error.message.includes(badId) && error.message.includes(reason));
+  }
+  assert.equal(seen.length, before);
 });
 
 test("pending media cannot delay the first JSON keepalive past 15 seconds", (t) => {
@@ -664,7 +812,10 @@ test("D13 (Codex): a non-streamed tool loop kept alive past its commit still car
   const media = await import("../src/gateway-media.ts");
   media.setMediaToTextForTests({ configured: () => true, extract: async () => ({ text: "OCR" }) });
   const commit = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
-  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "20";
+  // The commit falls inside the slow search (1.5 s), after the first round set the header, with room for a loaded
+  // machine: at 20 ms (and still at 120 ms under a loaded pre-push run) a slow first round was committed before it,
+  // and the header missed.
+  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "400";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
@@ -673,7 +824,7 @@ test("D13 (Codex): a non-streamed tool loop kept alive past its commit still car
   door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? mediaRow : null));
   door.setGatewayTouchForTests(async () => {});
   const runners = fakeRunners();
-  door.setServerToolRunnersForTests(() => ({ ...runners, search: async (q: { query: string }) => (await new Promise((ok) => setTimeout(ok, 200)), runners.search(q)) }) as never);
+  door.setServerToolRunnersForTests(() => ({ ...runners, search: async (q: { query: string }) => (await new Promise((ok) => setTimeout(ok, 1500)), runners.search(q)) }) as never);
   try {
     const img = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("shot").toString("base64") } };
     const res = await fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [SEARCH], messages: [{ role: "user", content: [img] }] }) });
@@ -1080,7 +1231,7 @@ test("no server tools asked: a call the model makes is not run, not charged, and
   const m = r.body as Json;
   assert.deepEqual(log, [], "the tool did not run");
   assert.equal(sent.length, 1, "no round after it");
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
   assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
   assert.equal(m.stop_reason, "tool_use");
   // the same request without the flag runs it
@@ -1138,7 +1289,7 @@ test("foldrun_debate: the second model is sent the call's input only; its answer
   assert.equal(res.tool_use_id, (m.content as Json[])[1]!.id);
   assert.deepEqual(res.content, { type: "foldrun_debate_result", model: "openai/gpt-x", text: "200 writes a second is past one writer.\nVerdict: does not stand", usage: { input_tokens: 50, output_tokens: 20 } });
   assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0, foldrun_debate_requests: 1 });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
   // What the second model got: the three parts of the input, the fixed brief, the named model — and nothing of the conversation.
   assert.equal(asked.length, 1);
   assert.equal(asked[0]!.model, "openai/gpt-x");
