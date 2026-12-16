@@ -111,13 +111,16 @@ if (!url) {
     const pending = (await orm().execute(sql`SELECT settled_at FROM code_jobs WHERE id = ${`cj_${t}_1`}`)).rows as { settled_at: unknown }[];
     assert.equal(pending[0]!.settled_at, null, "not settled while its idle is counted");
     // 40 s of idle, as the database sees it, then the next call takes the container: charged to the first.
-    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '40 seconds' WHERE id = ${c.id}`);
+    const lastEnd = ((await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '40 seconds' WHERE id = ${c.id} RETURNING last_end_at::text AS at`)).rows[0] as { at: string }).at;
     await queue(t, `cj_${t}_2`, c.id);
     await run(f, t);
     assert.deepEqual(f.madePods, [c.id], "made once, labelled with the container");
     assert.equal(f.tokens[1], f.tokens[0], "the second call opened the sealed token");
     const one = await cj.getCodeJob(`cj_${t}_1`);
-    assert.ok(one?.result?.idle_seconds === 40 || one?.result?.idle_seconds === 41, String(one?.result?.idle_seconds));
+    // To the second call's send, as stored: 40 s, plus whatever a loaded machine took to send it.
+    const gap = Number(((await orm().execute(sql`SELECT extract(epoch FROM (j.sent_at - ${lastEnd}::timestamptz))::float8 AS s FROM code_jobs j WHERE id = ${`cj_${t}_2`}`)).rows[0] as { s: number }).s);
+    assert.ok(gap >= 40, String(gap));
+    assert.ok(Math.abs(one!.result!.idle_seconds! - gap) <= 1, `${one?.result?.idle_seconds} vs ${gap}`);
     assert.equal(one?.chargeUsd, cj.codeCost(1 + one!.result!.idle_seconds!, SMALL, RATES));
     const secs = (await orm().execute(sql`SELECT charged_secs FROM code_jobs WHERE id = ${`cj_${t}_1`}`)).rows as { charged_secs: number }[];
     assert.equal(Number(secs[0]!.charged_secs), 1 + one!.result!.idle_seconds!, "the Usage meter counts the idle seconds too");
