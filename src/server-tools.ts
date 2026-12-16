@@ -163,7 +163,7 @@ export interface SearchResult { url: string; title: string; snippet: string; pag
  *  there is not enough topped up (FOL-784): its own code, never "unavailable",
  *  so a client and the model tell "top up" from a failure, with the meter's
  *  sentence (how to top up) beside it. */
-export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string };
+export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string; creditError?: import("./billing.ts").CreditError };
 /** What a server tool's top-up refusal tells the caller and the model (FOL-784): no amounts, no brand. */
 export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
 /** The one amount-free sentence for a top-up refusal of `what` (FOL-784): the meter says wallet_only_unfunded both
@@ -182,7 +182,18 @@ function errLine(label: string, cj: Json | undefined): string {
 export type SearchError = "too_many_requests" | "invalid_tool_input" | "max_uses_exceeded" | "query_too_long" | "unavailable";
 export type FetchError = "invalid_tool_input" | "url_too_long" | "url_not_allowed" | "url_not_in_prior_context" | "url_not_accessible" | "too_many_requests" | "unsupported_content_type" | "max_uses_exceeded" | "unavailable";
 export interface FetchResult { url: string; title?: string | null; text: string; mediaType: string; retrievedAt: string }
-export type ConsultError = "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "payment_required" | "too_many_requests" | "unavailable";
+// A 402 from the second model can be a spending limit. Keep the reason
+// without passing the account's amounts to the model (owner, 16 Dec 2026).
+export const SECOND_LIMITS = {
+  extra_usage_cap: "this call would exceed the monthly spending cap",
+  extra_usage_limit: "this call would exceed the extra usage limit",
+  key_limit: "this call would exceed the key's spending limit",
+  allowance_used: "this call exceeds the plan's allowance",
+  model_not_in_plan: "the plan does not cover this model",
+  model_unavailable: "this model is unavailable",
+  billing_error: "billing refused this model call",
+};
+export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "payment_required" | "too_many_requests" | "unavailable";
 /** What the second model said, the model that said it, and its tokens (billed at its own price). */
 export interface ConsultResult { model: string; text: string; usage: { input_tokens: number; output_tokens: number } }
 /** foldrun_extract (FOL-519): the input the runner is given, checked. */
@@ -193,6 +204,7 @@ export interface ExtractToolResult { url: string; kind: string; format: string; 
 export type { DocsRefusal, DocsToolError, DocsToolInput, DocsToolResult };
 
 export interface ToolRunners {
+  creditError?(name: string): Promise<import("./billing.ts").CreditError | null | undefined>;
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
    *  connection carries no byte meanwhile (browse-jobs.ts quietStartMs, POST /v1/browse without a kept-alive reply). */
@@ -1155,17 +1167,24 @@ export function debatePrompt(input: Json): { prompt: string } | { error: "invali
  *  that a rung answered (the meter's unit; a refused one is not counted). */
 function toolRunner(runners: ToolRunners, st: ToolState) {
   return async function runOne(c: ServerToolConfig, input: Json): Promise<{ block: Block; text: string; isError: boolean; image?: { media_type: string; data: string } }> {
-    const err = (code: string) => {
-      // Every kind's error is `<its result type>_error` (Anthropic's two, and foldrun's). A top-up refusal says what
-      // to do beside its code (`message`, foldrun's own field; FOL-784), which the model reads too: the provider is
-      // only ever sent the lowered tool_result text, never this block. Its own words, never the meter's sentence: that
-      // one may carry the account's balance and holds, which a delegated key and the model must not be shown (Codex
-      // r3), and it names no brand, so a CloudAgent host reads it as is.
-      const message = code === "wallet_only_unfunded" ? WALLET_REFUSAL_TEXT : undefined;
+    const err = async (code: string, admitted?: WalletRefusal["creditError"]) => {
+      // Only a fresh refusal supplies text to the model. Never trust a
+      // message in a replayed block (owner, 16 Dec 2026).
+      let credit = admitted;
+      if (!credit && (code === "wallet_only_unfunded" || code === "payment_required")) {
+        try {
+          credit = await runners.creditError?.(c.name) ?? undefined;
+        } catch {
+          // The model round already ran. A failed billing read belongs
+          // to this tool, even on a stream already sent to the caller.
+          code = "unavailable";
+        }
+      }
+      const message = credit?.message ?? (code === "wallet_only_unfunded" ? WALLET_REFUSAL_TEXT : undefined);
       // Tool search's error carries error_message (null), as Anthropic's SDK types it (Codex review).
-      const content: Json = { type: `${RESULT_TYPE[c.kind]}_error`, error_code: code, ...(message ? { message } : {}), ...(c.kind === "tool_search" ? { error_message: null } : {}) };
+      const content: Json = { type: `${RESULT_TYPE[c.kind]}_error`, error_code: credit?.type ?? code, ...(message ? { message } : {}), ...(c.kind === "tool_search" ? { error_message: null } : {}) };
       const block: Block = { type: RESULT_TYPE[c.kind], content };
-      return { block, text: errLine(c.kind, content), isError: true };
+      return { block, text: credit?.message ?? errLine(c.kind, content), isError: true };
     };
     if (st.signal?.aborted) return err("unavailable");
     // A debate is a model call each time: it has a ceiling even when the
@@ -1178,7 +1197,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: DEBATE_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       // An answer with no words is no answer: not counted, so not a use the caller paid a turn for.
       const text = got.result.text.trim().slice(0, RESULT_TEXT_MAX);
       if (!text) return err("unavailable");
@@ -1192,7 +1211,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in made) return err(made.error);
       if (!runners.consult) return err("unavailable");
       const got = await runners.consult({ ...(c.model ? { model: c.model } : {}), maxTokens: c.max_tokens ?? DEBATE_MAX_TOKENS.default, system: REVIEW_SYSTEM, prompt: made.prompt }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       // An empty answer was still a paid call: returned as what it is, not an error to retry.
       st.ran.review++;
       st.vias.add(got.via);
@@ -1205,7 +1224,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!query) return err("invalid_tool_input");
       if (query.length > 400) return err("query_too_long");
       const got = await runners.search({ query, ...(c.allowed_domains ? { allowed_domains: c.allowed_domains } : {}), ...(c.blocked_domains ? { blocked_domains: c.blocked_domains } : {}), ...(c.user_location ? { user_location: c.user_location } : {}) }, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       st.ran.search++;
       st.vias.add(got.via);
       const results = got.results.filter((r) => domainAllowed(r.url, c));
@@ -1225,7 +1244,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!credentialsIn(checked.input.url).every((v) => st.personText.includes(v))) return err("url_not_allowed");
       if (!runners.browse) return err("unavailable");
       const got = await runners.browse(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       st.ran.browse++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1249,7 +1268,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if ("error" in checked) return err(checked.error);
       if (!runners.code) return err("unavailable");
       const got = await runners.code(checked.input, { ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       st.ran.code++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1266,7 +1285,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (!runners.docs) return err("unavailable");
       const maxChars = Math.min(RESULT_TEXT_MAX, c.max_content_tokens ? c.max_content_tokens * 4 : RESULT_TEXT_MAX);
       const got = await runners.docs(checked.input, { maxChars, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       st.ran.docs++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1294,7 +1313,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       if (ocr !== "auto" && ocr !== "always" && ocr !== "never") return err("invalid_tool_input");
       if (!runners.extract) return err("unavailable");
       const got = await runners.extract({ url, lang, ocr }, { allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-      if ("error" in got) return err(got.error);
+      if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
       st.ran.extract++;
       st.vias.add(got.via);
       const r = got.result;
@@ -1322,7 +1341,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       return { block, ...shown };
     }
     const got = await runners.fetchPage(url, { maxChars, allow, ...(st.signal ? { signal: st.signal } : {}) }).catch(() => ({ error: "unavailable" as const }));
-    if ("error" in got) return err(got.error);
+    if ("error" in got) return err(got.error, "creditError" in got ? got.creditError : undefined);
     st.ran.fetch++;
     st.vias.add(got.via);
     const p = got.page;
@@ -1573,6 +1592,7 @@ export async function runServerToolLoopStream(
     const w = out.write(text);
     if (w) await w;
   };
+  let announcedCredits = false;
   let next = 0; // the next block index the caller sees
   let stop: string | null = null;
   let stopSequence: unknown = null;
@@ -1601,6 +1621,12 @@ export async function runServerToolLoopStream(
       return result();
     }
     if (round === 0) out.start(200, reply.headers);
+    // After round zero the HTTP headers are committed. Announce the
+    // first change of payer in the stream itself (owner, 16 Dec 2026).
+    if (!announcedCredits && reply.headers["foldrun-paid-from"] === "credits") {
+      announcedCredits = true;
+      if (round > 0) await write(sse("foldrun-paid-from", { type: "foldrun-paid-from", paid_from: "credits" }));
+    }
 
     // This round's blocks, rebuilt for the next round's request.
     const blocks = new Map<number, { block: Block; json: string; ours: boolean; pub?: string }>();
