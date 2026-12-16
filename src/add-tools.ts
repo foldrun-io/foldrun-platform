@@ -90,7 +90,10 @@ export function addTools(body: Json, offered: string[], native: boolean) {
     }
     tools.push({ type: name, name });
   }
-  for (const { type, name } of serverToolsOf({ tools: offered.map((type) => ({ type })) }) ?? []) {
+  // The advisor needs the caller's choice of model and is never deferred: it is
+  // not one foldrun can add on its own.
+  const addable = offered.filter((type) => !type.startsWith("advisor_"));
+  for (const { type, name } of serverToolsOf({ tools: addable.map((type) => ({ type })) }) ?? []) {
     if (!names.has(name)) tools.push({ type, name, defer_loading: true });
   }
   const configs = serverToolsOf({ tools })!;

@@ -148,7 +148,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   const errs = blocks.filter((b) => b.type === "web_fetch_tool_result").map((b) => (b.content as Json).error_code ?? "ok");
   assert.deepEqual(errs, ["url_not_in_prior_context", "ok", "ok"]);
   assert.deepEqual(log, ["fetch:https://given.com/doc", "search:a", "fetch:https://a.com/page"], "the unseen URL was never fetched");
-  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
 });
 
 test("max_uses, pause_turn after the round limit, and a client tool handed back", async () => {
@@ -218,7 +218,7 @@ test("streaming: text relayed, our tool_use sent as server_tool_use, indexes run
     },
   });
   assert.equal(started, 200);
-  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
+  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   const events: { event: string; data: Json }[] = [];
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   assert.equal(events.filter((e) => e.event === "message_start").length, 1);
@@ -456,7 +456,7 @@ test("a forced tool_choice decides the first round only", async () => {
 test("max_uses counts the searches already made in the turn being continued", async () => {
   const prior = { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "1" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [] }] };
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }], messages: [{ role: "user", content: "go" }, prior] };
-  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
+  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   const log: string[] = [];
   const answers = [reply([{ type: "tool_use", id: "b", name: "web_search", input: { query: "2" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
@@ -471,7 +471,7 @@ test("error blocks use the SDK's names; a changed encrypted_content is refused",
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
   const res = ((r.body as Json).content as Json[]).find((b) => b.type === "web_fetch_tool_result")!;
   assert.deepEqual(res.content, { type: "web_fetch_tool_result_error", error_code: "invalid_tool_input" });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 }, "a refused call is not counted for the meter");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 }, "a refused call is not counted for the meter");
   const forged = Buffer.from(JSON.stringify({ v: 1, t: "other text", m: "x" })).toString("base64");
   assert.throws(() => st.lowerMessages([{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }]), /changed/);
 });
@@ -1177,7 +1177,7 @@ test("every /v1/messages and /v1/models answer names the server tools this gatew
     for (const [method, p] of [["GET", "/v1/models"], ["POST", "/v1/messages"]] as const) {
       const r = await fetch(`http://127.0.0.1:${d.port}${p}`, { method, ...(method === "POST" ? { body: "{}" } : {}) });
       await r.text();
-      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201", `${method} ${p} (${r.status}): code_run only to an account it is on for`);
+      assert.equal(r.headers.get("foldrun-server-tools"), "web_search_20250305,web_fetch_20250910,foldrun_web_browse_20251125,foldrun_debate_20261127,foldrun_review_20261127,foldrun_extract_20261129,docs_read_20261201,advisor_20260301", `${method} ${p} (${r.status}): code_run only to an account it is on for`);
     }
   } finally {
     await d.close();
@@ -1231,7 +1231,7 @@ test("no server tools asked: a call the model makes is not run, not charged, and
   const m = r.body as Json;
   assert.deepEqual(log, [], "the tool did not run");
   assert.equal(sent.length, 1, "no round after it");
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
   assert.equal(m.stop_reason, "tool_use");
   // the same request without the flag runs it
@@ -1289,7 +1289,7 @@ test("foldrun_debate: the second model is sent the call's input only; its answer
   assert.equal(res.tool_use_id, (m.content as Json[])[1]!.id);
   assert.deepEqual(res.content, { type: "foldrun_debate_result", model: "openai/gpt-x", text: "200 writes a second is past one writer.\nVerdict: does not stand", usage: { input_tokens: 50, output_tokens: 20 } });
   assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0, foldrun_debate_requests: 1 });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   // What the second model got: the three parts of the input, the fixed brief, the named model — and nothing of the conversation.
   assert.equal(asked.length, 1);
   assert.equal(asked[0]!.model, "openai/gpt-x");
@@ -3622,4 +3622,85 @@ test("T2 review r5: forced choice, replay order, back-references, acronyms", asy
   const w = new Map([["weather", { name: "weather" }]] as [string, Json][]);
   assert.deepEqual(await ts.searchTools("regex", { pattern: "^(get_)?weather\\1$" }, w), { error: "invalid_tool_input" });
   assert.ok(ts.terms("getHTTPStatus").includes("status") && ts.terms("getHTTPStatus").includes("http"));
+});
+
+// ------------------------------------------------------------ advisor (FOL-381)
+
+test("advisor through the door: Claude advises Claude, on the round's payer, at the advisor's own price; its prompt is the whole conversation; never through a run's lease", async () => {
+  const seen: { body: Json }[] = [];
+  const up = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c: Buffer) => (b += c));
+    req.on("end", () => {
+      const j = JSON.parse(b) as Json;
+      seen.push({ body: j });
+      if (j.model === "claude-long") return void (res.writeHead(400, { "content-type": "application/json" }), res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "input length and `max_tokens` exceed context limit: 190000 + 32000 > 200000" } })));
+      if (j.model === "claude-short") return void (res.writeHead(400, { "content-type": "application/json" }), res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens." } })));
+      if (j.model === "claude-busy") return void (res.writeHead(529, { "content-type": "application/json" }), res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })));
+      res.writeHead(200, { "content-type": "application/json" });
+      if (j.model === "claude-big-opus") return void res.end(JSON.stringify({ id: "a1", type: "message", role: "assistant", model: "claude-big-opus", content: [{ type: "text", text: "Fix the parser first." }], stop_reason: "end_turn", usage: { input_tokens: 700, output_tokens: 60 } }));
+      const first = !JSON.stringify(j.messages).includes("tool_result");
+      res.end(JSON.stringify(first
+        ? { id: "m1", type: "message", role: "assistant", model: "claude-x", content: [{ type: "tool_use", id: "toolu_a1", name: "advisor", input: {} }], stop_reason: "tool_use", usage: { input_tokens: 100, output_tokens: 10 } }
+        : { id: "m2", type: "message", role: "assistant", model: "claude-x", content: [{ type: "text", text: "Parser fixed." }], stop_reason: "end_turn", usage: { input_tokens: 150, output_tokens: 20 } }));
+    });
+  });
+  await new Promise<void>((r) => up.listen(0, "127.0.0.1", () => r()));
+  const host = `127.0.0.1:${(up.address() as { port: number }).port}`;
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  const BIG = { version: 7, inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75, maxOutputTokens: 32000 };
+  gw.setGatewayDepsForTests({ price: (p, m) => (p === "anthropic" && m === "claude-x" ? PRICE : p === "anthropic" && (m === "claude-big-opus" || m === "claude-long" || m === "claude-short" || m === "claude-busy") ? BIG : null), balance: async () => 10, key: () => "real-anthropic-key-0000", host: () => host, plainHttp: () => true });
+  door.setServerToolRunnersForTests(() => fakeRunners());
+  const viaLease = http.createServer((req, res) => void door.serveModelCall(req, res, { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, { method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false, meterAs: { tenant: "acme", kind: "run", runId: "r9", step: 1 }, fromLease: { provider: "anthropic", test: false, secondModel: null } }));
+  // The key maps Claude Code's opus tier to another model: the advisor named claude-big-opus must stay itself.
+  const direct = http.createServer((req, res) => void door.serveModelCall(req, res, { tenant: "acme", keyId: "k-adv", grant: { capUsd: null, dailyUsd: null, credential: "account", models: { opus: "claude-x" } } }, { method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false }));
+  for (const s of [viaLease, direct]) await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
+  const ask = (s: http.Server, tools: Json[]) => fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-x", max_tokens: 4000, system: "SYSTEM-OF-EXECUTOR", tools, messages: [{ role: "user", content: "TASK-TEXT" }] }) });
+  try {
+    const res = await ask(direct, [{ type: "advisor_20260301", name: "advisor", model: "claude-big-opus", max_tokens: 2048 }]);
+    const msg = (await res.json()) as Json;
+    assert.equal(res.status, 200, JSON.stringify(msg));
+    assert.deepEqual((msg.content as Json[]).map((b) => b.type), ["server_tool_use", "advisor_tool_result", "text"]);
+    assert.deepEqual((msg.content as Json[])[1]!.content, { type: "advisor_result", text: "Fix the parser first.", stop_reason: "end_turn" });
+    assert.deepEqual(seen.map((x) => x.body.model), ["claude-x", "claude-big-opus", "claude-x"], "the key's opus mapping never moves the advisor (Codex)");
+    const adv = seen[1]!.body;
+    assert.equal(adv.max_tokens, 2048);
+    assert.doesNotMatch(JSON.stringify(adv.tools ?? null), /advisor/, "the advisor has no tools");
+    assert.match(JSON.stringify(adv.messages), /SYSTEM-OF-EXECUTOR[\s\S]*TASK-TEXT[\s\S]*calls advisor/);
+    assert.deepEqual(((msg.usage as Json).iterations as Json[]).map((i) => i.type), ["message", "advisor_message", "message"]);
+    // Caching: the prompt in parts, one cache point on the last turn's block.
+    seen.length = 0;
+    const cached = await ask(direct, [{ type: "advisor_20260301", name: "advisor", model: "claude-big-opus", caching: { type: "ephemeral", ttl: "5m" } }]);
+    assert.equal(cached.status, 200, await cached.clone().text());
+    await cached.text();
+    const blocks = ((seen[1]!.body.messages as Json[])[0]!.content as Json[]);
+    assert.ok(Array.isArray(blocks) && blocks.length >= 3);
+    assert.deepEqual(blocks.map((b, i) => (b.cache_control ? i : -1)).filter((i) => i >= 0), [blocks.length - 2]);
+    // Metered: the advisor's call at its own model.
+    await new Promise((r) => setTimeout(r, 50));
+    const day = new Date().toISOString().slice(0, 10);
+    const rows = (await usage.callsInDays("acme", day, day)).filter((r) => r.provider === "anthropic");
+    assert.deepEqual(rows.map((r) => r.model).sort(), ["claude-big-opus", "claude-big-opus", "claude-x", "claude-x", "claude-x", "claude-x"], "each advisor call metered at its own model (two requests)");
+    // The advisor model's own refusals, in Anthropic's codes: its context exceeded, it overloaded (Codex r3).
+    for (const [model, code] of [["claude-long", "prompt_too_long"], ["claude-short", "prompt_too_long"], ["claude-busy", "overloaded"]]) {
+      const r = await ask(direct, [{ type: "advisor_20260301", name: "advisor", model }]);
+      const m = (await r.json()) as Json;
+      assert.equal(r.status, 200, JSON.stringify(m));
+      assert.deepEqual((m.content as Json[])[1]!.content, { type: "advisor_tool_result_error", error_code: code }, model);
+    }
+    // Never through a run's lease.
+    seen.length = 0;
+    const leased = await ask(viaLease, [{ type: "advisor_20260301", name: "advisor", model: "claude-big-opus" }]);
+    assert.equal(leased.status, 400);
+    assert.equal(((await leased.json()) as { error: { code: string } }).error.code, "server_tool_not_offered");
+    assert.equal(seen.length, 0);
+  } finally {
+    door.setServerToolRunnersForTests(null);
+    gw.setGatewayDepsForTests(null);
+    viaLease.close();
+    direct.close();
+    up.close();
+  }
 });
