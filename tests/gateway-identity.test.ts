@@ -98,7 +98,7 @@ test("a credential map cannot carry a version, beta or user agent in any case (C
   assert.deepEqual(out, { "x-api-key": "p", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION });
 });
 
-test("Messages keeps fast speed for pricing while dropping optional advisor tools", () => {
+test("Messages keeps fast speed for pricing and keeps the advisor tool for local execution", () => {
   const asked = { "anthropic-beta": "claude-code-20250219,afk-mode-2026-01-31,advisor-tool-2026-03-01,fast-mode-2026-02-01,dangerous-tool-use-2026-09-03" };
   const body = (extra: object) => Buffer.from(JSON.stringify({
     model: "claude-opus-5-5", max_tokens: 100, speed: "fast", safeguards: [{ type: "dangerous_tool_use" }],
@@ -110,9 +110,10 @@ test("Messages keeps fast speed for pricing while dropping optional advisor tool
   const j = JSON.parse(out.body!.toString());
   assert.equal(j.speed, "fast");
   assert.deepEqual(j.safeguards, [{ type: "dangerous_tool_use" }], "a safety classifier request is never dropped silently (Codex review)");
-  assert.deepEqual(j.tools.map((t: { name: string }) => t.name), ["Bash"], "the advisor tool goes; the coding tools stay");
-  assert.deepEqual(out.dropped.map((d) => `${d.kind}:${d.part}`).sort(), ["tool:advisor"]);
-  // An advisor the caller made the model call, or one the conversation used: left, and refused as before.
+  assert.deepEqual(j.tools.map((t: { name: string }) => t.name), ["Bash", "advisor"], "the advisor tool stays: foldrun runs it (server-tools.ts)");
+  assert.deepEqual(out.dropped, []);
+  const other = withoutDroppedBetaParts(asked, body({}));
+  assert.deepEqual(other.dropped.map((d) => `${d.kind}:${d.part}`), ["field:speed"]);
   for (const extra of [
     { tool_choice: { type: "tool", name: "advisor" } },
     { tool_choice: { type: "any" } },

@@ -26,8 +26,8 @@ export const ANTHROPIC_VERSION = "2023-06-01";
  * - what names or profiles the caller: request-tags, user-profiles,
  *   program-use-case-ids, oidc-federation;
  * - what spends or bills on the provider's side beyond a call's tokens:
- *   fast-mode (premium price), advisor-tool (a second model call the
- *   provider runs), fallback-credit, server-side-fallback-*;
+ *   fast-mode (premium price), advisor-tool (foldrun runs the advisor itself:
+ *   server-tools.ts), fallback-credit, server-side-fallback-*;
  *   A metered fast call can forward the supported fast-mode beta.
  * - the provider login beta: the platform adds its own when it uses a login.
  * Read from Claude Code 2.1.332 (26 Nov 2026). A new beta stays out until it
@@ -146,9 +146,10 @@ export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | 
  * a beta the gateway leaves out also sends the request parts that beta
  * defines; sent on, they are a 400 from us (an unpriced field, a server tool
  * we do not run). Where the part is optional, it is dropped with the beta so
- * the caller carries on as it would without the feature: Claude Code's
- * /advisor adds an `advisor_*` server tool, fast mode `speed: "fast"` (Claude
- * Code 2.1.332, 30 Nov 2026). Matched by the beta's name without its date, so
+ * the caller carries on as it would without the feature: fast mode's
+ * `speed: "fast"` (Claude Code 2.1.332, 30 Nov 2026). Claude Code's /advisor
+ * tool (`advisor_*`) is no longer dropped: foldrun runs it (server-tools.ts,
+ * owner 16 Dec 2026); its beta still never goes upstream. Matched by the beta's name without its date, so
  * the next dated version is dropped the same way.
  * Messages keeps fast speed for pricing even when the beta date is unknown.
  *
@@ -158,7 +159,6 @@ export function logDroppedBetas(incoming: IncomingHttpHeaders, tenant: string | 
  * its cause logged, and Claude Code falls back to its own check (measured:
  * it retries without it). */
 const BETA_PARTS: readonly { family: RegExp; fields?: readonly string[]; tool?: RegExp; label: string }[] = [
-  { family: /^advisor-tool-/, tool: /^advisor_\d+$/, label: "advisor" },
   { family: /^fast-mode-/, fields: ["speed"], label: "speed" },
 ];
 
@@ -166,26 +166,6 @@ export interface DroppedPart {
   kind: "tool" | "field";
   /** Our word for it (the table's label), never the caller's text. */
   part: string;
-}
-
-/** An advisor the conversation has already used, or one the caller made the
- *  model call, is not optional: left as it is, and refused as before. */
-function advisorRequired(json: Record<string, unknown>, names: Set<string>): boolean {
-  // A choice that makes the model call a tool is kept with every tool it
-  // had: whether what is left can still answer it depends on the route's
-  // translation, so the advisor is not dropped under one (Codex review).
-  const tc = json.tool_choice;
-  if (tc && typeof tc === "object" && ["tool", "any"].includes((tc as Record<string, unknown>).type as string)) return true;
-  for (const m of Array.isArray(json.messages) ? (json.messages as unknown[]) : []) {
-    const content = m && typeof m === "object" ? (m as Record<string, unknown>).content : undefined;
-    for (const b of Array.isArray(content) ? content : []) {
-      if (!b || typeof b !== "object") continue;
-      const blk = b as Record<string, unknown>;
-      const type = typeof blk.type === "string" ? blk.type : "";
-      if (/^advisor/.test(type) || (type === "server_tool_use" && typeof blk.name === "string" && names.has(blk.name))) return true;
-    }
-  }
-  return false;
 }
 
 /** The body with the optional parts of every dropped beta taken out, and what
@@ -215,15 +195,11 @@ export function withoutDroppedBetaParts(incoming: IncomingHttpHeaders, body: Buf
       }
     }
     if (r.tool && Array.isArray(json.tools)) {
-      const names = new Set<string>();
       const kept = (json.tools as unknown[]).filter((t) => {
         const type = t && typeof t === "object" ? (t as Record<string, unknown>).type : undefined;
-        if (typeof type !== "string" || !r.tool!.test(type)) return true;
-        const name = (t as Record<string, unknown>).name;
-        if (typeof name === "string") names.add(name);
-        return false;
+        return typeof type !== "string" || !r.tool!.test(type);
       });
-      if (kept.length === json.tools.length || advisorRequired(json, names)) continue;
+      if (kept.length === json.tools.length) continue;
       if (kept.length) json.tools = kept;
       else delete json.tools;
       dropped.push({ kind: "tool", part: r.label });

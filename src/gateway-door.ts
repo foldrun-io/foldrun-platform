@@ -2341,11 +2341,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   if (raw === "too-large") return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
-  // FOL-603: an optional part a dropped beta brings (the advisor tool, fast
-  // mode's speed) leaves with the beta, before any check reads the body: a
-  // 400 for a feature the gateway never turns on helps nobody. Auto mode's
-  // safeguards is not one of them (gateway-identity.ts).
-  // Messages now keeps an explicit fast speed so admission can check its price.
+  // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
   const body = kept.body ?? raw;
@@ -2399,6 +2395,9 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   if (opts.fromLease) {
     const g = opts.fromLease.secondModel ?? null;
     const bad = configs.find((c) => (c.kind === "debate" || c.kind === "review") && (!g || !g.tools.includes(c.kind) || c.model !== g.model));
+    // The advisor (another model the door calls) has no grant in an agent file yet: never through a lease.
+    const advisor = configs.find((c) => c.kind === "advisor");
+    if (advisor) return fail(res, 400, "advisor is not offered to a run's step: an agent file has no field that grants it", { "x-should-retry": "false" }, "server_tool_not_offered");
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
   if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
@@ -2427,7 +2426,7 @@ export async function callSecondModel(
   c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean },
   payer: CallWho,
   firstProvider: SupplyProviderName | null,
-  q: { model?: string; maxTokens: number; system: string; prompt: string },
+  q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] },
   signal?: AbortSignal,
 ): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true } | WalletRefusal> {
   const refused = (error: ConsultError, maybeCharged = false) => (maybeCharged ? { error, maybeCharged: true as const } : { error });
@@ -2436,9 +2435,10 @@ export async function callSecondModel(
   const model = q.model ?? (firstProvider ? secondModelOf(setting("models.second") as string | null, firstProvider) : null);
   if (!model) return refused("unavailable");
   // Another provider, always: a second opinion from the same one is not what
-  // was asked for, and nothing falls back to it.
+  // was asked for, and nothing falls back to it. The advisor (sameProvider) is the exception: a stronger model of
+  // any provider, the executor's own included (Anthropic's advisor is Claude advising Claude).
   const target = providerOfModel(model);
-  if (!target || target.provider === firstProvider) return refused("model_not_allowed");
+  if (!target || (target.provider === firstProvider && !q.sameProvider)) return refused("model_not_allowed");
   // A model with no price on the console's list is not for sale: said as
   // that, before anything is asked of the meter or sent.
   if (!listedPrice(target.provider, target.model)) return refused("unavailable");
@@ -2460,9 +2460,19 @@ export async function callSecondModel(
   // Nothing of the caller's request goes with it: not its headers (a beta can
   // switch on something billed), not its conversation.
   const asReq = Object.create(c.req, { headers: { value: { "content-type": "application/json", accept: "application/json" } } }) as http.IncomingMessage;
-  // A login key's grant is Claude's alone; this call is the account's, on the platform's key.
-  const asWho: GatewayWho = c.who.grant.credential === "login" ? { ...c.who, grant: { ...c.who.grant, credential: "account" } } : c.who;
-  const body = Buffer.from(JSON.stringify({ model, max_tokens: q.maxTokens, system: q.system, messages: [{ role: "user", content: q.prompt }] }));
+  // A login key's grant is Claude's alone; this call is the account's, on the platform's key. The model is the one
+  // named and checked here: a key's tier mapping (grant.models, Claude Code's opus/sonnet/haiku) never moves it to
+  // another model, which would send the conversation somewhere the checks above never looked (Codex).
+  const pinned = { ...c.who.grant, models: undefined };
+  const asWho: GatewayWho = c.who.grant.credential === "login" ? { ...c.who, grant: { ...pinned, credential: "account" } } : { ...c.who, grant: pinned };
+  // The advisor's caching (Anthropic's `caching` on the tool): its prompt marked for the cache, so the next call in the
+  // conversation, whose prompt starts the same, reads it. The 1-hour write is priced as the door prices it.
+  // In parts (the head, one per turn, the closing line), the cache point on the last turn: the next call's prompt
+  // starts with these same blocks and reads them back (Codex: one block that ends in a changing line never would).
+  const mark = { type: "ephemeral", ...(q.cacheTtl === "1h" ? { ttl: "1h" } : {}) };
+  const parts = q.promptParts?.length ? q.promptParts : [q.prompt];
+  const content = q.cacheTtl ? parts.map((text, i) => ({ type: "text", text, ...(i === Math.max(0, parts.length - 2) ? { cache_control: mark } : {}) })) : q.prompt;
+  const body = Buffer.from(JSON.stringify({ model, max_tokens: q.maxTokens, system: q.system, messages: [{ role: "user", content }] }));
   try {
     const served = serveModelCallOnce(asReq, cap as unknown as http.ServerResponse, asWho, { method: "POST", pathname: "/v1/messages", search: "", customer: c.customer, isGone: c.isGone, meterAs: payer, body, secondModel: true, testRun: c.testRun === true }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: c.who.tenant, key: c.who.keyId });
@@ -2477,7 +2487,7 @@ export async function callSecondModel(
     for await (const ch of cap.out as AsyncIterable<Buffer>) {
       size += ch.length;
       // A 402's own answer is kept too (small): its code says whether it is the top-ups' (FOL-784).
-      if ((head.status === 200 || head.status === 402) && size <= SECOND_REPLY_MAX) chunks.push(ch);
+      if ((head.status === 200 || head.status === 402 || head.status === 400 || head.status === 503 || head.status === 529) && size <= SECOND_REPLY_MAX) chunks.push(ch);
     }
     // Its hold is closed before anything else asks for one: an open estimate
     // would count against the key's limit (Codex review, FOL-416).
@@ -2503,11 +2513,32 @@ export async function callSecondModel(
       if (needsCredits(code)) return refused("payment_required");
       return refused(code && Object.hasOwn(SECOND_LIMITS, code) ? code as keyof typeof SECOND_LIMITS : "billing_error");
     }
+    // The advisor says which failure it was, as Anthropic's does (Codex): too long for the model, the model busy, too
+    // slow. A debate's and a review's answers stay as they were.
+    // Read with the door's own classifier (upstreamReason), so only the provider's own "overloaded" is overloaded: a
+    // 503 the door made itself (billing unreadable, no supply) stays unavailable (Codex r3).
+    if (q.sameProvider && head.status !== 200) {
+      const e = (() => {
+        try {
+          return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { type?: unknown; message?: unknown; code?: unknown; foldrun?: unknown } }).error;
+        } catch {
+          return undefined;
+        }
+      })();
+      // A translated provider's refusal says its reason in a header; an Anthropic one is relayed as Anthropic wrote it,
+      // with no foldrun fields; the door's own carries foldrun's catalog fields (Codex r4, r5).
+      const said = head.headers[PROVIDER_SAID];
+      const why = typeof said === "string" ? said : upstreamReason(head.status, typeof e?.type === "string" ? e.type : null, typeof e?.message === "string" ? e.message : null);
+      if (head.status === 400 && why === "prompt_too_long") return refused("input_too_long");
+      const doorMade = typeof said !== "string" && (typeof e?.code === "string" || e?.foldrun !== undefined);
+      if (why === "overloaded" && !doorMade) return refused("overloaded", head.headers[UNSENT] !== "1");
+      if (head.status === 504) return refused("execution_time_exceeded", head.headers[UNSENT] !== "1");
+    }
     if (head.status !== 200) return head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
-    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { content?: { type?: string; text?: unknown }[]; usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
+    const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { content?: { type?: string; text?: unknown }[]; stop_reason?: string | null; usage?: { cache_creation?: unknown; input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
     const text = (Array.isArray(msg.content) ? msg.content : []).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("\n");
-    return { result: { model, text, usage: { input_tokens: (msg.usage?.input_tokens ?? 0) + (msg.usage?.cache_read_input_tokens ?? 0) + (msg.usage?.cache_creation_input_tokens ?? 0), output_tokens: msg.usage?.output_tokens ?? 0 } }, via: target.provider };
+    return { result: { model, text, usage: { input_tokens: (msg.usage?.input_tokens ?? 0) + (msg.usage?.cache_read_input_tokens ?? 0) + (msg.usage?.cache_creation_input_tokens ?? 0), output_tokens: msg.usage?.output_tokens ?? 0 }, stop_reason: msg.stop_reason ?? null, raw_usage: { input_tokens: msg.usage?.input_tokens ?? 0, output_tokens: msg.usage?.output_tokens ?? 0, cache_read_input_tokens: msg.usage?.cache_read_input_tokens ?? 0, cache_creation_input_tokens: msg.usage?.cache_creation_input_tokens ?? 0, ...(msg.usage?.cache_creation ? { cache_creation: msg.usage.cache_creation } : {}) } }, via: target.provider };
     // Cached input (read or written) is counted as input, priced at the dearest input rate by the caller.
   } catch {
     return refused("unavailable", true);
@@ -2530,7 +2561,7 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
   // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
   const paid = configs.filter((c) => c.kind === "docs"
     ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
-    : ["search", "fetch", "browse", "code", "exec", "debate", "review"].includes(c.kind));
+    : ["search", "fetch", "browse", "code", "exec", "debate", "review", "advisor"].includes(c.kind));
   if (choice.type === "tool") return paid.find((c) => c.name === choice.name || calledNamesOf(c).some((name) => name === choice.name));
   // "any" can also choose a client tool, which isn't in configs.
   return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
@@ -3762,6 +3793,18 @@ const UPSTREAM_ERROR_TYPES = new Set(["invalid_request_error", "authentication_e
  *  here is only ever a claim the text supports. */
 export const UPSTREAM_REASONS = ["prompt_too_long", "max_tokens", "cache_control", "bad_image", "bad_document", "tool_blocks", "thinking", "unknown_model", "system_prompt", "billing", "beta_header", "sampling", "unknown_field", "auth", "rate_limit", "overloaded", "not_claude_code", "other"] as const;
 export type UpstreamReason = (typeof UPSTREAM_REASONS)[number];
+/** A provider's refusal, its structured code first (OpenAI's context_length_exceeded, rate_limit_exceeded), then its
+ *  type, status and words: a long or field-path message never hides the code (Codex r6). */
+export function providerReason(status: number, type: string | null, code: string, message: string): UpstreamReason {
+  // Case as the provider wrote it, either way. string_above_max_length is one field too long (a tool's name), not the
+  // context: left to the words (Codex r7).
+  const c = code.toLowerCase();
+  if (c === "context_length_exceeded") return "prompt_too_long";
+  if (c === "rate_limit_exceeded" || c === "insufficient_quota") return "rate_limit";
+  if (c === "server_overloaded" || c === "overloaded" || c === "engine_overloaded") return "overloaded";
+  return upstreamReason(status, type, message);
+}
+
 export function upstreamReason(status: number, type: string | null | undefined, message: string | null | undefined): UpstreamReason {
   const m = (typeof message === "string" ? message : "").slice(0, 4000);
   const t = typeof type === "string" ? type : "";
@@ -3794,7 +3837,8 @@ export function upstreamReason(status: number, type: string | null | undefined, 
   }
   // Then the words. The context window: "prompt is too long: 215000 tokens >
   // 200000 maximum", "input length and `max_tokens` exceed context limit: …".
-  if (/\bprompt is too long\b|exceed(s|ed)? (the )?context (limit|window)/i.test(m)) return "prompt_too_long";
+  // Other providers say it their way: "maximum context length is 8192 tokens", context_length_exceeded.
+  if (/\bprompt is too long\b|exceed(s|ed)? (the )?context (limit|window)|maximum context length|context_length_exceeded|input is too long for the model/i.test(m)) return "prompt_too_long";
   // Extended thinking: "Expected `thinking` or `redacted_thinking`…",
   // "`max_tokens` must be greater than `thinking.budget_tokens`" — before
   // max_tokens, which some of them also name.
@@ -3973,6 +4017,8 @@ async function loginCouldServe(provider: string, model: string): Promise<boolean
  *  key, no login), or nothing was charged (no reply came: FOL-589): a
  *  caller inside the door may free what it held. */
 const UNSENT = "x-foldrun-unsent";
+/** On a translated provider's refusal: its reason (upstreamReason), so it is never mistaken for the door's own. */
+const PROVIDER_SAID = "x-foldrun-provider-said";
 
 /** The Responses request as a login's address takes it: asked as a stream
  *  where it answers only those, and always with `instructions` (a request
@@ -4062,16 +4108,24 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
   if (upstream.status < 200 || upstream.status >= 300) {
     const text = await upstream.text().catch(() => "");
     let message = `the provider answered ${upstream.status}`;
+    let saidType: string | null = null;
+    let saidCode = "";
     try {
-      const j = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
+      const j = JSON.parse(text) as { error?: { message?: string; type?: unknown; code?: unknown } | string; message?: string };
       message = typeof j.error === "string" ? j.error : j.error?.message ?? j.message ?? message;
+      if (j.error && typeof j.error === "object") {
+        saidType = typeof j.error.type === "string" ? j.error.type : null;
+        saidCode = typeof j.error.code === "string" ? j.error.code : "";
+      }
     } catch {
       // not JSON: the status says it
     }
     // The provider refused: the meter closed this call at nothing (the
     // caller of the door sees it marked, so a second model's claim and
     // budget are freed: FOL-549, Codex).
-    const extra: Record<string, string> = { [UNSENT]: "1" };
+    // Which failure the provider said it was (its structured code too, as OpenAI's context_length_exceeded): a
+    // caller inside the door (the advisor) tells the provider's overload from the door's own refusal by it.
+    const extra: Record<string, string> = { [UNSENT]: "1", [PROVIDER_SAID]: providerReason(upstream.status, saidType, saidCode, message) };
     const ra = upstream.headers.get("retry-after");
     if (ra) extra["retry-after"] = ra;
     // The provider's words, as it said them (never rebranded).
