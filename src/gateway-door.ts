@@ -4148,7 +4148,7 @@ const extrasKey = (tenant: string, id: string) => `gwx:{${tenant}}:${id}`;
 /** Keep this turn's extras for the next one. Awaited BEFORE the reply's last
  *  events go out (Codex review): a client that answers a tool call at once
  *  must find them. */
-async function saveExtras(tenant: string, kept: ReturnType<ToolCallExtras["entries"]>): Promise<void> {
+export async function saveExtras(tenant: string, kept: ReturnType<ToolCallExtras["entries"]>): Promise<void> {
   if (!kept.length) return;
   const c = cache();
   if (c) {
