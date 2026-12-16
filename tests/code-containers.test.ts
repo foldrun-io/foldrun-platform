@@ -132,6 +132,36 @@ test("each call is charged the idle after it, to the next call or the container'
   assert.equal(capped.cost_usd, cj.codeCost(360, SMALL, RATES), "never past what the hold covers");
 });
 
+test("a call that takes the container but is never sent leaves the last call's idle counting (the pod is still held)", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_a", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // The next call is cancelled after it took the container, before it was sent.
+  const g = fakeDeps({ call: async () => { throw new Error("never sent"); } });
+  await inBox("cj_b", c.id);
+  const realTake = g.deps.room;
+  g.deps.room = realTake;
+  await cj.cancelCodeJob("cj_b");
+  await cj.drainCodeJobs(g.deps);
+  await settle();
+  assert.equal(await boxes.isTailPending("cj_a"), true, "still counted: no call took over the pod");
+  assert.equal((await cj.getCodeJob("cj_a"))?.result?.idle_seconds, undefined);
+});
+
+test("a finished call is never settled while its container still names it as running (before its idle is registered)", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_r", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // As between the outcome's write and the release: the container names it as busy, no tail yet.
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_r", tailJob: null });
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 0);
+  assert.deepEqual(f.settled, []);
+});
+
 test("a container ended early (a broken pod, a team deleted) charges its last call's idle only to that end", async () => {
   const c = await box();
   const f = fakeDeps();

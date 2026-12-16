@@ -1,5 +1,5 @@
 {
-  "id": "a6b3e469-9c37-495f-b508-f7342870e00b",
+  "id": "8aea4354-77f3-4761-a31c-5a936e10d5b5",
   "prevId": "5d777de7-61b4-48d9-a300-357bd03f4410",
   "version": "7",
   "dialect": "postgresql",
@@ -1544,12 +1544,6 @@
         "pod_at": {
           "name": "pod_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "tail_job": {
-          "name": "tail_job",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
