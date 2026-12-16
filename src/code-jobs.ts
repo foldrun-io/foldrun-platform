@@ -857,7 +857,7 @@ async function unmarkSent(id: string): Promise<void> {
  *  failed write never turns a confirmed, charged result into a free unknown.
  *  Still not written: the row stays live and the sweep ends it at its
  *  deadline (Codex review). */
-async function finishSure(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number }): Promise<boolean> {
+async function finishSure(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true }): Promise<boolean> {
   for (let i = 0, delay = 250; ; i++, delay = Math.min(delay * 2, 8_000)) {
     try {
       return await finish(job, state, out);
@@ -877,7 +877,7 @@ export function failNextFinishForTests(n: number): void {
   failFinishes = n;
 }
 
-async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number }): Promise<boolean> {
+async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true }): Promise<boolean> {
   if (failFinishes > 0) {
     failFinishes--;
     throw new Error("test: the terminal write failed");
@@ -885,7 +885,7 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
   if (!databaseEnabled()) {
     const j = mem.get(job.id);
     if (!j || isFinal(j.state)) return false;
-    Object.assign(j, { state, result: out.result ?? null, error: out.error ?? null, chargeUsd: out.chargeUsd, input: { command: "" }, finishedAt: Date.now() });
+    Object.assign(j, { state, result: out.result ?? null, error: out.error ?? null, chargeUsd: out.chargeUsd, input: { command: "" }, finishedAt: Date.now() }, out.unsent ? { sentAt: null } : {});
     memWake();
     return true;
   }
@@ -894,7 +894,9 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
       -- A cancelled job's output is not kept: its turn ended, or its account was deleted; only its charge is.
       UPDATE code_jobs SET state = ${state}, result = CASE WHEN cancel_requested THEN NULL ELSE ${out.result ? JSON.stringify(out.result) : null}::jsonb END, error = ${out.error ?? null},
         charged_secs = ${out.result ? out.result.seconds + (out.result.idle_seconds ?? 0) : 0},
-        charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now()
+        charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now(),
+        -- Marked sent, then taken back before anything went: not a send, in the same write as its outcome.
+        sent_at = CASE WHEN ${!!out.unsent} THEN NULL ELSE sent_at END
       WHERE id = ${job.id} AND state IN ('queued', 'running', 'sent') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   return (r.rowCount ?? 0) === 1;
@@ -1154,7 +1156,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       }
     }
   };
-  const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
+  const free = (state: "failed" | "cancelled", error: string, unsent?: true) => end(state, { error, chargeUsd: 0, ...(unsent ? { unsent } : {}) });
   try {
     let made: { pod: string; ip: string } | { error: string; reason: string };
     const box = job.containerId ? await readContainer(job.containerId) : null;
@@ -1212,9 +1214,11 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // send time is taken back, so the container's last call's idle (still named on the container, its charge not
     // settled) runs on past it, from where it began.
     if (abort.signal.aborted) {
+      // At once (a sweep before the outcome is written never takes it for a send), and again in the retried terminal
+      // write itself, so a failure here never leaves it standing.
       if (job.containerId) await unmarkSent(job.id).catch((err) => opsError("code_job.unmark_failed", err, { tenant: job.tenant }));
       const c = await cancelled(job.id).catch(() => false);
-      return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
+      return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran", true));
     }
     sent = true;
     let got: CallLines;

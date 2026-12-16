@@ -459,4 +459,19 @@ if (!url) {
       process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
     }
   });
+
+  test("on Postgres: a lost worker's container whose pod died ends at the pod's stop; its call's idle only to there", async () => {
+    const t = tenant();
+    const f = deps();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const id = `cj_${t}_lp`;
+    await queue(t, id, c.id);
+    await run(f, t);
+    await orm().execute(sql`UPDATE code_jobs SET finished_at = now() - interval '200 seconds' WHERE id = ${id}`);
+    await orm().execute(sql`UPDATE code_containers SET busy_job = ${id}, tail_job = NULL, pod_name = ${`${t}-lp`}, pod_at = now() - interval '400 seconds' WHERE id = ${c.id}`);
+    const fin = new Date(((await orm().execute(sql`SELECT finished_at FROM code_jobs WHERE id = ${id}`)).rows[0] as { finished_at: Date | string }).finished_at).getTime();
+    await boxes.sweepCodeContainers(f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t}-lp`, { phase: "Failed", stoppedAt: fin + 40_000 }]]));
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    assert.ok([39, 40, 41].includes(Number(await idleOf(id))), String(await idleOf(id)));
+  });
 }

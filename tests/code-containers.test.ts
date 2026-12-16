@@ -834,3 +834,27 @@ test("a lost worker's cancelled call (its output, and whether it was cut, not ke
   await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
   assert.ok(!(await cj.getCodeJob("cj_cx"))?.result?.idle_seconds);
 });
+
+test("a lost worker's container whose pod died ends when the pod stopped: its call's idle only to that stop", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_lp", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const fin = Date.now() - 200_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_lp", tailJob: null, podName: "pod-lp", podAt: Date.now() - 400_000 });
+  cj.patchJobForTests("cj_lp", { finishedAt: fin });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false, Date.now(), async () => new Map([["pod-lp", { phase: "Failed", stoppedAt: fin + 40_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_lp"))?.result?.idle_seconds, 40);
+});
+
+test("a release retried after another call took the container never closes that call's idle", async () => {
+  const { c } = await tailThenNext("cj_t6", "cj_n6");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n6", lastEndAt: Date.now() - 50_000 });
+  cj.patchJobForTests("cj_n6", { sentAt: Date.now() - 1_000 });
+  await boxes.containerCallEnded(c.id, "cj_stale");
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.tailJob, "cj_t6");
+  assert.equal(row?.busyJob, "cj_n6");
+});

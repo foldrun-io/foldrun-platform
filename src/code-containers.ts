@@ -275,7 +275,9 @@ export async function idleSecondsBefore(id: string, now = Date.now()): Promise<n
 export async function containerCallEnded(id: string, job: string): Promise<void> {
   // The last call's idle, to this call's send, is charged first: it is never overwritten uncharged. Not closed (a
   // failed write): the container stays busy, so its idle stays named, and the sweep closes it and frees it.
-  await closeTailBeforeNext(id, false);
+  // Only while this call still holds it: a retried release that lands after another worker took the container never
+  // closes that worker's idle at a send it may still take back.
+  await closeTailBeforeNext(id, false, job);
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (c && c.busyJob === job && !c.tailJob) Object.assign(c, { busyJob: null, lastEndAt: Date.now(), tailJob: job });
@@ -347,6 +349,9 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   const pods: (string | null)[] = [];
   // Pods that died between calls first (each sweep, the tick's and housekeeping's): their containers end when the
   // pod stopped, so idle is charged only while a pod lived. One cluster listing, only when a container holds a pod.
+  // First: the last call's idle in each container whose next call is over is closed (to its send), so a lost one is
+  // judged below with nothing open behind it.
+  await closeSentTails().catch((err) => opsError("code_container.tail_failed", err));
   // The cluster not answering: the sweep goes on (at most the idle allowance is charged, as without the check). The
   // check failing on what the cluster said: the sweep stops for this pass, so a pod known dead is never ended late.
   let reconciled = 0;
@@ -363,9 +368,6 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       if (stop) return reconciled;
     }
   }
-  // First: the last call's idle in each container whose next call has gone out (a few seconds ago, past the moment a
-  // send can still be taken back) is charged and settled now, not when that next call ends.
-  await closeSentTails().catch((err) => opsError("code_container.tail_failed", err));
   if (!databaseEnabled()) {
     for (const c of [...mem.values()]) {
       // Ended containers are kept a day (a late request naming one is told it ended), then gone.
@@ -435,11 +437,20 @@ export async function reconcileContainerPods(pods: Map<string, { phase: string; 
     return null;
   };
   const gone: string[] = [];
+  // Free containers, and those whose call's worker was lost (its call over a while ago, no idle still open behind it):
+  // a lost one's call becomes its last (its idle from its end, as the sweep's lost path does), bounded by the stop.
+  const lostMem = async (c: CodeContainer) => {
+    if (!c.busyJob || c.tailJob) return null;
+    const j = await getCodeJob(c.busyJob).catch(() => null);
+    return j && isFinal(j.state) && j.finishedAt && j.finishedAt < Date.now() - LOST_GRACE_S * 1000 ? j : null;
+  };
   const rows = !databaseEnabled()
-    ? [...mem.values()].filter((c) => c.state === "live" && !c.busyJob && c.podName && c.podAt && c.podAt < asOf - 60_000).map((c) => ({ id: c.id, pod: c.podName! }))
+    ? [...mem.values()].filter((c) => c.state === "live" && c.podName && c.podAt && c.podAt < asOf - 60_000).map((c) => ({ id: c.id, pod: c.podName! }))
     : ((await ormRequired().execute(sql`
-        SELECT id, pod_name AS pod FROM code_containers
-        WHERE state = 'live' AND busy_job IS NULL AND pod_name IS NOT NULL AND pod_at < ${new Date(asOf - 60_000)}`)).rows as { id: string; pod: string }[]);
+        SELECT c.id, c.pod_name AS pod FROM code_containers c
+        WHERE c.state = 'live' AND c.pod_name IS NOT NULL AND c.pod_at < ${new Date(asOf - 60_000)}
+          AND (c.busy_job IS NULL OR (c.tail_job IS NULL AND EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
+            AND j.state NOT IN ('holding', 'queued', 'running', 'sent') AND j.finished_at < now() - make_interval(secs => ${LOST_GRACE_S}))))`)).rows as { id: string; pod: string }[]);
   let failed: unknown = null;
   for (const { id, pod } of rows) {
     if (failed) break;
@@ -447,22 +458,40 @@ export async function reconcileContainerPods(pods: Map<string, { phase: string; 
     if (!d) continue;
     // The end: when it stopped, never before the last call's end nor after now; unknown → the last call's end.
     if (!databaseEnabled()) {
+      const c0 = mem.get(id);
+      const lost = c0?.busyJob ? await lostMem(c0) : null;
       const c = mem.get(id);
-      if (!c || c.state !== "live" || c.busyJob || c.podName !== pod) continue;
-      const from = c.lastEndAt ?? c.createdAt;
-      Object.assign(c, { state: "ended", endedAt: Math.min(Date.now(), Math.max(from, d.at ?? from)), podName: null, podIp: null, tokenSealed: null, podAt: null });
+      if (!c || c.state !== "live" || c.podName !== pod || (c.busyJob && (!lost || c.busyJob !== lost.id))) continue;
+      const idleAfter = !!lost && lost.state === "done" && lost.settledAt === null && !!lost.result && !lost.cancelRequested && !(lost.result as { cut?: boolean }).cut;
+      const from = lost?.finishedAt ?? c.lastEndAt ?? c.createdAt;
+      Object.assign(c, { state: "ended", busyJob: null, endedAt: Math.min(Date.now(), Math.max(from, d.at ?? from)), podName: null, podIp: null, tokenSealed: null, podAt: null },
+        lost ? { lastEndAt: lost.finishedAt, tailJob: idleAfter ? lost.id : c.tailJob } : {});
       gone.push(pod);
       continue;
     }
     const at = d.at === null ? null : new Date(d.at);
     const r = await ormRequired().execute(sql`
-      UPDATE code_containers SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
-        ended_at = least(now(), greatest(coalesce(last_end_at, created_at), coalesce(${at}::timestamptz, coalesce(last_end_at, created_at))))
-      WHERE id = ${id} AND state = 'live' AND busy_job IS NULL AND pod_name = ${pod}`).catch((err) => ((failed = err), { rowCount: 0 }));
+      WITH b AS (
+        SELECT j.id, j.finished_at, (j.state = 'done' AND j.settled_at IS NULL AND j.result IS NOT NULL AND NOT j.cancel_requested
+          AND NOT coalesce((j.result->>'cut')::boolean, false)) AS idle_after
+        FROM code_containers c JOIN code_jobs j ON j.id = c.busy_job WHERE c.id = ${id}),
+      base AS (SELECT coalesce((SELECT finished_at FROM b), c.last_end_at, c.created_at) AS t FROM code_containers c WHERE c.id = ${id})
+      UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
+        tail_job = CASE WHEN coalesce((SELECT idle_after FROM b), false) THEN (SELECT id FROM b) ELSE c.tail_job END,
+        last_end_at = coalesce((SELECT finished_at FROM b), c.last_end_at),
+        ended_at = least(now(), greatest((SELECT t FROM base), coalesce(${at}::timestamptz, (SELECT t FROM base))))
+      WHERE c.id = ${id} AND c.state = 'live' AND c.pod_name = ${pod}
+        AND (c.busy_job IS NULL OR (c.tail_job IS NULL AND EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
+          AND j.state NOT IN ('holding', 'queued', 'running', 'sent') AND j.finished_at < now() - make_interval(secs => ${LOST_GRACE_S}))))`).catch((err) => ((failed = err), { rowCount: 0 }));
     if ((r.rowCount ?? 0) === 1) gone.push(pod);
   }
   // Those ended before a failure are finished all the same (their pods and charges): ended, they are not found again.
-  for (const p of gone) if (pods.has(p)) await deletePod(p).catch((err) => opsError("code_container.pod_delete_failed", err));
+  // Eight at a time (as the sweep): a slow cluster never holds the rest of the sweep for minutes. Not deleted: the pod
+  // sweep deletes it (its container no longer live).
+  const todo = gone.filter((p) => pods.has(p));
+  await Promise.all(Array.from({ length: Math.min(8, todo.length) }, async () => {
+    for (let p = todo.shift(); p; p = todo.shift()) await deletePod(p).catch((err) => opsError("code_container.pod_delete_failed", err));
+  }));
   if (gone.length) await closeEndedTails().catch((err) => opsError("code_container.tail_failed", err));
   if (failed) throw Object.assign(failed instanceof Error ? failed : new Error(String(failed)), { ended: gone.length });
   return gone.length;
@@ -534,10 +563,10 @@ async function closeTail(id: string): Promise<string | null> {
  *  there, charged to that call, which is then no longer named (and is settled). The idle is measured on the database's
  *  clock from that call's end to this one's send, so a call taken back before it went never moves it. Locks the tail's
  *  job row first, then the container's (a team's deletion's order). The tail's id, or null when none was due. */
-export async function closeTailBeforeNext(id: string, onlyOver: boolean): Promise<string | null> {
+export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
-    if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt) return null;
+    if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt || (busy !== null && c.busyJob !== busy)) return null;
     const next = await getCodeJob(c.busyJob);
     if (!next?.sentAt || (onlyOver && !isFinal(next.state))) return null;
     const tail = c.tailJob;
@@ -553,7 +582,7 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean): Promis
     const r = await t.execute(sql`
       SELECT c.tail_job, extract(epoch FROM (b.sent_at - c.last_end_at))::float8 AS idle_s FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))
-      WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job FOR UPDATE OF c`);
+      WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job AND (${busy}::text IS NULL OR c.busy_job = ${busy}) FOR UPDATE OF c`);
     const row = (r.rows as { tail_job: string | null; idle_s: number | null }[])[0];
     if (!row || row.tail_job !== tail) return null;
     await chargeTail(tail, Number(row.idle_s ?? 0), t);
