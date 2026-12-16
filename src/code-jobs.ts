@@ -330,11 +330,22 @@ type Row = {
   not_before: Date | string; start_deadline: Date | string; deadline: Date | string; created_at: Date | string; finished_at?: Date | string | null; settled_at: Date | string | null; sent_at?: Date | string | null;
 };
 const ms = (d: Date | string) => new Date(d).getTime();
+/** A container call's not_before is kept 36,525 days (about 100 years) ahead in the table (read back without it): a worker from before
+ *  containers (a rolling deploy) claims only rows due by not_before, so it never takes one and runs it in a throwaway
+ *  pod. Every write and read of not_before here goes through it. */
+const HIDE_DAYS = 36_525;
+const HIDE = sql.raw(`(CASE WHEN container_id IS NULL THEN interval '0' ELSE interval '${HIDE_DAYS} days' END)`);
+const HIDE_MS = HIDE_DAYS * 86_400_000;
 const fromRow = (r: Row): CodeJob => ({
   id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates, containerId: r.container_id ?? null,
   holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
-  chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, sentAt: r.sent_at ? ms(r.sent_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
+  chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before) - (r.container_id ? HIDE_MS : 0), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, sentAt: r.sent_at ? ms(r.sent_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
+
+/** In-process only, synchronous: when a job went out (null: not sent, or taken back). */
+export function memSentAt(id: string): number | null {
+  return mem.get(id)?.sentAt ?? null;
+}
 
 export async function getCodeJob(id: string): Promise<CodeJob | null> {
   if (!databaseEnabled()) {
@@ -443,7 +454,7 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
       INSERT INTO code_jobs (id, tenant, key_id, customer, invocation, fingerprint, input, options, size, rates, container_id, hold_id, state, not_before, start_deadline, deadline, created_at)
       VALUES (${job.id}, ${job.tenant}, ${job.keyId}, ${job.customer}, ${job.invocation}, ${job.fingerprint}, ${JSON.stringify(job.input)}::jsonb, ${JSON.stringify(job.options)}::jsonb,
         ${JSON.stringify(job.size)}::jsonb, ${job.rates ? JSON.stringify(job.rates) : null}::jsonb, ${job.containerId}, ${job.holdId}, ${job.state},
-        now(), now() + make_interval(secs => ${startMs / 1000}), now() + make_interval(secs => ${lifeMs / 1000}), now())
+        now() + (CASE WHEN ${job.containerId}::text IS NULL THEN interval '0' ELSE interval '36525 days' END), now() + make_interval(secs => ${startMs / 1000}), now() + make_interval(secs => ${lifeMs / 1000}), now())
       ON CONFLICT DO NOTHING RETURNING *`);
     if ((ins.rowCount ?? 0) !== 1) throw dup();
     Object.assign(job, fromRow((ins.rows as Row[])[0]!));
@@ -473,7 +484,7 @@ export async function activateCodeJob(id: string, holdId: string | null, split: 
   }
   const r = await ormRequired().execute(sql`
     WITH up AS (
-      UPDATE code_jobs SET hold_id = ${holdId}, hold2_id = ${split?.hold2Id ?? null}, hold_usd = ${split ? String(split.holdUsd) : null}::numeric, state = 'queued', not_before = now(),
+      UPDATE code_jobs SET hold_id = ${holdId}, hold2_id = ${split?.hold2Id ?? null}, hold_usd = ${split ? String(split.holdUsd) : null}::numeric, state = 'queued', not_before = now() + ${HIDE},
         start_deadline = now() + make_interval(secs => ${CODE_LIMITS.startMs / 1000}),
         deadline = now() + make_interval(secs => ${CODE_LIMITS.startMs / 1000} + (options->>'timeout_s')::int + 30)
       WHERE id = ${id} AND state = 'holding' AND NOT cancel_requested AND created_at > now() - interval '2 minutes' RETURNING *)
@@ -749,7 +760,7 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
   // The oldest due job, taken for this transaction (other copies skip it).
   return ormRequired().transaction(async (t) => {
     const r = await t.execute(sql`
-      SELECT *, start_deadline <= now() AS late FROM code_jobs WHERE state = 'queued' AND NOT cancel_requested AND not_before <= now()
+      SELECT *, start_deadline <= now() AS late FROM code_jobs WHERE state = 'queued' AND NOT cancel_requested AND not_before - ${HIDE} <= now()
         AND (${onlyTenant}::text IS NULL OR tenant = ${onlyTenant})
       ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`);
     const row = (r.rows as (Row & { late: boolean })[])[0];
@@ -768,10 +779,18 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
     // room wait or a failure below rolls the take back with it.
     let hasPod = false;
     if (job.containerId) {
+      // Taking a container changes whether it counts toward the team's "code_run at once" (busy counts; free past its
+      // idle does not): under the admission's lock, so a new container is never admitted into the place it takes.
+      // Tried, not waited for (an admission holding it may wait on this row): taken a moment later instead.
+      const lock = await t.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext('code-jobs')) AS ok`);
+      if (!(lock.rows as { ok: boolean }[])[0]?.ok) {
+        await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '200 milliseconds' + ${HIDE} WHERE id = ${job.id}`);
+        return { ...job, state: "queued" as const, worker: null };
+      }
       const took = await takeContainerForJob({ id: job.id, tenant: job.tenant, containerId: job.containerId }, t);
       if ("gone" in took) return fail(`invalid_tool_input: ${took.gone}`);
       if ("wait" in took) {
-        await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '1 second' WHERE id = ${job.id}`);
+        await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '1 second' + ${HIDE} WHERE id = ${job.id}`);
         return { ...job, state: "queued" as const, worker: null };
       }
       hasPod = took.hasPod;
@@ -784,7 +803,7 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
     const room = hasPod ? ({ ok: true } as const) : await deps.room(job, t);
     if ("never" in room) return fail(`too_large: ${room.never}`);
     if ("wait" in room) {
-      await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '2 seconds' WHERE id = ${job.id}`);
+      await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '2 seconds' + ${HIDE} WHERE id = ${job.id}`);
       if (job.containerId) await t.execute(sql`UPDATE code_containers SET busy_job = NULL WHERE id = ${job.containerId} AND busy_job = ${job.id}`);
       return { ...job, state: "queued" as const, worker: null };
     }

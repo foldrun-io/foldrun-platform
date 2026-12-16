@@ -822,3 +822,15 @@ test("a lost worker's cut call (its pod deleted when its stream broke) is charge
   assert.equal((await boxes.readContainer(c.id))?.state, "ended");
   assert.ok(!(await cj.getCodeJob("cj_cut"))?.result?.idle_seconds);
 });
+
+test("a lost worker's cancelled call (its output, and whether it was cut, not kept) is charged no idle after it", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_cx", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_cx", tailJob: null, lastEndAt: null });
+  cj.patchJobForTests("cj_cx", { finishedAt: Date.now() - 60_000, cancelRequested: true });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
+  assert.ok(!(await cj.getCodeJob("cj_cx"))?.result?.idle_seconds);
+});

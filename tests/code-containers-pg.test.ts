@@ -220,7 +220,7 @@ if (!url) {
     const t = tenant();
     const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     await queue(t, `cj_${t}_lw`, c.id);
-    await orm().execute(sql`UPDATE code_jobs SET state = 'done', charged_secs = 1, charge_usd = ${cj.codeCost(1, SMALL, RATES)}, finished_at = now() - make_interval(secs => ${boxes.LOST_GRACE_S + 30}) WHERE id = ${`cj_${t}_lw`}`);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', charged_secs = 1, charge_usd = ${cj.codeCost(1, SMALL, RATES)}, result = ${JSON.stringify({ exit_code: 0, stdout: "", stderr: "", seconds: 1, cost_usd: cj.codeCost(1, SMALL, RATES) })}::jsonb, finished_at = now() - make_interval(secs => ${boxes.LOST_GRACE_S + 30}) WHERE id = ${`cj_${t}_lw`}`);
     await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-lw', busy_job = ${`cj_${t}_lw`} WHERE id = ${c.id}`);
     await boxes.sweepCodeContainers(async () => {}, () => false);
     const j = (await orm().execute(sql`SELECT charged_secs FROM code_jobs WHERE id = ${`cj_${t}_lw`}`)).rows as { charged_secs: number }[];
@@ -387,5 +387,34 @@ if (!url) {
     await boxes.closeEndedTails();
     assert.ok([19, 20, 21].includes(Number(await idleOf(e.tailId))), String(await idleOf(e.tailId)));
     void c;
+  });
+
+  test("on Postgres: a worker from before containers (its claim: queued and due by not_before) never sees a container call; this one does", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const id = `cj_${t}_old`;
+    await queue(t, id, c.id);
+    const old = await orm().execute(sql`SELECT id FROM code_jobs WHERE state = 'queued' AND NOT cancel_requested AND not_before <= now() AND tenant = ${t}`);
+    assert.equal(old.rows.length, 0, "hidden from the old claim");
+    const j = await cj.getCodeJob(id);
+    assert.ok(Math.abs((j?.notBefore ?? 0) - Date.now()) < 60_000, "read back without the offset");
+    await run(deps(), t);
+    assert.equal((await cj.getCodeJob(id))?.state, "done");
+  });
+
+  test("on Postgres: a claim into a container steps back while an admission holds the queue's lock (never two in the last place)", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const id = `cj_${t}_lk`;
+    await queue(t, id, c.id);
+    await orm().transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
+      const j = await cj.claimForTests(deps().d, t);
+      assert.equal(j?.state, "queued");
+      assert.equal((await boxes.readContainer(c.id))?.busyJob, null, "not taken");
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    await run(deps(), t);
+    assert.equal((await cj.getCodeJob(id))?.state, "done");
   });
 }
