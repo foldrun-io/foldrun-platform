@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
 import path from "node:path";
 // The gallery's docs, video and skills entries are generated: their sources
 // are files under gallery/ (tools/<name>/tool.md + run.mjs, skills/<name>/…),
@@ -26,6 +27,12 @@ const tool = (name, title, description, snippet) => `  {
     content: ${J(rd(`tools/${name}/tool.md`))},
     wrapper: { file: ${J(`${name}/run.mjs`)}, content: ${J(rd(`tools/${name}/run.mjs`))} },
   },`;
+const skillFile = (file) => {
+  const rel = `skills/${file}`;
+  const asset = isSkillAsset(rel);
+  const content = fs.readFileSync(path.join(root, rel)).toString(asset ? "base64" : "utf8");
+  return `      { file: ${J(file)}, content: ${J(content)}${asset ? ', encoding: "base64"' : ""} },`;
+};
 const skill = (name, title, description, snippet) => {
   const dir = path.join(root, "skills", name);
   const extra = [];
@@ -41,7 +48,7 @@ const skill = (name, title, description, snippet) => {
     snippet: ${J(snippet)},
     content: ${J(rd(`skills/${name}/SKILL.md`))},${extra.length ? `
     extra: [
-${extra.map((f) => `      { file: ${J(f)}, content: ${J(rd(`skills/${f}`))} },`).join("\n")}
+${extra.map(skillFile).join("\n")}
     ],` : ""}
   },`;
 };

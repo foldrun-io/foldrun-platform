@@ -185,3 +185,46 @@ test("a link inside the workspace that leads out of it is refused, by both progr
   assert.match(r.stderr, /outside the workspace/);
   assert.equal(fs.existsSync(path.join(outside, "victim.md")), false);
 });
+
+test("a generated skill asset reaches the API, shelf, workspace and library byte for byte", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gallery-assets-"));
+  const prev = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = tmp;
+  const skill = GALLERY.find((t) => t.name === "modern-website")!;
+  const old = skill.extra;
+  try {
+    const root = path.join(tmp, "gallery");
+    fs.cpSync(path.join(repo, "gallery"), root, { recursive: true });
+    const file = "modern-website/assets/logo.png";
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    fs.mkdirSync(path.dirname(path.join(root, "skills", file)), { recursive: true });
+    fs.writeFileSync(path.join(root, "skills", file), bytes);
+    const copy = path.join(tmp, "gallery.ts");
+    fs.copyFileSync(path.join(repo, "src/gallery.ts"), copy);
+    const r = spawnSync(process.execPath, [path.join(repo, "scripts/gallery-inject.mjs"), copy, root], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    const asset = { file, content: bytes.toString("base64"), encoding: "base64" as const };
+    assert.ok(fs.readFileSync(copy, "utf8").includes(`{ file: "${file}", content: "${asset.content}", encoding: "base64" }`));
+    skill.extra = [...(old ?? []), asset];
+    assert.deepEqual(galleryFiles(skill).at(-1), { kind: "skills", ...asset });
+    assert.deepEqual(galleryTemplate("skills", skill.name, "new")!.at(-1), { ...asset, file: "new/assets/logo.png" });
+    const { installGalleryTool, galleryCopyUntouched, syncGalleryCopies } = await import("../src/gallery.ts");
+    const { saveWorkspace } = await import("../../foldrun-core/src/store.ts");
+    saveWorkspace("acme", "desk", [{ path: "AGENTS.md", content: "Desk\n" }]);
+    materialiseGallery(path.join(tmp, "shelf"));
+    installGalleryTool("acme", skill.name);
+    installGalleryTool("acme", skill.name, "desk");
+    for (const dir of ["shelf", "acme/library", "acme/workspaces/desk"]) {
+      assert.deepEqual(fs.readFileSync(path.join(tmp, dir, "skills", file)), bytes);
+    }
+    assert.ok(galleryCopyUntouched("acme", skill));
+    assert.deepEqual(syncGalleryCopies("acme").upgraded, []);
+    fs.writeFileSync(path.join(tmp, "acme/library/skills", file), Buffer.from([255]));
+    assert.deepEqual(syncGalleryCopies("acme").kept, [skill.name]);
+  } finally {
+    skill.extra = old;
+    if (prev === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = prev;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
