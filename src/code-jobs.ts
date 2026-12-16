@@ -1032,8 +1032,9 @@ export interface CallLines {
   lines: string[];
   startAt: number | null;
   endAt: number | null;
-  /** An HTTP answer came from the pod (any status): it was alive at the send. Not when the connection failed (a
-   *  `refused` line made here for a refused or unreachable address is no answer from it). */
+  /** An answer came from this call's pod (its token matched): it was alive at the send. Not when the connection failed
+   *  (a `refused` line made here for a refused or unreachable address), nor a 401/403 (another pod at a reused address)
+   *  or a 5xx. */
   answered?: boolean;
 }
 
@@ -1176,6 +1177,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let madePod: string | null = null;
   /** A broken container pod's stop, as the cluster told it before the pod was deleted. */
   let podStoppedAt: number | null = null;
+  /** The last call's idle being closed to this send (the pod answered): awaited, bounded, before the outcome. */
+  let tailClosing: Promise<void> | null = null;
   /** The pod answered the call (a start, or a refusal: alive at the send): no stop is asked then. */
   let started = false;
   /** The last check before the send could not be read: refused as unavailable (not a deadline). */
@@ -1214,6 +1217,12 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
         }
       }
       await deleting;
+    }
+    // The last idle's close (started when the pod answered) lands before the outcome a sweep could act on; bounded,
+    // so a held row never keeps this call's result from being written.
+    if (tailClosing) {
+      let t: NodeJS.Timeout | undefined;
+      await Promise.race([tailClosing, new Promise<void>((r) => { t = setTimeout(r, 10_000); t.unref?.(); })]).finally(() => clearTimeout(t));
     }
     // The outcome is written first: a container is never free again before its call's result and charge are kept.
     // Not kept (lost, or the row already over): it stays busy with a finished job, and the sweep ends it.
@@ -1332,7 +1341,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // idle closes now, to that send, before anything else can delete its pod (a start closed it already).
     if (got.answered || got.startAt !== null) {
       started = true;
-      if (job.containerId) await closeTailBeforeNext(job.containerId, false, job.id).catch((err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
+      // Beside the pod's deletion, never before it (end() waits for it, bounded, before writing the outcome).
+      if (job.containerId) tailClosing = closeTailBeforeNext(job.containerId, false, job.id).then(() => undefined, (err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
     }
     const read = readCodeStream(got, job);
     if ("result" in read) {
@@ -1544,7 +1554,10 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
     const req = http.request({ host: target.host, port: target.port, method: "POST", path: "/call", headers: { "content-type": "application/json", "content-length": data.length, "x-foldrun-code-token": token }, signal }, (res) => {
       if (res.statusCode !== 200) {
         res.resume();
-        return refused(true);
+        // Proof of this container's pod only past its token check (400, 409, 413): a 401/403 is another pod at a reused
+        // address, a 5xx not the pod's program.
+        const s = res.statusCode ?? 0;
+        return refused(s !== 401 && s !== 403 && s < 500);
       }
       answered = true;
       res.setEncoding("utf8");
