@@ -18,5 +18,6 @@ CREATE TABLE "code_containers" (
 );
 --> statement-breakpoint
 ALTER TABLE "code_jobs" ADD COLUMN "container_id" text;--> statement-breakpoint
+ALTER TABLE "code_jobs" ADD COLUMN "idle_end_at" timestamp with time zone;--> statement-breakpoint
 CREATE INDEX "code_containers_tenant_idx" ON "code_containers" USING btree ("tenant","state");--> statement-breakpoint
 CREATE INDEX "code_containers_state_idx" ON "code_containers" USING btree ("state","last_end_at");

@@ -574,4 +574,15 @@ if (!url) {
       await holder.end();
     }
   });
+
+  test("on Postgres: the boundary a lost call kept with its outcome (its send, the pod having answered) beats a missing pod's guess", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "ie");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = 'pod-ie', pod_at = now() - interval '600 seconds' WHERE id = ${c.id}`);
+    // Refused by its pod (no result, nothing charged), its worker lost before the container's end was written.
+    await orm().execute(sql`UPDATE code_jobs SET state = 'failed', result = NULL, charged_secs = 0, sent_at = now() - interval '250 seconds',
+      idle_end_at = now() - interval '250 seconds', finished_at = now() - interval '249 seconds' WHERE id = ${next}`);
+    await boxes.closeSentTails({}, Date.now());
+    assert.ok([49, 50, 51].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+  });
 }

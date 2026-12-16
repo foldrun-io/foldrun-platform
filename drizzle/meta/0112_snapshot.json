@@ -1822,6 +1822,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "idle_end_at": {
+          "name": "idle_end_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {

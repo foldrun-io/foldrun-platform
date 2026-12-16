@@ -887,7 +887,7 @@ async function unmarkSent(id: string): Promise<void> {
  *  failed write never turns a confirmed, charged result into a free unknown.
  *  Still not written: the row stays live and the sweep ends it at its
  *  deadline (Codex review). */
-async function finishSure(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true }): Promise<boolean> {
+async function finishSure(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true; idleEnd?: number | "send" }): Promise<boolean> {
   for (let i = 0, delay = 250; ; i++, delay = Math.min(delay * 2, 8_000)) {
     try {
       return await finish(job, state, out);
@@ -907,7 +907,7 @@ export function failNextFinishForTests(n: number): void {
   failFinishes = n;
 }
 
-async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true }): Promise<boolean> {
+async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number; unsent?: true; idleEnd?: number | "send" }): Promise<boolean> {
   if (failFinishes > 0) {
     failFinishes--;
     throw new Error("test: the terminal write failed");
@@ -926,7 +926,10 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
         charged_secs = ${out.result ? out.result.seconds + (out.result.idle_seconds ?? 0) : 0},
         charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now(),
         -- Marked sent, then taken back before anything went: not a send, in the same write as its outcome.
-        sent_at = CASE WHEN ${!!out.unsent} THEN NULL ELSE sent_at END
+        sent_at = CASE WHEN ${!!out.unsent} THEN NULL ELSE sent_at END,
+        -- Where the previous call's idle ended, as this call learned it (its send, the pod having answered; or the
+        -- pod's stop): kept with the outcome, so a sweep never guesses past it (closeSentTails reads it first).
+        idle_end_at = CASE WHEN ${out.idleEnd === "send"} THEN sent_at ELSE ${typeof out.idleEnd === "number" ? new Date(out.idleEnd) : null}::timestamptz END
       WHERE id = ${job.id} AND state IN ('queued', 'running', 'sent') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   return (r.rowCount ?? 0) === 1;
@@ -1216,6 +1219,12 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
         }
       }
       await deleting;
+    }
+    // A broken call with no result keeps the boundary it learned on its own row too (the container's end above may
+    // not have been written).
+    if (job.containerId && containerEnd === "broken" && state !== "done") {
+      if (started) out = { ...out, idleEnd: "send" };
+      else if (podStoppedAt !== null) out = { ...out, idleEnd: podStoppedAt };
     }
     // The last idle's close (started when the pod answered) lands before the outcome a sweep could act on; bounded,
     // so a held row never keeps this call's result from being written.
@@ -1557,7 +1566,8 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
       // Unmarked: not code-service (another service at a reused address). No frame of it is read: never a start,
       // never a result; the call is refused, free.
       if (!ours) {
-        res.resume();
+        // Not drained: an unknown service's body is never read, however long it streams.
+        res.destroy();
         return refused(false);
       }
       if (res.statusCode !== 200) {

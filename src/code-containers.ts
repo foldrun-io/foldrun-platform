@@ -560,7 +560,8 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     if (!got.rows.length) return null;
     const r = await t.execute(sql`
       SELECT c.tail_job, extract(epoch FROM (least(b.sent_at, greatest(c.last_end_at,
-          coalesce(CASE
+          -- The boundary the next call's worker learned and kept with its outcome comes first.
+          coalesce(b.idle_end_at, CASE
             -- A stop (whole seconds, another clock) never cuts the idle before a call that ran (seconds charged).
             WHEN ${S}::jsonb ? c.pod_name THEN CASE WHEN (${S}::jsonb ->> c.pod_name)::float8 >= 0 AND b.result IS NULL AND coalesce(b.charged_secs, 0) = 0
               THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END

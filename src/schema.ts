@@ -2362,6 +2362,9 @@ export const codeJobs = pgTable(
     settledAt: timestamp("settled_at", { withTimezone: true }),
     /** The container it runs in (code_containers, Anthropic's code_execution): null for a one-call code_run. */
     containerId: text("container_id"),
+    /** Where the previous call's idle ended, as this call learned it (its send, or its pod's stop): read before any
+     *  guess when that idle is closed. */
+    idleEndAt: timestamp("idle_end_at", { withTimezone: true }),
   },
   (t) => [
     index("code_jobs_state_idx").on(t.state, t.notBefore, t.createdAt),
