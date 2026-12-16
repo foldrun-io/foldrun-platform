@@ -129,7 +129,7 @@ async function call(req, res, opts) {
   if (!Number.isInteger(timeoutS) || timeoutS < 1 || timeoutS > (opts.timeoutMaxS ?? TIMEOUT_MAX_S)) return refuse(res, 400, "code service: timeout_s is a whole number of seconds within the limit");
   seen.add(id);
   try {
-    for (const d of [work, path.join(work, "home"), path.join(work, "tmp")]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    scratch(work);
   } catch {
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
@@ -280,11 +280,12 @@ const splitLines = (t) => {
   return l;
 };
 
-/** Every place `needle` starts in `hay`, overlaps counted (core's onceExactly). */
-function starts(hay, needle) {
-  const at = [];
-  for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + 1)) at.push(i);
-  return at;
+/** Where `needle` starts in `hay`: none, its one place, or "many" (overlaps counted, core's onceExactly; the search
+ *  stops at the second, so a repetitive file never costs more than two finds). */
+function onePlace(hay, needle) {
+  const at = hay.indexOf(needle);
+  if (at < 0) return null;
+  return hay.indexOf(needle, at + 1) < 0 ? at : "many";
 }
 
 /** One file op, run. Its result is shaped as Anthropic's
@@ -343,17 +344,19 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   if (from === to) throw bad("old_str and new_str are the same");
   if (to.includes("\0")) throw bad("new_str holds a NUL byte");
   const text = readText(file, VIEW_FILE_MAX);
-  const at = starts(text, from);
-  if (at.length === 0) throw bad("old_str was not found in the file: view it and copy the text exactly");
-  if (at.length > 1) throw bad(`old_str occurs ${at.length} times: add surrounding lines so it matches once`);
-  const after = text.slice(0, at[0]) + to + text.slice(at[0] + from.length);
+  const at = onePlace(text, from);
+  if (at === null) throw bad("old_str was not found in the file: view it and copy the text exactly");
+  if (at === "many") throw bad("old_str occurs more than once: add surrounding lines so it matches once");
+  const after = text.slice(0, at) + to + text.slice(at + from.length);
   // The whole lines the change touches, from the file's own line boundaries: from the start of the match's line to the
   // end of the line it ends in. A match that ends at a line break stays there only when the new text does too (or is
-  // empty); otherwise what follows on that line joins the new text and is part of the change.
-  const ls = text.lastIndexOf("\n", at[0] - 1) + 1;
-  const end = at[0] + from.length;
+  // empty and the match began its line); otherwise what follows on that line joins the new text and is part of the change.
+  // At offset 0 lastIndexOf would clamp its -1 to 0 and find a leading newline: the line start is 0 there.
+  const ls = at === 0 ? 0 : text.lastIndexOf("\n", at - 1) + 1;
+  const end = at + from.length;
+  // An empty new text removes whole lines only when the match began a line; mid-line, the next line joins it.
   let le;
-  if (end > ls && text[end - 1] === "\n" && (to === "" || to.endsWith("\n"))) le = end;
+  if (end > ls && text[end - 1] === "\n" && (to.endsWith("\n") || (to === "" && at === ls))) le = end;
   else {
     const n = text.indexOf("\n", end);
     le = n < 0 ? text.length : n + 1;
@@ -376,14 +379,21 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   return { old_start: line, old_lines: oldLines.length, new_start: line, new_lines: newLines.length, lines };
 }
 
-function fileCall(res, op, body, o) {
+async function fileCall(res, op, body, o) {
+  try {
+    scratch(o.work);
+  } catch {
+    seen.delete(body.id); // nothing ran: the same id may be sent again
+    return refuse(res, 503, "code service: its scratch space is not writable");
+  }
   res.writeHead(200, { "content-type": "application/x-ndjson" });
   const send = (m) => { if (!res.destroyed) res.write(JSON.stringify(m) + "\n"); };
   const t0 = process.hrtime.bigint();
   send({ t: "start", at: Date.now() });
+  // The op runs synchronously: let the start frame go out first, so the worker's clock covers the work.
+  await new Promise((ok) => setImmediate(ok));
   let code = 0;
   try {
-    fs.mkdirSync(o.work, { recursive: true, mode: 0o700 });
     send({ t: "file", r: runFileOp(op, body, { work: o.work, tmp: o.tmp }, o.streamMax) });
   } catch (err) {
     code = 1;
@@ -393,6 +403,12 @@ function fileCall(res, op, body, o) {
   const secs = Number(process.hrtime.bigint() - t0) / 1e9;
   send({ t: "exit", code, signal: null, timed_out: false, secs, out_bytes: 0, err_bytes: 0 });
   res.end();
+}
+
+/** The work directory and the command's HOME and TMPDIR in it, made for every call of either kind: a file op can never
+ *  leave a file where bash needs these folders (Codex review). */
+function scratch(work) {
+  for (const d of [work, path.join(work, "home"), path.join(work, "tmp")]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 }
 
 export function startCodeService(port = PORT, opts = {}) {

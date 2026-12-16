@@ -386,7 +386,7 @@ test("file ops: refusals are the pod's answer, with Anthropic's codes, and never
     await post({ id: "e5", command: "ln -s /etc link; printf 'aaa\\n' > rep.txt; head -c 8 /dev/urandom > bin.dat; printf 'a\\0b' > nul.txt; mkdir -p d", timeout_s: 5 });
     assert.match((await err("e6", { op: "view", path: "link/passwd" }))!.message, /outside the work directory through a link/);
     assert.match((await err("e7", { op: "create", path: "link/x", file_text: "x" }))!.message, /through a link/);
-    assert.match((await err("e8", { op: "str_replace", path: "rep.txt", old_str: "aa", new_str: "b" }))!.message, /occurs 2 times/, "overlaps counted, as core's strict Edit");
+    assert.match((await err("e8", { op: "str_replace", path: "rep.txt", old_str: "aa", new_str: "b" }))!.message, /occurs more than once/, "overlaps counted, as core's strict Edit");
     assert.match((await err("e9", { op: "str_replace", path: "rep.txt", old_str: "zz", new_str: "b" }))!.message, /not found/);
     assert.match((await err("e10", { op: "str_replace", path: "rep.txt", old_str: "a", new_str: "a" }))!.message, /the same/);
     assert.match((await err("e11", { op: "view", path: "nul.txt" }))!.message, /not a text file/);
@@ -423,6 +423,8 @@ test("file ops: str_replace's diff is the whole lines touched, from the file's o
     assert.deepEqual(await ed("d2", "x\naaa\ny\n", "aaa\n", ""), { old_start: 2, old_lines: 1, new_start: 2, new_lines: 0, lines: ["-aaa"] }, "a deleted line is zero new lines");
     assert.deepEqual(await ed("d3", "a\nb\n", "a\n", "x"), { old_start: 1, old_lines: 2, new_start: 1, new_lines: 1, lines: ["-a", "-b", "+xb"] }, "a line break removed joins the next line, and the diff says so");
     assert.deepEqual(await ed("d4", "one\ntwo", "two", "2"), { old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-two", "+2"] }, "no newline at the end of the file");
+    assert.deepEqual(await ed("d5", "abc\ndef\n", "bc\n", ""), { old_start: 1, old_lines: 2, new_start: 1, new_lines: 1, lines: ["-abc", "-def", "+adef"] }, "a mid-line deletion joins the next line");
+    assert.deepEqual(await ed("d6", "\na\n", "\na", "b"), { old_start: 1, old_lines: 2, new_start: 1, new_lines: 1, lines: ["-", "-a", "+b"] }, "a match at offset 0 starts at line 1, even on a leading newline");
   } finally {
     s.close();
   }
@@ -449,6 +451,8 @@ test("file ops: a BOM, a long line and a long file name (Codex review)", async (
     const f = cut.file as { lines: string[]; old_lines: number; new_lines: number } | undefined;
     assert.ok(f && f.old_lines === 1 && f.new_lines === 1, JSON.stringify(cut).slice(0, 200));
     assert.ok(f!.lines.join("\n").length <= 1000 && /\[line cut\]/.test(f!.lines[0]), "the diff is bounded, the counts exact");
+    assert.match((await run("t1", { op: "create", path: "tmp", file_text: "x" })).file_error!.message, /directory/, "bash's TMPDIR is made first, so a file can never take its place");
+    assert.equal((await run("t2", { command: "echo fine", timeout_s: 5 })).stdout, "fine\n");
     const name = "n".repeat(240) + ".txt";
     assert.deepEqual((await run("n1", { op: "create", path: name, file_text: "ok" })).file, { is_file_update: false }, "a long but valid name is writable");
   } finally {
