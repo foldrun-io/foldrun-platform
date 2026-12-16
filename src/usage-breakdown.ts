@@ -40,6 +40,7 @@ export interface TokenRow {
   supply: "foldrun" | "operator" | "own";
   provider: string;
   model: string;
+  speed?: "fast";
   calls: number;
   inputTokens: number;
   cacheReadTokens: number;
@@ -185,7 +186,10 @@ export async function usageBreakdowns(
       codeCredits += (typeof c.margin === "number" ? c.costUsd * c.margin : c.costUsd) / creditUsd;
       continue;
     }
-    const r = row("foldrun", c.provider, c.model);
+    // The Usage page and CLI both display the model column verbatim.
+    // Keep the per-call model ID intact and label only the report's group.
+    const r = row("foldrun", c.provider, c.speed === "fast" ? `${c.model} (fast)` : c.model);
+    if (c.speed === "fast") r.speed = "fast";
     r.calls += 1;
     r.inputTokens += c.tokens.input;
     r.cacheReadTokens += c.tokens.cacheRead;

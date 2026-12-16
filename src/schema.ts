@@ -1349,6 +1349,9 @@ export const modelUsage = pgTable(
     customer: text("customer"),
     provider: text("provider").notNull(),
     model: text("model").notNull(),
+    /** Fast at reservation, cleared if the provider reports standard.
+     *  Null for ordinary requests and historical rows. */
+    speed: text("speed"),
     inputTokens: integer("input_tokens").notNull().default(0),
     outputTokens: integer("output_tokens").notNull().default(0),
     cacheReadTokens: integer("cache_read_tokens").notNull().default(0),

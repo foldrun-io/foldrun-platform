@@ -56,6 +56,7 @@ export interface ModelUsageRow {
   customer?: string | null;
   provider: string;
   model: string;
+  speed?: "fast";
   tokens: UsageTokens;
   costUsd: number;
   status: "open" | "closed" | "estimated";
@@ -93,6 +94,7 @@ export interface OpenCall {
   job?: string | null;
   provider: string;
   model: string;
+  speed?: "fast";
   estimateUsd: number;
   priceVersion: number;
   /** The margin in force now (what a dollar of the price list is charged
@@ -156,6 +158,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     customer: call.customer ?? null,
     provider: call.provider,
     model: call.model,
+    ...(call.speed ? { speed: call.speed } : {}),
     tokens: { ...ZERO },
     costUsd: round6(call.estimateUsd),
     status: "open",
@@ -259,6 +262,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           customer: row.customer ?? null,
           provider: row.provider,
           model: row.model,
+          ...(row.speed ? { speed: row.speed } : {}),
           costUsd: row.costUsd.toFixed(6),
           status: "open",
           priceVersion: row.priceVersion,
@@ -324,7 +328,9 @@ export async function touchCall(id: string, now = new Date()): Promise<void> {
   });
 }
 
-type Outcome = { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number };
+// A fast hold keeps its speed even if abandoned. Only an explicit standard
+// reply changes the rate on close, in the same write as the cost.
+type Outcome = ({ tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }) & { speed?: "standard" };
 const closing = new Set<string>();
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 /** Close a call, and if the write fails keep trying until it lands. A
@@ -379,7 +385,7 @@ export async function closeUntilLanded(
 
 /** Close a call with what it cost. `estimated` when no usage came back:
  *  the estimate it held stands as the charge. */
-export async function closeCall(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now = new Date(), opts: CloseOpts = {}): Promise<void> {
+export async function closeCall(id: string, outcome: Outcome, now = new Date(), opts: CloseOpts = {}): Promise<void> {
   if (databaseEnabled()) {
     await closeCallDb(id, outcome, now, opts);
     return;
@@ -391,6 +397,7 @@ export async function closeCall(id: string, outcome: { tokens: UsageTokens; cost
     const r = rows.find((x) => x.id === id && x.status === "open" && x.settledKey === null);
     if (!r) return;
     r.closedAt = now.toISOString();
+    if (outcome.speed === "standard") delete r.speed;
     if ("estimated" in outcome) {
       r.status = "estimated";
       if (outcome.costUsd !== undefined && outcome.costUsd < r.costUsd) r.costUsd = round6(outcome.costUsd);
@@ -407,7 +414,7 @@ export async function closeCall(id: string, outcome: { tokens: UsageTokens; cost
  *  it cost, in one transaction: the counter of the day the call was held,
  *  and a gateway key's counters at the row's own margin. A row already
  *  closed or settled changes nothing — the hold stands as the charge. */
-async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number }, now: Date, opts: CloseOpts = {}): Promise<void> {
+async function closeCallDb(id: string, outcome: Outcome, now: Date, opts: CloseOpts = {}): Promise<void> {
   // A call funded on the plan pot (FOL-713 B3c, `payer_reason = 'pot'`) is
   // closed onto its hold, whatever the switch says now: read as any row
   // first; a pot row found unprepared rolls that attempt back (nothing
@@ -470,7 +477,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
         // at, as markSettled bills it.
         const asked = outcome.costUsd ?? (opts.atEstimate && r.estimate !== null ? Number(r.estimate) : undefined);
         final = asked !== undefined ? Math.min(round6(asked), Number(r.cost)) : Number(r.cost);
-        await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6) }).where(eq(modelUsage.id, id));
+        await t.update(modelUsage).set({ status: "estimated", closedAt: at, costUsd: final.toFixed(6), ...(outcome.speed === "standard" ? { speed: null } : {}) }).where(eq(modelUsage.id, id));
       } else {
         final = round6(outcome.costUsd);
         await t
@@ -478,6 +485,7 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
           .set({
             status: "closed",
             closedAt: at,
+            ...(outcome.speed === "standard" ? { speed: null } : {}),
             inputTokens: outcome.tokens.input,
             outputTokens: outcome.tokens.output,
             cacheReadTokens: outcome.tokens.cacheRead,
@@ -862,6 +870,7 @@ export interface CallCost {
   id: string;
   provider: string;
   model: string;
+  speed?: "fast";
   status: "open" | "closed" | "estimated";
   tokens: UsageTokens;
   listUsd: number;
@@ -882,6 +891,7 @@ export async function callCosts(tenant: string, ids: readonly string[], margin =
     id: x.id,
     provider: x.provider,
     model: x.model,
+    ...(x.speed ? { speed: x.speed } : {}),
     status: x.status,
     tokens: x.tokens,
     listUsd: round6(x.costUsd),
@@ -1232,6 +1242,7 @@ function fromDb(r: typeof modelUsage.$inferSelect): ModelUsageRow {
     job: r.job,
     provider: r.provider,
     model: r.model,
+    ...(r.speed === "fast" ? { speed: r.speed } : {}),
     tokens: { input: r.inputTokens, output: r.outputTokens, cacheRead: r.cacheReadTokens, cacheWrite: r.cacheWriteTokens },
     costUsd: Number(r.costUsd),
     status: r.status as ModelUsageRow["status"],

@@ -680,8 +680,11 @@ const OPENAI_PARTS = new Set(["text", "image_url"]);
  * Metered Anthropic Messages calls can now buy fast speed at its listed price. */
 export function premiumAsk(body: Buffer | null): string | null {
   const j = jsonObject(body);
-  if (!j) return null;
-  if (j.speed !== undefined && j.speed !== "standard") return "speed (fast mode is priced above the standard rate)";
+  return j ? premiumFields(j) : null;
+}
+
+export function premiumFields(j: Record<string, unknown>, pricedFast = false): string | null {
+  if (j.speed !== undefined && j.speed !== "standard" && !(pricedFast && j.speed === "fast")) return "speed (fast mode is priced above the standard rate)";
   if (j.service_tier !== undefined && j.service_tier !== "standard_only") return "a service tier other than standard_only";
   if (j.inference_geo !== undefined && j.inference_geo !== "global") return "an inference region other than global (priced above the standard rate)";
   return null;
@@ -718,6 +721,7 @@ export function paidExtra(p: SupplyProvider, json: Record<string, unknown>): Bod
   const allowed = p.format === "anthropic" ? ANTHROPIC_FIELDS : p.format === "responses" ? RESPONSES_FIELDS : OPENAI_FIELDS;
   for (const k of Object.keys(json)) {
     if (k === "speed" && p.name === "anthropic" && (json.speed === "fast" || json.speed === "standard")) continue;
+    if (k === "inference_geo" && p.name === "anthropic" && json.inference_geo === "global") continue;
     if (!allowed.has(k)) return { what: `the request field ${k}`, code: "unpriced_field", detail: nameOf(k) };
   }
   // Only the standard tier is the price list's.
@@ -1783,6 +1787,7 @@ async function admit(
       {
         tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
+        ...(fast ? { speed: "fast" } : {}),
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
@@ -1848,6 +1853,7 @@ async function admit(
         // Counted on the key's wallet budget (a positive one) only when this
         // admission counts it: the close moves that counter, and only then.
         payerReason: jobLimits?.walletUsd !== undefined && jobLimits.walletUsd > 0 ? POT_KEY_REASON : POT_REASON,
+        ...(fast ? { speed: "fast" } : {}),
         ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
@@ -1924,7 +1930,7 @@ async function admit(
   };
   let streamed = false;
   const call: MeteredCall = {
-    ...(paidFromCredits ? { paidFromCredits: true } : {}),
+    ...(paidFromCredits || (fast && !exempt) ? { paidFromCredits: true } : {}),
     id: held.id,
     provider,
     model: read.model,
@@ -1980,7 +1986,7 @@ async function admit(
       }
       // A failed write is retried until it lands (closeUntilLanded): the row
       // left open would be charged at its estimate, a refused call included.
-      await closeUntilLanded(held.id, decided);
+      await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
       saved = true;
       return result;
     },
