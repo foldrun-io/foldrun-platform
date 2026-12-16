@@ -60,7 +60,7 @@ export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: n
     const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
     return { waiting: Number(n), uncollected };
   };
-  return on ? run(on) : ormRequired().transaction((tx) => run(tx as unknown as Db));
+  return (on ?? ormRequired()).transaction((tx) => run(tx as unknown as Db));
 }
 
 /** A request gone at once (an app's OAuth sign-in denied: nothing will poll it, so it would hold a place). */
