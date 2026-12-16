@@ -99,8 +99,14 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
 export async function getCodeContainer(tenant: string, id: string): Promise<{ id: string; state: ContainerState; expiresAt: number; size: CodeSize } | null> {
   const c = await readContainer(id);
   if (!c || c.tenant !== tenant) return null;
-  // Past its expiry it is ended whatever the sweep has done yet.
-  return { id: c.id, state: c.state === "live" && c.expiresAt > Date.now() ? "live" : "ended", expiresAt: c.expiresAt, size: c.size };
+  // Ended as a claim would find it, whatever the sweep has done yet: past its expiry; free and idle past five minutes
+  // with a pod; free with a pod near its life. A call running in it is never idle.
+  const now = Date.now();
+  const free = !c.busyJob;
+  const idle = free && !!c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
+  const old = free && !!c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
+  const live = c.state === "live" && c.expiresAt > now && !idle && !old;
+  return { id: c.id, state: live ? "live" : "ended", expiresAt: c.expiresAt, size: c.size };
 }
 
 /** The whole row, for the worker. */
@@ -285,10 +291,10 @@ export const keepContainerPod = (boxes: Map<string, { pod: string | null; busy: 
 };
 
 /** A team's live containers that hold a pod's room: with a pod, or busy (making one). */
-export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id: string; size: CodeSize }[]> {
-  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size }));
-  const r = await (q ?? ormRequired()).execute(sql`SELECT id, size FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
-  return r.rows as { id: string; size: CodeSize }[];
+export async function containersHoldingRoom(tenant: string, q?: Q): Promise<{ id: string; size: CodeSize; pod: string | null }[]> {
+  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && (c.podName || c.busyJob)).map((c) => ({ id: c.id, size: c.size, pod: c.podName }));
+  const r = await (q ?? ormRequired()).execute(sql`SELECT id, size, pod_name AS pod FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND (pod_name IS NOT NULL OR busy_job IS NOT NULL)`);
+  return r.rows as { id: string; size: CodeSize; pod: string | null }[];
 }
 
 /** The ids of live containers. */

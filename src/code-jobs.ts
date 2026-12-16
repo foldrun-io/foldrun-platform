@@ -570,7 +570,7 @@ export async function waitCodeJob(id: string, waitMs: number, signal?: AbortSign
  *  job the worker admitted (running, sent) whose pod is not in `pods`. A
  *  flow's step adds it to what it sees (run-k8s.ts admitPod `reserved`), so
  *  the two never both take the account's last room (step 0). */
-export async function codeReservations(tenant: string, pods: PodLike[] | null, q?: { execute: ReturnType<typeof ormRequired>["execute"] }): Promise<{ gib: number; cpu: number; disk: number; count: number }> {
+export async function codeReservations(tenant: string, pods: PodLike[] | null, q?: { execute: ReturnType<typeof ormRequired>["execute"] }, exceptContainer?: string | null): Promise<{ gib: number; cpu: number; disk: number; count: number }> {
   const seen = new Set((pods ?? []).map((p) => p.metadata?.labels?.["foldrun.io/code-job"]).filter((x): x is string => !!x));
   const jobs = !databaseEnabled()
     ? [...mem.values()].filter((j) => j.tenant === tenant && (j.state === "running" || j.state === "sent"))
@@ -586,8 +586,12 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
   }
   // code_execution's containers holding a pod, or making one (busy), between calls too: the pod keeps its room while
   // it waits. Counted from the listing once listed (its pod carries the container's id as its code-job label).
+  const listedNames = new Set((pods ?? []).map((p) => (p as { metadata?: { name?: string } }).metadata?.name).filter((x): x is string => !!x));
   for (const c of await containersHoldingRoom(tenant, q)) {
-    if (seen.has(c.id)) continue;
+    // The container a claim is admitting: its size is what the claim asks for, not counted twice.
+    if (c.id === exceptContainer) continue;
+    // Listed: its own pod by name; one being made (no pod named yet) by its label.
+    if (c.pod ? listedNames.has(c.pod) : seen.has(c.id)) continue;
     t.gib += c.size.memGiB;
     t.cpu += c.size.vcpu;
     t.disk += c.size.diskGiB;

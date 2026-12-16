@@ -25,6 +25,10 @@ const SMALL = { name: "small" as const, vcpu: 1, memGiB: 1, diskGiB: 2 };
 const at = (lines: string[], secs: number | null) => ({ lines, startAt: secs === null ? null : 1000, endAt: secs === null ? null : 1000 + secs * 1000 });
 const okLines = (secs = 1.5) => at([line({ t: "start" }), line({ t: "exit", code: 0, signal: null, timed_out: false, secs, out_bytes: 0, err_bytes: 0 })], secs);
 const settle = () => new Promise((r) => setTimeout(r, 60));
+/** Until every job is over (a real bash call takes longer than a fixed wait on a busy machine), five seconds at most. */
+async function over(): Promise<void> {
+  for (let i = 0; i < 100 && (await cj.liveCodeJobIds()).size; i++) await new Promise((r) => setTimeout(r, 50));
+}
 
 beforeEach(() => {
   cj.resetCodeJobsForTests();
@@ -352,10 +356,36 @@ test("room: a container's pod is counted once, between calls too, at its size; n
   assert.equal(r.count, 0, "counted from the listing");
   // A call running in it is not counted twice.
   await inBox("cj_r2", c.id);
-  const gate = new Promise<void>(() => {});
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
   void cj.drainCodeJobs(fakeDeps({ call: async (o) => (o.onStart?.(), await gate, okLines()) }).deps);
   await settle();
   assert.equal((await cj.codeReservations("acme", [])).count, 1);
+  // Its worker slot back for the tests after.
+  open();
+  await settle();
+});
+
+test("room: the container a claim admits is not counted against itself; a stray pod under its label is not its own", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_first" });
+  assert.equal((await cj.codeReservations("acme", [])).count, 1, "other claims see it");
+  assert.equal((await cj.codeReservations("acme", [], undefined, c.id)).count, 0, "its own claim does not");
+  boxes.patchContainerForTests(c.id, { podName: "pod-new" });
+  const stray = [{ metadata: { name: "pod-stray", labels: { "foldrun.io/code-job": c.id } } }] as never;
+  assert.equal((await cj.codeReservations("acme", stray)).count, 1, "a stray under its label does not stand for its pod");
+  // codeRoom passes the job's container to it.
+  assert.match(fs.readFileSync(new URL("../src/code-room.ts", import.meta.url), "utf8"), /codeReservations\(job\.tenant, pods, q, job\.containerId\)/);
+});
+
+test("lookup says ended as a claim would find it: idle past five minutes, or a free pod near its life; never while busy", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { podName: "p", lastEndAt: Date.now() - 301_000 });
+  assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "ended");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_long" });
+  assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "live", "a long call is not idle");
+  boxes.patchContainerForTests(c.id, { busyJob: null, lastEndAt: Date.now(), podAt: Date.now() - (boxes.CONTAINER_POD_LIFE_S - boxes.CONTAINER_POD_RETIRE_S + 1) * 1000 });
+  assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "ended");
 });
 
 test("a team deleted: its containers end", async () => {
@@ -391,16 +421,16 @@ test("end to end on the real pod program: a file created by one call is run by b
     const c = await box();
     await inBox("cj_e1", c.id, { op: "create", path: "hello.py", file_text: "print(6 * 7)\n" });
     await cj.drainCodeJobs(f.deps);
-    await settle();
+    await over();
     assert.deepEqual((await cj.getCodeJob("cj_e1"))?.result?.file, { is_file_update: false });
     await inBox("cj_e2", c.id, { command: "cat hello.py && echo ran" });
     await cj.drainCodeJobs(f.deps);
-    await settle();
+    await over();
     const two = await cj.getCodeJob("cj_e2");
-    assert.equal(two?.result?.stdout, "print(6 * 7)\nran\n", JSON.stringify(two?.error));
+    assert.equal(two?.result?.stdout, "print(6 * 7)\nran\n", JSON.stringify(two));
     await inBox("cj_e3", c.id, { op: "str_replace", path: "hello.py", old_str: "6 * 7", new_str: "6 * 9" });
     await cj.drainCodeJobs(f.deps);
-    await settle();
+    await over();
     assert.deepEqual((await cj.getCodeJob("cj_e3"))?.result?.file, { old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: ["-print(6 * 7)", "+print(6 * 9)"] });
     assert.equal(fs.readFileSync(path.join(work, "hello.py"), "utf8"), "print(6 * 9)\n");
   } finally {
