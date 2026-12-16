@@ -206,7 +206,11 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
     child.on("close", (code, signal) => fin(code, signal));
     // In a container the call ends when the shell does: a background process still holding its pipes is not waited
     // for past a short drain, then its pipes are cut (it should send its output to a file).
-    if (keepProcs) child.on("exit", (code, signal) => setTimeout(() => fin(code, signal), DRAIN_MS).unref?.());
+    if (keepProcs) child.on("exit", (code, signal) => {
+      // The command is over: its timeout no longer applies (it would kill what it left running).
+      clearTimeout(timer);
+      setTimeout(() => fin(code, signal), DRAIN_MS).unref?.();
+    });
   });
   clearTimeout(timer);
   if (!keepProcs || timedOut) kill();

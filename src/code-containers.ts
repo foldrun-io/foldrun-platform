@@ -36,6 +36,8 @@ export const CONTAINER_POD_LIFE_S = 4 * 3600;
 /** A pod this close to its life takes no new call, and once free the sweep ends its container: past the longest
  *  command (900 s) and a sweep's tick, so no call is ever cut by the cluster's deadline. */
 export const CONTAINER_POD_RETIRE_S = 20 * 60;
+/** A busy container whose job has been over this long is lost (its worker never freed it). */
+export const LOST_GRACE_S = 120;
 /** A container's life from its creation (Anthropic: 30 days). */
 export const CONTAINER_DAYS = 30;
 
@@ -125,18 +127,29 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
     if (c.state !== "live" || c.expiresAt <= now) return { gone: "the container has ended or expired" };
     if (c.busyJob && c.busyJob !== job.id) return { wait: true };
     if (c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000) return { gone: "the container's sandbox reached its longest life" };
+    if (c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) {
+      Object.assign(c, { state: "ended", endedAt: now, podName: null, podIp: null, tokenSealed: null, podAt: null });
+      return { gone: "the container has ended or expired (idle past five minutes)" };
+    }
     c.busyJob = job.id;
     return { take: true, hasPod: !!c.podName };
   }
   const q = t ?? ormRequired();
   const r = await q.execute(sql`
-    SELECT *, expires_at <= now() AS expired, coalesce(pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old
+    SELECT *, expires_at <= now() AS expired, coalesce(pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
+      (pod_name IS NOT NULL AND coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
     FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
-  const row = (r.rows as (Row & { expired: boolean; old: boolean })[])[0];
+  const row = (r.rows as (Row & { expired: boolean; old: boolean; idle: boolean })[])[0];
   if (!row || row.tenant !== job.tenant) return { gone: "no such container" };
   if (row.state !== "live" || row.expired) return { gone: "the container has ended or expired" };
   if (row.busy_job && row.busy_job !== job.id) return { wait: true };
   if (row.old) return { gone: "the container's sandbox reached its longest life" };
+  // Idle past five minutes: its pod is due to go (the sweep may not have come yet) and its idle is no longer charged,
+  // so it ends here; the pod sweep deletes the pod of a container no longer live.
+  if (row.idle && !row.busy_job) {
+    await q.execute(sql`UPDATE code_containers SET state = 'ended', ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL WHERE id = ${job.containerId}`);
+    return { gone: "the container has ended or expired (idle past five minutes)" };
+  }
   await q.execute(sql`UPDATE code_containers SET busy_job = ${job.id} WHERE id = ${job.containerId}`);
   return { take: true, hasPod: !!row.pod_name };
 }
@@ -146,11 +159,14 @@ export function newContainerToken(tenant: string, id: string): { token: string; 
   const token = crypto.randomBytes(24).toString("base64url");
   return { token, sealed: sealFor(tenant, id, token) };
 }
-export function openContainerToken(c: Pick<CodeContainer, "tenant" | "id" | "tokenSealed">): string | null {
+/** The container pod's token: `{token}`; `{retry}` when this worker has not loaded the team's key yet (a moment
+ *  later it will); null when it can never be opened (damaged, another team's or container's). */
+export function openContainerToken(c: Pick<CodeContainer, "tenant" | "id" | "tokenSealed">): { token: string } | { retry: true } | null {
   if (!c.tokenSealed) return null;
   try {
-    return openFor<string>(c.tenant, c.id, c.tokenSealed);
+    return { token: openFor<string>(c.tenant, c.id, c.tokenSealed) };
   } catch (err) {
+    if ((err as { status?: number }).status === 503) return { retry: true };
     opsError("code_container.token_unopened", err, { tenant: c.tenant });
     return null;
   }
@@ -249,7 +265,9 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
           c.expires_at <= now()
           OR (c.busy_job IS NULL AND c.pod_name IS NOT NULL AND coalesce(c.last_end_at, c.created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S}))
           OR (c.busy_job IS NULL AND c.pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))
-          OR (c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job AND j.state IN ('holding', 'queued', 'running', 'sent'))))
+          -- Lost: its job is over and a while ago (a worker writes the outcome, then frees the container, in two steps).
+          OR (c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
+                AND (j.state IN ('holding', 'queued', 'running', 'sent') OR j.finished_at > now() - make_interval(secs => ${LOST_GRACE_S})))))
         ORDER BY c.id LIMIT 500 FOR UPDATE SKIP LOCKED)
       UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
       FROM due WHERE c.id = due.id RETURNING due.pod_name`).catch((err) => (opsError("code_container.sweep_failed", err), { rows: [] }));
@@ -260,7 +278,19 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   return pods.length;
 }
 
-/** The ids of live containers, for the pod sweep (a container's pod carries its id as its code-job label). */
+/** The live containers' pods, for the pod sweep (a container's pod carries the container's id as its code-job label):
+ *  a pod is kept only when its container is live and names it, or is busy (its pod being made). */
+export async function liveContainerPods(): Promise<Map<string, { pod: string | null; busy: boolean }>> {
+  if (!databaseEnabled()) return new Map([...mem.values()].filter((c) => c.state === "live").map((c) => [c.id, { pod: c.podName, busy: !!c.busyJob }]));
+  const r = await ormRequired().execute(sql`SELECT id, pod_name, busy_job FROM code_containers WHERE state = 'live'`);
+  return new Map((r.rows as { id: string; pod_name: string | null; busy_job: string | null }[]).map((x) => [x.id, { pod: x.pod_name, busy: !!x.busy_job }]));
+}
+export const keepContainerPod = (boxes: Map<string, { pod: string | null; busy: boolean }>, label: string, name: string): boolean => {
+  const c = boxes.get(label);
+  return !!c && (c.pod === name || c.busy);
+};
+
+/** The ids of live containers. */
 export async function liveCodeContainerIds(): Promise<Set<string>> {
   if (!databaseEnabled()) return new Set([...mem.values()].filter((c) => c.state === "live").map((c) => c.id));
   const r = await ormRequired().execute(sql`SELECT id FROM code_containers WHERE state = 'live'`);

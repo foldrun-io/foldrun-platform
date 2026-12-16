@@ -237,14 +237,14 @@ export async function deleteCodePod(name: string): Promise<void> {
 
 /** Code pods whose job is no longer live (a worker that died): deleted.
  *  Pending ones too, after a grace — a deadline only bounds a started pod. */
-export async function sweepCodePods(keep: (job: string) => boolean, graceMs = 60_000): Promise<number> {
+export async function sweepCodePods(keep: (job: string, pod: string) => boolean, graceMs = 60_000): Promise<number> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return 0;
   const pods = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.labels.foldrun\\.io/code-job}{"\\t"}{.metadata.creationTimestamp}{"\\n"}{end}`]);
   if (pods.status !== 0) return 0;
   let n = 0;
   for (const line of pods.out.split("\n")) {
     const [name, job, createdAt] = line.trim().split("\t");
-    if (!name || !job || keep(job)) continue;
+    if (!name || !job || keep(job, name)) continue;
     if (!(Date.now() - Date.parse(createdAt ?? "") > graceMs)) continue;
     // A failed delete is not counted; the next sweep tries again.
     if (await deleteCodePod(name).then(() => true, () => false)) n++;

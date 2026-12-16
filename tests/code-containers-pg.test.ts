@@ -183,6 +183,32 @@ if (!url) {
     assert.equal((await boxes.readContainer(c.id))?.state, "live");
   });
 
+  test("a container whose job finished a moment ago is not lost: the worker frees it next; past the grace it is", async () => {
+    const t = tenant();
+    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    await queue(t, `cj_${t}_d`, c.id);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', finished_at = now() WHERE id = ${`cj_${t}_d`}`);
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-done', busy_job = ${`cj_${t}_d`}, last_end_at = now() WHERE id = ${c.id}`);
+    const deleted: string[] = [];
+    await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => false);
+    assert.equal((await boxes.readContainer(c.id))?.state, "live", "between the outcome's write and the release");
+    await orm().execute(sql`UPDATE code_jobs SET finished_at = now() - make_interval(secs => ${boxes.LOST_GRACE_S + 5}) WHERE id = ${`cj_${t}_d`}`);
+    await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => false);
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    assert.ok(deleted.includes("pod-done"));
+  });
+
+  test("a call after five minutes idle ends the container at its claim, in the database", async () => {
+    const t = tenant();
+    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-i', pod_ip = '10.0.0.9', pod_at = now(), last_end_at = now() - interval '301 seconds' WHERE id = ${c.id}`);
+    await queue(t, `cj_${t}_i`, c.id);
+    const j = await cj.claimForTests(deps().d, t);
+    assert.equal(j?.state, "failed");
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    assert.equal(boxes.keepContainerPod(await boxes.liveContainerPods(), c.id, "pod-i"), false);
+  });
+
   test("a pod near its life: its container takes no call, and once free the sweep ends it", async () => {
     const t = tenant();
     const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });

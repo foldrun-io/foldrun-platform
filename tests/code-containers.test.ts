@@ -11,7 +11,6 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-code-containers-"));
 delete process.env.FOLDRUN_DATABASE_URL;
@@ -111,10 +110,7 @@ test("the idle seconds before a call are charged with it, at most five minutes; 
   assert.ok(second?.result?.idle_seconds === 90 || second?.result?.idle_seconds === 91, String(second?.result?.idle_seconds));
   assert.equal(second?.chargeUsd, cj.codeCost(2 + second!.result!.idle_seconds!, SMALL, RATES));
   boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 3_600_000 });
-  await inBox("cj_3", c.id);
-  await cj.drainCodeJobs(f.deps);
-  await settle();
-  assert.equal((await cj.getCodeJob("cj_3"))?.result?.idle_seconds, boxes.CONTAINER_IDLE_S, "never more than the idle limit");
+  assert.equal(await boxes.idleSecondsBefore(c.id), boxes.CONTAINER_IDLE_S, "never more than the idle limit");
   // The hold covers it: the timeout and the idle limit.
   assert.equal(cj.codeHoldUsd({ size: "small", timeout_s: 60 }, SMALL, RATES, boxes.CONTAINER_IDLE_S), cj.codeCost(60 + 300, SMALL, RATES));
   const capped = cj.withIdle({ ...first!.result!, seconds: 60 }, 10_000, { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 60 } });
@@ -273,14 +269,69 @@ test("the result is kept before the container is free: a terminal write never la
   assert.equal((await boxes.readContainer(c.id))?.busyJob, null, "free once its result landed");
 });
 
-test("the container's stored size is what runs and is charged, whatever the class says now", async () => {
-  const c = await box();
+test("the container's stored size is what is admitted, held, made and charged, whatever the class says now", async () => {
+  const { startCodeCall } = await import("../src/code-run.ts");
+  const f0 = await import("../src/flags.ts");
+  f0.writeFlagFile([...f0.readFlagFile().filter((r) => r.flag !== "code-run"), { flag: "code-run", tenant: "acme", enabled: true, rollout: null, updatedBy: "root@foldrun.test", updatedAt: new Date().toISOString() }]);
+  f0.resetFlagCache();
+  // Stored when the container was made; the console's "small" is 1 vCPU / 1 GiB.
   const odd = { name: "small" as const, vcpu: 3, memGiB: 5, diskGiB: 2 };
-  const j = await cj.queueCodeJob({ id: "cj_s", tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: odd, rates: RATES, holdId: "h", containerId: c.id });
-  const f = fakeDeps();
+  const c = await boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: odd });
+  const got = await startCodeCall({ tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "x" }, containerId: c.id, containerSize: odd, options: { size: "small", timeout_s: 60 }, payer: null, hold: async () => ({ ok: true, holdId: null, release: async () => {} }) } as never);
+  assert.ok("job" in got, JSON.stringify(got));
+  assert.deepEqual(got.job.size, odd);
+  assert.equal(got.job.containerId, c.id);
+  const sizes: unknown[] = [];
+  const f = fakeDeps({ ensurePod: async (o) => (sizes.push(o.job.size), { pod: "pod-odd", ip: "10.0.0.9" }) });
   await cj.drainCodeJobs(f.deps);
   await settle();
-  assert.equal((await cj.getCodeJob(j.id))?.chargeUsd, cj.codeCost(2, odd, RATES));
+  assert.deepEqual(sizes, [odd], "the pod is made at the stored size");
+  // Billing is off in this process (no rates): the price is checked from the job's own size.
+  const r = cj.withIdle({ ...(await cj.getCodeJob(got.job.id))!.result!, seconds: 2 }, 0, { size: odd, rates: RATES, options: { size: "small", timeout_s: 60 } });
+  assert.equal(r.cost_usd, cj.codeCost(2, odd, RATES));
+});
+
+test("a call after five minutes idle finds its container ended, even before the sweep came", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { podName: "pod-idle", podIp: "10.0.0.9", podAt: Date.now() - 600_000, lastEndAt: Date.now() - 301_000 });
+  const f = fakeDeps();
+  await inBox("cj_i", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.match((await cj.getCodeJob("cj_i"))?.error ?? "", /idle past five minutes/);
+  assert.equal(f.calls.length, 0, "nothing sent to a pod whose idle is no longer charged");
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  // Its pod is no one's now: the pod sweep deletes it.
+  assert.equal(boxes.keepContainerPod(await boxes.liveContainerPods(), c.id, "pod-idle"), false);
+});
+
+test("the pod sweep keeps a live container's own pod and one being made, never another pod under its label", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { podName: "pod-own" });
+  let pods = await boxes.liveContainerPods();
+  assert.equal(boxes.keepContainerPod(pods, c.id, "pod-own"), true);
+  assert.equal(boxes.keepContainerPod(pods, c.id, "pod-stray"), false, "a pod whose make failed and was not deleted");
+  boxes.patchContainerForTests(c.id, { podName: null, busyJob: "cj_making" });
+  pods = await boxes.liveContainerPods();
+  assert.equal(boxes.keepContainerPod(pods, c.id, "pod-new"), true, "a busy container may be making its pod");
+  assert.equal(boxes.keepContainerPod(pods, "container_gone0000", "pod-x"), false);
+});
+
+test("a worker that has not loaded the team's key yet frees the container untouched; the pod is not ended", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { podName: "pod-k", podIp: "10.0.0.9", podAt: Date.now(), lastEndAt: Date.now(), tokenSealed: "t1.AAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.AAAA" });
+  const keys = await import("../src/repo-connections.ts");
+  void keys;
+  // A team-key seal ("t1.") with no team key loaded here: openFor answers 503.
+  const f = fakeDeps();
+  await inBox("cj_k", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.state, "live");
+  assert.equal(row?.busyJob, null);
+  assert.deepEqual(f.deleted, []);
+  assert.match((await cj.getCodeJob("cj_k"))?.error ?? "", /^unavailable: .*try again/);
 });
 
 test("a team deleted: its containers end", async () => {
@@ -292,7 +343,7 @@ test("a team deleted: its containers end", async () => {
 test("the token is sealed for the team and the container: it opens there and nowhere else", async () => {
   const c = await box();
   const { token, sealed } = boxes.newContainerToken("acme", c.id);
-  assert.equal(boxes.openContainerToken({ tenant: "acme", id: c.id, tokenSealed: sealed }), token);
+  assert.deepEqual(boxes.openContainerToken({ tenant: "acme", id: c.id, tokenSealed: sealed }), { token });
   assert.equal(boxes.openContainerToken({ tenant: "acme", id: "container_other000", tokenSealed: sealed }), null);
   assert.equal(boxes.openContainerToken({ tenant: "evil", id: c.id, tokenSealed: sealed }), null);
   assert.ok(!sealed.includes(token));
@@ -345,14 +396,16 @@ test("background processes live between a container's calls; one holding the out
     const t0 = Date.now();
     const a = cj.readCodeStream(await call("bg1", "(sleep 1; echo done > bg.txt) >/dev/null 2>&1 & echo started"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
     assert.ok("result" in a && a.result.stdout === "started\n");
-    const b = cj.readCodeStream(await call("bg2", "sleep 20 & echo held"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
+    const b = cj.readCodeStream(await call("bg2", "sleep 20 & echo $! > held.pid; echo held"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
     assert.ok("result" in b && b.result.stdout === "held\n" && !b.result.timed_out);
     assert.ok(Date.now() - t0 < 5_000, "a background process holding the pipes did not hold the call");
     await new Promise((r) => setTimeout(r, 1500));
     const c = cj.readCodeStream(await call("bg3", "cat bg.txt"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
     assert.ok("result" in c && c.result.stdout === "done\n", JSON.stringify(c));
   } finally {
-    spawnSync("pkill", ["-f", "sleep 20"]);
+    // Only the process this test started.
+    const pid = Number(fs.existsSync(path.join(work, "held.pid")) ? fs.readFileSync(path.join(work, "held.pid"), "utf8") : 0);
+    if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {}
     server.close();
   }
 });
