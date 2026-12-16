@@ -257,12 +257,19 @@ export async function sweepCodePods(keep: (job: string, pod: string) => boolean,
   return n;
 }
 
+/** A kubectl answer within `ms`, whatever its child processes hold open (a stuck credential helper keeping a pipe):
+ *  past it, a failure. The process itself is killed at its own timeoutMs. */
+function bounded<T extends { status: number | null; out: string; err: string }>(p: Promise<T>, ms: number): Promise<T | { status: null; out: string; err: string }> {
+  let t: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<{ status: null; out: string; err: string }>((ok) => { t = setTimeout(() => ok({ status: null, out: "", err: "timed out" }), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
+}
+
 /** Every code pod as the cluster sees it now (the kubectl process itself bounded at 25 s: a stuck helper never holds
  *  the container sweep): its phase, and when its program stopped (an OOM kill, a crash, its
  *  deadline) if it has. Null when the cluster could not be asked (or pods are not on k8s): nothing is judged then. */
 export async function codePodStates(): Promise<Map<string, { phase: string; stoppedAt: number | null }> | null> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return null;
-  const r = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}{"\\n"}{end}`], undefined, { timeoutMs: 25_000 });
+  const r = await bounded(kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}{"\\n"}{end}`], undefined, { timeoutMs: 25_000 }), 27_000);
   if (r.status !== 0) return null;
   const out = new Map<string, { phase: string; stoppedAt: number | null }>();
   for (const line of r.out.split("\n")) {
@@ -279,8 +286,9 @@ export async function codePodStates(): Promise<Map<string, { phase: string; stop
  *  cannot be told (bounded at 10 s). */
 export async function codePodStop(name: string): Promise<number | null> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return null;
-  const r = await kcRaw(["--request-timeout=8s", "get", "pod", name, "-n", namespace(), "-o", "jsonpath={.status.containerStatuses[0].state.terminated.finishedAt}"], undefined, { timeoutMs: 10_000 });
-  if (r.status !== 0) return /NotFound|not found/i.test(r.err) ? 0 : null;
+  const r = await bounded(kcRaw(["--request-timeout=8s", "get", "pod", name, "-n", namespace(), "-o", "jsonpath={.status.containerStatuses[0].state.terminated.finishedAt}"], undefined, { timeoutMs: 10_000 }), 12_000);
+  // Only the cluster's own answer that the pod is not there (not a missing helper, not a refused login).
+  if (r.status !== 0) return /\(NotFound\)/.test(r.err) ? 0 : null;
   const at = Date.parse(r.out.trim());
   return Number.isFinite(at) ? at : null;
 }

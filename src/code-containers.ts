@@ -373,7 +373,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   // Then the last call's idle in each container whose next call is over is closed (to that call's send, or its pod's
   // stop if earlier), so a lost one is judged below with nothing open behind it.
   const stops = listing ? Object.fromEntries([...listing].map(([k, v]) => [k, stopOf(v)])) : null;
-  await closeSentTails(stops).catch((err) => opsError("code_container.tail_failed", err));
+  await closeSentTails(stops, listing ? asOf - 60_000 : null).catch((err) => opsError("code_container.tail_failed", err));
   if (!databaseEnabled()) {
     for (const c of [...mem.values()]) {
       // Ended containers are kept a day (a late request naming one is told it ended), then gone.
@@ -522,7 +522,7 @@ async function closeTail(id: string): Promise<string | null> {
  *  there, charged to that call, which is then no longer named (and is settled). The idle is measured on the database's
  *  clock from that call's end to this one's send, so a call taken back before it went never moves it. Locks the tail's
  *  job row first, then the container's (a team's deletion's order). The tail's id, or null when none was due. */
-export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null, stops: Record<string, number> | null = null, skipLocked = false): Promise<string | null> {
+export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null, stops: Record<string, number> | null = null, skipLocked = false, missingBefore: number | null = null): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt || (busy !== null && c.busyJob !== busy)) return null;
@@ -530,8 +530,11 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     if (!next?.sentAt || (onlyOver && !isFinal(next.state))) return null;
     const tail = c.tailJob;
     c.tailJob = null;
-    // A pod the cluster says stopped before that send: the idle ended at its stop.
-    const stop = stops && c.podName && (stops[c.podName] ?? -1) >= 0 ? stops[c.podName]! : Infinity;
+    // A pod the cluster says stopped before that send: the idle ended at its stop. One it no longer lists (named before
+    // `missingBefore`): gone, when unknown — no idle charged past the last call's end.
+    const listedStop = stops && c.podName ? stops[c.podName] : undefined;
+    const stop = listedStop !== undefined ? (listedStop >= 0 ? listedStop : Infinity)
+      : stops && c.podName && missingBefore !== null && c.podAt !== null && c.podAt < missingBefore ? c.lastEndAt : Infinity;
     await chargeTail(tail, (Math.min(next.sentAt, Math.max(c.lastEndAt, stop)) - c.lastEndAt) / 1000);
     return tail;
   }
@@ -545,7 +548,11 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     if (!got.rows.length) return null;
     const r = await t.execute(sql`
       SELECT c.tail_job, extract(epoch FROM (least(b.sent_at, greatest(c.last_end_at,
-          coalesce(CASE WHEN ${S}::jsonb ? c.pod_name AND (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
+          coalesce(CASE
+            WHEN ${S}::jsonb ? c.pod_name THEN CASE WHEN (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END
+            -- Not listed, and named before the listing's minute: gone, when unknown (no idle past the last call's end).
+            WHEN ${S}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${missingBefore === null ? null : new Date(missingBefore)}::timestamptz THEN c.last_end_at
+          END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
         FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))
       WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job AND (${busy}::text IS NULL OR c.busy_job = ${busy}) FOR UPDATE OF c ${sql.raw(skipLocked ? "SKIP LOCKED" : "")}`);
@@ -559,14 +566,14 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
 
 /** Containers busy with a call that went out and is over (its worker lost, or between its outcome and its release)
  *  whose last call's idle is still named: closed. A call still running keeps it named until it ends. */
-export async function closeSentTails(stops: Record<string, number> | null = null): Promise<number> {
+export async function closeSentTails(stops: Record<string, number> | null = null, missingBefore: number | null = null): Promise<number> {
   const ids = !databaseEnabled()
     ? [...mem.values()].filter((c) => c.tailJob && c.busyJob && c.tailJob !== c.busyJob).map((c) => c.id)
     : ((await ormRequired().execute(sql`
         SELECT c.id FROM code_containers c JOIN code_jobs b ON b.id = c.busy_job
         WHERE c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND b.sent_at IS NOT NULL AND b.state IN ('done', 'failed', 'unknown', 'cancelled') LIMIT 500`)).rows as { id: string }[]).map((x) => x.id);
   let n = 0;
-  for (const id of ids) if (await closeTailBeforeNext(id, true, null, stops, true).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
+  for (const id of ids) if (await closeTailBeforeNext(id, true, null, stops, true, missingBefore).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
   return n;
 }
 

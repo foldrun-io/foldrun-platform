@@ -960,3 +960,33 @@ test("a pod the cluster no longer has, found by a call: no idle charged past the
   await boxes.closeEndedTails();
   assert.equal((await cj.getCodeJob("cj_gone1"))?.result?.idle_seconds, 0);
 });
+
+test("a lost call's last idle behind a pod the cluster no longer lists: closed with no idle past the last call's end", async () => {
+  const { c } = await tailThenNext("cj_tm", "cj_nm");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_nm", lastEndAt: end, podName: "pod-m", podAt: Date.now() - 600_000 });
+  cj.patchJobForTests("cj_nm", { state: "done", sentAt: end + 80_000, finishedAt: end + 90_000 });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
+  assert.equal((await cj.getCodeJob("cj_tm"))?.result?.idle_seconds, 0);
+});
+
+test("a pod's stop lookup: only the cluster's own NotFound means gone; any other failure is unknown", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-"));
+  const bin = path.join(dir, "kubectl");
+  const was = { iso: process.env.FOLDRUN_RUN_ISOLATION, kc: process.env.FOLDRUN_KUBECTL };
+  process.env.FOLDRUN_RUN_ISOLATION = "k8s";
+  process.env.FOLDRUN_KUBECTL = bin;
+  try {
+    const pods = await import("../src/code-pods.ts");
+    fs.writeFileSync(bin, `#!/bin/sh\necho 'Error from server (NotFound): pods "p" not found' >&2\nexit 1\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), 0);
+    fs.writeFileSync(bin, `#!/bin/sh\necho 'exec: "aws": executable file not found in $PATH' >&2\nexit 1\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), null);
+    fs.writeFileSync(bin, `#!/bin/sh\nprintf '2026-12-16T01:02:03Z'\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), Date.parse("2026-12-16T01:02:03Z"));
+  } finally {
+    if (was.iso === undefined) delete process.env.FOLDRUN_RUN_ISOLATION; else process.env.FOLDRUN_RUN_ISOLATION = was.iso;
+    if (was.kc === undefined) delete process.env.FOLDRUN_KUBECTL; else process.env.FOLDRUN_KUBECTL = was.kc;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1148,11 +1148,26 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // A container's pod found broken may have died long before this call reached it: its stop, asked before it goes,
       // bounds the last call's idle (bounded wait; unknown leaves the send as the bound).
       if (job.containerId && containerEnd === "broken" && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
-      // Ended now, with that bound, before the outcome is written: a sweep that sees the outcome finds the container
-      // already ended at the pod's stop (never closing the last idle at the send instead). Retried below if it fails.
-      if (job.containerId && containerEnd === "broken") await endContainer(job.containerId, podStoppedAt).catch((err) => opsError("code_job.container_end_failed", err, { tenant: job.tenant }));
-      // Not deleted: logged, and the pod sweep deletes it (its job is no longer live) on its next pass.
-      await deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
+      // The pod goes at once, whatever the database is doing. Not deleted: logged, and the pod sweep deletes it (its
+      // job is no longer live) on its next pass.
+      const deleting = deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
+      // Ended now, with that bound, before the outcome is written (retried, as the release is): a sweep that sees the
+      // outcome finds the container already ended at the pod's stop, never closing the last idle at the send instead.
+      if (job.containerId && containerEnd === "broken") {
+        for (let i = 0; ; i++) {
+          try {
+            await endContainer(job.containerId, podStoppedAt);
+            break;
+          } catch (err) {
+            if (i >= 4) {
+              opsError("code_job.container_end_failed", err, { tenant: job.tenant });
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 250 * 2 ** i));
+          }
+        }
+      }
+      await deleting;
     }
     // The outcome is written first: a container is never free again before its call's result and charge are kept.
     // Not kept (lost, or the row already over): it stays busy with a finished job, and the sweep ends it.
