@@ -2238,6 +2238,12 @@ export function noteEnd(res: object, how: CallEnd): void {
   if (!endNotes.has(res)) endNotes.set(res, how);
 }
 
+function providerTimedOut(signal: AbortSignal, error: unknown): boolean {
+  // Undici's body timer can fire before the gateway idle timer. Fetch wraps its error as the cause.
+  const err = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  return signal.reason?.name === "TimeoutError" || err?.code === "UND_ERR_BODY_TIMEOUT" || err?.cause?.code === "UND_ERR_BODY_TIMEOUT";
+}
+
 /** The caller's country as the edge names it (Cloudflare's CF-IPCountry):
  *  two lower-case letters, or nothing. "XX" (unknown) and "T1" (Tor) are not
  *  countries. Only a count per country is ever kept, never an address. The
@@ -3523,7 +3529,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Closed at nothing, it says so (UNSENT), so a caller inside the door
       // (debate, review) gives back what it held; a close that did not land
       // may still be settled at its estimate, so it does not.
-      const reason = abort.signal.reason?.name === "TimeoutError" ? "provider_idle_timeout" : undefined;
+      const reason = providerTimedOut(abort.signal, threw) ? "provider_idle_timeout" : undefined;
       const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
       clearTimeout(idle);
       return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`, free ? { [UNSENT]: "1" } : {}, reason);
@@ -3738,10 +3744,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       beat?.wrote(chunk);
     }
     complete = true;
-  } catch {
+  } catch (err) {
     // The caller left or the provider cut off: charged what it used so far
     // (Anthropic's stream), else at the estimate (FOL-589, in finish).
-    if (!isGone() && !res.destroyed) noteEnd(res, abort.signal.aborted ? "timeout" : "upstream_cut");
+    if (!isGone() && !res.destroyed) noteEnd(res, providerTimedOut(abort.signal, err) ? "timeout" : "upstream_cut");
   } finally {
     beat?.stop();
     clearTimeout(idle);
@@ -3839,7 +3845,8 @@ export function upstreamReason(status: number, type: string | null | undefined, 
     if (/\.(tool_use|tool_result|tool_use_id)\b/.test(path)) return "tool_blocks";
     if (path === "model" && t === "not_found_error") return "unknown_model";
   }
-  // Then the words. The context window: "prompt is too long: 215000 tokens >
+  if (/\b(?:unknown|no such) model\b/i.test(m)) return "unknown_model";
+  // The context window: "prompt is too long: 215000 tokens >
   // 200000 maximum", "input length and `max_tokens` exceed context limit: …".
   // Other providers say it their way: "maximum context length is 8192 tokens", context_length_exceeded.
   if (/\bprompt is too long\b|exceed(s|ed)? (the )?context (limit|window)|maximum context length|context_length_exceeded|input is too long for the model/i.test(m)) return "prompt_too_long";
@@ -4110,8 +4117,8 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
   const ct = upstream.headers.get("content-type");
   metered?.start(ct ?? (t.stream || t.collect ? "text/event-stream" : null));
   if (upstream.status < 200 || upstream.status >= 300) {
-    const text = await upstream.text().catch(() => {
-      if (signal.reason?.name === "TimeoutError") noteEnd(res, "timeout");
+    const text = await upstream.text().catch((err) => {
+      if (providerTimedOut(signal, err)) noteEnd(res, "timeout");
       return "";
     });
     let message = `the provider answered ${upstream.status}`;
@@ -4239,9 +4246,9 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
       for (const e of machine.finishStream()) res.write(e);
       res.end();
     }
-  } catch {
+  } catch (err) {
     // The caller left or the provider cut off: charged at the estimate.
-    if (signal.reason?.name === "TimeoutError") noteEnd(res, "timeout");
+    if (providerTimedOut(signal, err)) noteEnd(res, "timeout");
     if (!res.headersSent) fail(res, 502, "the provider's reply could not be read");
     else {
       if (!res.destroyed) noteEnd(res, "upstream_cut");

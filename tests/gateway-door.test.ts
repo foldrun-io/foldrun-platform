@@ -2855,7 +2855,7 @@ async function withRetryEnv(env: Record<string, string>, body: () => Promise<voi
   }
 }
 
-test("advisor distinguishes missing models, the gateway idle timeout and connection failures", async (t) => {
+test("advisor distinguishes missing models, provider timeouts and connection failures", async (t) => {
   const { hop_ } = await import("../src/ssrf.ts");
   const upstream = t.mock.method(hop_, "fetch");
   await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, () => withDoor({}, {}, async () => {
@@ -2872,11 +2872,22 @@ test("advisor distinguishes missing models, the gateway idle timeout and connect
     assert.equal(await ask("claude-x"), "model_not_found");
     upstream.mock.mockImplementation(async () => missing({ code: "model_not_found", message: "No such deployment" }));
     assert.equal(await ask("openai/gpt-x"), "model_not_found");
+    for (const message of ["UNKNOWN MODEL: claude-x", "No Such Model: gpt-x"]) {
+      upstream.mock.mockImplementation(async () => missing({ message }));
+      for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "model_not_found", message);
+    }
     upstream.mock.mockImplementation(async () => missing({ type: "not_found_error", message: "Route missing" }));
     assert.equal(await ask("claude-x"), "unavailable");
     assert.equal(await ask("openai/gpt-x"), "unavailable");
     upstream.mock.mockImplementation(async () => { throw new Error("no reply from the model provider"); });
     assert.equal(await ask("claude-x"), "unavailable");
+    const bodyTimeout = Object.assign(new Error("Body Timeout Error"), { code: "UND_ERR_BODY_TIMEOUT" });
+    for (const [status, error] of [[200, new TypeError("terminated", { cause: bodyTimeout })], [404, bodyTimeout]] as const) {
+      upstream.mock.mockImplementation(async () => new Response(new ReadableStream({
+        start(controller) { controller.error(error); },
+      }), { status }));
+      for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "execution_time_exceeded", model);
+    }
     t.mock.timers.enable({ apis: ["setTimeout"] });
     upstream.mock.mockImplementation(async (_url: string, init: RequestInit) => {
       t.mock.timers.tick(10 * 60_000);
