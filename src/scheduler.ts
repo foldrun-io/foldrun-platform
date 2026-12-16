@@ -1602,7 +1602,14 @@ export async function housekeepingPass(now: number): Promise<void> {
       const n = await m.sweepCodeJobs(deps.settle);
       if (n) opsLog("info", "scheduler.code_jobs_swept", { count: n });
       const live = await m.liveCodeJobIds();
-      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => live.has(job));
+      // code_execution's containers (code-containers.ts): idle past five minutes, past their pod's life or expiry, or
+      // whose call's worker was lost, end and their pods go. After the jobs' sweep, which ends a lost worker's job.
+      const boxes = await import("./code-containers.ts");
+      const ended = await boxes.sweepCodeContainers(deps.deletePod, (job) => live.has(job));
+      if (ended) opsLog("info", "scheduler.code_containers_ended", { count: ended });
+      const liveBoxes = await boxes.liveCodeContainerIds();
+      // A container's pod carries its container's id as its code-job label: kept while the container is live.
+      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => live.has(job) || liveBoxes.has(job));
       if (pods) opsLog("info", "scheduler.code_job_pods_swept", { count: pods });
     })
     .catch((err) => opsError("scheduler.code_job_sweep_failed", err));

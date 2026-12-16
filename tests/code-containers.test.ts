@@ -1,0 +1,276 @@
+// code_execution's containers (plan: foldrun-infra docs/code-execution-compat-plan.md S1): one code pod serving many
+// calls, one at a time; the idle seconds charged (owner, 16 Dec 2026); a pod that cannot be trusted ends its
+// container; the sweep ends idle and lost containers. In one process (no database), as code-run.test.ts.
+//
+//   node --test tests/code-containers.test.ts
+
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
+
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-code-containers-"));
+delete process.env.FOLDRUN_DATABASE_URL;
+
+const cj = await import("../src/code-jobs.ts");
+const boxes = await import("../src/code-containers.ts");
+const svc = await import("../src/code-service.mjs");
+
+const line = (o: object) => JSON.stringify(o);
+const RATES = { usdPerCoreSec: 0.06 / 3600, usdPerGibSec: 0.02 / 3600, version: 7 };
+const SMALL = { name: "small" as const, vcpu: 1, memGiB: 1, diskGiB: 2 };
+const at = (lines: string[], secs: number | null) => ({ lines, startAt: secs === null ? null : 1000, endAt: secs === null ? null : 1000 + secs * 1000 });
+const okLines = (secs = 1.5) => at([line({ t: "start" }), line({ t: "exit", code: 0, signal: null, timed_out: false, secs, out_bytes: 0, err_bytes: 0 })], secs);
+const settle = () => new Promise((r) => setTimeout(r, 60));
+
+beforeEach(() => {
+  cj.resetCodeJobsForTests();
+  boxes.resetCodeContainersForTests();
+});
+
+function fakeDeps(over: Partial<import("../src/code-jobs.ts").CodeJobDeps> = {}) {
+  const made: { token: string; container?: string; deadlineSec: number }[] = [];
+  const deleted: string[] = [];
+  const calls: { token: string; ip: string; body: unknown }[] = [];
+  const settled: [string, number][] = [];
+  const deps: import("../src/code-jobs.ts").CodeJobDeps = {
+    room: async () => ({ ok: true }),
+    ensurePod: async (o) => {
+      made.push({ token: o.token, container: o.container, deadlineSec: o.deadlineSec });
+      return { pod: `pod-${made.length}`, ip: "10.0.0.9" };
+    },
+    deletePod: async (p) => void deleted.push(p),
+    call: async (o) => {
+      calls.push({ token: o.token, ip: o.ip, body: o.body });
+      o.onStart?.();
+      return okLines();
+    },
+    settle: async (id, usd) => void settled.push([id, usd]),
+    touch: async () => {},
+    ...over,
+  };
+  return { deps, made, deleted, calls, settled };
+}
+
+async function inBox(id: string, containerId: string, input: import("../src/code-jobs.ts").CodeCall = { command: "echo ok" }, keyId = `k-${id}`) {
+  return cj.queueCodeJob({ id, tenant: "acme", keyId, customer: null, invocation: null, input, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: `hold-${id}`, containerId });
+}
+const box = () => boxes.createCodeContainer({ tenant: "acme", keyId: "k1", customer: null, size: SMALL });
+
+test("ids fit the request's container pattern; a container is the team's own; it expires in 30 days", async () => {
+  const c = await box();
+  assert.match(c.id, /^container_[A-Za-z0-9]{8,64}$/);
+  assert.ok(Math.abs(c.expiresAt - (Date.now() + 30 * 86_400_000)) < 5_000);
+  assert.deepEqual(await boxes.getCodeContainer("acme", c.id), { id: c.id, state: "live", expiresAt: c.expiresAt, size: SMALL });
+  assert.equal(await boxes.getCodeContainer("other-team", c.id), null, "another team's container is not found");
+  assert.equal(await boxes.getCodeContainer("acme", "container_nope0000"), null);
+});
+
+test("two calls in one container: one pod, made once with the container's label and life; the same token; never deleted", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await inBox("cj_2", c.id, { op: "view", path: "a.txt" });
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal(f.made.length, 1, "the pod is made once");
+  assert.equal(f.made[0]!.container, c.id);
+  assert.equal(f.made[0]!.deadlineSec, boxes.CONTAINER_POD_LIFE_S);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0]!.token, f.calls[1]!.token, "the second call opens the container's sealed token");
+  assert.equal(f.calls[0]!.token, f.made[0]!.token);
+  assert.deepEqual((f.calls[1]!.body as { id: string; op: string }).op, "view", "a file op goes to the pod as it is");
+  assert.deepEqual(f.deleted, [], "a container's pod outlives its calls");
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.podName, "pod-1");
+  assert.equal(row?.busyJob, null);
+  assert.ok(row?.lastEndAt, "its idle clock started");
+  assert.equal((await cj.getCodeJob("cj_2"))?.state, "done");
+});
+
+test("the idle seconds before a call are charged with it, at most five minutes; the first call is charged none", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const first = await cj.getCodeJob("cj_1");
+  assert.equal(first?.result?.idle_seconds, 0);
+  assert.equal(first?.chargeUsd, cj.codeCost(2, SMALL, RATES), "its command's 2 started seconds, nothing for the pod's start");
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 90_000 });
+  await inBox("cj_2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const second = await cj.getCodeJob("cj_2");
+  assert.ok(second?.result?.idle_seconds === 90 || second?.result?.idle_seconds === 91, String(second?.result?.idle_seconds));
+  assert.equal(second?.chargeUsd, cj.codeCost(2 + second!.result!.idle_seconds!, SMALL, RATES));
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 3_600_000 });
+  await inBox("cj_3", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await cj.getCodeJob("cj_3"))?.result?.idle_seconds, boxes.CONTAINER_IDLE_S, "never more than the idle limit");
+  // The hold covers it: the timeout and the idle limit.
+  assert.equal(cj.codeHoldUsd({ size: "small", timeout_s: 60 }, SMALL, RATES, boxes.CONTAINER_IDLE_S), cj.codeCost(60 + 300, SMALL, RATES));
+  const capped = cj.withIdle({ ...first!.result!, seconds: 60 }, 10_000, { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 60 } });
+  assert.equal(capped.cost_usd, cj.codeCost(360, SMALL, RATES), "never past what the hold covers");
+});
+
+test("one call at a time: a call while another runs in the container waits in the queue, then runs", async () => {
+  const c = await box();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const f = fakeDeps({
+    call: async (o) => {
+      o.onStart?.();
+      if ((o.body as { id: string }).id === "cj_1") await gate;
+      return okLines();
+    },
+  });
+  await inBox("cj_1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, "cj_1");
+  await inBox("cj_2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await cj.getCodeJob("cj_2"))?.state, "queued", "it waits while the container is busy");
+  release();
+  await settle();
+  await new Promise((r) => setTimeout(r, 1100)); // its not_before passes
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await cj.getCodeJob("cj_2"))?.state, "done");
+});
+
+test("an ended or expired container, or another team's: the call fails free, nothing made", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { expiresAt: Date.now() - 1 });
+  const f = fakeDeps();
+  await inBox("cj_x", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const j = await cj.getCodeJob("cj_x");
+  assert.equal(j?.state, "failed");
+  assert.equal(j?.chargeUsd, 0);
+  assert.match(j?.error ?? "", /^invalid_tool_input: the container has ended or expired/);
+  assert.equal(f.made.length, 0);
+  const other = await boxes.createCodeContainer({ tenant: "other", keyId: null, customer: null, size: SMALL });
+  await inBox("cj_y", other.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.match((await cj.getCodeJob("cj_y"))?.error ?? "", /no such container/);
+});
+
+test("a pod that cut its stream, refused or lost the call is not trusted again: the container ends and its pod goes", async () => {
+  for (const [i, lines] of [
+    [1, at([line({ t: "start" })], 2)],
+    [2, at([line({ t: "refused" })], null)],
+    [3, at([], null)],
+  ] as const) {
+    const c = await box();
+    const f = fakeDeps({ call: async (o) => (o.onStart?.(), lines) });
+    await inBox(`cj_b${i}`, c.id);
+    await cj.drainCodeJobs(f.deps);
+    await settle();
+    const row = await boxes.readContainer(c.id);
+    assert.equal(row?.state, "ended", `case ${i}`);
+    assert.deepEqual(f.deleted, ["pod-1"], `case ${i}: its pod deleted`);
+  }
+});
+
+test("a whole answer leaves the pod good, a timeout or a failing exit code included", async () => {
+  const c = await box();
+  const f = fakeDeps({ call: async (o) => (o.onStart?.(), at([line({ t: "start" }), line({ t: "exit", code: 124, signal: null, timed_out: true, secs: 60, out_bytes: 0, err_bytes: 0 })], 60)) });
+  await inBox("cj_t", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await boxes.readContainer(c.id))?.state, "live");
+  assert.deepEqual(f.deleted, []);
+});
+
+test("no pod could be made: the container is free again, untouched, and its next call tries again", async () => {
+  const c = await box();
+  const f = fakeDeps({ ensurePod: async () => ({ error: "no", reason: "never_ready" }) });
+  await inBox("cj_n", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.state, "live");
+  assert.equal(row?.busyJob, null);
+  assert.equal(row?.podName, null);
+  assert.equal((await cj.getCodeJob("cj_n"))?.chargeUsd, 0);
+});
+
+test("the sweep: an idle container's pod goes after five minutes; a busy one whose job is over ends; a live one stays", async () => {
+  const idle = await box();
+  const busy = await box();
+  const fresh = await box();
+  boxes.patchContainerForTests(idle.id, { podName: "pod-idle", lastEndAt: Date.now() - 301_000 });
+  boxes.patchContainerForTests(busy.id, { podName: "pod-busy", busyJob: "cj_gone" });
+  boxes.patchContainerForTests(fresh.id, { podName: "pod-fresh", lastEndAt: Date.now() - 10_000 });
+  const deleted: string[] = [];
+  const n = await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => false);
+  assert.equal(n, 2);
+  assert.deepEqual(deleted.sort(), ["pod-busy", "pod-idle"]);
+  assert.equal((await boxes.readContainer(fresh.id))?.state, "live");
+  const live = await boxes.liveCodeContainerIds();
+  assert.ok(live.has(fresh.id) && !live.has(idle.id), "the pod sweep keeps only live containers' pods");
+  // A busy container whose job is still live is left alone.
+  boxes.patchContainerForTests(fresh.id, { busyJob: "cj_live", lastEndAt: Date.now() - 900_000 });
+  assert.equal(await boxes.sweepCodeContainers(async () => {}, (j) => j === "cj_live"), 0);
+});
+
+test("a team deleted: its containers end", async () => {
+  const c = await box();
+  await boxes.endTenantContainers("acme");
+  assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "ended");
+});
+
+test("the token is sealed for the team and the container: it opens there and nowhere else", async () => {
+  const c = await box();
+  const { token, sealed } = boxes.newContainerToken("acme", c.id);
+  assert.equal(boxes.openContainerToken({ tenant: "acme", id: c.id, tokenSealed: sealed }), token);
+  assert.equal(boxes.openContainerToken({ tenant: "acme", id: "container_other000", tokenSealed: sealed }), null);
+  assert.equal(boxes.openContainerToken({ tenant: "evil", id: c.id, tokenSealed: sealed }), null);
+  assert.ok(!sealed.includes(token));
+});
+
+test("end to end on the real pod program: a file created by one call is run by bash in the next, in the same container", async () => {
+  svc.resetCodeServiceForTests();
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "code-box-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "code-box-tmp-"));
+  let server: http.Server | null = null;
+  let port = 0;
+  const f = fakeDeps({
+    ensurePod: async (o) => {
+      server = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(o.token).digest("hex"), work, tmp })) as http.Server;
+      port = (server.address() as { port: number }).port;
+      return { pod: "pod-real", ip: "127.0.0.1" };
+    },
+    call: (o) => cj.postCodeCall({ host: "127.0.0.1", port }, o.token, o.body, o.signal, o.onStart),
+  });
+  try {
+    const c = await box();
+    await inBox("cj_e1", c.id, { op: "create", path: "hello.py", file_text: "print(6 * 7)\n" });
+    await cj.drainCodeJobs(f.deps);
+    await settle();
+    assert.deepEqual((await cj.getCodeJob("cj_e1"))?.result?.file, { is_file_update: false });
+    await inBox("cj_e2", c.id, { command: "cat hello.py && echo ran" });
+    await cj.drainCodeJobs(f.deps);
+    await settle();
+    const two = await cj.getCodeJob("cj_e2");
+    assert.equal(two?.result?.stdout, "print(6 * 7)\nran\n", JSON.stringify(two?.error));
+    await inBox("cj_e3", c.id, { op: "str_replace", path: "hello.py", old_str: "6 * 7", new_str: "6 * 9" });
+    await cj.drainCodeJobs(f.deps);
+    await settle();
+    assert.deepEqual((await cj.getCodeJob("cj_e3"))?.result?.file, { old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, lines: ["-print(6 * 7)", "+print(6 * 9)"] });
+    assert.equal(fs.readFileSync(path.join(work, "hello.py"), "utf8"), "print(6 * 9)\n");
+  } finally {
+    (server as http.Server | null)?.close();
+  }
+});

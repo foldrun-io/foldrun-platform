@@ -41,6 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containerCallEnded, containerCallReleased, endContainer, idleSecondsBefore, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -84,6 +85,9 @@ export interface CodeResult {
   stderr_bytes: number;
   /** The seconds charged (the command's own time, at least one). */
   seconds: number;
+  /** In a container (code_execution): the idle seconds since its last call, charged with this one at the size given
+   *  (owner, 16 Dec 2026: the pod holds its room while it waits). Absent for a one-call code_run. */
+  idle_seconds?: number;
   /** A file op's answer (absent for bash). */
   file?: CodeFileResult;
   /** A file op that was refused or failed: file_not_found, invalid_tool_input or unavailable. */
@@ -245,8 +249,9 @@ export const chargedSeconds = (secs: number): number => Math.max(1, Math.ceil(Nu
 export function codeCost(secs: number, size: PodSize, rates: Pick<CodeRates, "usdPerCoreSec" | "usdPerGibSec" | "usdPerDiskGibSec">): number {
   return micro(secs * (size.vcpu * rates.usdPerCoreSec + size.memGiB * rates.usdPerGibSec + size.diskGiB * (rates.usdPerDiskGibSec ?? 0)));
 }
-/** The hold: the most the call can be charged — its whole timeout. */
-export const codeHoldUsd = (o: CodeOptions, size: PodSize, rates: CodeRates): number => codeCost(o.timeout_s, size, rates);
+/** The hold: the most the call can be charged — its whole timeout, and in a container the idle seconds before it
+ *  (at most CONTAINER_IDLE_S: pass `idleS`). */
+export const codeHoldUsd = (o: CodeOptions, size: PodSize, rates: CodeRates, idleS = 0): number => codeCost(o.timeout_s + Math.max(0, idleS), size, rates);
 
 // ---------------------------------------------------------------- the rows
 
@@ -265,10 +270,12 @@ export interface CodeJob {
   invocation: string | null;
   /** sha256 of the input and options: a key reused for another call is refused. */
   fingerprint: string;
-  input: CodeInput;
+  input: CodeCall;
   options: CodeOptions;
   size: CodeSize;
   rates: CodeRates | null;
+  /** The container it runs in (code_execution, code-containers.ts); null for a one-call code_run. */
+  containerId: string | null;
   /** The meter's hold (model_usage id), settled from charge_usd. */
   holdId: string | null;
   /** The wallet's part of a split hold (D10), settled after the plan's; null when one hold carries it all. */
@@ -306,16 +313,16 @@ export const newCodeJobId = () => `cj_${Date.now().toString(36)}${crypto.randomB
 /** Keys sorted, arrays in order: one input whatever order JSON gave it. */
 const canonical = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}` : JSON.stringify(v ?? null);
-export const codeFingerprint = (input: CodeInput, options: Partial<CodeOptions>) => crypto.createHash("sha256").update(canonical({ input, options })).digest("hex");
+export const codeFingerprint = (input: CodeCall, options: Partial<CodeOptions>) => crypto.createHash("sha256").update(canonical({ input, options })).digest("hex");
 
 type Row = {
-  id: string; tenant: string; key_id: string | null; customer: string | null; invocation: string | null; fingerprint: string; input: CodeInput; options: CodeOptions; size: CodeSize; rates: CodeRates | null;
+  id: string; tenant: string; key_id: string | null; customer: string | null; invocation: string | null; fingerprint: string; input: CodeCall; options: CodeOptions; size: CodeSize; rates: CodeRates | null; container_id?: string | null;
   hold_id: string | null; hold2_id?: string | null; hold_usd?: string | number | null; state: JobState; cancel_requested: boolean; worker: string | null; pod_name: string | null; result: CodeResult | null; error: string | null; charge_usd: string | number | null;
   not_before: Date | string; start_deadline: Date | string; deadline: Date | string; created_at: Date | string; finished_at?: Date | string | null; settled_at: Date | string | null;
 };
 const ms = (d: Date | string) => new Date(d).getTime();
 const fromRow = (r: Row): CodeJob => ({
-  id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates,
+  id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates, containerId: r.container_id ?? null,
   holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
   chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
@@ -355,11 +362,13 @@ export interface QueueArgs {
   keyId: string | null;
   customer: string | null;
   invocation: string | null;
-  input: CodeInput;
+  input: CodeCall;
   options: CodeOptions;
   size: CodeSize;
   rates: CodeRates | null;
   holdId: string | null;
+  /** The container to run in (code_execution); absent or null: a one-call code_run in a pod of its own. */
+  containerId?: string | null;
   /** The options as asked (omissions kept), for the fingerprint; the resolved ones when absent. */
   asked?: Partial<CodeOptions>;
 }
@@ -372,7 +381,7 @@ export interface QueueArgs {
  *  this call rather than holding a second price. */
 export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<CodeJob> {
   const job: CodeJob = {
-    id: o.id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, invocation: o.invocation, fingerprint: codeFingerprint(o.input, o.asked ?? o.options), input: o.input, options: o.options, size: o.size, rates: o.rates,
+    id: o.id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, invocation: o.invocation, fingerprint: codeFingerprint(o.input, o.asked ?? o.options), input: o.input, options: o.options, size: o.size, rates: o.rates, containerId: o.containerId ?? null,
     holdId: o.holdId, hold2Id: null, holdUsd: null, state: o.holdId ? "queued" : "holding", cancelRequested: false, worker: null, podName: null, result: null, error: null, chargeUsd: null,
     notBefore: now, startDeadline: now + CODE_LIMITS.startMs,
     // Room to start, the command's budget, and time to write the answer down.
@@ -416,9 +425,9 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     const startMs = CODE_LIMITS.startMs;
     const lifeMs = CODE_LIMITS.startMs + o.options.timeout_s * 1000 + 30_000;
     const ins = await t.execute(sql`
-      INSERT INTO code_jobs (id, tenant, key_id, customer, invocation, fingerprint, input, options, size, rates, hold_id, state, not_before, start_deadline, deadline, created_at)
+      INSERT INTO code_jobs (id, tenant, key_id, customer, invocation, fingerprint, input, options, size, rates, container_id, hold_id, state, not_before, start_deadline, deadline, created_at)
       VALUES (${job.id}, ${job.tenant}, ${job.keyId}, ${job.customer}, ${job.invocation}, ${job.fingerprint}, ${JSON.stringify(job.input)}::jsonb, ${JSON.stringify(job.options)}::jsonb,
-        ${JSON.stringify(job.size)}::jsonb, ${job.rates ? JSON.stringify(job.rates) : null}::jsonb, ${job.holdId}, ${job.state},
+        ${JSON.stringify(job.size)}::jsonb, ${job.rates ? JSON.stringify(job.rates) : null}::jsonb, ${job.containerId}, ${job.holdId}, ${job.state},
         now(), now() + make_interval(secs => ${startMs / 1000}), now() + make_interval(secs => ${lifeMs / 1000}), now())
       ON CONFLICT DO NOTHING RETURNING *`);
     if ((ins.rowCount ?? 0) !== 1) throw dup();
@@ -568,7 +577,8 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
     : ((await (q ?? ormRequired()).execute(sql`SELECT * FROM code_jobs WHERE tenant = ${tenant} AND state IN ('running', 'sent')`)).rows as Row[]).map(fromRow);
   const t = { gib: 0, cpu: 0, disk: 0, count: 0 };
   for (const j of jobs) {
-    if (seen.has(j.id)) continue;
+    // A container's pod carries the container's id as its code-job label: once listed it is counted from the listing.
+    if (seen.has(j.id) || (j.containerId && seen.has(j.containerId))) continue;
     t.gib += j.size.memGiB;
     t.cpu += j.size.vcpu;
     t.disk += j.size.diskGiB;
@@ -597,7 +607,7 @@ export async function codeSecondsInDays(tenant: string, from: string, to: string
     for (const j of mem.values()) {
       const day = j.finishedAt ? new Date(j.finishedAt).toISOString().slice(0, 10) : null;
       if (j.tenant !== tenant || !day || day < from || day > to || !(j.chargeUsd && j.chargeUsd > 0)) continue;
-      secs += j.result?.seconds ?? 0;
+      secs += (j.result?.seconds ?? 0) + (j.result?.idle_seconds ?? 0);
       calls += 1;
     }
     return { secs, calls };
@@ -646,7 +656,9 @@ export interface CodeJobDeps {
    *  code), the code jobs admitted but not yet listed, against its pool.
    *  Called under the account's room lock. null: no room yet; a string: never. */
   room(job: CodeJob, q?: { execute: ReturnType<typeof ormRequired>["execute"] }): Promise<{ ok: true } | { wait: string } | { never: string }>;
-  ensurePod(o: { token: string; job: CodeJob; untilMs: number; deadlineSec: number; signal: AbortSignal }): Promise<{ pod: string; ip: string } | { error: string; reason: string }>;
+  /** Make a job's pod. `container`: the pod is the container's (labelled with its id, living `deadlineSec`, taking any
+   *  command up to the longest timeout), not this one job's. */
+  ensurePod(o: { token: string; job: CodeJob; untilMs: number; deadlineSec: number; signal: AbortSignal; container?: string }): Promise<{ pod: string; ip: string } | { error: string; reason: string }>;
   deletePod(pod: string): Promise<void>;
   /** The one POST /call; its NDJSON lines (empty: lost after it went out; [{t:"refused"}]: never started). */
   call(o: { token: string; ip: string; body: unknown; signal: AbortSignal; onStart?: () => void }): Promise<CallLines>;
@@ -671,13 +683,30 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
         memWake();
         continue;
       }
-      const room = await deps.room(structuredClone(j));
+      let hasPod = false;
+      if (j.containerId) {
+        const took = await takeContainerForJob({ id: j.id, tenant: j.tenant, containerId: j.containerId }, undefined, now);
+        if ("gone" in took) {
+          Object.assign(j, { state: "failed", chargeUsd: 0, error: `invalid_tool_input: ${took.gone}`, input: { command: "" } });
+          memWake();
+          continue;
+        }
+        if ("wait" in took) {
+          j.notBefore = now + 1000;
+          continue;
+        }
+        hasPod = took.hasPod;
+      }
+      // A container whose pod is up already holds its room: its next call takes none more.
+      const room = hasPod ? ({ ok: true } as const) : await deps.room(structuredClone(j));
       if ("never" in room) {
+        if (j.containerId) await containerCallReleased(j.containerId, j.id);
         Object.assign(j, { state: "failed", chargeUsd: 0, error: `too_large: ${room.never}`, input: { command: "" } });
         memWake();
         continue;
       }
       if ("wait" in room) {
+        if (j.containerId) await containerCallReleased(j.containerId, j.id);
         j.notBefore = now + 2000;
         continue;
       }
@@ -699,17 +728,33 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
       await t.execute(sql`
         WITH up AS (UPDATE code_jobs SET state = 'failed', charge_usd = 0, error = ${error}, input = '{"command":""}'::jsonb, finished_at = now() WHERE id = ${job.id} RETURNING id)
         SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
+      // A container taken in this transaction is let go again: nothing ran in it.
+      if (job.containerId) await t.execute(sql`UPDATE code_containers SET busy_job = NULL WHERE id = ${job.containerId} AND busy_job = ${job.id}`);
       return { ...job, state: "failed" as const, error, chargeUsd: 0, worker: null };
     };
     if (row.late) return fail("timeout: no room to start it before its start deadline");
+    // In a container: taken under its row's lock, one call at a time (busy_job), in this same transaction — so a
+    // room wait or a failure below rolls the take back with it.
+    let hasPod = false;
+    if (job.containerId) {
+      const took = await takeContainerForJob({ id: job.id, tenant: job.tenant, containerId: job.containerId }, t);
+      if ("gone" in took) return fail(`invalid_tool_input: ${took.gone}`);
+      if ("wait" in took) {
+        await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '1 second' WHERE id = ${job.id}`);
+        return { ...job, state: "queued" as const, worker: null };
+      }
+      hasPod = took.hasPod;
+    }
     // One lock per account, the same name every copy and the flows' side
     // read: admitted jobs are counted by codeReservations until their pod shows.
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`pod-room:${job.tenant}`}))`);
-    // The reservations read on this transaction's own connection: a claim never waits on a second one.
-    const room = await deps.room(job, t);
+    // The reservations read on this transaction's own connection: a claim never waits on a second one. A container
+    // whose pod is up already holds its room: its next call takes none more.
+    const room = hasPod ? ({ ok: true } as const) : await deps.room(job, t);
     if ("never" in room) return fail(`too_large: ${room.never}`);
     if ("wait" in room) {
       await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '2 seconds' WHERE id = ${job.id}`);
+      if (job.containerId) await t.execute(sql`UPDATE code_containers SET busy_job = NULL WHERE id = ${job.containerId} AND busy_job = ${job.id}`);
       return { ...job, state: "queued" as const, worker: null };
     }
     await t.execute(sql`UPDATE code_jobs SET state = 'running', worker = ${WORKER}, started_at = now() WHERE id = ${job.id}`);
@@ -779,7 +824,7 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
     WITH up AS (
       -- A cancelled job's output is not kept: its turn ended, or its account was deleted; only its charge is.
       UPDATE code_jobs SET state = ${state}, result = CASE WHEN cancel_requested THEN NULL ELSE ${out.result ? JSON.stringify(out.result) : null}::jsonb END, error = ${out.error ?? null},
-        charged_secs = ${out.result ? out.result.seconds : 0},
+        charged_secs = ${out.result ? out.result.seconds + (out.result.idle_seconds ?? 0) : 0},
         charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now()
       WHERE id = ${job.id} AND state IN ('queued', 'running', 'sent') RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
@@ -915,8 +960,10 @@ export async function runCodeJob(job: CodeJob, deps: CodeJobDeps): Promise<void>
 }
 
 async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
-  const token = crypto.randomBytes(24).toString("base64url");
+  let token = crypto.randomBytes(24).toString("base64url");
   let pod: string | null = null;
+  /** The pod is a container's: never deleted at the call's end unless the container ends (it is broken or lost). */
+  let kept = false;
   let sent = false;
   let outcome: Parameters<typeof finishSure>[1] | null = null;
   const abort = new AbortController();
@@ -931,26 +978,65 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   }, 2000);
   kill.unref?.();
   watch.unref?.();
+  // A container's call ends one of three ways: the pod is still good (free again, its idle clock started), nothing
+  // ran (free again, its idle clock where it was), or the pod cannot be trusted any more (the container ends).
+  let containerEnd: "good" | "untouched" | "broken" = "untouched";
   const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
-    if (pod) {
+    if (pod && (!kept || containerEnd === "broken")) {
       const p = pod;
       pod = null;
       // Not deleted: logged, and the pod sweep deletes it (its job is no longer live) on its next pass.
       await deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
     }
+    if (job.containerId) await settleContainer(job, containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
     await finishSure(job, state, out);
   };
   const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
   try {
-    const made = await deps.ensurePod({ token, job, untilMs: job.startDeadline, deadlineSec: Math.ceil((job.deadline - Date.now()) / 1000), signal: abort.signal });
+    let made: { pod: string; ip: string } | { error: string; reason: string };
+    const box = job.containerId ? await readContainer(job.containerId) : null;
+    if (job.containerId && (!box || box.state !== "live" || box.busyJob !== job.id)) {
+      return void (await free("failed", "invalid_tool_input: the container has ended or expired; nothing ran"));
+    }
+    const boxToken = box?.podName ? openContainerToken(box) : null;
+    if (box?.podName && box.podIp && boxToken) {
+      // The container's pod is up: this call goes to it, with its token.
+      token = boxToken;
+      made = { pod: box.podName, ip: box.podIp };
+      kept = true;
+    } else if (box?.podName) {
+      // A pod written down whose token does not open here: it cannot be called, so the container ends.
+      containerEnd = "broken";
+      pod = box.podName;
+      kept = true;
+      return void (await free("failed", "unavailable: the container's sandbox cannot be reached; nothing ran"));
+    } else {
+      let sealed: string | null = null;
+      if (job.containerId) ({ token, sealed } = newContainerToken(job.tenant, job.containerId));
+      made = await deps.ensurePod({
+        token, job, untilMs: job.startDeadline, signal: abort.signal,
+        ...(job.containerId ? { container: job.containerId, deadlineSec: CONTAINER_POD_LIFE_S } : { deadlineSec: Math.ceil((job.deadline - Date.now()) / 1000) }),
+      });
+      if (!("error" in made) && job.containerId) {
+        kept = true;
+        pod = made.pod;
+        // Written only while the container is still this job's and has no pod; otherwise this pod is no one's.
+        if (!(await setContainerPod(job.containerId, job.id, { name: made.pod, ip: made.ip, sealed: sealed! }))) {
+          kept = false;
+          return void (await free("failed", "unavailable: the container changed while its sandbox was made; nothing ran"));
+        }
+      }
+    }
     if ("error" in made) {
       opsLog("warn", "code_job.pod_failed", { tenant: job.tenant, reason: made.reason });
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "unavailable: the sandbox could not be started; nothing ran"));
     }
     pod = made.pod;
+    // The idle seconds this call is charged (a container's): read before the call, on the database's clock.
+    const idle = job.containerId ? await idleSecondsBefore(job.containerId) : 0;
     if (!(await markSent(job, made.pod))) {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
@@ -971,21 +1057,45 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     }
     const read = readCodeStream(got, job);
     if ("result" in read) {
+      // A stream cut mid-way (the pod died, the command stopped its program, a cancel) leaves a pod no one can vouch
+      // for: the container ends. A whole answer, any exit code or a timeout included, leaves it good.
+      containerEnd = read.cut ? "broken" : "good";
+      const result = job.containerId ? withIdle(read.result, idle, job) : read.result;
       // The seconds are capped at the timeout once (readCodeStream), so the result's price and the charge are one number.
-      await end("done", { result: read.result, chargeUsd: read.result.cost_usd });
+      await end("done", { result, chargeUsd: result.cost_usd });
       return;
     }
-    // Never seen to start: free (D5) — refused, not started, or lost before its start line.
+    // Never seen to start: free (D5) — refused, not started, or lost before its start line. A container's pod that
+    // refused or lost the call is not trusted again.
+    containerEnd = "broken";
     await end(read.error === "outcome_unknown" ? "unknown" : "failed", { error: `${read.error}: ${read.message}`, chargeUsd: 0 });
   } catch (err) {
     opsError("code_job.failed", err, { tenant: job.tenant });
+    if (sent) containerEnd = "broken";
     // Only when no outcome was decided: one that was is retried as it is (finishSure), never replaced by a free one.
     if (outcome === null) await end(sent ? "unknown" : "failed", { error: sent ? "outcome_unknown: the worker lost the call" : "unavailable: the code call failed; nothing ran", chargeUsd: 0 }).catch(() => undefined);
   } finally {
     clearTimeout(kill);
     clearInterval(watch);
-    if (pod) await deps.deletePod(pod).catch(() => undefined);
+    if (pod && !kept) await deps.deletePod(pod).catch(() => undefined);
   }
+}
+
+/** A container's call is over: free again (its idle clock started when the pod ran it), or ended when its pod can no
+ *  longer be trusted — then its pod is deleted by whoever ends it (here, or the container sweep). */
+async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken"): Promise<void> {
+  if (!job.containerId) return;
+  if (how === "good") return containerCallEnded(job.containerId, job.id);
+  if (how === "untouched") return containerCallReleased(job.containerId, job.id);
+  await endContainer(job.containerId);
+}
+
+/** A container call's result with the idle seconds before it: charged at the size given, with its command's seconds,
+ *  never past what its hold covers (the timeout plus CONTAINER_IDLE_S). */
+export function withIdle(r: CodeResult, idleS: number, job: Pick<CodeJob, "size" | "rates" | "options">): CodeResult {
+  const idle = Math.max(0, Math.min(CONTAINER_IDLE_S, Math.floor(idleS)));
+  const total = Math.min(r.seconds + idle, job.options.timeout_s + CONTAINER_IDLE_S);
+  return { ...r, idle_seconds: idle, cost_usd: job.rates ? codeCost(total, job.size, job.rates) : 0 };
 }
 
 /** Rows past their deadline (a worker that died, a notify lost) end: a sent
@@ -1178,10 +1288,12 @@ export async function codeJobDeps(): Promise<CodeJobDeps> {
   const { codeRoom } = await import("./code-room.ts");
   return {
     room: (job, q) => codeRoom(job, q),
-    ensurePod: ({ token, job, untilMs, deadlineSec, signal }) => {
+    ensurePod: ({ token, job, untilMs, deadlineSec, signal, container }) => {
       const seg = accountSegment(job.tenant);
       if (!seg) return Promise.resolve({ error: "the account has no pod name", reason: "no_segment" });
-      return ensureCodePod({ token, seg, job: job.id, size: job.size, untilMs, deadlineSec, timeoutMaxS: job.options.timeout_s, signal });
+      // A container's pod serves every later call too: its label is the container's id (the pod sweep keeps it while
+      // the container is live) and it takes any command up to the longest timeout.
+      return ensureCodePod({ token, seg, job: container ?? job.id, size: job.size, untilMs, deadlineSec, timeoutMaxS: container ? CODE_LIMITS.timeoutMaxS : job.options.timeout_s, signal });
     },
     deletePod: (pod) => deleteCodePod(pod),
     call: ({ token, ip, body, signal, onStart }) => postCodeCall({ host: ip, port: CODE_PORT }, token, body, signal, onStart),
