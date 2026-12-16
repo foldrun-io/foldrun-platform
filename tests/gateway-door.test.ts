@@ -805,7 +805,7 @@ test("extra usage (15 Nov 2026): past its share, a login key goes on as a metere
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0);
     });
     await withDoor({}, table, async ({ url, up }) => {
@@ -876,7 +876,7 @@ test("extra usage on a login (owner, 15 Nov 2026): past its share while a login 
     await withDoor({ balance: 0 }, table, async ({ url, up }) => {
       const r = await call(url, { "x-api-key": "mda_login" });
       assert.equal(r.status, 402);
-      assert.match(await r.text(), /your Claude Code Pro limit is reached; extra usage is on, but the wallet cannot pay: .*out of credits/);
+      assert.match(await r.text(), /your Claude Code Pro limit is reached; the wallet cannot pay: .*out of credits/);
       assert.equal(up.seen.length, 0, "nothing sent");
     });
   } finally {
@@ -2991,10 +2991,11 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
   let cooled = false;
   let then: "extra" | "refuse" | "plan" = "extra";
   door.setGatewayLoginPoolForTests(() => ({
-    async pick() {
+    async pick(_who, _model, _now, _metered, extraHeld) {
+      assert.equal(!!extraHeld, cooled, "only a retry reuses the wallet hold");
       if (!cooled) return { login: "a", token: "sk-ant-oat01-pool-a", extra: "your Claude Code Pro limit is reached" };
       if (then === "plan") return { login: "b", token: "sk-ant-oat01-pool-b" };
-      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "extra usage is off now" } };
+      return then === "extra" ? { login: "b", token: "sk-ant-oat01-pool-b", extra: "your Claude Code Pro limit is reached" } : { refuse: { status: 402, message: "the monthly spending limit was reached" } };
     },
     async record(_who, c) {
       if (c.status === 529) cooled = true;
@@ -3018,7 +3019,7 @@ test("extra usage on a login, on a retry (Codex review, 15 Nov 2026): the next l
       await withDoor({}, table, async ({ url, up }) => {
         const res = await call(url, { "x-api-key": "mda_login" }, "flaky-login");
         assert.equal(res.status, 402);
-        assert.match(await res.text(), /extra usage is off now/);
+        assert.match(await res.text(), /the monthly spending limit was reached/);
         assert.equal(up.seen.length, 1);
         assert.equal(await usage.spentByJob("acme", "gateway:k1"), 0, "the hold closed at nothing: the 529 was not billed");
       });
@@ -3967,7 +3968,7 @@ test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan
   try {
     const dash = await door.keyPayerOfForTests(who({}));
     assert.deepEqual(dash.jobLimits, { capUsd: null, dailyUsd: null }, "the dashboard key's $20 cap is not read");
-    assert.equal(dash.optInOnly, true, "paid as a login key's tools are (loginTools)");
+    assert.equal(dash.noWalletGrace, true, "paid as a login key's tools are (loginTools)");
     const planOnly = await door.keyPayerOfForTests(who({ credential: "account", walletUsd: 0 }));
     assert.deepEqual(planOnly.jobLimits, { capUsd: null, dailyUsd: null, walletUsd: 0 }, "the plan-only choice stands");
     const tagged = await door.keyPayerOfForTests(who({}), "c1");

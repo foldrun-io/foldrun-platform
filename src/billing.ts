@@ -371,10 +371,11 @@ export type Entitlement =
    *  fund work from it are not all open yet; new paid work waits (409). */
   | { kind: "held"; code: string; message: string };
 
-/** Past the allowance, the account's own extra usage: whether it is on, the
+/** Past the allowance, the account's own extra usage: the
  *  monthly limit it set (null: none beyond the balance), and what it has
  *  spent and holds in flight in the current period. */
 export interface ExtraUsage {
+  /** Always true for older clients (owner, 16 Dec 2026). */
   on: boolean;
   capUsd: number | null;
   /** A wallet-only account's pay as you go (FOL-385): its period is the
@@ -452,7 +453,7 @@ export interface LoginShare {
  */
 export interface LoginPool {
   /** The login to send this call on, or the refusal to answer with.
-   *  Past its plan's share with "extra usage" on (owner, 15 Nov 2026), the
+   *  Past its plan's share (owner, 16 Dec 2026), the
    *  call still goes on a login while one has room: `extra` on the pick,
    *  the limit it is past — the gateway meters it and the wallet pays
    *  Anthropic's API price for it. `wallet` on a refusal: no login has room — with no foldrun API key
@@ -469,7 +470,8 @@ export interface LoginPool {
   /** `pot` on a pick (FOL-713 B3c): the account's money is on the plan pot —
    *  the call is metered as an `extra` one is, its hold funded on the pot,
    *  and nothing goes on the account's share. */
-  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean): Promise<{ login: string; token: string; extra?: string; pot?: true } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
+  /** A retry with `extraHeld` already has the wallet funds reserved (owner, 16 Dec 2026). */
+  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean, extraHeld?: boolean): Promise<{ login: string; token: string; extra?: string; pot?: true } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),
@@ -643,8 +645,8 @@ export interface Billing {
    *  such rule. */
   storageRoom?(tenant: string, addBytes?: number): Promise<{ status: number; code: string; message: string } | null>;
   /** Plan credit pays Claude only (owner, 8 and 10 Dec 2026; FOL-753 M3):
-   *  foldrun's tools, code_run and compute are paid from top-ups alone, with
-   *  no pay-as-you-go switch. Absent or false: the older rule. */
+   *  foldrun's tools, code_run and compute are paid from top-ups alone.
+   *  Absent or false: the older rule. */
   planClaudeOnly?(): boolean;
   /** The payer rule a piece of work was admitted under (FOL-784), read off
    *  its price snapshot (a run's `pricing`, a pod's stamp): true, plan credit
@@ -749,7 +751,7 @@ export interface Billing {
    *  transaction `t`, before its counters and the row (plan-admit, then the
    *  ledger lock). `costUsd` × `margin`: what it is held at, charged. Null: funded;
    *  else the refusal, and the transaction is rolled back. */
-  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; /** A wallet-only model (wallet-only.ts): funded from bought credit only, no pay-as-you-go switch needed. */ walletOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
+  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; /** A wallet-only model (wallet-only.ts): funded from bought credit only. */ walletOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
   /** FOL-713 B3c: before a pot call's close transaction (its row says
    *  payer_reason 'pot', whatever the switch says now): its account and the
    *  waiver, read once; null when the row is not the pot's. */
@@ -836,16 +838,14 @@ export interface Billing {
   /** The account's extra usage in its current period, or null without a
    *  live subscription. */
   extraUsage?(tenant: string): Promise<ExtraUsage | null>;
-  /** Whether `usd` more of extra usage fits under the account's monthly
-   *  limit now, counting what is spent and held. Null: it fits (or no
-   *  limit); else the refusal. Asked under the account's plan lock. */
+  /** Whether the wallet and monthly limit cover another `usd` beside holds.
+   *  Null: it fits. Asked under the account's plan lock. */
   /** `wallet`: the caller admitted the account as wallet-only — refused if
-   *  it no longer is. `finishing`: a run the wallet already paid for —
-   *  past the switch. `grace`: and on its finishing allowance past zero —
+   *  it no longer is. `grace`: a run on its finishing allowance past zero —
    *  past the money, never the limit. `startUsd`: the least free room to
    *  start. `usage`: extraUsage() as the caller just read it under the same
    *  lock — judged on that, not read again (absent: read here). */
-  extraUsageRoom?(tenant: string, usd: number, opts?: { finishing?: boolean; grace?: boolean; wallet?: boolean; startUsd?: number; usage?: ExtraUsage | null }): Promise<{ status: number; code: string; message: string } | null>;
+  extraUsageRoom?(tenant: string, usd: number, opts?: { grace?: boolean; wallet?: boolean; startUsd?: number; usage?: ExtraUsage | null }): Promise<{ status: number; code: string; message: string } | null>;
   /** The plan's cover for an account's compute (a run at dispatch, an
    *  account pod): like planCover, for no provider. Null: no plan. */
   computeCover?(tenant: string): Promise<PlanCover | null>;

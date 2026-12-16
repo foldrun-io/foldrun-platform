@@ -1388,7 +1388,7 @@ export const modelUsage = pgTable(
     coveredCountedAt: timestamp("covered_counted_at", { withTimezone: true }).default(sql`'1970-01-01 00:00:00+00'`),
     /** Why this call's payer is who it is, decided at admission (FOL-208):
      *  "plan" (room), "plan-finishing" (a run finishing past the allowance),
-     *  "wallet-extra-usage" (past the allowance, extra usage on), "wallet"
+     *  "wallet-extra-usage" (past the allowance), "wallet"
      *  (no plan for this call: none, or not its provider), "wallet-login"
      *  (a login key's extra usage). The supply is the provider column.
      *  Null on rows from before. */

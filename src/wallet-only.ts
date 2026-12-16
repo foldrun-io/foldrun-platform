@@ -38,8 +38,8 @@ export const WALLET_ONLY_UNFUNDED = "wallet_only_unfunded";
 export function walletOnlyProviders(): SupplyProviderName[] {
   // Once plan credit pays Claude only (billing().planClaudeOnly, owner 8 and
   // 10 Dec 2026), every provider but Anthropic is, whatever the list says:
-  // one left off it would otherwise reach the wallet as extra usage, by the
-  // switch, and draw a plan grant (Codex design review).
+  // one left off it would otherwise reach the wallet as extra usage
+  // and draw a plan grant (Codex design review).
   if (billing().enabled() && billing().planClaudeOnly?.() === true) return SUPPLY_PROVIDER_NAMES.filter((p) => p !== "anthropic");
   const raw = String(setting("models.supply.wallet_only") ?? "");
   // Never Anthropic: Claude is the subscription's, on the login pool, which
