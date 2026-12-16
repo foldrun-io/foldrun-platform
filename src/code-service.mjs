@@ -252,7 +252,7 @@ export function resolveOpPath(raw, roots) {
   // path.resolve folds `..` before links are followed and drops a trailing slash, which is not what the file system
   // (or bash) would do: such paths are refused rather than read another way (Codex review).
   if (raw.split("/").includes("..")) throw bad("path may not hold `..`: name the file directly");
-  if (raw.endsWith("/")) throw bad("path names a file, not a folder: no trailing /");
+  if (raw.endsWith("/") || raw === "." || raw.endsWith("/.")) throw bad("path names a file, not a folder: no trailing / or /.");
   const abs = path.resolve(roots.work, raw);
   const root = [roots.work, roots.tmp].find((r) => inside(path.resolve(r), abs));
   if (!root) throw bad(`path must be inside ${roots.work} or ${roots.tmp}`);

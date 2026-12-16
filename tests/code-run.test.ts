@@ -318,7 +318,7 @@ async function service(opts: Record<string, unknown> = {}) {
   const post = (body: unknown, tok = token) => cj.postCodeCall({ host: "127.0.0.1", port }, tok, body, new AbortController().signal);
   const SVC = { size: SMALL, rates: RATES, options: { size: "small" as const, timeout_s: 5 } };
   void SVC;
-  return { s, post, token, tmp };
+  return { s, post, token, tmp, work };
 }
 
 test("service: only the worker's token is served; each call id runs once, and a pod serves many ids", async () => {
@@ -486,7 +486,7 @@ test("file ops: one call at a time; no write over a pipe or a link to nothing; n
 });
 
 test("file ops: no `..` or trailing slash, input errors named as input, permissions kept, a pod never stranded (Codex review 4)", async () => {
-  const { s, post } = await service();
+  const { s, post, work } = await service();
   const run = async (id: string, body: Record<string, unknown>) => {
     const r = cj.readCodeStream(await post({ id, ...body }), JOB);
     assert.ok("result" in r, JSON.stringify(r));
@@ -495,13 +495,15 @@ test("file ops: no `..` or trailing slash, input errors named as input, permissi
   try {
     await run("q1", { op: "create", path: "existing.txt", file_text: "keep\n" });
     assert.match((await run("q2", { op: "create", path: "existing.txt/", file_text: "x" })).file_error!.message, /trailing/);
+    assert.match((await run("q2b", { op: "create", path: "existing.txt/.", file_text: "x" })).file_error!.message, /trailing/);
+    assert.equal(fs.readFileSync(path.join(work, "existing.txt"), "utf8"), "keep\n", "the file named before the slash is untouched");
     assert.match((await run("q3", { op: "view", path: "sub/../existing.txt" })).file_error!.message, /`\.\.`/);
     const nd = (await run("q4", { op: "create", path: "existing.txt/child", file_text: "x" })).file_error!;
     assert.deepEqual([nd.code, nd.message], ["invalid_tool_input", "a part of the path is a file, not a folder"]);
     assert.equal((await run("q5", { op: "create", path: "n".repeat(300), file_text: "x" })).file_error!.code, "invalid_tool_input");
     await run("m1", { command: "printf 'a\\n' > perm.txt; chmod 664 perm.txt", timeout_s: 5 });
     await run("m2", { op: "str_replace", path: "perm.txt", old_str: "a", new_str: "b" });
-    assert.equal((await run("m3", { command: "stat -f %Lp perm.txt 2>/dev/null || stat -c %a perm.txt", timeout_s: 5 })).stdout.trim(), "664");
+    assert.equal((fs.statSync(path.join(work, "perm.txt")).mode & 0o777).toString(8), "664");
     await run("r1", { command: "rm -rf tmp && echo x > tmp", timeout_s: 5 });
     assert.equal((await run("r2", { command: "rm tmp && echo recovered", timeout_s: 5 })).stdout, "recovered\n", "a file where TMPDIR was never strands the pod");
   } finally {
