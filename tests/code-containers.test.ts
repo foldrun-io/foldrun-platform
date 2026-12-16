@@ -1027,3 +1027,12 @@ test("a broken first call on a fresh pod: no pod-stop lookup (no earlier idle to
   assert.equal(asked, 0);
   assert.deepEqual(f.deleted, ["pod-1"]);
 });
+
+test("in-process: a container call marked sent with no send time, past its start deadline, is answered failed on a read", async () => {
+  const c = await box();
+  await inBox("cj_ux", c.id);
+  cj.patchJobForTests("cj_ux", { state: "sent", sentAt: null, startDeadline: Date.now() - 1_000 });
+  const a = await cj.waitCodeJob("cj_ux", 0);
+  assert.equal(a.ok, false);
+  assert.equal((await cj.getCodeJob("cj_ux"))?.state, "failed");
+});

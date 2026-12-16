@@ -348,6 +348,11 @@ export function memFinishedAt(id: string): number | null {
   return mem.get(id)?.finishedAt ?? null;
 }
 /** In-process only, synchronous: when a job went out (null: not sent, or taken back). */
+/** In-process only: a job as it is this moment, read synchronously (no await between it and what the caller does). */
+export function memJob(id: string): CodeJob | null {
+  return mem.get(id) ?? null;
+}
+
 export function memSentAt(id: string): number | null {
   return mem.get(id)?.sentAt ?? null;
 }
@@ -548,8 +553,20 @@ export function answerOf(j: CodeJob): CodeAnswer {
 /** Jobs not started by their start deadline (no worker serving, a worker lost before the call went out): failed,
  *  free. Run by the sweep, by each new claim (so a dead job never holds a live slot), and by a reader of a late job
  *  (so it is answered at its start deadline, not at the sweep's next pass). `id`: that job only. */
-export async function expireLateCodeJobs(q: { execute: ReturnType<typeof ormRequired>["execute"] } = ormRequired(), id: string | null = null): Promise<void> {
-  if (!databaseEnabled()) return;
+export async function expireLateCodeJobs(given?: { execute: ReturnType<typeof ormRequired>["execute"] }, id: string | null = null): Promise<void> {
+  if (!databaseEnabled()) {
+    // In-process: the same rule, on the one reader's ask (the sweep does the rest).
+    const now = Date.now();
+    for (const j of id === null ? mem.values() : [mem.get(id)].filter((x): x is CodeJob => !!x)) {
+      const unsent = j.state === "sent" && !!j.containerId && !j.sentAt;
+      if ((j.state === "queued" || j.state === "running" || unsent) && j.startDeadline < now) {
+        Object.assign(j, { state: "failed", chargeUsd: 0, input: { command: "" }, error: "timeout: it did not start before its start deadline; nothing ran", finishedAt: now });
+        memWake();
+      }
+    }
+    return;
+  }
+  const q = given ?? ormRequired();
   await q.execute(sql`
     WITH up AS (
       UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'timeout: it did not start before its start deadline; nothing ran', finished_at = now()

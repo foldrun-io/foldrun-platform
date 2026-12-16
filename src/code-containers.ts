@@ -29,7 +29,7 @@ import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
 // The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
-import { chargeTail, codeAtOnce, expireLateCodeJobs, getCodeJob, isFinal, liveOneCallJobs, memFinishedAt, memSentAt } from "./code-jobs.ts";
+import { chargeTail, codeAtOnce, expireLateCodeJobs, isFinal, liveOneCallJobs, memFinishedAt, memJob, memSentAt } from "./code-jobs.ts";
 
 /** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
 export const CONTAINER_IDLE_S = 300;
@@ -380,7 +380,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       if (c.state === "ended" && !c.tailJob && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
       if (c.state !== "live") continue;
       const free = !c.busyJob;
-      const busy = c.busyJob ? await getCodeJob(c.busyJob).catch(() => null) : null;
+      // Read at this moment (no await between it and the container's own fields: a release, a new call, cannot slip in).
+      const busy = c.busyJob ? memJob(c.busyJob) : null;
       // A container whose last call's idle is still open behind a sent call waits for it to be closed (above).
       if (c.busyJob && c.tailJob && c.tailJob !== c.busyJob && busy?.sentAt) continue;
       // Idle with a pod or none (made and never called, or its pod dropped): either way it holds a place.
@@ -528,7 +529,8 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt || (busy !== null && c.busyJob !== busy)) return null;
-    const next = await getCodeJob(c.busyJob);
+    // Read at this moment, with the container's fields above (an end recorded meanwhile cannot be overtaken).
+    const next = memJob(c.busyJob);
     if (!next?.sentAt || (onlyOver && !isFinal(next.state))) return null;
     const tail = c.tailJob;
     c.tailJob = null;
