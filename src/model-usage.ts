@@ -600,11 +600,7 @@ async function holdCall(
       // Cancellation locks the request before its usage rows. A new hold must
       // wait here before taking ledger or spend locks needed by an in-flight close.
       const batchAttempt = batchMeterAttempt.getStore();
-      if (batchAttempt) {
-        const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
-          WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${tenant} AND b.expires_at > clock_timestamp() FOR SHARE OF r`);
-        if (!live.rowCount) throw new Error("the batch attempt has ended");
-      }
+      if (batchAttempt && !await lockLiveBatchAttempt(t, tenant, batchAttempt)) throw new Error("the batch attempt has ended");
       await counting(t, tenant);
       if (fund) {
         const no = await fund(t);
@@ -631,6 +627,13 @@ class Rollback extends Error {
     super("rollback");
     this.result = result;
   }
+}
+
+/** Hold the running request through admission or artifact publication, ordered against cancellation. */
+export async function lockLiveBatchAttempt(t: Db, tenant: string, attempt: string) {
+  const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
+    WHERE r.state = 'running' AND r.attempt = ${attempt} AND b.tenant = ${tenant} AND b.expires_at > clock_timestamp() FOR SHARE OF r`);
+  return !!live.rowCount;
 }
 
 /** Make the counters not made yet from model_usage, in a transaction of

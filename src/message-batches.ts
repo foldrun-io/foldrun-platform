@@ -21,38 +21,74 @@ export interface BatchWork {
   toolExtras?: ToolExtras;
   continuation: ToolContinuation | null;
   loginRecordPending?: boolean;
+  settleLogin?: () => Promise<unknown>;
   tenant: string; key_id: string; customer: string | null; api_version: string | null; search: string | null; headers: Record<string, string>;
 }
-export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string; receipt?: Json };
+export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string; round?: string; receipt?: Json };
 
-export async function recordBatchLogin(pool: LoginPool, attempt: string, use: BatchLoginUse) {
+async function retrySettlement<T>(write: () => Promise<T>): Promise<T> {
+  for (let ms = 250; ; ms = Math.min(10_000, ms * 2)) {
+    try { return await write(); }
+    catch (e) {
+      if (!transientDatabaseError(e)) throw e;
+      await delay(ms);
+    }
+  }
+}
+
+export async function recordBatchLogin(pool: LoginPool, attempt: string, use: BatchLoginUse, batch?: Pick<BatchWork, "settleLogin">) {
   const usage = pool.batchUsage;
   const now = new Date(use.at);
   // Without provisional accounting, charge the round like a direct call before the next pick.
   if (!usage) return pool.record(use.who, use.call, now).catch(e => opsError("gateway.login_record_failed", e));
-  return txHolding(async (t, client) => {
-    const live = await t.select({ id: requests.batchId }).from(requests)
-      .where(and(eq(requests.attempt, attempt), eq(requests.state, "running"))).for("update");
-    if (!live.length) {
+  const round = use.round ?? crypto.randomUUID();
+  // After a lost COMMIT acknowledgement the request may already have expired
+  // and its receipts been settled. The transaction ID still resolves that write.
+  let committing: { xid: string; recorded: boolean | undefined } | undefined;
+  const write = () => txHolding(async (t, client) => {
+    const { rows: [tx] } = await t.execute<{ xid: string; uses: BatchLoginUse[] | null }>(sql`
+      SELECT pg_current_xact_id()::text AS xid, (SELECT coalesce(login_usage, '[]'::jsonb)
+        FROM message_batch_requests WHERE attempt = ${attempt} AND state = 'running' FOR UPDATE) AS uses`);
+    const previous = tx.uses?.find(saved => saved.round === round);
+    if (previous) return !!previous.receipt;
+    while (committing) {
+      const { rows: [prior] } = await t.execute(sql`SELECT pg_xact_status(${committing.xid}::xid8) AS status`);
+      if (prior.status === "committed") return committing.recorded;
+      if (prior.status === "aborted") break;
+      if (prior.status !== "in progress") throw new Error("could not resolve the batch login transaction");
+      await delay(250);
+    }
+    committing = undefined;
+    let recorded: boolean | undefined;
+    if (!tx.uses) {
       // The provider answered after expiry or revocation. Its login still carried the round.
       await onConnection(client, async () => pool.operatorRecord?.({ ...use.call, ...use.who }, now));
-      return;
+    } else {
+      // Roll back partial counters before saving the original use for settlement.
+      await client.query("SAVEPOINT batch_login_record");
+      let receipt: Json | undefined;
+      try {
+        receipt = await onConnection(client, () => usage.record(use.who, use.call, now));
+      } catch (e) {
+        await client.query("ROLLBACK TO SAVEPOINT batch_login_record");
+        opsError("gateway.batch_login_record_failed", e);
+      }
+      await client.query("RELEASE SAVEPOINT batch_login_record");
+      await t.execute(sql`UPDATE message_batch_requests
+        SET login_usage = coalesce(login_usage, '[]'::jsonb) || ${JSON.stringify([{ ...use, round, receipt }])}::jsonb
+        WHERE attempt = ${attempt} AND state = 'running'`);
+      recorded = !!receipt;
     }
-    // A pool can write more than one counter before it fails. Undo them all before
-    // saving the original use for the settlement worker to record exactly once.
-    await client.query("SAVEPOINT batch_login_record");
-    try {
-      use = { ...use, receipt: await onConnection(client, () => usage.record(use.who, use.call, now)) };
-    } catch (e) {
-      await client.query("ROLLBACK TO SAVEPOINT batch_login_record");
-      opsError("gateway.batch_login_record_failed", e);
-    }
-    await client.query("RELEASE SAVEPOINT batch_login_record");
-    await t.execute(sql`UPDATE message_batch_requests
-      SET login_usage = coalesce(login_usage, '[]'::jsonb) || ${JSON.stringify([use])}::jsonb
-      WHERE attempt = ${attempt} AND state = 'running'`);
-    return !!use.receipt;
+    committing = { xid: tx.xid, recorded };
+    return recorded;
   });
+  if (!batch) return retrySettlement(write);
+  try { return await write(); }
+  catch (e) {
+    if (!transientDatabaseError(e)) throw e;
+    batch.settleLogin = write;
+    return false;
+  }
 }
 
 // Install missing provisional receipts before the next pick. Counter writes and
@@ -420,14 +456,14 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
     retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));
   }
   // A lost commit acknowledgement retries only the result write. The claim fences the retry.
-  for (let ms = 250; ; ms = Math.min(10_000, ms * 2)) {
-    try { return await finish(w, result, { retryAt, continuation: w.continuation, busyRetry: !w.loginRecordPending }); }
-    catch (e) {
-      if (e instanceof BatchError && e.status === 404) return;
-      if (!transientDatabaseError(e)) throw e;
-      await delay(ms);
+  await retrySettlement(async () => {
+    if (w.settleLogin) {
+      await w.settleLogin();
+      w.settleLogin = undefined;
     }
-  }
+    try { await finish(w, result, { retryAt, continuation: w.continuation, busyRetry: !w.loginRecordPending }); }
+    catch (e) { if (!(e instanceof BatchError && e.status === 404)) throw e; }
+  });
 }
 
 async function settleBatchCalls(stopped: () => boolean) {

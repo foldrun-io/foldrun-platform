@@ -50,7 +50,7 @@ import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountDir, assertSafeName } from "../../foldrun-core/src/store.ts";
 import { putFile } from "../../foldrun-core/src/storage.ts";
 import { databaseEnabled, orm, tx, type Db } from "./db.ts";
-import { batchMeterAttempt } from "./model-usage.ts";
+import { batchMeterAttempt, lockLiveBatchAttempt } from "./model-usage.ts";
 import { extractArtifacts, extractJobs, modelUsage } from "./schema.ts";
 import { rateLimit } from "./cache.ts";
 import { SEGMENT_TIMEOUT_MS, speechConfiguredFor, TranscribeError, transcribeWav } from "./transcribe.ts";
@@ -277,8 +277,9 @@ async function writeArtifact(tenant: string, sha: string, key: string, engineSpe
       const ids = hold.splitHoldId ? [hold.holdId, hold.splitHoldId] : [hold.holdId];
       await tx(async t => {
         const held = and(eq(modelUsage.batchAttempt, attempt), inArray(modelUsage.id, ids));
-        const rows = await t.select({ billable: modelUsage.batchBillable }).from(modelUsage).where(held).for("update");
-        if (!rows.length || rows.some(row => row.billable === false)) return;
+        // A successful zero-cost close has already released its hold. Fence publication
+        // on the request itself, in the same lock order as cancellation and settlement.
+        if (!await lockLiveBatchAttempt(t, tenant, attempt)) return;
         // Only the extraction that published the artifact earns the failed-item exception.
         if ((await insert(t)).rowCount) await t.update(modelUsage).set({ batchArtifactSaved: true })
           .where(held);

@@ -2139,7 +2139,7 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
  *  foldrun's models): a gateway key's own job, or — for a run's call that
  *  came through the egress proxy — the run and its step. */
 export interface ModelCallOptions {
-  batch?: Pick<BatchWork, "attempt" | "continuation" | "loginRecordPending">;
+  batch?: Pick<BatchWork, "attempt" | "continuation" | "loginRecordPending" | "settleLogin">;
   /** Provider metadata shared across the rounds of one batch tool loop. */
   toolCallExtras?: ToolCallExtras;
   method: string;
@@ -2500,7 +2500,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     }
     configs = serverToolsOf(json);
     const id = requestedContainer(json, configs);
-    if (id) {
+    if (id && !opts.batch?.continuation) {
       const box = await getCodeContainer(who.tenant, id);
       if (!box) return fail(res, 400, `Container ${id} was not found.`, { "x-should-retry": "false" });
       if (box.state === "ended") return fail(res, 400, `Container ${id} has expired. Send the request again without the container parameter to get a new container.`, { "x-should-retry": "false" });
@@ -3880,7 +3880,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const now = new Date();
     const batchAttempt = batchMeterAttempt.getStore();
     if (batchAttempt && !metered && call.usage) {
-      const recorded = await recordBatchLogin(pooled.pool, batchAttempt, { who: caller, call, at: now.toISOString() });
+      const recorded = await recordBatchLogin(pooled.pool, batchAttempt, { who: caller, call, at: now.toISOString() }, opts.batch);
       if (recorded === false && opts.batch) opts.batch.loginRecordPending = true;
     } else {
       await pooled.pool.record(caller, call, now).catch((e) => opsError("gateway.login_record_failed", e));
