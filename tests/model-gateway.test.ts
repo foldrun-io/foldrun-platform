@@ -1329,7 +1329,8 @@ test("a wallet team's call reads its extra usage once under the plan lock and th
     planCover: async () => null,
     planLock: async (_t, fn) => { locked = true; try { return await fn(); } finally { locked = false; } },
     entitlement: async () => ({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false }) as never,
-    extraUsage: async () => { reads++; if (locked) readsInLock.push(reads); return { ...x }; },
+    // The read under the lock sees another call's hold; the one before it did not.
+    extraUsage: async () => { reads++; if (locked) readsInLock.push(reads); return { ...x, heldUsd: locked ? 2 : 0 }; },
     extraUsageRoom: async (_t, _usd, opts) => { handed.push(opts); return null; },
   });
   try {
@@ -1337,9 +1338,9 @@ test("a wallet team's call reads its extra usage once under the plan lock and th
     assert.ok("metered" in out, JSON.stringify(out));
     assert.equal(readsInLock.length, 1, `one read under the lock, not ${readsInLock.length}`);
     assert.equal(handed.length, 1);
-    const opts = handed[0] as { wallet?: boolean; usage?: { capUsd: number; spentUsd: number } };
+    const opts = handed[0] as { wallet?: boolean; usage?: { capUsd: number; spentUsd: number; heldUsd: number } };
     assert.equal(opts.wallet, true);
-    assert.deepEqual({ capUsd: opts.usage?.capUsd, spentUsd: opts.usage?.spentUsd }, { capUsd: 50, spentUsd: 1 }, "the room is handed the read it is judged on");
+    assert.deepEqual({ capUsd: opts.usage?.capUsd, spentUsd: opts.usage?.spentUsd, heldUsd: opts.usage?.heldUsd }, { capUsd: 50, spentUsd: 1, heldUsd: 2 }, "the room is handed the read made under the lock, not the one before it");
     // Switched off while the call waited for the lock: the read under it
     // still decides, as before.
     let n = 0;
