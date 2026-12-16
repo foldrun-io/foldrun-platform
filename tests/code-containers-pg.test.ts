@@ -516,4 +516,25 @@ if (!url) {
     await boxes.closeEndedTails();
     assert.ok([19, 20, 21].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
+
+  test("on Postgres: a container call marked sent has no send time until its final check (a worker lost between them sent nothing)", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    await queue(t, `cj_${t}_ms`, c.id);
+    const job = await cj.claimForTests(deps().d, t);
+    assert.ok(job && job.containerId === c.id);
+    assert.equal(await cj.markSentForTests(job, "pod-x"), true);
+    const row = (await orm().execute(sql`SELECT state, sent_at FROM code_jobs WHERE id = ${job.id}`)).rows[0] as { state: string; sent_at: unknown };
+    assert.equal(row.state, "sent");
+    assert.equal(row.sent_at, null);
+  });
+
+  test("on Postgres: a lost call that ran and was cancelled (output not kept, seconds charged) keeps the idle before it when its pod is gone", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "cx");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = 'pod-cx', pod_at = now() - interval '600 seconds' WHERE id = ${c.id}`);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'cancelled', result = NULL, charged_secs = 3, sent_at = now() - interval '240 seconds', finished_at = now() - interval '230 seconds' WHERE id = ${next}`);
+    await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
+    assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+  });
 }

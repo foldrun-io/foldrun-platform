@@ -554,8 +554,9 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
           coalesce(CASE
             WHEN ${S}::jsonb ? c.pod_name THEN CASE WHEN (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END
             -- Not listed, and named before the listing's minute: gone, when unknown (no idle past the last call's end).
-            -- (Unless the next call ran, its result kept: the pod was alive at its send.)
-            WHEN ${S}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${missingBefore === null ? null : new Date(missingBefore)}::timestamptz AND b.result IS NULL THEN c.last_end_at
+            -- (Unless the next call ran — seconds charged, a cancelled one's too, whose output is not kept: the pod was
+            -- alive at its send.)
+            WHEN ${S}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${missingBefore === null ? null : new Date(missingBefore)}::timestamptz AND b.result IS NULL AND coalesce(b.charged_secs, 0) = 0 THEN c.last_end_at
           END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
         FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))

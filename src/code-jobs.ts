@@ -823,6 +823,7 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
 
 /** One claim, of one account's jobs only: the Postgres tests' way in. */
 export const claimForTests = (deps: CodeJobDeps, tenant: string) => claim(deps, Date.now(), tenant);
+export const markSentForTests = (job: CodeJob, pod: string) => markSent(job, pod);
 /** For tests: change an in-process job's row as time would. */
 export function patchJobForTests(id: string, patch: Partial<CodeJob>): void {
   const j = mem.get(id);
@@ -837,11 +838,13 @@ async function markSent(job: CodeJob, pod: string): Promise<boolean> {
   if (!databaseEnabled()) {
     const j = mem.get(job.id);
     if (!j || j.state !== "running" || j.worker !== WORKER || j.cancelRequested || j.startDeadline <= Date.now() + margin * 1000) return false;
-    Object.assign(j, { state: "sent", podName: pod, sentAt: Date.now() });
+    // A container call's send time is set at the final check (mayStillSend), never here: a worker lost between the two
+    // sent nothing, and its container's idle goes on.
+    Object.assign(j, { state: "sent", podName: pod, sentAt: j.containerId ? null : Date.now() });
     return true;
   }
   const r = await ormRequired().execute(sql`
-    UPDATE code_jobs SET state = 'sent', pod_name = ${pod}, sent_at = now()
+    UPDATE code_jobs SET state = 'sent', pod_name = ${pod}, sent_at = CASE WHEN container_id IS NULL THEN now() END
     WHERE id = ${job.id} AND state = 'running' AND worker = ${WORKER} AND NOT cancel_requested AND start_deadline > now() + make_interval(secs => ${margin})`);
   return (r.rowCount ?? 0) === 1;
 }
