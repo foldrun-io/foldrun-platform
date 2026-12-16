@@ -35,7 +35,7 @@ import { loadedInConversation, referencedInConversation, searchTools, TOOL_SEARC
 
 type Json = Record<string, unknown>;
 type Block = Json & { type: string };
-type Message = { role: "user" | "assistant" | "system"; content: string | Block[] };
+type Message = { role: "user" | "assistant" | "system"; content: string | Block[]; clear_at?: "next_user_message" | "never" | null; output_config?: Json | null };
 
 /** The kinds this door runs. */
 export type ToolKind = "search" | "fetch" | "browse" | "debate" | "review" | "extract" | "docs" | "code" | "exec" | "tool_search" | "advisor";
@@ -230,7 +230,7 @@ export const SECOND_LIMITS = {
   model_unavailable: "this model is unavailable",
   billing_error: "billing refused this model call",
 };
-export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "payment_required" | "too_many_requests" | "unavailable" | "overloaded" | "execution_time_exceeded";
+export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "model_not_found" | "payment_required" | "too_many_requests" | "unavailable" | "overloaded" | "execution_time_exceeded";
 /** What the second model said, the model that said it, and its tokens (billed at its own price). */
 export interface ConsultResult {
   model: string;
@@ -867,7 +867,7 @@ export function lowerMessages(messages: Message[]): Message[] {
   };
   for (const m of messages) {
     if (m.role !== "assistant" || typeof m.content === "string") {
-      push({ role: m.role, content: typeof m.content === "string" ? m.content : m.content.filter((b) => b.type !== "server_tool_use" && !isResultBlock(b)) });
+      push({ ...m, content: typeof m.content === "string" ? m.content : m.content.filter((b) => b.type !== "server_tool_use" && !isResultBlock(b)) });
       continue;
     }
     let cur: Block[] = [];
@@ -1407,7 +1407,7 @@ function advisorErrorCode(code: string): string {
   if (code === "model_not_allowed") return "model_not_found";
   if (code === "input_too_long") return "prompt_too_long";
   if (Object.hasOwn(SECOND_LIMITS, code)) return code;
-  return ["max_uses_exceeded", "too_many_requests", "prompt_too_long", "overloaded", "execution_time_exceeded", "wallet_only_unfunded"].includes(code) ? code : "unavailable";
+  return ["max_uses_exceeded", "too_many_requests", "prompt_too_long", "model_not_found", "overloaded", "execution_time_exceeded", "wallet_only_unfunded"].includes(code) ? code : "unavailable";
 }
 
 /** What the advisor is shown: the executor's whole conversation as quoted text — its system prompt, its tools, every
@@ -1441,7 +1441,12 @@ export function advisorTranscriptParts(view: { system?: unknown; tools?: unknown
     // Evidence the executor read is the advisor's to read too: a search result's title, source and text, a document
     // given as text, a compaction's summary. Binary data is named, never sent.
     const src = (b.source ?? {}) as Json;
-    if (b.type === "document") return src.type === "text" && typeof src.data === "string" ? `[a document${typeof b.title === "string" ? `: ${b.title}` : ""}]\n${src.data}` : `[a document${typeof b.title === "string" ? `: ${b.title}` : ""}]`;
+    if (b.type === "document") {
+      const label = `[a document${typeof b.title === "string" ? `: ${b.title}` : ""}]`;
+      const content = src.type === "content" ? src.content : src.type === "text" ? src.data : undefined;
+      const text = typeof content === "string" ? content : Array.isArray(content) ? content.map(blockText).join("\n") : "";
+      return text ? `${label}\n${text}` : label;
+    }
     if (b.type === "search_result") {
       const body = Array.isArray(b.content) ? (b.content as Block[]).map(blockText).join("\n") : "";
       return `[search result: ${String(b.title ?? "")} (${String(b.source ?? "")})]\n${body}`;
@@ -1450,7 +1455,9 @@ export function advisorTranscriptParts(view: { system?: unknown; tools?: unknown
     if (typeof b.text === "string") return `[${b.type}]\n${b.text}`;
     return `[${b.type}]`;
   };
-  for (const m of view.messages) {
+  const lastUser = view.messages.findLastIndex((m) => m.role === "user");
+  for (const [i, m] of view.messages.entries()) {
+    if (m.role === "system" && m.clear_at === "next_user_message" && i < lastUser) continue;
     const text = typeof m.content === "string" ? m.content : m.content.map(blockText).filter(Boolean).join("\n");
     if (text.trim()) turns.push(`<${m.role}>\n${text}\n</${m.role}>`);
   }
@@ -1554,8 +1561,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       let room = RESULT_TEXT_MAX - note.length - ADVISOR_SHOWN_PREFIX.length;
       if (/[\ud800-\udbff]/.test(body[room - 1] ?? "")) room--;
       const text = `${body.slice(0, room)}${note}`;
-      // stop_reason only when the tool set max_tokens, as Anthropic gives it.
-      const block: Block = { type: RESULT_TYPE.advisor, content: { type: "advisor_result", text, ...(c.max_tokens !== undefined ? { stop_reason: got.result.stop_reason ?? "end_turn" } : {}) } };
+      const block: Block = { type: RESULT_TYPE.advisor, content: { type: "advisor_result", text, stop_reason: got.result.stop_reason ?? null } };
       return { block, ...resultText(block) };
     }
     if (c.kind === "debate") {

@@ -2480,14 +2480,13 @@ export async function callSecondModel(
       cap.end();
     });
     const head = await cap.head;
-    // Read to its end either way, so the call settles at what it used; kept
-    // only for an answer, and only up to a bound no real answer reaches.
+    // Drain every response so the call settles. Keep answers and refusals whose bodies distinguish billing or advisor errors.
+    const keepBody = [200, 400, 402, 404, 502, 503, 529].includes(head.status);
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const ch of cap.out as AsyncIterable<Buffer>) {
       size += ch.length;
-      // A 402's own answer is kept too (small): its code says whether it is the top-ups' (FOL-784).
-      if ((head.status === 200 || head.status === 402 || head.status === 400 || head.status === 503 || head.status === 529) && size <= SECOND_REPLY_MAX) chunks.push(ch);
+      if (keepBody && size <= SECOND_REPLY_MAX) chunks.push(ch);
     }
     // Its hold is closed before anything else asks for one: an open estimate
     // would count against the key's limit (Codex review, FOL-416).
@@ -2528,11 +2527,12 @@ export async function callSecondModel(
       // A translated provider's refusal says its reason in a header; an Anthropic one is relayed as Anthropic wrote it,
       // with no foldrun fields; the door's own carries foldrun's catalog fields (Codex r4, r5).
       const said = head.headers[PROVIDER_SAID];
-      const why = typeof said === "string" ? said : upstreamReason(head.status, typeof e?.type === "string" ? e.type : null, typeof e?.message === "string" ? e.message : null);
-      if (head.status === 400 && why === "prompt_too_long") return refused("input_too_long");
       const doorMade = typeof said !== "string" && (typeof e?.code === "string" || e?.foldrun !== undefined);
+      const why = said ?? providerReason(head.status, !doorMade && typeof e?.type === "string" ? e.type : null, typeof e?.code === "string" ? e.code : "", typeof e?.message === "string" ? e.message : "");
+      if (head.status === 400 && why === "prompt_too_long") return refused("input_too_long");
+      if (head.status === 404 && why === "unknown_model") return refused("model_not_found", head.headers[UNSENT] !== "1");
       if (why === "overloaded" && !doorMade) return refused("overloaded", head.headers[UNSENT] !== "1");
-      if (head.status === 504) return refused("execution_time_exceeded", head.headers[UNSENT] !== "1");
+      if (head.status === 504 || (head.status === 502 && e?.code === "provider_idle_timeout")) return refused("execution_time_exceeded", head.headers[UNSENT] !== "1");
     }
     if (head.status !== 200) return head.status === 429 ? refused("too_many_requests") : refused("unavailable", head.headers[UNSENT] !== "1");
     if (size > SECOND_REPLY_MAX) return refused("unavailable", true);
@@ -3296,10 +3296,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
 
   const abort = new AbortController();
-  let idle = setTimeout(() => abort.abort(new Error("no reply from the model provider")), IDLE_MS);
+  const onIdle = () => abort.abort(new DOMException("no reply from the model provider", "TimeoutError"));
+  let idle = setTimeout(onIdle, IDLE_MS);
   const quiet = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => abort.abort(new Error("no reply from the model provider")), IDLE_MS);
+    idle = setTimeout(onIdle, IDLE_MS);
   };
   res.on("close", () => {
     clearTimeout(idle);
@@ -3521,9 +3522,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Closed at nothing, it says so (UNSENT), so a caller inside the door
       // (debate, review) gives back what it held; a close that did not land
       // may still be settled at its estimate, so it does not.
+      const reason = abort.signal.reason?.name === "TimeoutError" ? "provider_idle_timeout" : undefined;
       const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
       clearTimeout(idle);
-      return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`, free ? { [UNSENT]: "1" } : {});
+      return fail(res, 502, `could not reach the model provider: ${threw instanceof Error ? threw.message : String(threw)}`, free ? { [UNSENT]: "1" } : {}, reason);
     }
     opsLog("warn", "gateway.upstream_retry", { provider, status: reply ? reply.status : 0, ...(code ? { code } : {}), tenant: who.tenant, key: who.keyId });
     if (reply) {
@@ -3799,6 +3801,7 @@ export function providerReason(status: number, type: string | null, code: string
   // Case as the provider wrote it, either way. string_above_max_length is one field too long (a tool's name), not the
   // context: left to the words (Codex r7).
   const c = code.toLowerCase();
+  if (status === 404 && (type === "not_found_error" || c === "model_not_found" || c === "unknown_model")) return "unknown_model";
   if (c === "context_length_exceeded") return "prompt_too_long";
   if (c === "rate_limit_exceeded" || c === "insufficient_quota") return "rate_limit";
   if (c === "server_overloaded" || c === "overloaded" || c === "engine_overloaded") return "overloaded";

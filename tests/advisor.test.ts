@@ -53,7 +53,7 @@ test("a turn: the executor calls advisor, the advisor model is shown the whole c
   };
   const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), rounds.shift()!), runners(async (q) => {
     asked.push(q);
-    return { result: { model: "claude-opus-5-5", text: "1. Read parser.ts. 2. Run the failing test.", usage: { input_tokens: 900, output_tokens: 40 }, stop_reason: "end_turn" }, via: "anthropic" };
+    return { result: { model: "claude-opus-5-5", text: "1. Read parser.ts. 2. Run the failing test.", usage: { input_tokens: 900, output_tokens: 40 }, stop_reason: "max_tokens" }, via: "anthropic" };
   }));
   assert.equal(asked.length, 1);
   const q = asked[0]!;
@@ -66,7 +66,7 @@ test("a turn: the executor calls advisor, the advisor model is shown the whole c
   const msg = out.body as Json;
   const content = msg.content as Json[];
   assert.deepEqual(content.map((b) => [b.type, b.name ?? null]), [["text", null], ["server_tool_use", "advisor"], ["advisor_tool_result", null], ["text", null]]);
-  assert.deepEqual(content[2]!.content, { type: "advisor_result", text: "1. Read parser.ts. 2. Run the failing test." }, "no stop_reason when the tool set no max_tokens");
+  assert.deepEqual(content[2]!.content, { type: "advisor_result", text: "1. Read parser.ts. 2. Run the failing test.\n\n[Advisor output truncated at max_tokens=4096.]", stop_reason: "max_tokens" });
   const usage = msg.usage as Json;
   assert.equal(usage.input_tokens, 20, "the top-level counts are the executor's alone");
   assert.deepEqual(usage.iterations, [
@@ -80,21 +80,40 @@ test("a turn: the executor calls advisor, the advisor model is shown the whole c
   assert.deepEqual((sent[0]!.tools as Json[])[0], { name: "advisor", description: (sent[0]!.tools as Json[])[0]!.description, input_schema: { type: "object", properties: {} } });
 });
 
-test("max_tokens and caching reach the advisor's call; its stop_reason is shown when max_tokens was set", async () => {
+test("max_tokens and caching reach the advisor's call; a missing provider stop reason is null", async () => {
   let q: Parameters<Consult>[0] | null = null;
   const rounds = [reply([{ type: "tool_use", id: "toolu_1", name: "advisor", input: {} }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const body = { model: "m", max_tokens: 100, tools: [{ ...ADVISOR, max_tokens: 2048, caching: { type: "ephemeral", ttl: "5m" } }], messages: [{ role: "user", content: "go" }] };
-  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, runners(async (x) => ((q = x), { result: { model: "claude-opus-5-5", text: "plan", usage: { input_tokens: 1, output_tokens: 1 }, stop_reason: "max_tokens" }, via: "anthropic" })));
+  const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, runners(async (x) => ((q = x), { result: { model: "claude-opus-5-5", text: "plan", usage: { input_tokens: 1, output_tokens: 1 } }, via: "anthropic" })));
   assert.equal(q!.maxTokens, 2048);
   assert.equal(q!.cacheTtl, "5m");
   assert.equal(q!.promptParts!.join("\n\n"), q!.prompt, "the parts are the prompt, cut where the next call's prompt still matches");
   assert.ok(q!.promptParts!.length >= 3);
-  assert.deepEqual(((out.body as Json).content as Json[])[1]!.content, { type: "advisor_result", text: "plan\n\n[Advisor output truncated at max_tokens=2048.]", stop_reason: "max_tokens" }, "Anthropic's truncation note, for the executor too");
+  assert.deepEqual(((out.body as Json).content as Json[])[1]!.content, { type: "advisor_result", text: "plan", stop_reason: null });
+});
+
+test("an optional advisor preserves system message controls; its transcript skips expired instructions", () => {
+  const temporary = { role: "system", clear_at: "next_user_message", output_config: { effort: "high" } } as const;
+  const messages = [
+    { ...temporary, content: "Expired instruction" },
+    { role: "system", content: "Persistent instruction" } as const,
+    { role: "user", content: "Continue" } as const,
+    { ...temporary, content: [{ type: "text", text: "Current instruction" }] },
+  ];
+  const body = { messages, tools: [ADVISOR] };
+  const lowered = st.lowerRequest(body, st.serverToolsOf(body)!);
+  assert.deepEqual(lowered.messages, messages);
+  const transcript = st.advisorTranscript({ messages });
+  assert.doesNotMatch(transcript, /Expired instruction/);
+  assert.match(transcript, /Persistent instruction/);
+  assert.match(transcript, /Current instruction/);
 });
 
 test("errors in Anthropic's codes; the executor carries on; max_uses counted across a paused turn", async () => {
   const cases: [Awaited<ReturnType<Consult>>, string][] = [
     [{ error: "model_not_allowed" }, "model_not_found"],
+    [{ error: "model_not_found" }, "model_not_found"],
+    [{ error: "execution_time_exceeded" }, "execution_time_exceeded"],
     [{ error: "too_many_requests" }, "too_many_requests"],
     [{ error: "payment_required" }, "unavailable"],
     [{ error: "extra_usage_cap" }, "extra_usage_cap"],
@@ -179,6 +198,13 @@ test("the transcript: system prompt, tools, turns in order; thinking left out; i
   const ev = st.advisorTranscript({ messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: [{ type: "search_result", title: "Docs page", source: "https://x.dev/a", content: [{ type: "text", text: "THE-EVIDENCE" }] }] }, { type: "document", title: "spec", source: { type: "text", media_type: "text/plain", data: "SPEC-TEXT" } }] }] as never });
   assert.match(ev, /search result: Docs page \(https:\/\/x\.dev\/a\)\]\nTHE-EVIDENCE/, "the evidence the executor read");
   assert.match(ev, /\[a document: spec\]\nSPEC-TEXT/);
+  const documents = st.advisorTranscript({ messages: [{ role: "user", content: [
+    { type: "document", title: "brief", source: { type: "content", content: "Brief text" } },
+    { type: "document", source: { type: "content", content: [{ type: "text", text: "First" }, { type: "image", source: { type: "base64", data: "IMAGE-DATA" } }, { type: "text", text: "Last" }] } },
+  ] }] });
+  assert.match(documents, /\[a document: brief\]\nBrief text/);
+  assert.match(documents, /\[a document\]\nFirst\n\[an image\]\nLast/);
+  assert.doesNotMatch(documents, /IMAGE-DATA/);
 });
 
 test("a conversation too long for the advisor is prompt_too_long, before any call", async () => {

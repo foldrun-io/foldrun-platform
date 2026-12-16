@@ -2855,6 +2855,38 @@ async function withRetryEnv(env: Record<string, string>, body: () => Promise<voi
   }
 }
 
+test("advisor distinguishes missing models, the gateway idle timeout and connection failures", async (t) => {
+  const { hop_ } = await import("../src/ssrf.ts");
+  const upstream = t.mock.method(hop_, "fetch");
+  await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, () => withDoor({}, {}, async () => {
+    const ask = async (model: string) => {
+      const result = await door.callSecondModel(
+        { req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "k1", grant: { credential: "account", capUsd: null, dailyUsd: null } }, customer: null, isGone: () => false },
+        { tenant: "acme", kind: "coding", job: "gateway:k1" }, "anthropic", { model, system: "s", prompt: "p", maxTokens: 1024, sameProvider: true },
+      );
+      assert.ok("error" in result);
+      return result.error;
+    };
+    const missing = (error: object) => Response.json({ error }, { status: 404 });
+    upstream.mock.mockImplementation(async () => missing({ type: "not_found_error", message: "model: claude-x" }));
+    assert.equal(await ask("claude-x"), "model_not_found");
+    upstream.mock.mockImplementation(async () => missing({ code: "model_not_found", message: "No such deployment" }));
+    assert.equal(await ask("openai/gpt-x"), "model_not_found");
+    upstream.mock.mockImplementation(async () => missing({ message: "Route missing" }));
+    assert.equal(await ask("openai/gpt-x"), "unavailable");
+    upstream.mock.mockImplementation(async () => { throw new Error("no reply from the model provider"); });
+    assert.equal(await ask("claude-x"), "unavailable");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    upstream.mock.mockImplementation(async (_url: string, init: RequestInit) => {
+      t.mock.timers.tick(10 * 60_000);
+      init.signal!.throwIfAborted();
+      assert.fail("the idle timer should abort the provider request");
+    });
+    assert.equal(await ask("claude-x"), "execution_time_exceeded");
+    t.mock.timers.reset();
+  }));
+});
+
 test("a busy provider is asked again and the call is charged once; one that stays busy comes back as it was, charged nothing", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_retry", { id: "kretry" });
