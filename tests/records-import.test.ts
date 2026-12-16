@@ -532,20 +532,23 @@ if (!url) {
   test("a process kept busy in record calls acknowledges every time it re-reads the routing, so the barrier never stops waiting for it while it may write files (Codex review)", async () => {
     const { pgSyncOne } = await import("../src/pg-sync.ts");
     const { startRoutingWatch, stopRoutingWatch, routingBeat, routingPod, routeOf } = await import("../src/records-routing.ts");
+    let realNow: (() => number) | null = null;
     startRoutingWatch();
     try {
       await routingBeat();
       // Its last beat long ago, as if its event loop had been busy since.
       pgSyncOne("UPDATE records_routing_pods SET beat_at = now() - interval '1 hour', gen = -1 WHERE pod = $1", [routingPod()]);
-      process.env.FOLDRUN_RECORDS_ROUTING_LEASE_MS = "20";
-      const pause = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.wait(pause, 0, 0, 40); // the lease runs out with the thread never yielding
+      // The lease runs out with the thread never yielding: the clock the routing reads is moved on by
+      // an hour. A 20 ms lease with a real pause failed on a loaded runner, where the read and its
+      // acknowledgement (two synchronous round trips) took longer than the lease itself.
+      realNow = performance.now.bind(performance);
+      performance.now = () => realNow!() + 3_600_000;
       assert.equal(routeOf(T, "desk"), "files", "re-read synchronously");
       const row = pgSyncOne("SELECT gen, beat_at > now() - interval '5 seconds' AS fresh FROM records_routing_pods WHERE pod = $1", [routingPod()]).rows[0];
       assert.equal(row.fresh, true, "and acknowledged in the same breath");
       assert.ok(Number(row.gen) >= 0);
     } finally {
-      delete process.env.FOLDRUN_RECORDS_ROUTING_LEASE_MS;
+      if (realNow) performance.now = realNow;
       await stopRoutingWatch();
     }
   });
