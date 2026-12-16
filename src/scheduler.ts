@@ -1511,7 +1511,15 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
     void (async () => {
       const jobs = await import("./code-jobs.ts");
       const deps = await jobs.codeJobDeps();
-      const n = await (await import("./code-containers.ts")).sweepCodeContainers(deps.deletePod, () => true);
+      const boxes = await import("./code-containers.ts");
+      // Pods that died between calls first: their containers end when the pod stopped, so idle is charged only while
+      // a pod lived (one cluster listing, only when a container holds a pod).
+      if ([...(await boxes.liveContainerPods()).values()].some((c) => c.pod)) {
+        const asOf = Date.now();
+        const states = await (await import("./code-pods.ts")).codePodStates().catch(() => null);
+        if (states) await boxes.reconcileContainerPods(states, deps.deletePod, asOf);
+      }
+      const n = await boxes.sweepCodeContainers(deps.deletePod, () => true);
       if (n) opsLog("info", "scheduler.code_containers_ended", { count: n });
       // Container calls whose idle after them is over (closed at the next call's take or the container's end) are
       // settled at their whole charge.

@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, USABLE_SQL, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, USABLE_SQL, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -302,6 +302,8 @@ export interface CodeJob {
   createdAt: number;
   finishedAt: number | null;
   settledAt: number | null;
+  /** When it went out to its pod (code_jobs.sent_at); null: never sent, or sent and taken back before anything went. */
+  sentAt?: number | null;
 }
 export type CodeAnswer = { ok: true; id: string; result: CodeResult; replayed?: true } | { ok: false; id: string | null; error: CodeErrorCode; message: string; running?: true };
 
@@ -325,13 +327,13 @@ export const codeFingerprint = (input: CodeCall, options: Partial<CodeOptions>) 
 type Row = {
   id: string; tenant: string; key_id: string | null; customer: string | null; invocation: string | null; fingerprint: string; input: CodeCall; options: CodeOptions; size: CodeSize; rates: CodeRates | null; container_id?: string | null;
   hold_id: string | null; hold2_id?: string | null; hold_usd?: string | number | null; state: JobState; cancel_requested: boolean; worker: string | null; pod_name: string | null; result: CodeResult | null; error: string | null; charge_usd: string | number | null;
-  not_before: Date | string; start_deadline: Date | string; deadline: Date | string; created_at: Date | string; finished_at?: Date | string | null; settled_at: Date | string | null;
+  not_before: Date | string; start_deadline: Date | string; deadline: Date | string; created_at: Date | string; finished_at?: Date | string | null; settled_at: Date | string | null; sent_at?: Date | string | null;
 };
 const ms = (d: Date | string) => new Date(d).getTime();
 const fromRow = (r: Row): CodeJob => ({
   id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates, containerId: r.container_id ?? null,
   holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
-  chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
+  chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, sentAt: r.sent_at ? ms(r.sent_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
 
 export async function getCodeJob(id: string): Promise<CodeJob | null> {
@@ -802,17 +804,29 @@ export function patchJobForTests(id: string, patch: Partial<CodeJob>): void {
 /** running → sent, only for a job still ours, not cancelled, before its
  *  start deadline: the conditional write before the one call. */
 async function markSent(job: CodeJob, pod: string): Promise<boolean> {
+  // A container call goes out with room before its start deadline: the send then ends its container's last idle.
+  const margin = job.containerId ? 2 : 0;
   if (!databaseEnabled()) {
     const j = mem.get(job.id);
-    if (!j || j.state !== "running" || j.worker !== WORKER || j.cancelRequested || j.startDeadline <= Date.now()) return false;
-    j.state = "sent";
-    j.podName = pod;
+    if (!j || j.state !== "running" || j.worker !== WORKER || j.cancelRequested || j.startDeadline <= Date.now() + margin * 1000) return false;
+    Object.assign(j, { state: "sent", podName: pod, sentAt: Date.now() });
     return true;
   }
   const r = await ormRequired().execute(sql`
     UPDATE code_jobs SET state = 'sent', pod_name = ${pod}, sent_at = now()
-    WHERE id = ${job.id} AND state = 'running' AND worker = ${WORKER} AND NOT cancel_requested AND start_deadline > now()`);
+    WHERE id = ${job.id} AND state = 'running' AND worker = ${WORKER} AND NOT cancel_requested AND start_deadline > now() + make_interval(secs => ${margin})`);
   return (r.rowCount ?? 0) === 1;
+}
+
+/** A call marked sent that was stopped before anything went out: not a send (its container's last call's idle runs
+ *  on past it). */
+async function unmarkSent(id: string): Promise<void> {
+  if (!databaseEnabled()) {
+    const j = mem.get(id);
+    if (j) j.sentAt = null;
+    return;
+  }
+  await ormRequired().execute(sql`UPDATE code_jobs SET sent_at = NULL WHERE id = ${id}`);
 }
 
 /** The final state with what it is charged, in one write: the charge is
@@ -1174,17 +1188,11 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }
-    // The idle after the container's last call ends now, charged to that call — only for a call that will still go
-    // out (not cancelled, not at its start deadline): one that will not leaves that idle counting.
-    let closedTail: string | null = null;
-    if (job.containerId) {
-      const t = await closeTailAtSend(job.containerId, job.id);
-      if ("refused" in t) abort.abort();
-      else closedTail = t.closed;
-    }
-    // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet.
+    // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet. Its
+    // send time is taken back, so the container's last call's idle (still named on the container, its charge not
+    // settled) runs on past it, from where it began.
     if (abort.signal.aborted) {
-      if (job.containerId && closedTail) await reopenTail(job.containerId, job.id, closedTail);
+      if (job.containerId) await unmarkSent(job.id).catch((err) => opsError("code_job.unmark_failed", err, { tenant: job.tenant }));
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }

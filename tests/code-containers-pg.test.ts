@@ -291,4 +291,80 @@ if (!url) {
       process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
     }
   });
+
+  // Codex on S1 (16 Dec 2026): the tail stays named until the next call went out, measured to its send; a send taken
+  // back never moves it; a pod that died between calls ends its container when it stopped.
+  const tailAndNext = async (t: string, tag: string) => {
+    const f = deps();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    await queue(t, `cj_${t}_${tag}t`, c.id);
+    await run(f, t);
+    await queue(t, `cj_${t}_${tag}n`, c.id);
+    const tailId = `cj_${t}_${tag}t`, next = `cj_${t}_${tag}n`;
+    assert.equal((await boxes.readContainer(c.id))?.tailJob, tailId);
+    await orm().execute(sql`UPDATE code_containers SET busy_job = ${next}, last_end_at = now() - interval '100 seconds' WHERE id = ${c.id}`);
+    return { c, tailId, next, f };
+  };
+  const idleOf = async (id: string) => (await cj.getCodeJob(id))?.result?.idle_seconds;
+  const settledAt = async (id: string) => ((await orm().execute(sql`SELECT settled_at FROM code_jobs WHERE id = ${id}`)).rows[0] as { settled_at: Date | null }).settled_at;
+
+  test("on Postgres: the tail is closed at the next call's send (past the take-back moment), then settled; not before", async () => {
+    const t = tenant();
+    const { c, tailId, next, f } = await tailAndNext(t, "a");
+    assert.equal(await boxes.closeSentTails(), 0, "not sent: stays named");
+    await cj.settleContainerJobs(f.d.settle);
+    assert.equal(await settledAt(tailId), null);
+    await orm().execute(sql`UPDATE code_jobs SET sent_at = now() - interval '2 seconds' WHERE id = ${next}`);
+    assert.equal(await boxes.closeSentTails(), 0, "inside the take-back moment");
+    await orm().execute(sql`UPDATE code_jobs SET sent_at = now() - interval '40 seconds' WHERE id = ${next}`);
+    assert.ok((await boxes.closeSentTails()) >= 1);
+    assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+    assert.equal((await boxes.readContainer(c.id))?.tailJob, null);
+    await cj.settleContainerJobs(f.d.settle);
+    assert.notEqual(await settledAt(tailId), null);
+  });
+
+  test("on Postgres: a send taken back leaves the idle clock where it began; the idle sweep charges 300 s once", async () => {
+    const t = tenant();
+    const { c, tailId, next, f } = await tailAndNext(t, "b");
+    const before = (await boxes.readContainer(c.id))?.lastEndAt;
+    await orm().execute(sql`UPDATE code_jobs SET sent_at = NULL WHERE id = ${next}`);
+    await boxes.containerCallReleased(c.id, next);
+    assert.equal((await boxes.readContainer(c.id))?.lastEndAt, before);
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '301 seconds' WHERE id = ${c.id}`);
+    await boxes.sweepCodeContainers(f.d.deletePod, () => true);
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    assert.equal(await idleOf(tailId), 300);
+  });
+
+  test("on Postgres: the sweep never ends a container over a tail still open behind a sent call (it closes it first)", async () => {
+    const t = tenant();
+    const { c, tailId, next, f } = await tailAndNext(t, "c");
+    await orm().execute(sql`UPDATE code_jobs SET sent_at = now() - interval '70 seconds', state = 'done', finished_at = now() - interval '10 minutes' WHERE id = ${next}`);
+    await boxes.sweepCodeContainers(f.d.deletePod, () => true);
+    assert.ok([29, 30, 31].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+    // The lost call itself then becomes the tail and is charged to the container's end.
+    assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  });
+
+  test("on Postgres: a pod that died between calls ends its container at its stop; a missing one charges no idle; a running one stays", async () => {
+    const t = tenant();
+    const f = deps();
+    const mk = async (pod: string) => {
+      const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+      const id = `cj_${t}_${pod}`;
+      await queue(t, id, c.id);
+      await run(f, t);
+      await orm().execute(sql`UPDATE code_containers SET pod_name = ${pod}, pod_at = now() - interval '2 minutes', last_end_at = now() - interval '100 seconds' WHERE id = ${c.id}`);
+      return { c, id };
+    };
+    const oom = await mk(`${t}-oom`), miss = await mk(`${t}-miss`), alive = await mk(`${t}-alive`);
+    const pods = new Map([[`${t}-oom`, { phase: "Failed", stoppedAt: Date.now() - 70_000 }], [`${t}-alive`, { phase: "Running", stoppedAt: null }]]);
+    const n = await boxes.reconcileContainerPods(pods, f.d.deletePod);
+    assert.ok(n >= 2);
+    assert.ok([29, 30, 31].includes(Number(await idleOf(oom.id))), String(await idleOf(oom.id)));
+    assert.equal(await idleOf(miss.id), 0);
+    assert.equal((await boxes.readContainer(alive.c.id))?.state, "live");
+    assert.ok(f.deleted.includes(`${t}-oom`));
+  });
 }
