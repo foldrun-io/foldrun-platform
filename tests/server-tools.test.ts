@@ -608,6 +608,16 @@ test("end to end on a metered key: the provider sees a plain tool twice, the cal
     assert.equal(((await refused.json()) as { error: { code: string } }).error.code, "server_tool_not_offered");
     assert.equal(seen.length, 0);
 
+    const exec = { type: "code_execution_20260521", name: "code_execution" };
+    for (const other of [SEARCH, { name: "lookup", input_schema: { type: "object" } }]) {
+      const mixed = await post({ model: "claude-x", max_tokens: 10, tools: [exec, other], tool_choice: { type: "tool", name: exec.name }, messages: [{ role: "user", content: "go" }] });
+      assert.equal(mixed.status, 400);
+      const { error } = await mixed.json();
+      assert.equal(error.code, "server_tool_not_offered");
+      assert.match(error.message, /tool_choice.*code_execution.*only tool/);
+      assert.equal(seen.length, 0);
+    }
+
     // A changed encrypted_content is the caller's 400, before any model call.
     const forged = Buffer.from(JSON.stringify({ v: 1, t: "other", m: "x" })).toString("base64");
     const bad = await post({ model: "claude-x", max_tokens: 10, tools: [SEARCH], messages: [{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }, { role: "user", content: "and?" }] });

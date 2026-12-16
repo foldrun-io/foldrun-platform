@@ -79,6 +79,20 @@ test("tool search always gives both execution tools up front and reserves their 
   }
 });
 
+test("forcing code_execution allows either sub-tool and preserves the parallel-use setting", () => {
+  for (const parallel of [{}, { disable_parallel_tool_use: false }, { disable_parallel_tool_use: true }]) {
+    const body = { tools: [EXEC], tool_choice: { type: "tool", name: EXEC.name, ...parallel } };
+    const lowered = st.lowerRequest(body, st.serverToolsOf(body)!);
+    assert.deepEqual(lowered.tool_choice, { type: "any", ...parallel });
+    assert.deepEqual((lowered.tools as Json[]).map((t) => t.name), [st.EXEC_BASH, st.EXEC_EDITOR]);
+  }
+  const custom = { name: "lookup", input_schema: { type: "object" } };
+  const body = { tools: [EXEC, custom], tool_choice: { type: "tool", name: custom.name } };
+  assert.deepEqual(st.lowerRequest(body, st.serverToolsOf(body)!).tool_choice, body.tool_choice);
+  const addition = { role: "system", content: [{ type: "tool_addition", tool: custom }] };
+  assert.throws(() => st.serverToolsOf({ tools: [EXEC], tool_choice: { type: "tool", name: EXEC.name }, messages: [addition] }), st.ServerToolRefusal);
+});
+
 test("container: an id or {id}, only beside code_execution; skills and other fields refused, never dropped", () => {
   const tools = st.serverToolsOf({ tools: [EXEC] });
   assert.equal(st.requestedContainer({ container: C1.id }, tools), C1.id);
@@ -101,7 +115,7 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
     reply([{ type: "text", text: "it says hi" }], "end_turn"),
   ];
   const sent: Json[] = [];
-  const body = { model: "m", max_tokens: 100, tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const body = { model: "m", max_tokens: 100, tools: [EXEC], tool_choice: { type: "tool", name: EXEC.name, disable_parallel_tool_use: true }, messages: [{ role: "user", content: "go" }] };
   const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), rounds.shift()!), execRunners(log, (call) =>
     "op" in call
       ? { result: base({ file: { file_type: "text", content: "hi", num_lines: 1, start_line: 1, total_lines: 1 } }), via: "fake", container: C1 }
@@ -125,10 +139,37 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
   assert.deepEqual(msg.container, C1);
   assert.equal(((msg.usage as Json).server_tool_use as Json).code_execution_requests, 2);
   assert.equal(out.ran.exec, 2);
+  assert.deepEqual(sent.map((b) => b.tool_choice), ["any", "auto", "auto"].map((type) => ({ type, disable_parallel_tool_use: true })));
   // The provider was handed plain tool_use / tool_result turns under the sub-tool's own name.
   const third = sent[2]!.messages as { role: string; content: Json[] }[];
   assert.ok(third.some((m) => m.content.some?.((b) => b.type === "tool_use" && b.name === "text_editor_code_execution")));
   for (const b of sent) assert.doesNotMatch(JSON.stringify(b), /server_tool_use|code_execution_2025/);
+});
+
+test("truncated bash streams retain their original byte counts in the caller's block, the next round, and replay", async () => {
+  const { modelStreamMax, streamMax } = (await import("../src/code-jobs.ts")).CODE_LIMITS;
+  // A UTF-8 character crosses the model's smaller display boundary.
+  const stdout = "a".repeat(modelStreamMax - 1) + "é" + "b".repeat(streamMax - modelStreamMax - 1);
+  const stderr = "e".repeat(streamMax);
+  const result = base({ stdout, stderr, stdout_bytes: streamMax + 123, stderr_bytes: streamMax + 456, stdout_truncated: true, stderr_truncated: true });
+  const rounds = [
+    reply([{ type: "tool_use", id: "b", name: st.EXEC_BASH, input: { command: "echo logs" } }], "tool_use"),
+    reply([{ type: "text", text: "done" }], "end_turn"),
+  ];
+  const sent: Json[] = [];
+  const body = { tools: [EXEC], messages: [{ role: "user", content: "go" }] };
+  const configs = st.serverToolsOf(body)!;
+  const out = await st.runServerToolLoop(body, configs, async (b) => (sent.push(b), rounds.shift()!), execRunners([], () => ({ result, via: "fake", container: C1 })));
+  const content = (out.body as Json).content as Json[];
+  const outNote = `\n[output truncated: ${result.stdout_bytes} bytes]`;
+  const errNote = `\n[output truncated: ${result.stderr_bytes} bytes]`;
+  assert.deepEqual(content[1]!.content, { type: "bash_code_execution_result", stdout: stdout + outNote, stderr: stderr + errNote, return_code: 0, content: [] });
+  const replay = st.lowerRequest({ ...body, messages: [...body.messages, { role: "assistant", content }] }, configs);
+  for (const request of [sent[1]!, replay]) {
+    const blocks = (request.messages as { content: Json[] | string }[]).flatMap((m) => Array.isArray(m.content) ? m.content : []);
+    const text = String(blocks.find((b) => b.type === "tool_result")?.content);
+    assert.ok(text.endsWith("stdout:\n" + "a".repeat(modelStreamMax - 1) + outNote + "\n\nstderr:\n" + stderr.slice(0, modelStreamMax) + errNote));
+  }
 });
 
 test("a request naming a container runs its first call there", async () => {
@@ -148,13 +189,16 @@ test("no call ran: no container in the reply", async () => {
 });
 
 test("results and errors in Anthropic's codes: return code from a signal, time limit, file not found, a bad op, str_replace, create", async () => {
-  const cases: [Json, string, Awaited<ReturnType<NonNullable<import("../src/server-tools.ts").ToolRunners["exec"]>>>, Json][] = [
+  const cases: [unknown, string, Awaited<ReturnType<NonNullable<import("../src/server-tools.ts").ToolRunners["exec"]>>>, Json][] = [
     [{ command: "kill -9 $$" }, "bash_code_execution", { result: base({ exit_code: null, signal: "SIGKILL" }), via: "f", container: C1 }, { type: "bash_code_execution_result", stdout: "", stderr: "", return_code: 137, content: [] }],
     [{ command: "sleep 999" }, "bash_code_execution", { result: base({ exit_code: null, signal: "SIGKILL", timed_out: true }), via: "f", container: C1 }, { type: "bash_code_execution_tool_result_error", error_code: "execution_time_exceeded" }],
     [{ command: "x" }, "bash_code_execution", { error: "timeout" }, { type: "bash_code_execution_tool_result_error", error_code: "execution_time_exceeded" }],
     [{ command: "x" }, "bash_code_execution", { error: "outcome_unknown" }, { type: "bash_code_execution_tool_result_error", error_code: "unavailable" }],
     [{ command: "view", path: "nope.txt" }, "text_editor_code_execution", { result: base({ exit_code: 1, file_error: { code: "file_not_found", message: "no such file" } }), via: "f", container: C1 }, { type: "text_editor_code_execution_tool_result_error", error_code: "file_not_found" }],
     [{ command: "insert", path: "a.txt" }, "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
+    ["hi", "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
+    [null, "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
+    [[], "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
     [{ command: "view", path: "../etc/passwd" }, "text_editor_code_execution", { error: "unavailable" }, { type: "text_editor_code_execution_tool_result_error", error_code: "invalid_tool_input" }],
     [{ command: "str_replace", path: "a.txt", old_str: "a", new_str: "b" }, "text_editor_code_execution", { result: base({ file: { old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-a", "+b"] } }), via: "f", container: C1 }, { type: "text_editor_code_execution_str_replace_result", old_start: 2, old_lines: 1, new_start: 2, new_lines: 1, lines: ["-a", "+b"] }],
     [{ command: "create", path: "a.txt", file_text: "x" }, "text_editor_code_execution", { result: base({ file: { is_file_update: true } }), via: "f", container: C1 }, { type: "text_editor_code_execution_create_result", is_file_update: true }],
@@ -166,6 +210,10 @@ test("results and errors in Anthropic's codes: return code from a signal, time l
     const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => rounds.shift()!, execRunners(log, () => answer));
     const blocks = (out.body as Json).content as Json[];
     assert.deepEqual(blocks[1]!.content, want, `${name} ${JSON.stringify(input)}`);
+    if (want.error_code === "invalid_tool_input") {
+      assert.equal(log.length, 0);
+      assert.equal((out.body as Json).stop_reason, "end_turn");
+    }
   }
 });
 
