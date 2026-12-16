@@ -284,7 +284,7 @@ export interface OperatorWaive {
  *  20 Nov 2026): the call waits and is tried again. */
 /** `final` on a refusal: not even a run in flight finishes on the plan —
  *  the model itself is outside it (Fable on Pro, or past Max's Fable part). */
-export type PlanCover = { kind: "covered" } | { kind: "wallet" } | { kind: "refused"; message: string; final?: true } | { kind: "unreadable" };
+export type PlanCover = { kind: "covered" } | { kind: "wallet"; creditUsed?: true } | { kind: "refused"; message: string; final?: true; creditUsed?: true } | { kind: "unreadable" };
 
 /** An account pod's session (search, browser) as it is charged: its life,
  *  its bytes, and the prices stamped on it when it was made. */
@@ -471,7 +471,7 @@ export interface LoginPool {
    *  the call is metered as an `extra` one is, its hold funded on the pot,
    *  and nothing goes on the account's share. */
   /** A retry with `extraHeld` already has the wallet funds reserved (owner, 16 Dec 2026). */
-  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean, extraHeld?: boolean): Promise<{ login: string; token: string; extra?: string; pot?: true } | { refuse: { status: number; message: string; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
+  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean, extraHeld?: boolean): Promise<{ login: string; token: string; extra?: string; creditUsed?: true; pot?: true } | { refuse: { status: number; message: string; creditUsed?: true; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),
@@ -544,7 +544,18 @@ export interface BootImport {
   run: () => Promise<string | null>;
 }
 
+/** One refusal for paid work across the API (owner, 16 Dec 2026). */
+export type CreditError = {
+  type: "credits_empty" | "subscription_credit_used";
+  message: string;
+  needs: { balance: "credits" | "subscription_credit"; name?: string };
+  balances: { credits: number; subscription_credit: number | null };
+  plan_adds: { credits: number; subscription_credit: number } | null;
+  top_up_url: string;
+};
+
 export interface Billing {
+  creditError?(tenant: string, name?: string, claude?: boolean): Promise<CreditError>;
   /** True when this install charges for runs (FOLDRUN_BILLING=1). */
   enabled(): boolean;
 
@@ -762,7 +773,7 @@ export interface Billing {
   meterClose?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number | null; provider: string; model: string; waived: unknown; at: Date }): Promise<void>;
   /** A plan's cover for a run's calls on this provider (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
-  planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
+  planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
   /** What a plan has left now for a call on this provider, in the dollars a
    *  foldrun tool weighs (its price): the least room of its limited windows.
    *  Null: no plan covers it, or no window limits it. Throws when the plan

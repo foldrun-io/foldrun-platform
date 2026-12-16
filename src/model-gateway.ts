@@ -33,8 +33,8 @@ import { micro } from "./ledger.ts";
 import { customerLimits } from "./customers.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
-import { billing, type ExtraUsage, type PlanCover } from "./billing.ts";
-import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
+import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
+import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
@@ -119,7 +119,7 @@ export interface GatewayDeps {
    *  against a local fake. */
   plainHttp(): boolean;
   /** A plan's cover for a run's calls (billing().planCover), or null. */
-  planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number }): Promise<PlanCover | null>;
+  planCover(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
   /** What the plan has left for a foldrun tool, in dollars (billing().planRoomUsd); null: no plan or no limit. */
   planRoom(tenant: string, provider: string): Promise<number | null>;
   /** Runs `fn` alone among an account's plan-covered admissions (a lock
@@ -335,7 +335,7 @@ export function supplyHostOf(provider: SupplyProviderName): string {
 /** A refusal: the HTTP status, the sentence, and (since 23 Nov 2026) a
  *  code a program and the ops log can branch on — subscription_required,
  *  model_not_in_plan, extra_usage_cap, billing_unreadable. */
-export type Refusal = { status: number; message: string; code?: string; detail?: string };
+export type Refusal = { creditError?: CreditError; status: number; message: string; code?: string; detail?: string };
 
 /** A body refusal's cause, for gateway.refused (FOL-603): which check, and the
  *  field or tool type it was about — a name only when it is a plain
@@ -1123,6 +1123,7 @@ export class UsageReader {
 
 /** One admitted call: feed it the reply, then finish it exactly once. */
 export interface MeteredCall {
+  paidFromCredits?: true;
   id: string;
   provider: SupplyProviderName;
   model: string;
@@ -1176,6 +1177,8 @@ export interface CallWho {
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
   planCover?: false;
+  /** The pool saw monthly exhaustion alone. Recheck under the plan lock. */
+  pooledCreditUsed?: true;
   /** True: platform tools and work in the cloud (a run's step, a host job: judge, grader,
    *  draft, the assistant), paid from the wallet's top-ups alone, as a
    *  wallet-only model is: no plan credit, refused
@@ -1299,7 +1302,7 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   }
   // No plan, a wallet it paid into (FOL-385): check the money.
   if (ent.kind === "active" && ent.source === "wallet") {
-    return s.funded ? null : { status: 402, message: OUT_OF_CREDITS };
+    return s.funded ? null : { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
   }
   if (s.funded) return null;
   if (who && isPlanKind(who.kind) && who.planCover !== false) {
@@ -1307,7 +1310,7 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
     if (cover?.kind === "covered") return null;
     if (cover?.kind === "unreadable") return { status: 503, message: "foldrun's models: this account's plan could not be read just now — try again in a moment" };
   }
-  return { status: 402, message: OUT_OF_CREDITS };
+  return { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
 }
 
 /**
@@ -1354,7 +1357,7 @@ export async function holdToolCall(
   who: CallWho,
   tool: PricedTool,
   provider: SupplyProviderName,
-): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number; /** The meter's refusal code, where it has one (wallet_only_unfunded). */ code?: string }> {
+): Promise<{ ok: true; close: (succeeded: boolean) => Promise<void>; /** The meter's row (model_usage.id) and its price, when one was held (FOL-520: a direct tool call keeps it on its tool_calls row, so whoever ends the row settles it). */ hold?: { id: string; usd: number } } | { ok: false; creditError?: CreditError; message: string; /** The meter's own status (a 503 when billing could not be read, a key limit's 429, money's 402). */ status?: number; /** The meter's refusal code, where it has one (wallet_only_unfunded). */ code?: string }> {
   const listed = billing().toolPrice?.(tool);
   // Rounded once to the meter's six places: what the row holds, what its
   // owner (a direct tool call) settles at, and what is funded agree.
@@ -1365,7 +1368,7 @@ export async function holdToolCall(
     return refused ? { ok: false, ...refused } : { ok: true, close: async () => {} };
   }
   const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: `tool:${tool}`, usd: price });
-  if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status, code: admitted.refuse.code };
+  if ("refuse" in admitted) return { ok: false, ...admitted.refuse };
   if (!("metered" in admitted)) return { ok: true, close: async () => {} };
   const call = admitted.call;
   return {
@@ -1468,7 +1471,7 @@ export async function holdExtractCall(who: CallWho, provider: SupplyProviderName
  */
 export type CodeHold =
   | { ok: true; holdId: string | null; release: () => Promise<void>; split?: { hold2Id: string; holdUsd: number } }
-  | { ok: false; message: string; status?: number; /** The meter's refusal code (wallet_only_unfunded, allowance_used…), kept for the door's answer (FOL-784). */ code?: string };
+  | { ok: false; creditError?: CreditError; message: string; status?: number; /** The meter's refusal code (wallet_only_unfunded, allowance_used…), kept for the door's answer (FOL-784). */ code?: string };
 
 /** code_run's hold (FOL-303): the worst case (size × whole timeout) under every
  *  rule a tool call meets. Where the plan has some room but not all of it,
@@ -1482,7 +1485,7 @@ export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, u
   const one = async (amount: number): Promise<{ ok: true; call: MeteredCall | null } | { ok: false; message: string; status?: number; code?: string }> => {
     const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model, usd: amount, priceVersion });
     // The meter's own status kept (a key limit 429, a billing read 503, money 402), never all shown as payment.
-    if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status, code: admitted.refuse.code };
+    if ("refuse" in admitted) return { ok: false, ...admitted.refuse };
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
   };
   const planKind = isPlanKind(who.kind);
@@ -1591,7 +1594,24 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-export async function admitCall(
+// Keep legacy reasons inside the meter. Attach the public answer after
+// leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
+export async function admitCall(...args: Parameters<typeof admit>): ReturnType<typeof admit> {
+  const result = await admit(...args);
+  if ("refuse" in result && result.refuse.status === 402 && needsCredits(result.refuse.code)) {
+    const [who, provider, , path, body, fixed] = args;
+    const claude = !fixed && provider === "anthropic" && path === "/v1/messages" && who.kind === "coding" && !who.topUpsOnly;
+    try {
+      const error = await creditErrorFor(who.tenant, fixed?.model.replace(/^tool:/, "") ?? readModelName(body), claude);
+      if (error) result.refuse.creditError = error;
+    } catch {
+      return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
+    }
+  }
+  return result;
+}
+
+async function admit(
   who: CallWho,
   provider: SupplyProviderName,
   method: string,
@@ -1669,6 +1689,10 @@ export async function admitCall(
   // Credits always pay past subscription credit, subject to the monthly limit (owner, 16 Dec 2026).
   const subscribed = ent.kind === "active" && ent.source === "subscription";
   const walletOnly = ent.kind === "active" && ent.source === "wallet";
+  const directClaude = subscribed && !pot && !fixed && !walletOnlyCall && provider === "anthropic" &&
+    pathname === "/v1/messages" && who.kind === "coding" && !who.customer && billing().enabled();
+  const pooledClaude = directClaude && who.pooledCreditUsed === true;
+  let paidFromCredits = false;
   // Decided here, once: the call settles on the payer it was admitted on.
   // A host job of an automation (an eval's judge, a grader, a draft) is the
   // automation's work, under the same plan (one door, 23 Nov 2026: an
@@ -1696,7 +1720,7 @@ export async function admitCall(
   if (rule === "free") {
     // A model list or a token count costs nothing: it passes for an account
     // that stands, and a run in flight keeps counting its tokens at zero.
-    if (!funded && !inRun) return { refuse: { status: 402, message: OUT_OF_CREDITS } };
+    if (!funded && !inRun) return { refuse: { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" } };
     return { free: true };
   }
 
@@ -1705,7 +1729,7 @@ export async function admitCall(
   // An account with a plan has its payer decided below, under its lock, on
   // a read the sweep cannot move half-way (Codex review, 20 Nov 2026); the
   // read above only says whether there is a plan.
-  const planned = cover !== null;
+  const planned = cover !== null || pooledClaude;
   if (planRefusal && !planned) return { refuse: planRefusal };
   const quote = fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
@@ -1717,17 +1741,19 @@ export async function admitCall(
   // bought credit behind it. A login's extra usage is the wallet's alone:
   // never a run's finish grace, which would take the balance below zero.
   const walletRefusal = async (): Promise<Refusal | null> => {
-    if (stands.funded || exempt || walletOnlyCall) return null;
-    if (!inRun || who.planCover === false) return { status: 402, message: OUT_OF_CREDITS };
+    if (stands.funded || exempt || walletOnlyCall || paidFromCredits) return null;
+    if (!inRun || who.planCover === false) return { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
     // Only a run the wallet already paid for finishes on its grace: calls
     // a plan covered had no bought credit behind them (Codex review).
     const spent = await deps.runSpend(who.tenant, inRun, true);
-    if (!(spent > 0)) return { status: 402, message: OUT_OF_CREDITS };
+    if (!(spent > 0)) return { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
     const grace = deps.finishGraceUsd();
     const next = spent + chargeOf(estimate);
-    if (next > grace) return { status: 402, message: `foldrun's models: out of credits — this run used up its $${grace.toFixed(2)} allowance to finish after the balance reached zero; buy credits and run it again` };
+    if (next > grace) return { status: 402, code: "extra_usage_unfunded", message: `foldrun's models: out of credits — this run used up its $${grace.toFixed(2)} allowance to finish after the balance reached zero; buy credits and run it again` };
     return null;
   };
+  // A pooled Claude call checks bought credits fresh under the lock
+  // below. A cached zero here must not hide a just-completed top-up.
   if (!funded && !planned) {
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
@@ -1780,6 +1806,7 @@ export async function admitCall(
       try {
         if (reason === PAYG_TOPUP_REASON) {
           // This payer has its own allocation of outstanding holds (FOL-784).
+          if (paidFromCredits && !((await deps.toppedUp(who.tenant) ?? 0) > 0)) return { refuse: { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" } };
           over = await deps.walletOnlyRoom(who.tenant, charge, "payg");
         } else {
           const finishingRun = walletOnly && !who.noWalletGrace && !!inRun && (await deps.runSpend(who.tenant, inRun, true)) > 0;
@@ -1828,8 +1855,13 @@ export async function admitCall(
     ? { held: await reservePot(pot) }
     : planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
-        const again = await deps.planCover(who.tenant, coverProvider, { model: read.model, estimateUsd: estimate });
+        const again = await deps.planCover(who.tenant, coverProvider, { model: read.model, estimateUsd: estimate, ...(pooledClaude ? { pooled: true } : {}) });
+        if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
         if (again?.kind === "covered") return { held: await reserve(true, "plan") };
+        if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
+          paidFromCredits = true;
+          return onExtra(PAYG_TOPUP_REASON);
+        }
         if (again?.kind === "refused") {
           // A run in flight finishes on the plan; only new work waits.
           if (inRun && !again.final && (await deps.runSpend(who.tenant, inRun)) > 0) return { held: await reserve(true, "plan-finishing") };
@@ -1887,6 +1919,7 @@ export async function admitCall(
   };
   let streamed = false;
   const call: MeteredCall = {
+    ...(paidFromCredits ? { paidFromCredits: true } : {}),
     id: held.id,
     provider,
     model: read.model,

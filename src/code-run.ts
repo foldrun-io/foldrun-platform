@@ -27,7 +27,7 @@ import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts"
 
 export type HoldCode = (who: CallWho, provider: SupplyProviderName, usd: number, priceVersion?: number) => Promise<import("./model-gateway.ts").CodeHold>;
 
-export type StartRefusal = { refused: true; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "top_up_required" | "idempotency_conflict"; message: string; retryAfter?: number };
+export type StartRefusal = { refused: true; creditError?: import("./billing.ts").CreditError; status: number; code: CodeErrorCode | "tool_refused" | "wallet_only_unfunded" | "top_up_required" | "idempotency_conflict"; message: string; retryAfter?: number };
 export type Started = { job: CodeJob; replayed: boolean };
 
 export interface StartArgs {
@@ -117,7 +117,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
     await dropHeldCodeJob(claimed.id).catch((e) => opsError("code_run.drop_failed", e, { tenant: a.tenant }));
     if ("unanswered" in held) return { refused: true, status: 503, code: "unavailable", message: "foldrun's tools: the meter did not answer — try again in a moment", retryAfter: 5 };
     const status = held.status && held.status >= 400 && held.status < 600 ? held.status : 402;
-    return { refused: true, status, code: toolRefusalCode(held.code) as StartRefusal["code"], message: toolsMessage(held.message), ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
+    return { refused: true, status, ...(held.creditError ? { creditError: held.creditError } : {}), code: toolRefusalCode(held.code) as StartRefusal["code"], message: toolsMessage(held.message), ...(status === 429 || status === 503 ? { retryAfter: 5 } : {}) };
   }
   try {
     const job = await activateCodeJob(claimed.id, held.holdId, "split" in held && held.split ? held.split : null);
@@ -143,8 +143,7 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
   const options: CodeOptions = { size: "small", timeout_s: codeTimeouts().defaultS };
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.input, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
   // Refused for want of top-ups (FOL-784): its own code and the meter's sentence, never "unavailable".
-  if ("refused" in got && got.code === "wallet_only_unfunded") return { error: "wallet_only_unfunded", message: got.message };
-  // top_up_required (owner, 15 Dec 2026) is not a server tool's code: said as unavailable there, kept for direct calls.
+  if ("refused" in got && (got.creditError || got.code === "wallet_only_unfunded" || got.code === "top_up_required")) return { error: "wallet_only_unfunded", message: got.message, ...(got.creditError ? { creditError: got.creditError } : {}) };
   if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });

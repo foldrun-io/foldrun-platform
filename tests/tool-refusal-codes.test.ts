@@ -82,7 +82,9 @@ test("the extract server tool: a read refused for top-ups (here, or on the worke
   const got = await runnersMod.extractUrl("acme", "k1", { url: "https://a.example/x.pdf", lang: "auto", ocr: "auto" }, { allow: () => true, payer }, deps);
   assert.deepEqual(got, { error: "wallet_only_unfunded", message: WALLET });
   const other = await runnersMod.extractUrl("acme", "k1", { url: "https://a.example/x.pdf", lang: "auto", ocr: "auto" }, { allow: () => true, payer }, { ...deps, extract: async () => { throw new x.ExtractError(402, "payment_required", "out of credit"); } });
-  assert.deepEqual(other, { error: "unavailable" }, "unchanged for any other refusal");
+  assert.deepEqual(other, { error: "wallet_only_unfunded", message: "out of credit" }, "payment_required reaches the same credit error builder");
+  const capped = await runnersMod.extractUrl("acme", "k1", { url: "https://a.example/x.pdf", lang: "auto", ocr: "auto" }, { allow: () => true, payer }, { ...deps, extract: async () => { throw new x.ExtractError(402, "extra_usage_cap", "monthly cap"); } });
+  assert.deepEqual(capped, { error: "unavailable" }, "a spending cap is a separate refusal");
 });
 
 test("code_run's hold carries the meter's code: with plan credit paying Claude only and nothing topped up, wallet_only_unfunded; with the switch off it holds", async () => {
@@ -145,4 +147,36 @@ test("a replayed top-up refusal is said from its code: the canonical sentence, n
   const text = JSON.stringify(st.lowerMessages(body.messages as never));
   assert.ok(text.includes(st.WALLET_REFUSAL_TEXT), text);
   assert.ok(!text.includes("3 credits"), "the carried message is not passed on");
+});
+
+test("a tool billing read failure stays in the stream and a later credit charge is announced", async () => {
+  const body = { model: "m", max_tokens: 100, stream: true, tools: [{ type: "web_search_20250305", name: "web_search" }], messages: [{ role: "user", content: "a?" }] };
+  async function* chunks(first: boolean) {
+    const event = (type: string, data: Json = {}) => Buffer.from(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    yield event("message_start", { message: { id: "m", type: "message", role: "assistant", content: [], usage: {} } });
+    if (first) {
+      yield event("content_block_start", { index: 0, content_block: { type: "tool_use", id: "t", name: "web_search", input: {} } });
+      yield event("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: '{"query":"a"}' } });
+      yield event("content_block_stop", { index: 0 });
+    }
+    yield event("message_delta", { delta: { stop_reason: first ? "tool_use" : "end_turn" }, usage: {} });
+    yield event("message_stop");
+  }
+  let rounds = 0, reads = 0, output = "";
+  await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => {
+    const first = rounds++ === 0;
+    return { status: 200, headers: first ? {} : { "foldrun-paid-from": "credits" }, chunks: chunks(first) };
+  }, {
+    search: async () => ({ error: "wallet_only_unfunded" }),
+    fetchPage: async () => ({ error: "unavailable" }),
+    creditError: async () => { reads++; throw new Error("billing unavailable"); },
+  }, {
+    start: (status, headers) => { assert.equal(status, 200); assert.deepEqual(headers, {}); },
+    write: (s) => { output += s; },
+  });
+  assert.equal(reads, 1);
+  assert.equal(rounds, 2);
+  assert.match(output, /"error_code":"unavailable"/);
+  assert.equal(output.match(/event: foldrun-paid-from/g)?.length, 1);
+  assert.match(output, /"paid_from":"credits"[\s\S]*event: message_stop/);
 });
