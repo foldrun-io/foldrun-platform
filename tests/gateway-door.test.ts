@@ -980,6 +980,8 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
   const prices = new Map([[model, PRICE]]);
   const { billing } = await import("../src/billing.ts");
   let margin = 1.25;
+  const loginSpeeds: (string | undefined)[] = [];
+  const operatorSpeeds: (string | undefined)[] = [];
   const b = billing();
   const oldCharge = b.modelChargeOf;
   b.modelChargeOf = (usd) => usd * margin;
@@ -988,6 +990,7 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
     else delete b.modelChargeOf;
     door.setGatewayLoginAllowedForTests(null);
     door.setGatewayLoginPoolForTests(null);
+    door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
   });
   door.setGatewayLoginAllowedForTests(() => true);
   door.setGatewayLoginPoolForTests(() => ({
@@ -995,7 +998,12 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
       assert.equal(metered, true, "the login's subscription share is bypassed");
       return { login: "a", token: "sk-ant-oat01-pool-a" };
     },
-    async record(_who, reply) { assert.equal(reply.extra, true); },
+    async record(_who, reply) {
+      assert.equal(reply.extra, true);
+      if (reply.usage) loginSpeeds.push(reply.speed);
+    },
+    async operatorPick() { return { login: "op", token: "sk-ant-oat01-pool-op" }; },
+    async operatorRecord(reply) { if (reply.usage) operatorSpeeds.push(reply.speed); },
     async shareOf() { return null; },
   }));
   let credits = 10;
@@ -1064,7 +1072,7 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
     const tokens = { input: 1000, output: 2000, cacheRead: 500, cacheWrite: 100 };
     for (const [token, replySpeed, stream, sendBeta] of [
       ["mda_metered", "fast", false, true], ["mda_login", "fast", true, false],
-      ["mda_login", "standard", false, true], ["mda_metered", "omit", false, false],
+      ["mda_login", "standard", false, true], ["mda_metered", "omit", false, false], ["mda_login", "omit", false, false],
     ] as const) {
       const r = await ask(token, replySpeed, stream, sendBeta);
       assert.equal(r.status, 200);
@@ -1084,6 +1092,14 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
       assert.equal(row.margin, margin);
       assert.equal(row.costUsd, Number(gw.costOf(tokens, replySpeed === "standard" ? PRICE : fastRate).toFixed(6)));
     }
+    assert.deepEqual(loginSpeeds, ["fast", "fast", "standard", "fast"]);
+
+    door.setGatewayAccountRouteForTests(() => ({ kind: "operator" }));
+    const operator = await ask("mda_metered", "omit");
+    assert.equal(operator.status, 200);
+    await operator.text();
+    assert.equal(up.seen.at(-1)!.headers.authorization, "Bearer sk-ant-oat01-pool-op");
+    assert.deepEqual(operatorSpeeds, ["fast"]);
   });
 });
 

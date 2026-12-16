@@ -1568,9 +1568,10 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   const promptBound = fixed ? 0 : read.inline?.documents ? WALLET_BOUND_DOCUMENT_TOKENS : promptBoundOf(read.body.byteLength, read.mediaTokens + (read.inline?.images ?? 0) * WALLET_BOUND_IMAGE_TOKENS);
   const estimateAt = (rate: ModelPrice) => estimateOf(read.body.byteLength, read.maxTokens, rate, read.mediaTokens, true, promptBound);
   const standardEstimate = fixed ? fixed.usd : estimateAt(price);
-  const fastEstimate = fast ? estimateAt(fast.rate) : standardEstimate;
+  // Without a reply, settlement uses the estimate at the speed the caller requested.
+  const requestedEstimate = fast ? estimateAt(fast.rate) : standardEstimate;
   // The provider can serve either speed. Reserve enough for either reply.
-  const estimate = Math.max(standardEstimate, fastEstimate);
+  const estimate = Math.max(standardEstimate, requestedEstimate);
   // A call an account key's wallet budget pays is held at a true upper
   // bound — every input byte a token — so a close can never take the key
   // past what its owner allowed (Codex review, FOL-208).
@@ -1582,7 +1583,7 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   // The wallet checks the charge on the six-place list amount the row will hold.
   const bound = micro(Math.max(estimate, trueBound));
   const fastHold = fast ? { bound, charge: billing().modelChargeOf?.(bound) ?? bound } : null;
-  return { read, price, standardEstimate, fastEstimate, estimate, trueBound, fastHold };
+  return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
 export async function admitCall(
@@ -1729,7 +1730,7 @@ export async function admitCall(
   if (planRefusal && !planned) return { refuse: planRefusal };
   const quote = fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
-  const { read, price, standardEstimate, fastEstimate, estimate, trueBound, fastHold } = quote;
+  const { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold } = quote;
   const chargeOf = (usd: number) => (fixed ? usd : billing().modelChargeOf?.(usd) ?? usd);
   const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
@@ -1771,7 +1772,7 @@ export async function admitCall(
   const reserve = (covered: boolean, reason = reasonOf(covered, finishing, cover), bound = walletBound) =>
     reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, ...(!covered && bound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(covered ? { covered: true } : {}),
         ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
@@ -1853,7 +1854,7 @@ export async function admitCall(
     return reserveCall(
       {
         tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model,
-        estimateUsd: trueBound, ...(trueBound > estimate ? { billingEstimateUsd: estimate } : {}), priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin, legacyMargin: walletMargin(),
+        estimateUsd: trueBound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin, legacyMargin: walletMargin(),
         // Counted on the key's wallet budget (a positive one) only when this
         // admission counts it: the close moves that counter, and only then.
         payerReason: jobLimits?.walletUsd !== undefined && jobLimits.walletUsd > 0 ? POT_KEY_REASON : POT_REASON,
@@ -1971,7 +1972,7 @@ export async function admitCall(
             result = { costUsd: 0, estimated: false };
           } else if (!usage) {
             // Billed at the estimate, never at a wallet bound held above it (Codex).
-            const costUsd = fastPrice ? fastEstimate : standardEstimate;
+            const costUsd = fastPrice ? requestedEstimate : standardEstimate;
             decided = { estimated: true, costUsd };
             result = { costUsd, estimated: true };
           } else {

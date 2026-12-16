@@ -1681,6 +1681,23 @@ test("a fast call uses its fast estimate or token rate until usage explicitly re
   });
 });
 
+test("an abandoned fast wallet call holds enough for standard and settles at the requested fast rate", async (t) => {
+  await useModelCharge(t);
+  const cheaperFast = { ...PRICE, outputPerMTok: 5 };
+  await atBalance({ balance: 10, price: (_p, model) => model === "fast:claude-x" ? cheaperFast : PRICE }, async () => {
+    const runId = "abandoned-fast";
+    const admitted = await gw.admitCall({ tenant: "acme", kind: "run", runId }, "anthropic", "POST", "/v1/messages", fastBody);
+    assert.ok("metered" in admitted);
+    const [held] = await usage.callsOfRun("acme", runId);
+    const bytes = admitted.body.byteLength;
+    assert.equal(held.costUsd, Number(gw.estimateOf(bytes * 3, 100, PRICE, gw.WALLET_BOUND_EXTRA_TOKENS, false).toFixed(6)));
+    await usage.markSettled([admitted.call.id], "abandoned");
+    const [settled] = await usage.callsOfRun("acme", runId);
+    assert.equal(settled.status, "estimated");
+    assert.equal(settled.costUsd, Number(gw.estimateOf(bytes, 100, cheaperFast).toFixed(6)));
+  });
+});
+
 test("egress offers fast mode when the console adds a fast row and forwards the requested fast beta", async (t) => {
   await useModelCharge(t);
   const prices = new Map([["claude-x", PRICE]]);

@@ -3574,16 +3574,19 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Read to its end; a cut one tells the pool what it used so far (FOL-589).
   let complete = false;
   const tell = async () => {
+    const usage = reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null;
+    // billable() also reads the speed from a buffered JSON reply.
+    const speed = metered?.fastMode && reader?.fast !== false ? "fast" : "standard";
     // The operator's call on a pooled login (FOL-638): its tokens count on
     // that login's own windows; the call itself was metered above.
     // A 429 was already told to the pool in the loop: not twice.
     if (opLogin && !(upstream.status === 429 && triedOpLogins.has(opLogin))) {
       const pool = loginPoolFn();
-      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage, speed, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     }
     if (!pooled) return;
     await pooled.pool
-      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}), streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
+      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage, speed, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}), streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
       .catch((e) => opsError("gateway.login_record_failed", e));
   };
   if (!upstream.body) {
