@@ -628,6 +628,23 @@ test("end to end on a metered key: the provider sees a plain tool twice, the cal
   }
 });
 
+test("pending media cannot delay the first JSON keepalive past 15 seconds", (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+  const res = new http.ServerResponse({ method: "POST" } as http.IncomingMessage);
+  const writes = t.mock.method(res, "write", () => true);
+  const keep = door.jsonKeepAlive(res, { afterMs: 60_000, everyMs: 60_000, canCommit: () => false });
+  try {
+    t.mock.timers.tick(14_999);
+    assert.equal(res.headersSent, false);
+    t.mock.timers.tick(1);
+    assert.equal(keep.committed(), true);
+    assert.equal(res.getHeader("foldrun-media-to-text"), undefined);
+    assert.deepEqual(writes.mock.calls[0].arguments, [" "]);
+  } finally {
+    keep.stop();
+  }
+});
+
 test("D13 (Codex): a non-streamed tool loop kept alive past its commit still carries the media header the first round set", async () => {
   const up = http.createServer((req, res) => {
     let b = "";

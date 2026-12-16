@@ -157,30 +157,42 @@ function keptErrorBody(status: number, body: string | Buffer): string | Buffer {
   return JSON.stringify({ type: "error", error: { type: ERR_TYPES[status] ?? "api_error", message: `the model provider answered ${status}` } });
 }
 
-export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
+export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number; canCommit?: () => boolean } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
   const afterMs = o.afterMs ?? (Number(process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS) || JSON_COMMIT_MS);
   const everyMs = o.everyMs ?? (Number(process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS) || KEEPALIVE_MS);
   const start = Date.now();
   let last = start;
   let committed = false;
+  function commit() {
+    if (committed || res.destroyed || res.writableEnded || res.headersSent) return;
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    committed = true;
+    committedJson.add(res);
+    last = Date.now();
+    res.write(" ");
+  }
+  // Media extraction can take 120 s. Commit within 15 s even if the counts
+  // aren't ready. In that case foldrun-media-to-text is absent on the wire.
+  const deadline = o.canCommit ? setTimeout(commit, 15_000).unref() : undefined;
   const timer = setInterval(() => {
-    if (res.destroyed || res.writableEnded) return;
     const now = Date.now();
     if (!committed) {
-      // Someone else answered already: not ours to keep.
-      if (res.headersSent || now - start < afterMs) return;
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      committed = true;
-      committedJson.add(res);
-    } else if (res.writableNeedDrain || now - last < everyMs) return;
+      if (now - start >= afterMs && o.canCommit?.() !== false) commit();
+      return;
+    }
+    if (res.destroyed || res.writableEnded || res.writableNeedDrain || now - last < everyMs) return;
     last = now;
     res.write(" ");
   }, Math.max(10, Math.floor(Math.min(afterMs, everyMs) / 3)));
   timer.unref();
+  const stop = () => {
+    clearTimeout(deadline);
+    clearInterval(timer);
+  };
   return {
     committed: () => committed,
     reply(status, headers, body) {
-      clearInterval(timer);
+      stop();
       if (res.destroyed || res.writableEnded) return;
       if (!committed) {
         res.writeHead(status, headers);
@@ -190,7 +202,7 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
       keptStatus.set(res, status === 200 ? 200 : status < 400 ? 502 : status);
       res.end(status === 200 ? body : keptErrorBody(status, body));
     },
-    stop: () => clearInterval(timer),
+    stop,
   };
 }
 
@@ -2497,13 +2509,13 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     for (const r of rounds) r.destroy();
   });
   const isGone = () => gone || opts.isGone();
-  const round = async (b: Record<string, unknown>) => {
+  const round = async (b: Record<string, unknown>, mediaReady?: (header?: string) => void) => {
     const cap = new CaptureResponse();
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
     rounds.add(cap);
     cap.on("close", () => rounds.delete(cap));
-    const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
+    const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, body: Buffer.from(JSON.stringify(b)), isGone }, mediaReady).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
       cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
@@ -2610,19 +2622,21 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     return log(done.ran, done.vias, true);
   }
 
+  // Media counts are known before the provider answers. A keepalive can
+  // commit during that wait, so publish the counts as soon as they are ready.
+  let mediaPending = who.grant.mediaToText === true;
   const call = async (b: Record<string, unknown>) => {
-    const r = await round(b);
-    // On the caller's answer as soon as a round says it, so a reply kept alive (committed before the loop ends) still
-    // carries it (D13, Codex).
-    const media = r.headers["foldrun-media-to-text"];
-    if (media && !res.headersSent) res.setHeader("foldrun-media-to-text", media);
+    const r = await round(b, (header) => {
+      if (header && !res.headersSent) res.setHeader("foldrun-media-to-text", header);
+      mediaPending = false;
+    });
     const chunks: Buffer[] = [];
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
   };
   // FOL-719: past JSON_COMMIT_MS the reply is 200 and kept alive, so a
   // browse waiting for a cold machine outlasts Cloudflare's quiet cut.
-  const keep = jsonKeepAlive(res);
+  const keep = jsonKeepAlive(res, mediaPending ? { canCommit: () => !mediaPending } : {});
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
     done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
@@ -2651,7 +2665,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
  * run's Claude calls go through exactly this login path, counted in the
  * same windows as the account's Claude Code calls.
  */
-async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
+async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, mediaReady?: (header?: string) => void): Promise<void> {
   const { method, pathname, customer } = opts;
   // The key's own limits as written; a subscriber's key has none in dollars,
   // taken off below once the route says so (planKeyLimitsOf, onPlanKey).
@@ -2712,7 +2726,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer, ...(unservable ? { unservable } : {}) }).finally(() => res.off("close", stop));
     if (isGone()) return;
     mediaBody = m.body;
-    if (m.read || m.left) res.setHeader("foldrun-media-to-text", `read=${m.read}; left=${m.left}${m.refused ? `; refused=${m.refused}` : ""}`);
+    const header = m.read || m.left ? `read=${m.read}; left=${m.left}${m.refused ? `; refused=${m.refused}` : ""}` : undefined;
+    if (header) res.setHeader("foldrun-media-to-text", header);
+    mediaReady?.(header);
   }
   const mapped = mapModel(mediaBody, who.grant.models);
   const route = routeOf(method, pathname, mapped, opts.fromLease?.provider);
