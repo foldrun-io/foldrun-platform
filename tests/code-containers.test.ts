@@ -679,3 +679,498 @@ test("a container past its idle (or a free pod past its life) holds no place, ev
     process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
   }
 });
+
+// Codex on S1 (16 Dec 2026): the last call's idle stays named on the container until the next call has gone out, is
+// measured to that send, and a send taken back never moves or extends it.
+async function tailThenNext(t: string, n: string) {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox(t, c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await boxes.readContainer(c.id))?.tailJob, t);
+  await inBox(n, c.id);
+  return { c, f };
+}
+
+test("the last call's idle is charged to the next call's send once that call is over, then settled; never while it runs", async () => {
+  const { c, f } = await tailThenNext("cj_t1", "cj_n1");
+  const end = Date.now() - 100_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n1", lastEndAt: end });
+  // Taken, not sent yet: the idle stays named, its call not settled.
+  assert.equal(await boxes.closeSentTails(), 0);
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 0);
+  // Sent and running: a stalled worker could still take it back, so the idle stays named.
+  cj.patchJobForTests("cj_n1", { state: "sent", sentAt: end + 60_000 });
+  assert.equal(await boxes.closeSentTails(), 0);
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 0);
+  // Over (between its outcome and its release, or its worker lost): 60 s of idle, to the send.
+  cj.patchJobForTests("cj_n1", { state: "done" });
+  assert.equal(await boxes.closeSentTails(), 1);
+  assert.equal((await cj.getCodeJob("cj_t1"))?.result?.idle_seconds, 60);
+  assert.equal((await boxes.readContainer(c.id))?.tailJob, null);
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 1);
+});
+
+test("a call taken back before it went out leaves the last call's idle where it began: no extra life, capped once at 300 s", async () => {
+  const { c, f } = await tailThenNext("cj_t2", "cj_n2");
+  const end = Date.now() - 240_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n2", lastEndAt: end });
+  // Marked sent, then taken back (as the worker does when a cancel comes after markSent).
+  cj.patchJobForTests("cj_n2", { sentAt: null });
+  await boxes.containerCallReleased(c.id, "cj_n2");
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.tailJob, "cj_t2");
+  assert.equal(row?.lastEndAt, end, "the idle clock is not reset");
+  // 301 s after that call ended the container is idle and ends: 300 s charged, once.
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 301_000 });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => true);
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_t2"))?.result?.idle_seconds, 300);
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 1);
+});
+
+test("a container ending while its sent call runs charges the last call's idle only to that send", async () => {
+  const { c } = await tailThenNext("cj_t3", "cj_n3");
+  const end = Date.now() - 200_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n3", lastEndAt: end });
+  cj.patchJobForTests("cj_n3", { sentAt: end + 30_000 });
+  await boxes.endContainer(c.id);
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_t3"))?.result?.idle_seconds, 30);
+});
+
+test("a pod that died between calls ends its container when it stopped: idle charged only while it lived", async () => {
+  const f = fakeDeps();
+  const mk = async (t: string, pod: string, stoppedAgoMs: number | null, phase = "Failed") => {
+    const c = await box();
+    await inBox(t, c.id);
+    await cj.drainCodeJobs(f.deps);
+    await settle();
+    boxes.patchContainerForTests(c.id, { podName: pod, podAt: Date.now() - 120_000, lastEndAt: Date.now() - 100_000 });
+    return { c, entry: stoppedAgoMs === undefined ? null : ([pod, { phase, stoppedAt: stoppedAgoMs === null ? null : Date.now() - stoppedAgoMs }] as const) };
+  };
+  const oom = await mk("cj_oom", "pod-oom", 70_000);
+  const missing = await mk("cj_miss", "pod-miss", null);
+  const alive = await mk("cj_alive", "pod-alive", null, "Running");
+  const pods = new Map<string, { phase: string; stoppedAt: number | null }>([[oom.entry![0], oom.entry![1]], [alive.entry![0], alive.entry![1]]]);
+  const deleted: string[] = [];
+  assert.equal(await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true, Date.now(), async () => pods), 2);
+  const idle = async (id: string) => (await cj.getCodeJob(id))?.result?.idle_seconds;
+  assert.ok([29, 30].includes(Number(await idle("cj_oom"))), String(await idle("cj_oom")));
+  assert.equal(await idle("cj_miss"), 0, "no listing, no proof it lived: no idle");
+  assert.equal((await boxes.readContainer(alive.c.id))?.state, "live");
+  assert.equal((await boxes.readContainer(missing.c.id))?.state, "ended");
+  assert.deepEqual(deleted.sort(), ["pod-miss", "pod-oom"], "a pod no longer listed is deleted by name too (harmless)");
+});
+
+test("the cluster's pod listing: kubectl is given escaped separators (no raw tab or newline in its JSONPath) and read back", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-"));
+  const argsFile = path.join(dir, "args");
+  const bin = path.join(dir, "kubectl");
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nprintf 'pod-a\\tFailed\\t2026-12-16T01:02:03Z\\npod-b\\tRunning\\t\\n'\n`, { mode: 0o755 });
+  const was = { iso: process.env.FOLDRUN_RUN_ISOLATION, kc: process.env.FOLDRUN_KUBECTL };
+  process.env.FOLDRUN_RUN_ISOLATION = "k8s";
+  process.env.FOLDRUN_KUBECTL = bin;
+  try {
+    const states = await (await import("../src/code-pods.ts")).codePodStates();
+    const jp = fs.readFileSync(argsFile, "utf8").split("\n").find((a) => a.startsWith("jsonpath="))!;
+    assert.ok(jp.includes('{"\\t"}') && jp.includes('{"\\n"}') && !jp.includes("\t"), jp);
+    assert.deepEqual(states?.get("pod-a"), { phase: "Failed", stoppedAt: Date.parse("2026-12-16T01:02:03Z") });
+    assert.deepEqual(states?.get("pod-b"), { phase: "Running", stoppedAt: null });
+  } finally {
+    if (was.iso === undefined) delete process.env.FOLDRUN_RUN_ISOLATION; else process.env.FOLDRUN_RUN_ISOLATION = was.iso;
+    if (was.kc === undefined) delete process.env.FOLDRUN_KUBECTL; else process.env.FOLDRUN_KUBECTL = was.kc;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the sweep reconciles dead pods first, so a pod that died before its idle deadline is never charged the full idle", async () => {
+  const f = fakeDeps();
+  const c = await box();
+  await inBox("cj_sw", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // Idle past five minutes now, but its pod died 280 s ago (20 s after the call ended).
+  boxes.patchContainerForTests(c.id, { podName: "pod-sw", podAt: Date.now() - 400_000, lastEndAt: Date.now() - 301_000 });
+  assert.equal(await boxes.sweepCodeContainers(f.deps.deletePod, () => true, Date.now(), async () => new Map([["pod-sw", { phase: "Failed", stoppedAt: Date.now() - 281_000 }]])), 1, "counted");
+  const idle = Number((await cj.getCodeJob("cj_sw"))?.result?.idle_seconds);
+  assert.ok(idle >= 19 && idle <= 21, String(idle));
+});
+
+
+test("a team deleted while a call runs in its container charges the last call's idle only to that call's send", async () => {
+  const { c } = await tailThenNext("cj_t5", "cj_n5");
+  const end = Date.now() - 200_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n5", lastEndAt: end });
+  cj.patchJobForTests("cj_n5", { state: "sent", sentAt: end + 45_000 });
+  await boxes.endTenantContainers("acme");
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_t5"))?.result?.idle_seconds, 45);
+});
+
+test("a lost worker's cut call (its pod deleted when its stream broke) is charged no idle after it", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_cut", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const j = (await cj.getCodeJob("cj_cut"))!;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_cut", tailJob: null, lastEndAt: null });
+  cj.patchJobForTests("cj_cut", { finishedAt: Date.now() - 60_000, result: { ...j.result!, cut: true } as never });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.ok(!(await cj.getCodeJob("cj_cut"))?.result?.idle_seconds);
+});
+
+test("a lost worker's cancelled call (its output, and whether it was cut, not kept) is charged no idle after it", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_cx", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_cx", tailJob: null, lastEndAt: null });
+  cj.patchJobForTests("cj_cx", { finishedAt: Date.now() - 60_000, cancelRequested: true });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
+  assert.ok(!(await cj.getCodeJob("cj_cx"))?.result?.idle_seconds);
+});
+
+test("a lost worker's container whose pod died ends when the pod stopped: its call's idle only to that stop", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_lp", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const fin = Date.now() - 200_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_lp", tailJob: null, podName: "pod-lp", podAt: Date.now() - 400_000 });
+  cj.patchJobForTests("cj_lp", { finishedAt: fin });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false, Date.now(), async () => new Map([["pod-lp", { phase: "Failed", stoppedAt: fin + 40_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_lp"))?.result?.idle_seconds, 40);
+});
+
+test("a release retried after another call took the container never closes that call's idle", async () => {
+  const { c } = await tailThenNext("cj_t6", "cj_n6");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n6", lastEndAt: Date.now() - 50_000 });
+  cj.patchJobForTests("cj_n6", { sentAt: Date.now() - 1_000 });
+  await boxes.containerCallEnded(c.id, "cj_stale");
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.tailJob, "cj_t6");
+  assert.equal(row?.busyJob, "cj_n6");
+});
+
+test("a worker lost before it sent its call: the last call's idle (still named) ends at the pod's stop, from where it began", async () => {
+  const { c } = await tailThenNext("cj_t7", "cj_n7");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n7", lastEndAt: end, podName: "pod-u", podAt: Date.now() - 600_000 });
+  // The pod stopped 20 s after the last call ended; the unsent call was failed much later (100 s ago).
+  cj.patchJobForTests("cj_n7", { state: "failed", finishedAt: Date.now() - 100_000, sentAt: null });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-u", { phase: "Failed", stoppedAt: end + 20_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_t7"))?.result?.idle_seconds, 20);
+});
+
+test("a call still live in this process is never taken for lost, whatever the list of live jobs said before", async () => {
+  const { c } = await tailThenNext("cj_t8", "cj_n8");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n8" });
+  cj.patchJobForTests("cj_n8", { state: "sent", sentAt: Date.now() });
+  // A stale list: cj_n8 not in it.
+  await boxes.sweepCodeContainers(async () => {}, () => false);
+  assert.equal((await boxes.readContainer(c.id))?.state, "live");
+});
+
+test("a pod the cluster says stopped is judged at once (no minute's grace: that is for a pod not listed yet)", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_gr", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const end = Date.now() - 30_000;
+  boxes.patchContainerForTests(c.id, { podName: "pod-gr", podAt: Date.now() - 10_000, lastEndAt: end });
+  await boxes.sweepCodeContainers(async () => {}, () => true, Date.now(), async () => new Map([["pod-gr", { phase: "Failed", stoppedAt: end + 5_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_gr"))?.result?.idle_seconds, 5);
+  // Not listed and named 10 s ago: not judged.
+  const d = await box();
+  boxes.patchContainerForTests(d.id, { podName: "pod-new", podAt: Date.now() - 10_000, lastEndAt: Date.now() });
+  await boxes.sweepCodeContainers(async () => {}, () => true, Date.now(), async () => new Map());
+  assert.equal((await boxes.readContainer(d.id))?.state, "live");
+});
+
+test("a call's idle starts at its recorded end, not when its release lands", async () => {
+  const { c } = await tailThenNext("cj_t9", "cj_n9");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n9", lastEndAt: Date.now() - 60_000 });
+  const fin = Date.now() - 7_000;
+  cj.patchJobForTests("cj_n9", { state: "done", sentAt: Date.now() - 20_000, finishedAt: fin });
+  await boxes.containerCallEnded(c.id, "cj_n9");
+  assert.equal((await boxes.readContainer(c.id))?.lastEndAt, fin);
+});
+
+test("a lost call's last idle is closed at its pod's stop when the pod died before that call's send", async () => {
+  const { c } = await tailThenNext("cj_ta", "cj_na");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_na", lastEndAt: end, podName: "pod-a", podAt: Date.now() - 600_000 });
+  cj.patchJobForTests("cj_na", { state: "done", sentAt: end + 80_000, finishedAt: end + 90_000 });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-a", { phase: "Failed", stoppedAt: end + 20_000 }]]));
+  assert.equal((await cj.getCodeJob("cj_ta"))?.result?.idle_seconds, 20);
+});
+
+test("a call that finds its container's pod dead: the last idle ends at the pod's stop (asked before it is deleted), not at the send", async () => {
+  const c = await box();
+  let lastEnd = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      if ((o.body as { id?: string; job?: string } | null) && JSON.stringify(o.body).includes("cj_dead2")) return { lines: [], startAt: null, endAt: null };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => lastEnd + 20_000,
+  });
+  await inBox("cj_dead1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // The pod died 20 s after that call; the next call reaches it 100 s later.
+  lastEnd = Date.now() - 100_000;
+  boxes.patchContainerForTests(c.id, { lastEndAt: lastEnd });
+  await inBox("cj_dead2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_dead1"))?.result?.idle_seconds, 20);
+});
+
+test("a pod the cluster no longer has, found by a call: no idle charged past the last call's end (as the sweep does)", async () => {
+  const c = await box();
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_gone2")) return { lines: [], startAt: null, endAt: null };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => 0,
+  });
+  await inBox("cj_gone1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 100_000 });
+  await inBox("cj_gone2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_gone1"))?.result?.idle_seconds, 0);
+});
+
+test("a lost call's last idle behind a pod the cluster no longer lists: closed with no idle past the last call's end", async () => {
+  const { c } = await tailThenNext("cj_tm", "cj_nm");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_nm", lastEndAt: end, podName: "pod-m", podAt: Date.now() - 600_000 });
+  cj.patchJobForTests("cj_nm", { state: "done", sentAt: end + 80_000, finishedAt: end + 90_000 });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
+  assert.equal((await cj.getCodeJob("cj_tm"))?.result?.idle_seconds, 0);
+});
+
+test("a pod's stop lookup: only the cluster's own NotFound means gone; any other failure is unknown", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-"));
+  const bin = path.join(dir, "kubectl");
+  const was = { iso: process.env.FOLDRUN_RUN_ISOLATION, kc: process.env.FOLDRUN_KUBECTL };
+  process.env.FOLDRUN_RUN_ISOLATION = "k8s";
+  process.env.FOLDRUN_KUBECTL = bin;
+  try {
+    const pods = await import("../src/code-pods.ts");
+    fs.writeFileSync(bin, `#!/bin/sh\necho 'Error from server (NotFound): pods "p" not found' >&2\nexit 1\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), 0);
+    fs.writeFileSync(bin, `#!/bin/sh\necho 'exec: "aws": executable file not found in $PATH' >&2\nexit 1\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), null);
+    fs.writeFileSync(bin, `#!/bin/sh\nprintf '2026-12-16T01:02:03Z'\n`, { mode: 0o755 });
+    assert.equal(await pods.codePodStop("p"), Date.parse("2026-12-16T01:02:03Z"));
+  } finally {
+    if (was.iso === undefined) delete process.env.FOLDRUN_RUN_ISOLATION; else process.env.FOLDRUN_RUN_ISOLATION = was.iso;
+    if (was.kc === undefined) delete process.env.FOLDRUN_KUBECTL; else process.env.FOLDRUN_KUBECTL = was.kc;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("in-process: a settle racing a release never settles the call before its idle is known", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_rc", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // As between the outcome's write and the release: busy with a finished call.
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_rc", tailJob: null });
+  await Promise.all([boxes.containerCallEnded(c.id, "cj_rc"), cj.settleContainerJobs(f.deps.settle)]);
+  assert.equal((await boxes.readContainer(c.id))?.tailJob, "cj_rc");
+  assert.deepEqual(f.settled, []);
+});
+
+test("a lost call that ran (its result kept) proves its pod alive at its send: a pod missing later never zeroes the idle before it", async () => {
+  const { c } = await tailThenNext("cj_tr", "cj_nr");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_nr", lastEndAt: end, podName: "pod-r", podAt: Date.now() - 600_000 });
+  const t = (await cj.getCodeJob("cj_tr"))!;
+  cj.patchJobForTests("cj_nr", { state: "done", sentAt: end + 60_000, finishedAt: end + 70_000, result: t.result });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map());
+  assert.equal((await cj.getCodeJob("cj_tr"))?.result?.idle_seconds, 60);
+});
+
+test("a broken first call on a fresh pod: no pod-stop lookup (no earlier idle to bound); the pod goes at once", async () => {
+  const c = await box();
+  let asked = 0;
+  const f = fakeDeps({
+    call: async () => ({ lines: [], startAt: null, endAt: null }),
+    podStop: async () => (asked++, null),
+  });
+  await inBox("cj_fr1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal(asked, 0);
+  assert.deepEqual(f.deleted, ["pod-1"]);
+});
+
+test("in-process: a container call marked sent with no send time, past its start deadline, is answered failed on a read", async () => {
+  const c = await box();
+  await inBox("cj_ux", c.id);
+  cj.patchJobForTests("cj_ux", { state: "sent", sentAt: null, startDeadline: Date.now() - 1_000 });
+  const a = await cj.waitCodeJob("cj_ux", 0);
+  assert.equal(a.ok, false);
+  assert.equal((await cj.getCodeJob("cj_ux"))?.state, "failed");
+});
+
+test("in-process: a job expired on a read while its claim waits for room is never taken back to running; its container is let go", async () => {
+  const c = await box();
+  await inBox("cj_rv", c.id);
+  const f = fakeDeps({
+    room: async () => {
+      // Its start deadline passes during the room check, and a reader answers it failed.
+      cj.patchJobForTests("cj_rv", { startDeadline: Date.now() - 1 });
+      await cj.waitCodeJob("cj_rv", 0);
+      return { ok: true };
+    },
+  });
+  // A fresh container (no pod yet), so its claim asks for room.
+  assert.equal(await cj.claimForTests(f.deps, "acme"), null);
+  assert.equal((await cj.getCodeJob("cj_rv"))?.state, "failed");
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, null);
+});
+
+test("a call seen to start closes the last call's idle at once, to its send (kept if its worker is lost before its outcome)", async () => {
+  const c = await box();
+  let idleAtStart: number | null | undefined;
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_os2")) {
+        o.onStart?.();
+        await settle();
+        idleAtStart = (await cj.getCodeJob("cj_os1"))?.result?.idle_seconds;
+        return { lines: [JSON.stringify({ t: "start" })], startAt: 1000, endAt: null };
+      }
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => 0,
+  });
+  await inBox("cj_os1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 50_000 });
+  await inBox("cj_os2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.ok(idleAtStart !== undefined && idleAtStart !== null && Math.abs(idleAtStart - 50) <= 1, String(idleAtStart));
+});
+
+test("a pod that answers not_started proved itself alive at the send: no stop lookup, the last idle to the send", async () => {
+  const c = await box();
+  let asked = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_ns2")) return { lines: [JSON.stringify({ t: "not_started", error: "spawn failed" })], startAt: null, endAt: null, answered: true };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => (asked++, 0),
+  });
+  await inBox("cj_ns1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 40_000 });
+  await inBox("cj_ns2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal(asked, 0);
+  const idle = (await cj.getCodeJob("cj_ns1"))?.result?.idle_seconds ?? -1;
+  assert.ok(Math.abs(idle - 40) <= 1, String(idle));
+});
+
+test("a refused connection (the pod gone) is no answer from it: the stop is asked, the last idle bounded there", async () => {
+  const c = await box();
+  let lastEnd = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      // As postCodeCall makes it for ECONNREFUSED: a refused line, no answer.
+      if (JSON.stringify(o.body).includes("cj_cr2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null, answered: false };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => lastEnd + 15_000,
+  });
+  await inBox("cj_cr1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  lastEnd = Date.now() - 90_000;
+  boxes.patchContainerForTests(c.id, { lastEndAt: lastEnd });
+  await inBox("cj_cr2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_cr1"))?.result?.idle_seconds, 15);
+});
+
+test("postCodeCall: only code-service's marked answer past its token check (409) is proof; a refused address, a 403, an unmarked 409 are not", async () => {
+  const http = await import("node:http");
+  let status = 409;
+  let mark = true;
+  const srv = http.createServer((_q, r) => { r.statusCode = status; if (mark) r.setHeader("x-foldrun-code-service", "1"); r.end(); });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as import("node:net").AddressInfo).port;
+  try {
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, true);
+    // The same status from something that is not code-service (no mark): no proof.
+    mark = false;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+    mark = true;
+    status = 403;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+    status = 404;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+    status = 502;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+  const gone = await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal);
+  assert.equal(gone.answered, false);
+  assert.match(gone.lines[0]!, /refused/);
+});
+
+test("postCodeCall: an unmarked 200 with start and exit frames is never a start nor a result", async () => {
+  const http = await import("node:http");
+  const srv = http.createServer((_q, r) => {
+    r.writeHead(200, { "content-type": "application/x-ndjson" });
+    r.end(`${line({ t: "start" })}\n${line({ t: "exit", code: 0, signal: null, timed_out: false, secs: 1, out_bytes: 0, err_bytes: 0 })}\n`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as import("node:net").AddressInfo).port;
+  let started = false;
+  try {
+    const got = await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal, () => (started = true));
+    assert.equal(started, false);
+    assert.equal(got.startAt, null);
+    assert.equal(got.answered, false);
+    assert.deepEqual(got.lines.map((l) => JSON.parse(l).t), ["refused"]);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
