@@ -590,8 +590,9 @@ export async function codeReservations(tenant: string, pods: PodLike[] | null, q
   for (const c of await containersHoldingRoom(tenant, q)) {
     // The container a claim is admitting: its size is what the claim asks for, not counted twice.
     if (c.id === exceptContainer) continue;
-    // Listed: its own pod by name; one being made (no pod named yet) by its label.
-    if (c.pod ? listedNames.has(c.pod) : seen.has(c.id)) continue;
+    // Listed: its own pod, by name. One being made (no pod named yet) is counted until its row names it — a pod
+    // under its label may be a stray from a failed try, so it is never taken for it (at worst counted twice briefly).
+    if (c.pod && listedNames.has(c.pod)) continue;
     t.gib += c.size.memGiB;
     t.cpu += c.size.vcpu;
     t.disk += c.size.diskGiB;

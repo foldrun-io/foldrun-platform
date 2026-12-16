@@ -371,9 +371,11 @@ test("room: the container a claim admits is not counted against itself; a stray 
   boxes.patchContainerForTests(c.id, { busyJob: "cj_first" });
   assert.equal((await cj.codeReservations("acme", [])).count, 1, "other claims see it");
   assert.equal((await cj.codeReservations("acme", [], undefined, c.id)).count, 0, "its own claim does not");
-  boxes.patchContainerForTests(c.id, { podName: "pod-new" });
   const stray = [{ metadata: { name: "pod-stray", labels: { "foldrun.io/code-job": c.id } } }] as never;
-  assert.equal((await cj.codeReservations("acme", stray)).count, 1, "a stray under its label does not stand for its pod");
+  assert.equal((await cj.codeReservations("acme", stray)).count, 1, "making its pod: a stray under its label does not stand for it");
+  boxes.patchContainerForTests(c.id, { podName: "pod-new" });
+  assert.equal((await cj.codeReservations("acme", stray)).count, 1, "named: a stray does not stand for it either");
+  assert.equal((await cj.codeReservations("acme", [{ metadata: { name: "pod-new", labels: { "foldrun.io/code-job": c.id } } }] as never)).count, 0);
   // codeRoom passes the job's container to it.
   assert.match(fs.readFileSync(new URL("../src/code-room.ts", import.meta.url), "utf8"), /codeReservations\(job\.tenant, pods, q, job\.containerId\)/);
 });
@@ -386,6 +388,13 @@ test("lookup says ended as a claim would find it: idle past five minutes, or a f
   assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "live", "a long call is not idle");
   boxes.patchContainerForTests(c.id, { busyJob: null, lastEndAt: Date.now(), podAt: Date.now() - (boxes.CONTAINER_POD_LIFE_S - boxes.CONTAINER_POD_RETIRE_S + 1) * 1000 });
   assert.equal((await boxes.getCodeContainer("acme", c.id))?.state, "ended");
+});
+
+test("ended containers are dropped from the process's store after a day", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { state: "ended", endedAt: Date.now() - 86_400_001 });
+  await boxes.sweepCodeContainers(async () => {}, () => true);
+  assert.equal(await boxes.readContainer(c.id), null);
 });
 
 test("a team deleted: its containers end", async () => {

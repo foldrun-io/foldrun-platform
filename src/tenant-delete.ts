@@ -115,6 +115,8 @@ export async function deleteTenant(
     });
     await appendAudit({ t: new Date().toISOString(), by: opts.by, tenant, action: "tenant.deleted" });
     await withDataLock(() => retireAccountName(tenant, opts.by));
+    // Its code_execution containers end (the database's are ended in the deletion's transaction).
+    await (await import("./code-containers.ts")).endTenantContainers(tenant);
   }
 
   // The account's search and browser pods, if it has them right now. Best

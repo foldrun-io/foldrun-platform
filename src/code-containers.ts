@@ -100,13 +100,19 @@ export async function getCodeContainer(tenant: string, id: string): Promise<{ id
   const c = await readContainer(id);
   if (!c || c.tenant !== tenant) return null;
   // Ended as a claim would find it, whatever the sweep has done yet: past its expiry; free and idle past five minutes
-  // with a pod; free with a pod near its life. A call running in it is never idle.
-  const now = Date.now();
+  // with a pod; free with a pod near its life. A call running in it is never idle. On the database's clock, the one
+  // the claim and the sweep read.
+  const now = databaseEnabled() ? await dbNow() : Date.now();
   const free = !c.busyJob;
   const idle = free && !!c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
   const old = free && !!c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
   const live = c.state === "live" && c.expiresAt > now && !idle && !old;
   return { id: c.id, state: live ? "live" : "ended", expiresAt: c.expiresAt, size: c.size };
+}
+
+async function dbNow(): Promise<number> {
+  const r = await ormRequired().execute(sql`SELECT now() AS now`);
+  return ms((r.rows as { now: Date | string }[])[0]!.now);
 }
 
 /** The whole row, for the worker. */
@@ -247,7 +253,9 @@ export async function endContainer(id: string): Promise<string | null> {
 export async function sweepCodeContainers(deletePod: (pod: string) => Promise<void>, jobLive: (id: string) => boolean, now = Date.now()): Promise<number> {
   const pods: (string | null)[] = [];
   if (!databaseEnabled()) {
-    for (const c of mem.values()) {
+    for (const c of [...mem.values()]) {
+      // Ended containers are kept a day (a late request naming one is told it ended), then gone.
+      if (c.state === "ended" && (c.endedAt ?? 0) < now - 86_400_000) mem.delete(c.id);
       if (c.state !== "live") continue;
       const free = !c.busyJob;
       const idle = free && c.podName && (c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000;
