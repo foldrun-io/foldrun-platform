@@ -29,7 +29,8 @@ test("the model goes in the address, not the body; a strange id is refused", () 
 
 test("no pod identity, no Bedrock: never a static key, never the node's own role", async () => {
   setBedrockCredentialsForTests(undefined);
-  const prev = { u: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI, f: process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE, k: process.env.AWS_ACCESS_KEY_ID };
+  const prev = { invoke: process.env.FOLDRUN_BEDROCK_INVOKE, u: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI, f: process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE, k: process.env.AWS_ACCESS_KEY_ID };
+  process.env.FOLDRUN_BEDROCK_INVOKE = "enabled";
   delete process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
   process.env.AWS_ACCESS_KEY_ID = "AKIASTATIC";
   try {
@@ -39,9 +40,14 @@ test("no pod identity, no Bedrock: never a static key, never the node's own role
     process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE = "/dev/null";
     assert.equal(bedrockReady(), false, "only the pod identity agent's own address");
     process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = "http://169.254.170.23/v1/credentials";
+    delete process.env.FOLDRUN_BEDROCK_INVOKE;
+    assert.equal(bedrockReady(), true, "older manifests rely on the door's identity");
+    process.env.FOLDRUN_BEDROCK_INVOKE = "disabled";
+    assert.equal(bedrockReady(), false, "staging with no invoke policy");
+    process.env.FOLDRUN_BEDROCK_INVOKE = "enabled";
     assert.equal(bedrockReady(), true);
   } finally {
-    for (const [k, v] of [["AWS_CONTAINER_CREDENTIALS_FULL_URI", prev.u], ["AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", prev.f], ["AWS_ACCESS_KEY_ID", prev.k]] as const) (v === undefined ? delete process.env[k] : (process.env[k] = v));
+    for (const [k, v] of [["FOLDRUN_BEDROCK_INVOKE", prev.invoke], ["AWS_CONTAINER_CREDENTIALS_FULL_URI", prev.u], ["AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", prev.f], ["AWS_ACCESS_KEY_ID", prev.k]] as const) (v === undefined ? delete process.env[k] : (process.env[k] = v));
   }
 });
 
@@ -157,4 +163,24 @@ test("an exception before any event is the refusal it is — a 429 the door may 
 test("a 200 that ends before any event is a failed call, not an empty answer (Codex review)", async () => {
   const r = await fromEventStream(new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } }));
   assert.equal(r.status, 502);
+});
+
+test("a tier is selectable only when the install permits invocation, including on a worker without pod credentials", async () => {
+  const { providerUnavailable, supplyCredentialSet } = await import("../src/model-choice.ts");
+  const keys = ["FOLDRUN_BEDROCK_INVOKE", "FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS", "FOLDRUN_MODEL_DOOR", "AWS_CONTAINER_CREDENTIALS_FULL_URI"];
+  const saved = keys.map(k => process.env[k]);
+  try {
+    process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=us.amazon.ergo-1.0";
+    process.env.FOLDRUN_MODEL_DOOR = "1";
+    delete process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+    for (const capability of [undefined, "enabled", "disabled"]) {
+      if (capability) process.env.FOLDRUN_BEDROCK_INVOKE = capability;
+      else delete process.env.FOLDRUN_BEDROCK_INVOKE;
+      assert.equal(supplyCredentialSet("bedrock"), capability !== "disabled");
+      assert.equal(providerUnavailable("bedrock", "run") === null, capability !== "disabled");
+      assert.equal(bedrockReady(), false);
+    }
+  } finally {
+    keys.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]);
+  }
 });

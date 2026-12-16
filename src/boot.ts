@@ -263,8 +263,7 @@ let started: Promise<void> | null = null;
  */
 export async function boot(role: Role = roleOf()): Promise<void> {
   // The gateway (gateway.ts, 10 Nov 2026) boots as the minimal egress does,
-  // always: the operator's settings and the sealed provider keys, nothing
-  // else — no migration, no loops, no records move, no install key.
+  // with the same settings, provider keys and routed records port.
   if (role === "gateway") {
     await prepareEgress();
     // Every account's model choice and live plan (database reads only): the
@@ -314,6 +313,9 @@ export async function prepareEgress(): Promise<void> {
   if (preparedEgress) return;
   preparedEgress = true;
   installPlatform();
+  // installPlatform registers pgRecords when a database is configured. Follow
+  // its routing for project file reads, without seeding or starting an import.
+  startRoutingWatch();
   // foldrun's models: the gateway in this proxy needs the operator's
   // settings (is it on, who is refused, the caps) and the platform's
   // provider keys (sealed; opened with FOLDRUN_SUPPLY_SEAL_KEY here). Both
