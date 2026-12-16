@@ -99,6 +99,7 @@ export const BILLING_TESTS = new Set([
   "plan-claude-only.test.ts",
   "wallet-only-models.test.ts",
   "cloud-pays-from-wallet.test.ts",
+  "tools-pay-from-credits.test.ts",
 ]);
 
 /** src/billing-hosted.ts as the public repository has it: no billing. The

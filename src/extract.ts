@@ -30,8 +30,8 @@
 //
 // Charged (FOL-569; owner LOCK 3 Dec 2026): per page read, per scanned page
 // (read by OCR) and per minute of audio or video, at the console's prices
-// (billing().extractPrices, pricing.tool_extract_*), from the plan's credit,
-// then the wallet. Only what the parser reports is charged, never a guess:
+// (billing().extractPrices, pricing.tool_extract_*), from credits only
+// (owner, 16 Dec 2026). Only what the parser reports is charged:
 // before the work it is asked for the most this file can come to (/probe
 // `bound`), that is held (model-gateway.ts holdExtractCall), and once the
 // text is made the hold is settled at what /extract says it read (`billed`).
@@ -612,6 +612,16 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
   // considered and kept on purpose).
   const hit = await readArtifact(tenant, sha256, key);
   if (hit) return { ...hit, cached: true, ms: Date.now() - started };
+  // Refuse before starting a pod or sending the file to /probe. Cached
+  // and explicitly free reads still cost nothing (owner, 16 Dec 2026).
+  const { charge } = opts;
+  const prices = "who" in charge ? currentPrices() : null;
+  const paid = "who" in charge && prices !== null && !isFree(prices);
+  if (paid) {
+    if (prices.pageUsd === null && prices.scannedPageUsd === null && prices.mediaMinuteUsd === null) throw notPriced();
+    const refused = await (await import("./model-gateway.ts")).toolCreditRefusal(charge.who, "extract");
+    if (refused) throw new ExtractError(refused.status, refused.code ?? "tool_refused", refused.message);
+  }
   // Only now the parser: a file already read costs no pod (tool-pod.ts).
   const base = await parserBaseFor(tenant, signal);
   if (!base) throw new ExtractError(503, "not_configured", "text extraction is not configured on this server");
@@ -620,7 +630,7 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
   if (o.name) q.name = o.name;
   if (o.engine) q.engine = o.engine;
   // FOL-569: held at the most this file can cost before any work, settled at what was read.
-  const meter = await meterFor(tenant, base, bytes, o, opts.charge, signal);
+  const meter = paid ? await meterFor(tenant, base, bytes, o, charge, prices, signal) : null;
   let charged: (ExtractCounts & { usd: number }) | undefined;
   let made: { result: ExtractResult & { billed?: ExtractCounts }; engineSpec: string };
   try {
@@ -673,18 +683,10 @@ export function setExtractHoldForTests(fn: HoldFn | null): void {
 }
 
 /**
- * The hold for one extraction, or null when nothing is charged: a free read,
- * or an install without billing. Refused (an ExtractError) when a unit the
- * file needs has no price (503 not_priced), when the parser is too old to
- * say what a file can come to (503), or when the meter will not hold it
- * (its own status: 402 money, 429 a limit, 503 the meter unread).
+ * The hold for a priced extraction. Refused when a unit the file needs
+ * has no price, the parser cannot give a bound or the meter refuses it.
  */
-async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOptions, charge: ExtractCharge, signal: AbortSignal): Promise<ExtractMeter | null> {
-  if ("free" in charge) return null;
-  const prices = currentPrices();
-  // No billing, or every unit priced 0 (free): nothing to hold, the parser not asked twice.
-  if (!prices || isFree(prices)) return null;
-  if (prices.pageUsd === null && prices.scannedPageUsd === null && prices.mediaMinuteUsd === null) throw notPriced();
+async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOptions, charge: Extract<ExtractCharge, { who: CallWho }>, prices: ExtractPrices, signal: AbortSignal): Promise<ExtractMeter> {
   const q: Record<string, string> = { ocr: o.ocr };
   if (o.name) q.name = o.name;
   if (o.engine) q.engine = o.engine;
@@ -1186,7 +1188,7 @@ export async function extractRunInput(ask: { tenant: string; workspace: string; 
         ask.tenant,
         `run:${ask.runId}`,
         async () => {
-          // Charged to the run (FOL-569), as its steps' platform tools are: the plan's credit, then the wallet —
+          // Charged to the run (FOL-569), as its steps' platform tools are: from credits,
           // under its end customer's limits, on its payer (Codex review).
           const r = await extractFile(ask.tenant, ask.bytes, { name: ask.name, signal: ask.signal, maxSpeechSeconds: INPUT_SPEECH_SECONDS, charge: { who: await runInputPayer(ask) } });
           return { text: r.text, warnings: r.warnings };
