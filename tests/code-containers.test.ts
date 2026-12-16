@@ -905,3 +905,12 @@ test("a call's idle starts at its recorded end, not when its release lands", asy
   await boxes.containerCallEnded(c.id, "cj_n9");
   assert.equal((await boxes.readContainer(c.id))?.lastEndAt, fin);
 });
+
+test("a lost call's last idle is closed at its pod's stop when the pod died before that call's send", async () => {
+  const { c } = await tailThenNext("cj_ta", "cj_na");
+  const end = Date.now() - 300_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_na", lastEndAt: end, podName: "pod-a", podAt: Date.now() - 600_000 });
+  cj.patchJobForTests("cj_na", { state: "done", sentAt: end + 80_000, finishedAt: end + 90_000 });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-a", { phase: "Failed", stoppedAt: end + 20_000 }]]));
+  assert.equal((await cj.getCodeJob("cj_ta"))?.result?.idle_seconds, 20);
+});

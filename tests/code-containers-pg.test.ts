@@ -486,4 +486,21 @@ if (!url) {
     assert.equal((await boxes.readContainer(c.id))?.state, "ended");
     assert.ok([19, 20, 21].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
+
+  test("on Postgres: a lost call's last idle closes at its pod's stop when that came before the send; at the send otherwise", async () => {
+    const t = tenant();
+    const { c, tailId, next, f } = await tailAndNext(t, "s");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = ${`${t}-s`}, pod_at = now() - interval '600 seconds' WHERE id = ${c.id}`);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', sent_at = now() - interval '220 seconds', finished_at = now() - interval '210 seconds' WHERE id = ${next}`);
+    const lastEnd = (await boxes.readContainer(c.id))!.lastEndAt!;
+    await boxes.sweepCodeContainers(f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t}-s`, { phase: "Failed", stoppedAt: lastEnd + 20_000 }]]));
+    assert.ok([19, 20, 21].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+    // Running pod: to the send.
+    const t2 = tenant();
+    const e = await tailAndNext(t2, "s2");
+    await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '300 seconds', pod_name = ${`${t2}-s`}, pod_at = now() - interval '600 seconds' WHERE id = ${e.c.id}`);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', sent_at = now() - interval '220 seconds', finished_at = now() - interval '210 seconds' WHERE id = ${e.next}`);
+    await boxes.sweepCodeContainers(e.f.d.deletePod, () => true, Date.now(), async () => new Map([[`${t2}-s`, { phase: "Running", stoppedAt: null }]]));
+    assert.ok([79, 80, 81].includes(Number(await idleOf(e.tailId))), String(await idleOf(e.tailId)));
+  });
 }

@@ -354,20 +354,22 @@ export async function endContainer(id: string): Promise<string | null> {
  *  Returns how many ended. */
 export async function sweepCodeContainers(deletePod: (pod: string) => Promise<void>, jobLive: (id: string) => boolean, now = Date.now(), podStates?: () => Promise<Map<string, { phase: string; stoppedAt: number | null }> | null>): Promise<number> {
   const pods: (string | null)[] = [];
-  // First: the last call's idle in each container whose next call is over is closed (to its send), so a lost one is
-  // judged below with nothing open behind it.
-  await closeSentTails().catch((err) => opsError("code_container.tail_failed", err));
   // One cluster listing (each sweep, the tick's and housekeeping's), only when a container holds a pod. The cluster
   // not answering: no pod is judged (at most the idle allowance is charged, as without it). A pod named less than a
   // minute before the listing is not judged (it may not be listed yet).
   let listing: Map<string, { phase: string; stoppedAt: number | null }> | null = null;
   let asOf = Date.now();
   if (podStates && [...(await liveContainerPods()).values()].some((c) => c.pod)) {
-    asOf = Date.now();
+    // Taken on the database's clock (pod_at is written on it): a scheduler clock ahead never makes a new pod look old.
+    asOf = databaseEnabled() ? new Date(((await ormRequired().execute(sql`SELECT clock_timestamp() AS t`)).rows[0] as { t: Date | string }).t).getTime() : Date.now();
     listing = await podStates().catch(() => null);
   }
   // Each listed pod: its stop (ms), or -1 while it runs; a pod not in it is gone.
   const stopOf = (p: { phase: string; stoppedAt: number | null }) => (p.phase === "Failed" || p.phase === "Succeeded" || p.stoppedAt !== null ? p.stoppedAt ?? asOf : -1);
+  // Then the last call's idle in each container whose next call is over is closed (to that call's send, or its pod's
+  // stop if earlier), so a lost one is judged below with nothing open behind it.
+  const stops = listing ? Object.fromEntries([...listing].map(([k, v]) => [k, stopOf(v)])) : null;
+  await closeSentTails(stops).catch((err) => opsError("code_container.tail_failed", err));
   if (!databaseEnabled()) {
     for (const c of [...mem.values()]) {
       // Ended containers are kept a day (a late request naming one is told it ended), then gone.
@@ -516,7 +518,7 @@ async function closeTail(id: string): Promise<string | null> {
  *  there, charged to that call, which is then no longer named (and is settled). The idle is measured on the database's
  *  clock from that call's end to this one's send, so a call taken back before it went never moves it. Locks the tail's
  *  job row first, then the container's (a team's deletion's order). The tail's id, or null when none was due. */
-export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null): Promise<string | null> {
+export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: string | null = null, stops: Record<string, number> | null = null): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || !c.tailJob || !c.busyJob || c.busyJob === c.tailJob || !c.lastEndAt || (busy !== null && c.busyJob !== busy)) return null;
@@ -524,16 +526,21 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
     if (!next?.sentAt || (onlyOver && !isFinal(next.state))) return null;
     const tail = c.tailJob;
     c.tailJob = null;
-    await chargeTail(tail, (next.sentAt - c.lastEndAt) / 1000);
+    // A pod the cluster says stopped before that send: the idle ended at its stop.
+    const stop = stops && c.podName && (stops[c.podName] ?? -1) >= 0 ? stops[c.podName]! : Infinity;
+    await chargeTail(tail, (Math.min(next.sentAt, Math.max(c.lastEndAt, stop)) - c.lastEndAt) / 1000);
     return tail;
   }
+  const S = stops ? JSON.stringify(stops) : null;
   return ormRequired().transaction(async (t): Promise<string | null> => {
     const peek = (await t.execute(sql`SELECT tail_job FROM code_containers WHERE id = ${id} AND busy_job IS NOT NULL AND busy_job IS DISTINCT FROM tail_job`)).rows as { tail_job: string | null }[];
     const tail = peek[0]?.tail_job;
     if (!tail) return null;
     await t.execute(sql`SELECT 1 FROM code_jobs WHERE id = ${tail} FOR UPDATE`);
     const r = await t.execute(sql`
-      SELECT c.tail_job, extract(epoch FROM (b.sent_at - c.last_end_at))::float8 AS idle_s FROM code_containers c
+      SELECT c.tail_job, extract(epoch FROM (least(b.sent_at, greatest(c.last_end_at,
+          coalesce(CASE WHEN ${S}::jsonb ? c.pod_name AND (${S}::jsonb ->> c.pod_name)::float8 >= 0 THEN to_timestamp((${S}::jsonb ->> c.pod_name)::float8 / 1000) END, b.sent_at))) - c.last_end_at))::float8 AS idle_s
+        FROM code_containers c
       JOIN code_jobs b ON b.id = c.busy_job AND b.sent_at IS NOT NULL AND (NOT ${onlyOver} OR b.state IN ('done', 'failed', 'unknown', 'cancelled'))
       WHERE c.id = ${id} AND c.busy_job IS DISTINCT FROM c.tail_job AND (${busy}::text IS NULL OR c.busy_job = ${busy}) FOR UPDATE OF c`);
     const row = (r.rows as { tail_job: string | null; idle_s: number | null }[])[0];
@@ -546,14 +553,14 @@ export async function closeTailBeforeNext(id: string, onlyOver: boolean, busy: s
 
 /** Containers busy with a call that went out and is over (its worker lost, or between its outcome and its release)
  *  whose last call's idle is still named: closed. A call still running keeps it named until it ends. */
-export async function closeSentTails(): Promise<number> {
+export async function closeSentTails(stops: Record<string, number> | null = null): Promise<number> {
   const ids = !databaseEnabled()
     ? [...mem.values()].filter((c) => c.tailJob && c.busyJob && c.tailJob !== c.busyJob).map((c) => c.id)
     : ((await ormRequired().execute(sql`
         SELECT c.id FROM code_containers c JOIN code_jobs b ON b.id = c.busy_job
         WHERE c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND b.sent_at IS NOT NULL AND b.state IN ('done', 'failed', 'unknown', 'cancelled') LIMIT 500`)).rows as { id: string }[]).map((x) => x.id);
   let n = 0;
-  for (const id of ids) if (await closeTailBeforeNext(id, true).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
+  for (const id of ids) if (await closeTailBeforeNext(id, true, null, stops).catch((err) => (opsError("code_container.tail_failed", err), null))) n++;
   return n;
 }
 

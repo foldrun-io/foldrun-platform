@@ -1214,6 +1214,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }
+    // A container call is the persistent sandbox's: a cancel (or the deadline) that came while it was being marked
+    // sent is read again now, not left to the watcher's next poll, so a cancelled command never runs in it.
+    if (job.containerId && !abort.signal.aborted && (await cancelled(job.id).catch(() => false))) abort.abort();
     // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet. Its
     // send time is taken back, so the container's last call's idle (still named on the container, its charge not
     // settled) runs on past it, from where it began.
