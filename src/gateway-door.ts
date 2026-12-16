@@ -57,6 +57,7 @@ import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
+import { addTools } from "./add-tools.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
@@ -281,7 +282,12 @@ async function paymentFail(res: http.ServerResponse, tenant: string, name: strin
   refusal: { message: string; code?: string; creditError?: CreditError }, headers: Record<string, string> = {}, tool = false, claude = false): Promise<void> {
   try {
     const error = refusal.creditError ?? (needsCredits(refusal.code) ? await creditErrorFor(tenant, name, claude) : undefined);
-    if (error) return fail(res, 402, error.message, headers, error.type, undefined, error);
+    if (error) {
+      // A second model's caller can keep the original refusal without
+      // trusting a provider's JSON or rereading balances (owner, 16 Dec 2026).
+      if (res instanceof CaptureResponse) res.creditError = error;
+      return fail(res, 402, error.message, headers, error.type, undefined, error);
+    }
   } catch {
     return fail(res, 503, "Credits could not be read. Try again in a moment.", { ...headers, "retry-after": "3" }, "billing_unreadable");
   }
@@ -1098,6 +1104,7 @@ async function reviewRoute(req: http.IncomingMessage, res: http.ServerResponse):
       await finishReview(who.tenant, bound, owner, reviewOf(got.result, made.sent)).catch((err) => opsError("gateway.review_finish_failed", err, { tenant: who.tenant }));
     }
     if (gone) return;
+    if ("creditError" in got && got.creditError) return fail(res, 402, got.creditError.message, {}, got.creditError.type, undefined, got.creditError);
     if ("error" in got && needsCredits(got.error)) return paymentFail(res, who.tenant, "review", { code: got.error, message: "message" in got && got.message || got.error });
     if ("error" in got) return fail(res, REVIEW_STATUS[got.error] ?? 503, got.error === "model_not_allowed" ? "the reviewer must be a model of another provider than yours" : got.error === "unavailable" ? "that reviewer cannot be reached here: it has no key or no price on this platform, or it did not answer" : Object.hasOwn(SECOND_LIMITS, got.error) ? messageOf(got.error) : got.error, {}, got.error);
     const review = reviewOf(got.result, made.sent);
@@ -1623,6 +1630,9 @@ async function runDebate(req: http.IncomingMessage, who: GatewayWho, payer: Call
   const got: Awaited<ReturnType<typeof callSecondModel>> = own
     ? await own(q, { signal }).catch(() => ({ error: "unavailable" as const, maybeCharged: true as const }))
     : await callSecondModel({ req, who, customer: customer || null, isGone: () => false }, payer, (c.options.against as SupplyProviderName | undefined) ?? null, q, signal);
+  // A detached debate stores this outcome directly. Keep the same balances
+  // and advice as a synchronous refusal (owner, 16 Dec 2026).
+  if ("creditError" in got && got.creditError) return { state: "failed", error: got.creditError, usage: zeroUsage("debate"), unsent: true };
   // Only the door's own refusals prove nothing was sent (callSecondModel: 402 and 429 come before the send, another
   // provider is refused before the call). "unavailable" without maybeCharged may be a reset after the request went
   // out (the meter closed at nothing, UNSENT), so it is a failed call kept under its key, never run again (Codex).
@@ -1794,6 +1804,7 @@ async function directToolRoute(req: http.IncomingMessage, res: http.ServerRespon
         if (idem) freeKey = true;
         const status = UNSENT_STATUS[ended.error.type] ?? 503;
         directInFlight.delete(id);
+        if (ended.error.type === "credits_empty" || ended.error.type === "subscription_credit_used") return fail(res, 402, ended.error.message, {}, ended.error.type, undefined, ended.error);
         if (status === 402) return paymentFail(res, who.tenant, tool, { code: ended.error.type, message: ended.error.message });
         return fail(res, status, ended.error.message, status === 429 || status === 503 ? { "retry-after": "5" } : {}, ended.error.type);
       }
@@ -2151,6 +2162,7 @@ export function setServerToolRunnersForTests(fn: ((tenant: string, keyId: string
  *  Backpressure carries through: a slow reader holds the provider's stream. */
 class CaptureResponse extends Writable {
   statusCode = 200;
+  creditError?: CreditError;
   /** Who this round was metered as — the payer of the tool calls it asks
    *  for (FOL-313) — and the provider it went to. */
   meterWho: { who: CallWho; provider: SupplyProviderName } | null = null;
@@ -2368,9 +2380,21 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // it); anything else keeps the FOL-508 refusal.
   const stateRef = providerStateRef(namesCodeExecution(json) ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
+  const optIn = opts.pathname === "/v1/messages" && json.stream === true && !opts.fromLease &&
+    req.headers["foldrun-add-tools"] === "deferred" && !noServerTools(req);
   let configs: ServerToolConfig[] | null;
   let container: ExecContainer | null = null;
   try {
+    if (optIn) {
+      // Use exactly the catalogue already advertised to this account, including its code-run flag.
+      const offered = String(res.getHeader("foldrun-server-tools") ?? "").split(",").filter(Boolean);
+      const route = routeOf("POST", opts.pathname, mapModel(Buffer.from(JSON.stringify({ model: json.model })), who.grant.models));
+      const ruled = withBrowserRules(body);
+      const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObjectOf(ruled)! : json, offered,
+        "provider" in route && route.provider === "anthropic");
+      lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
+      return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
+    }
     configs = serverToolsOf(json);
     const id = requestedContainer(json, configs);
     if (id) {
@@ -2434,7 +2458,7 @@ export async function callSecondModel(
   firstProvider: SupplyProviderName | null,
   q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] },
   signal?: AbortSignal,
-): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true } | WalletRefusal> {
+): Promise<{ result: ConsultResult; via: string } | { error: ConsultError; maybeCharged?: true } | import("./server-tools.ts").ConsultCreditRefusal | WalletRefusal> {
   const refused = (error: ConsultError, maybeCharged = false) => (maybeCharged ? { error, maybeCharged: true as const } : { error });
   if (c.isGone() || signal?.aborted) return refused("unavailable");
   payer = { ...payer, ...cloudPayerMark(payer.tenant) };
@@ -2504,6 +2528,8 @@ export async function callSecondModel(
     // FOL-549, Codex review) — it says so in UNSENT.
     // With not enough topped up, keep the top-up refusal (FOL-784).
     if (head.status === 402) {
+      // A run's model gets only the amount-free explanation below (owner, 16 Dec 2026).
+      if (cap.creditError && payer.kind !== "run") return { error: cap.creditError.type, creditError: cap.creditError };
       const e = (() => {
         try {
           return (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: { type?: unknown; code?: unknown; message?: unknown } }).error;
@@ -2574,7 +2600,8 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
   return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
 }
 
-async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null): Promise<void> {
+async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
+  added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
@@ -2599,6 +2626,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   });
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>, mediaReady?: (header?: string) => void) => {
+    if (added?.optIn) b = added.prepareRound(b);
     const cap = new CaptureResponse();
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
@@ -2714,12 +2742,18 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // Media counts are known before the provider answers. A keepalive can
   // commit during that wait, so publish the counts as soon as they are ready.
   let mediaPending = who.grant.mediaToText === true;
+  // The keepalive can commit before any round starts spending credits.
+  // Remember the change even if another round follows (owner, 16 Dec 2026).
+  let creditsInBody = false;
   const call = async (b: Record<string, unknown>) => {
     const r = await round(b, (header) => {
       if (header && !res.headersSent) res.setHeader("foldrun-media-to-text", header);
       mediaPending = false;
     });
-    if (r.headers["foldrun-paid-from"] && !res.headersSent) res.setHeader("foldrun-paid-from", "credits");
+    if (r.headers["foldrun-paid-from"] === "credits") {
+      if (!res.headersSent) res.setHeader("foldrun-paid-from", "credits");
+      else if (!res.getHeader("foldrun-paid-from")) creditsInBody = true;
+    }
     const chunks: Buffer[] = [];
     for await (const c of r.chunks) chunks.push(c);
     return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
@@ -2741,6 +2775,10 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   }
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
+  if (creditsInBody) {
+    const body = Buffer.isBuffer(done.body) ? JSON.parse(keptErrorBody(done.status, done.body).toString()) : done.body;
+    return keep.reply(done.status, {}, JSON.stringify({ ...body, paid_from: "credits" }));
+  }
   if (Buffer.isBuffer(done.body)) return keep.reply(done.status, { "content-type": done.headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(done.headers) }, done.body);
   keep.reply(200, { "content-type": "application/json", "cache-control": "no-store", ...passBack(done.headers) }, JSON.stringify(done.body));
 }

@@ -231,6 +231,7 @@ export const SECOND_LIMITS = {
   billing_error: "billing refused this model call",
 };
 export type ConsultError = keyof typeof SECOND_LIMITS | "invalid_tool_input" | "input_too_long" | "max_uses_exceeded" | "model_not_allowed" | "model_not_found" | "payment_required" | "too_many_requests" | "unavailable" | "overloaded" | "execution_time_exceeded";
+export type ConsultCreditRefusal = { error: import("./billing.ts").CreditError["type"]; creditError: import("./billing.ts").CreditError };
 /** What the second model said, the model that said it, and its tokens (billed at its own price). */
 export interface ConsultResult {
   model: string;
@@ -258,7 +259,7 @@ export interface ToolRunners {
   fetchPage(url: string, opts: { maxChars: number; allow: (url: string) => boolean; signal?: AbortSignal }): Promise<{ page: FetchResult; via: string } | { error: FetchError } | WalletRefusal>;
   /** foldrun_debate (FOL-416): one call to a model of another provider, with
    *  no tools, given only `system` and `prompt`. Absent: refused as unavailable. */
-  consult?(q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] }, ctx: { signal?: AbortSignal }): Promise<{ result: ConsultResult; via: string } | { error: ConsultError } | WalletRefusal>;
+  consult?(q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] }, ctx: { signal?: AbortSignal }): Promise<{ result: ConsultResult; via: string } | { error: ConsultError } | ConsultCreditRefusal | WalletRefusal>;
   /** foldrun_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
