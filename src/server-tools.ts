@@ -27,6 +27,7 @@
 
 import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { hkdfExpand, supplySealKey } from "./egress-keys.ts";
 import { checkBrowseInput, type BrowseErrorCode, type BrowseInput, type BrowseResult } from "./browse-jobs.ts";
 import { checkCodeInput, CODE_LIMITS, type CodeErrorCode, type CodeInput, type CodeResult } from "./code-jobs.ts";
 import { checkDocsInput, type DocsRefusal, type DocsToolError, type DocsToolInput, type DocsToolResult } from "./docs-read.ts";
@@ -509,11 +510,10 @@ const RESULT_TYPE: Record<ToolKind, string> = { search: "web_search_tool_result"
 export const RESULT_TYPES: ReadonlySet<string> = new Set(Object.values(RESULT_TYPE));
 const isResultBlock = (b: Block) => RESULT_TYPES.has(b.type);
 
-/** encrypted_content: the snippet, signed so a changed one is refused (as
- *  Anthropic refuses it). The key comes from the install's secret. */
-const sealKey = () => crypto.createHash("sha256").update(`foldrun-server-tools:${process.env.FOLDRUN_SECRET_KEY ?? "dev"}`).digest();
-const mac = (t: string) => crypto.createHmac("sha256", sealKey()).update(t).digest("base64url").slice(0, 32);
-export const seal = (text: string) => Buffer.from(JSON.stringify({ v: 1, t: text, m: mac(text) }), "utf8").toString("base64");
+/** Workers derive the supply key and split gateways can receive it directly. */
+const snippetKey = () => hkdfExpand(supplySealKey(), "foldrun web search snippets v2", 32);
+const mac = (t: string, key: Buffer) => crypto.createHmac("sha256", key).update(t).digest("base64url").slice(0, 32);
+export const seal = (text: string) => Buffer.from(JSON.stringify({ v: 2, t: text, m: mac(text, snippetKey()) }), "utf8").toString("base64");
 /** The snippet back; null when it is not foldrun's (another service's result:
  *  its text cannot be read here); throws when foldrun's and changed. */
 function unseal(s: unknown): string | null {
@@ -524,8 +524,11 @@ function unseal(s: unknown): string | null {
   } catch {
     return null;
   }
-  if (o?.v !== 1 || typeof o.t !== "string") return null;
-  if (o.m !== mac(o.t)) throw new ServerToolRefusal("a web_search_result's encrypted_content was changed: send the results back as they were given");
+  if ((o?.v !== 1 && o?.v !== 2) || typeof o.t !== "string") return null;
+  // Existing v1 results can still be verified where their original install secret is available.
+  const secret = process.env.FOLDRUN_SECRET_KEY;
+  const key = o.v === 2 ? snippetKey() : secret && crypto.createHash("sha256").update(`foldrun-server-tools:${secret}`).digest();
+  if (!key || o.m !== mac(o.t, key)) throw new ServerToolRefusal("a web_search_result's encrypted_content was changed: send the results back as they were given");
   return o.t;
 }
 

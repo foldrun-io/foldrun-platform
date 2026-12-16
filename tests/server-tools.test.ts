@@ -78,6 +78,37 @@ test("a result as the assistant's last block (a turn resumed after pause_turn) e
   assert.equal(tr.is_error, true);
 });
 
+test("a batch worker and a supply-key-only gateway can resume each other's signed search results", async t => {
+  const { supplySealKeyFrom } = await import("../src/egress-keys.ts");
+  const vars = ["FOLDRUN_SECRET_KEY", "FOLDRUN_SUPPLY_SEAL_KEY", "FOLDRUN_INSTALL_KEY_ABSENT"] as const;
+  const saved = vars.map(k => process.env[k]);
+  t.after(() => vars.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; }));
+  const lower = (encrypted_content: string) => JSON.stringify(st.lowerMessages([
+    { role: "user", content: "search" },
+    { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} },
+      { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", encrypted_content }] }] },
+  ]));
+  const secret = "test-worker-install-secret";
+  process.env.FOLDRUN_SECRET_KEY = secret;
+  delete process.env.FOLDRUN_SUPPLY_SEAL_KEY;
+  const batch = st.seal("from the worker");
+  const legacyKey = crypto.createHash("sha256").update(`foldrun-server-tools:${secret}`).digest();
+  const m = crypto.createHmac("sha256", legacyKey).update("old result").digest("base64url").slice(0, 32);
+  assert.match(lower(Buffer.from(JSON.stringify({ v: 1, t: "old result", m })).toString("base64")), /old result/);
+
+  delete process.env.FOLDRUN_SECRET_KEY;
+  process.env.FOLDRUN_INSTALL_KEY_ABSENT = "1";
+  process.env.FOLDRUN_SUPPLY_SEAL_KEY = supplySealKeyFrom(secret).toString("hex");
+  assert.match(lower(batch), /from the worker/);
+  const direct = st.seal("from the gateway");
+  const changed = { ...JSON.parse(Buffer.from(direct, "base64").toString()), t: "changed text" };
+  assert.throws(() => lower(Buffer.from(JSON.stringify(changed)).toString("base64")), /was changed/);
+
+  delete process.env.FOLDRUN_SUPPLY_SEAL_KEY;
+  process.env.FOLDRUN_SECRET_KEY = secret;
+  assert.match(lower(direct), /from the gateway/);
+});
+
 test("domains: a domain covers its subdomains, not look-alikes", () => {
   assert.ok(st.domainMatches("https://docs.example.com/x", "example.com"));
   assert.ok(!st.domainMatches("https://badexample.com/", "example.com"));

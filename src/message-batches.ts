@@ -24,18 +24,28 @@ export interface BatchWork {
 export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string; receipt?: Json };
 
 export async function recordBatchLogin(pool: LoginPool, attempt: string, use: BatchLoginUse) {
+  const usage = pool.batchUsage;
+  const now = new Date(use.at);
+  // Without provisional accounting, charge the round like a direct call before the next pick.
+  if (!usage) return pool.record(use.who, use.call, now).catch(e => opsError("gateway.login_record_failed", e));
   await txHolding(async (t, client) => {
     const live = await t.select({ id: requests.batchId }).from(requests)
       .where(and(eq(requests.attempt, attempt), eq(requests.state, "running"))).for("update");
     if (!live.length) {
       // The provider answered after expiry or revocation. Its login still carried the round.
-      await onConnection(client, async () => pool.operatorRecord?.({ ...use.call, ...use.who }, new Date(use.at)));
+      await onConnection(client, async () => pool.operatorRecord?.({ ...use.call, ...use.who }, now));
       return;
     }
-    if (pool.batchUsage) {
-      const usage = pool.batchUsage;
-      use = { ...use, receipt: await onConnection(client, () => usage.record(use.who, use.call, new Date(use.at))) };
+    // A pool can write more than one counter before it fails. Undo them all before
+    // saving the original use for the settlement worker to record exactly once.
+    await client.query("SAVEPOINT batch_login_record");
+    try {
+      use = { ...use, receipt: await onConnection(client, () => usage.record(use.who, use.call, now)) };
+    } catch (e) {
+      await client.query("ROLLBACK TO SAVEPOINT batch_login_record");
+      opsError("gateway.batch_login_record_failed", e);
     }
+    await client.query("RELEASE SAVEPOINT batch_login_record");
     await t.execute(sql`UPDATE message_batch_requests
       SET login_usage = coalesce(login_usage, '[]'::jsonb) || ${JSON.stringify([use])}::jsonb
       WHERE attempt = ${attempt} AND state = 'running'`);
@@ -185,22 +195,27 @@ export async function listBatches(tenant: string, query: URLSearchParams, base: 
 async function moveCounts(t: Db, b: Batch, type: keyof Omit<BatchCounts, "processing">, n: number) {
   const counts = { ...b.counts, processing: b.counts.processing - n, [type]: b.counts[type] + n };
   const [updated] = await t.update(batches).set({ counts, status: counts.processing ? b.status : "ended",
-    endedAt: counts.processing ? null : sql`now()`, cancelInitiatedAt: b.cancelInitiatedAt }).where(eq(batches.id, b.id)).returning();
+    endedAt: counts.processing ? null : sql`clock_timestamp()`, cancelInitiatedAt: b.cancelInitiatedAt }).where(eq(batches.id, b.id)).returning();
   return updated;
 }
 async function stopRequests(t: Db, b: Batch, type: "canceled" | "expired", states: ("pending" | "running")[] = type === "expired" ? ["pending", "running"] : ["pending"]) {
   const target = and(eq(requests.batchId, b.id), inArray(requests.state, states));
   // reserveCall holds a share lock on the running request until its hold commits.
   // Lock the attempt before looking for its holds, so a late reserve cannot escape.
-  const attempts = await t.select({ attempt: requests.attempt, loginUsage: requests.loginUsage }).from(requests)
-    .where(and(target, sql`attempt IS NOT NULL`)).for("update");
-  for (const row of attempts) {
-    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE tenant = ${b.tenant} AND batch_attempt = ${row.attempt}`);
-    await queueLoginSettlement(t, row.attempt!, row.loginUsage, false);
+  const attempted = and(target, sql`attempt IS NOT NULL`);
+  const locked = await t.execute(sql`SELECT count(*)::int AS n FROM (
+    SELECT 1 FROM message_batch_requests WHERE ${attempted} FOR UPDATE
+  ) AS attempts`);
+  if (locked.rows[0].n) {
+    // The statement after the lock sees holds committed while we waited.
+    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE tenant = ${b.tenant} AND batch_attempt IN
+      (SELECT attempt FROM message_batch_requests WHERE ${attempted})`);
+    await t.execute(sql`INSERT INTO message_batch_login_settlements (attempt, uses, billable)
+      SELECT attempt, login_usage, false FROM message_batch_requests WHERE ${attempted} AND jsonb_array_length(login_usage) > 0`);
   }
-  const r = await t.update(requests).set({ state: type, continuation: null, loginUsage: null, attempt: null, result: { type }, endedAt: sql`now()` })
+  const r = await t.update(requests).set({ state: type, continuation: null, loginUsage: null, attempt: null, result: { type }, endedAt: sql`clock_timestamp()` })
     .where(target);
-  if (states.includes("running") && attempts.length) await t.execute(sql`SELECT pg_notify('message_batch_stopped', ${b.id})`);
+  if (states.includes("running") && locked.rows[0].n) await t.execute(sql`SELECT pg_notify('message_batch_stopped', ${b.id})`);
   return moveCounts(t, b, type, r.rowCount ?? 0);
 }
 export function cancelBatch(tenant: string, id: string) {
@@ -308,7 +323,7 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
     const keepAttempt = !!retry && (!!resume || !!undispatched);
     const nextAttempt = retry ? (keepAttempt ? w.attempt : crypto.randomUUID()) : null;
     await t.update(requests).set({ state: retry ? "pending" : result.type, result: retry ? null : forStorage(result),
-      attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`now()` })
+      attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`clock_timestamp()` })
       .where(live);
     // A retry before the first model reply can already own a paid media read.
     // Carry that hold into the next attempt, including a close still in flight.

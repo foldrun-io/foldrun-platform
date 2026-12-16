@@ -198,6 +198,37 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await configure("in_progress_per_team", null);
   });
 
+  await t.test("canceling 10,000 suspended requests releases their holds and queues only their recorded logins", async t => {
+    const n = 10_000;
+    const b = await create(Array.from({ length: n }, (_, i) => item(String(i))));
+    const prefix = b.id + "/";
+    t.after(async () => {
+      await orm.execute(sql`DELETE FROM model_usage WHERE starts_with(id, ${prefix})`);
+      await orm.execute(sql`DELETE FROM message_batch_login_settlements WHERE starts_with(attempt, ${prefix})`);
+    });
+    await orm.execute(sql`UPDATE message_batch_requests SET attempts = 1, attempt = ${prefix} || custom_id,
+      login_usage = CASE custom_id::int % 3 WHEN 0 THEN jsonb_build_array(jsonb_build_object('round', custom_id))
+        WHEN 1 THEN '[]'::jsonb END WHERE batch_id = ${b.id}`);
+    await orm.execute(sql`INSERT INTO model_usage (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt)
+      SELECT attempt, ${tenant}, '2026-12-01', 'assistant', 'test', 'test', 0, 'open', 1, attempt
+      FROM message_batch_requests WHERE batch_id = ${b.id}`);
+    let cancel!: ReturnType<typeof batches.cancelBatch>;
+    await orm.transaction(async t => {
+      await t.execute(sql`SELECT 1 FROM message_batches WHERE id = ${b.id} FOR UPDATE`);
+      cancel = batches.cancelBatch(tenant, b.id);
+      await until(() => t.execute(sql`SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`), r => !!r.rowCount);
+    });
+    const ended = await cancel;
+    assert.equal(ended.counts.canceled, n);
+    assert.ok(ended.endedAt!.getTime() >= ended.cancelInitiatedAt!.getTime());
+    assert.equal((await orm.execute(sql`SELECT count(*)::int AS n FROM model_usage
+      WHERE starts_with(id, ${prefix}) AND batch_billable = false`)).rows[0].n, n);
+    assert.equal((await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_login_settlements
+      WHERE starts_with(attempt, ${prefix}) AND NOT billable AND attempt = ${prefix} || (uses->0->>'round')`)).rows[0].n, Math.ceil(n / 3));
+    assert.equal((await orm.execute(sql`SELECT count(*)::int AS n FROM message_batch_login_settlements
+      WHERE starts_with(attempt, ${prefix})`)).rows[0].n, Math.ceil(n / 3));
+  });
+
   await t.test("busy calls wait for a later tick and exhausted retries retain the door error", async () => {
     await configure("retries", 1);
     const b = await create([item("retry", params("busy")), item("final", params("always busy"))]);
@@ -306,30 +337,68 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
   });
 
-  await t.test("the login pool attributes successful tokens to the plan and failed work to the login alone", async () => {
-    const plan: number[] = [], operator: number[] = [];
+  await t.test("a record-only pool charges each completed round before the next pick, even if the item fails", async () => {
+    const picks: number[] = [], plan: number[] = [];
     const original = billing.loginPool;
     billing.loginPool = () => ({
-      pick: async () => ({ login: "pool-a", token: "test-login" }),
+      pick: async () => {
+        picks.push(plan.length);
+        return plan.length ? { refuse: { status: 402, message: "share spent" } } : { login: "pool-a", token: "test-login" };
+      },
       record: async (_, call) => { if (call.usage) plan.push(call.usage.input); },
-      operatorRecord: async call => { if (call.usage) operator.push(call.usage.input); },
+      operatorRecord: async () => assert.fail("a completed round already counted on this login"),
       shareOf: async () => null,
     });
     door.setGatewayLoginAllowedForTests(() => true);
     try {
-      const b = await create([item("plain"), item("failed", { ...params("reject second round"), tools: [{ type: "web_search_20250305", name: "web_search" }] })], 3);
+      const b = await create([item("tools", { ...params(), tools: [{ type: "web_search_20250305", name: "web_search" }] })], 3);
       await tick();
       await ended(b.id);
-      const lines = await results(b.id);
-      assert.equal(lines.plain.type, "succeeded", JSON.stringify(lines));
-      assert.equal(lines.failed.error.error.message, "provider refused round two");
+      assert.equal((await results(b.id)).tools.error.error.code, "login_share");
+      const queued = await create([item("plain")], 3);
       await tick();
+      await ended(queued.id);
+      assert.equal((await results(queued.id)).plain.error.error.code, "login_share");
+      await tick();
+      assert.deepEqual(picks, [0, 1, 1]);
       assert.deepEqual(plan, [100]);
-      assert.deepEqual(operator, [100]);
     } finally {
       billing.loginPool = original;
       door.setGatewayLoginAllowedForTests(null);
     }
+  });
+
+  await t.test("a failed provisional record preserves the reply and settles the original use once", async t => {
+    const original = billing.loginPool;
+    t.after(() => { billing.loginPool = original; door.setGatewayLoginAllowedForTests(null); });
+    door.setGatewayLoginAllowedForTests(() => true);
+    const recorded: unknown[] = [];
+    let originalUse: unknown;
+    billing.loginPool = () => ({
+      pick: async () => ({ login: "pool-a", token: "test-login" }),
+      shareOf: async () => null,
+      record: async (who, call, now) => { recorded.push({ who, call, at: now.toISOString() }); },
+      batchUsage: {
+        record: async (who, call, now) => {
+          originalUse = JSON.parse(JSON.stringify({ who, call, at: now.toISOString() }));
+          // Simulate a pool which has already written its first counter before its second fails.
+          await db.ormRequired().execute(sql`INSERT INTO platform_settings (key, value, updated_by)
+            VALUES ('batch-test-partial', '1', 'batch-test')`);
+          throw new Error("login counter unavailable");
+        },
+        finish: async () => assert.fail("no provisional charge was committed"),
+      },
+    });
+    const b = await create([item("plain", params("record outage"))], 3);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    assert.equal((await results(b.id)).plain.message.content[0].text, "done");
+    assert.equal((await orm.execute(sql`SELECT 1 FROM platform_settings WHERE key = 'batch-test-partial'`)).rowCount, 0);
+    assert.ok(originalUse);
+    await batches.deleteBatch(tenant, b.id);
+    await Promise.all([tick(), tick()]);
+    assert.deepEqual(recorded, [originalUse]);
+    assert.equal(seen.filter(p => p === "record outage").length, 1);
   });
 
   await t.test("follow-up picks see earlier plan usage, including while the conversation is suspended", async () => {
