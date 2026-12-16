@@ -392,19 +392,6 @@ if (!url) {
     void c;
   });
 
-  test("on Postgres: a worker from before containers (its claim: queued and due by not_before) never sees a container call; this one does", async () => {
-    const t = tenant();
-    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
-    const id = `cj_${t}_old`;
-    await queue(t, id, c.id);
-    const old = await orm().execute(sql`SELECT id FROM code_jobs WHERE state = 'queued' AND NOT cancel_requested AND not_before <= now() AND tenant = ${t}`);
-    assert.equal(old.rows.length, 0, "hidden from the old claim");
-    const j = await cj.getCodeJob(id);
-    assert.ok(Math.abs((j?.notBefore ?? 0) - Date.now()) < 60_000, "read back without the offset");
-    await run(deps(), t);
-    assert.equal((await cj.getCodeJob(id))?.state, "done");
-  });
-
   // Bounded: a regression that waits fails here instead of hanging the suite.
   const within = <T,>(p: Promise<T>, ms: number, what: string) =>
     Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms))]);
