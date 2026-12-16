@@ -103,6 +103,10 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(req.url, prompt === "beta query" ? "/v1/messages?beta=true" : "/v1/messages");
     if (prompt === "media retry") assert.match(content[1].text, /cached extract/);
     seen.push(prompt);
+    if (prompt === "native 503" && seen.filter(s => s === prompt).length === 1) {
+      res.writeHead(503, { "retry-after": "60", "content-type": "application/json" });
+      return res.end(JSON.stringify({ type: "error", error: { type: "api_error", code: "no_supply_key", message: "provider is busy" } }));
+    }
     if (prompt === "shutdown drain") await drainReply.promise;
     res.setHeader("content-type", "application/json");
     if (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup) await delay(60);
@@ -324,7 +328,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const previousUrl = process.env.FOLDRUN_EXTRACT_URL;
     process.env.FOLDRUN_EXTRACT_URL = "http://extract.test";
     const billed = { pages: 1, scanned_pages: 0, seconds: 0 };
-    let writeFails = false;
+    let writeFails = false, releaseBeforePublish = false;
     x.setExtractPricesForTests(() => ({ pageUsd: 0.1, scannedPageUsd: 0.1, mediaMinuteUsd: 0 }));
     x.setExtractFetchForTests(async url => Response.json(String(url).includes("/probe?") ? { bound: billed } : {
       kind: "image", text: "cached extract", billed, warnings: writeFails ? ["invalid JSONB \ud800"] : [],
@@ -341,7 +345,10 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       const hold = await reserveCall({ tenant, kind: "assistant", provider: "foldrun", model: "tool:extract", estimateUsd: 1, priceVersion: 1 }, 0);
       assert.ok(hold.ok);
       id = hold.id;
-      return { ok: true, holdId: id, touch: async () => {}, settle: costUsd => closeCall(hold.id, { estimated: true, costUsd }) };
+      return { ok: true, holdId: id, touch: async () => {}, settle: async costUsd => {
+        await closeCall(hold.id, { estimated: true, costUsd });
+        if (releaseBeforePublish) await db.tx(t => batches.cancelTenantBatchRequests(t, tenant));
+      } };
     });
     setMediaToTextForTests({ configured: () => true, priced: () => true, slot: (_t, _a, read) => read(),
       extract: async (_tenant, _bytes, opts) => {
@@ -379,6 +386,18 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     assert.equal((await orm.execute(sql`SELECT cost_usd::float AS cost FROM model_usage WHERE id = ${id}`)).rows[0].cost, 0);
     assert.equal((await orm.execute(sql`SELECT 1 FROM extract_artifacts WHERE tenant = ${tenant}`)).rowCount, 1);
+
+    writeFails = false;
+    releaseBeforePublish = true;
+    const stopped = await create([item("late", { ...params(), messages: [{ role: "user", content: [
+      { type: "text", text: "late read" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "Yw==" } },
+    ] }] })]);
+    await tick();
+    assert.equal((await ended(stopped.id)).request_counts.canceled, 1);
+    await until(async () => batches.activeBatchCalls(), n => n === 0);
+    assert.deepEqual((await orm.execute(sql`SELECT batch_billable, batch_artifact_saved FROM model_usage WHERE id = ${id}`)).rows,
+      [{ batch_billable: false, batch_artifact_saved: false }]);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM extract_artifacts WHERE tenant = ${tenant}`)).rowCount, 1);
   });
 
   await t.test("a translated provider waits for a busy login and fails immediately for missing credentials", async t => {
@@ -399,6 +418,17 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const lines = await results(b.id);
     assert.equal(lines.busy.type, "succeeded");
     assert.equal(lines.missing.error.error.code, "no_supply_key");
+  });
+
+  await t.test("a native provider 503 with a gateway-like code honors Retry-After", async () => {
+    const b = await create([item("native", params("native 503"))]);
+    await tick();
+    await until(async () => batches.activeBatchCalls(), n => n === 0);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
+      AND state = 'pending' AND retry_at >= started_at + interval '59 seconds'`)).rowCount, 1);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
   });
 
   await t.test("server tools run in the door and a later refusal releases every round's charge", async () => {
@@ -510,6 +540,27 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await batches.tickMessageBatches(60000, worker.runBatchMessage);
     assert.equal((await ended(b.id)).request_counts.succeeded, 2);
     assert.deepEqual(signatures.slice(before), ["signed search", "signed search"]);
+  });
+
+  await t.test("downloading a batch result restores its Gemini signature on a fresh gateway", async t => {
+    const redis = process.env.FOLDRUN_REDIS_URL;
+    delete process.env.FOLDRUN_REDIS_URL;
+    t.after(() => { if (redis !== undefined) process.env.FOLDRUN_REDIS_URL = redis; });
+    const worker: typeof door = await import(new URL("../src/gateway-door.ts?result-worker", import.meta.url).href);
+    configureDoor(worker);
+    const p = { ...params(), model: "gemini-download", tools: [{ name: "web_search", input_schema: { type: "object" } }] };
+    const b = await create([item("signed", p)]);
+    await batches.tickMessageBatches(60000, worker.runBatchMessage);
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    const line = await (await request("GET", `/${b.id}/results`)).text();
+    assert.doesNotMatch(line, /signed search|toolExtras/);
+    const { content } = JSON.parse(line).result.message;
+    const before = signatures.length;
+    const reply = await fetch(base + "/v1/messages", { method: "POST", headers: { "x-api-key": keys[0], "content-type": "application/json" },
+      body: JSON.stringify({ ...p, messages: [...p.messages, { role: "assistant", content },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: content[0].id, content: "news" }] }] }) });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(signatures.slice(before), ["signed search"]);
   });
 
   await t.test("a record-only pool charges each completed round before the next pick, even if the item fails", async () => {

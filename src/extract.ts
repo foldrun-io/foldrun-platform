@@ -275,9 +275,12 @@ async function writeArtifact(tenant: string, sha: string, key: string, engineSpe
     if (attempt && hold?.holdId) {
       const ids = hold.splitHoldId ? [hold.holdId, hold.splitHoldId] : [hold.holdId];
       await tx(async t => {
+        const held = and(eq(modelUsage.batchAttempt, attempt), inArray(modelUsage.id, ids));
+        const rows = await t.select({ billable: modelUsage.batchBillable }).from(modelUsage).where(held).for("update");
+        if (!rows.length || rows.some(row => row.billable === false)) return;
         // Only the extraction that published the artifact earns the failed-item exception.
         if ((await insert(t)).rowCount) await t.update(modelUsage).set({ batchArtifactSaved: true })
-          .where(and(eq(modelUsage.batchAttempt, attempt), inArray(modelUsage.id, ids)));
+          .where(held);
       });
     } else await insert(orm()!);
     return;

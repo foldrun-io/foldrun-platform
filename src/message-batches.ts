@@ -15,10 +15,11 @@ import { setting } from "./settings.ts";
 
 type Batch = typeof batches.$inferSelect;
 type Json = Record<string, unknown>;
-type Result = { type: "succeeded"; message: Json } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
+type ToolExtras = [string, Json][];
+type Result = { type: "succeeded"; message: Json; toolExtras?: ToolExtras } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
 export interface BatchWork {
   batch_id: string; custom_id: string; attempt: string; attempts: number; busyRetries: number; params: Json;
-  toolExtras?: [string, Json][];
+  toolExtras?: ToolExtras;
   continuation: ToolContinuation | null;
   loginRecordPending?: boolean;
   tenant: string; key_id: string; customer: string | null; api_version: string | null; search: string | null; headers: Record<string, string>;
@@ -112,7 +113,7 @@ async function settleBatchLogins(stopped: () => boolean) {
     }
   }
 }
-type Reply = { status: number; body: Json; retryAfter?: string };
+type Reply = { status: number; body: Json; retryAfter?: string; retryable?: boolean; toolExtras?: ToolExtras };
 
 export class BatchError extends Error {
   status: number;
@@ -298,7 +299,7 @@ export function deleteBatch(tenant: string, id: string) {
   });
 }
 
-export async function batchResults(tenant: string, id: string) {
+export async function batchResults(tenant: string, id: string, restoreExtras?: (entries: ToolExtras) => Promise<void>) {
   const b = await getBatch(tenant, id);
   if (b.status !== "ended") throw new BatchError(400, "batch results are available once processing ends");
   if (archivedAt(b)) throw new BatchError(404, "batch results have expired");
@@ -309,7 +310,14 @@ export async function batchResults(tenant: string, id: string) {
       const rows = await ormRequired().select({ custom_id: requests.customId, result: requests.result }).from(requests)
         .where(and(eq(requests.batchId, id), gt(requests.customId, cursor))).orderBy(requests.customId).limit(32);
       if (!rows.length) throw new Error("the batch results were deleted during download");
-      for (const r of rows) yield JSON.stringify({ ...r, result: fromStorage(r.result) }) + "\n";
+      for (const { custom_id, result: stored } of rows) {
+        const result = fromStorage(stored as Result | string);
+        if (result.type === "succeeded" && result.toolExtras) {
+          await restoreExtras?.(result.toolExtras);
+          delete result.toolExtras;
+        }
+        yield JSON.stringify({ custom_id, result }) + "\n";
+      }
       cursor = rows.at(-1)!.custom_id;
       remaining -= rows.length;
     }
@@ -403,13 +411,11 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
     reply = { status: 500, body: error("the batch call could not be completed", "api_error") };
   }
   const succeeded = reply.status === 200 && reply.body.type === "message";
-  const result: Result = succeeded ? { type: "succeeded", message: reply.body } : { type: "errored", error: reply.body };
+  const result: Result = succeeded ? { type: "succeeded", message: reply.body, toolExtras: reply.toolExtras } : { type: "errored", error: reply.body };
   let retryAt: Date | undefined;
-  const code = (reply.body.error as Json)?.code;
-  const unavailable = code === undefined || code === "unavailable" || code === "billing_unreadable" || code === "customer_unrecorded";
-  const busy = reply.status === 503 && (code === "supply_busy" || (unavailable && !!reply.retryAfter));
+  const busy = reply.retryable ?? (reply.status === 429 || reply.status === 529 || (reply.status === 503 && !!reply.retryAfter));
   if (w.loginRecordPending && reply.status === 503) retryAt = new Date(Date.now() + 60_000);
-  else if (((reply.status === 429 && code !== "not_claude_code") || reply.status === 529 || busy) && w.busyRetries < limit("retries")) {
+  else if (busy && w.busyRetries < limit("retries")) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
     retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));

@@ -250,6 +250,10 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
   if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
     extra = { "retry-after": "5", ...extra };
   }
+  if (res instanceof CaptureResponse) {
+    if (extra["x-should-retry"] === "false" || reason === "not_claude_code") res.batchRetryable = false;
+    else if (status === 503 && reason === "supply_busy") res.batchRetryable = true;
+  }
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
@@ -1891,7 +1895,7 @@ const MOVED_ROUTES: Readonly<Record<string, string>> = {
 // Exercise the HTTP routes and their real meter without opening a socket.
 export { handle as handleGatewayRequestForTests, CaptureResponse as GatewayResponseForTests };
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, queued?: BatchWork): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, queued?: BatchWork, toolCallExtras?: ToolCallExtras): Promise<void> {
   // Watched from the start: a caller gone while the checks below wait on the
   // database must not be sent upstream (Codex review, 10 Nov 2026).
   let gone = false;
@@ -2011,8 +2015,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
 
   if (batch) return batchRoute(req, res, who, customer, method, batch[1], batch[2]);
   const q = (req.url ?? "").indexOf("?");
-  const toolCallExtras = queued ? new ToolCallExtras() : undefined;
-  for (const [id, extra] of queued?.toolExtras ?? []) toolCallExtras!.keep(id, extra);
   return serveModelCall(req, res, who, { toolCallExtras, method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
 }
 
@@ -2039,7 +2041,7 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
     else if (id && !action && method === "DELETE") reply = await deleteBatch(who.tenant, id);
     else if (id && action === "cancel" && method === "POST") reply = batchView(await cancelBatch(who.tenant, id), base);
     else if (id && action === "results" && method === "GET") {
-      const lines = await batchResults(who.tenant, id);
+      const lines = await batchResults(who.tenant, id, entries => saveExtras(who.tenant, entries));
       res.writeHead(200, { "content-type": "application/binary", "cache-control": "no-store", "content-disposition": `attachment; filename="${id}.jsonl"` });
       await pipeline(Readable.from(lines), res);
       return;
@@ -2068,7 +2070,9 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
   const reading = streamBuffer(cap.out);
   const stop = () => cap.destroy();
   signal.addEventListener("abort", stop, { once: true });
-  try { await handle(req, res, w); }
+  const extras = new ToolCallExtras();
+  for (const [id, value] of w.toolExtras ?? []) extras.keep(id, value);
+  try { await handle(req, res, w, extras); }
   catch (e) {
     opsError("gateway.batch_door_failed", e, { tenant: w.tenant });
     if (!res.headersSent) {
@@ -2083,9 +2087,9 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
   const raw = await reading;
   const status = loggedStatus(res);
   const body = jsonObjectOf(raw);
-  if (status === 200 && body?.type === "message") return { status, body };
+  if (status === 200 && body?.type === "message") return { status, body, toolExtras: extras.size ? extras.entries() : undefined };
   const failure = status >= 400 ? status : 502;
-  return { status: failure, body: JSON.parse(keptErrorBody(failure, raw).toString()) as Record<string, unknown>, retryAfter: cap.getHeader("retry-after") };
+  return { status: failure, body: JSON.parse(keptErrorBody(failure, raw).toString()) as Record<string, unknown>, retryAfter: cap.getHeader("retry-after"), retryable: cap.batchRetryable };
 }
 
 /** Who the call is metered as when it is metered (extra usage, or a key on
@@ -2209,6 +2213,8 @@ class CaptureResponse extends Writable {
    *  for (FOL-313) — and the provider it went to. */
   meterWho: { who: CallWho; provider: SupplyProviderName } | null = null;
   awaitingBatchDispatch: boolean;
+  /** An explicit retry decision for a refusal made by the door. */
+  batchRetryable?: boolean;
   headersSent = false;
   readonly out = new PassThrough();
   readonly head: Promise<{ status: number; headers: Record<string, string> }>;
@@ -2614,7 +2620,10 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
     const head = await cap.head;
-    if (!cap.awaitingBatchDispatch && res instanceof CaptureResponse) res.awaitingBatchDispatch = false;
+    if (res instanceof CaptureResponse) {
+      if (!cap.awaitingBatchDispatch) res.awaitingBatchDispatch = false;
+      res.batchRetryable = cap.batchRetryable;
+    }
     // Copy the round's limits and attribution, never change how its tokens are paid.
     if (cap.meterWho) payer = { ...cap.meterWho, who: { ...cap.meterWho.who, ...cloudPayerMark(who.tenant) } };
     const cancel = () => {
@@ -3909,8 +3918,7 @@ const extrasKey = (tenant: string, id: string) => `gwx:{${tenant}}:${id}`;
 /** Keep this turn's extras for the next one. Awaited BEFORE the reply's last
  *  events go out (Codex review): a client that answers a tool call at once
  *  must find them. */
-async function saveExtras(tenant: string, extras: ToolCallExtras): Promise<void> {
-  const kept = extras.entries();
+async function saveExtras(tenant: string, kept: ReturnType<ToolCallExtras["entries"]>): Promise<void> {
   if (!kept.length) return;
   const c = cache();
   if (c) {
@@ -4164,7 +4172,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         if (err instanceof UnfinishedReply) return fail(res, 502, err.message, {}, undefined, undefined, undefined, { verbatim: true });
         throw err;
       }
-      await saveExtras(tenant, t.extras);
+      await saveExtras(tenant, t.extras.entries());
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...(metered ? { "foldrun-call-id": metered.id } : {}) });
       res.end(JSON.stringify(msg));
     } else {
@@ -4211,7 +4219,7 @@ async function relayTranslated(res: http.ServerResponse, upstream: Response, t: 
         return void res.end();
       }
       complete = true;
-      await saveExtras(tenant, t.extras);
+      await saveExtras(tenant, t.extras.entries());
       for (const e of machine.finishStream()) res.write(e);
       res.end();
     }
