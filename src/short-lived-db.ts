@@ -61,15 +61,26 @@ export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: n
   });
 }
 
-export async function listUncollectedCliLoginsDb(on?: Db): Promise<{ code: string; grant: Record<string, unknown> }[]> {
-  const q = on ?? ormRequired();
-  const rows = await q
-    .select({ code: cliLogins.code, grant: cliLogins.grant })
-    .from(cliLogins)
-    .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp()`)))
-    // A poll may still be committing its collection. Leave that key alone (16 Dec 2026).
-    .for("update", { skipLocked: true });
-  return rows.map(({ code, grant }) => ({ code, grant: grant as Record<string, unknown> }));
+/**
+ * Approved sign-ins no app collected, held while `revoke` runs on each, and deleted when it says so (16 Dec 2026).
+ * One transaction: the rows stay locked until the revokes are done, so two sign-ins starting at once never both
+ * revoke the same key (Codex), and a poll still committing its collection is skipped (SKIP LOCKED). `id` picks one.
+ */
+export async function revokeUncollectedCliLoginsDb(revoke: (grant: Record<string, unknown>) => Promise<boolean>, opts: { id?: string } = {}, on?: Db): Promise<number> {
+  return (on ?? ormRequired()).transaction(async (q) => {
+    const rows = await q
+      .select({ code: cliLogins.code, grant: cliLogins.grant })
+      .from(cliLogins)
+      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp()`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
+      .for("update", { skipLocked: true });
+    let done = 0;
+    for (const r of rows) {
+      if (!(await revoke(r.grant as Record<string, unknown>))) continue;
+      await q.delete(cliLogins).where(eq(cliLogins.code, r.code));
+      done++;
+    }
+    return done;
+  });
 }
 
 /** A request gone at once (an app's OAuth sign-in denied: nothing will poll it, so it would hold a place). */

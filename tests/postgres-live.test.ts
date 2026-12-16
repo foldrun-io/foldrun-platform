@@ -557,16 +557,24 @@ test("an approved sign-in nobody collected stays for retry until revoked or a da
   assert.equal(await s.findCliLoginByCodeDb("UNCO-LLE1"), null);
   assert.equal(await s.decideCliLoginDb("UNCO-LLE3", "approved", {}), false);
   assert.deepEqual(await s.sweepCliLoginsUncollectedDb(), { waiting: 0, uncollected: [] });
-  const waiting = async () => (await s.listUncollectedCliLoginsDb()).map((r) => [r.code, r.grant.keyId]).sort();
-  assert.deepEqual(await waiting(), [["UNCO-LLE1", "k1"], ["UNCO-LLE2", "k2"]]);
-  // Only k1 was revoked. The next sweep must still find k2 (16 Dec 2026).
-  await s.deleteCliLoginDb("UNCO-LLE1");
+  const left = async () => (await q.execute(sql`SELECT code FROM cli_logins ORDER BY code`)).rows.map((r) => (r as { code: string }).code);
+  // A revoke that fails keeps its row; one that works deletes it. `id` picks one row alone.
+  const seen: string[] = [];
+  assert.equal(await s.revokeUncollectedCliLoginsDb(async (g) => (seen.push(String(g.keyId)), g.keyId === "k1")), 1);
+  assert.deepEqual(seen.sort(), ["k1", "k2"]);
+  assert.deepEqual(await left(), ["UNCO-LLE2"]);
   assert.equal(await s.sweepCliLoginsDb(), 0);
-  assert.deepEqual(await waiting(), [["UNCO-LLE2", "k2"]]);
+  assert.equal(await s.revokeUncollectedCliLoginsDb(async () => true, { id: "u-9" }), 0, "another id: nothing");
+  assert.deepEqual(await left(), ["UNCO-LLE2"]);
+  // Two at once: one of them holds the row, the other skips it — the key is revoked once.
+  let calls = 0;
+  const slow = async () => (calls++, await new Promise((r) => setTimeout(r, 200)), false);
+  await Promise.all([s.revokeUncollectedCliLoginsDb(slow), s.revokeUncollectedCliLoginsDb(slow)]);
+  assert.equal(calls, 1, "a second sweep at the same moment skips the held row");
   await q.execute(sql`UPDATE cli_logins SET expires_at = now() - interval '25 hours' WHERE id = 'u-2'`);
   const last = await s.sweepCliLoginsUncollectedDb();
   assert.deepEqual(last.uncollected.map((g) => g.keyId), ["k2"]);
-  assert.deepEqual(await waiting(), []);
+  assert.deepEqual(await left(), []);
   assert.deepEqual((await s.sweepCliLoginsUncollectedDb()).uncollected, []);
   await s.insertCliLoginDb({ id: "d-1", code: "DENY-NOW1", hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
   await s.deleteCliLoginDb("DENY-NOW1");
