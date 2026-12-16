@@ -535,6 +535,19 @@ if (!url) {
     assert.match(late.error, /nothing ran/);
   });
 
+  test("on Postgres: an unsent container call (marked sent, no send time) first swept past its whole deadline is failed, not 'outcome unknown'", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    await queue(t, `cj_${t}_us`, c.id);
+    const job = await cj.claimForTests(deps().d, t);
+    assert.ok(job && (await cj.markSentForTests(job, "pod-x")));
+    await orm().execute(sql`UPDATE code_jobs SET start_deadline = now() - interval '1 hour', deadline = now() - interval '30 minutes' WHERE id = ${job.id}`);
+    await cj.sweepCodeJobs(async () => {});
+    const row = (await orm().execute(sql`SELECT state, error FROM code_jobs WHERE id = ${job.id}`)).rows[0] as { state: string; error: string };
+    assert.equal(row.state, "failed");
+    assert.match(row.error, /nothing ran/);
+  });
+
   test("on Postgres: a lost call that ran and was cancelled (output not kept, seconds charged) keeps the idle before it when its pod is gone", async () => {
     const t = tenant();
     const { c, tailId, next } = await tailAndNext(t, "cx");

@@ -553,12 +553,13 @@ export async function expireLateCodeJobs(q: { execute: ReturnType<typeof ormRequ
   await q.execute(sql`
     WITH up AS (
       UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'timeout: it did not start before its start deadline; nothing ran', finished_at = now()
-      -- Rows a claim holds are skipped (it fails a late one itself): an admission here never waits on a claim that
-      -- waits on the container rows the admission locked.
+      -- Rows a claim holds are skipped by admissions and the sweep (the claim fails a late one itself): an admission
+      -- here never waits on a claim that waits on the container rows the admission locked. A reader of one job (no
+      -- locks of its own) waits for it, so it always answers an overdue job as over.
       -- A container call marked sent with no send time sent nothing (its time is set at the final check, which refuses
       -- past this deadline anyway): its worker was lost before it, and it expires as unsent.
       WHERE id IN (SELECT id FROM code_jobs WHERE (state IN ('queued', 'running') OR (state = 'sent' AND sent_at IS NULL AND container_id IS NOT NULL))
-        AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE SKIP LOCKED)
+        AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE ${sql.raw(id === null ? "SKIP LOCKED" : "")})
       RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   // A claim whose price was never held, or whose gateway died at the meter: failed, free, after two minutes (when
@@ -1354,9 +1355,11 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   let n = 0;
   if (!databaseEnabled()) {
     for (const j of mem.values()) {
-      if ((j.state === "queued" || j.state === "running") && j.startDeadline < now) Object.assign(j, { state: "failed", chargeUsd: 0, input: { command: "" }, error: "timeout: it did not start before its start deadline; nothing ran", finishedAt: now });
+      // A container call marked sent with no send time sent nothing (its time is set at the final check).
+      const unsent = j.state === "sent" && !!j.containerId && !j.sentAt;
+      if ((j.state === "queued" || j.state === "running" || unsent) && j.startDeadline < now) Object.assign(j, { state: "failed", chargeUsd: 0, input: { command: "" }, error: "timeout: it did not start before its start deadline; nothing ran", finishedAt: now });
       if (!isFinal(j.state) && j.deadline + 10_000 < now) {
-        const sent = j.state === "sent";
+        const sent = j.state === "sent" && !(j.containerId && !j.sentAt);
         Object.assign(j, { state: sent ? "unknown" : "failed", chargeUsd: 0, error: sent ? "outcome_unknown: its worker was lost after the call went out" : "timeout: its worker was lost; nothing ran" });
         n++;
       }
@@ -1371,8 +1374,9 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   const r = await db.execute(sql`
     WITH up AS (
       UPDATE code_jobs SET
-        state = CASE WHEN state = 'sent' THEN 'unknown' ELSE 'failed' END,
-        error = CASE WHEN state = 'sent' THEN 'outcome_unknown: its worker was lost after the call went out' ELSE 'timeout: its worker was lost; nothing ran' END,
+        -- A container call marked sent with no send time sent nothing (its time is set at the final check).
+        state = CASE WHEN state = 'sent' AND (container_id IS NULL OR sent_at IS NOT NULL) THEN 'unknown' ELSE 'failed' END,
+        error = CASE WHEN state = 'sent' AND (container_id IS NULL OR sent_at IS NOT NULL) THEN 'outcome_unknown: its worker was lost after the call went out' ELSE 'timeout: its worker was lost; nothing ran' END,
         charge_usd = 0, input = '{"command":""}'::jsonb, finished_at = now()
       WHERE state IN ('queued', 'running', 'sent') AND deadline < now() - interval '10 seconds' RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
