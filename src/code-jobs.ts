@@ -51,6 +51,18 @@ export interface CodeInput {
   /** A bash script, run as `bash -c`. */
   command: string;
 }
+/** A file op in the sandbox (code_execution's text_editor sub-tool, code-service.mjs): run in the same pod as bash. */
+export type CodeFileOp =
+  | { op: "view"; path: string; view_range?: [number, number] }
+  | { op: "create"; path: string; file_text: string }
+  | { op: "str_replace"; path: string; old_str: string; new_str: string };
+/** One call to a pod: a bash script or a file op. */
+export type CodeCall = CodeInput | CodeFileOp;
+/** A file op's answer, shaped as Anthropic's text_editor_code_execution_*_result less `type`. */
+export type CodeFileResult =
+  | { file_type: "text"; content: string; num_lines: number; start_line: number; total_lines: number }
+  | { is_file_update: boolean }
+  | { old_start: number; old_lines: number; new_start: number; new_lines: number; lines: string[] };
 export interface CodeOptions {
   size: CodeSizeName;
   /** The most seconds the command may run (the execution budget, D4). */
@@ -72,6 +84,10 @@ export interface CodeResult {
   stderr_bytes: number;
   /** The seconds charged (the command's own time, at least one). */
   seconds: number;
+  /** A file op's answer (absent for bash). */
+  file?: CodeFileResult;
+  /** A file op that was refused or failed: file_not_found, invalid_tool_input or unavailable. */
+  file_error?: { code: "file_not_found" | "invalid_tool_input" | "unavailable"; message: string };
   size: { name: CodeSizeName; vcpu: number; memory_gib: number; disk_gib: number };
   cost_usd: number;
   /** The stream ended before the command's exit was seen (the command stopped
@@ -84,6 +100,10 @@ export type CodeErrorCode = "invalid_tool_input" | "too_many_requests" | "unavai
 export const CODE_LIMITS = {
   /** The script, in bytes, checked before anything is queued (D7). */
   commandMax: 64 * 1024,
+  /** A file op's text (file_text, old_str, new_str), each, in bytes: under the pod's 512 KiB body with JSON's worst escaping. */
+  fileTextMax: 64 * 1024,
+  /** One call's JSON body, under the pod's 512 KiB (code-service.mjs BODY_MAX) with room to spare. */
+  callBodyMax: 448 * 1024,
   /** Each stream kept (the pod's own cap, code-service.mjs). */
   streamMax: 100 * 1024,
   /** What of each stream a model is shown (D7): the rest is counted. */
@@ -135,6 +155,61 @@ export function checkCodeInput(rawInput: unknown, rawOptions: unknown = {}): { i
   // so a retry of the same request matches even after the console's default moved (Codex review).
   const asked: Partial<CodeOptions> = { ...(opts.size !== undefined ? { size } : {}), ...(opts.timeout_s !== undefined ? { timeout_s: timeout } : {}) };
   return { input: { command: i.command }, options: { size, timeout_s: timeout }, asked };
+}
+
+/** A file op's input, checked as the pod will check it, before anything is queued or held. The path's containment
+ *  (the work directory or /tmp, no link out) is the pod's to check: only it sees the files. */
+export function checkFileOp(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool_input"; message: string } {
+  const r = fileOpFields(raw);
+  // The whole call as the pod will read it, JSON escaping and the longest id included, under its body limit.
+  if ("op" in r && Buffer.byteLength(JSON.stringify(codeCallBody("x".repeat(128), r.op, 1)), "utf8") > CODE_LIMITS.callBodyMax) return { error: "invalid_tool_input", message: `the file op is more than ${CODE_LIMITS.callBodyMax / 1024} KB as sent: write the text in smaller parts` };
+  return r;
+}
+function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool_input"; message: string } {
+  const bad = (message: string) => ({ error: "invalid_tool_input" as const, message });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bad("a file op is {op, path, …}");
+  const i = raw as Record<string, unknown>;
+  const fields: Record<string, string[]> = { view: ["op", "path", "view_range"], create: ["op", "path", "file_text"], str_replace: ["op", "path", "old_str", "new_str"] };
+  const allowed = typeof i.op === "string" && Object.hasOwn(fields, i.op) ? fields[i.op] : undefined;
+  if (!allowed) return bad("op is view, create or str_replace");
+  for (const k of Object.keys(i)) if (!allowed.includes(k)) return bad(`${k} is not a field of ${i.op}`);
+  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || !wellFormed(i.path) || Buffer.byteLength(i.path, "utf8") > 4000) return bad("path is a non-empty string of well-formed text, at most 4000 bytes (the file system's 4096 holds /work/ too)");
+  // The pod's lexical refusals, here before anything is held (code-service.mjs resolveOpPath); containment, which needs
+  // the files, stays the pod's.
+  if (i.path.split("/").includes("..")) return bad("path may not hold `..`: name the file directly");
+  if (i.path.endsWith("/") || i.path === "." || i.path.endsWith("/.")) return bad("path names a file, not a folder: no trailing / or /.");
+  if (i.path.split("/").some((c) => Buffer.byteLength(c, "utf8") > 255)) return bad("a name in the path is too long (255 bytes at most)");
+  const text = (k: string, empty: boolean): string | null => {
+    const v = i[k];
+    if (typeof v !== "string" || (!empty && !v) || v.includes("\0") || !wellFormed(v)) return null;
+    return Buffer.byteLength(v, "utf8") > CODE_LIMITS.fileTextMax ? null : v;
+  };
+  if (i.op === "view") {
+    if (i.view_range === undefined) return { op: { op: "view", path: i.path } };
+    const r = i.view_range;
+    if (!Array.isArray(r) || r.length !== 2 || !r.every((n) => Number.isInteger(n)) || r[0] < 1 || (r[1] !== -1 && r[1] < r[0])) return bad("view_range is [start, end], 1-indexed; end -1 reads to the end");
+    return { op: { op: "view", path: i.path, view_range: [r[0], r[1]] } };
+  }
+  if (i.op === "create") {
+    const t = text("file_text", true);
+    if (t === null) return bad(`file_text is the file's content: a string of well-formed text without NUL, at most ${CODE_LIMITS.fileTextMax / 1024} KB`);
+    return { op: { op: "create", path: i.path, file_text: t } };
+  }
+  const from = text("old_str", false);
+  const to = text("new_str", true);
+  if (from === null) return bad(`old_str is the exact text to replace: not empty, no NUL, at most ${CODE_LIMITS.fileTextMax / 1024} KB`);
+  if (to === null) return bad(`new_str is the text to put in its place: no NUL, at most ${CODE_LIMITS.fileTextMax / 1024} KB`);
+  if (from === to) return bad("old_str and new_str are the same");
+  return { op: { op: "str_replace", path: i.path, old_str: from, new_str: to } };
+}
+
+/** No lone UTF-16 surrogate: JSON carries one, a UTF-8 file cannot keep it (the pod checks the same). */
+const wellFormed = (t: string): boolean => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(t);
+
+/** The body of one POST /call: the call's id (the pod runs each id once) and the call itself. */
+export function codeCallBody(id: string, call: CodeCall, timeoutS: number): Record<string, unknown> {
+  if ("op" in call) return { id, ...call };
+  return { id, command: call.command, timeout_s: timeoutS };
 }
 
 // ---------------------------------------------------------------- money
@@ -759,6 +834,8 @@ export function readCodeStream(call: CallLines, job: Pick<CodeJob, "size" | "rat
   const err: Buffer[] = [];
   let started = false;
   let exit: Record<string, unknown> | null = null;
+  let file: CodeFileResult | undefined;
+  let fileError: CodeResult["file_error"];
   for (const line of call.lines) {
     if (!line.trim()) continue;
     let m: Record<string, unknown>;
@@ -772,6 +849,8 @@ export function readCodeStream(call: CallLines, job: Pick<CodeJob, "size" | "rat
     if (m.t === "start") started = true;
     else if ((m.t === "out" || m.t === "err") && typeof m.d === "string") (m.t === "out" ? out : err).push(Buffer.from(m.d, "base64"));
     else if (m.t === "exit") exit = m;
+    else if (m.t === "file" && m.r && typeof m.r === "object") file = m.r as CodeFileResult;
+    else if (m.t === "file_error" && typeof m.code === "string") fileError = { code: (["file_not_found", "invalid_tool_input"].includes(m.code) ? m.code : "unavailable") as NonNullable<CodeResult["file_error"]>["code"], message: typeof m.message === "string" ? m.message : "the file operation failed" };
   }
   if (!started || call.startAt === null) {
     // Only an explicit refusal or not_started (above) says nothing ran; anything else — an empty answer, a partial
@@ -797,6 +876,8 @@ export function readCodeStream(call: CallLines, job: Pick<CodeJob, "size" | "rat
       stdout_bytes: outB,
       stderr_bytes: errB,
       seconds: secs,
+      ...(file ? { file } : {}),
+      ...(fileError ? { file_error: fileError } : {}),
       size: { name: s.name, vcpu: s.vcpu, memory_gib: s.memGiB, disk_gib: s.diskGiB },
       cost_usd: job.rates ? codeCost(secs, s, job.rates) : 0,
       ...(exit ? {} : { cut: true }),
@@ -878,7 +959,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     let got: CallLines;
     try {
       got = await deps.call({
-        token, ip: made.ip, body: { command: job.input.command, timeout_s: job.options.timeout_s }, signal: abort.signal,
+        token, ip: made.ip, body: codeCallBody(job.id, job.input, job.options.timeout_s), signal: abort.signal,
         onStart: () => {
           clearTimeout(kill);
           kill = setTimeout(() => abort.abort(), job.options.timeout_s * 1000 + 1_000);
