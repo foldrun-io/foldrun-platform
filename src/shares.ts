@@ -46,7 +46,7 @@ import { workspaceDir } from "../../foldrun-core/src/store.ts";
 import { publicUrl } from "../../foldrun-core/src/webhook.ts";
 import { Readable } from "node:stream";
 import { openPlain, readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { fileStoreEnabled, getFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
+import { fileStoreEnabled, getFile, isExpiredApiFile, isReservedPath, readRecordBytes, openRecord, recordSize, holdPublicVersion, releasePublicVersion, readPublicVersion, openPublicVersion, publicVersionSize } from "../../foldrun-core/src/storage.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired } from "./retired-names.ts";
 
@@ -392,6 +392,9 @@ export async function resolveShare(token: string): Promise<ResolvedShare | null>
   // A file a run saved holding one of its secrets is served by no link,
   // whenever the link was made (FOL-808).
   if (secretMarkOf(share.tenant, share.workspace, norm)) return null;
+  // Nor a Files API object past its expiry (core storage.ts), whichever
+  // way the link names it (a share's path may start storage/).
+  if (isExpiredApiFile(norm.replace(/^storage\//, ""))) return null;
   // A storage/public/ link serves the version the secret check passed and
   // no other (FOL-782): that version's own bytes, kept in the object store
   // by its sha256, which nothing can change under the link. One with no
