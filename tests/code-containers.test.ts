@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-code-containers-"));
 delete process.env.FOLDRUN_DATABASE_URL;
@@ -225,6 +226,63 @@ test("the sweep: an idle container's pod goes after five minutes; a busy one who
   assert.equal(await boxes.sweepCodeContainers(async () => {}, (j) => j === "cj_live"), 0);
 });
 
+test("a pod near its life takes no new call, and once free the sweep ends its container", async () => {
+  const c = await box();
+  boxes.patchContainerForTests(c.id, { podName: "pod-old", podIp: "10.0.0.9", podAt: Date.now() - (boxes.CONTAINER_POD_LIFE_S - boxes.CONTAINER_POD_RETIRE_S + 1) * 1000, lastEndAt: Date.now() });
+  const f = fakeDeps();
+  await inBox("cj_o", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.match((await cj.getCodeJob("cj_o"))?.error ?? "", /longest life/);
+  assert.equal(f.calls.length, 0);
+  const deleted: string[] = [];
+  assert.equal(await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true), 1);
+  assert.deepEqual(deleted, ["pod-old"]);
+});
+
+test("the pod's write to its container does not land (the container changed): the pod is not kept, it is deleted", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  const real = boxes;
+  await inBox("cj_w", c.id);
+  // A concurrent end between the take and the write: the write finds the container no longer this job's.
+  const ensure = f.deps.ensurePod;
+  f.deps.ensurePod = async (o) => {
+    const got = await ensure(o);
+    real.patchContainerForTests(c.id, { busyJob: "cj_other" });
+    return got;
+  };
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.deepEqual(f.deleted, ["pod-1"], "a pod no row names is deleted");
+  assert.equal((await boxes.readContainer(c.id))?.podName, null);
+  assert.equal((await cj.getCodeJob("cj_w"))?.chargeUsd, 0);
+});
+
+test("the result is kept before the container is free: a terminal write never landing leaves it busy for the sweep", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_l", c.id);
+  cj.failNextFinishForTests(3);
+  await cj.drainCodeJobs(f.deps);
+  await new Promise((r) => setTimeout(r, 200));
+  // The terminal write is being retried: the container is not free yet.
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, "cj_l");
+  cj.failNextFinishForTests(0);
+  await new Promise((r) => setTimeout(r, 2_000));
+  assert.equal((await boxes.readContainer(c.id))?.busyJob, null, "free once its result landed");
+});
+
+test("the container's stored size is what runs and is charged, whatever the class says now", async () => {
+  const c = await box();
+  const odd = { name: "small" as const, vcpu: 3, memGiB: 5, diskGiB: 2 };
+  const j = await cj.queueCodeJob({ id: "cj_s", tenant: "acme", keyId: "k1", customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: odd, rates: RATES, holdId: "h", containerId: c.id });
+  const f = fakeDeps();
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.equal((await cj.getCodeJob(j.id))?.chargeUsd, cj.codeCost(2, odd, RATES));
+});
+
 test("a team deleted: its containers end", async () => {
   const c = await box();
   await boxes.endTenantContainers("acme");
@@ -272,5 +330,29 @@ test("end to end on the real pod program: a file created by one call is run by b
     assert.equal(fs.readFileSync(path.join(work, "hello.py"), "utf8"), "print(6 * 9)\n");
   } finally {
     (server as http.Server | null)?.close();
+  }
+});
+
+test("background processes live between a container's calls; one holding the output pipes does not hold the call", async () => {
+  svc.resetCodeServiceForTests();
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "code-bg-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "code-bg-tmp-"));
+  const token = "t".repeat(32);
+  const server = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(token).digest("hex"), work, tmp, keepProcs: true })) as http.Server;
+  const port = (server.address() as { port: number }).port;
+  const call = (id: string, command: string) => cj.postCodeCall({ host: "127.0.0.1", port }, token, cj.codeCallBody(id, { command }, 30), new AbortController().signal);
+  try {
+    const t0 = Date.now();
+    const a = cj.readCodeStream(await call("bg1", "(sleep 1; echo done > bg.txt) >/dev/null 2>&1 & echo started"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
+    assert.ok("result" in a && a.result.stdout === "started\n");
+    const b = cj.readCodeStream(await call("bg2", "sleep 20 & echo held"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
+    assert.ok("result" in b && b.result.stdout === "held\n" && !b.result.timed_out);
+    assert.ok(Date.now() - t0 < 5_000, "a background process holding the pipes did not hold the call");
+    await new Promise((r) => setTimeout(r, 1500));
+    const c = cj.readCodeStream(await call("bg3", "cat bg.txt"), { size: SMALL, rates: RATES, options: { size: "small", timeout_s: 30 } });
+    assert.ok("result" in c && c.result.stdout === "done\n", JSON.stringify(c));
+  } finally {
+    spawnSync("pkill", ["-f", "sleep 20"]);
+    server.close();
   }
 });

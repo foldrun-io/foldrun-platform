@@ -100,6 +100,7 @@ if (!url) {
     assert.ok(row?.tokenSealed && !row.tokenSealed.includes(f.tokens[0]!), "sealed, never the token itself");
     assert.equal(row?.busyJob, null);
     assert.ok(row?.lastEndAt);
+    assert.ok(row?.podAt && Math.abs(row.podAt - Date.now()) < 60_000, "its pod's start is kept");
     assert.equal((await cj.getCodeJob(`cj_${t}_1`))?.result?.idle_seconds, 0);
     // 40 s of idle, as the database sees it.
     await orm().execute(sql`UPDATE code_containers SET last_end_at = now() - interval '40 seconds' WHERE id = ${c.id}`);
@@ -167,6 +168,31 @@ if (!url) {
     assert.equal((await boxes.readContainer(fresh.id))?.state, "live");
     const live = await boxes.liveCodeContainerIds();
     assert.ok(live.has(fresh.id) && !live.has(idle.id) && !live.has(lost.id));
+  });
+
+  test("the sweep decides on the row as it is: a container idle in the past but taken by a live call now is never ended", async () => {
+    const t = tenant();
+    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    await queue(t, `cj_${t}_l`, c.id);
+    await orm().execute(sql`UPDATE code_jobs SET state = 'running' WHERE id = ${`cj_${t}_l`}`);
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-taken', busy_job = ${`cj_${t}_l`}, last_end_at = now() - interval '1 hour' WHERE id = ${c.id}`);
+    // jobLive says nothing is live: on Postgres the sweep reads code_jobs itself, under the row's lock.
+    const deleted: string[] = [];
+    await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => false);
+    assert.ok(!deleted.includes("pod-taken"));
+    assert.equal((await boxes.readContainer(c.id))?.state, "live");
+  });
+
+  test("a pod near its life: its container takes no call, and once free the sweep ends it", async () => {
+    const t = tenant();
+    const c = await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL });
+    await orm().execute(sql`UPDATE code_containers SET pod_name = 'pod-aged', pod_ip = '10.0.0.9', last_end_at = now(), pod_at = now() - make_interval(secs => ${boxes.CONTAINER_POD_LIFE_S - boxes.CONTAINER_POD_RETIRE_S + 5}) WHERE id = ${c.id}`);
+    await queue(t, `cj_${t}_g`, c.id);
+    const j = await cj.claimForTests(deps().d, t);
+    assert.equal(j?.state, "failed");
+    const deleted: string[] = [];
+    await boxes.sweepCodeContainers(async (p) => void deleted.push(p), () => true);
+    assert.ok(deleted.includes("pod-aged"));
   });
 
   test("a broken pod ends the container in the database, and its pod is deleted", async () => {

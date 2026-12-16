@@ -784,14 +784,15 @@ async function markSent(job: CodeJob, pod: string): Promise<boolean> {
 /** The final state with what it is charged, in one write: the charge is
  *  never known apart from the answer (D5). Only a live row moves. The input
  *  is dropped here (D12): the result is all that is kept. */
-/** finish, retried with the SAME outcome until it lands (a minute at most): a
+/** finish, retried with the SAME outcome until it lands (a minute at most; false: it never did): a
  *  failed write never turns a confirmed, charged result into a free unknown.
  *  Still not written: the row stays live and the sweep ends it at its
  *  deadline (Codex review). */
 async function finishSure(job: CodeJob, state: "done" | "failed" | "unknown" | "cancelled", out: { result?: CodeResult; error?: string; chargeUsd: number }): Promise<boolean> {
   for (let i = 0, delay = 250; ; i++, delay = Math.min(delay * 2, 8_000)) {
     try {
-      return await finish(job, state, out);
+      await finish(job, state, out);
+      return true;
     } catch (err) {
       if (i >= 10) {
         opsError("code_job.finish_lost", err, { tenant: job.tenant });
@@ -990,8 +991,10 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // Not deleted: logged, and the pod sweep deletes it (its job is no longer live) on its next pass.
       await deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
     }
-    if (job.containerId) await settleContainer(job, containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
-    await finishSure(job, state, out);
+    // The outcome is written first: a container is never free again before its call's result and charge are kept
+    // (a worker lost in between leaves it busy with a finished job, and the sweep ends it).
+    const landed = await finishSure(job, state, out);
+    if (job.containerId && landed) await settleContainer(job, containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
   };
   const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
   try {
@@ -1020,13 +1023,13 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
         ...(job.containerId ? { container: job.containerId, deadlineSec: CONTAINER_POD_LIFE_S } : { deadlineSec: Math.ceil((job.deadline - Date.now()) / 1000) }),
       });
       if (!("error" in made) && job.containerId) {
-        kept = true;
+        // Not kept until its row names it: a write that fails or throws leaves a pod no one's, deleted at the end
+        // (a write that landed unseen names a pod gone: the next call finds it unreachable and ends the container).
         pod = made.pod;
-        // Written only while the container is still this job's and has no pod; otherwise this pod is no one's.
         if (!(await setContainerPod(job.containerId, job.id, { name: made.pod, ip: made.ip, sealed: sealed! }))) {
-          kept = false;
           return void (await free("failed", "unavailable: the container changed while its sandbox was made; nothing ran"));
         }
+        kept = true;
       }
     }
     if ("error" in made) {
@@ -1293,7 +1296,7 @@ export async function codeJobDeps(): Promise<CodeJobDeps> {
       if (!seg) return Promise.resolve({ error: "the account has no pod name", reason: "no_segment" });
       // A container's pod serves every later call too: its label is the container's id (the pod sweep keeps it while
       // the container is live) and it takes any command up to the longest timeout.
-      return ensureCodePod({ token, seg, job: container ?? job.id, size: job.size, untilMs, deadlineSec, timeoutMaxS: container ? CODE_LIMITS.timeoutMaxS : job.options.timeout_s, signal });
+      return ensureCodePod({ token, seg, job: container ?? job.id, size: job.size, untilMs, deadlineSec, timeoutMaxS: container ? CODE_LIMITS.timeoutMaxS : job.options.timeout_s, ...(container ? { keepProcs: true } : {}), signal });
     },
     deletePod: (pod) => deleteCodePod(pod),
     call: ({ token, ip, body, signal, onStart }) => postCodeCall({ host: ip, port: CODE_PORT }, token, body, signal, onStart),

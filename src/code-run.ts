@@ -19,7 +19,7 @@
 import { toolsMessage, toolRefusalCode } from "./wallet-only.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { rateLimit } from "./cache.ts";
-import { activateCodeJob, cancelCodeJob, dropHeldCodeJob, codeTimeouts, waitCodeJob, codeHoldUsd, codeRates, codeSize, CODE_LIMITS, CodeRefusal, findCodeJob, codeFingerprint, newCodeJobId, queueCodeJob, getCodeJob, type CodeCall, type CodeErrorCode, type CodeInput, type CodeJob, type CodeOptions } from "./code-jobs.ts";
+import { activateCodeJob, cancelCodeJob, dropHeldCodeJob, codeTimeouts, waitCodeJob, codeHoldUsd, codeRates, codeSize, CODE_LIMITS, CodeRefusal, findCodeJob, codeFingerprint, newCodeJobId, queueCodeJob, getCodeJob, type CodeCall, type CodeSize, type CodeErrorCode, type CodeInput, type CodeJob, type CodeOptions } from "./code-jobs.ts";
 import { CONTAINER_IDLE_S } from "./code-containers.ts";
 import { codeNeverFits } from "./code-room.ts";
 import { flagOn } from "./flags.ts";
@@ -42,6 +42,9 @@ export interface StartArgs {
   /** The container to run in (code_execution; code-containers.ts): the caller has checked it is this team's and live,
    *  and passes its size as options.size. Absent: a one-call code_run in a pod of its own. */
   containerId?: string | null;
+  /** The container's stored size: its calls run and are charged on the size it was given, whatever the console's
+   *  size classes say now. */
+  containerSize?: CodeSize;
   options: CodeOptions;
   /** The options as the caller wrote them (omissions kept): the Idempotency-Key's fingerprint. */
   asked?: Partial<CodeOptions>;
@@ -81,7 +84,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
   // fails free at its start deadline: the gateway cannot see the runner's setup, so it does not guess at it.
   const why = a.available?.() ?? null;
   if (why) return { refused: true, status: 503, code: "unavailable", message: "code_run is not offered on this platform" };
-  const size = codeSize(a.options.size);
+  const size = a.containerSize ?? codeSize(a.options.size);
   // The account's limits unreadable: refused before any hold (never a 202 the worker would then refuse).
   const never = await codeNeverFits(a.tenant, size).catch(() => "unreadable" as const);
   if (never === "unreadable") return { refused: true, status: 503, code: "unavailable", message: "this account's sandbox limits could not be read — try again in a moment", retryAfter: 5 };
@@ -165,13 +168,13 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
 }
 
 /** Anthropic's code_execution call (bash or a file op) in a container the caller has checked is this team's and live
- *  (getCodeContainer): run in the container's pod, one call at a time — a call while another runs waits in the queue
+ *  (getCodeContainer; pass its stored `size`): run in the container's pod, one call at a time — a call while another runs waits in the queue
  *  (up to its start deadline). Charged its command's seconds and the idle seconds before it, at the container's size;
  *  held for its timeout plus CONTAINER_IDLE_S. */
-export async function runExecTool(o: { tenant: string; keyId: string | null; call: CodeCall; containerId: string; size: CodeOptions["size"]; payer: StartArgs["payer"]; signal?: AbortSignal; hold?: HoldCode }): Promise<{ result: import("./code-jobs.ts").CodeResult; via: string } | { error: CodeErrorCode } | import("./server-tools.ts").WalletRefusal> {
+export async function runExecTool(o: { tenant: string; keyId: string | null; call: CodeCall; containerId: string; size: CodeSize; payer: StartArgs["payer"]; signal?: AbortSignal; hold?: HoldCode }): Promise<{ result: import("./code-jobs.ts").CodeResult; via: string } | { error: CodeErrorCode } | import("./server-tools.ts").WalletRefusal> {
   const hold = o.hold ?? (await import("./model-gateway.ts")).holdCodeCall;
-  const options: CodeOptions = { size: o.size, timeout_s: codeTimeouts().defaultS };
-  const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.call, containerId: o.containerId, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
+  const options: CodeOptions = { size: o.size.name, timeout_s: codeTimeouts().defaultS };
+  const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.call, containerId: o.containerId, containerSize: o.size, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
   if ("refused" in got && got.code === "wallet_only_unfunded") return { error: "wallet_only_unfunded", message: got.message };
   if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);

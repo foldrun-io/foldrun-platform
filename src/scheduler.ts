@@ -1608,8 +1608,10 @@ export async function housekeepingPass(now: number): Promise<void> {
       const ended = await boxes.sweepCodeContainers(deps.deletePod, (job) => live.has(job));
       if (ended) opsLog("info", "scheduler.code_containers_ended", { count: ended });
       const liveBoxes = await boxes.liveCodeContainerIds();
+      // Read again after the container sweep (its pod deletions take time): a job started meanwhile is kept.
+      const liveNow = await m.liveCodeJobIds();
       // A container's pod carries its container's id as its code-job label: kept while the container is live.
-      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => live.has(job) || liveBoxes.has(job));
+      const pods = await (await import("./code-pods.ts")).sweepCodePods((job) => liveNow.has(job) || liveBoxes.has(job));
       if (pods) opsLog("info", "scheduler.code_job_pods_swept", { count: pods });
     })
     .catch((err) => opsError("scheduler.code_job_sweep_failed", err));
