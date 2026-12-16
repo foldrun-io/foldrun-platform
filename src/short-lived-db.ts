@@ -53,11 +53,14 @@ export async function sweepCliLoginsDb(on?: Db): Promise<number> {
  * terminal closed after its browser approved). `waiting`: the requests still live, as sweepCliLoginsDb says.
  */
 export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: number; uncollected: Record<string, unknown>[] }> {
-  const q = on ?? ormRequired();
-  const gone = await q.delete(cliLogins).where(lte(cliLogins.expiresAt, new Date())).returning({ status: cliLogins.status, grant: cliLogins.grant });
-  const [{ n }] = await q.select({ n: count() }).from(cliLogins);
-  const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
-  return { waiting: Number(n), uncollected };
+  // One transaction (Codex): a count that failed must not leave the grants deleted and never handed back.
+  const run = async (q: Db) => {
+    const gone = await q.delete(cliLogins).where(lte(cliLogins.expiresAt, new Date())).returning({ status: cliLogins.status, grant: cliLogins.grant });
+    const [{ n }] = await q.select({ n: count() }).from(cliLogins);
+    const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
+    return { waiting: Number(n), uncollected };
+  };
+  return on ? run(on) : ormRequired().transaction((tx) => run(tx as unknown as Db));
 }
 
 /** A request gone at once (an app's OAuth sign-in denied: nothing will poll it, so it would hold a place). */
@@ -144,11 +147,17 @@ export async function pollCliLoginDb(
     .where(and(eq(cliLogins.id, id), inArray(cliLogins.status, ["approved", "denied"]), gt(cliLogins.expiresAt, now)))
     .returning();
   if (taken) return { state: "decided", row: asRow(taken) };
-  const [r] = await q.select({ expiresAt: cliLogins.expiresAt, status: cliLogins.status, grant: cliLogins.grant }).from(cliLogins).where(eq(cliLogins.id, id));
+  const [r] = await q.select({ expiresAt: cliLogins.expiresAt }).from(cliLogins).where(eq(cliLogins.id, id));
   if (r && r.expiresAt > now) return { state: "pending" };
-  if (r) await q.delete(cliLogins).where(eq(cliLogins.id, id));
-  // Approved and never collected: its grant, so the caller revokes the key minted for it (16 Dec 2026).
-  if (r && r.status === "approved" && r.grant && typeof r.grant === "object") return { state: "expired", uncollected: r.grant as Record<string, unknown> };
+  if (!r) return { state: "expired" };
+  // Ended: deleted only as ended, and what it held read from the row this statement deleted (Codex), so a poll
+  // that collected it a moment before is never undone. Approved and never collected: its grant, so the caller
+  // revokes the key minted for it (16 Dec 2026).
+  const [gone] = await q
+    .delete(cliLogins)
+    .where(and(eq(cliLogins.id, id), lte(cliLogins.expiresAt, now)))
+    .returning({ status: cliLogins.status, grant: cliLogins.grant });
+  if (gone && gone.status === "approved" && gone.grant && typeof gone.grant === "object") return { state: "expired", uncollected: gone.grant as Record<string, unknown> };
   return { state: "expired" };
 }
 
