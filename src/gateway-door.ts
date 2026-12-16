@@ -8,7 +8,10 @@
 //
 // A listener of its own (FOLDRUN_GATEWAY_PORT, 8091), not the lease-based
 // egress port: that one stays inside the cluster, this is the only door
-// infra exposes. It serves eight routes and nothing else —
+// infra exposes. Batch routes for the foldrun-web OpenAPI:
+//   POST /v1/messages/batches, GET /v1/messages/batches
+//   GET /v1/messages/batches/{id}, DELETE /v1/messages/batches/{id}
+//   POST /v1/messages/batches/{id}/cancel, GET /v1/messages/batches/{id}/results
 //   POST /v1/messages              metered
 //   POST /v1/messages/count_tokens free
 //   GET  /v1/models                free
@@ -38,7 +41,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { databaseEnabled } from "./db.ts";
-import { meterJobOf, modelGrantOf, type GatewayGrant } from "./api-keys-db.ts";
+import { findBatchKey, type ApiKeyRow, meterJobOf, modelGrantOf, type GatewayGrant } from "./api-keys-db.ts";
 import { payerOfKey } from "./member-payer.ts";
 import { cachedKeyByHash, databaseDown, keyLookupReplaced, noteKeyTouch, resetKeyCacheForTests, setKeyLookupForTests, setKeyTouchForTests } from "./key-cache.ts";
 import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -46,7 +49,7 @@ import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
-import { dayOf, spentByJob } from "./model-usage.ts";
+import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { accountStands, admitCall, premiumAsk, standardTier, listedPrice, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, entitlementOf } from "./entitlement.ts";
@@ -76,8 +79,11 @@ import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECOND
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
-import { PassThrough, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { buffer as streamBuffer } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
+import { BatchError, deferBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type ToolContinuation, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -358,7 +364,7 @@ export async function authenticate(headers: http.IncomingHttpHeaders, now = Date
   let refused: GatewayRefusal | null = null;
   for (const presented of keys) {
     const got = await authenticateOne(presented, now);
-    if ("who" in got) return { who: { ...got.who, authenticatedAt: now } };
+    if ("who" in got) return got;
     if (!refused || (refused.reason === "key_unknown" && got.reason !== "key_unknown")) refused = got;
   }
   return refused!;
@@ -366,6 +372,10 @@ export async function authenticate(headers: http.IncomingHttpHeaders, now = Date
 
 async function authenticateOne(presented: string, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const record = await cachedKeyByHash(crypto.createHash("sha256").update(presented).digest("hex"), now);
+  return authenticateRecord(record, now);
+}
+
+async function authenticateRecord(record: ApiKeyRow | null, now: number): Promise<{ who: GatewayWho } | GatewayRefusal> {
   if (!record) return { status: 401, message: "invalid API key", reason: "key_unknown" };
   if (record.revokedAt) return { status: 401, message: "API key revoked", reason: "key_revoked", tenant: record.tenant, keyId: record.id };
   if (record.expiresAt && Date.parse(record.expiresAt) <= now) return { status: 401, message: `API key expired on ${record.expiresAt.slice(0, 10)} — mint a new one`, reason: "key_expired", tenant: record.tenant, keyId: record.id };
@@ -385,15 +395,15 @@ async function authenticateOne(presented: string, now: number): Promise<{ who: G
   if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
-  return { who: { keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
+  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
-async function readBody(req: http.IncomingMessage): Promise<Buffer | "too-large"> {
+async function readBody(req: http.IncomingMessage, max = MAX_BODY): Promise<Buffer | "too-large"> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const c of req) {
+  for await (const c of req.iterator({ destroyOnReturn: false })) {
     size += (c as Buffer).length;
-    if (size > MAX_BODY) return "too-large";
+    if (size > max) { req.resume(); return "too-large"; }
     chunks.push(c as Buffer);
   }
   return Buffer.concat(chunks);
@@ -1874,7 +1884,7 @@ const MOVED_ROUTES: Readonly<Record<string, string>> = {
   "/v1/foldrun/review": "POST /v1/review",
 };
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, queued?: BatchWork): Promise<void> {
   // Watched from the start: a caller gone while the checks below wait on the
   // database must not be sent upstream (Codex review, 10 Nov 2026).
   let gone = false;
@@ -1908,7 +1918,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const now = MOVED_ROUTES[pathname];
     return fail(res, 404, `${pathname} was removed${now ? `: it is ${now} now` : ""} — update foldrun (npm i -g foldrun@latest)`, {}, "route_moved");
   }
-  const known = (method === "POST" && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens")) || (method === "GET" && pathname === "/v1/models");
+  const batch = /^\/v1\/messages\/batches(?:\/(msgbatch_[a-zA-Z0-9_-]+)(?:\/(cancel|results))?)?$/.exec(pathname);
+  const known = !!batch || (method === "POST" && (pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens")) || (method === "GET" && pathname === "/v1/models");
   // Which server tools this gateway runs itself (FOL-313), on every answer of
   // these routes: a client offers a server tool only to a gateway that says
   // it runs it, so none is ever forwarded to a provider by an older one.
@@ -1920,7 +1931,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
-  const auth = await authenticate(req.headers);
+  const auth = queued ? await authenticateRecord(await findBatchKey(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "gateway" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -1957,12 +1968,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // spends the key's allowance; a call that names none is held to the key's
   // limits alone, as ever. A block list that cannot be read refuses.
   let customer: string | null = null;
+  const needsCustomer = method === "POST" && !batch?.[1];
   const rawCustomer = req.headers["x-foldrun-customer"];
   // A key that requires one refuses a call that names none (FOL-168).
-  if (who.requireCustomer && method === "POST" && rawCustomer === undefined) {
+  if (who.requireCustomer && needsCustomer && rawCustomer === undefined) {
     return fail(res, 400, "this key requires an end customer on every call: send x-foldrun-customer (Claude Code: ANTHROPIC_CUSTOM_HEADERS)");
   }
-  if (rawCustomer !== undefined && method === "POST") {
+  if (rawCustomer !== undefined && needsCustomer) {
     const v = Array.isArray(rawCustomer) ? rawCustomer[0] : rawCustomer;
     const problem = customerProblem(v);
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
@@ -1989,14 +2001,81 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // the listener above never will (Codex review, 10 Nov 2026).
   if (gone || res.destroyed) return void (await slot.release());
 
+  if (batch) return batchRoute(req, res, who, customer, method, batch[1], batch[2]);
   const q = (req.url ?? "").indexOf("?");
-  return serveModelCall(req, res, who, { method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone });
+  return serveModelCall(req, res, who, { method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
+}
+
+async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, customer: string | null, method: string, id?: string, action?: string) {
+  try {
+    const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
+    const base = process.env.FOLDRUN_GATEWAY_URL?.trim().replace(/\/+$/, "") || (req.headers.host ? `${scheme}://${req.headers.host}` : "");
+    let reply: unknown;
+    if (!id && method === "POST") {
+      const bytes = Number(setting("gateway.batch_max_bytes"));
+      const body = await readBody(req, bytes);
+      if (body === "too-large") return fail(res, 413, `the batch body exceeds ${bytes} bytes`);
+      const kept: Record<string, string> = {};
+      for (const name of ["anthropic-beta", "user-agent", "foldrun-server-tools", "host"]) {
+        const v = req.headers[name];
+        if (typeof v === "string") kept[name] = v;
+      }
+      const version = req.headers["anthropic-version"];
+      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body)), base);
+    } else if (!id && method === "GET") reply = await listBatches(who.tenant, new URLSearchParams(req.url?.split("?")[1]), base);
+    else if (id && !action && method === "GET") reply = batchView(await getBatch(who.tenant, id), base);
+    else if (id && !action && method === "DELETE") reply = await deleteBatch(who.tenant, id);
+    else if (id && action === "cancel" && method === "POST") reply = batchView(await cancelBatch(who.tenant, id), base);
+    else if (id && action === "results" && method === "GET") {
+      const lines = await batchResults(who.tenant, id);
+      res.writeHead(200, { "content-type": "application/binary", "cache-control": "no-store", "content-disposition": `attachment; filename="${id}.jsonl"` });
+      await pipeline(Readable.from(lines), res);
+      return;
+    } else return fail(res, 404, "unknown message batch route");
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify(reply));
+  } catch (e) {
+    if (e instanceof BatchError) return fail(res, e.status, e.message);
+    if (res.destroyed) return;
+    throw e;
+  }
+}
+
+/** Re-enter the public door with the submitting key's current grant. Its secret never enters the queue. */
+export async function runBatchMessage(w: BatchWork) {
+  const payload = Buffer.from(JSON.stringify(w.params));
+  const req = Object.assign(Readable.from([payload]), {
+    method: "POST", url: "/v1/messages", complete: true,
+    headers: { ...w.headers, "content-type": "application/json", "content-length": String(payload.length),
+      ...(w.api_version ? { "anthropic-version": w.api_version } : {}), ...(w.customer ? { "x-foldrun-customer": w.customer } : {}) },
+  }) as unknown as http.IncomingMessage;
+  const cap = new CaptureResponse();
+  const res = cap as unknown as http.ServerResponse;
+  answerBrands.set(res, brandOfHost(req.headers.host));
+  const reading = streamBuffer(cap.out);
+  try { await handle(req, res, w); }
+  catch (e) {
+    opsError("gateway.batch_door_failed", e, { tenant: w.tenant });
+    if (!res.headersSent) fail(res, databaseDown(e) ? 503 : 500, "the gateway could not complete this request");
+    else {
+      cap.destroy();
+      await reading;
+      throw e;
+    }
+  }
+  const raw = await reading;
+  const status = loggedStatus(res);
+  const body = jsonObjectOf(raw);
+  if (status === 200 && body?.type === "message") return { status, body };
+  const failure = status >= 400 ? status : 502;
+  return { status: failure, body: JSON.parse(keptErrorBody(failure, raw).toString()) as Record<string, unknown>, retryAfter: cap.getHeader("retry-after") };
 }
 
 /** Who the call is metered as when it is metered (extra usage, or a key on
  *  foldrun's models): a gateway key's own job, or — for a run's call that
  *  came through the egress proxy — the run and its step. */
 export interface ModelCallOptions {
+  batch?: { attempt: string; continuation: ToolContinuation | null };
   method: string;
   pathname: string;
   /** The query as it came ("" or "?…"): only the route's allowed parameters
@@ -2556,6 +2635,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const out: Record<string, string> = {};
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
     for (const k of ["request-id", "x-request-id", "foldrun-media-to-text"]) if (h[k]) out[k] = h[k]!;
+    if (opts.batch && h["retry-after"]) out["retry-after"] = h["retry-after"];
     return out;
   };
   const log = (ran: Ran, vias: string[], stream: boolean) => {
@@ -2615,7 +2695,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res);
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, batch: opts.batch, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).
@@ -3575,9 +3655,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     }
     if (!pooled) return;
-    await pooled.pool
-      .record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}), streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") }, new Date())
-      .catch((e) => opsError("gateway.login_record_failed", e));
+    const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
+    const call = { login: pooled.login, model: pooled.model, usage: reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, ...(potLogin && metered ? { meter: metered.id } : {}), streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") };
+    const now = new Date();
+    const batchAttempt = batchMeterAttempt.getStore();
+    if (batchAttempt && !metered && call.usage) {
+      await deferBatchLogin(batchAttempt, { who: caller, call, at: now.toISOString() });
+    } else {
+      await pooled.pool.record(caller, call, now).catch((e) => opsError("gateway.login_record_failed", e));
+    }
   };
   if (!upstream.body) {
     complete = true;

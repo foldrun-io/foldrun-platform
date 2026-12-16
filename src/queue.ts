@@ -2553,11 +2553,18 @@ export function startWorker() {
   // The jobs this process is driving, so a shutdown can hand them back.
   const driving = new Map<string, { job: QueueJob; token?: string }>();
 
+  let batchTick: Promise<void> | undefined;
   const tickOnce = async () => {
     // Not the holder → not a worker this tick. A web replica pointed at the
     // same data, or a second worker from a misapplied manifest, idles here
     // instead of double-driving runs.
     if (!(await holdsWorkerLease())) return;
+    if (databaseEnabled() && !batchTick) {
+      batchTick = Promise.all([import("./message-batches.ts"), import("./gateway-door.ts")])
+        .then(([batches, door]) => batches.tickMessageBatches(CLAIM_STALE_MS, door.runBatchMessage))
+        .catch(err => opsError("worker.batch_tick_failed", err))
+        .finally(() => { batchTick = undefined; });
+    }
     void refreshWaitingCaps().catch((err) => opsError("worker.cap_refresh_failed", err));
     while (inFlight < concurrency()) {
       // In-process only: who may write an agent can change after boot without

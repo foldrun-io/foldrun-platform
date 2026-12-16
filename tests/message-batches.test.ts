@@ -1,0 +1,345 @@
+// FOLDRUN_TEST_DATABASE_URL selects the disposable Postgres used by the queue suites.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { sql } from "drizzle-orm";
+import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
+
+const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+takeTurnsOnLiveDb(url);
+process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "message-batches-"));
+const batches = await import("../src/message-batches.ts");
+const params = (text = "hi") => ({ model: "claude-x", messages: [{ role: "user", content: text }], max_tokens: 12 });
+const item = (custom_id: string, p: unknown = params()) => ({ custom_id, params: p });
+
+test("custom IDs belong to the envelope and Messages validation belongs to each result", () => {
+  for (const id of ["", "spaces here", "x".repeat(65), "🦊"]) assert.throws(() => batches.validateBatch({ requests: [item(id)] }), /custom_id/);
+  for (const raw of [{}, { requests: [] }, { requests: [{}] }]) assert.throws(() => batches.validateBatch(raw));
+  assert.throws(() => batches.validateBatch({ requests: [item("same"), item("same")] }), /duplicate/);
+  const bad = [{ stream: true }, { speed: "fast" }, { max_tokens: 0 }, { fallbacks: [] }, { tools: [{ type: "wait_20261101" }] },
+    { messages: [{ content: [{ type: "tool_result", status: "running" }] }] }];
+  const rows = batches.validateBatch({ requests: [item("good_-"), ...bad.map((p, i) => item(String(i), p))] });
+  assert.equal(rows[0].result, null);
+  for (const r of rows.slice(1)) assert.equal(r.result?.error.type, "error");
+});
+
+test("Messages batches through the HTTP door and competing Postgres workers", { skip: !url && "set FOLDRUN_TEST_DATABASE_URL" }, async t => {
+  const u = new URL(url!);
+  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
+  process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
+  process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  process.env.FOLDRUN_GATEWAY_RETRIES = "0";
+  const db = await import("../src/db.ts");
+  await db.migrate();
+  const orm = db.ormRequired();
+  const { insertApiKeyDb, revokeApiKeyDb } = await import("../src/api-keys-db.ts");
+  const settings = await import("../src/settings.ts");
+  const configure = async (key: string, value: number | null) => {
+    const name = "gateway.batch_" + key;
+    if (value === null) await orm.execute(sql`DELETE FROM platform_settings WHERE key = ${name} AND updated_by = 'batch-test'`);
+    else await orm.execute(sql`INSERT INTO platform_settings (key, value, updated_by) VALUES (${name}, ${String(value)}::jsonb, 'batch-test')`);
+    assert.equal(await settings.loadSettings(), true);
+  };
+  assert.equal(await settings.loadSettings(), true);
+  const gw = await import("../src/model-gateway.ts");
+  const door = await import("../src/gateway-door.ts");
+  const tenant = "batch" + crypto.randomBytes(4).toString("hex");
+  const other = tenant + "b";
+  const keys = [tenant, other, tenant, tenant].map(() => crypto.randomUUID());
+  for (const [i, secret] of keys.entries()) await insertApiKeyDb({
+    id: secret.slice(0, 8), hash: crypto.createHash("sha256").update(secret).digest("hex"), prefix: "test", label: "test",
+    tenant: i === 1 ? other : tenant, createdAt: new Date().toISOString(), revokedAt: null, role: "viewer",
+    workspaces: i === 2 ? ["project"] : null, ...(i === 2 ? {} : { purpose: "gateway" as const }),
+    gateway: { dailyUsd: null, capUsd: null, ...(i === 2 ? { credential: "account" as const } : i === 3 ? { credential: "login" as const } : {}) },
+  });
+  const billing = (await import("../src/billing.ts")).billing();
+  const previousPrice = billing.toolPrice;
+  billing.toolPrice = () => 0.01;
+  t.after(() => { billing.toolPrice = previousPrice; });
+  let balance = 100, busy = 0, busyFollowup = 0, searches = 0;
+  const seen: string[] = [];
+  const provider = http.createServer(async (req, res) => {
+    assert.equal(req.url, "/v1/messages");
+    let raw = "";
+    for await (const c of req) raw += c;
+    const p = JSON.parse(raw);
+    const prompt = p.messages[0].content;
+    seen.push(prompt);
+    res.setHeader("content-type", "application/json");
+    if ((prompt === "busy" && !busy++) || (prompt === "retry second round" && p.messages.length > 1 && !busyFollowup++) || prompt === "always busy") {
+      const limited = prompt === "busy";
+      res.writeHead(limited ? 429 : 529, { "retry-after": "10" });
+      return res.end(JSON.stringify({ type: "error", error: { type: limited ? "rate_limit_error" : "overloaded_error", message: "busy" } }));
+    }
+    if (prompt === "reject second round" && p.messages.length > 1) {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "provider refused round two" } }));
+    }
+    const first = p.tools && p.messages.length === 1;
+    if (first) assert.equal(p.tools[0].type, undefined);
+    res.end(JSON.stringify({ id: "msg_fake", type: "message", role: "assistant", model: p.model,
+      content: first ? [{ type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "news" } }] : [{ type: "text", text: prompt === "echo\0" ? prompt : "done" }],
+      stop_reason: first ? "tool_use" : "end_turn", usage: { input_tokens: 100, output_tokens: 10 } }));
+  });
+  await new Promise<void>(ok => provider.listen(0, "127.0.0.1", ok));
+  const d = await door.startGatewayDoor(0);
+  const base = `http://127.0.0.1:${d.port}`;
+  process.env.FOLDRUN_GATEWAY_URL = base;
+  const root = base + "/v1/messages/batches";
+  door.setGatewayAccountRouteForTests((_t, want) => want ? { kind: "supply", provider: want.provider } : { kind: "operator" });
+  gw.setGatewayDepsForTests({ price: () => ({ version: 1, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 }),
+    balance: async () => balance, key: () => "test-key", host: () => `127.0.0.1:${(provider.address() as { port: number }).port}`, plainHttp: () => true });
+  door.setServerToolRunnersForTests(() => ({ search: async () => { searches++; return { results: [], via: "test" }; }, fetchPage: async () => ({ error: "unavailable" }) }) as never);
+  t.after(async () => {
+    await orm.execute(sql`DELETE FROM platform_settings WHERE updated_by = 'batch-test'`);
+    await d.close();
+    provider.close();
+    await orm.execute(sql`DELETE FROM message_batches WHERE tenant IN (${tenant}, ${other})`);
+    await orm.execute(sql`DELETE FROM api_keys WHERE tenant IN (${tenant}, ${other})`);
+    await db.resetPool();
+  });
+  const request = (method: string, suffix = "", data?: unknown, i = 0) => fetch(root + suffix, {
+    method, headers: { "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": keys[i], "content-type": "application/json", "anthropic-version": "2023-06-01" },
+    ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
+  });
+  const create = async (items: ReturnType<typeof item>[], i = 0) => {
+    const r = await request("POST", "", { requests: items }, i);
+    const b = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(b));
+    return b;
+  };
+  const tick = () => batches.tickMessageBatches(60000, door.runBatchMessage);
+  const get = (id: string) => request("GET", "/" + id).then(r => r.json());
+  async function until<T>(read: () => Promise<T>, done: (v: T) => boolean) {
+    const end = Date.now() + 5000;
+    for (;;) {
+      const value = await read();
+      if (done(value)) return value;
+      assert.ok(Date.now() < end, JSON.stringify(value));
+      await delay(15);
+    }
+  }
+  const ended = (id: string) => until(() => get(id), b => b.processing_status === "ended");
+  const results = async (id: string) => {
+    const r = await request("GET", `/${id}/results`);
+    assert.equal(r.headers.get("content-type"), "application/binary");
+    return Object.fromEntries((await r.text()).trimEnd().split("\n").map(line => { const v = JSON.parse(line); return [v.custom_id, v.result]; }));
+  };
+  const spend = async () => Number((await orm.execute(sql`SELECT coalesce(sum(cost_usd),0) AS n FROM model_usage WHERE tenant = ${tenant} AND status <> 'open'`)).rows[0].n);
+  await t.test("create, list, tenant scope, result download and deletion", async () => {
+    const b = await create([item("ok"), item("bad", { stream: true })]);
+    assert.match(b.id, /^msgbatch_/);
+    assert.equal(b.results_url, null);
+    assert.equal(Date.parse(b.expires_at) - Date.parse(b.created_at), 86400_000);
+    assert.equal((await request("GET", "/" + b.id, undefined, 2)).status, 200);
+    for (const [method, suffix] of [["GET", ""], ["POST", "/cancel"], ["DELETE", ""], ["GET", "/results"]]) {
+      assert.equal((await request(method, "/" + b.id + suffix, undefined, 1)).status, 404);
+    }
+    assert.equal((await (await request("GET", "", undefined, 1)).json()).data.length, 0);
+    assert.equal((await request("DELETE", "/" + b.id)).status, 400);
+    assert.equal((await request("GET", "/" + b.id + "/results")).status, 400);
+    const page = await (await request("GET")).json();
+    assert.deepEqual([page.first_id, page.last_id, page.has_more], [b.id, b.id, false]);
+    await tick();
+    const final = await ended(b.id);
+    assert.deepEqual(final.request_counts, { processing: 0, succeeded: 1, errored: 1, canceled: 0, expired: 0 });
+    assert.equal(final.results_url, root + "/" + b.id + "/results");
+    const lines = await results(b.id);
+    assert.equal(lines.ok.message.content[0].text, "done");
+    assert.equal(lines.bad.error.error.type, "invalid_request_error");
+    await tick();
+    assert.equal(await spend(), 0.00045);
+    assert.deepEqual(await (await request("DELETE", "/" + b.id)).json(), { id: b.id, type: "message_batch_deleted" });
+    assert.equal((await get(b.id)).type, "error");
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
+  });
+
+  await t.test("limits apply before creation and cursor pages stay newest first", async () => {
+    await configure("max_bytes", 48);
+    assert.equal((await request("POST", "", { requests: [item("long")] })).status, 413);
+    await configure("max_bytes", null);
+    await configure("max_requests", 1);
+    assert.equal((await request("POST", "", { requests: [item("1"), item("2")] })).status, 400);
+    await configure("max_requests", null);
+    await configure("in_progress_per_team", 1);
+    const both = await Promise.all([0, 1].map(() => request("POST", "", { requests: [item("1")] })));
+    assert.deepEqual(both.map(r => r.status).sort(), [200, 429]);
+    const a = await both.find(r => r.ok)!.json();
+    await request("POST", "/" + a.id + "/cancel");
+    const b = await create([item("2")]);
+    await request("POST", "/" + b.id + "/cancel");
+    const list = async (query: string) => (await request("GET", query)).json();
+    assert.equal((await list("?limit=1")).has_more, true);
+    assert.equal((await list("?after_id=" + b.id)).first_id, a.id);
+    assert.equal((await list("?before_id=" + a.id)).first_id, b.id);
+    assert.equal((await request("GET", "?limit=0")).status, 400);
+    await configure("in_progress_per_team", null);
+  });
+
+  await t.test("busy calls wait for a later tick and exhausted retries retain the door error", async () => {
+    await configure("retries", 1);
+    const b = await create([item("retry", params("busy")), item("final", params("always busy"))]);
+    await tick();
+    await until(async () => (await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND retry_at > now() AND state = 'pending'`)).rowCount, n => n === 2);
+    await tick();
+    assert.equal(seen.filter(x => x === "busy").length, 1);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    await ended(b.id);
+    const lines = await results(b.id);
+    assert.equal(lines.retry.type, "succeeded");
+    assert.equal(lines.final.error.error.message, "busy");
+    await configure("retries", null);
+  });
+
+  await t.test("server tools run in the door and a later refusal releases every round's charge", async () => {
+    await tick();
+    const before = await spend();
+    const tool = (text: string) => ({ ...params(text), tools: [{ type: "web_search_20250305", name: "web_search" }] });
+    const b = await create([item("tool", tool("use search")), item("late", tool("reject second round"))]);
+    await tick();
+    await ended(b.id);
+    const lines = await results(b.id);
+    assert.equal(lines.late.error.error.message, "provider refused round two");
+    assert.equal(lines.tool.message.content[0].type, "server_tool_use");
+    assert.equal(lines.tool.message.content[1].type, "web_search_tool_result");
+    assert.equal(searches, 2);
+    await tick();
+    assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
+    balance = 0;
+    const no = await create([item("wallet")]);
+    await tick();
+    await ended(no.id);
+    assert.equal((await results(no.id)).wallet.error.error.type, "billing_error");
+    await tick();
+    assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
+    balance = 100;
+  });
+
+  await t.test("a busy follow-up resumes the tool conversation and charges each successful round once", async () => {
+    const calls = searches;
+    const before = await spend();
+    const b = await create([item("resume", { ...params("retry second round"), tools: [{ type: "web_search_20250305", name: "web_search" }] })]);
+    await tick();
+    await until(async () => (await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND state = 'pending' AND continuation IS NOT NULL`)).rowCount, n => n === 1);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    await ended(b.id);
+    const line = (await results(b.id)).resume;
+    assert.equal(line.message.content[0].type, "server_tool_use");
+    assert.equal(line.message.usage.input_tokens, 200);
+    assert.equal(searches - calls, 1);
+    assert.equal(seen.filter(s => s === "retry second round").length, 3);
+    await tick();
+    assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
+  });
+
+  await t.test("the login pool attributes successful tokens to the plan and failed work to the login alone", async () => {
+    const plan: number[] = [], operator: number[] = [];
+    const original = billing.loginPool;
+    billing.loginPool = () => ({
+      pick: async () => ({ login: "pool-a", token: "test-login" }),
+      record: async (_, call) => { if (call.usage) plan.push(call.usage.input); },
+      operatorRecord: async call => { if (call.usage) operator.push(call.usage.input); },
+      shareOf: async () => null,
+    });
+    door.setGatewayLoginAllowedForTests(() => true);
+    try {
+      const b = await create([item("plain"), item("failed", { ...params("reject second round"), tools: [{ type: "web_search_20250305", name: "web_search" }] })], 3);
+      await tick();
+      await ended(b.id);
+      const lines = await results(b.id);
+      assert.equal(lines.plain.type, "succeeded", JSON.stringify(lines));
+      assert.equal(lines.failed.error.error.message, "provider refused round two");
+      assert.deepEqual(plan, [100]);
+      assert.deepEqual(operator, [100]);
+    } finally {
+      billing.loginPool = original;
+      door.setGatewayLoginAllowedForTests(null);
+    }
+  });
+
+  await t.test("a lost worker is fenced and its request is never dispatched again", async () => {
+    const b = await create([item("lost")]);
+    await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = 'lost-attempt', attempts = 1,
+      started_at = now() - interval '1 hour', heartbeat = now() - interval '1 hour' WHERE batch_id = ${b.id}`);
+    const sent = seen.length;
+    await Promise.all([tick(), tick()]);
+    assert.equal((await ended(b.id)).request_counts.errored, 1);
+    assert.equal(seen.length, sent);
+    assert.match((await results(b.id)).lost.error.error.message, /worker/);
+  });
+
+  await t.test("two workers share global and team capacity, cancellation lets running work finish", async () => {
+    await configure("concurrency", 3);
+    const a = await create([item("a"), item("b"), item("c")]);
+    const b = await create([item("d"), item("e"), item("f")], 1);
+    const claimed: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const call = async (w: import("../src/message-batches.ts").BatchWork) => {
+      claimed.push(w.custom_id);
+      await gate.promise;
+      return { status: 200, body: { type: "message" } };
+    };
+    try {
+      await Promise.all([1, 2].map(() => batches.tickMessageBatches(60000, call)));
+      assert.deepEqual(claimed.sort(), ["a", "b", "d"]);
+      for (const [id, i, count] of [[a.id, 0, 1], [b.id, 1, 2]] as const) {
+        const canceled = await (await request("POST", `/${id}/cancel`, undefined, i)).json();
+        assert.equal(canceled.processing_status, "canceling");
+        assert.equal(canceled.request_counts.canceled, count);
+      }
+    } finally { gate.resolve(); await configure("concurrency", null); }
+    assert.equal((await ended(a.id)).request_counts.succeeded, 2);
+    assert.equal((await results(a.id)).c.type, "canceled");
+  });
+
+  await t.test("expiry, retention and a revoked submitting key", async () => {
+    const echo = await create([item("unicode", params("echo\0"))]);
+    await tick();
+    await ended(echo.id);
+    assert.equal((await results(echo.id)).unicode.message.content[0].text, "echo\0");
+    const lateCancel = await create([item("late")]);
+    await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${lateCancel.id}`);
+    await request("POST", "/" + lateCancel.id + "/cancel");
+    assert.equal((await results(lateCancel.id)).late.type, "expired");
+    const b = await create([item("old")]);
+    await orm.execute(sql`UPDATE message_batches SET expires_at = now() WHERE id = ${b.id}`);
+    await tick();
+    assert.equal((await results(b.id)).old.type, "expired");
+    await orm.execute(sql`UPDATE message_batches SET created_at = now() - interval '29 days' WHERE id = ${b.id}`);
+    await tick();
+    assert.equal((await request("GET", "/" + b.id + "/results")).status, 404);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
+    const revoked = await create([item("revoked")], 2);
+    await revokeApiKeyDb(tenant, keys[2].slice(0, 8));
+    await tick();
+    await ended(revoked.id);
+    assert.equal((await results(revoked.id)).revoked.error.error.type, "authentication_error");
+  });
+
+  await t.test("direct and batched calls meter the same key, customer, payer and price", async () => {
+    const headers = { "x-api-key": keys[0], "x-foldrun-customer": "batch-customer", "content-type": "application/json" };
+    const send = (path: string, body: unknown) => fetch(base + path, { method: "POST", headers, body: JSON.stringify(body) });
+    const direct = await send("/v1/messages", params());
+    assert.equal(direct.status, 200, await direct.text());
+    const created = await send("/v1/messages/batches", { requests: [item("same")] });
+    const b = await created.json();
+    assert.equal(created.status, 200, JSON.stringify(b));
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    await tick();
+    const { rows } = await orm.execute(sql`SELECT job, customer, payer, payer_reason, cost_usd, margin, status FROM model_usage
+      WHERE tenant = ${tenant} AND customer = 'batch-customer' ORDER BY created_at`);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].job, "gateway:" + keys[0].slice(0, 8));
+    assert.equal(Number(rows[0].cost_usd), 0.00045);
+    assert.deepEqual(rows[1], rows[0]);
+  });
+});

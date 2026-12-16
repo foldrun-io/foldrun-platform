@@ -17,6 +17,7 @@
 // Without a database (tests, a self-host) the rows live in one file under
 // the data root, serialised in this process.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +30,10 @@ import { modelUsage } from "./schema.ts";
 /** Dollars as a person reads them: cents, or more places under a cent
  *  (a $0.004 cap read "$0.00 of $0.00"). */
 const usdText = (n: number) => `$${n === 0 || n >= 0.01 ? n.toFixed(2) : n.toFixed(4)}`;
+
+// Owner, 16 Dec 2026: "Errored/canceled/expired are not billed."
+// A server tool can succeed before a later model round refuses the request.
+export const batchMeterAttempt = new AsyncLocalStorage<string | undefined>();
 
 export type UsageKind = "run" | "grade" | "judge" | "draft" | "assistant" | "coding";
 
@@ -242,9 +247,15 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       return no ? { ok: false, reason: no.message, spentUsd: 0, capUsd, refusal: no } : null;
     } : undefined;
     for (let round = 0; ; round++) {
-      const got = await holdCall(call.tenant, scopes, fund, (t) =>
-        t.insert(modelUsage).values({
-          id,
+      const got = await holdCall(call.tenant, scopes, fund, async (t) => {
+        const batchAttempt = batchMeterAttempt.getStore();
+        if (batchAttempt) {
+          const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
+            WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${call.tenant} FOR SHARE OF r`);
+          if (!live.rowCount) throw new Error("the batch attempt has ended");
+        }
+        await t.insert(modelUsage).values({
+          id, batchAttempt,
           tenant: row.tenant,
           day,
           kind: row.kind,
@@ -269,8 +280,8 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
           ...(billingEstimate !== null ? { estimateUsd: billingEstimate.toFixed(6) } : {}),
           ...(call.payer ? { payer: call.payer } : {}),
           ...(call.meter ? { meter: call.meter } : {}),
-        }),
-      );
+        });
+      });
       if (got === "ok") return { ok: true as const, id };
       if (typeof got !== "string") return got;
       if (round >= 3) return { ok: false, spentUsd: 0, capUsd, reason: "foldrun's models: this account's spend is being recounted — try the call again in a moment" };
@@ -431,10 +442,23 @@ async function closeCallDb(id: string, outcome: { tokens: UsageTokens; costUsd: 
         // wait on each other, but a counter's fill (the same lock, exclusive)
         // waits for this close and reads its cost, so a close's move is never
         // lost to a fill running beside it (Codex).
-        await t.execute(sql`SELECT tenant, day, job, customer, provider, model, payer_reason, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL${silent} FOR UPDATE`)
-      ).rows as { tenant: string; day: string; job: string | null; customer: string | null; provider: string; model: string; payer_reason: string | null; cost: string; estimate: string | null; margin: string | null; covered: boolean }[];
+        await t.execute(sql`SELECT tenant, day, job, customer, provider, model, payer_reason, batch_attempt, batch_billable, batch_outcome, cost_usd::text AS cost, estimate_usd::text AS estimate, margin::text AS margin, coalesce(covered, false) AS covered, pg_advisory_xact_lock_shared(hashtext('model-spend:' || tenant)) AS locked FROM model_usage WHERE id = ${id} AND status = 'open' AND settled_key IS NULL${silent} FOR UPDATE`)
+      ).rows as { tenant: string; day: string; job: string | null; customer: string | null; provider: string; model: string; payer_reason: string | null; batch_attempt: string | null; batch_billable: boolean | null; batch_outcome: Outcome | null; cost: string; estimate: string | null; margin: string | null; covered: boolean }[];
       if (!r) return false;
+      const pendingBatch = r.batch_attempt !== null && r.batch_billable === null;
+      if (pendingBatch && opts.silentBefore) return false;
+      if (r.batch_attempt && !pendingBatch) outcome = r.batch_billable ? r.batch_outcome ?? outcome : { tokens: ZERO, costUsd: 0 };
+      if (pendingBatch && outcome.costUsd !== 0) {
+        // Keep only this round's measured spend against the key while later rounds run.
+        // The funded hold stays refundable until the batch records the outcome.
+        const cost = "estimated" in outcome ? Math.min(Number(r.cost), outcome.costUsd ?? Number(r.cost)) : outcome.costUsd;
+        const measured = round6(cost);
+        await moveHeld(t, r, measured);
+        await t.update(modelUsage).set({ batchOutcome: outcome, costUsd: measured.toFixed(6), lastSeenAt: now }).where(eq(modelUsage.id, id));
+        return false;
+      }
       if (isPotReason(r.payer_reason) && !pot) return true;
+      if (r.batch_attempt) await t.update(modelUsage).set({ batchAttempt: null, batchBillable: null, batchOutcome: null }).where(eq(modelUsage.id, id));
       let final: number;
       if ("estimated" in outcome) {
         // No usage came back: billed at the estimate. A hold above it (an
@@ -919,7 +943,7 @@ export async function unsettledCalls(limit = 500, openAfterMs = 15 * 60_000, now
       // (tool-calls.ts sweepToolCalls). Left out before the limit too, so a backlog of them never stalls the rest (Codex).
       // A call funded on the plan pot (FOL-713 B3c) is the pot's sweep to
       // close and settle (its own lines land what its hold froze): never here.
-      .where(and(isNull(modelUsage.settledKey), sql`coalesce(${modelUsage.payerReason}, '') NOT IN (${POT_REASON}, ${POT_KEY_REASON})`, sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
+      .where(and(isNull(modelUsage.settledKey), isNull(modelUsage.batchAttempt), sql`coalesce(${modelUsage.payerReason}, '') NOT IN (${POT_REASON}, ${POT_KEY_REASON})`, sql`(${modelUsage.status} <> 'open' OR coalesce(${modelUsage.lastSeenAt}, ${modelUsage.createdAt}) < ${cutoff})`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND ${modelUsage.model} = 'tool:code_run')`, sql`NOT (${modelUsage.status} = 'open' AND ${modelUsage.provider} = 'foldrun' AND EXISTS (SELECT 1 FROM tool_calls tc WHERE tc.hold_id = ${modelUsage.id} AND NOT tc.hold_settled))`))
       .orderBy(modelUsage.createdAt)
       .limit(limit);
     return rows.map(fromDb);

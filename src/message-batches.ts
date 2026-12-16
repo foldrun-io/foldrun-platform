@@ -1,0 +1,322 @@
+// The worker claims requests in short transactions. Provider calls hold no queue locks.
+import crypto from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { databaseDown } from "./key-cache.ts";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
+import type { PoolClient } from "pg";
+import type { ToolContinuation } from "./server-tools.ts";
+import { billing, type LoginPool } from "./billing.ts";
+import { ormRequired, onConnection, txHolding, type Db } from "./db.ts";
+import { batchMeterAttempt, closeCall } from "./model-usage.ts";
+import { messageBatches as batches, messageBatchRequests as requests, type BatchCounts } from "./schema.ts";
+import { setting } from "./settings.ts";
+
+type Batch = typeof batches.$inferSelect;
+type Json = Record<string, unknown>;
+type Result = { type: "succeeded"; message: Json } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
+export interface BatchWork {
+  batch_id: string; custom_id: string; attempt: string; attempts: number; params: Json;
+  continuation: ToolContinuation | null;
+  tenant: string; key_id: string; customer: string | null; api_version: string | null; headers: Record<string, string>;
+}
+export type BatchLoginUse = { who: Parameters<LoginPool["record"]>[0]; call: Parameters<LoginPool["record"]>[1]; at: string };
+
+export async function deferBatchLogin(attempt: string, use: BatchLoginUse) {
+  const r = await ormRequired().execute(sql`UPDATE message_batch_requests
+    SET login_usage = coalesce(login_usage, '[]'::jsonb) || ${JSON.stringify([use])}::jsonb
+    WHERE attempt = ${attempt} AND state = 'running'`);
+  if (!r.rowCount) throw new Error("the batch login call lost its claim");
+}
+
+async function recordLoginUsage(client: PoolClient, uses: BatchLoginUse[] | null, billable: boolean) {
+  if (!uses?.length) return;
+  const pool = billing().loginPool?.();
+  if (!pool) throw new Error("the batch login pool is unavailable");
+  // Commit the plan's share with the result. A failed item consumed only operator capacity.
+  await onConnection(client, async () => {
+    for (const { who, call, at } of uses) {
+      if (billable) await pool.record(who, call, new Date(at));
+      else await pool.operatorRecord?.({ ...call, tenant: who.tenant, keyId: who.keyId }, new Date(at));
+    }
+  });
+}
+type Reply = { status: number; body: Json; retryAfter?: string };
+
+export class BatchError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const object = (v: unknown): v is Json => v !== null && typeof v === "object" && !Array.isArray(v);
+const error = (message: string, type = "invalid_request_error"): Json => ({ type: "error", error: { type, message } });
+const limit = (key: string) => Number(setting(`gateway.batch_${key}`));
+
+function paramsProblem(p: unknown): string | null {
+  if (!object(p)) return "params must be a Messages object";
+  if (p.stream === true) return "stream: true is unavailable in batches";
+  for (const field of ["speed", "fallbacks"]) if (field in p) return `${field} is unavailable in batches`;
+  if (p.max_tokens === 0) return "max_tokens must be positive";
+  if (Array.isArray(p.tools) && p.tools.some(t => t?.type === "wait_20261101")) return "async tools are unavailable in batches";
+  if (Array.isArray(p.messages) && p.messages.some(m => Array.isArray(m?.content) &&
+    m.content.some((b: unknown) => object(b) && b.type === "tool_result" && "status" in b))) return "async tool_result status is unavailable in batches";
+  return null;
+}
+
+// JSONB objects cannot hold NUL or unpaired surrogates. Keep their JSON text losslessly.
+function forStorage<T>(value: T): T | string {
+  const text = JSON.stringify(value);
+  return /\\u(?:0000|d[89a-f][0-9a-f]{2})/i.test(text) ? text : value;
+}
+function fromStorage<T>(value: T | string): T {
+  return typeof value === "string" ? JSON.parse(value) : value;
+}
+
+export function validateBatch(raw: unknown) {
+  if (!object(raw) || !Array.isArray(raw.requests) || !raw.requests.length) throw new BatchError(400, "requests must be a nonempty array");
+  if (raw.requests.length > limit("max_requests")) throw new BatchError(400, "too many requests in this batch");
+  const ids = new Set<string>();
+  return raw.requests.map((r: unknown) => {
+    if (!object(r) || !Object.hasOwn(r, "params")) throw new BatchError(400, "each request needs custom_id and params");
+    if (typeof r.custom_id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(r.custom_id)) throw new BatchError(400, "invalid custom_id");
+    if (ids.has(r.custom_id)) throw new BatchError(400, "duplicate custom_id");
+    ids.add(r.custom_id);
+    const problem = paramsProblem(r.params);
+    return { customId: r.custom_id, params: problem ? {} : forStorage(r.params as Json), result: problem ? { type: "errored", error: error(problem) } : null };
+  });
+}
+
+export async function createBatch(tenant: string, keyId: string, customer: string | null, apiVersion: string | null, headers: Record<string, string>, raw: unknown) {
+  const items = validateBatch(raw);
+  const errored = items.filter(i => i.result).length;
+  const counts = { processing: items.length - errored, succeeded: 0, errored, expired: 0, canceled: 0 };
+  return ormRequired().transaction(async t => {
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"message-batches:" + tenant}, 0))`);
+    const active = await t.$count(batches, and(eq(batches.tenant, tenant), sql`status <> 'ended'`));
+    if (active >= limit("in_progress_per_team")) throw new BatchError(429, "this team has reached its limit of batches in progress");
+    const [b] = await t.insert(batches).values({ id: "msgbatch_" + crypto.randomUUID().replaceAll("-", ""), tenant, keyId, customer, headers, apiVersion,
+      counts, status: counts.processing ? "in_progress" : "ended", endedAt: counts.processing ? null : sql`now()` }).returning();
+    // Chunk the insert so the operator's request limit is independent of Postgres's parameter limit.
+    for (let i = 0; i < items.length; i += 500) {
+      await t.insert(requests).values(items.slice(i, i + 500).map(r => ({ ...r, batchId: b.id,
+        state: r.result ? "errored" : "pending", endedAt: r.result ? sql`now()` : null })));
+    }
+    return b;
+  });
+}
+
+export function batchView(b: Batch, base: string) {
+  return { id: b.id, type: "message_batch", processing_status: b.status, request_counts: b.counts,
+    created_at: b.createdAt, ended_at: b.endedAt, expires_at: b.expiresAt, cancel_initiated_at: b.cancelInitiatedAt,
+    results_url: b.status === "ended" ? `${base}/v1/messages/batches/${b.id}/results` : null };
+}
+
+export async function getBatch(tenant: string, id: string, t?: Db) {
+  const q = (t ?? ormRequired()).select().from(batches).where(and(eq(batches.tenant, tenant), eq(batches.id, id)));
+  const [b] = await (t ? q.for("update") : q);
+  if (!b) throw new BatchError(404, "message batch not found");
+  return b;
+}
+
+export async function listBatches(tenant: string, query: URLSearchParams, base: string) {
+  const n = query.get("limit") ?? "20";
+  const before = query.get("before_id"), after = query.get("after_id");
+  if (!/^\d+$/.test(n) || +n < 1 || +n > 1000 || (before !== null && after !== null)) throw new BatchError(400, "use limit 1..1000 and at most one cursor");
+  const cursor = before ?? after;
+  let bound;
+  if (cursor !== null) {
+    await getBatch(tenant, cursor);
+    const op = before !== null ? sql`>` : sql`<`;
+    bound = sql`(created_at, id) ${op} (SELECT created_at, id FROM message_batches WHERE tenant = ${tenant} AND id = ${cursor})`;
+  }
+  const order = before !== null ? asc : desc;
+  const rows = await ormRequired().select().from(batches).where(and(eq(batches.tenant, tenant), bound))
+    .orderBy(order(batches.createdAt), order(batches.id)).limit(+n + 1);
+  const data = rows.slice(0, +n).map(b => batchView(b, base));
+  if (before !== null) data.reverse();
+  return { data, has_more: rows.length > +n, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null };
+}
+
+// The parent lock orders claims, cancellation and completion. Counts change with the child rows.
+async function moveCounts(t: Db, b: Batch, type: keyof Omit<BatchCounts, "processing">, n: number) {
+  const counts = { ...b.counts, processing: b.counts.processing - n, [type]: b.counts[type] + n };
+  const [updated] = await t.update(batches).set({ counts, status: counts.processing ? b.status : "ended",
+    endedAt: counts.processing ? null : sql`now()`, cancelInitiatedAt: b.cancelInitiatedAt }).where(eq(batches.id, b.id)).returning();
+  return updated;
+}
+async function stopPending(t: Db, client: PoolClient, b: Batch, type: "canceled" | "expired") {
+  const suspended = await t.select({ attempt: requests.attempt, loginUsage: requests.loginUsage }).from(requests)
+    .where(and(eq(requests.batchId, b.id), eq(requests.state, "pending"), sql`attempt IS NOT NULL`));
+  for (const row of suspended) {
+    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE batch_attempt = ${row.attempt}`);
+    await recordLoginUsage(client, row.loginUsage, false);
+  }
+  const r = await t.update(requests).set({ state: type, continuation: null, loginUsage: null, attempt: null, result: { type }, endedAt: sql`now()` })
+    .where(and(eq(requests.batchId, b.id), eq(requests.state, "pending")));
+  return moveCounts(t, b, type, r.rowCount ?? 0);
+}
+export function cancelBatch(tenant: string, id: string) {
+  return txHolding(async (t, client) => {
+    const b = await getBatch(tenant, id, t);
+    if (b.status === "ended") throw new BatchError(400, "this batch has already ended");
+    const [clock] = (await t.execute(sql`SELECT clock_timestamp() AS at, expires_at <= clock_timestamp() AS expired
+      FROM message_batches WHERE id = ${id}`)).rows as { at: Date | string; expired: boolean }[];
+    b.cancelInitiatedAt ??= new Date(clock.at);
+    b.status = "canceling";
+    return stopPending(t, client, b, clock.expired ? "expired" : "canceled");
+  });
+}
+export function deleteBatch(tenant: string, id: string) {
+  return ormRequired().transaction(async t => {
+    const b = await getBatch(tenant, id, t);
+    if (b.status !== "ended") throw new BatchError(400, "only an ended batch can be deleted");
+    await t.delete(batches).where(eq(batches.id, id));
+    return { id, type: "message_batch_deleted" };
+  });
+}
+
+export async function batchResults(tenant: string, id: string) {
+  const b = await getBatch(tenant, id);
+  if (b.status !== "ended") throw new BatchError(400, "batch results are available once processing ends");
+  if (b.purged || b.createdAt.getTime() + 29 * 86400_000 <= Date.now()) throw new BatchError(404, "batch results have expired");
+  return (async function* () {
+    let cursor = "";
+    let remaining = b.counts.succeeded + b.counts.errored + b.counts.expired + b.counts.canceled;
+    while (remaining > 0) {
+      const rows = await ormRequired().select({ custom_id: requests.customId, result: requests.result }).from(requests)
+        .where(and(eq(requests.batchId, id), gt(requests.customId, cursor))).orderBy(requests.customId).limit(32);
+      if (!rows.length) throw new Error("the batch results were deleted during download");
+      for (const r of rows) yield JSON.stringify({ ...r, result: fromStorage(r.result) }) + "\n";
+      cursor = rows.at(-1)!.custom_id;
+      remaining -= rows.length;
+    }
+  })();
+}
+
+async function claim(): Promise<BatchWork | undefined> {
+  return ormRequired().transaction(async t => {
+    // Only the capacity check and claim share this lock across workers.
+    await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('message-batch-capacity', 0))`);
+    const selected = await t.execute(sql`WITH running AS MATERIALIZED (
+      SELECT b.tenant FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id WHERE r.state = 'running'
+    )
+    SELECT b.id, b.tenant, b.key_id, b.customer, b.api_version, b.headers, p.custom_id
+    FROM message_batches b CROSS JOIN LATERAL (
+      SELECT r.custom_id FROM message_batch_requests r WHERE r.batch_id = b.id AND r.state = 'pending'
+        AND (r.retry_at IS NULL OR r.retry_at <= now()) ORDER BY r.custom_id LIMIT 1
+    ) p WHERE b.status = 'in_progress' AND b.expires_at > now()
+      AND (SELECT count(*) FROM running) < ${limit("concurrency")}
+      AND (SELECT count(*) FROM running WHERE tenant = b.tenant) < ${limit("concurrency_per_team")}
+    ORDER BY b.created_at, b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED`);
+    const b = selected.rows[0] as Omit<BatchWork, "params" | "attempts" | "attempt" | "batch_id" | "continuation"> & { id: string } | undefined;
+    if (!b) return;
+    const newAttempt = crypto.randomUUID();
+    const [r] = await t.update(requests).set({ state: "running", attempt: sql`coalesce(attempt, ${newAttempt})`, attempts: sql`attempts + 1`, startedAt: sql`now()`, heartbeat: sql`now()` })
+      .where(and(eq(requests.batchId, b.id), eq(requests.customId, b.custom_id), eq(requests.state, "pending")))
+      .returning({ params: requests.params, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation });
+    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string) };
+  });
+}
+
+type Claim = Pick<BatchWork, "tenant" | "batch_id" | "custom_id" | "attempt" | "attempts">;
+
+async function finish(w: Claim, result: Result, retryAt?: Date, continuation?: ToolContinuation | null, staleMs?: number) {
+  await txHolding(async (t, client) => {
+    const b = await getBatch(w.tenant, w.batch_id, t);
+    let retry = retryAt;
+    if (retry) {
+      const [row] = (await t.execute(sql`SELECT expires_at <= clock_timestamp() AS expired FROM message_batches WHERE id = ${b.id}`)).rows;
+      if (b.status === "canceling" || row.expired) {
+        result = { type: b.status === "canceling" ? "canceled" : "expired" };
+        retry = undefined;
+      }
+    }
+    const resume = retry ? continuation : null;
+    const live = and(eq(requests.batchId, b.id), eq(requests.customId, w.custom_id), eq(requests.state, "running"), eq(requests.attempt, w.attempt), eq(requests.attempts, w.attempts),
+      staleMs === undefined ? undefined : sql`heartbeat < now() - ${staleMs} * interval '1 millisecond'`);
+    const [r] = await t.select({ loginUsage: requests.loginUsage }).from(requests).where(live).for("update");
+    if (!r) return;
+    await t.update(requests).set({ state: retry ? "pending" : result.type, result: retry ? null : forStorage(result),
+      attempt: resume ? w.attempt : null, continuation: resume ? forStorage(resume) : null, loginUsage: resume ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`now()` })
+      .where(live);
+    if (resume) return;
+    await recordLoginUsage(client, r.loginUsage, result.type === "succeeded");
+    await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} WHERE batch_attempt = ${w.attempt}`);
+    if (!retry) await moveCounts(t, b, result.type, 1);
+  });
+}
+
+async function run(w: BatchWork, call: (w: BatchWork) => Promise<Reply>) {
+  let reply: Reply;
+  try { reply = await batchMeterAttempt.run(w.attempt, () => call(w)); }
+  catch (e) {
+    opsError("gateway.batch_call_failed", e, { tenant: w.tenant });
+    reply = { status: 500, body: error("the batch call could not be completed", "api_error") };
+  }
+  const succeeded = reply.status === 200 && reply.body.type === "message";
+  const result: Result = succeeded ? { type: "succeeded", message: reply.body } : { type: "errored", error: reply.body };
+  let retryAt: Date | undefined;
+  if ((reply.status === 429 || reply.status === 529 || (reply.status === 503 && (reply.body.error as Json)?.code === "supply_busy")) && w.attempts <= limit("retries")) {
+    const hint = reply.retryAfter;
+    const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
+    retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.attempts, 12), ms || 0)));
+  }
+  // A lost commit acknowledgement retries only the result write. The claim fences the retry.
+  for (let ms = 250; ; ms = Math.min(10_000, ms * 2)) {
+    try { return await finish(w, result, retryAt, w.continuation); }
+    catch (e) {
+      if (e instanceof BatchError && e.status === 404) return;
+      if (!databaseDown(e)) throw e;
+      await delay(ms);
+    }
+  }
+}
+
+async function settleBatchCalls() {
+  const silentBefore = new Date(Date.now() - 15 * 60_000);
+  const ready = await ormRequired().execute(sql`SELECT id, provider, batch_billable AND batch_outcome IS NULL AS abandoned
+    FROM model_usage WHERE batch_attempt IS NOT NULL AND batch_billable IS NOT NULL
+    AND (NOT batch_billable OR batch_outcome IS NOT NULL OR (
+      coalesce(last_seen_at, created_at) < ${silentBefore} AND NOT (provider = 'foldrun' AND model = 'tool:code_run')
+      AND NOT EXISTS (SELECT 1 FROM tool_calls WHERE hold_id = model_usage.id AND NOT hold_settled)))
+    ORDER BY created_at LIMIT 100`);
+  for (const row of ready.rows) {
+    const outcome = row.abandoned && row.provider === "foldrun" ? { estimated: true as const, costUsd: 0 } : { estimated: true as const };
+    await closeCall(String(row.id), outcome, new Date(), row.abandoned ? { silentBefore, atEstimate: true } : {})
+      .catch(e => opsError("gateway.batch_charge_close_failed", e));
+  }
+}
+
+async function maintenance(staleMs: number) {
+  const db = ormRequired();
+  const abandoned = await db.execute(sql`SELECT r.batch_id, r.custom_id, r.attempt, r.attempts, b.tenant FROM message_batch_requests r
+    JOIN message_batches b ON b.id = r.batch_id WHERE r.state = 'running' AND heartbeat < now() - ${staleMs} * interval '1 millisecond' LIMIT 100`);
+  for (const w of abandoned.rows) {
+    // A worker lost after dispatch may already have used a tool. Never replay it.
+    await finish(w as Claim, { type: "errored", error: error("the worker stopped before recording the outcome", "api_error") }, undefined, undefined, staleMs);
+  }
+  await txHolding(async (t, client) => {
+    const due = await t.select().from(batches).where(sql`status = 'in_progress' AND expires_at <= now()
+      AND EXISTS (SELECT 1 FROM message_batch_requests WHERE batch_id = message_batches.id AND state = 'pending')`).limit(10).for("update", { skipLocked: true });
+    for (const b of due) await stopPending(t, client, b, "expired");
+    const old = await t.select().from(batches).where(sql`NOT purged AND status = 'ended' AND created_at <= now() - interval '29 days'`).limit(10).for("update", { skipLocked: true });
+    for (const b of old) {
+      await t.delete(requests).where(eq(requests.batchId, b.id));
+      await t.update(batches).set({ purged: true }).where(eq(batches.id, b.id));
+    }
+  });
+  await settleBatchCalls();
+}
+
+const active = new Set<string>();
+// Called by the existing queue tick. It waits for claims, never for a provider.
+export async function tickMessageBatches(staleMs: number, call: (w: BatchWork) => Promise<Reply>) {
+  if (active.size) await ormRequired().execute(sql`UPDATE message_batch_requests SET heartbeat = now() WHERE state = 'running'
+    AND attempt IN (${sql.join([...active].map(id => sql`${id}`), sql`,`)}) AND heartbeat < now() - ${staleMs / 3} * interval '1 millisecond'`);
+  await maintenance(staleMs);
+  for (let i = 0; i < limit("concurrency"); i++) {
+    const w = await claim();
+    if (!w) break;
+    active.add(w.attempt);
+    void run(w, call).catch(e => opsError("gateway.batch_finish_failed", e, { tenant: w.tenant })).finally(() => active.delete(w.attempt));
+  }
+}

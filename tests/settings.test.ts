@@ -35,6 +35,21 @@ test("every open key is dotted, has a legacy variable, and keys and variables ar
   }
 });
 
+test("batch settings are console-only and a discount factor must be positive and at most one", async () => {
+  const def = s.settingDef("pricing.batch_price_factor")!;
+  process.env[def.env] = "0.3";
+  try {
+    assert.equal(s.setting(def.key), null);
+    assert.equal(s.settingText(def.env), undefined);
+    assert.equal(s.validateSettingChanges({ [def.key]: 0 }).ok, false);
+    assert.equal(s.validateSettingChanges({ [def.key]: 1.1 }).ok, false);
+    assert.equal(s.validateSettingChanges({ [def.key]: 0.25 }).ok, true);
+    s.writeSettingsFile([row(def.key, 0.25, 1)]);
+    await s.loadSettings();
+    assert.equal(s.setting(def.key), 0.25);
+  } finally { delete process.env[def.env]; }
+});
+
 test("a key registered twice under another variable is refused", () => {
   assert.throws(() => s.registerSettings([{ ...s.settingDef("plan.workspaces")!, env: "FOLDRUN_SOMETHING_ELSE" }]), /collides/);
 });
@@ -303,7 +318,8 @@ test("foldrun-infra's list of setting variables is the registry's (when infra is
   if (hosted) await import("../src/settings-hosted.ts" as string);
   const listed = new Set(fs.readFileSync(list, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
   const registered = new Set(s.settingDefs().map((d) => d.env));
-  assert.deepEqual([...registered].filter((e) => !listed.has(e)), [], "a setting whose variable infra does not know");
+  const envBacked = s.settingDefs().filter(d => !d.consoleOnly).map(d => d.env);
+  assert.deepEqual(envBacked.filter(e => !listed.has(e)), [], "a setting whose variable infra does not know");
   if (hosted) {
     const extra = [...listed].filter((e) => !registered.has(e) && e !== "FOLDRUN_PLATFORM_KEY_ACCOUNTS" && e !== "FOLDRUN_SETTINGS_SEED");
     assert.deepEqual(extra, [], "a listed variable no setting reads");

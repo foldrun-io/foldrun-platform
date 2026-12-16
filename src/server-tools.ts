@@ -1399,6 +1399,19 @@ function givenTools(body: Json, configs: ServerToolConfig[], lowered: Json): { d
   };
 }
 
+/** A batch can wait for a busy model after a tool has changed the outside world. */
+export interface ToolContinuation {
+  round: number;
+  turns: Message[];
+  content: Block[];
+  usage: Usage;
+  used: Ran;
+  ran: Ran;
+  urls: string[];
+  vias: string[];
+  found: string[];
+}
+
 export interface LoopResult {
   status: number;
   /** The final message (200), or the provider's own error body. */
@@ -1414,7 +1427,7 @@ export interface LoopResult {
  * stops calling them, calls a client tool, or MAX_ROUNDS is reached. The
  * request must already be validated (serverToolsOf) and non-streaming.
  */
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean } = {}): Promise<LoopResult> {
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; batch?: { continuation: ToolContinuation | null } } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
@@ -1425,16 +1438,26 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   let byName = all;
   const st = startState(body, opts.signal);
   st.deferred = given.deferred;
+  const saved = opts.batch?.continuation;
+  if (saved) {
+    st.used = saved.used;
+    st.ran = saved.ran;
+    st.allowedUrls = new Set(saved.urls);
+    st.vias = new Set(saved.vias);
+    st.found = new Set(saved.found);
+  }
   const runOne = toolRunner(runners, st);
-  const usage = zeroUsage();
-  const content: Block[] = [];
+  const usage = saved?.usage ?? zeroUsage();
+  const content: Block[] = saved?.content ?? [];
   const convo = [...(lowered.messages as Message[])];
+  const originalLength = convo.length;
+  if (saved) convo.push(...saved.turns);
   let last: Json | null = null;
   let headers: Record<string, string> = {};
   const maxRounds = opts.maxRounds ?? MAX_ROUNDS;
   const done = (status: number, b: Buffer): LoopResult => ({ status, body: b, headers, ran: st.ran, vias: [...st.vias] });
 
-  for (let round = 0; round < maxRounds; round++) {
+  for (let round = saved?.round ?? 0; round < maxRounds; round++) {
     if (opts.isGone?.()) break;
     const tools = given.now(st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
@@ -1442,7 +1465,13 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     headers = reply.headers;
     // A refusal is the caller's answer as the provider gave it. Tool calls
     // already run are in `ran` (metered all the same).
-    if (reply.status !== 200) return done(reply.status, reply.body);
+    if (reply.status !== 200) {
+      if (opts.batch && round > 0) opts.batch.continuation = {
+        round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: st.ran,
+        urls: [...st.allowedUrls], vias: [...st.vias], found: [...st.found],
+      };
+      return done(reply.status, reply.body);
+    }
     let msg: Json;
     try {
       msg = JSON.parse(reply.body.toString("utf8")) as Json;
