@@ -2063,7 +2063,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
 async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, customer: string | null, method: string, id?: string, action?: string) {
   try {
     const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
-    const direct = process.env.FOLDRUN_GATEWAY_URL?.trim().replace(/\/+$/, "") || (req.headers.host ? `${scheme}://${req.headers.host}` : "");
+    // A prefix-stripping proxy can publish its mount when the discovery URL is unset.
+    const forwarded = req.headers["x-forwarded-prefix"];
+    const prefix = typeof forwarded === "string" && /^(?:\/[A-Za-z0-9_-]+)+\/?$/.test(forwarded) ? forwarded.replace(/\/+$/, "") : "";
+    const direct = process.env.FOLDRUN_GATEWAY_URL?.trim().replace(/\/+$/, "") || (req.headers.host ? `${scheme}://${req.headers.host}${prefix}` : "");
     const base = direct && brandOf(res) === "foldrun" && fromIranHeaders(req.headers) ? iranFrontUrl() ?? direct : direct;
     let reply: unknown;
     if (!id && method === "POST") {
@@ -2556,7 +2559,7 @@ function namesCodeExecution(json: Record<string, unknown>): boolean {
  *  2026). Mark it before choosing a login so it cannot use the plan's share.
  */
 export async function callSecondModel(
-  c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean },
+  c: { req: http.IncomingMessage; who: GatewayWho; customer: string | null; isGone: () => boolean; track?: (cap: CaptureResponse) => void; testRun?: boolean; batch?: ModelCallOptions["batch"] },
   payer: CallWho,
   firstProvider: SupplyProviderName | null,
   q: { model?: string; maxTokens: number; system: string; prompt: string; sameProvider?: true; cacheTtl?: "5m" | "1h"; promptParts?: string[] },
@@ -2607,7 +2610,7 @@ export async function callSecondModel(
   const content = q.cacheTtl ? parts.map((text, i) => ({ type: "text", text, ...(i === Math.max(0, parts.length - 2) ? { cache_control: mark } : {}) })) : q.prompt;
   const body = Buffer.from(JSON.stringify({ model, max_tokens: q.maxTokens, system: q.system, messages: [{ role: "user", content }] }));
   try {
-    const served = serveModelCallOnce(asReq, cap as unknown as http.ServerResponse, asWho, { method: "POST", pathname: "/v1/messages", search: "", customer: c.customer, isGone: c.isGone, meterAs: payer, body, secondModel: true, testRun: c.testRun === true }).catch((err) => {
+    const served = serveModelCallOnce(asReq, cap as unknown as http.ServerResponse, asWho, { method: "POST", pathname: "/v1/messages", search: "", customer: c.customer, isGone: c.isGone, meterAs: payer, body, secondModel: true, batch: c.batch, testRun: c.testRun === true }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: c.who.tenant, key: c.who.keyId });
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
       cap.end();
@@ -2778,7 +2781,9 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // The caller's account: its own search engine is the first rung. Each
   // call is held at the operator's price before it runs and charged only
   // if it worked (holdToolCall); one it cannot hold answers `unavailable`.
-  let payer: { who: CallWho; provider: SupplyProviderName } | null = null;
+  const resumedProvider = opts.batch?.continuation?.pendingTools?.provider;
+  let payer: { who: CallWho; provider: SupplyProviderName } | null = resumedProvider
+    ? { who: await keyPayerOf(who, opts.customer ?? undefined), provider: resumedProvider } : null;
   // web_browse is a no-run job with its own grant, so a step's own model
   // calls (through its lease, network-held) never get it (Codex): only the
   // step's own tools reach the web for it, under its network: list. Nor
@@ -2803,7 +2808,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   runners.consult = async (q, ctx) => {
     const p = payer;
     if (!p) return { error: "unavailable" as const };
-    return callSecondModel({ req, who, customer: opts.customer, isGone, testRun: opts.fromLease?.test === true, track: (cap) => {
+    return callSecondModel({ req, who, customer: opts.customer, isGone, batch: opts.batch, testRun: opts.fromLease?.test === true, track: (cap) => {
       rounds.add(cap);
       cap.on("close", () => rounds.delete(cap));
     } }, p.who, p.provider, q, ctx.signal);
@@ -2874,7 +2879,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     }
     const chunks: Buffer[] = [];
     for await (const c of r.chunks) chunks.push(c);
-    return { status: r.status, headers: r.headers, body: Buffer.concat(chunks) };
+    return { status: r.status, headers: r.headers, body: Buffer.concat(chunks), provider: payer?.provider };
   };
   // FOL-719: past JSON_COMMIT_MS the reply is 200 and kept alive, so a
   // browse waiting for a cold machine outlasts Cloudflare's quiet cut.

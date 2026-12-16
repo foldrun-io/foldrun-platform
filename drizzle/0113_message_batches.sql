@@ -35,7 +35,7 @@ ALTER TABLE "model_usage" ADD COLUMN "batch_attempt" text;--> statement-breakpoi
 ALTER TABLE "model_usage" ADD COLUMN "batch_billable" boolean;--> statement-breakpoint
 ALTER TABLE "model_usage" ADD COLUMN "batch_outcome" jsonb;--> statement-breakpoint
 ALTER TABLE "message_batch_requests" ADD CONSTRAINT "message_batch_requests_batch_id_message_batches_id_fk" FOREIGN KEY ("batch_id") REFERENCES "public"."message_batches"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-CREATE INDEX "message_batch_pending_idx" ON "message_batch_requests" USING btree ("batch_id","retry_at","custom_id") WHERE "message_batch_requests"."state" = 'pending';--> statement-breakpoint
+CREATE INDEX "message_batch_pending_idx" ON "message_batch_requests" USING btree ("batch_id","custom_id","retry_at") WHERE "message_batch_requests"."state" = 'pending';--> statement-breakpoint
 CREATE INDEX "message_batch_running_idx" ON "message_batch_requests" USING btree ("attempt","heartbeat") WHERE "message_batch_requests"."state" = 'running';--> statement-breakpoint
 CREATE INDEX "message_batches_list_idx" ON "message_batches" USING btree ("tenant","created_at","id");--> statement-breakpoint
 CREATE INDEX "message_batches_active_idx" ON "message_batches" USING btree ("tenant","expires_at") WHERE "message_batches"."status" <> 'ended';--> statement-breakpoint

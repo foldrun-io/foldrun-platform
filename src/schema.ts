@@ -2812,7 +2812,7 @@ export const messageBatchRequests = pgTable("message_batch_requests", {
   loginUsage: jsonb("login_usage").$type<import("./message-batches.ts").BatchLoginUse[]>(),
 }, (t) => [
   primaryKey({ columns: [t.batchId, t.customId] }),
-  index("message_batch_pending_idx").on(t.batchId, t.retryAt, t.customId).where(sql`${t.state} = 'pending'`),
+  index("message_batch_pending_idx").on(t.batchId, t.customId, t.retryAt).where(sql`${t.state} = 'pending'`),
   index("message_batch_running_idx").on(t.attempt, t.heartbeat).where(sql`${t.state} = 'running'`),
 ]);
 

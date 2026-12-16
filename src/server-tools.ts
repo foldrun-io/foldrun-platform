@@ -27,6 +27,7 @@
 
 import crypto from "node:crypto";
 import os from "node:os";
+import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { StringDecoder } from "node:string_decoder";
 import { ToolCallExtras } from "../../foldrun-core/src/translator.ts";
 import { hkdfExpand, supplySealKey } from "./egress-keys.ts";
@@ -287,7 +288,7 @@ export interface ExecContainer { id: string; expires_at: string }
 
 /** One model call: the request body (a lowered, non-streaming Messages
  *  request) in, the provider's answer out. */
-export type ModelCall = (body: Json, extras?: ToolCallExtras) => Promise<{ status: number; headers: Record<string, string>; body: Buffer }>;
+export type ModelCall = (body: Json, extras?: ToolCallExtras) => Promise<{ provider?: SupplyProviderName; status: number; headers: Record<string, string>; body: Buffer }>;
 
 export class ServerToolRefusal extends Error {}
 
@@ -1828,6 +1829,8 @@ function givenTools(body: Json, configs: ServerToolConfig[], lowered: Json): { d
 /** A batch can wait for a busy model after a tool has changed the outside world. */
 export interface ToolContinuation {
   round: number;
+  /** A paid model reply whose next consultation is waiting for login accounting. */
+  pendingTools?: { message: Json; assistant: Block[]; results: Block[]; provider?: SupplyProviderName; foundAtStart: string[] };
   extras?: [string, Json][];
   container?: string | null;
   containerUsed?: boolean;
@@ -1879,7 +1882,7 @@ async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> 
   }
 }
 
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null } } = {}): Promise<LoopResult> {
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
@@ -1921,31 +1924,36 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
 
   for (let round = saved?.round ?? 0; round < maxRounds; round++) {
     if (opts.isGone?.()) break;
-    const tools = given.now(st);
+    const pending = round === saved?.round ? saved.pendingTools : undefined;
+    const foundAtStart = pending?.foundAtStart ?? (opts.batch ? [...st.found] : []);
+    const tools = given.now(pending ? { ...st, found: new Set(foundAtStart) } : st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
-    const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
-    headers = reply.headers;
-    // A refusal is the caller's answer as the provider gave it. Tool calls
-    // already run are in `ran` (metered all the same).
-    if (reply.status !== 200) {
-      if (opts.batch && round > 0) opts.batch.continuation = {
-        round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: totalRan(),
-        urls: [...st.allowedUrls], found: [...st.found],
-        container: st.container, containerUsed: st.containerUsed, iterations: st.iterations,
-        ...(extras?.size ? { extras: extras.entries() } : {}),
-      };
-      return done(reply.status, reply.body);
-    }
-    let msg: Json;
-    try {
-      msg = JSON.parse(reply.body.toString("utf8")) as Json;
-    } catch {
-      return done(502, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply could not be read" } })));
+    const checkpoint = (): ToolContinuation => ({
+      round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: totalRan(),
+      urls: [...st.allowedUrls], found: [...st.found],
+      container: st.container, containerUsed: st.containerUsed, iterations: st.iterations,
+      ...(extras?.size ? { extras: extras.entries() } : {}),
+    });
+    let msg = pending?.message;
+    let provider = pending?.provider;
+    if (!msg) {
+      const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
+      headers = reply.headers;
+      if (reply.status !== 200) {
+        if (opts.batch && round > 0) opts.batch.continuation = checkpoint();
+        return done(reply.status, reply.body);
+      }
+      try {
+        msg = JSON.parse(reply.body.toString("utf8")) as Json;
+      } catch {
+        return done(502, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "the provider's reply could not be read" } })));
+      }
+      provider = reply.provider;
+      const u = (msg.usage ?? {}) as Partial<Usage>;
+      for (const k of USAGE_KEYS) usage[k] += u[k] ?? 0;
+      st.iterations.push(roundIteration(u, msg.model ?? body.model, (msg.usage as Json | undefined)?.cache_creation));
     }
     last = msg;
-    const u = (msg.usage ?? {}) as Partial<Usage>;
-    for (const k of USAGE_KEYS) usage[k] += u[k] ?? 0;
-    st.iterations.push(roundIteration(u, msg.model ?? body.model, (msg.usage as Json | undefined)?.cache_creation));
     const blocks = (Array.isArray(msg.content) ? msg.content : []) as Block[];
     const ours = blocks.filter((b) => b.type === "tool_use" && byName.has(String(b.name)));
     const theirs = blocks.some((b) => b.type === "tool_use" && !byName.has(String(b.name)));
@@ -1956,15 +1964,20 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     // What an advisor called this round is shown: the conversation so far and this round's reply, all of it.
     st.view = () => ({ system: lowered.system, tools, messages: [...convo, { role: "assistant", content: blocks }] });
     // The model's order kept; each of our calls followed by its result.
-    const roundAssistant: Block[] = [];
-    const roundResults: Block[] = [];
-    for (const b of blocks) {
+    const roundAssistant = pending?.assistant ?? [];
+    const roundResults = pending?.results ?? [];
+    for (let i = roundAssistant.length; i < blocks.length; i++) {
+      const b = blocks[i]!;
       if (!(b.type === "tool_use" && byName.has(String(b.name)))) {
         content.push(b);
         roundAssistant.push(b);
         continue;
       }
       const c = byName.get(String(b.name))!;
+      if (opts.batch?.loginRecordPending && (c.kind === "advisor" || c.kind === "debate" || c.kind === "review")) {
+        opts.batch.continuation = { ...checkpoint(), pendingTools: { message: msg, assistant: roundAssistant, results: roundResults, provider, foundAtStart } };
+        return done(503, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "waiting for login usage" } })));
+      }
       const { prov, pub } = callIds(b);
       const input = (b.input ?? {}) as Json;
       const called = String(b.name);

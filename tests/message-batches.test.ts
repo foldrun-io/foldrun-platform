@@ -122,8 +122,10 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     }
     const first = p.tools && p.messages.length === 1;
     if (first) assert.equal(p.tools[0].type, undefined);
+    const calls = [{ type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "news" } }];
+    if (first && p.tools.some(tool => tool.name === "advisor")) calls.push({ type: "tool_use", id: "toolu_2", name: "advisor", input: {} });
     res.end(JSON.stringify({ id: "msg_fake", type: "message", role: "assistant", model: p.model,
-      content: first ? [{ type: "tool_use", id: "toolu_1", name: "web_search", input: { query: "news" } }] : [{ type: "text", text: prompt === "echo\0" ? prompt : "done" }],
+      content: first ? calls : [{ type: "text", text: prompt === "echo\0" ? prompt : "done" }],
       stop_reason: first ? "tool_use" : "end_turn", usage: { input_tokens: 100, output_tokens: 10 } }));
   });
   await new Promise<void>(ok => provider.listen(0, "127.0.0.1", ok));
@@ -175,6 +177,22 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     return Object.fromEntries((await r.text()).trimEnd().split("\n").map(line => { const v = JSON.parse(line); return [v.custom_id, v.result]; }));
   };
   const spend = async () => Number((await orm.execute(sql`SELECT coalesce(sum(cost_usd),0) AS n FROM model_usage WHERE tenant = ${tenant} AND status <> 'open'`)).rows[0].n);
+  await t.test("the pending index serves claim order without sorting", async () => {
+    const migration = fs.readFileSync(new URL("../drizzle/0113_message_batches.sql", import.meta.url), "utf8");
+    const index = migration.split("--> statement-breakpoint").find(stmt => stmt.includes('CREATE INDEX "message_batch_pending_idx"'));
+    assert.ok(index);
+    await orm.transaction(async tx => {
+      await tx.execute(sql`CREATE TEMP TABLE message_batch_requests (LIKE public.message_batch_requests) ON COMMIT DROP`);
+      await tx.execute(sql.raw(index));
+      await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+      const plan = await tx.execute(sql`EXPLAIN SELECT custom_id FROM message_batch_requests
+        WHERE batch_id = 'batch' AND state = 'pending' AND (retry_at IS NULL OR retry_at <= now()) ORDER BY custom_id LIMIT 1`);
+      const steps = plan.rows.map(row => row["QUERY PLAN"]).join("\n");
+      assert.match(steps, /Index Only Scan using message_batch_pending_idx/);
+      assert.doesNotMatch(steps, /Sort/);
+    });
+  });
+
   await t.test("create, list, tenant scope, result download and deletion", async () => {
     const b = await create([item("ok"), item("bad", { stream: true })]);
     assert.match(b.id, /^msgbatch_/);
@@ -221,6 +239,19 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     process.env.FOLDRUN_CLOUDAGENT_HOSTS = "127.0.0.1";
     t.after(() => { if (previousHosts === undefined) delete process.env.FOLDRUN_CLOUDAGENT_HOSTS; else process.env.FOLDRUN_CLOUDAGENT_HOSTS = previousHosts; });
     assert.equal((await (await fetch(root + "/" + b.id, { headers })).json()).results_url, base + suffix);
+  });
+
+  await t.test("result links retain the public mount after the proxy strips it", async t => {
+    t.after(() => { process.env.FOLDRUN_GATEWAY_URL = base; });
+    const b = await create([item("invalid", { stream: true })]);
+    const suffix = `/v1/messages/batches/${b.id}/results`;
+    const headers = { "x-api-key": keys[0], "x-forwarded-prefix": "/gateway/" };
+    process.env.FOLDRUN_GATEWAY_URL = base + "/gateway/";
+    assert.equal((await (await fetch(root + "/" + b.id, { headers })).json()).results_url, base + "/gateway" + suffix);
+    delete process.env.FOLDRUN_GATEWAY_URL;
+    const page = await (await fetch(root, { headers })).json();
+    assert.equal(page.data.find(row => row.id === b.id).results_url, base + "/gateway" + suffix);
+    assert.equal((await get(b.id)).results_url, base + suffix);
   });
 
   await t.test("a short queued login request gets the client refusal even when it resembles a Desktop probe", async () => {
@@ -839,6 +870,62 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.deepEqual(records[1], records[0]);
     assert.deepEqual(records[2], records[0]);
     assert.deepEqual(settled, [100, 200]);
+  });
+
+  await t.test("the executor and its batched advisor wait for each other's receipts", async t => {
+    const original = billing.loginPool;
+    const planClaudeOnly = billing.planClaudeOnly;
+    t.after(() => {
+      billing.loginPool = original;
+      billing.planClaudeOnly = planClaudeOnly;
+      door.setGatewayLoginAllowedForTests(null);
+      configureDoor(door);
+    });
+    billing.planClaudeOnly = () => true;
+    door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+    door.setGatewayLoginAllowedForTests(() => true);
+    const offline = new Set(["claude-x", "claude-opus-5-5"]);
+    let settled = 0;
+    billing.loginPool = () => ({
+      pick: async () => ({ login: "pool-a", token: "test-login" }),
+      shareOf: async () => null,
+      record: async () => assert.fail("each login round should have a receipt"),
+      batchUsage: {
+        record: async (_, call) => { if (offline.has(call.model!)) throw new Error("login counter unavailable"); return {}; },
+        finish: async (_, billable) => { assert.equal(billable, true); settled++; },
+      },
+    });
+    const before = seen.length, priorSearches = searches;
+    const prompt = "receipt before advisor";
+    const b = await create([item("consult", { ...params(prompt), tools: [
+      { type: "web_search_20250305", name: "web_search" },
+      { type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" },
+    ] })], 3);
+    const pending = (attempt: number) => until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
+      AND attempts = ${attempt} AND state = 'pending' AND busy_retries = 0`), r => !!r.rowCount);
+    const retry = async () => {
+      await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+      await tick();
+    };
+    await tick();
+    await pending(1);
+    assert.deepEqual(seen.slice(before), [prompt]);
+    assert.equal(searches - priorSearches, 1);
+    offline.delete("claude-x");
+    await retry();
+    await pending(2);
+    assert.equal(seen.length - before, 2);
+    offline.clear();
+    await retry();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    const msg = (await results(b.id)).consult.message;
+    assert.equal(msg.content.find(block => block.type === "advisor_tool_result").content.text, "done");
+    assert.equal(msg.usage.input_tokens, 200);
+    assert.equal(searches - priorSearches, 1);
+    assert.equal(seen.length - before, 3);
+    assert.equal(seen.at(-1), prompt);
+    await tick();
+    assert.equal(settled, 3);
   });
 
   await t.test("follow-up picks see earlier plan usage, including while the conversation is suspended", async () => {
