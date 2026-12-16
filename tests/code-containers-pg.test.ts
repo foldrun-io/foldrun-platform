@@ -402,34 +402,61 @@ if (!url) {
     assert.equal((await cj.getCodeJob(id))?.state, "done");
   });
 
-  test("on Postgres: a claim into a container waits for an admission counting the team (never two in the last place); other teams never wait", async () => {
-    const t = tenant();
-    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
-    const id = `cj_${t}_lk`;
-    await queue(t, id, c.id);
+  // Bounded: a regression that waits fails here instead of hanging the suite.
+  const within = <T,>(p: Promise<T>, ms: number, what: string) =>
+    Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error(`${what}: still waiting after ${ms} ms`)), ms))]);
+  /** A transaction holding the container row (as a claim in its room check does, or an admission counting), until released. */
+  const hold = async (id: string, mode: "update" | "share") => {
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
     let locked!: () => void;
     const isLocked = new Promise<void>((r) => (locked = r));
-    const admission = orm().transaction(async (tx) => {
-      await boxes.lockTeamContainers(tx, t);
+    const tx = orm().transaction(async (t) => {
+      await t.execute(mode === "update" ? sql`SELECT 1 FROM code_containers WHERE id = ${id} FOR UPDATE` : sql`SELECT 1 FROM code_containers WHERE id = ${id} FOR SHARE`);
       locked();
       await held;
     });
     await isLocked;
-    const f = deps();
-    let done = false;
-    const claiming = cj.claimForTests(f.d, t).then((j) => ((done = true), j));
-    await new Promise((r) => setTimeout(r, 300));
-    assert.equal(done, false, "the take waits for the admission");
-    // Another team's admission is not held up by it (no global lock taken by the claim).
-    const other = tenant();
-    created(await boxes.createCodeContainer({ tenant: other, keyId: null, customer: null, size: SMALL }));
-    release();
-    await admission;
-    const j = await claiming;
-    assert.equal(j?.state, "running");
-    await cj.runCodeJob(j!, f.d);
+    return { release: async () => (release(), await tx) };
+  };
+
+  test("on Postgres: a claim skips a container row someone holds (comes back a moment later), never waiting on it", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const id = `cj_${t}_lk`;
+    await queue(t, id, c.id);
+    const h = await hold(c.id, "share");
+    try {
+      const j = await within(cj.claimForTests(deps().d, t), 3_000, "the claim");
+      assert.equal(j?.state, "queued");
+    } finally {
+      await h.release();
+    }
+    await new Promise((r) => setTimeout(r, 1_100));
+    await run(deps(), t);
     assert.equal((await cj.getCodeJob(id))?.state, "done");
+  });
+
+  test("on Postgres: an admission counts a container a claim is taking as in use, never waiting on it", async () => {
+    const t = tenant();
+    const was = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+    // Idle past its five minutes: by itself it holds no place.
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    await orm().execute(sql`UPDATE code_containers SET created_at = now() - interval '301 seconds' WHERE id = ${c.id}`);
+    const h = await hold(c.id, "update");
+    try {
+      const r = await within(boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }), 3_000, "the admission");
+      assert.ok("refused" in r, "held by a claim: counted in use");
+    } finally {
+      await h.release();
+      process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+    }
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+    try {
+      assert.ok(!("refused" in (await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }))), "released: not in use");
+    } finally {
+      process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+    }
   });
 }

@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, lockTeamContainers, USABLE_SQL, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -428,9 +428,6 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     return job;
   }
   await ormRequired().transaction(async (t) => {
-    // A one-call job counts the team's containers: their rows locked first (before the global lock, so a claim's
-    // take, which may wait on the cluster, never holds every team up), then counted on a fresh read.
-    if (!inBox) await lockTeamContainers(t, o.tenant);
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
     await expireLateCodeJobs(t);
     // A key revoked (its account being deleted, or the key itself) takes no new claim: checked under the lock the
@@ -443,10 +440,11 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
       const had = await t.execute(sql`SELECT 1 FROM code_jobs WHERE tenant = ${o.tenant} AND invocation = ${job.invocation}`);
       if (had.rows.length) throw dup();
     }
+    // A one-call job counts the team's containers too (never waiting on a row: teamContainersInUse).
+    const inUse = inBox ? 0 : await teamContainersInUse(t, o.tenant);
     const c = await t.execute(sql`
       SELECT count(*)::int AS total,
-        (count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL)
-          + (SELECT count(*) FROM code_containers c WHERE c.tenant = ${o.tenant} AND ${USABLE_SQL}))::int AS account,
+        (count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL) + ${inUse}::int)::int AS account,
         count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM code_jobs
       WHERE state IN ('holding', 'queued', 'running', 'sent')`);
     const row = (c.rows as { account: number; key: number; total: number }[])[0] ?? { account: 0, key: 0, total: 0 };
@@ -787,10 +785,9 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
     let hasPod = false;
     if (job.containerId) {
       // Taking a container changes whether it counts toward the team's "code_run at once" (busy counts; free past its
-      // idle does not). No global lock here (the room check below may wait on the cluster): an admission locks the
-      // team's live container rows before it counts (lockTeamContainers), so it waits for this take to commit, or
-      // this take waits for it; and the take judges idleness on the clock after its row lock (clock_timestamp), so it
-      // never takes one an admission already counted out.
+      // idle does not). No global lock here (the room check below may wait on the cluster): an admission counts a row
+      // this holds as in use (teamContainersInUse), a take skips a row an admission holds, and the take judges
+      // idleness on the clock after its row lock (clock_timestamp), so it never takes one an admission counted out.
       const took = await takeContainerForJob({ id: job.id, tenant: job.tenant, containerId: job.containerId }, t);
       if ("gone" in took) return fail(`invalid_tool_input: ${took.gone}`);
       if ("wait" in took) {

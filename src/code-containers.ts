@@ -97,11 +97,14 @@ export const USABLE_SQL = sql`c.state = 'live' AND c.expires_at > now() AND (c.b
   coalesce(c.last_end_at, c.created_at) >= now() - make_interval(secs => ${CONTAINER_IDLE_S})
   AND (c.pod_at IS NULL OR c.pod_at > now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))))`;
 
-/** An admission's first step: the team's live container rows share-locked, in id order (a claim taking one holds it
- *  for update until it commits: the admission waits for it and then counts it busy; a claim after waits for the
- *  admission). Taken before the global admission lock, so a wait here never holds other teams up. */
-export async function lockTeamContainers(t: Q, tenant: string): Promise<void> {
-  await t.execute(sql`SELECT 1 FROM code_containers WHERE tenant = ${tenant} AND state = 'live' ORDER BY id FOR SHARE`);
+/** Under the admission's global lock: how many of a team's containers hold a "code_run at once" place. Never waits
+ *  on a row (so it never holds the global lock over a claim, a sweep or a deletion): the usable rows it can share-lock
+ *  are counted as they are, and a row someone else holds for update (a claim taking it, a sweep ending it) is counted
+ *  as in use — the safe side; a claim it locks out meanwhile skips the row and comes back after this commits. */
+export async function teamContainersInUse(t: Q, tenant: string): Promise<number> {
+  const got = new Set(((await t.execute(sql`SELECT id FROM code_containers WHERE tenant = ${tenant} AND state = 'live' FOR SHARE SKIP LOCKED`)).rows as { id: string }[]).map((x) => x.id));
+  const all = (await t.execute(sql`SELECT c.id, (${USABLE_SQL}) AS usable FROM code_containers c WHERE c.tenant = ${tenant} AND c.state = 'live'`)).rows as { id: string; usable: boolean }[];
+  return all.filter((x) => x.usable || !got.has(x.id)).length;
 }
 
 /** In-process only, and synchronous (no await between a check and its insert): a team's usable containers. */
@@ -123,15 +126,15 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
     mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, tailJob: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
     return { id, expiresAt };
   }
-  // Counted and inserted under the code queue's lock, so two at once never both take the last place; the team's
-  // container rows locked before it, so a claim taking one is waited for (and counted) or waits for this.
+  // Counted and inserted under the code queue's lock, so two at once never both take the last place (a container a
+  // claim is taking meanwhile is counted in use: teamContainersInUse).
   return ormRequired().transaction(async (t) => {
-    await lockTeamContainers(t, o.tenant);
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
     // One-call jobs that can no longer start are failed first (as a code_run's admission does): they hold no place.
     await expireLateCodeJobs(t);
+    const boxes = await teamContainersInUse(t, o.tenant);
     const c = await t.execute(sql`
-      SELECT ((SELECT count(*) FROM code_containers c WHERE c.tenant = ${o.tenant} AND ${USABLE_SQL})
+      SELECT (${boxes}::int
         + (SELECT count(*) FROM code_jobs WHERE tenant = ${o.tenant} AND container_id IS NULL AND state IN ('holding', 'queued', 'running', 'sent')))::int AS n`);
     const n = Number((c.rows as { n: number }[])[0]?.n ?? 0);
     if (n >= cap) return refused(n);
@@ -194,7 +197,15 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
   const q = t ?? ormRequired();
   // Locked first, then judged on the clock now (clock_timestamp, not the transaction's start): an admission that
   // counted it out while this waited is never contradicted by an older clock.
-  await q.execute(sql`SELECT 1 FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
+  // Not waited for when another holds it (a claim of another call to it in its room check, an admission counting the
+  // team, a sweep): this call comes back a moment later, and no worker's drain stalls on it.
+  const mine = await q.execute(sql`SELECT 1 FROM code_containers WHERE id = ${job.containerId} FOR UPDATE SKIP LOCKED`);
+  if (!mine.rows.length) {
+    const there = await q.execute(sql`SELECT tenant FROM code_containers WHERE id = ${job.containerId}`);
+    const owner = (there.rows as { tenant: string }[])[0]?.tenant;
+    if (owner !== job.tenant) return { gone: "no such container" };
+    return { wait: true };
+  }
   const r = await q.execute(sql`
     SELECT *, expires_at <= clock_timestamp() AS expired, coalesce(pod_at <= clock_timestamp() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
       (coalesce(last_end_at, created_at) < clock_timestamp() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
