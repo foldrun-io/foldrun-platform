@@ -57,6 +57,7 @@ import { fetchPublic } from "./ssrf.ts";
 import { cache, rateLimit } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
+import { addTools } from "./add-tools.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
@@ -2366,9 +2367,21 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   // it); anything else keeps the FOL-508 refusal.
   const stateRef = providerStateRef(namesCodeExecution(json) ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
+  const optIn = opts.pathname === "/v1/messages" && json.stream === true && !opts.fromLease &&
+    req.headers["foldrun-add-tools"] === "deferred" && !noServerTools(req);
   let configs: ServerToolConfig[] | null;
   let container: ExecContainer | null = null;
   try {
+    if (optIn) {
+      // Use exactly the catalogue already advertised to this account, including its code-run flag.
+      const offered = String(res.getHeader("foldrun-server-tools") ?? "").split(",").filter(Boolean);
+      const route = routeOf("POST", opts.pathname, mapModel(Buffer.from(JSON.stringify({ model: json.model })), who.grant.models));
+      const ruled = withBrowserRules(body);
+      const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObjectOf(ruled)! : json, offered,
+        "provider" in route && route.provider === "anthropic");
+      lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
+      return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
+    }
     configs = serverToolsOf(json);
     const id = requestedContainer(json, configs);
     if (id) {
@@ -2536,7 +2549,8 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
   return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
 }
 
-async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null): Promise<void> {
+async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
+  added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
@@ -2561,6 +2575,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   });
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>, mediaReady?: (header?: string) => void) => {
+    if (added?.optIn) b = added.prepareRound(b);
     const cap = new CaptureResponse();
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
