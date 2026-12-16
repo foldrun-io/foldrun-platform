@@ -173,7 +173,7 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   const allowed = typeof i.op === "string" && Object.hasOwn(fields, i.op) ? fields[i.op] : undefined;
   if (!allowed) return bad("op is view, create or str_replace");
   for (const k of Object.keys(i)) if (!allowed.includes(k)) return bad(`${k} is not a field of ${i.op}`);
-  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || !wellFormed(i.path) || Buffer.byteLength(i.path, "utf8") > 4096) return bad("path is a non-empty string of well-formed text, at most 4096 bytes");
+  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || !wellFormed(i.path) || Buffer.byteLength(i.path, "utf8") > 4000) return bad("path is a non-empty string of well-formed text, at most 4000 bytes (the file system's 4096 holds /work/ too)");
   // The pod's lexical refusals, here before anything is held (code-service.mjs resolveOpPath); containment, which needs
   // the files, stays the pod's.
   if (i.path.split("/").includes("..")) return bad("path may not hold `..`: name the file directly");

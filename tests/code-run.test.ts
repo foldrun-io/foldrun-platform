@@ -527,7 +527,7 @@ test("checkFileOp: the gateway's check of a file op, before anything is held", (
     { op: "create", path: "a", file_text: "\uD83D" }, { op: "view", path: "\uDC00" },
     { op: "view", path: "sub/../file" }, { op: "create", path: "file/", file_text: "" }, { op: "view", path: "file/." },
     { op: "view", path: "n".repeat(256) },
-    { op: "constructor", path: "a" }, { op: "toString", path: "a" }, { op: "view", path: "p".repeat(4097) },
+    { op: "constructor", path: "a" }, { op: "toString", path: "a" }, { op: "view", path: "p/".repeat(2000) + "p" },
     { op: "str_replace", path: "a", old_str: "\u0001".repeat(cj.CODE_LIMITS.fileTextMax), new_str: "\u0002".repeat(cj.CODE_LIMITS.fileTextMax) },
   ]) assert.ok("error" in cj.checkFileOp(bad), JSON.stringify(bad)?.slice(0, 80));
 });

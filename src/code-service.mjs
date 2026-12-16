@@ -474,7 +474,10 @@ function scratch(work) {
   for (const d of [path.join(work, "home"), path.join(work, "tmp")]) {
     try {
       fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-    } catch {}
+    } catch (err) {
+      // Only something a command left in the way is passed over; a full disk or a permission failure still refuses.
+      if (err?.code !== "EEXIST" && err?.code !== "ENOTDIR") throw err;
+    }
   }
 }
 
