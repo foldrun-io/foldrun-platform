@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, containerHoldsJobMem, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, closeTailBeforeNext, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, teamContainersInUse, endContainer, isTailPending, containerHoldsJobMem, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -1173,7 +1173,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let madePod: string | null = null;
   /** A broken container pod's stop, as the cluster told it before the pod was deleted. */
   let podStoppedAt: number | null = null;
-  /** The command was seen to start (its pod alive at the send): no stop is asked then. */
+  /** The pod answered the call (a start, or a refusal: alive at the send): no stop is asked then. */
   let started = false;
   /** The last check before the send could not be read: refused as unavailable (not a deadline). */
   let checkUnread = false;
@@ -1317,11 +1317,16 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
           clearTimeout(kill);
           kill = setTimeout(() => abort.abort(), job.options.timeout_s * 1000 + 1_000);
           kill.unref?.();
+          // Seen to start: its pod was alive at the send, so the last call's idle closes now, to that send (kept even
+          // if this worker is lost before its outcome is written). Not closed here: its release closes it.
+          if (job.containerId) void closeTailBeforeNext(job.containerId, false, job.id).catch((err) => opsError("code_container.tail_failed", err, { tenant: job.tenant }));
         },
       });
     } catch {
       got = { lines: [], startAt: null, endAt: null };
     }
+    // Any answer from the pod (a start, or a refusal such as not_started) proves it alive at the send.
+    if (got.lines.length) started = true;
     const read = readCodeStream(got, job);
     if ("result" in read) {
       started = true;

@@ -920,7 +920,7 @@ test("a call that finds its container's pod dead: the last idle ends at the pod'
   let lastEnd = 0;
   const f = fakeDeps({
     call: async (o) => {
-      if ((o.body as { id?: string; job?: string } | null) && JSON.stringify(o.body).includes("cj_dead2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null };
+      if ((o.body as { id?: string; job?: string } | null) && JSON.stringify(o.body).includes("cj_dead2")) return { lines: [], startAt: null, endAt: null };
       o.onStart?.();
       return okLines();
     },
@@ -944,7 +944,7 @@ test("a pod the cluster no longer has, found by a call: no idle charged past the
   const c = await box();
   const f = fakeDeps({
     call: async (o) => {
-      if (JSON.stringify(o.body).includes("cj_gone2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null };
+      if (JSON.stringify(o.body).includes("cj_gone2")) return { lines: [], startAt: null, endAt: null };
       o.onStart?.();
       return okLines();
     },
@@ -1052,4 +1052,54 @@ test("in-process: a job expired on a read while its claim waits for room is neve
   assert.equal(await cj.claimForTests(f.deps, "acme"), null);
   assert.equal((await cj.getCodeJob("cj_rv"))?.state, "failed");
   assert.equal((await boxes.readContainer(c.id))?.busyJob, null);
+});
+
+test("a call seen to start closes the last call's idle at once, to its send (kept if its worker is lost before its outcome)", async () => {
+  const c = await box();
+  let idleAtStart: number | null | undefined;
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_os2")) {
+        o.onStart?.();
+        await settle();
+        idleAtStart = (await cj.getCodeJob("cj_os1"))?.result?.idle_seconds;
+        return { lines: [JSON.stringify({ t: "start" })], startAt: 1000, endAt: null };
+      }
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => 0,
+  });
+  await inBox("cj_os1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 50_000 });
+  await inBox("cj_os2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.ok(idleAtStart !== undefined && idleAtStart !== null && Math.abs(idleAtStart - 50) <= 1, String(idleAtStart));
+});
+
+test("a pod that answers not_started proved itself alive at the send: no stop lookup, the last idle to the send", async () => {
+  const c = await box();
+  let asked = 0;
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_ns2")) return { lines: [JSON.stringify({ t: "not_started", error: "spawn failed" })], startAt: null, endAt: null };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => (asked++, 0),
+  });
+  await inBox("cj_ns1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 40_000 });
+  await inBox("cj_ns2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal(asked, 0);
+  const idle = (await cj.getCodeJob("cj_ns1"))?.result?.idle_seconds ?? -1;
+  assert.ok(Math.abs(idle - 40) <= 1, String(idle));
 });
