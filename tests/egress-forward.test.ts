@@ -34,6 +34,7 @@ test("the lease rides as the proxy password; a CONNECT names host:port", () => {
   assert.deepEqual(connectTarget("[::1]:8443"), { host: "::1", port: 8443 });
   assert.equal(connectTarget("example.com"), null);
   assert.equal(connectTarget("example.com:99999"), null);
+  assert.equal(connectTarget("example.com:80:443"), null, "a colon in a name is no name");
 });
 
 test("Basic auth is decoded, filled for the host, and encoded again", () => {

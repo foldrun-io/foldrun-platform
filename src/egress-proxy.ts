@@ -4858,7 +4858,12 @@ export function connectTarget(raw: string | undefined): { host: string; port: nu
   if (!m) return null;
   const port = Number(m[2]);
   if (!(port > 0 && port < 65536)) return null;
-  return { host: m[1].toLowerCase(), port };
+  const host = m[1].toLowerCase();
+  // A colon belongs to an IPv6 address only: `listed.example:80:443` is no
+  // host (normalHost would read it as `listed.example` and a held run's list
+  // would take it, while the connect looks up the whole string).
+  if (host.includes(":") && !net.isIPv6(host)) return null;
+  return { host, port };
 }
 
 /** Sites already named in a lease's trace as "would be refused", so a
