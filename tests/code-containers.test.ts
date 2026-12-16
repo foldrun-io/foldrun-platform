@@ -863,10 +863,11 @@ test("a worker lost before it sent its call: the last call's idle (still named) 
   const { c } = await tailThenNext("cj_t7", "cj_n7");
   const end = Date.now() - 300_000;
   boxes.patchContainerForTests(c.id, { busyJob: "cj_n7", lastEndAt: end, podName: "pod-u", podAt: Date.now() - 600_000 });
-  cj.patchJobForTests("cj_n7", { state: "failed", finishedAt: Date.now() - 200_000, sentAt: null });
-  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-u", { phase: "Failed", stoppedAt: end + 100_000 }]]));
+  // The pod stopped 20 s after the last call ended; the unsent call was failed much later (100 s ago).
+  cj.patchJobForTests("cj_n7", { state: "failed", finishedAt: Date.now() - 100_000, sentAt: null });
+  await boxes.sweepCodeContainers(async () => {}, () => false, Date.now(), async () => new Map([["pod-u", { phase: "Failed", stoppedAt: end + 20_000 }]]));
   assert.equal((await boxes.readContainer(c.id))?.state, "ended");
-  assert.equal((await cj.getCodeJob("cj_t7"))?.result?.idle_seconds, 100);
+  assert.equal((await cj.getCodeJob("cj_t7"))?.result?.idle_seconds, 20);
 });
 
 test("a call still live in this process is never taken for lost, whatever the list of live jobs said before", async () => {
@@ -876,4 +877,31 @@ test("a call still live in this process is never taken for lost, whatever the li
   // A stale list: cj_n8 not in it.
   await boxes.sweepCodeContainers(async () => {}, () => false);
   assert.equal((await boxes.readContainer(c.id))?.state, "live");
+});
+
+test("a pod the cluster says stopped is judged at once (no minute's grace: that is for a pod not listed yet)", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_gr", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const end = Date.now() - 30_000;
+  boxes.patchContainerForTests(c.id, { podName: "pod-gr", podAt: Date.now() - 10_000, lastEndAt: end });
+  await boxes.sweepCodeContainers(async () => {}, () => true, Date.now(), async () => new Map([["pod-gr", { phase: "Failed", stoppedAt: end + 5_000 }]]));
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.equal((await cj.getCodeJob("cj_gr"))?.result?.idle_seconds, 5);
+  // Not listed and named 10 s ago: not judged.
+  const d = await box();
+  boxes.patchContainerForTests(d.id, { podName: "pod-new", podAt: Date.now() - 10_000, lastEndAt: Date.now() });
+  await boxes.sweepCodeContainers(async () => {}, () => true, Date.now(), async () => new Map());
+  assert.equal((await boxes.readContainer(d.id))?.state, "live");
+});
+
+test("a call's idle starts at its recorded end, not when its release lands", async () => {
+  const { c } = await tailThenNext("cj_t9", "cj_n9");
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n9", lastEndAt: Date.now() - 60_000 });
+  const fin = Date.now() - 7_000;
+  cj.patchJobForTests("cj_n9", { state: "done", sentAt: Date.now() - 20_000, finishedAt: fin });
+  await boxes.containerCallEnded(c.id, "cj_n9");
+  assert.equal((await boxes.readContainer(c.id))?.lastEndAt, fin);
 });

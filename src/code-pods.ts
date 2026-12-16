@@ -257,11 +257,12 @@ export async function sweepCodePods(keep: (job: string, pod: string) => boolean,
   return n;
 }
 
-/** Every code pod as the cluster sees it now: its phase, and when its program stopped (an OOM kill, a crash, its
+/** Every code pod as the cluster sees it now (the kubectl process itself bounded at 25 s: a stuck helper never holds
+ *  the container sweep): its phase, and when its program stopped (an OOM kill, a crash, its
  *  deadline) if it has. Null when the cluster could not be asked (or pods are not on k8s): nothing is judged then. */
 export async function codePodStates(): Promise<Map<string, { phase: string; stoppedAt: number | null }> | null> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return null;
-  const r = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}{"\\n"}{end}`]);
+  const r = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.status.phase}{"\\t"}{.status.containerStatuses[0].state.terminated.finishedAt}{"\\n"}{end}`], undefined, { timeoutMs: 25_000 });
   if (r.status !== 0) return null;
   const out = new Map<string, { phase: string; stoppedAt: number | null }>();
   for (const line of r.out.split("\n")) {

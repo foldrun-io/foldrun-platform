@@ -343,6 +343,10 @@ const fromRow = (r: Row): CodeJob => ({
   chargeUsd: r.charge_usd === null ? null : Number(r.charge_usd), notBefore: ms(r.not_before) - (r.container_id ? HIDE_MS : 0), startDeadline: ms(r.start_deadline), deadline: ms(r.deadline), createdAt: ms(r.created_at), finishedAt: r.finished_at ? ms(r.finished_at) : null, sentAt: r.sent_at ? ms(r.sent_at) : null, settledAt: r.settled_at ? ms(r.settled_at) : null,
 });
 
+/** In-process only, synchronous: when a job's outcome was written. */
+export function memFinishedAt(id: string): number | null {
+  return mem.get(id)?.finishedAt ?? null;
+}
 /** In-process only, synchronous: when a job went out (null: not sent, or taken back). */
 export function memSentAt(id: string): number | null {
   return mem.get(id)?.sentAt ?? null;

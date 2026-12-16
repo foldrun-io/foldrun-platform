@@ -29,7 +29,7 @@ import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
 // The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
-import { chargeTail, codeAtOnce, expireLateCodeJobs, getCodeJob, isFinal, liveOneCallJobs, memSentAt } from "./code-jobs.ts";
+import { chargeTail, codeAtOnce, expireLateCodeJobs, getCodeJob, isFinal, liveOneCallJobs, memFinishedAt, memSentAt } from "./code-jobs.ts";
 
 /** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
 export const CONTAINER_IDLE_S = 300;
@@ -280,10 +280,14 @@ export async function containerCallEnded(id: string, job: string): Promise<void>
   await closeTailBeforeNext(id, false, job);
   if (!databaseEnabled()) {
     const c = mem.get(id);
-    if (c && c.busyJob === job && !c.tailJob) Object.assign(c, { busyJob: null, lastEndAt: Date.now(), tailJob: job });
+    if (c && c.busyJob === job && !c.tailJob) Object.assign(c, { busyJob: null, lastEndAt: memFinishedAt(job) ?? Date.now(), tailJob: job });
     return;
   }
-  await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL, last_end_at = now(), tail_job = ${job} WHERE id = ${id} AND busy_job = ${job} AND tail_job IS NULL`);
+  // Its idle starts at its recorded end (not when this write lands, after the last call's close and any retries).
+  await ormRequired().execute(sql`
+    UPDATE code_containers SET busy_job = NULL, tail_job = ${job},
+      last_end_at = coalesce((SELECT finished_at FROM code_jobs WHERE id = ${job}), now())
+    WHERE id = ${id} AND busy_job = ${job} AND tail_job IS NULL`);
 }
 
 /** A call before which nothing ran (no pod made, past its start deadline): the container is free again, its idle
@@ -378,13 +382,14 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       const old = free && c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000;
       // Lost: its job is over (read now, not from a list made before the listing) and no worker here runs it.
       const lost = !!c.busyJob && !jobLive(c.busyJob) && (!busy || isFinal(busy.state));
-      const judged = !!listing && !!c.podName && !!c.podAt && c.podAt < asOf - 60_000;
-      const listed = judged ? listing!.get(c.podName!) : undefined;
-      const dead = judged && (free || lost) && (!listed || stopOf(listed) >= 0);
+      // A pod the cluster says stopped is judged at once; one it does not list, only a minute after it was named.
+      const listed = listing && c.podName ? listing.get(c.podName) : undefined;
+      const dead = !!listing && !!c.podName && (free || lost) && (listed ? stopOf(listed) >= 0 : !!c.podAt && c.podAt < asOf - 60_000);
       if (!(idle || old || lost || dead || c.expiresAt <= now)) continue;
       const done = lost && busy?.state === "done" && busy.settledAt === null && busy.finishedAt && busy.result && !busy.cancelRequested && !(busy.result as { cut?: boolean }).cut ? busy : null;
       if (done) Object.assign(c, { tailJob: done.id, lastEndAt: done.finishedAt });
-      const base = (lost && busy?.finishedAt) || c.lastEndAt || c.createdAt;
+      // The named idle's start: the lost call's end only when it became the last (done), else where it began.
+      const base = c.lastEndAt ?? c.createdAt;
       const stopAt = dead ? (listed ? stopOf(listed) : base) : null;
       const pod = c.podName;
       const ended = await endContainer(c.id).catch((err) => (opsError("code_container.end_failed", err), null));
@@ -398,22 +403,24 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
     const L = listing ? JSON.stringify(Object.fromEntries([...listing].map(([k, v]) => [k, stopOf(v)]))) : null;
     const lostSql = sql`(c.busy_job IS NOT NULL AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.id = c.busy_job
                 AND (j.state IN ('holding', 'queued', 'running', 'sent') OR j.finished_at > now() - make_interval(secs => ${LOST_GRACE_S}))))`;
-    const deadSql = sql`(${L}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL AND c.pod_at < ${new Date(asOf - 60_000)}
-                AND (NOT (${L}::jsonb ? c.pod_name) OR (${L}::jsonb ->> c.pod_name)::float8 >= 0))`;
+    // A pod the cluster says stopped is judged at once; one it does not list, only a minute after it was named.
+    const deadSql = sql`(${L}::jsonb IS NOT NULL AND c.pod_name IS NOT NULL
+                AND (CASE WHEN ${L}::jsonb ? c.pod_name THEN (${L}::jsonb ->> c.pod_name)::float8 >= 0 ELSE c.pod_at < ${new Date(asOf - 60_000)} END))`;
     const r = await ormRequired().execute(sql`
       WITH due AS (
         SELECT c.id, c.pod_name, bj.id AS done_job, bj.finished_at AS done_at,
           -- Its pod died (free, or its worker lost): its end is the pod's stop; a pod no longer listed, its last end.
           ((c.busy_job IS NULL OR ${lostSql}) AND ${deadSql}) AS dead,
           CASE WHEN ${L}::jsonb ? c.pod_name THEN to_timestamp((${L}::jsonb ->> c.pod_name)::float8 / 1000) END AS stop_at,
-          coalesce(lb.finished_at, c.last_end_at, c.created_at) AS base
+          -- The idle being charged began at the lost call's end only when that call becomes the last (done_job); else
+          -- where the named idle began (a call lost before it sent never moves it).
+          coalesce(bj.finished_at, c.last_end_at, c.created_at) AS base
         FROM code_containers c
         -- A lost worker's call that is done (its outcome written, the container never freed): its idle since is charged.
         -- Not a cut one (its pod was deleted when its stream broke, so no idle came after it), nor a cancelled one (its
         -- output, and with it whether it was cut, is not kept).
         LEFT JOIN code_jobs bj ON bj.id = c.busy_job AND bj.state = 'done' AND bj.settled_at IS NULL
           AND bj.result IS NOT NULL AND NOT bj.cancel_requested AND NOT coalesce((bj.result->>'cut')::boolean, false)
-        LEFT JOIN code_jobs lb ON lb.id = c.busy_job AND lb.state NOT IN ('holding', 'queued', 'running', 'sent')
         WHERE c.state = 'live'
           -- Its last call's idle still open behind a sent call: closed first (closeSentTails), never ended over it.
           AND NOT (c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND EXISTS (SELECT 1 FROM code_jobs s WHERE s.id = c.busy_job AND s.sent_at IS NOT NULL))
