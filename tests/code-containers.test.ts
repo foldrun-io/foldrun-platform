@@ -1128,14 +1128,19 @@ test("a refused connection (the pod gone) is no answer from it: the stop is aske
   assert.equal((await cj.getCodeJob("cj_cr1"))?.result?.idle_seconds, 15);
 });
 
-test("postCodeCall: a refused address is no answer, nor another pod's 403; a refusal past the token check (409) is one", async () => {
+test("postCodeCall: only code-service's marked answer past its token check (409) is proof; a refused address, a 403, an unmarked 409 are not", async () => {
   const http = await import("node:http");
   let status = 409;
-  const srv = http.createServer((_q, r) => { r.statusCode = status; r.end(); });
+  let mark = true;
+  const srv = http.createServer((_q, r) => { r.statusCode = status; if (mark) r.setHeader("x-foldrun-code-service", "1"); r.end(); });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const port = (srv.address() as import("node:net").AddressInfo).port;
   try {
     assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, true);
+    // The same status from something that is not code-service (no mark): no proof.
+    mark = false;
+    assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
+    mark = true;
     status = 403;
     assert.equal((await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal)).answered, false);
     status = 404;

@@ -95,9 +95,13 @@ export function commandEnv(work = WORK) {
   };
 }
 
+/** On every answer to a call: the worker counts an answer as this pod's word only with it (another service at a
+ *  reused address never sends it). */
+const MARK = { "x-foldrun-code-service": "1" };
+
 function refuse(res, status, message) {
   if (res.headersSent) return;
-  res.writeHead(status, { "content-type": "application/json" });
+  res.writeHead(status, { "content-type": "application/json", ...MARK });
   res.end(JSON.stringify({ error: { type: "code", message } }));
 }
 
@@ -156,7 +160,7 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
     seen.delete(id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
-  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  res.writeHead(200, { "content-type": "application/x-ndjson", ...MARK });
   const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
   const notStarted = (why) => {
     // Never started: said as a start-failure with no time, so the worker charges it nothing, and its id is free again.
@@ -447,7 +451,7 @@ async function fileCall(res, op, body, o) {
     seen.delete(body.id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
-  res.writeHead(200, { "content-type": "application/x-ndjson" });
+  res.writeHead(200, { "content-type": "application/x-ndjson", ...MARK });
   const send = (m) => { if (!res.destroyed) res.write(JSON.stringify(m) + "\n"); };
   const t0 = process.hrtime.bigint();
   send({ t: "start", at: Date.now() });

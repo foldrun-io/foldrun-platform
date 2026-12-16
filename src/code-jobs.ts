@@ -1025,9 +1025,9 @@ export interface CallLines {
   lines: string[];
   startAt: number | null;
   endAt: number | null;
-  /** An answer came from this call's pod (its token matched): it was alive at the send. Not when the connection failed
-   *  (a `refused` line made here for a refused or unreachable address), nor a 401/403 (another pod at a reused address)
-   *  or a 5xx. */
+  /** An answer came from this call's pod: code-service's mark on it, past its token check (200, 400, 409, 413). Not
+   *  when the connection failed (a `refused` line made here), nor any answer without the mark (another service at a
+   *  reused address, an older pod image: then the pod's stop is asked, the safe way). */
   answered?: boolean;
 }
 
@@ -1197,8 +1197,10 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       const deleting = deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
       // Ended now, with that bound, before the outcome is written (retried, as the release is): a sweep that sees the
       // outcome finds the container already ended at the pod's stop, never closing the last idle at the send instead.
-      // Only for a call never seen to start (the one case a stop bounds); one that started keeps its outcome first.
-      if (job.containerId && containerEnd === "broken" && !started) {
+      // Not for a call with a result (it started): that outcome is written first, never held behind this.
+      // Also for a call the pod answered with no result (not_started, a refusal): its end is bounded at the send,
+      // recorded before the failed outcome (the answer's own tail close may have skipped a held row).
+      if (job.containerId && containerEnd === "broken" && state !== "done") {
         for (let i = 0; ; i++) {
           try {
             await endContainer(job.containerId, podStoppedAt);
@@ -1530,6 +1532,8 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
     const data = Buffer.from(JSON.stringify(body));
     let buf = "";
     let answered = false;
+    /** The answer carries code-service's mark (see code-service.mjs): this pod's program, not another service. */
+    let ours = false;
     let settled = false;
     // A monotonic clock (a wall-clock step never moves a price); the end is the exit frame's arrival, or the cut.
     const clock = () => performance.now();
@@ -1540,7 +1544,7 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
       settled = true;
       // Complete frames only: the tail after the last newline is a frame cut mid-way, never read as one.
       const lines = answered ? buf.split("\n").slice(0, -1) : [];
-      resolve({ lines, startAt, endAt: startAt === null ? null : exitAt ?? clock(), answered });
+      resolve({ lines, startAt, endAt: startAt === null ? null : exitAt ?? clock(), answered: answered && ours });
     };
     const refused = (byPod: boolean) => {
       if (settled) return;
@@ -1548,12 +1552,13 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
       resolve({ lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null, answered: byPod });
     };
     const req = http.request({ host: target.host, port: target.port, method: "POST", path: "/call", headers: { "content-type": "application/json", "content-length": data.length, "x-foldrun-code-token": token }, signal }, (res) => {
+      ours = res.headers["x-foldrun-code-service"] === "1";
       if (res.statusCode !== 200) {
         res.resume();
         // Proof of this container's pod only from code-service's own refusals past its token check (400, 409, 413):
         // anything else (another pod's 403, a 404, a redirect, a 5xx) may be someone else at a reused address.
         const s = res.statusCode ?? 0;
-        return refused(s === 400 || s === 409 || s === 413);
+        return refused(ours && (s === 400 || s === 409 || s === 413));
       }
       answered = true;
       res.setEncoding("utf8");
