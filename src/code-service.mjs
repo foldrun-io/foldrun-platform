@@ -65,6 +65,8 @@ export const VIEW_FILE_MAX = 10 * 1024 * 1024;
 /** Call ids this pod has answered or is answering: each runs once. */
 const seen = new Set();
 const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** One call at a time: an edit never races a command in the same pod (Codex review). The worker sends one at a time. */
+let busy = false;
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -116,18 +118,33 @@ async function call(req, res, opts) {
   const id = body?.id;
   if (typeof id !== "string" || !ID_RE.test(id)) return refuse(res, 400, "code service: id is 1-128 of A-Z a-z 0-9 _ . : -");
   if (seen.has(id)) return refuse(res, 409, "code service: this call id has been answered");
+  if (busy) return refuse(res, 409, "code service: another call is running in this pod");
   const op = body?.op ?? "bash";
   if (op !== "bash" && !FILE_OPS.has(op)) return refuse(res, 400, "code service: op is bash, view, create or str_replace");
   const work = opts.work ?? WORK;
   if (op !== "bash") {
     seen.add(id);
-    return fileCall(res, op, body, { work, tmp: opts.tmp ?? "/tmp", streamMax: opts.streamMax ?? STREAM_MAX });
+    busy = true;
+    try {
+      return await fileCall(res, op, body, { work, tmp: opts.tmp ?? "/tmp", streamMax: opts.streamMax ?? STREAM_MAX });
+    } finally {
+      busy = false;
+    }
   }
   const command = body?.command;
   const timeoutS = Number(body?.timeout_s);
   if (typeof command !== "string" || !command || command.includes("\0")) return refuse(res, 400, "code service: command is a non-empty string");
   if (!Number.isInteger(timeoutS) || timeoutS < 1 || timeoutS > (opts.timeoutMaxS ?? TIMEOUT_MAX_S)) return refuse(res, 400, "code service: timeout_s is a whole number of seconds within the limit");
   seen.add(id);
+  busy = true;
+  try {
+    return await bashCall(req, res, opts, command, timeoutS, work);
+  } finally {
+    busy = false;
+  }
+}
+
+async function bashCall(req, res, opts, command, timeoutS, work) {
   try {
     scratch(work);
   } catch {
@@ -200,6 +217,9 @@ class FileOpError extends Error {
 }
 const bad = (message) => new FileOpError("invalid_tool_input", message);
 
+/** No lone UTF-16 surrogate: what JSON can carry but a UTF-8 file cannot keep (Codex review). */
+const wellFormed = (t) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(t);
+
 const inside = (root, p) => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
 /** The real path of `p`'s nearest existing ancestor (itself included), and
@@ -212,6 +232,10 @@ function realAncestor(p) {
       return { real: fs.realpathSync(cur), rest };
     } catch (err) {
       if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
+      // There but not resolvable: a link to nothing. Never written over as if it were absent (Codex review).
+      let linked = false;
+      try { linked = fs.lstatSync(cur).isSymbolicLink(); } catch {}
+      if (linked) throw bad("path goes through a link to a missing file");
       const up = path.dirname(cur);
       if (up === cur) throw err;
       rest.unshift(path.basename(cur));
@@ -224,7 +248,7 @@ function realAncestor(p) {
  *  the work directory's. Lexically inside a root, and its real path (every
  *  symlink followed, as far as it exists) inside the same root's real path. */
 export function resolveOpPath(raw, roots) {
-  if (typeof raw !== "string" || !raw || raw.includes("\0")) throw bad("path is a non-empty string");
+  if (typeof raw !== "string" || !raw || raw.includes("\0") || !wellFormed(raw)) throw bad("path is a non-empty string of well-formed text");
   const abs = path.resolve(roots.work, raw);
   const root = [roots.work, roots.tmp].find((r) => inside(path.resolve(r), abs));
   if (!root) throw bad(`path must be inside ${roots.work} or ${roots.tmp}`);
@@ -326,13 +350,16 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   if (op === "create") {
     if (typeof body.file_text !== "string") throw bad("file_text is the file's whole content");
     if (body.file_text.includes("\0")) throw bad("file_text holds a NUL byte");
+    if (!wellFormed(body.file_text)) throw bad("file_text holds a lone surrogate: it is not well-formed text");
     let existed = false;
     try {
       const st = fs.statSync(file);
       if (st.isDirectory()) throw bad("path is a directory");
+      if (!st.isFile()) throw bad("path is not a regular file");
       existed = true;
     } catch (err) {
       if (err instanceof FileOpError) throw err;
+      if (err?.code !== "ENOENT") throw err;
     }
     writeText(file, body.file_text);
     return { is_file_update: existed };
@@ -343,6 +370,7 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   if (typeof to !== "string") throw bad("new_str is the text to put in its place");
   if (from === to) throw bad("old_str and new_str are the same");
   if (to.includes("\0")) throw bad("new_str holds a NUL byte");
+  if (!wellFormed(from) || !wellFormed(to)) throw bad("old_str and new_str are well-formed text: no lone surrogate");
   const text = readText(file, VIEW_FILE_MAX);
   const at = onePlace(text, from);
   if (at === null) throw bad("old_str was not found in the file: view it and copy the text exactly");
@@ -427,6 +455,7 @@ export function startCodeService(port = PORT, opts = {}) {
 /** For tests: a fresh service with its own one-call mark. */
 export function resetCodeServiceForTests() {
   seen.clear();
+  busy = false;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {

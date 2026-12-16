@@ -173,10 +173,10 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   const allowed = typeof i.op === "string" && Object.hasOwn(fields, i.op) ? fields[i.op] : undefined;
   if (!allowed) return bad("op is view, create or str_replace");
   for (const k of Object.keys(i)) if (!allowed.includes(k)) return bad(`${k} is not a field of ${i.op}`);
-  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || Buffer.byteLength(i.path, "utf8") > 4096) return bad("path is a non-empty string, at most 4096 bytes");
+  if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || !wellFormed(i.path) || Buffer.byteLength(i.path, "utf8") > 4096) return bad("path is a non-empty string of well-formed text, at most 4096 bytes");
   const text = (k: string, empty: boolean): string | null => {
     const v = i[k];
-    if (typeof v !== "string" || (!empty && !v) || v.includes("\0")) return null;
+    if (typeof v !== "string" || (!empty && !v) || v.includes("\0") || !wellFormed(v)) return null;
     return Buffer.byteLength(v, "utf8") > CODE_LIMITS.fileTextMax ? null : v;
   };
   if (i.op === "view") {
@@ -187,7 +187,7 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   }
   if (i.op === "create") {
     const t = text("file_text", true);
-    if (t === null) return bad(`file_text is the file's content: a string without NUL, at most ${CODE_LIMITS.fileTextMax / 1024} KB`);
+    if (t === null) return bad(`file_text is the file's content: a string of well-formed text without NUL, at most ${CODE_LIMITS.fileTextMax / 1024} KB`);
     return { op: { op: "create", path: i.path, file_text: t } };
   }
   const from = text("old_str", false);
@@ -197,6 +197,9 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   if (from === to) return bad("old_str and new_str are the same");
   return { op: { op: "str_replace", path: i.path, old_str: from, new_str: to } };
 }
+
+/** No lone UTF-16 surrogate: JSON carries one, a UTF-8 file cannot keep it (the pod checks the same). */
+const wellFormed = (t: string): boolean => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(t);
 
 /** The body of one POST /call: the call's id (the pod runs each id once) and the call itself. */
 export function codeCallBody(id: string, call: CodeCall, timeoutS: number): Record<string, unknown> {

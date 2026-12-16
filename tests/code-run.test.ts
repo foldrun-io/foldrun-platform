@@ -460,6 +460,31 @@ test("file ops: a BOM, a long line and a long file name (Codex review)", async (
   }
 });
 
+test("file ops: one call at a time; no write over a pipe or a link to nothing; no lone surrogate (Codex review 3)", async () => {
+  const { s, post } = await service();
+  const run = async (id: string, body: Record<string, unknown>) => {
+    const r = cj.readCodeStream(await post({ id, ...body }), JOB);
+    assert.ok("result" in r, JSON.stringify(r));
+    return r.result;
+  };
+  try {
+    const slow = post({ id: "s1", command: "sleep 1; echo done", timeout_s: 5 });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual((await post({ id: "s2", op: "view", path: "x" })).lines, [line({ t: "refused" })], "a second call while one runs is refused, nothing ran");
+    assert.equal(cj.readCodeStream(await slow, JOB).result?.stdout, "done\n");
+    assert.equal((await run("s2", { op: "create", path: "x", file_text: "1" })).exit_code, 0, "the refused id may be sent again once the pod is free");
+    await run("p1", { command: "mkfifo pipe; ln -s later.txt latest; mkdir -p d; ln -s ../nowhere d/ghost", timeout_s: 5 });
+    assert.match((await run("p2", { op: "create", path: "pipe", file_text: "x" })).file_error!.message, /not a regular file/);
+    assert.match((await run("p3", { op: "create", path: "latest", file_text: "x" })).file_error!.message, /link to a missing file/);
+    assert.match((await run("p4", { op: "create", path: "d/ghost/f.txt", file_text: "x" })).file_error!.message, /link to a missing file/);
+    assert.match((await run("u1", { op: "create", path: "u.txt", file_text: "a\uD83Db" })).file_error!.message, /surrogate/);
+    await run("u2", { op: "create", path: "e.txt", file_text: "\u{1F600}\n" });
+    assert.match((await run("u3", { op: "str_replace", path: "e.txt", old_str: "\uD83D", new_str: "X" })).file_error!.message, /well-formed/);
+  } finally {
+    s.close();
+  }
+});
+
 test("checkFileOp: the gateway's check of a file op, before anything is held", () => {
   assert.deepEqual(cj.checkFileOp({ op: "view", path: "a" }), { op: { op: "view", path: "a" } });
   assert.deepEqual(cj.checkFileOp({ op: "view", path: "a", view_range: [3, -1] }), { op: { op: "view", path: "a", view_range: [3, -1] } });
@@ -469,6 +494,7 @@ test("checkFileOp: the gateway's check of a file op, before anything is held", (
     { op: "view", path: "a", view_range: [3, 2] }, { op: "create", path: "a" }, { op: "create", path: "a", file_text: "x\0" },
     { op: "create", path: "a", file_text: "x".repeat(cj.CODE_LIMITS.fileTextMax + 1) }, { op: "str_replace", path: "a", old_str: "", new_str: "b" },
     { op: "str_replace", path: "a", old_str: "x", new_str: "x" }, { op: "view", path: "a", command: "ls" },
+    { op: "create", path: "a", file_text: "\uD83D" }, { op: "view", path: "\uDC00" },
     { op: "constructor", path: "a" }, { op: "toString", path: "a" }, { op: "view", path: "p".repeat(4097) },
     { op: "str_replace", path: "a", old_str: "\u0001".repeat(cj.CODE_LIMITS.fileTextMax), new_str: "\u0002".repeat(cj.CODE_LIMITS.fileTextMax) },
   ]) assert.ok("error" in cj.checkFileOp(bad), JSON.stringify(bad)?.slice(0, 80));
