@@ -178,6 +178,7 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   // the files, stays the pod's.
   if (i.path.split("/").includes("..")) return bad("path may not hold `..`: name the file directly");
   if (i.path.endsWith("/") || i.path === "." || i.path.endsWith("/.")) return bad("path names a file, not a folder: no trailing / or /.");
+  if (i.path.split("/").some((c) => Buffer.byteLength(c, "utf8") > 255)) return bad("a name in the path is too long (255 bytes at most)");
   const text = (k: string, empty: boolean): string | null => {
     const v = i[k];
     if (typeof v !== "string" || (!empty && !v) || v.includes("\0") || !wellFormed(v)) return null;

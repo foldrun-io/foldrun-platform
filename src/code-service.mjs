@@ -253,6 +253,7 @@ export function resolveOpPath(raw, roots) {
   // (or bash) would do: such paths are refused rather than read another way (Codex review).
   if (raw.split("/").includes("..")) throw bad("path may not hold `..`: name the file directly");
   if (raw.endsWith("/") || raw === "." || raw.endsWith("/.")) throw bad("path names a file, not a folder: no trailing / or /.");
+  if (raw.split("/").some((c) => Buffer.byteLength(c, "utf8") > 255)) throw bad("a name in the path is too long (255 bytes at most)");
   const abs = path.resolve(roots.work, raw);
   const root = [roots.work, roots.tmp].find((r) => inside(path.resolve(r), abs));
   if (!root) throw bad(`path must be inside ${roots.work} or ${roots.tmp}`);
@@ -268,7 +269,7 @@ function readText(file, max) {
   try {
     st = fs.statSync(file);
   } catch (err) {
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") throw new FileOpError("file_not_found", "the file does not exist");
+    if (err?.code === "ENOENT") throw new FileOpError("file_not_found", "the file does not exist");
     throw err;
   }
   if (st.isDirectory()) throw bad("path is a directory: list it with bash (ls)");
@@ -404,7 +405,8 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   }
   const oldLines = splitLines(text.slice(ls, le));
   const newLines = splitLines(after.slice(ls, le + to.length - from.length));
-  const line = text.slice(0, ls).split("\n").length;
+  let line = 1;
+  for (let k = text.indexOf("\n"); k >= 0 && k < ls; k = text.indexOf("\n", k + 1)) line++;
   // The diff is bounded before the file is touched: whole lines up to the stream cap, a long line cut, the counts exact.
   const lines = [];
   let size = 0;

@@ -501,6 +501,10 @@ test("file ops: no `..` or trailing slash, input errors named as input, permissi
     const nd = (await run("q4", { op: "create", path: "existing.txt/child", file_text: "x" })).file_error!;
     assert.deepEqual([nd.code, nd.message], ["invalid_tool_input", "a part of the path is a file, not a folder"]);
     assert.equal((await run("q5", { op: "create", path: "n".repeat(300), file_text: "x" })).file_error!.code, "invalid_tool_input");
+    for (const [id, op] of [["q6", { op: "view", path: "existing.txt/child" }], ["q7", { op: "str_replace", path: "existing.txt/child", old_str: "a", new_str: "b" }]] as const) {
+      const e = (await run(id, op)).file_error!;
+      assert.deepEqual([e.code, e.message], ["invalid_tool_input", "a part of the path is a file, not a folder"], "view and str_replace say ENOTDIR as create does");
+    }
     await run("m1", { command: "printf 'a\\n' > perm.txt; chmod 664 perm.txt", timeout_s: 5 });
     await run("m2", { op: "str_replace", path: "perm.txt", old_str: "a", new_str: "b" });
     assert.equal((fs.statSync(path.join(work, "perm.txt")).mode & 0o777).toString(8), "664");
@@ -522,6 +526,7 @@ test("checkFileOp: the gateway's check of a file op, before anything is held", (
     { op: "str_replace", path: "a", old_str: "x", new_str: "x" }, { op: "view", path: "a", command: "ls" },
     { op: "create", path: "a", file_text: "\uD83D" }, { op: "view", path: "\uDC00" },
     { op: "view", path: "sub/../file" }, { op: "create", path: "file/", file_text: "" }, { op: "view", path: "file/." },
+    { op: "view", path: "n".repeat(256) },
     { op: "constructor", path: "a" }, { op: "toString", path: "a" }, { op: "view", path: "p".repeat(4097) },
     { op: "str_replace", path: "a", old_str: "\u0001".repeat(cj.CODE_LIMITS.fileTextMax), new_str: "\u0002".repeat(cj.CODE_LIMITS.fileTextMax) },
   ]) assert.ok("error" in cj.checkFileOp(bad), JSON.stringify(bad)?.slice(0, 80));
