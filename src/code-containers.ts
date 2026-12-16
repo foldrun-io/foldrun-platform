@@ -29,7 +29,7 @@ import { databaseEnabled, ormRequired } from "./db.ts";
 import { openFor, sealFor } from "./repo-connections.ts";
 import type { CodeSize } from "./code-jobs.ts";
 // The charge of a call's idle after it (code-jobs.ts imports this module too: used only when called).
-import { chargeTail, codeAtOnce, getCodeJob, liveOneCallJobs } from "./code-jobs.ts";
+import { chargeTail, codeAtOnce, expireLateCodeJobs, getCodeJob, liveOneCallJobs } from "./code-jobs.ts";
 
 /** Seconds with no call before a container's pod is deleted (Anthropic: "about 5 minutes"). */
 export const CONTAINER_IDLE_S = 300;
@@ -84,12 +84,22 @@ const fromRow = (r: Row): CodeContainer => ({
   busyJob: r.busy_job, lastEndAt: r.last_end_at ? ms(r.last_end_at) : null, createdAt: ms(r.created_at), expiresAt: ms(r.expires_at), endedAt: r.ended_at ? ms(r.ended_at) : null,
 });
 
-/** A team's live containers (each holds one of its "code_run at once" places, between calls too). */
-export async function liveContainerCount(tenant: string): Promise<number> {
-  const now = Date.now();
-  if (!databaseEnabled()) return [...mem.values()].filter((c) => c.tenant === tenant && c.state === "live" && c.expiresAt > now).length;
-  const r = await ormRequired().execute(sql`SELECT count(*)::int AS n FROM code_containers WHERE tenant = ${tenant} AND state = 'live' AND expires_at > now()`);
-  return Number((r.rows as { n: number }[])[0]?.n ?? 0);
+/** Whether a live row can still take a call (as the claim judges it): busy, or free and neither idle past
+ *  CONTAINER_IDLE_S nor with a pod near its life; never past expiry. Such a container holds a "code_run at once" place. */
+function usable(c: CodeContainer, now: number): boolean {
+  if (c.state !== "live" || c.expiresAt <= now) return false;
+  if (c.busyJob) return true;
+  if ((c.lastEndAt ?? c.createdAt) < now - CONTAINER_IDLE_S * 1000) return false;
+  return !(c.podAt && c.podAt <= now - (CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S) * 1000);
+}
+/** The same, in SQL over code_containers (alias c). */
+export const USABLE_SQL = sql`c.state = 'live' AND c.expires_at > now() AND (c.busy_job IS NOT NULL OR (
+  coalesce(c.last_end_at, c.created_at) >= now() - make_interval(secs => ${CONTAINER_IDLE_S})
+  AND (c.pod_at IS NULL OR c.pod_at > now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))))`;
+
+/** In-process only, and synchronous (no await between a check and its insert): a team's usable containers. */
+export function liveContainerCountMem(tenant: string, now = Date.now()): number {
+  return [...mem.values()].filter((c) => c.tenant === tenant && usable(c, now)).length;
 }
 
 /** A new container, with no pod yet: the first call makes it. Refused (429) when the team already holds as many code
@@ -99,7 +109,8 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
   const cap = codeAtOnce();
   const refused = (n: number) => ({ refused: { status: 429 as const, code: "too_many_requests" as const, limit: cap, message: `this team may hold ${cap} code sandbox${cap === 1 ? "" : "es"} at once (code_run at once: ${n} in use) — reuse a container, or wait for one to end` } });
   if (!databaseEnabled()) {
-    const n = (await liveContainerCount(o.tenant)) + liveOneCallJobs(o.tenant);
+    // Synchronous from the count to the insert: two at once never both take the last place.
+    const n = liveContainerCountMem(o.tenant, now) + liveOneCallJobs(o.tenant);
     if (n >= cap) return refused(n);
     const expiresAt = now + CONTAINER_DAYS * 86_400_000;
     mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, tailJob: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
@@ -108,8 +119,10 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
   // Counted and inserted under the code queue's lock, so two at once never both take the last place.
   return ormRequired().transaction(async (t) => {
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
+    // One-call jobs that can no longer start are failed first (as a code_run's admission does): they hold no place.
+    await expireLateCodeJobs(t);
     const c = await t.execute(sql`
-      SELECT ((SELECT count(*) FROM code_containers WHERE tenant = ${o.tenant} AND state = 'live' AND expires_at > now())
+      SELECT ((SELECT count(*) FROM code_containers c WHERE c.tenant = ${o.tenant} AND ${USABLE_SQL})
         + (SELECT count(*) FROM code_jobs WHERE tenant = ${o.tenant} AND container_id IS NULL AND state IN ('holding', 'queued', 'running', 'sent')))::int AS n`);
     const n = Number((c.rows as { n: number }[])[0]?.n ?? 0);
     if (n >= cap) return refused(n);

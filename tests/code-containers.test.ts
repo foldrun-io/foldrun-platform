@@ -651,3 +651,31 @@ test("a container made and never called ends after five idle minutes too (it hol
   await boxes.sweepCodeContainers(async () => {}, () => true);
   assert.equal((await boxes.readContainer(c.id))?.state, "ended");
 });
+
+test("the cap holds with calls at once, without a database: two creations, or two code_runs, never both take the last place", async () => {
+  const was = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+  process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+  try {
+    const both = await Promise.all([1, 2].map(() => boxes.createCodeContainer({ tenant: "acme", keyId: null, customer: null, size: SMALL })));
+    assert.equal(both.filter((r) => "refused" in r).length, 1);
+    cj.resetCodeJobsForTests();
+    boxes.resetCodeContainersForTests();
+    const q = (id: string, k: string) => cj.queueCodeJob({ id, tenant: "acme", keyId: k, customer: null, invocation: null, input: { command: "x" }, options: { size: "small", timeout_s: 60 }, size: SMALL, rates: RATES, holdId: "h" });
+    const two = await Promise.allSettled([q("cj_p1", "k1"), q("cj_p2", "k2")]);
+    assert.equal(two.filter((r) => r.status === "rejected").length, 1);
+  } finally {
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+  }
+});
+
+test("a container past its idle (or a free pod past its life) holds no place, even before the sweep comes", async () => {
+  const was = process.env.FOLDRUN_CODE_RUN_AT_ONCE;
+  process.env.FOLDRUN_CODE_RUN_AT_ONCE = "1";
+  try {
+    const c = await box();
+    boxes.patchContainerForTests(c.id, { createdAt: Date.now() - 301_000 });
+    assert.ok(!("refused" in (await boxes.createCodeContainer({ tenant: "acme", keyId: null, customer: null, size: SMALL }))));
+  } finally {
+    process.env.FOLDRUN_CODE_RUN_AT_ONCE = was;
+  }
+});

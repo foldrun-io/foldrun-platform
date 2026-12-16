@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCount, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, USABLE_SQL, endContainer, closeTailAtSend, reopenTail, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -406,7 +406,8 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state));
     const live = all.filter((j) => j.tenant === o.tenant && !j.containerId);
-    const boxes = await liveContainerCount(o.tenant);
+    // Synchronous from the checks to the insert (no await): two calls at once never both pass.
+    const boxes = liveContainerCountMem(o.tenant, now);
     if (tooMany(live.length + boxes, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw busy();
     mem.set(job.id, structuredClone(job));
     memWake();
@@ -428,7 +429,7 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     const c = await t.execute(sql`
       SELECT count(*)::int AS total,
         (count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL)
-          + (SELECT count(*) FROM code_containers WHERE tenant = ${o.tenant} AND state = 'live' AND expires_at > now()))::int AS account,
+          + (SELECT count(*) FROM code_containers c WHERE c.tenant = ${o.tenant} AND ${USABLE_SQL}))::int AS account,
         count(*) FILTER (WHERE tenant = ${o.tenant} AND container_id IS NULL AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM code_jobs
       WHERE state IN ('holding', 'queued', 'running', 'sent')`);
     const row = (c.rows as { account: number; key: number; total: number }[])[0] ?? { account: 0, key: 0, total: 0 };
