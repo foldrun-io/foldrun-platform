@@ -1512,14 +1512,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       const jobs = await import("./code-jobs.ts");
       const deps = await jobs.codeJobDeps();
       const boxes = await import("./code-containers.ts");
-      // Pods that died between calls first: their containers end when the pod stopped, so idle is charged only while
-      // a pod lived (one cluster listing, only when a container holds a pod).
-      if ([...(await boxes.liveContainerPods()).values()].some((c) => c.pod)) {
-        const asOf = Date.now();
-        const states = await (await import("./code-pods.ts")).codePodStates().catch(() => null);
-        if (states) await boxes.reconcileContainerPods(states, deps.deletePod, asOf);
-      }
-      const n = await boxes.sweepCodeContainers(deps.deletePod, () => true);
+      const n = await boxes.sweepCodeContainers(deps.deletePod, () => true, Date.now(), (await import("./code-pods.ts")).codePodStates);
       if (n) opsLog("info", "scheduler.code_containers_ended", { count: n });
       // Container calls whose idle after them is over (closed at the next call's take or the container's end) are
       // settled at their whole charge.
@@ -1630,7 +1623,7 @@ export async function housekeepingPass(now: number): Promise<void> {
       // code_execution's containers (code-containers.ts): idle past five minutes, past their pod's life or expiry, or
       // whose call's worker was lost, end and their pods go. After the jobs' sweep, which ends a lost worker's job.
       const boxes = await import("./code-containers.ts");
-      const ended = await boxes.sweepCodeContainers(deps.deletePod, (job) => live.has(job));
+      const ended = await boxes.sweepCodeContainers(deps.deletePod, (job) => live.has(job), Date.now(), (await import("./code-pods.ts")).codePodStates);
       if (ended) opsLog("info", "scheduler.code_containers_ended", { count: ended });
       const asOf = Date.now();
       const liveBoxes = await boxes.liveContainerPods();

@@ -308,15 +308,19 @@ if (!url) {
   const idleOf = async (id: string) => (await cj.getCodeJob(id))?.result?.idle_seconds;
   const settledAt = async (id: string) => ((await orm().execute(sql`SELECT settled_at FROM code_jobs WHERE id = ${id}`)).rows[0] as { settled_at: Date | null }).settled_at;
 
-  test("on Postgres: the tail is closed at the next call's send (past the take-back moment), then settled; not before", async () => {
+  test("on Postgres: the tail is closed, measured to the next call's send, only once that call is over; then settled", async () => {
     const t = tenant();
     const { c, tailId, next, f } = await tailAndNext(t, "a");
     assert.equal(await boxes.closeSentTails(), 0, "not sent: stays named");
     await cj.settleContainerJobs(f.d.settle);
     assert.equal(await settledAt(tailId), null);
-    await orm().execute(sql`UPDATE code_jobs SET sent_at = now() - interval '2 seconds' WHERE id = ${next}`);
-    assert.equal(await boxes.closeSentTails(), 0, "inside the take-back moment");
-    await orm().execute(sql`UPDATE code_jobs SET sent_at = now() - interval '40 seconds' WHERE id = ${next}`);
+    // Sent, still running (its send could still be taken back if its worker stalls): stays named.
+    await orm().execute(sql`UPDATE code_jobs SET state = 'sent', sent_at = now() - interval '40 seconds' WHERE id = ${next}`);
+    assert.equal(await boxes.closeSentTails(), 0, "a running call keeps it named");
+    await cj.settleContainerJobs(f.d.settle);
+    assert.equal(await settledAt(tailId), null);
+    // Over (its worker lost before the release): closed, to the send.
+    await orm().execute(sql`UPDATE code_jobs SET state = 'done', finished_at = now() WHERE id = ${next}`);
     assert.ok((await boxes.closeSentTails()) >= 1);
     assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
     assert.equal((await boxes.readContainer(c.id))?.tailJob, null);
@@ -359,7 +363,8 @@ if (!url) {
       return { c, id };
     };
     const oom = await mk(`${t}-oom`), miss = await mk(`${t}-miss`), alive = await mk(`${t}-alive`);
-    const pods = new Map([[`${t}-oom`, { phase: "Failed", stoppedAt: Date.now() - 70_000 }], [`${t}-alive`, { phase: "Running", stoppedAt: null }]]);
+    const oomEnd = (await boxes.readContainer(oom.c.id))!.lastEndAt!;
+    const pods = new Map([[`${t}-oom`, { phase: "Failed", stoppedAt: oomEnd + 30_000 }], [`${t}-alive`, { phase: "Running", stoppedAt: null }]]);
     const n = await boxes.reconcileContainerPods(pods, f.d.deletePod);
     assert.ok(n >= 2);
     assert.ok([29, 30, 31].includes(Number(await idleOf(oom.id))), String(await idleOf(oom.id)));

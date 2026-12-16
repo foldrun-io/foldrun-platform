@@ -693,18 +693,19 @@ async function tailThenNext(t: string, n: string) {
   return { c, f };
 }
 
-test("the last call's idle is charged to the next call's send, then settled; never while that send could be taken back", async () => {
+test("the last call's idle is charged to the next call's send once that call is over, then settled; never while it runs", async () => {
   const { c, f } = await tailThenNext("cj_t1", "cj_n1");
   const end = Date.now() - 100_000;
   boxes.patchContainerForTests(c.id, { busyJob: "cj_n1", lastEndAt: end });
   // Taken, not sent yet: the idle stays named, its call not settled.
   assert.equal(await boxes.closeSentTails(), 0);
   assert.equal(await cj.settleContainerJobs(f.deps.settle), 0);
-  // Sent 2 s ago: still inside the moment a send can be taken back.
-  cj.patchJobForTests("cj_n1", { sentAt: Date.now() - 2_000 });
+  // Sent and running: a stalled worker could still take it back, so the idle stays named.
+  cj.patchJobForTests("cj_n1", { state: "sent", sentAt: end + 60_000 });
   assert.equal(await boxes.closeSentTails(), 0);
-  // Sent 40 s ago: 60 s of idle, to the send.
-  cj.patchJobForTests("cj_n1", { sentAt: end + 60_000 });
+  assert.equal(await cj.settleContainerJobs(f.deps.settle), 0);
+  // Over (between its outcome and its release, or its worker lost): 60 s of idle, to the send.
+  cj.patchJobForTests("cj_n1", { state: "done" });
   assert.equal(await boxes.closeSentTails(), 1);
   assert.equal((await cj.getCodeJob("cj_t1"))?.result?.idle_seconds, 60);
   assert.equal((await boxes.readContainer(c.id))?.tailJob, null);
@@ -762,3 +763,38 @@ test("a pod that died between calls ends its container when it stopped: idle cha
   assert.equal((await boxes.readContainer(missing.c.id))?.state, "ended");
   assert.deepEqual(deleted, ["pod-oom"]);
 });
+
+test("the cluster's pod listing: kubectl is given escaped separators (no raw tab or newline in its JSONPath) and read back", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kc-"));
+  const argsFile = path.join(dir, "args");
+  const bin = path.join(dir, "kubectl");
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nprintf 'pod-a\\tFailed\\t2026-12-16T01:02:03Z\\npod-b\\tRunning\\t\\n'\n`, { mode: 0o755 });
+  const was = { iso: process.env.FOLDRUN_RUN_ISOLATION, kc: process.env.FOLDRUN_KUBECTL };
+  process.env.FOLDRUN_RUN_ISOLATION = "k8s";
+  process.env.FOLDRUN_KUBECTL = bin;
+  try {
+    const states = await (await import("../src/code-pods.ts")).codePodStates();
+    const jp = fs.readFileSync(argsFile, "utf8").split("\n").find((a) => a.startsWith("jsonpath="))!;
+    assert.ok(jp.includes('{"\\t"}') && jp.includes('{"\\n"}') && !jp.includes("\t"), jp);
+    assert.deepEqual(states?.get("pod-a"), { phase: "Failed", stoppedAt: Date.parse("2026-12-16T01:02:03Z") });
+    assert.deepEqual(states?.get("pod-b"), { phase: "Running", stoppedAt: null });
+  } finally {
+    if (was.iso === undefined) delete process.env.FOLDRUN_RUN_ISOLATION; else process.env.FOLDRUN_RUN_ISOLATION = was.iso;
+    if (was.kc === undefined) delete process.env.FOLDRUN_KUBECTL; else process.env.FOLDRUN_KUBECTL = was.kc;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the sweep reconciles dead pods first, so a pod that died before its idle deadline is never charged the full idle", async () => {
+  const f = fakeDeps();
+  const c = await box();
+  await inBox("cj_sw", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  // Idle past five minutes now, but its pod died 280 s ago (20 s after the call ended).
+  boxes.patchContainerForTests(c.id, { podName: "pod-sw", podAt: Date.now() - 400_000, lastEndAt: Date.now() - 301_000 });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => true, Date.now(), async () => new Map([["pod-sw", { phase: "Failed", stoppedAt: Date.now() - 281_000 }]]));
+  const idle = Number((await cj.getCodeJob("cj_sw"))?.result?.idle_seconds);
+  assert.ok(idle >= 19 && idle <= 21, String(idle));
+});
+
