@@ -7,7 +7,7 @@
 // nonce, cannot both get the key or the consent. The secret each carries is
 // encrypted before it is written, under the account's key.
 
-import { and, count, eq, gt, inArray, lte } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { ormRequired, type Db } from "./db.ts";
 import { cliLogins, oauthPending } from "./schema.ts";
 
@@ -39,28 +39,48 @@ const asRow = (r: typeof cliLogins.$inferSelect): CliLoginRow => ({
   expiresAt: r.expiresAt,
 });
 
-/** Drop what has expired, and say how many live requests remain. */
+// A failed revoke must not keep a sign-in around forever (16 Dec 2026).
+export const CLI_REVOKE_RETRY_MS = 24 * 60 * 60 * 1000;
+
 export async function sweepCliLoginsDb(on?: Db): Promise<number> {
-  const q = on ?? ormRequired();
-  await q.delete(cliLogins).where(lte(cliLogins.expiresAt, new Date()));
-  const [{ n }] = await q.select({ n: count() }).from(cliLogins);
-  return Number(n);
+  return (await sweepCliLoginsUncollectedDb(on)).waiting;
+}
+
+/** Keep the row until its key is revoked. After a day, hand the grant back for one last try (16 Dec 2026). */
+export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: number; uncollected: Record<string, unknown>[] }> {
+  return (on ?? ormRequired()).transaction(async (q) => {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - CLI_REVOKE_RETRY_MS);
+    const gone = await q
+      .delete(cliLogins)
+      .where(and(lte(cliLogins.expiresAt, now), or(ne(cliLogins.status, "approved"), isNull(cliLogins.grant), lt(cliLogins.expiresAt, cutoff))))
+      .returning({ status: cliLogins.status, grant: cliLogins.grant });
+    const [{ n }] = await q.select({ n: count() }).from(cliLogins).where(gt(cliLogins.expiresAt, now));
+    const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
+    return { waiting: Number(n), uncollected };
+  });
 }
 
 /**
- * The sweep, and what it swept that a person had approved but no app collected: their sealed grants, so the
- * keys minted for them are revoked rather than left live with no holder (16 Dec 2026, OAuth sign-in: a
- * terminal closed after its browser approved). `waiting`: the requests still live, as sweepCliLoginsDb says.
+ * Approved sign-ins no app collected, held while `revoke` runs on each, and deleted when it says so (16 Dec 2026).
+ * One transaction: the rows stay locked until the revokes are done, so two sign-ins starting at once never both
+ * revoke the same key (Codex), and a poll still committing its collection is skipped (SKIP LOCKED). `id` picks one.
  */
-export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: number; uncollected: Record<string, unknown>[] }> {
-  // One transaction (Codex): a count that failed must not leave the grants deleted and never handed back.
-  const run = async (q: Db) => {
-    const gone = await q.delete(cliLogins).where(lte(cliLogins.expiresAt, new Date())).returning({ status: cliLogins.status, grant: cliLogins.grant });
-    const [{ n }] = await q.select({ n: count() }).from(cliLogins);
-    const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
-    return { waiting: Number(n), uncollected };
-  };
-  return (on ?? ormRequired()).transaction((tx) => run(tx as unknown as Db));
+export async function revokeUncollectedCliLoginsDb(revoke: (grant: Record<string, unknown>) => Promise<boolean>, opts: { id?: string } = {}, on?: Db): Promise<number> {
+  return (on ?? ormRequired()).transaction(async (q) => {
+    const rows = await q
+      .select({ code: cliLogins.code, grant: cliLogins.grant })
+      .from(cliLogins)
+      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp()`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
+      .for("update", { skipLocked: true });
+    let done = 0;
+    for (const r of rows) {
+      if (!(await revoke(r.grant as Record<string, unknown>))) continue;
+      await q.delete(cliLogins).where(eq(cliLogins.code, r.code));
+      done++;
+    }
+    return done;
+  });
 }
 
 /** A request gone at once (an app's OAuth sign-in denied: nothing will poll it, so it would hold a place). */
@@ -133,32 +153,22 @@ export async function decideCliLoginDb(
 /**
  * The CLI's poll. A decided request is taken — deleted and returned — in one
  * statement, so the key reaches exactly one process. An undecided live one is
- * left alone; an expired one is removed.
+ * left alone. The sweep keeps expired grants until revocation succeeds (16 Dec 2026).
  */
 export async function pollCliLoginDb(
   id: string,
   on?: Db,
-): Promise<{ state: "pending" } | { state: "expired"; uncollected?: Record<string, unknown> } | { state: "decided"; row: CliLoginRow }> {
+): Promise<{ state: "pending" } | { state: "expired" } | { state: "decided"; row: CliLoginRow }> {
   const q = on ?? ormRequired();
-  const now = new Date();
+  const now = sql`clock_timestamp()`;
   const [taken] = await q
     .delete(cliLogins)
     // Only a finished decision: a claimed request has no key yet.
     .where(and(eq(cliLogins.id, id), inArray(cliLogins.status, ["approved", "denied"]), gt(cliLogins.expiresAt, now)))
     .returning();
   if (taken) return { state: "decided", row: asRow(taken) };
-  const [r] = await q.select({ expiresAt: cliLogins.expiresAt }).from(cliLogins).where(eq(cliLogins.id, id));
-  if (r && r.expiresAt > now) return { state: "pending" };
-  if (!r) return { state: "expired" };
-  // Ended: deleted only as ended, and what it held read from the row this statement deleted (Codex), so a poll
-  // that collected it a moment before is never undone. Approved and never collected: its grant, so the caller
-  // revokes the key minted for it (16 Dec 2026).
-  const [gone] = await q
-    .delete(cliLogins)
-    .where(and(eq(cliLogins.id, id), lte(cliLogins.expiresAt, now)))
-    .returning({ status: cliLogins.status, grant: cliLogins.grant });
-  if (gone && gone.status === "approved" && gone.grant && typeof gone.grant === "object") return { state: "expired", uncollected: gone.grant as Record<string, unknown> };
-  return { state: "expired" };
+  const [r] = await q.select({ id: cliLogins.id }).from(cliLogins).where(and(eq(cliLogins.id, id), gt(cliLogins.expiresAt, now)));
+  return r ? { state: "pending" } : { state: "expired" };
 }
 
 /** Park a consent. Expired ones are swept on the way in. */
