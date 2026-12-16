@@ -342,4 +342,74 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(Number(rows[0].cost_usd), 0.00045);
     assert.deepEqual(rows[1], rows[0]);
   });
+
+  await t.test("a submission authenticated before revocation waits for the deleting transaction", async () => {
+    const keyId = keys[3].slice(0, 8);
+    let submission!: Promise<void>;
+    await orm.transaction(async t => {
+      await revokeApiKeyDb(tenant, keyId, t);
+      submission = assert.rejects(
+        batches.createBatch(tenant, keyId, null, null, {}, { requests: [item("late")] }),
+        (e: unknown) => e instanceof batches.BatchError && e.status === 401,
+      );
+      // Keep the revocation uncommitted until the submission reaches its key check.
+      await until(async () => (await t.execute(sql`SELECT 1 FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`)).rowCount, n => !!n);
+    });
+    await submission;
+  });
+
+  await t.test("tenant deletion cancels queued work, releases running and suspended holds, and erases its batches", async () => {
+    const { deleteTenant } = await import("../src/tenant-delete.ts");
+    const { batchMeterAttempt, reserveCall, closeCall } = await import("../src/model-usage.ts");
+    busyFollowup = 0;
+    const tool = await create([item("resume", { ...params("retry second round"), tools: [{ type: "web_search_20250305", name: "web_search" }] })]);
+    await tick();
+    const suspended = await until(() => orm.execute(sql`SELECT u.id FROM model_usage u JOIN message_batch_requests r ON u.batch_attempt = r.attempt
+      WHERE r.batch_id = ${tool.id} AND r.state = 'pending' AND r.continuation IS NOT NULL AND u.status = 'open'`), r => !!r.rowCount);
+
+    const b = await create([item("running"), item("pending")]);
+    const attempt = crypto.randomUUID();
+    await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${attempt}, attempts = 1,
+      started_at = now(), heartbeat = now() WHERE batch_id = ${b.id} AND custom_id = 'running'`);
+    const reserve = (fund?: import("../src/model-usage.ts").OpenCall["fund"]) => batchMeterAttempt.run(attempt, () => reserveCall({
+      tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 1, priceVersion: 1, customer: "delete-test", payerReason: "pot", fund,
+    }, 0));
+    const hold = await reserve();
+    assert.ok(hold.ok);
+    const kept = await create([item("pending")], 1);
+    const { rows: before } = await orm.execute(sql`SELECT id FROM message_batches WHERE tenant = ${tenant}`);
+    const remove = () => deleteTenant(tenant, { confirm: tenant, by: "batch-test" });
+    const { meterClose, meterCloseFacts } = billing;
+    try {
+      billing.meterCloseFacts = async () => ({ tenant, waived: null });
+      billing.meterClose = async () => { throw new Error("funded hold close failed"); };
+      await assert.rejects(remove(), /funded hold close failed/);
+      assert.equal((await batches.getBatch(tenant, b.id)).counts.canceled, 2);
+      assert.equal((await batches.getBatch(tenant, tool.id)).counts.canceled, 1);
+      await assert.rejects(reserve(async () => assert.fail("a canceled attempt reached funding")), /batch attempt has ended/);
+
+      const refunds: number[] = [];
+      billing.meterClose = async (_t, _tenant, id, o) => {
+        assert.equal(id, hold.id);
+        refunds.push(o.costUsd);
+      };
+      await remove();
+      // A late provider reply cannot charge the released hold again.
+      await closeCall(hold.id, { estimated: true, costUsd: 1 });
+      assert.deepEqual(refunds, [0]);
+    } finally {
+      billing.meterCloseFacts = meterCloseFacts;
+      billing.meterClose = meterClose;
+    }
+
+    const ids = [hold.id, ...suspended.rows.map(r => r.id)];
+    const closed = await orm.execute(sql`SELECT status, cost_usd::float AS cost, batch_attempt FROM model_usage WHERE id IN (${sql.join(ids.map(id => sql`${id}`), sql`,`)})`);
+    assert.deepEqual(closed.rows, ids.map(() => ({ status: "closed", cost: 0, batch_attempt: null })));
+    assert.equal((await orm.execute(sql`SELECT usd::float AS usd FROM model_spend WHERE tenant = ${tenant} AND scope LIKE 'custday:delete-test:%'`)).rows[0].usd, 0);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batches WHERE tenant = ${tenant}`)).rowCount, 0);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id IN (${sql.join(before.map(r => sql`${r.id}`), sql`,`)})`)).rowCount, 0);
+    assert.equal((await batches.getBatch(other, kept.id)).counts.processing, 1);
+    assert.equal((await orm.execute(sql`SELECT state FROM message_batch_requests WHERE batch_id = ${kept.id}`)).rows[0].state, "pending");
+  });
 });

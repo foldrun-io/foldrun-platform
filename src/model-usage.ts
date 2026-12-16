@@ -247,13 +247,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       return no ? { ok: false, reason: no.message, spentUsd: 0, capUsd, refusal: no } : null;
     } : undefined;
     for (let round = 0; ; round++) {
-      const got = await holdCall(call.tenant, scopes, fund, async (t) => {
-        const batchAttempt = batchMeterAttempt.getStore();
-        if (batchAttempt) {
-          const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
-            WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${call.tenant} FOR SHARE OF r`);
-          if (!live.rowCount) throw new Error("the batch attempt has ended");
-        }
+      const got = await holdCall(call.tenant, scopes, fund, async (t, batchAttempt) => {
         await t.insert(modelUsage).values({
           id, batchAttempt,
           tenant: row.tenant,
@@ -591,10 +585,18 @@ async function holdCall(
   tenant: string,
   scopes: { scope: string; add: number; cap: number | null; full: (spent: number, cap: number) => Reserved }[],
   fund: ((t: Db) => Promise<Reserved | null>) | undefined,
-  insert: (t: Db) => Promise<unknown>,
+  insert: (t: Db, batchAttempt: string | undefined) => Promise<unknown>,
 ): Promise<"ok" | "missing" | Reserved> {
   try {
     return await tx(async (t) => {
+      // Cancellation locks the request before its usage rows. A new hold must
+      // wait here before taking ledger or spend locks needed by an in-flight close.
+      const batchAttempt = batchMeterAttempt.getStore();
+      if (batchAttempt) {
+        const live = await t.execute(sql`SELECT 1 FROM message_batch_requests r JOIN message_batches b ON b.id = r.batch_id
+          WHERE r.state = 'running' AND r.attempt = ${batchAttempt} AND b.tenant = ${tenant} FOR SHARE OF r`);
+        if (!live.rowCount) throw new Error("the batch attempt has ended");
+      }
       await counting(t, tenant);
       if (fund) {
         const no = await fund(t);
@@ -605,7 +607,7 @@ async function holdCall(
         if (got === "missing") throw new Rollback("missing");
         if (got !== "ok") throw new Rollback(sc.full(got.spent, sc.cap ?? 0));
       }
-      await insert(t);
+      await insert(t, batchAttempt);
       return "ok" as const;
     });
   } catch (err) {

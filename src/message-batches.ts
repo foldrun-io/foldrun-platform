@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { databaseDown } from "./key-cache.ts";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import type { PoolClient } from "pg";
 import type { ToolContinuation } from "./server-tools.ts";
@@ -91,6 +91,11 @@ export async function createBatch(tenant: string, keyId: string, customer: strin
   const counts = { processing: items.length - errored, succeeded: 0, errored, expired: 0, canceled: 0 };
   return ormRequired().transaction(async t => {
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"message-batches:" + tenant}, 0))`);
+    // A submission authenticated before deletion either commits before key revocation
+    // (and is swept) or sees the revocation here after waiting for it.
+    const key = await t.execute(sql`SELECT 1 FROM api_keys WHERE tenant = ${tenant} AND id = ${keyId}
+      AND revoked_at IS NULL AND deleted_at IS NULL FOR SHARE`);
+    if (!key.rowCount) throw new BatchError(401, "the submitting API key is no longer active");
     const active = await t.$count(batches, and(eq(batches.tenant, tenant), sql`status <> 'ended'`));
     if (active >= limit("in_progress_per_team")) throw new BatchError(429, "this team has reached its limit of batches in progress");
     const [b] = await t.insert(batches).values({ id: "msgbatch_" + crypto.randomUUID().replaceAll("-", ""), tenant, keyId, customer, headers, apiVersion,
@@ -143,15 +148,18 @@ async function moveCounts(t: Db, b: Batch, type: keyof Omit<BatchCounts, "proces
     endedAt: counts.processing ? null : sql`now()`, cancelInitiatedAt: b.cancelInitiatedAt }).where(eq(batches.id, b.id)).returning();
   return updated;
 }
-async function stopPending(t: Db, client: PoolClient, b: Batch, type: "canceled" | "expired") {
-  const suspended = await t.select({ attempt: requests.attempt, loginUsage: requests.loginUsage }).from(requests)
-    .where(and(eq(requests.batchId, b.id), eq(requests.state, "pending"), sql`attempt IS NOT NULL`));
-  for (const row of suspended) {
-    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE batch_attempt = ${row.attempt}`);
+async function stopRequests(t: Db, client: PoolClient, b: Batch, type: "canceled" | "expired", states: ("pending" | "running")[] = ["pending"]) {
+  const target = and(eq(requests.batchId, b.id), inArray(requests.state, states));
+  // reserveCall holds a share lock on the running request until its hold commits.
+  // Lock the attempt before looking for its holds, so a late reserve cannot escape.
+  const attempts = await t.select({ attempt: requests.attempt, loginUsage: requests.loginUsage }).from(requests)
+    .where(and(target, sql`attempt IS NOT NULL`)).for("update");
+  for (const row of attempts) {
+    await t.execute(sql`UPDATE model_usage SET batch_billable = false WHERE tenant = ${b.tenant} AND batch_attempt = ${row.attempt}`);
     await recordLoginUsage(client, row.loginUsage, false);
   }
   const r = await t.update(requests).set({ state: type, continuation: null, loginUsage: null, attempt: null, result: { type }, endedAt: sql`now()` })
-    .where(and(eq(requests.batchId, b.id), eq(requests.state, "pending")));
+    .where(target);
   return moveCounts(t, b, type, r.rowCount ?? 0);
 }
 export function cancelBatch(tenant: string, id: string) {
@@ -162,8 +170,27 @@ export function cancelBatch(tenant: string, id: string) {
       FROM message_batches WHERE id = ${id}`)).rows as { at: Date | string; expired: boolean }[];
     b.cancelInitiatedAt ??= new Date(clock.at);
     b.status = "canceling";
-    return stopPending(t, client, b, clock.expired ? "expired" : "canceled");
+    return stopRequests(t, client, b, clock.expired ? "expired" : "canceled");
   });
+}
+
+/** Called in the transaction that revokes the team's keys, taking the same parent locks as the workers. */
+export async function cancelTenantBatchRequests(t: Db, client: PoolClient, tenant: string) {
+  const active = await t.select().from(batches).where(and(eq(batches.tenant, tenant), sql`status <> 'ended'`)).orderBy(batches.id).for("update");
+  for (const b of active) await stopRequests(t, client, b, "canceled", ["pending", "running"]);
+}
+
+export async function deleteTenantBatches(tenant: string) {
+  const db = ormRequired();
+  // closeCall takes its own transaction for the counters and any funded hold.
+  // The cancellation decision is durable, so a failed close can be retried on the next delete.
+  const holds = await db.execute(sql`SELECT id FROM model_usage WHERE tenant = ${tenant}
+    AND batch_attempt IS NOT NULL AND batch_billable = false AND status = 'open'`);
+  for (const row of holds.rows) await closeCall(String(row.id), { estimated: true, costUsd: 0 });
+  // Spare a new account provisioned under the same name after revocation.
+  // The FK removes each deleted batch's requests, including stored results and continuations.
+  await db.delete(batches).where(and(eq(batches.tenant, tenant), sql`NOT EXISTS (
+    SELECT 1 FROM api_keys k WHERE k.tenant = ${batches.tenant} AND k.id = ${batches.keyId} AND k.revoked_at IS NULL)`));
 }
 export function deleteBatch(tenant: string, id: string) {
   return ormRequired().transaction(async t => {
@@ -297,7 +324,7 @@ async function maintenance(staleMs: number) {
   await txHolding(async (t, client) => {
     const due = await t.select().from(batches).where(sql`status = 'in_progress' AND expires_at <= now()
       AND EXISTS (SELECT 1 FROM message_batch_requests WHERE batch_id = message_batches.id AND state = 'pending')`).limit(10).for("update", { skipLocked: true });
-    for (const b of due) await stopPending(t, client, b, "expired");
+    for (const b of due) await stopRequests(t, client, b, "expired");
     const old = await t.select().from(batches).where(sql`NOT purged AND status = 'ended' AND created_at <= now() - interval '29 days'`).limit(10).for("update", { skipLocked: true });
     for (const b of old) {
       await t.delete(requests).where(eq(requests.batchId, b.id));
