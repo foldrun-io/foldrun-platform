@@ -372,4 +372,20 @@ if (!url) {
     assert.equal((await boxes.readContainer(alive.c.id))?.state, "live");
     assert.ok(f.deleted.includes(`${t}-oom`));
   });
+
+  test("on Postgres: a team deleted, or a container ended, while a call runs charges the last idle only to that send", async () => {
+    const t = tenant();
+    const { c, tailId, next } = await tailAndNext(t, "d");
+    await orm().execute(sql`UPDATE code_jobs SET state = 'sent', sent_at = now() - interval '55 seconds' WHERE id = ${next}`);
+    await boxes.endTenantContainers(t);
+    await boxes.closeEndedTails();
+    assert.ok([44, 45, 46].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
+    const t2 = tenant();
+    const e = await tailAndNext(t2, "e");
+    await orm().execute(sql`UPDATE code_jobs SET state = 'sent', sent_at = now() - interval '80 seconds' WHERE id = ${e.next}`);
+    await boxes.endContainer(e.c.id);
+    await boxes.closeEndedTails();
+    assert.ok([19, 20, 21].includes(Number(await idleOf(e.tailId))), String(await idleOf(e.tailId)));
+    void c;
+  });
 }

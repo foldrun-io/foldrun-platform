@@ -793,8 +793,32 @@ test("the sweep reconciles dead pods first, so a pod that died before its idle d
   await settle();
   // Idle past five minutes now, but its pod died 280 s ago (20 s after the call ended).
   boxes.patchContainerForTests(c.id, { podName: "pod-sw", podAt: Date.now() - 400_000, lastEndAt: Date.now() - 301_000 });
-  await boxes.sweepCodeContainers(f.deps.deletePod, () => true, Date.now(), async () => new Map([["pod-sw", { phase: "Failed", stoppedAt: Date.now() - 281_000 }]]));
+  assert.equal(await boxes.sweepCodeContainers(f.deps.deletePod, () => true, Date.now(), async () => new Map([["pod-sw", { phase: "Failed", stoppedAt: Date.now() - 281_000 }]])), 1, "counted");
   const idle = Number((await cj.getCodeJob("cj_sw"))?.result?.idle_seconds);
   assert.ok(idle >= 19 && idle <= 21, String(idle));
 });
 
+
+test("a team deleted while a call runs in its container charges the last call's idle only to that call's send", async () => {
+  const { c } = await tailThenNext("cj_t5", "cj_n5");
+  const end = Date.now() - 200_000;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_n5", lastEndAt: end });
+  cj.patchJobForTests("cj_n5", { state: "sent", sentAt: end + 45_000 });
+  await boxes.endTenantContainers("acme");
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_t5"))?.result?.idle_seconds, 45);
+});
+
+test("a lost worker's cut call (its pod deleted when its stream broke) is charged no idle after it", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  await inBox("cj_cut", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  const j = (await cj.getCodeJob("cj_cut"))!;
+  boxes.patchContainerForTests(c.id, { busyJob: "cj_cut", tailJob: null, lastEndAt: null });
+  cj.patchJobForTests("cj_cut", { finishedAt: Date.now() - 60_000, result: { ...j.result!, cut: true } as never });
+  await boxes.sweepCodeContainers(f.deps.deletePod, () => false);
+  assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+  assert.ok(!(await cj.getCodeJob("cj_cut"))?.result?.idle_seconds);
+});

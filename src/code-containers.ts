@@ -288,22 +288,29 @@ export async function containerPodDropped(id: string, job: string, pod: string |
     WHERE id = ${id} AND busy_job = ${job}`);
 }
 
+/** When an ending container's last call's idle ended: the send of the call it is busy with (that idle's next call),
+ *  else now. Read from the row's values before the end's write (SET sees the old row). */
+const IDLE_END_SQL = sql.raw(`CASE WHEN c.tail_job IS NOT NULL AND c.tail_job IS DISTINCT FROM c.busy_job THEN coalesce((SELECT s.sent_at FROM code_jobs s WHERE s.id = c.busy_job), now()) ELSE now() END`);
+async function idleEndMem(c: CodeContainer): Promise<number> {
+  if (!c.tailJob || !c.busyJob || c.tailJob === c.busyJob) return Date.now();
+  return (await getCodeJob(c.busyJob).catch(() => null))?.sentAt ?? Date.now();
+}
+
 /** The container ends (its pod lost, broken, idle, past its life or expiry): nothing runs in it again. Its pod's name,
  *  for the caller to delete; null when it had none or was already ended. */
 export async function endContainer(id: string): Promise<string | null> {
-  // A call sent into it ended the last call's idle at its send: charged so, not to the container's end. Not closed (a
-  // failed write): thrown, so the container is not ended past that boundary (the worker retries; the sweep waits).
-  await closeTailBeforeNext(id, false);
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || c.state !== "live") return null;
     const pod = c.podName;
-    Object.assign(c, { state: "ended", busyJob: null, endedAt: Date.now(), podName: null, podIp: null, tokenSealed: null, podAt: null });
+    Object.assign(c, { state: "ended", busyJob: null, endedAt: await idleEndMem(c), podName: null, podIp: null, tokenSealed: null, podAt: null });
     return pod;
   }
+  // Its end, for its last call's idle (closeEndedTails): a call sent into it ended that idle at its send — the
+  // boundary kept in the same write that clears the busy call, so the idle never runs over the next call's run.
   const r = await ormRequired().execute(sql`
     WITH old AS (SELECT pod_name FROM code_containers WHERE id = ${id} AND state = 'live' FOR UPDATE)
-    UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
+    UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = ${IDLE_END_SQL}, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
     FROM old WHERE c.id = ${id} RETURNING old.pod_name`);
   return (r.rows as { pod_name: string | null }[])[0]?.pod_name ?? null;
 }
@@ -317,10 +324,17 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   const pods: (string | null)[] = [];
   // Pods that died between calls first (each sweep, the tick's and housekeeping's): their containers end when the
   // pod stopped, so idle is charged only while a pod lived. One cluster listing, only when a container holds a pod.
+  // The cluster not answering: the sweep goes on (at most the idle allowance is charged, as without the check). The
+  // check failing on what the cluster said: the sweep stops for this pass, so a pod known dead is never ended late.
+  let reconciled = 0;
   if (podStates && [...(await liveContainerPods()).values()].some((c) => c.pod)) {
     const asOf = Date.now();
     const states = await podStates().catch(() => null);
-    if (states) await reconcileContainerPods(states, deletePod, asOf).catch((err) => opsError("code_container.reconcile_failed", err));
+    if (states) {
+      const n = await reconcileContainerPods(states, deletePod, asOf).catch((err) => (opsError("code_container.reconcile_failed", err), null));
+      if (n === null) return 0;
+      reconciled = n;
+    }
   }
   // First: the last call's idle in each container whose next call has gone out (a few seconds ago, past the moment a
   // send can still be taken back) is charged and settled now, not when that next call ends.
@@ -340,7 +354,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       if (lost) {
         // Its worker wrote the outcome and was lost before freeing it: the idle since that call ended is charged to it.
         const j = await getCodeJob(c.busyJob!).catch(() => null);
-        if (j?.state === "done" && j.settledAt === null && j.finishedAt) Object.assign(c, { tailJob: j.id, lastEndAt: j.finishedAt });
+        if (j?.state === "done" && j.settledAt === null && j.finishedAt && !(j.result as { cut?: boolean } | null)?.cut) Object.assign(c, { tailJob: j.id, lastEndAt: j.finishedAt });
       }
       if (idle || old || lost || c.expiresAt <= now) pods.push(await endContainer(c.id).catch((err) => (opsError("code_container.end_failed", err), null)));
     }
@@ -351,7 +365,8 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
       WITH due AS (
         SELECT c.id, c.pod_name, bj.id AS done_job, bj.finished_at AS done_at FROM code_containers c
         -- A lost worker's call that is done (its outcome written, the container never freed): its idle since is charged.
-        LEFT JOIN code_jobs bj ON bj.id = c.busy_job AND bj.state = 'done' AND bj.settled_at IS NULL
+        -- Not a cut one: its pod was deleted when its stream broke, so no idle came after it.
+        LEFT JOIN code_jobs bj ON bj.id = c.busy_job AND bj.state = 'done' AND bj.settled_at IS NULL AND NOT coalesce((bj.result->>'cut')::boolean, false)
         WHERE c.state = 'live'
           -- Its last call's idle still open behind a sent call: closed first (closeSentTails), never ended over it.
           AND NOT (c.tail_job IS NOT NULL AND c.tail_job <> c.busy_job AND EXISTS (SELECT 1 FROM code_jobs s WHERE s.id = c.busy_job AND s.sent_at IS NOT NULL))
@@ -376,7 +391,7 @@ export async function sweepCodeContainers(deletePod: (pod: string) => Promise<vo
   }));
   // The idle after each ended container's last call, to its end: charged to that call (and any left by a crash).
   await closeEndedTails().catch((err) => opsError("code_container.tail_failed", err));
-  return pods.length;
+  return pods.length + reconciled;
 }
 
 /** Free containers whose pod died between calls (OOM-killed, crashed, deleted): ended, at the moment it stopped, so
@@ -412,7 +427,7 @@ export async function reconcileContainerPods(pods: Map<string, { phase: string; 
     const r = await ormRequired().execute(sql`
       UPDATE code_containers SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
         ended_at = least(now(), greatest(coalesce(last_end_at, created_at), coalesce(${at}::timestamptz, coalesce(last_end_at, created_at))))
-      WHERE id = ${id} AND state = 'live' AND busy_job IS NULL AND pod_name = ${pod}`).catch((err) => (opsError("code_container.reconcile_failed", err), { rowCount: 0 }));
+      WHERE id = ${id} AND state = 'live' AND busy_job IS NULL AND pod_name = ${pod}`);
     if ((r.rowCount ?? 0) === 1) gone.push(pod);
   }
   for (const p of gone) if (pods.has(p)) await deletePod(p).catch((err) => opsError("code_container.pod_delete_failed", err));
@@ -548,11 +563,11 @@ export async function liveCodeContainerIds(): Promise<Set<string>> {
 /** An account being deleted: its containers end (its pods go with the account's code pods). */
 export async function endTenantContainers(tenant: string, q?: Q): Promise<void> {
   if (!databaseEnabled()) {
-    for (const c of mem.values()) if (c.tenant === tenant && c.state === "live") Object.assign(c, { state: "ended", busyJob: null, endedAt: Date.now(), podName: null, podIp: null, tokenSealed: null, podAt: null });
+    for (const c of mem.values()) if (c.tenant === tenant && c.state === "live") Object.assign(c, { state: "ended", busyJob: null, endedAt: await idleEndMem(c), podName: null, podIp: null, tokenSealed: null, podAt: null });
     return;
   }
   await (q ?? ormRequired()).execute(sql`
-    UPDATE code_containers SET state = 'ended', busy_job = NULL, ended_at = now(), pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
+    UPDATE code_containers c SET state = 'ended', busy_job = NULL, ended_at = ${IDLE_END_SQL}, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL
     WHERE tenant = ${tenant} AND state = 'live'`);
 }
 
