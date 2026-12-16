@@ -41,7 +41,7 @@ import type { PodSize } from "./pod-sizes.ts";
 import { setting } from "./settings.ts";
 import { billing } from "./billing.ts";
 import { closeUntilLanded, touchCall } from "./model-usage.ts";
-import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, USABLE_SQL, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
+import { CONTAINER_IDLE_S, CONTAINER_POD_LIFE_S, containersHoldingRoom, containerCallEnded, containerPodDropped, containerCallReleased, busyContainerOf, liveContainerCountMem, lockTeamContainers, USABLE_SQL, endContainer, isTailPending, newContainerToken, openContainerToken, readContainer, setContainerPod, takeContainerForJob } from "./code-containers.ts";
 
 export const JOB_CHANNEL = "foldrun_code_job";
 export const DONE_CHANNEL = "foldrun_code_done";
@@ -333,9 +333,10 @@ const ms = (d: Date | string) => new Date(d).getTime();
 /** A container call's not_before is kept 36,525 days (about 100 years) ahead in the table (read back without it): a worker from before
  *  containers (a rolling deploy) claims only rows due by not_before, so it never takes one and runs it in a throwaway
  *  pod. Every write and read of not_before here goes through it. */
-const HIDE_DAYS = 36_525;
-const HIDE = sql.raw(`(CASE WHEN container_id IS NULL THEN interval '0' ELSE interval '${HIDE_DAYS} days' END)`);
-const HIDE_MS = HIDE_DAYS * 86_400_000;
+// In seconds, not days: a fixed length whatever the database's time zone (a day across a clock change is not 24 h).
+const HIDE_S = 36_525 * 86_400;
+const HIDE = sql.raw(`(CASE WHEN container_id IS NULL THEN interval '0' ELSE make_interval(secs => ${HIDE_S}) END)`);
+const HIDE_MS = HIDE_S * 1000;
 const fromRow = (r: Row): CodeJob => ({
   id: r.id, tenant: r.tenant, keyId: r.key_id, customer: r.customer, invocation: r.invocation, fingerprint: r.fingerprint, input: r.input, options: r.options, size: r.size, rates: r.rates, containerId: r.container_id ?? null,
   holdId: r.hold_id, hold2Id: r.hold2_id ?? null, holdUsd: r.hold_usd === null || r.hold_usd === undefined ? null : Number(r.hold_usd), state: r.state, cancelRequested: r.cancel_requested, worker: r.worker, podName: r.pod_name, result: r.result, error: r.error,
@@ -427,6 +428,9 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
     return job;
   }
   await ormRequired().transaction(async (t) => {
+    // A one-call job counts the team's containers: their rows locked first (before the global lock, so a claim's
+    // take, which may wait on the cluster, never holds every team up), then counted on a fresh read.
+    if (!inBox) await lockTeamContainers(t, o.tenant);
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
     await expireLateCodeJobs(t);
     // A key revoked (its account being deleted, or the key itself) takes no new claim: checked under the lock the
@@ -454,7 +458,7 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
       INSERT INTO code_jobs (id, tenant, key_id, customer, invocation, fingerprint, input, options, size, rates, container_id, hold_id, state, not_before, start_deadline, deadline, created_at)
       VALUES (${job.id}, ${job.tenant}, ${job.keyId}, ${job.customer}, ${job.invocation}, ${job.fingerprint}, ${JSON.stringify(job.input)}::jsonb, ${JSON.stringify(job.options)}::jsonb,
         ${JSON.stringify(job.size)}::jsonb, ${job.rates ? JSON.stringify(job.rates) : null}::jsonb, ${job.containerId}, ${job.holdId}, ${job.state},
-        now() + (CASE WHEN ${job.containerId}::text IS NULL THEN interval '0' ELSE interval '36525 days' END), now() + make_interval(secs => ${startMs / 1000}), now() + make_interval(secs => ${lifeMs / 1000}), now())
+        now() + (CASE WHEN ${job.containerId}::text IS NULL THEN interval '0' ELSE make_interval(secs => ${HIDE_S}) END), now() + make_interval(secs => ${startMs / 1000}), now() + make_interval(secs => ${lifeMs / 1000}), now())
       ON CONFLICT DO NOTHING RETURNING *`);
     if ((ins.rowCount ?? 0) !== 1) throw dup();
     Object.assign(job, fromRow((ins.rows as Row[])[0]!));
@@ -547,7 +551,10 @@ export async function expireLateCodeJobs(q: { execute: ReturnType<typeof ormRequ
   await q.execute(sql`
     WITH up AS (
       UPDATE code_jobs SET state = 'failed', charge_usd = 0, input = '{"command":""}'::jsonb, error = 'timeout: it did not start before its start deadline; nothing ran', finished_at = now()
-      WHERE state IN ('queued', 'running') AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) RETURNING id)
+      -- Rows a claim holds are skipped (it fails a late one itself): an admission here never waits on a claim that
+      -- waits on the container rows the admission locked.
+      WHERE id IN (SELECT id FROM code_jobs WHERE state IN ('queued', 'running') AND start_deadline < now() AND (${id}::text IS NULL OR id = ${id}) FOR UPDATE SKIP LOCKED)
+      RETURNING id)
     SELECT pg_notify(${DONE_CHANNEL}, id) FROM up`);
   // A claim whose price was never held, or whose gateway died at the meter: failed, free, after two minutes (when
   // activation refuses it too) — it never keeps a key's slot or its Idempotency-Key past that.
@@ -780,13 +787,10 @@ async function claim(deps: CodeJobDeps, now = Date.now(), onlyTenant: string | n
     let hasPod = false;
     if (job.containerId) {
       // Taking a container changes whether it counts toward the team's "code_run at once" (busy counts; free past its
-      // idle does not): under the admission's lock, so a new container is never admitted into the place it takes.
-      // Tried, not waited for (an admission holding it may wait on this row): taken a moment later instead.
-      const lock = await t.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext('code-jobs')) AS ok`);
-      if (!(lock.rows as { ok: boolean }[])[0]?.ok) {
-        await t.execute(sql`UPDATE code_jobs SET not_before = now() + interval '200 milliseconds' + ${HIDE} WHERE id = ${job.id}`);
-        return { ...job, state: "queued" as const, worker: null };
-      }
+      // idle does not). No global lock here (the room check below may wait on the cluster): an admission locks the
+      // team's live container rows before it counts (lockTeamContainers), so it waits for this take to commit, or
+      // this take waits for it; and the take judges idleness on the clock after its row lock (clock_timestamp), so it
+      // never takes one an admission already counted out.
       const took = await takeContainerForJob({ id: job.id, tenant: job.tenant, containerId: job.containerId }, t);
       if ("gone" in took) return fail(`invalid_tool_input: ${took.gone}`);
       if ("wait" in took) {

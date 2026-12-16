@@ -402,19 +402,34 @@ if (!url) {
     assert.equal((await cj.getCodeJob(id))?.state, "done");
   });
 
-  test("on Postgres: a claim into a container steps back while an admission holds the queue's lock (never two in the last place)", async () => {
+  test("on Postgres: a claim into a container waits for an admission counting the team (never two in the last place); other teams never wait", async () => {
     const t = tenant();
     const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
     const id = `cj_${t}_lk`;
     await queue(t, id, c.id);
-    await orm().transaction(async (tx) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
-      const j = await cj.claimForTests(deps().d, t);
-      assert.equal(j?.state, "queued");
-      assert.equal((await boxes.readContainer(c.id))?.busyJob, null, "not taken");
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const admission = orm().transaction(async (tx) => {
+      await boxes.lockTeamContainers(tx, t);
+      locked();
+      await held;
     });
+    await isLocked;
+    const f = deps();
+    let done = false;
+    const claiming = cj.claimForTests(f.d, t).then((j) => ((done = true), j));
     await new Promise((r) => setTimeout(r, 300));
-    await run(deps(), t);
+    assert.equal(done, false, "the take waits for the admission");
+    // Another team's admission is not held up by it (no global lock taken by the claim).
+    const other = tenant();
+    created(await boxes.createCodeContainer({ tenant: other, keyId: null, customer: null, size: SMALL }));
+    release();
+    await admission;
+    const j = await claiming;
+    assert.equal(j?.state, "running");
+    await cj.runCodeJob(j!, f.d);
     assert.equal((await cj.getCodeJob(id))?.state, "done");
   });
 }

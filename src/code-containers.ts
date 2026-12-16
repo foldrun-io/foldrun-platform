@@ -97,6 +97,13 @@ export const USABLE_SQL = sql`c.state = 'live' AND c.expires_at > now() AND (c.b
   coalesce(c.last_end_at, c.created_at) >= now() - make_interval(secs => ${CONTAINER_IDLE_S})
   AND (c.pod_at IS NULL OR c.pod_at > now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}))))`;
 
+/** An admission's first step: the team's live container rows share-locked, in id order (a claim taking one holds it
+ *  for update until it commits: the admission waits for it and then counts it busy; a claim after waits for the
+ *  admission). Taken before the global admission lock, so a wait here never holds other teams up. */
+export async function lockTeamContainers(t: Q, tenant: string): Promise<void> {
+  await t.execute(sql`SELECT 1 FROM code_containers WHERE tenant = ${tenant} AND state = 'live' ORDER BY id FOR SHARE`);
+}
+
 /** In-process only, and synchronous (no await between a check and its insert): a team's usable containers. */
 export function liveContainerCountMem(tenant: string, now = Date.now()): number {
   return [...mem.values()].filter((c) => c.tenant === tenant && usable(c, now)).length;
@@ -116,8 +123,10 @@ export async function createCodeContainer(o: { tenant: string; keyId: string | n
     mem.set(id, { id, tenant: o.tenant, keyId: o.keyId, customer: o.customer, size: o.size, state: "live", podName: null, podIp: null, tokenSealed: null, podAt: null, tailJob: null, busyJob: null, lastEndAt: null, createdAt: now, expiresAt, endedAt: null });
     return { id, expiresAt };
   }
-  // Counted and inserted under the code queue's lock, so two at once never both take the last place.
+  // Counted and inserted under the code queue's lock, so two at once never both take the last place; the team's
+  // container rows locked before it, so a claim taking one is waited for (and counted) or waits for this.
   return ormRequired().transaction(async (t) => {
+    await lockTeamContainers(t, o.tenant);
     await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext('code-jobs'))`);
     // One-call jobs that can no longer start are failed first (as a code_run's admission does): they hold no place.
     await expireLateCodeJobs(t);
@@ -183,10 +192,13 @@ export async function takeContainerForJob(job: { id: string; tenant: string; con
     return { take: true, hasPod: !!c.podName };
   }
   const q = t ?? ormRequired();
+  // Locked first, then judged on the clock now (clock_timestamp, not the transaction's start): an admission that
+  // counted it out while this waited is never contradicted by an older clock.
+  await q.execute(sql`SELECT 1 FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
   const r = await q.execute(sql`
-    SELECT *, expires_at <= now() AS expired, coalesce(pod_at <= now() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
-      (coalesce(last_end_at, created_at) < now() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
-    FROM code_containers WHERE id = ${job.containerId} FOR UPDATE`);
+    SELECT *, expires_at <= clock_timestamp() AS expired, coalesce(pod_at <= clock_timestamp() - make_interval(secs => ${CONTAINER_POD_LIFE_S - CONTAINER_POD_RETIRE_S}), false) AS old,
+      (coalesce(last_end_at, created_at) < clock_timestamp() - make_interval(secs => ${CONTAINER_IDLE_S})) AS idle
+    FROM code_containers WHERE id = ${job.containerId}`);
   const row = (r.rows as (Row & { expired: boolean; old: boolean; idle: boolean })[])[0];
   if (!row || row.tenant !== job.tenant) return { gone: "no such container" };
   if (row.state !== "live" || row.expired) return { gone: "the container has ended or expired" };
