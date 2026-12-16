@@ -47,6 +47,25 @@ export async function sweepCliLoginsDb(on?: Db): Promise<number> {
   return Number(n);
 }
 
+/**
+ * The sweep, and what it swept that a person had approved but no app collected: their sealed grants, so the
+ * keys minted for them are revoked rather than left live with no holder (16 Dec 2026, OAuth sign-in: a
+ * terminal closed after its browser approved). `waiting`: the requests still live, as sweepCliLoginsDb says.
+ */
+export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: number; uncollected: Record<string, unknown>[] }> {
+  const q = on ?? ormRequired();
+  const gone = await q.delete(cliLogins).where(lte(cliLogins.expiresAt, new Date())).returning({ status: cliLogins.status, grant: cliLogins.grant });
+  const [{ n }] = await q.select({ n: count() }).from(cliLogins);
+  const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
+  return { waiting: Number(n), uncollected };
+}
+
+/** A request gone at once (an app's OAuth sign-in denied: nothing will poll it, so it would hold a place). */
+export async function deleteCliLoginDb(code: string, on?: Db): Promise<void> {
+  const q = on ?? ormRequired();
+  await q.delete(cliLogins).where(eq(cliLogins.code, code));
+}
+
 /** Insert a request; false when its code is already taken, so the caller draws another. */
 export async function insertCliLoginDb(row: Omit<CliLoginRow, "grant">, on?: Db): Promise<boolean> {
   const q = on ?? ormRequired();
@@ -116,7 +135,7 @@ export async function decideCliLoginDb(
 export async function pollCliLoginDb(
   id: string,
   on?: Db,
-): Promise<{ state: "pending" } | { state: "expired" } | { state: "decided"; row: CliLoginRow }> {
+): Promise<{ state: "pending" } | { state: "expired"; uncollected?: Record<string, unknown> } | { state: "decided"; row: CliLoginRow }> {
   const q = on ?? ormRequired();
   const now = new Date();
   const [taken] = await q
@@ -125,9 +144,11 @@ export async function pollCliLoginDb(
     .where(and(eq(cliLogins.id, id), inArray(cliLogins.status, ["approved", "denied"]), gt(cliLogins.expiresAt, now)))
     .returning();
   if (taken) return { state: "decided", row: asRow(taken) };
-  const [r] = await q.select({ expiresAt: cliLogins.expiresAt }).from(cliLogins).where(eq(cliLogins.id, id));
+  const [r] = await q.select({ expiresAt: cliLogins.expiresAt, status: cliLogins.status, grant: cliLogins.grant }).from(cliLogins).where(eq(cliLogins.id, id));
   if (r && r.expiresAt > now) return { state: "pending" };
   if (r) await q.delete(cliLogins).where(eq(cliLogins.id, id));
+  // Approved and never collected: its grant, so the caller revokes the key minted for it (16 Dec 2026).
+  if (r && r.status === "approved" && r.grant && typeof r.grant === "object") return { state: "expired", uncollected: r.grant as Record<string, unknown> };
   return { state: "expired" };
 }
 
