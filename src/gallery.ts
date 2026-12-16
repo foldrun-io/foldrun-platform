@@ -30,10 +30,14 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
+import { fileBytes, type SentFile } from "../../foldrun-core/src/deploy-file.ts";
 import { libraryDir, writeLibraryFile } from "../../foldrun-core/src/library.ts";
 import { listRevisionsLocal as listRevisions } from "../../foldrun-core/src/history.ts";
 import { listTenants, writeWorkspaceFile } from "../../foldrun-core/src/store.ts";
 import { cacheEnabled, cacheConnected, takeLease, releaseLease } from "./cache.ts";
+
+type GalleryFile = SentFile & { file: string };
+const writeContent = (file: SentFile) => file.encoding ? fileBytes(file) : file.content;
 
 export interface GalleryTool {
   name: string;
@@ -55,14 +59,14 @@ export interface GalleryTool {
    * `run:` path; a workspace install rewrites it to the workspace prefix,
    * because the wrapper travels with the code it points at.
    */
-  wrapper?: { file: string; content: string };
+  wrapper?: GalleryFile;
   /**
    * More files beside the definition, on the entry's own shelf: `web` runs
    * one program per action; a skill carries its references/ and assets/.
    * Laid down, installed, copied and compared with the wrapper, everywhere
    * it is.
    */
-  extra?: { file: string; content: string }[];
+  extra?: GalleryFile[];
 }
 
 // web: one tool, eight actions (2026-09-29). Each action is its own program
@@ -255,7 +259,7 @@ export function galleryTemplate(
   kind: GalleryTool["kind"],
   template: string,
   name: string,
-): { file: string; content: string }[] | null {
+): GalleryFile[] | null {
   const tool = GALLERY.find((t) => t.name === template && t.kind === kind);
   if (!tool) return null;
   const rename = (text: string) =>
@@ -272,7 +276,7 @@ export function galleryTemplate(
     const folder = tool.file.slice(0, tool.file.indexOf("/"));
     return [
       { file: tool.file.replace(`${folder}/`, `${name}/`), content: rename(tool.content) },
-      ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ file: f.file.replace(`${folder}/`, `${name}/`), content: f.content })),
+      ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ ...f, file: f.file.replace(`${folder}/`, `${name}/`) })),
     ];
   }
   const ext = tool.file.slice(tool.file.lastIndexOf("."));
@@ -301,7 +305,7 @@ export function materialiseGallery(root: string): string[] {
     for (const f of galleryFiles(t)) {
       const full = path.join(root, f.kind, f.file);
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, f.content, { mode: 0o644 });
+      fs.writeFileSync(full, fileBytes(f), { mode: 0o644 });
       written.push(path.relative(root, full));
     }
   }
@@ -325,7 +329,7 @@ export function installGalleryTool(tenant: string, name: string, workspace?: str
     const rel = `${tool.kind}/${tool.file}`;
     writeWorkspaceFile(tenant, workspace, rel, tool.content);
     for (const f of [...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])]) {
-      writeWorkspaceFile(tenant, workspace, `${besideKind(tool)}/${f.file}`, f.content);
+      writeWorkspaceFile(tenant, workspace, `${besideKind(tool)}/${f.file}`, writeContent(f));
     }
     return rel;
   }
@@ -346,7 +350,7 @@ export function installGalleryTool(tenant: string, name: string, workspace?: str
 const GALLERY_STAMPS = ".gallery-installs.json";
 type Stamps = Record<string, Record<string, string>>; // tool name → library path → sha256
 
-const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
+const sha = (s: Buffer) => crypto.createHash("sha256").update(s).digest("hex");
 const stampsFile = (tenant: string) => path.join(libraryDir(tenant), GALLERY_STAMPS);
 
 function readStamps(tenant: string): Stamps {
@@ -373,16 +377,16 @@ function besideKind(tool: GalleryTool): "tools" | "skills" {
 }
 
 /** The library files one gallery tool occupies, with the gallery's content. */
-export function galleryFiles(tool: GalleryTool): { kind: GalleryTool["kind"]; file: string; content: string }[] {
+export function galleryFiles(tool: GalleryTool): (GalleryFile & { kind: GalleryTool["kind"] })[] {
   return [
     { kind: tool.kind, file: tool.file, content: tool.content },
-    ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ kind: besideKind(tool), file: f.file, content: f.content })),
+    ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ kind: besideKind(tool), ...f })),
   ];
 }
 
-function readCopy(tenant: string, kind: string, file: string): string | null {
+function readCopy(tenant: string, kind: string, file: string): Buffer | null {
   try {
-    return fs.readFileSync(path.join(libraryDir(tenant), kind, file), "utf8");
+    return fs.readFileSync(path.join(libraryDir(tenant), kind, file));
   } catch {
     return null;
   }
@@ -392,8 +396,8 @@ function readCopy(tenant: string, kind: string, file: string): string | null {
 export function writeGalleryCopy(tenant: string, tool: GalleryTool, meta: { by?: string; message?: string }) {
   const stamp: Record<string, string> = {};
   for (const f of galleryFiles(tool)) {
-    writeLibraryFile(tenant, f.kind, f.file, f.content, meta);
-    stamp[`${f.kind}/${f.file}`] = sha(f.content);
+    writeLibraryFile(tenant, f.kind, f.file, writeContent(f), meta);
+    stamp[`${f.kind}/${f.file}`] = sha(fileBytes(f));
   }
   const stamps = readStamps(tenant);
   stamps[tool.name] = stamp;
@@ -416,7 +420,7 @@ export function galleryCopyUntouched(tenant: string, tool: GalleryTool): boolean
     return files.every((f, i) => current[i] !== null && stamp[`${f.kind}/${f.file}`] === sha(current[i]!));
   }
   return files.every((f, i) => {
-    if (current[i] === f.content) return true;
+    if (current[i]?.equals(fileBytes(f))) return true;
     const last = listRevisions(tenant, "@library", { forPath: `${f.kind}/${f.file}`, limit: 1 })[0];
     return !!last && /gallery's current version/.test(last.message);
   });
@@ -440,9 +444,9 @@ export function syncGalleryCopies(tenant: string): GallerySyncResult {
     const files = galleryFiles(tool);
     const current = files.map((f) => readCopy(tenant, f.kind, f.file));
     if (current[0] === null) continue;
-    if (files.every((f, i) => current[i] === f.content)) {
+    if (files.every((f, i) => current[i]?.equals(fileBytes(f)))) {
       // Current already: stamp it, so a later edit is recognised as one.
-      const stamp = Object.fromEntries(files.map((f) => [`${f.kind}/${f.file}`, sha(f.content)]));
+      const stamp = Object.fromEntries(files.map((f) => [`${f.kind}/${f.file}`, sha(fileBytes(f))]));
       if (JSON.stringify(stamps[tool.name]) !== JSON.stringify(stamp)) {
         stamps[tool.name] = stamp;
         stampsChanged = true;
@@ -537,7 +541,7 @@ export type GalleryDrift = { entry: GalleryTool; status: "current" | "differs" }
 
 export function galleryDrift(
   path: string,
-  read: (rel: string) => string | null,
+  read: (rel: string) => string | SentFile | null,
   /** The library shelf `path` and `read` are on: tools (the default) or
    *  skills. */
   kind: "tools" | "skills" = "tools",
@@ -546,9 +550,11 @@ export function galleryDrift(
   if (!entry) return null;
   const installed = read(entry.file);
   if (installed === null) return null;
-  let same = installed === entry.content;
+  let same = (typeof installed === "string" ? installed : installed.content) === entry.content;
   for (const f of [...(entry.wrapper ? [entry.wrapper] : []), ...(entry.extra ?? [])]) {
-    if (same) same = read(f.file) === f.content;
+    if (!same) break;
+    const copy = read(f.file);
+    same = copy !== null && fileBytes(f).equals(typeof copy === "string" ? Buffer.from(copy) : fileBytes(copy));
   }
   return { entry, status: same ? "current" : "differs" };
 }
