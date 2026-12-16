@@ -2839,17 +2839,29 @@ export function startWorker() {
   // dead sockets, every tick failed or hung for good, and only liveness ended it
   // (8 min). Now one tick runs at a time, a tick past its deadline counts as a
   // failure, failures wait longer each time, and the third in a row drops the pool.
-  const recovery = (loop: "worker" | "worker.batch"): Parameters<typeof backoffTick>[1] => ({
+  // Written out per loop: every ops event is a literal (the console-call test reads them).
+  const workerRecovery: Parameters<typeof backoffTick>[1] = {
     deadlineMs: 20_000,
     resetEvery: 3,
     skip: () => stopping,
-    failed: (err, tries, ms) => opsError(`${loop}.tick_failed`, err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
-    recovered: (tries) => opsLog("info", `${loop}.tick_recovered`, { tries }),
+    failed: (err, tries, ms) => opsError("worker.tick_failed", err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
+    recovered: (tries) => opsLog("info", "worker.tick_recovered", { tries }),
     reset: (tries) => {
-      opsLog("warn", `${loop}.pool_reset`, { tries });
+      opsLog("warn", "worker.pool_reset", { tries });
       void resetPool();
     },
-  });
+  };
+  const batchRecovery: Parameters<typeof backoffTick>[1] = {
+    deadlineMs: 20_000,
+    resetEvery: 3,
+    skip: () => stopping,
+    failed: (err, tries, ms) => opsError("worker.batch.tick_failed", err, { tries, ms, reason: dbFailureReason(err), ...poolStats() }),
+    recovered: (tries) => opsLog("info", "worker.batch.tick_recovered", { tries }),
+    reset: (tries) => {
+      opsLog("warn", "worker.batch.pool_reset", { tries });
+      void resetPool();
+    },
+  };
   const { tick: batchTick } = backoffTick(async abandoned => {
     batchPolls++;
     try {
@@ -2857,12 +2869,12 @@ export function startWorker() {
       await tickMessageBatches(CLAIM_STALE_MS, runBatchMessage, () => stopping || abandoned());
       return true;
     } finally { batchPolls--; }
-  }, recovery("worker.batch"));
+  }, batchRecovery);
   const { tick: guardedTick } = backoffTick(async abandoned => {
     await tickOnce(abandoned);
     lastTickAt = Date.now();
     return true;
-  }, recovery("worker"));
+  }, workerRecovery);
   const tick = async () => {
     await guardedTick();
   };
