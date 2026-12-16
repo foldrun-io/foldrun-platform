@@ -140,6 +140,26 @@ function fakeRunners(log: string[] = []) {
   };
 }
 
+test("a resumed dispatch logs its own tools and providers and returns cumulative tool usage", async () => {
+  const body = { tools: [SEARCH, FETCH], messages: [{ role: "user", content: "search then fetch" }] };
+  const batch = { continuation: null as import("../src/server-tools.ts").ToolContinuation | null };
+  const answers = [
+    reply([{ type: "tool_use", id: "search", name: "web_search", input: { query: "a" } }], "tool_use"),
+    { status: 529, headers: {}, body: Buffer.from("busy") },
+    reply([{ type: "tool_use", id: "fetch", name: "web_fetch", input: { url: "https://a.com/page" } }], "tool_use"),
+    reply([], "end_turn"),
+  ];
+  const runners = fakeRunners();
+  const dispatch = () => st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, {
+    ...runners, fetchPage: async url => ({ ...await runners.fetchPage(url), via: "reader" }),
+  }, { batch });
+  const first = await dispatch();
+  assert.deepEqual([first.ran.search, first.ran.fetch, first.vias], [1, 0, ["fake"]]);
+  const second = await dispatch();
+  assert.deepEqual([second.ran.search, second.ran.fetch, second.vias], [0, 1, ["reader"]]);
+  assert.deepEqual(second.body.usage.server_tool_use, { web_search_requests: 1, web_fetch_requests: 1 });
+});
+
 test("search then answer: one message back, server blocks inline, usage summed, nothing of ours sent to the provider", async () => {
   const sent: Json[] = [];
   const answers = [

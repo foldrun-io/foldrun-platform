@@ -1411,6 +1411,7 @@ export const modelUsage = pgTable(
     // A batch releases all its round and tool holds once its result is durable.
     batchAttempt: text("batch_attempt"),
     batchBillable: boolean("batch_billable"),
+    batchArtifactSaved: boolean("batch_artifact_saved").notNull().default(false),
     batchLastSeenAt: timestamp("batch_last_seen_at", { withTimezone: true }),
     batchSettleAfter: timestamp("batch_settle_after", { withTimezone: true }),
     batchOutcome: jsonb("batch_outcome"),
@@ -2759,6 +2760,8 @@ export const messageBatchRequests = pgTable("message_batch_requests", {
   batchId: text("batch_id").notNull().references(() => messageBatches.id, { onDelete: "cascade" }),
   customId: text("custom_id").notNull(),
   params: jsonb("params").notNull(),
+  toolExtras: jsonb("tool_extras").$type<[string, Record<string, unknown>][] | string>(),
+  busyRetries: integer("busy_retries").notNull().default(0),
   state: text("state").notNull(),
   result: jsonb("result"),
   startedAt: timestamp("started_at", { withTimezone: true }),

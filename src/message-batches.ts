@@ -17,7 +17,8 @@ type Batch = typeof batches.$inferSelect;
 type Json = Record<string, unknown>;
 type Result = { type: "succeeded"; message: Json } | { type: "errored"; error: Json } | { type: "canceled" | "expired" };
 export interface BatchWork {
-  batch_id: string; custom_id: string; attempt: string; attempts: number; params: Json;
+  batch_id: string; custom_id: string; attempt: string; attempts: number; busyRetries: number; params: Json;
+  toolExtras?: [string, Json][];
   continuation: ToolContinuation | null;
   loginRecordPending?: boolean;
   tenant: string; key_id: string; customer: string | null; api_version: string | null; search: string | null; headers: Record<string, string>;
@@ -121,7 +122,7 @@ const object = (v: unknown): v is Json => v !== null && typeof v === "object" &&
 const error = (message: string, type = "invalid_request_error"): Json => ({ type: "error", error: { type, message } });
 const limit = (key: string) => Number(setting(`gateway.batch_${key}`));
 // The team can reuse a published extract even when its batch item fails.
-const sharedExtract = sql`(provider = 'foldrun' AND model = 'tool:extract')`;
+const sharedExtract = sql`(provider = 'foldrun' AND model = 'tool:extract' AND batch_artifact_saved)`;
 
 function paramsProblem(p: unknown): string | null {
   if (!object(p)) return "params must be a Messages object";
@@ -153,12 +154,23 @@ export function validateBatch(raw: unknown) {
     if (ids.has(r.custom_id)) throw new BatchError(400, "duplicate custom_id");
     ids.add(r.custom_id);
     const problem = paramsProblem(r.params);
-    return { customId: r.custom_id, params: problem ? {} : forStorage(r.params as Json), result: problem ? { type: "errored", error: error(problem) } : null };
+    return { customId: r.custom_id, params: problem ? {} : r.params as Json, result: problem ? { type: "errored", error: error(problem) } : null };
   });
 }
 
-export async function createBatch(tenant: string, keyId: string, customer: string | null, apiVersion: string | null, headers: Record<string, string>, raw: unknown, search = "") {
+export async function createBatch(tenant: string, keyId: string, customer: string | null, apiVersion: string | null, headers: Record<string, string>, raw: unknown, search = "",
+  extrasFor?: (params: Json) => Promise<[string, Json][]>) {
   const items = validateBatch(raw);
+  const extras = new Map<string, [string, Json][]>();
+  if (extrasFor) {
+    for (let i = 0; i < items.length; i += 500) {
+      await Promise.all(items.slice(i, i + 500).map(async item => {
+        if (item.result) return;
+        const entries = await extrasFor(item.params);
+        if (entries.length) extras.set(item.customId, entries);
+      }));
+    }
+  }
   const errored = items.filter(i => i.result).length;
   const counts = { processing: items.length - errored, succeeded: 0, errored, expired: 0, canceled: 0 };
   return ormRequired().transaction(async t => {
@@ -174,17 +186,24 @@ export async function createBatch(tenant: string, keyId: string, customer: strin
       counts, status: counts.processing ? "in_progress" : "ended", endedAt: counts.processing ? null : sql`now()` }).returning();
     // Chunk the insert so the operator's request limit is independent of Postgres's parameter limit.
     for (let i = 0; i < items.length; i += 500) {
-      await t.insert(requests).values(items.slice(i, i + 500).map(r => ({ ...r, batchId: b.id,
+      await t.insert(requests).values(items.slice(i, i + 500).map(r => ({ ...r, batchId: b.id, params: forStorage(r.params),
+        toolExtras: forStorage(extras.get(r.customId) ?? null),
         state: r.result ? "errored" : "pending", endedAt: r.result ? sql`now()` : null })));
     }
     return b;
   });
 }
 
+function archivedAt(b: Batch) {
+  const cutoff = new Date(b.createdAt.getTime() + 29 * 86400_000);
+  return b.purged || (b.status === "ended" && cutoff.getTime() <= Date.now()) ? cutoff : null;
+}
+
 export function batchView(b: Batch, base: string) {
+  const archived = archivedAt(b);
   return { id: b.id, type: "message_batch", processing_status: b.status, request_counts: b.counts,
     created_at: b.createdAt, ended_at: b.endedAt, expires_at: b.expiresAt, cancel_initiated_at: b.cancelInitiatedAt,
-    results_url: b.status === "ended" ? `${base}/v1/messages/batches/${b.id}/results` : null };
+    archived_at: archived, results_url: b.status === "ended" && !archived ? `${base}/v1/messages/batches/${b.id}/results` : null };
 }
 
 export async function getBatch(tenant: string, id: string, t?: Db) {
@@ -282,7 +301,7 @@ export function deleteBatch(tenant: string, id: string) {
 export async function batchResults(tenant: string, id: string) {
   const b = await getBatch(tenant, id);
   if (b.status !== "ended") throw new BatchError(400, "batch results are available once processing ends");
-  if (b.purged || b.createdAt.getTime() + 29 * 86400_000 <= Date.now()) throw new BatchError(404, "batch results have expired");
+  if (archivedAt(b)) throw new BatchError(404, "batch results have expired");
   return (async function* () {
     let cursor = "";
     let remaining = b.counts.succeeded + b.counts.errored + b.counts.expired + b.counts.canceled;
@@ -313,13 +332,14 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
       AND (SELECT count(*) FROM running) < ${limit("concurrency")}
       AND (SELECT count(*) FROM running WHERE tenant = b.tenant) < ${limit("concurrency_per_team")}
     ORDER BY b.created_at, b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED`);
-    const b = selected.rows[0] as Omit<BatchWork, "params" | "attempts" | "attempt" | "batch_id" | "continuation"> & { id: string } | undefined;
+    const b = selected.rows[0] as Pick<BatchWork, "tenant" | "key_id" | "customer" | "api_version" | "search" | "headers" | "custom_id"> & { id: string } | undefined;
     if (!b || stopped()) return;
     const newAttempt = crypto.randomUUID();
     const [r] = await t.update(requests).set({ state: "running", attempt: sql`coalesce(attempt, ${newAttempt})`, attempts: sql`attempts + 1`, startedAt: sql`now()`, heartbeat: sql`now()` })
       .where(and(eq(requests.batchId, b.id), eq(requests.customId, b.custom_id), eq(requests.state, "pending")))
-      .returning({ params: requests.params, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation, uses: requests.loginUsage });
-    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string),
+      .returning({ params: requests.params, toolExtras: requests.toolExtras, busyRetries: requests.busyRetries, attempts: requests.attempts, attempt: requests.attempt, continuation: requests.continuation, uses: requests.loginUsage });
+    if (r) return { ...b, batch_id: b.id, attempt: r.attempt!, attempts: r.attempts, busyRetries: r.busyRetries,
+      toolExtras: fromStorage(r.toolExtras) ?? undefined, continuation: fromStorage(r.continuation), params: fromStorage<Json>(r.params as Json | string),
       loginRecordPending: r.uses?.some(use => !use.receipt) };
   });
 }
@@ -327,7 +347,7 @@ async function claim(stopped: () => boolean): Promise<BatchWork | undefined> {
 type Executor = (w: BatchWork, signal: AbortSignal) => Promise<Reply>;
 type Claim = Pick<BatchWork, "tenant" | "batch_id" | "custom_id" | "attempt" | "attempts">;
 
-async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continuation?: ToolContinuation | null; staleMs?: number; undispatched?: boolean } = {}) {
+async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continuation?: ToolContinuation | null; staleMs?: number; undispatched?: boolean; busyRetry?: boolean } = {}) {
   const { retryAt, continuation, staleMs, undispatched } = opts;
   await ormRequired().transaction(async t => {
     const b = await getBatch(w.tenant, w.batch_id, t);
@@ -346,6 +366,7 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
     const keepAttempt = !!retry && (!!resume || !!undispatched);
     const nextAttempt = retry ? (keepAttempt ? w.attempt : crypto.randomUUID()) : null;
     await t.update(requests).set({ state: retry ? "pending" : result.type, result: retry ? null : forStorage(result),
+      ...(retry && opts.busyRetry ? { busyRetries: sql`busy_retries + 1` } : {}),
       attempts: undispatched ? w.attempts - 1 : w.attempts, attempt: nextAttempt, continuation: resume ? forStorage(resume) : null, loginUsage: keepAttempt ? r.loginUsage : null, heartbeat: null, retryAt: retry ?? null, endedAt: retry ? null : sql`clock_timestamp()` })
       .where(live);
     // A retry before the first model reply can already own a paid media read.
@@ -385,16 +406,17 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
   const result: Result = succeeded ? { type: "succeeded", message: reply.body } : { type: "errored", error: reply.body };
   let retryAt: Date | undefined;
   const code = (reply.body.error as Json)?.code;
-  const busy = reply.status === 503 && (code === "supply_busy" || ((code === undefined || code === "unavailable") && !!reply.retryAfter));
+  const unavailable = code === undefined || code === "unavailable" || code === "billing_unreadable" || code === "customer_unrecorded";
+  const busy = reply.status === 503 && (code === "supply_busy" || (unavailable && !!reply.retryAfter));
   if (w.loginRecordPending && reply.status === 503) retryAt = new Date(Date.now() + 60_000);
-  else if (((reply.status === 429 && code !== "not_claude_code") || reply.status === 529 || busy) && w.attempts <= limit("retries")) {
+  else if (((reply.status === 429 && code !== "not_claude_code") || reply.status === 529 || busy) && w.busyRetries < limit("retries")) {
     const hint = reply.retryAfter;
     const ms = hint && /^\d+$/.test(hint) ? Number(hint) * 1000 : hint ? Date.parse(hint) - Date.now() : 0;
-    retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.attempts, 12), ms || 0)));
+    retryAt = new Date(Date.now() + Math.min(86400_000, Math.max(1000 * 2 ** Math.min(w.busyRetries + 1, 12), ms || 0)));
   }
   // A lost commit acknowledgement retries only the result write. The claim fences the retry.
   for (let ms = 250; ; ms = Math.min(10_000, ms * 2)) {
-    try { return await finish(w, result, { retryAt, continuation: w.continuation }); }
+    try { return await finish(w, result, { retryAt, continuation: w.continuation, busyRetry: !w.loginRecordPending }); }
     catch (e) {
       if (e instanceof BatchError && e.status === 404) return;
       if (!databaseDown(e)) throw e;

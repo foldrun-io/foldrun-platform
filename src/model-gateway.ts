@@ -1435,7 +1435,7 @@ export function docsNotPriced(): boolean {
 
 /** extract's hold (FOL-569): what the work is held at, then settled at what the engine reported. */
 export type ExtractHold =
-  | { ok: true; holdId: string | null; touch: () => Promise<void>; settle: (usd: number) => Promise<void> }
+  | { ok: true; holdId: string | null; splitHoldId?: string; touch: () => Promise<void>; settle: (usd: number) => Promise<void> }
   | { ok: false; message: string; status?: number; code?: string };
 
 /**
@@ -1464,6 +1464,7 @@ export async function holdExtractCall(who: CallWho, provider: SupplyProviderName
   return {
     ok: true,
     holdId: first,
+    splitHoldId: split?.hold2Id,
     touch: async () => {
       await touchCall(first);
       if (split) await touchCall(split.hold2Id);

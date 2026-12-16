@@ -83,7 +83,7 @@ import { buffer as streamBuffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { BatchError, recordBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, providerId, lowerMessages, lowerRequest, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -247,6 +247,9 @@ function refusalId(): string {
  *  and key when known) except a 404 from a caller nobody knows — scanners. */
 function fail(res: http.ServerResponse, status: number, message: string, extra: Record<string, string> = {}, reason?: string, detail?: string, fields?: Record<string, unknown>, opts: { verbatim?: boolean } = {}): void {
   const who = callers.get(res);
+  if (res instanceof CaptureResponse && res.awaitingBatchDispatch && status === 503 && (reason === "billing_unreadable" || reason === "customer_unrecorded")) {
+    extra = { "retry-after": "5", ...extra };
+  }
   const requestId = refusalId();
   if (status >= 400 && !(status === 404 && !who?.tenant)) {
     // `kind`: the field or tool type a body check refused (FOL-603), a
@@ -1989,6 +1992,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
     } catch (err) {
+      if (queued && databaseDown(err)) res.setHeader("retry-after", "5");
       return customerFail(res, err, customer as string);
     }
   }
@@ -2007,7 +2011,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
 
   if (batch) return batchRoute(req, res, who, customer, method, batch[1], batch[2]);
   const q = (req.url ?? "").indexOf("?");
-  return serveModelCall(req, res, who, { method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
+  const toolCallExtras = queued ? new ToolCallExtras() : undefined;
+  for (const [id, extra] of queued?.toolExtras ?? []) toolCallExtras!.keep(id, extra);
+  return serveModelCall(req, res, who, { toolCallExtras, method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
 }
 
 async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, customer: string | null, method: string, id?: string, action?: string) {
@@ -2026,7 +2032,8 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
       }
       const version = req.headers["anthropic-version"];
       const search = allowedQuery("/v1/messages", new URL(req.url!, "http://localhost").search, "anthropic");
-      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body), search), base);
+      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObjectOf(body), search,
+        async params => (await historyExtras(who.tenant, params)).entries()), base);
     } else if (!id && method === "GET") reply = await listBatches(who.tenant, new URLSearchParams(req.url?.split("?")[1]), base);
     else if (id && !action && method === "GET") reply = batchView(await getBatch(who.tenant, id), base);
     else if (id && !action && method === "DELETE") reply = await deleteBatch(who.tenant, id);
@@ -2055,7 +2062,7 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
     headers: { ...w.headers, "content-type": "application/json", "content-length": String(payload.length),
       ...(w.api_version ? { "anthropic-version": w.api_version } : {}), ...(w.customer ? { "x-foldrun-customer": w.customer } : {}) },
   }) as unknown as http.IncomingMessage;
-  const cap = new CaptureResponse();
+  const cap = new CaptureResponse(true);
   const res = cap as unknown as http.ServerResponse;
   answerBrands.set(res, brandOfHost(req.headers.host));
   const reading = streamBuffer(cap.out);
@@ -2064,8 +2071,10 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
   try { await handle(req, res, w); }
   catch (e) {
     opsError("gateway.batch_door_failed", e, { tenant: w.tenant });
-    if (!res.headersSent) fail(res, databaseDown(e) ? 503 : 500, "the gateway could not complete this request");
-    else {
+    if (!res.headersSent) {
+      const down = databaseDown(e);
+      fail(res, down ? 503 : 500, "the gateway could not complete this request", down && cap.awaitingBatchDispatch ? { "retry-after": "5" } : {});
+    } else {
       cap.destroy();
       await reading;
       throw e;
@@ -2199,13 +2208,15 @@ class CaptureResponse extends Writable {
   /** Who this round was metered as — the payer of the tool calls it asks
    *  for (FOL-313) — and the provider it went to. */
   meterWho: { who: CallWho; provider: SupplyProviderName } | null = null;
+  awaitingBatchDispatch: boolean;
   headersSent = false;
   readonly out = new PassThrough();
   readonly head: Promise<{ status: number; headers: Record<string, string> }>;
   private headers: Record<string, string> = {};
   private gotHead!: (h: { status: number; headers: Record<string, string> }) => void;
-  constructor() {
+  constructor(batch = false) {
     super();
+    this.awaitingBatchDispatch = batch;
     this.head = new Promise((r) => (this.gotHead = r));
     this.on("finish", () => {
       this.flushHead();
@@ -2588,7 +2599,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   });
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>, toolCallExtras?: ToolCallExtras) => {
-    const cap = new CaptureResponse();
+    const cap = new CaptureResponse(!!opts.batch);
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
     rounds.add(cap);
@@ -2596,10 +2607,14 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, toolCallExtras, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (opts.batch && cap.writableEnded) return err;
+      if (cap.awaitingBatchDispatch && !cap.headersSent && databaseDown(err)) {
+        return fail(cap as unknown as http.ServerResponse, 503, "the gateway could not complete this request", { "retry-after": "5" });
+      }
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
       cap.end(JSON.stringify({ type: "error", error: { type: "api_error", message: sayInBrand("this step of the turn failed on foldrun's side", brandOf(res)) } }));
     });
     const head = await cap.head;
+    if (!cap.awaitingBatchDispatch && res instanceof CaptureResponse) res.awaitingBatchDispatch = false;
     // Copy the round's limits and attribution, never change how its tokens are paid.
     if (cap.meterWho) payer = { ...cap.meterWho, who: { ...cap.meterWho.who, ...cloudPayerMark(who.tenant) } };
     const cancel = () => {
@@ -2718,7 +2733,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res, { captured: !!opts.batch });
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, batch: opts.batch, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, toolCallExtras: opts.toolCallExtras, batch: opts.batch, signal: abort.signal, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).
@@ -3394,6 +3409,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         for (const h of Object.keys(headers)) delete headers[h];
         Object.assign(headers, signed);
       }
+      if (res instanceof CaptureResponse) res.awaitingBatchDispatch = false;
       reply = await fetchPublic(target, { method, headers, ...(sendBody ? { body: sendBody, duplex: "half" } : {}), redirect: "manual", signal: abort.signal } as RequestInit, { maxBytes: Infinity });
       if (bedrockCall && reply) reply = await fromEventStream(reply);
     } catch (err) {
@@ -4032,6 +4048,26 @@ export function collectResponse(text: string): { response: Record<string, unknow
   return { response: { ...last, output: out } };
 }
 
+async function historyExtras(tenant: string, json: Record<string, unknown>, extras = new ToolCallExtras()) {
+  const ids = new Set<string>();
+  for (const m of Array.isArray(json.messages) ? json.messages : []) {
+    for (const b of Array.isArray(m?.content) ? m.content : []) {
+      const id = b?.type === "tool_use" ? b.id : b?.type === "server_tool_use" ? providerId(b.id) : null;
+      if (typeof id === "string" && !extras.get(id)) ids.add(id);
+    }
+  }
+  if (ids.size) {
+    const keys = [...ids];
+    const got = await loadExtras(tenant, keys);
+    keys.forEach((id, i) => {
+      if (got[i]) {
+        try { extras.keep(id, JSON.parse(got[i]!)); } catch { /* Ignore an unreadable cache entry. */ }
+      }
+    });
+  }
+  return extras;
+}
+
 /** Claude Code's Anthropic request in the provider's format. */
 async function translateRequest(tenant: string, provider: SupplyProviderName, body: Buffer, extras = new ToolCallExtras()): Promise<Translated> {
   const json = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
@@ -4043,23 +4079,7 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
     return { wire: "converse", body: Buffer.from(JSON.stringify(toConverse(json))), stream, collect: !stream, model: String(json.model ?? ""), stops: json.stop_sequences, extras };
   }
   const wire = SUPPLY_PROVIDERS[provider].format === "responses" ? "responses" : "chat";
-  if (wire === "chat") {
-    // The tool calls this request carries back: their kept extras.
-    const ids: string[] = [];
-    for (const m of Array.isArray(json.messages) ? (json.messages as Record<string, unknown>[]) : []) {
-      for (const b of Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : []) if (b.type === "tool_use" && typeof b.id === "string" && !extras.get(b.id)) ids.push(b.id);
-    }
-    if (ids.length) {
-      try {
-        const got = await loadExtras(tenant, ids);
-        ids.forEach((id, i) => {
-          if (got[i]) extras.keep(id, JSON.parse(got[i]!));
-        });
-      } catch {
-        // without them a Gemini tool turn may be refused; nothing else breaks
-      }
-    }
-  }
+  if (wire === "chat") await historyExtras(tenant, json, extras);
   const out =
     wire === "responses"
       ? toResponses(json, { reasoningEffort: preset?.reasoningEffort, stream })

@@ -86,13 +86,13 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       const replay = p.messages.find(m => m.role === "assistant");
       if (replay) {
         signatures.push(replay.tool_calls[0].extra_content?.google?.thought_signature);
-        if (signatures.length === 1) {
+        if (p.model === "gemini-search" && signatures.length === 1) {
           res.writeHead(503, { "retry-after": "60" });
           return res.end(JSON.stringify({ error: { message: "busy" } }));
         }
       }
       const tool = p.tools && !replay;
-      const message = tool ? { role: "assistant", tool_calls: [{ id: "gemini_search", type: "function",
+      const message = tool ? { role: "assistant", tool_calls: [{ id: p.model + "_call", type: "function",
         function: { name: "web_search", arguments: JSON.stringify({ query: "news" }) },
         extra_content: { google: { thought_signature: "signed search" } } }] } : { role: "assistant", content: "done" };
       return res.end(JSON.stringify({ model: p.model, choices: [{ message, finish_reason: tool ? "tool_calls" : "stop" }],
@@ -111,7 +111,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       res.writeHead(limited ? 429 : 529, { "retry-after": prompt === "retry second round" ? "600" : "10" });
       return res.end(JSON.stringify({ type: "error", error: { type: limited ? "rate_limit_error" : "overloaded_error", message: "busy" } }));
     }
-    if ((prompt === "reject second round" && p.messages.length > 1) || (prompt === "media retry" && seen.filter(s => s === prompt).length === 2)) {
+    if (prompt === "reject unsaved read" || (prompt === "reject second round" && p.messages.length > 1) || (prompt === "media retry" && seen.filter(s => s === prompt).length === 2)) {
       res.writeHead(400);
       return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "provider refused round two" } }));
     }
@@ -174,6 +174,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const b = await create([item("ok"), item("bad", { stream: true })]);
     assert.match(b.id, /^msgbatch_/);
     assert.equal(b.results_url, null);
+    assert.equal(b.archived_at, null);
     assert.equal(Date.parse(b.expires_at) - Date.parse(b.created_at), 86400_000);
     assert.equal((await request("GET", "/" + b.id, undefined, 2)).status, 200);
     for (const [method, suffix] of [["GET", ""], ["POST", "/cancel"], ["DELETE", ""], ["GET", "/results"]]) {
@@ -187,6 +188,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     const final = await ended(b.id);
     assert.deepEqual(final.request_counts, { processing: 0, succeeded: 1, errored: 1, canceled: 0, expired: 0 });
+    assert.equal(final.archived_at, null);
     assert.equal(final.results_url, root + "/" + b.id + "/results");
     const lines = await results(b.id);
     assert.equal(lines.ok.message.content[0].text, "done");
@@ -214,6 +216,30 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await batches.getBatch(tenant, b.id)).search, "?beta=true");
     await tick();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+  });
+
+  await t.test("a transient submitting-key read retries before any provider call", async t => {
+    const prompt = "admission read outage";
+    const b = await create([item("db", params(prompt))]);
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof door.runBatchMessage>>>();
+    await batches.tickMessageBatches(60000, async (w, signal) => {
+      const read = t.mock.method(orm, "select", () => { throw Object.assign(new Error("database unavailable"), { code: "08006" }); }, { times: 1 });
+      try {
+        const reply = await door.runBatchMessage(w, signal);
+        response.resolve(reply);
+        return reply;
+      } finally { read.mock.restore(); }
+    });
+    const reply = await response.promise;
+    assert.equal(reply.status, 503);
+    assert.equal(reply.retryAfter, "5");
+    await until(() => orm.execute(sql`SELECT state, busy_retries FROM message_batch_requests WHERE batch_id = ${b.id}`),
+      r => r.rows[0].state === "pending" && r.rows[0].busy_retries === 1);
+    assert.equal(seen.includes(prompt), false);
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
+    assert.equal((await ended(b.id)).request_counts.succeeded, 1);
+    assert.equal(seen.filter(p => p === prompt).length, 1);
   });
 
   await t.test("limits apply before creation and cursor pages stay newest first", async () => {
@@ -252,7 +278,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await orm.execute(sql`INSERT INTO model_usage (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt)
       SELECT attempt, ${tenant}, '2026-12-01', 'assistant', 'test', 'test', 0, 'open', 1, attempt
       FROM message_batch_requests WHERE batch_id = ${b.id}`);
-    await orm.execute(sql`UPDATE model_usage SET provider = 'foldrun', model = 'tool:extract' WHERE id = ${prefix + "0"}`);
+    await orm.execute(sql`UPDATE model_usage SET provider = 'foldrun', model = 'tool:extract', batch_artifact_saved = (id = ${prefix + "0"}),
+      batch_outcome = '{"estimated":true,"costUsd":0.1}' WHERE id IN (${prefix + "0"}, ${prefix + "1"})`);
     let cancel!: ReturnType<typeof batches.cancelBatch>;
     await orm.transaction(async t => {
       await t.execute(sql`SELECT 1 FROM message_batches WHERE id = ${b.id} FOR UPDATE`);
@@ -293,18 +320,34 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const { patchGatewayGrantDb } = await import("../src/api-keys-db.ts");
     const keyId = keys[0].slice(0, 8);
     await patchGatewayGrantDb(tenant, keyId, "mediaToText", true);
+    const x = await import("../src/extract.ts");
+    const previousUrl = process.env.FOLDRUN_EXTRACT_URL;
+    process.env.FOLDRUN_EXTRACT_URL = "http://extract.test";
+    const billed = { pages: 1, scanned_pages: 0, seconds: 0 };
+    let writeFails = false;
+    x.setExtractPricesForTests(() => ({ pageUsd: 0.1, scannedPageUsd: 0.1, mediaMinuteUsd: 0 }));
+    x.setExtractFetchForTests(async url => Response.json(String(url).includes("/probe?") ? { bound: billed } : {
+      kind: "image", text: "cached extract", billed, warnings: writeFails ? ["invalid JSONB \ud800"] : [],
+    }));
+    t.after(async () => {
+      x.setExtractPricesForTests(null);
+      x.setExtractFetchForTests(null);
+      x.setExtractHoldForTests(null);
+      if (previousUrl === undefined) delete process.env.FOLDRUN_EXTRACT_URL; else process.env.FOLDRUN_EXTRACT_URL = previousUrl;
+      await orm.execute(sql`DELETE FROM extract_artifacts WHERE tenant = ${tenant}`);
+    });
     let id: string | undefined, reads = 0;
+    x.setExtractHoldForTests(async () => {
+      const hold = await reserveCall({ tenant, kind: "assistant", provider: "foldrun", model: "tool:extract", estimateUsd: 1, priceVersion: 1 }, 0);
+      assert.ok(hold.ok);
+      id = hold.id;
+      return { ok: true, holdId: id, touch: async () => {}, settle: costUsd => closeCall(hold.id, { estimated: true, costUsd }) };
+    });
     setMediaToTextForTests({ configured: () => true, priced: () => true, slot: (_t, _a, read) => read(),
       extract: async (_tenant, _bytes, opts) => {
         reads++;
         assert.ok("who" in opts.charge);
-        if (!id) {
-          const hold = await reserveCall({ tenant, kind: "assistant", provider: "foldrun", model: "tool:extract", estimateUsd: 1, priceVersion: 1 }, 0);
-          assert.ok(hold.ok);
-          id = hold.id;
-          await closeCall(id, { estimated: true, costUsd: 0.1 });
-        }
-        return { text: "cached extract" };
+        return x.extractFile(_tenant, _bytes, opts);
       } });
     t.after(async () => { setMediaToTextForTests(null); await patchGatewayGrantDb(tenant, keyId, "mediaToText", null); });
     const read = item("read", { ...params(), messages: [{ role: "user", content: [
@@ -326,6 +369,16 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     assert.equal((await ended(reuse.id)).request_counts.succeeded, 1);
     assert.equal(reads, 3);
+
+    writeFails = true;
+    const unsaved = await create([item("lost", { ...params(), messages: [{ role: "user", content: [
+      { type: "text", text: "reject unsaved read" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "Yg==" } },
+    ] }] })]);
+    await tick();
+    assert.equal((await ended(unsaved.id)).request_counts.errored, 1);
+    await tick();
+    assert.equal((await orm.execute(sql`SELECT cost_usd::float AS cost FROM model_usage WHERE id = ${id}`)).rows[0].cost, 0);
+    assert.equal((await orm.execute(sql`SELECT 1 FROM extract_artifacts WHERE tenant = ${tenant}`)).rowCount, 1);
   });
 
   await t.test("a translated provider waits for a busy login and fails immediately for missing credentials", async t => {
@@ -434,6 +487,31 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(searches - before, 1);
   });
 
+  await t.test("first dispatch on a fresh worker restores Gemini's client and server tool history", async t => {
+    const redis = process.env.FOLDRUN_REDIS_URL;
+    delete process.env.FOLDRUN_REDIS_URL;
+    t.after(() => { if (redis !== undefined) process.env.FOLDRUN_REDIS_URL = redis; });
+    const items = [];
+    for (const kind of ["client", "server"]) {
+      const tools = kind === "client" ? [{ name: "web_search", input_schema: { type: "object" } }] : [{ type: "web_search_20250305", name: "web_search" }];
+      const p = { ...params(), model: "gemini-history-" + kind, tools };
+      const direct = await fetch(base + "/v1/messages", { method: "POST", headers: { "x-api-key": keys[0], "content-type": "application/json" },
+        body: JSON.stringify(p) });
+      assert.equal(direct.status, 200);
+      const { content } = await direct.json();
+      assert.equal(content[0].type, kind === "client" ? "tool_use" : "server_tool_use");
+      const followup = kind === "client" ? [{ type: "tool_result", tool_use_id: content[0].id, content: "news" }] : "continue";
+      items.push(item(kind, { ...p, messages: [...p.messages, { role: "assistant", content }, { role: "user", content: followup }] }));
+    }
+    const b = await create(items);
+    const worker: typeof door = await import(new URL("../src/gateway-door.ts?first-dispatch", import.meta.url).href);
+    configureDoor(worker);
+    const before = signatures.length;
+    await batches.tickMessageBatches(60000, worker.runBatchMessage);
+    assert.equal((await ended(b.id)).request_counts.succeeded, 2);
+    assert.deepEqual(signatures.slice(before), ["signed search", "signed search"]);
+  });
+
   await t.test("a record-only pool charges each completed round before the next pick, even if the item fails", async () => {
     const picks: number[] = [], plan: number[] = [];
     const original = billing.loginPool;
@@ -501,13 +579,17 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   await t.test("a tool follow-up waits for provisional usage replay, then resumes exactly once", async t => {
     const original = billing.loginPool;
     t.after(() => { billing.loginPool = original; door.setGatewayLoginAllowedForTests(null); });
-    await configure("retries", 0);
+    await configure("retries", 1);
     t.after(() => configure("retries", null));
     door.setGatewayLoginAllowedForTests(() => true);
     let offline = true, used = 0;
     const picks: number[] = [], records: unknown[] = [], settled: number[] = [];
     billing.loginPool = () => ({
-      pick: async () => { picks.push(used); return { login: "pool-a", token: "test-login" }; },
+      pick: async () => {
+        picks.push(used);
+        if (picks.length === 2) return { refuse: { status: 529, message: "busy after replay" } };
+        return { login: "pool-a", token: "test-login" };
+      },
       shareOf: async () => null,
       record: async () => assert.fail("each successful round should have a provisional receipt"),
       batchUsage: {
@@ -537,6 +619,10 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     offline = false;
     await due();
     await tick();
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
+      AND state = 'pending' AND busy_retries = 1`), r => !!r.rowCount);
+    await due();
+    await tick();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
     await tick();
     const message = (await results(b.id)).tool.message;
@@ -544,7 +630,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(message.usage.input_tokens, 200);
     assert.equal(searches - before, 1);
     assert.equal(seen.filter(p => p === prompt).length, 2);
-    assert.deepEqual(picks, [0, 100]);
+    assert.deepEqual(picks, [0, 100, 100]);
     assert.equal(records.length, 4);
     assert.deepEqual(records[1], records[0]);
     assert.deepEqual(records[2], records[0]);
@@ -893,7 +979,12 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     assert.equal((await results(b.id)).old.type, "expired");
     await orm.execute(sql`UPDATE message_batches SET created_at = now() - interval '29 days 1 minute' WHERE id = ${b.id}`);
+    const archived = await get(b.id);
+    assert.equal(Date.parse(archived.archived_at), Date.parse(archived.created_at) + 29 * 86400_000);
+    assert.equal(archived.results_url, null);
+    assert.equal((await request("GET", "/" + b.id + "/results")).status, 404);
     await tick();
+    assert.deepEqual(await get(b.id), archived);
     assert.equal((await request("GET", "/" + b.id + "/results")).status, 404);
     assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
     const revoked = await create([item("revoked")], 2);

@@ -899,15 +899,15 @@ interface ToolState { personText: string; allowedUrls: Set<string>; used: Record
 export type Ran = Record<ToolKind, number>;
 /** usage.server_tool_use: Anthropic's two counts, and each of foldrun's
  *  own tools' count when the request offered it. */
-const serverUsage = (st: ToolState, configs: ServerToolConfig[]): Json => ({
-  web_search_requests: st.ran.search,
-  web_fetch_requests: st.ran.fetch,
-  ...(configs.some((c) => c.kind === "browse") ? { foldrun_web_browse_requests: st.ran.browse } : {}),
-  ...(configs.some((c) => c.kind === "debate") ? { foldrun_debate_requests: st.ran.debate } : {}),
-  ...(configs.some((c) => c.kind === "review") ? { foldrun_review_requests: st.ran.review } : {}),
-  ...(configs.some((c) => c.kind === "extract") ? { foldrun_extract_requests: st.ran.extract } : {}),
-  ...(configs.some((c) => c.kind === "docs") ? { docs_read_requests: st.ran.docs } : {}),
-  ...(configs.some((c) => c.kind === "code") ? { code_run_requests: st.ran.code } : {}),
+const serverUsage = ({ ran }: Pick<ToolState, "ran">, configs: ServerToolConfig[]): Json => ({
+  web_search_requests: ran.search,
+  web_fetch_requests: ran.fetch,
+  ...(configs.some((c) => c.kind === "browse") ? { foldrun_web_browse_requests: ran.browse } : {}),
+  ...(configs.some((c) => c.kind === "debate") ? { foldrun_debate_requests: ran.debate } : {}),
+  ...(configs.some((c) => c.kind === "review") ? { foldrun_review_requests: ran.review } : {}),
+  ...(configs.some((c) => c.kind === "extract") ? { foldrun_extract_requests: ran.extract } : {}),
+  ...(configs.some((c) => c.kind === "docs") ? { docs_read_requests: ran.docs } : {}),
+  ...(configs.some((c) => c.kind === "code") ? { code_run_requests: ran.code } : {}),
 });
 
 // ------------------------------------------------------------ foldrun_review (FOL-417)
@@ -1418,7 +1418,6 @@ export interface ToolContinuation {
   used: Ran;
   ran: Ran;
   urls: string[];
-  vias: string[];
   found: string[];
 }
 
@@ -1437,7 +1436,7 @@ export interface LoopResult {
  * stops calling them, calls a client tool, or MAX_ROUNDS is reached. The
  * request must already be validated (serverToolsOf) and non-streaming.
  */
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; batch?: { continuation: ToolContinuation | null } } = {}): Promise<LoopResult> {
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null } } = {}): Promise<LoopResult> {
   const lowered = lowerRequest({ ...body, stream: false }, configs);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
@@ -1449,15 +1448,20 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   const st = startState(body, opts.signal);
   st.deferred = given.deferred;
   const saved = opts.batch?.continuation;
-  const extras = opts.batch ? new ToolCallExtras() : undefined;
+  const extras = opts.toolCallExtras ?? (opts.batch ? new ToolCallExtras() : undefined);
   if (saved) {
     for (const [id, value] of saved.extras ?? []) extras!.keep(id, value);
     st.used = saved.used;
-    st.ran = saved.ran;
     st.allowedUrls = new Set(saved.urls);
-    st.vias = new Set(saved.vias);
     st.found = new Set(saved.found);
   }
+  // The response accumulates usage across dispatches. Each dispatch logs its own work.
+  const totalRan = () => {
+    if (!saved) return st.ran;
+    const total = { ...st.ran };
+    for (const kind of Object.keys(total) as ToolKind[]) total[kind] += saved.ran[kind] ?? 0;
+    return total;
+  };
   const runOne = toolRunner(runners, st);
   const usage = saved?.usage ?? zeroUsage();
   const content: Block[] = saved?.content ?? [];
@@ -1479,8 +1483,8 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     // already run are in `ran` (metered all the same).
     if (reply.status !== 200) {
       if (opts.batch && round > 0) opts.batch.continuation = {
-        round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: st.ran,
-        urls: [...st.allowedUrls], vias: [...st.vias], found: [...st.found],
+        round, turns: convo.slice(originalLength), content, usage, used: st.used, ran: totalRan(),
+        urls: [...st.allowedUrls], found: [...st.found],
         ...(extras?.size ? { extras: extras.entries() } : {}),
       };
       return done(reply.status, reply.body);
@@ -1530,7 +1534,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       content,
       stop_reason: stop,
       stop_sequence: stop === "stop_sequence" ? (last?.stop_sequence ?? null) : null,
-      usage: { ...((last?.usage as Json) ?? {}), ...usage, server_tool_use: serverUsage(st, configs) },
+      usage: { ...((last?.usage as Json) ?? {}), ...usage, server_tool_use: serverUsage({ ran: totalRan() }, configs) },
     };
     return { status: 200, body: message, headers, ran: st.ran, vias: [...st.vias] };
   }
