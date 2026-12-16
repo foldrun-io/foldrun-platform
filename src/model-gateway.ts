@@ -39,7 +39,7 @@ import { setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { POT_KEY_REASON, POT_REASON, callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
-import { cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
+import { cloudPayerMark, cloudTopUpRefusal, toolTopUpRefusal, toppedUpUsd, walletOnlyProvider, walletOnlyRefusal } from "./wallet-only.ts";
 import { converseUsage } from "../../foldrun-core/src/converse.ts";
 
 /** One model's price on the platform's list (foldrun-admin model_prices):
@@ -1138,7 +1138,7 @@ export interface CallWho {
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
   planCover?: false;
-  /** True: work in the cloud (a run's step, a host job: judge, grader,
+  /** True: platform tools and work in the cloud (a run's step, a host job: judge, grader,
    *  draft, the assistant), paid from the wallet's top-ups alone, as a
    *  wallet-only model is: no plan credit, no pay-as-you-go switch, refused
    *  up front with nothing topped up (owner, 16 Dec 2026: "every thing in
@@ -1299,17 +1299,38 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
 /** The server tools foldrun runs and prices per call (FOL-313; docs_read, FOL-303, its look-ups on /v1/docs too). */
 export type PricedTool = "web_search" | "web_fetch" | "web_browse" | "docs_read";
 
-/**
- * One server-tool call, held before it runs (FOL-313): admitted through
- * admitCall's fixed-price mode, so it meets every rule a model call meets —
- * the subscription, the plan's room under its lock (its weight is its price),
- * the extra-usage switch and monthly limit, the wallet's rule, the account's
- * day, the key's and the end customer's limits. `who` is the round's that
- * asked for it, as that round was metered (a login round inside its share:
- * the login's own — planCover false, so only pay as you go pays). The price
- * is the operator's (console: pricing.tool_<name>); 0 or an install without
- * billing: nothing is held. `close(true)` charges it, `close(false)` nothing.
- */
+/** Subscription credit pays Claude tokens alone (owner, 16 Dec 2026).
+ *  Check at the meter too, including old jobs with an unmarked payer.
+ *  Operator credentials and self-hosts keep the existing switch. */
+function toolUsesTopUps(who: CallWho): boolean {
+  return who.topUpsOnly === true || cloudPayerMark(who.tenant).topUpsOnly === true || billing().planClaudeOnly?.() === true;
+}
+
+// Preflight and admission must give the same run its finishing grace (owner, 16 Dec 2026).
+function payerRunId(who: CallWho): string | null {
+  return who.kind === "run" && who.runId ? who.runId : null;
+}
+
+/** Refuse an empty wallet before a model round, a file probe or a 202.
+ *  Each priced invocation still has to fit under the account lock. */
+export async function toolCreditRefusal(who: CallWho, tool: string): Promise<Refusal | null> {
+  const { tenant } = who;
+  if (!cloudPayerMark(tenant).topUpsOnly || !billing().enabled()) return null;
+  try {
+    const ent = await deps.entitlement(tenant, "model");
+    if (ent.kind === "exempt" && ent.reason === "operator") return null;
+    const refused = await subscriptionRefusal(tenant, payerRunId(who), ent);
+    if (refused) return refused;
+    const usd = await deps.toppedUp(tenant);
+    return usd !== null && usd > 0 ? null : toolTopUpRefusal(tool);
+  } catch {
+    return { status: 503, message: `foldrun's tools: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE };
+  }
+}
+
+/** One server-tool call, held before it runs (FOL-313). The round supplies
+ *  the account, key and customer limits. The tool pays its own fixed price
+ *  from credits, charged only on success. Zero price or no billing: no hold. */
 export async function holdToolCall(
   who: CallWho,
   tool: PricedTool,
@@ -1319,7 +1340,11 @@ export async function holdToolCall(
   // Rounded once to the meter's six places: what the row holds, what its
   // owner (a direct tool call) settles at, and what is funded agree.
   const price = typeof listed === "number" && Number.isFinite(listed) ? Math.round(listed * 1e6) / 1e6 : NaN;
-  if (!(price > 0)) return { ok: true, close: async () => {} };
+  if (!(price > 0)) {
+    // A zero-priced fetch still needs credits to start, but holds nothing.
+    const refused = await toolCreditRefusal(who, tool);
+    return refused ? { ok: false, ...refused } : { ok: true, close: async () => {} };
+  }
   const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model: `tool:${tool}`, usd: price });
   if ("refuse" in admitted) return { ok: false, message: admitted.refuse.message, status: admitted.refuse.status, code: admitted.refuse.code };
   if (!("metered" in admitted)) return { ok: true, close: async () => {} };
@@ -1377,8 +1402,8 @@ export type ExtractHold =
 /**
  * extract (FOL-569): hold the most one file's reading can cost — the parser's
  * own bound for it (/probe `bound`) at the console's prices — under every
- * rule a model call meets (admitCall's fixed-price mode: the plan's credit,
- * then the wallet; the key's, the customer's and the account's limits). The
+ * rule a tool call meets (admitCall's fixed-price mode, including the
+ * key's, the customer's and the account's limits). The
  * hold is a row provider "foldrun", model "tool:extract", margin 1.
  * `settle(usd)` closes it at what the engine reported it read (never more
  * than the hold; 0 for a failure), retried until it lands
@@ -1416,8 +1441,8 @@ export async function holdExtractCall(who: CallWho, provider: SupplyProviderName
 /**
  * code_run (FOL-303; owner, 1 Dec 2026: D10): hold the most a code call can
  * cost — its size × its whole timeout at the compute prices in force — under
- * every rule a model call meets (admitCall's fixed-price mode: the plan's
- * credit, else the wallet). The hold's id goes on the code job; the worker
+ * every rule a tool call meets (admitCall's fixed-price mode).
+ * The hold's id goes on the code job; the worker
  * settles it at what the command ran (code-jobs.ts settleCodeJob), never
  * more. `release` closes it at zero, for a call that is refused before it
  * is queued. Billing off: no hold, nothing charged.
@@ -1444,8 +1469,8 @@ export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, u
     return { ok: true, call: "metered" in admitted ? admitted.call : null };
   };
   const planKind = isPlanKind(who.kind);
-  // A cloud call is the credits' alone: no plan room to split on (Codex).
-  const room = planKind && who.planCover !== false && who.topUpsOnly !== true ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
+  // A credits-only hold must never split across the plan and wallet (owner, 16 Dec 2026).
+  const room = planKind && who.planCover !== false && !toolUsesTopUps(who) ? await deps.planRoom(who.tenant, "foldrun").catch(() => null) : null;
   const micro6 = (n: number) => Math.round(n * 1e6) / 1e6;
   const planPart = room !== null ? micro6(room) : 0;
   if (planPart > 0 && planPart < usd) {
@@ -1503,8 +1528,7 @@ export async function admitCall(
   pathname: string,
   body: Buffer | null,
   /** A server tool's call at a fixed price (FOL-313, holdToolCall): the
-   *  same payer decision as a model call — subscription, the plan under its
-   *  lock, the extra-usage switch and limit, the wallet's rule — but its row
+   *  same account, key and customer limits as a model call, but its row
    *  is provider "foldrun", model "tool:<name>", at this price, margin 1;
    *  `provider` is the round's, for the account's standing on it. */
   fixed?: { model: string; usd: number; /** The price snapshot the usd came from (code_run's compute prices); 0 otherwise. */ priceVersion?: number },
@@ -1524,7 +1548,7 @@ export async function admitCall(
   const stands = await standingOf(who.tenant, provider);
   if ("refuse" in stands) return { refuse: stands.refuse };
   // A call that belongs to a run in flight (a step's own calls carry its run).
-  const inRun = who.kind === "run" && who.runId ? who.runId : null;
+  const inRun = payerRunId(who);
   // A subscription before anything else (23 Nov 2026): a balance alone no
   // longer pays for a new call. Before the free routes too — a token count
   // reaches the provider as well.
@@ -1554,10 +1578,7 @@ export async function admitCall(
   // here, before any hold, the free routes too. On the plan pot its hold is
   // funded from bought credit only (billing().fundMeter). An account the
   // operator charges nothing is not refused, as for any model.
-  // And foldrun's own tools (code_run among them) once plan credit pays
-  // Claude only (owner, 8 and 10 Dec 2026; billing().planClaudeOnly): the
-  // same top-ups-only rule, no switch — topping up is the consent.
-  const toolTopUp = !!fixed && billing().planClaudeOnly?.() === true;
+  const toolTopUp = !!fixed && toolUsesTopUps(who);
   const cloudCall = who.topUpsOnly === true;
   const walletOnlyCall = cloudCall || toolTopUp || (!fixed && walletOnlyProvider(provider));
   const exemptAccount = ent.kind === "exempt" && ent.reason === "operator";
@@ -1568,7 +1589,7 @@ export async function admitCall(
     } catch {
       return { refuse: { status: 503, message: `foldrun's models: ${BILLING_UNREADABLE_MESSAGE}`, code: BILLING_UNREADABLE } };
     }
-    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: cloudCall ? cloudTopUpRefusal() : toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : walletOnlyRefusal(provider, readModelName(body)) };
+    if (!(toppedUp !== null && toppedUp > 0)) return { refuse: toolTopUp ? toolTopUpRefusal(fixed!.model, fixed!.usd) : cloudCall ? cloudTopUpRefusal() : walletOnlyRefusal(provider, readModelName(body)) };
   }
   // A Pro or Max subscriber: its allowance, then extra usage by its own
   // switch and limit. A legacy plan honoured to its paid-through date, and

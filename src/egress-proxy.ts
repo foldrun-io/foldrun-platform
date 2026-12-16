@@ -3033,9 +3033,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
     }
   }
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
-  const meterAs: CallWho = leaseMeterAs(lease, customer, via);
-  // A plan's allowance pays a tool call first, as at the API door (loginTools).
-  const payer = via === "login" ? loginTools(meterAs) : meterAs;
+  const payer = leaseToolPayer(lease);
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
   if (!gw.allowed) return answer(429, { error: "too_many_requests", message: `this account's runs send ${gatewayLimits().rpm} model calls a minute at most; slowing down` }, { "retry-after": String(gw.retryAfter) });
   const slot = await takeSlot(who.keyId, gatewayLimits().concurrency);
@@ -3210,14 +3208,13 @@ export function leaseMeterAs(lease: Lease, customer: string | null, via: "login"
     : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}), ...cloud };
 }
 
-/** Who pays a platform tool a step calls through its lease (extract, FOL-569): the run's step (or the host job), as
- *  its model calls are metered; a step on the plan's Claude logins pays its tools as a login key does (loginTools:
- *  the plan's credit, then the wallet by the account's pay-as-you-go switch). */
+/** Platform tools spend credits even on a laptop or an older login lease
+ *  (owner, 16 Dec 2026). The model itself keeps its original route. */
 export function leaseToolPayer(lease: Lease): CallWho {
   const customer = lease.grant.customer ?? null;
   const via = Object.values(lease.grant.secrets ?? {}).find((x) => x?.supply)?.supply?.via ?? null;
   const meterAs: CallWho = leaseMeterAs(lease, customer, via);
-  return via === "login" ? loginTools(meterAs) : meterAs;
+  return via === "login" ? loginTools(meterAs) : { ...meterAs, ...cloudPayerMark(lease.tenant) };
 }
 
 const sizeText = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);

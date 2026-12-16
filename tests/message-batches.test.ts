@@ -392,7 +392,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     }
   });
 
-  await t.test("one broken recovery leaves other requests, settlement, and new claims running", async () => {
+  await t.test("one broken recovery leaves other requests, settlement, and new claims running", async t => {
     const { reserveCall, closeCall, batchMeterAttempt } = await import("../src/model-usage.ts");
     const broken = await create([item("bad")]);
     const stale = await create([item("lost")], 1);
@@ -405,6 +405,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const use = { who: { tenant, keyId: keys[0].slice(0, 8) }, at: new Date().toISOString(), call: { login: "missing-pool", model: "m", status: 200, headers: {}, usage: null } };
     await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${crypto.randomUUID()}, attempts = 1, login_usage = ${JSON.stringify([use])}::jsonb WHERE batch_id = ${broken.id}`);
     await orm.execute(sql`UPDATE message_batch_requests SET heartbeat = now() - interval '1 hour' WHERE batch_id IN (${broken.id}, ${stale.id})`);
+    const original = billing.loginPool;
+    billing.loginPool = () => null;
+    t.after(() => { billing.loginPool = original; });
     await tick();
     assert.equal((await ended(stale.id, 1)).request_counts.errored, 1);
     assert.equal((await ended(next.id, 1)).request_counts.succeeded, 1);
