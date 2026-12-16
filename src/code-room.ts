@@ -66,5 +66,5 @@ export async function codeRoom(job: CodeJob, q?: Parameters<typeof codeReservati
   }
   // The reservations on the claim's own transaction (it holds the room lock); the plan's limits above are read on
   // the pool, so a worker needs a pool of two or more connections (the default is 8).
-  return codeRoomFrom(pods, seg, await codeReservations(job.tenant, pods, q), job.size, limits);
+  return codeRoomFrom(pods, seg, await codeReservations(job.tenant, pods, q, job.containerId), job.size, limits);
 }

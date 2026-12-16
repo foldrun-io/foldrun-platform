@@ -117,6 +117,8 @@ export interface CodePodSpec {
   deadlineSec: number;
   /** The longest one command may run. */
   timeoutMaxS: number;
+  /** A container's pod (code_execution): background processes live between calls. */
+  keepProcs?: boolean;
 }
 
 export function codePodManifest(o: CodePodSpec, now = new Date()): object {
@@ -158,13 +160,18 @@ export function codePodManifest(o: CodePodSpec, now = new Date()): object {
           // The process limit is the shell's, set before the service starts,
           // so every command and all it forks inherit it.
           // Fails closed: a shell that cannot set the limit starts nothing, and the pod never becomes ready.
-          command: ["/bin/bash", "-c", `ulimit -u ${CODE_PROCESS_MAX} || exit 1; [ "$(ulimit -u)" = "${CODE_PROCESS_MAX}" ] || exit 1; exec node ${PROGRAM_DIR}/service.mjs`],
+          // A container's pod: bash stays PID 1 (no exec; `exit $?` keeps bash from exec-ing its last command), so the
+          // background processes calls leave behind are reaped when they end (bash waits on any child), never
+          // left as zombies filling the process limit.
+          command: ["/bin/bash", "-c", `ulimit -u ${CODE_PROCESS_MAX} || exit 1; [ "$(ulimit -u)" = "${CODE_PROCESS_MAX}" ] || exit 1; ${o.keepProcs ? `node ${PROGRAM_DIR}/service.mjs; exit $?` : `exec node ${PROGRAM_DIR}/service.mjs`}`],
           env: [
             { name: "HOME", value: "/work/home" },
             { name: "FOLDRUN_CODE_TOKEN_ID", value: codeTokenHash(o.token) },
             { name: "FOLDRUN_CODE_PORT", value: String(CODE_PORT) },
             { name: "FOLDRUN_CODE_WORK", value: "/work" },
             { name: "FOLDRUN_CODE_TIMEOUT_MAX_S", value: String(o.timeoutMaxS) },
+            // A container's pod: background processes live between calls.
+            ...(o.keepProcs ? [{ name: "FOLDRUN_CODE_KEEP_PROCS", value: "1" }] : []),
           ],
           ports: [{ containerPort: CODE_PORT }],
           volumeMounts: [
@@ -188,7 +195,7 @@ export function codePodManifest(o: CodePodSpec, now = new Date()): object {
 
 /** Make a job's pod with its policy and wait for it to answer, bounded by
  *  what is left of `untilMs`. Its name and address, or why not. */
-export async function ensureCodePod(o: { token: string; seg: string; job: string; size: PodSize; untilMs: number; deadlineSec: number; timeoutMaxS: number; signal?: AbortSignal }): Promise<{ pod: string; ip: string } | { error: string; reason: string }> {
+export async function ensureCodePod(o: { token: string; seg: string; job: string; size: PodSize; untilMs: number; deadlineSec: number; timeoutMaxS: number; keepProcs?: boolean; signal?: AbortSignal }): Promise<{ pod: string; ip: string } | { error: string; reason: string }> {
   const left = () => Math.max(1, Math.floor((o.untilMs - Date.now()) / 1000));
   const kc = (args: string[], input?: string) => kcRaw([`--request-timeout=${left()}s`, ...args], input);
   const why = codePodsUnavailable();
@@ -201,7 +208,7 @@ export async function ensureCodePod(o: { token: string; seg: string; job: string
   }
   if (o.signal?.aborted || Date.now() >= o.untilMs - 1000) return { error: "cancelled or past its start deadline before its pod was made", reason: "deadline_before_pod" };
   const name = codePodName(o.token);
-  const pod = codePodManifest({ token: o.token, seg: o.seg, job: o.job, size: o.size, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, timeoutMaxS: o.timeoutMaxS });
+  const pod = codePodManifest({ token: o.token, seg: o.seg, job: o.job, size: o.size, configMap: cm.metadata.name, deadlineSec: o.deadlineSec, timeoutMaxS: o.timeoutMaxS, ...(o.keepProcs ? { keepProcs: true } : {}) });
   // The policy first, on its own, and only once it is written the pod: walled from its first packet. (One apply of
   // both can write the pod and fail the policy — Codex review.)
   const walled = await kc(["apply", "-f", "-"], JSON.stringify(codePolicyManifest()));
@@ -233,15 +240,17 @@ export async function deleteCodePod(name: string): Promise<void> {
 
 /** Code pods whose job is no longer live (a worker that died): deleted.
  *  Pending ones too, after a grace — a deadline only bounds a started pod. */
-export async function sweepCodePods(keep: (job: string) => boolean, graceMs = 60_000): Promise<number> {
+/** `asOf`: when the caller read what `keep` knows: a pod is old enough to go only if it was older than the grace
+ *  THEN (a pod made after that read is never judged by it, however long the deletions take). */
+export async function sweepCodePods(keep: (job: string, pod: string) => boolean, graceMs = 60_000, asOf = Date.now()): Promise<number> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return 0;
   const pods = await kcRaw(["--request-timeout=20s", "get", "pods", "-n", namespace(), "-l", CODE_JOB_LABEL, "-o", `jsonpath={range .items[*]}{.metadata.name}{"\\t"}{.metadata.labels.foldrun\\.io/code-job}{"\\t"}{.metadata.creationTimestamp}{"\\n"}{end}`]);
   if (pods.status !== 0) return 0;
   let n = 0;
   for (const line of pods.out.split("\n")) {
     const [name, job, createdAt] = line.trim().split("\t");
-    if (!name || !job || keep(job)) continue;
-    if (!(Date.now() - Date.parse(createdAt ?? "") > graceMs)) continue;
+    if (!name || !job || keep(job, name)) continue;
+    if (!(asOf - Date.parse(createdAt ?? "") > graceMs)) continue;
     // A failed delete is not counted; the next sweep tries again.
     if (await deleteCodePod(name).then(() => true, () => false)) n++;
   }

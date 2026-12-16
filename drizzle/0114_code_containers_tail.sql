@@ -1,0 +1,1 @@
+ALTER TABLE "code_containers" ADD COLUMN "tail_job" text;
