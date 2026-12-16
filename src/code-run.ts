@@ -144,6 +144,14 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
   }
 }
 
+function toolStartError(refusal: StartRefusal): { error: CodeErrorCode } | import("./server-tools.ts").WalletRefusal {
+  const { code, message, creditError } = refusal;
+  if (creditError || code === "wallet_only_unfunded" || code === "top_up_required") {
+    return { error: "wallet_only_unfunded", message, ...(creditError ? { creditError } : {}) };
+  }
+  return { error: code === "tool_refused" || code === "idempotency_conflict" ? "unavailable" : code };
+}
+
 /** The code_run server tool's call: small, the console's default timeout, no
  *  key (a model turn's calls are its own). Waits for the answer; a caller
  *  that leaves cancels only a call not yet begun. */
@@ -151,9 +159,7 @@ export async function runCodeTool(o: { tenant: string; keyId: string | null; inp
   const hold = o.hold ?? (await import("./model-gateway.ts")).holdCodeCall;
   const options: CodeOptions = { size: "small", timeout_s: codeTimeouts().defaultS };
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.input, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
-  // Refused for want of top-ups (FOL-784): its own code and the meter's sentence, never "unavailable".
-  if ("refused" in got && (got.creditError || got.code === "wallet_only_unfunded" || got.code === "top_up_required")) return { error: "wallet_only_unfunded", message: got.message, ...(got.creditError ? { creditError: got.creditError } : {}) };
-  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
+  if ("refused" in got) return toolStartError(got);
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });
   if (o.signal?.aborted) onAbort();
@@ -174,8 +180,7 @@ export async function runExecTool(o: { tenant: string; keyId: string | null; cal
   const hold = o.hold ?? (await import("./model-gateway.ts")).holdCodeCall;
   const options: CodeOptions = { size: o.size.name, timeout_s: codeTimeouts().defaultS };
   const got = await startCodeCall({ tenant: o.tenant, keyId: o.keyId, customer: o.payer?.who.customer ?? null, invocation: null, input: o.call, containerId: o.containerId, containerSize: o.size, options, payer: o.payer, hold, ...(o.signal ? { signal: o.signal } : {}) });
-  if ("refused" in got && got.code === "wallet_only_unfunded") return { error: "wallet_only_unfunded", message: got.message };
-  if ("refused" in got) return { error: got.code === "tool_refused" || got.code === "top_up_required" || got.code === "idempotency_conflict" ? "unavailable" : got.code };
+  if ("refused" in got) return toolStartError(got);
   const onAbort = () => void cancelCodeJob(got.job.id).catch(() => undefined);
   o.signal?.addEventListener("abort", onAbort, { once: true });
   if (o.signal?.aborted) onAbort();

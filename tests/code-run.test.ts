@@ -565,6 +565,39 @@ test("service: each stream is kept to its cap and counted past it", async () => 
 
 // ---------------------------------------------------------------- the server tool
 
+test("exec returns the meter's credit refusal when the hold fails", async (t) => {
+  const { runExecTool } = await import("../src/code-run.ts");
+  const { billing } = await import("../src/billing.ts");
+  const flags = await import("../src/flags.ts");
+  const tenant = "exec-credit";
+  const previousFlags = flags.readFlagFile();
+  flags.writeFlagFile([...previousFlags, { flag: "code-run", tenant, enabled: true, rollout: null, updatedBy: "test", updatedAt: new Date().toISOString() }]);
+  flags.resetFlagCache();
+  t.after(() => { flags.writeFlagFile(previousFlags); flags.resetFlagCache(); });
+
+  const meter = billing();
+  const previousPrice = meter.priceSnapshot;
+  t.mock.method(meter, "enabled", () => true);
+  meter.priceSnapshot = () => ({ version: RATES.version, at: new Date().toISOString(), values: RATES });
+  t.after(() => {
+    if (previousPrice) meter.priceSnapshot = previousPrice;
+    else delete meter.priceSnapshot;
+  });
+
+  const creditError: import("../src/billing.ts").CreditError = {
+    type: "credits_empty", message: "Top up to run code.", needs: { balance: "credits" },
+    balances: { credits: 0, subscription_credit: 6 }, plan_adds: null, top_up_url: "/billing",
+  };
+  for (const code of ["payment_required", "top_up_required", "wallet_only_unfunded"]) {
+    const got = await runExecTool({
+      tenant, keyId: null, call: { command: "pwd" }, containerId: "container_abc123def456", size: SMALL,
+      payer: { who: { tenant, kind: "coding" }, provider: "anthropic" },
+      hold: async () => ({ ok: false, status: 402, code, message: creditError.message, creditError }),
+    });
+    assert.deepEqual(got, { error: "wallet_only_unfunded", message: "foldrun's tools: Top up to run code.", creditError }, code);
+  }
+});
+
 test("server tool: code_run_20261201 is offered as code_run, one paid run a turn by default, max_uses at most 10, no domain lists", () => {
   const cfg = st.serverToolsOf({ tools: [{ type: "code_run_20261201", name: "code_run" }] } as never);
   assert.equal(cfg?.[0]?.kind, "code");
