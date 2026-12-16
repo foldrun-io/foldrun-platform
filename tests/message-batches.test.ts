@@ -204,6 +204,24 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}`)).rowCount, 0);
   });
 
+  await t.test("result links follow the caller's gateway front on retrieval and listing", async t => {
+    const front = "https://dbatch123.cloudfront.net";
+    const previousFront = process.env.FOLDRUN_IRAN_API_URL;
+    process.env.FOLDRUN_IRAN_API_URL = front;
+    t.after(() => { if (previousFront === undefined) delete process.env.FOLDRUN_IRAN_API_URL; else process.env.FOLDRUN_IRAN_API_URL = previousFront; });
+    const b = await create([item("invalid", { stream: true })]);
+    const suffix = `/v1/messages/batches/${b.id}/results`;
+    const headers = { "x-api-key": keys[0], "x-foldrun-front": "ir" };
+    assert.equal((await get(b.id)).results_url, base + suffix);
+    assert.equal((await (await fetch(root + "/" + b.id, { headers })).json()).results_url, front + suffix);
+    const page = await (await fetch(root, { headers })).json();
+    assert.equal(page.data.find(row => row.id === b.id).results_url, front + suffix);
+    const previousHosts = process.env.FOLDRUN_CLOUDAGENT_HOSTS;
+    process.env.FOLDRUN_CLOUDAGENT_HOSTS = "127.0.0.1";
+    t.after(() => { if (previousHosts === undefined) delete process.env.FOLDRUN_CLOUDAGENT_HOSTS; else process.env.FOLDRUN_CLOUDAGENT_HOSTS = previousHosts; });
+    assert.equal((await (await fetch(root + "/" + b.id, { headers })).json()).results_url, base + suffix);
+  });
+
   await t.test("a short queued login request gets the client refusal even when it resembles a Desktop probe", async () => {
     const response = await request("POST", "", { requests: [item("short", params("hello"))] }, 3, "Claude Desktop");
     assert.equal(response.status, 200);
@@ -227,7 +245,8 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const b = await create([item("db", params(prompt))]);
     const response = Promise.withResolvers<Awaited<ReturnType<typeof door.runBatchMessage>>>();
     await batches.tickMessageBatches(60000, async (w, signal) => {
-      const read = t.mock.method(orm, "select", () => { throw Object.assign(new Error("database unavailable"), { code: "08006" }); }, { times: 1 });
+      const pooler = Object.assign(new Error("server login has been failing, cached error: connect failed"), { code: "08P01" });
+      const read = t.mock.method(orm, "select", () => { throw new Error("Failed query", { cause: pooler }); }, { times: 1 });
       try {
         const reply = await door.runBatchMessage(w, signal);
         response.resolve(reply);
@@ -244,6 +263,24 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
     assert.equal(seen.filter(p => p === prompt).length, 1);
+  });
+
+  await t.test("a pooler wait timeout retries the result write after a successful dispatch", async t => {
+    const b = await create([item("ok")]);
+    const respond = Promise.withResolvers<void>();
+    let calls = 0;
+    await batches.tickMessageBatches(60000, async () => {
+      calls++;
+      await respond.promise;
+      return { status: 200, body: { type: "message", id: "msg_once" } };
+    });
+    const write = t.mock.method(orm, "transaction", () => { throw new Error("query_wait_timeout"); }, { times: 1 });
+    respond.resolve();
+    await until(async () => batches.activeBatchCalls(), count => count === 0);
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(calls, 1);
+    assert.equal((await get(b.id)).request_counts.succeeded, 1);
+    assert.equal((await results(b.id)).ok.message.id, "msg_once");
   });
 
   await t.test("limits apply before creation and cursor pages stay newest first", async () => {

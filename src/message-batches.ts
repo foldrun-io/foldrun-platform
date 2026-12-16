@@ -1,13 +1,12 @@
 // The worker claims requests in short transactions. Provider calls hold no queue locks.
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { databaseDown } from "./key-cache.ts";
 import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import type { PoolClient } from "pg";
 import type { ToolContinuation } from "./server-tools.ts";
 import { billing, type LoginPool } from "./billing.ts";
-import { ormRequired, onConnection, txHolding, type Db } from "./db.ts";
+import { ormRequired, onConnection, txHolding, transientDatabaseError, type Db } from "./db.ts";
 import { batchMeterAttempt, closeCall } from "./model-usage.ts";
 import { messageBatches as batches, messageBatchRequests as requests, messageBatchLoginSettlements as loginSettlements, type BatchCounts } from "./schema.ts";
 import { listen } from "./pg-listen.ts";
@@ -425,7 +424,7 @@ async function run(w: BatchWork, call: Executor, signal: AbortSignal) {
     try { return await finish(w, result, { retryAt, continuation: w.continuation, busyRetry: !w.loginRecordPending }); }
     catch (e) {
       if (e instanceof BatchError && e.status === 404) return;
-      if (!databaseDown(e)) throw e;
+      if (!transientDatabaseError(e)) throw e;
       await delay(ms);
     }
   }

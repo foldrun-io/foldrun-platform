@@ -62,6 +62,47 @@ export function databaseEnabled(): boolean {
   return Boolean(process.env.FOLDRUN_DATABASE_URL);
 }
 
+/** An error that says "the database could not be reached or is full right
+ *  now", as opposed to "the database answered and refused": too many
+ *  connections (53300), starting up or shutting down (57P01-57P03), a
+ *  connection that would not open or was cut. The pg driver puts the SQLSTATE
+ *  in `code`; a socket failure puts the errno there; the pool's own timeout
+ *  has only a message. A migration that failed in SQL is wrapped by migrate()
+ *  with neither, so it stays fatal. */
+export function transientDatabaseError(err: unknown): boolean {
+  return transientReason(err) !== null;
+}
+
+/** Why an error counts as transient, for the boot log (`reason`): the pooler
+ *  (PgBouncer says "pooler error: server login has been failing, cached
+ *  error: ..." while Postgres restarts, and query_wait_timeout while it has
+ *  no server connection to give), the migration lock (another replica holds
+ *  it longer than FOLDRUN_MIGRATION_LOCK_WAIT_MS), a full database, or a
+ *  connection that would not open. null: not about reaching the database. */
+export function transientReason(err: unknown): "pooler" | "lock_wait" | "database_full" | "connect" | null {
+  // The error, or one it wraps: drizzle throws DrizzleQueryError ("Failed
+  // query: ...", no code) with the driver's error as its cause, so a pooler
+  // refusal under a query was read as fatal (11 Dec 2026: worker.boot_failed
+  // 08P01 from recoverQueue, once per worker).
+  for (let e = err, depth = 0; e && typeof e === "object" && depth <= 4; e = (e as { cause?: unknown }).cause, depth++) {
+    const reason = ownTransientReason(e);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function ownTransientReason(err: unknown): "pooler" | "lock_wait" | "database_full" | "connect" | null {
+  const e = err as { code?: unknown; message?: unknown } | null;
+  const code = typeof e?.code === "string" ? e.code : "";
+  const message = typeof e?.message === "string" ? e.message : "";
+  if (/pooler error|server login has been failing|query_wait_timeout|no more connections allowed|server conn crashed|server terminated|pgbouncer cannot connect to server/i.test(message)) return "pooler";
+  if (code === "55P03" || /canceling statement due to lock timeout/i.test(message)) return "lock_wait";
+  if (code === "53300" || /too many (clients|connections)/i.test(message)) return "database_full";
+  if (["57P01", "57P02", "57P03", "08000", "08001", "08003", "08004", "08006", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ENOTFOUND", "EAI_AGAIN"].includes(code)) return "connect";
+  if (/timeout exceeded when trying to connect|timeout expired|connection timeout|connection terminated|client has encountered a connection error|terminating connection due to administrator command|query read timeout|the database system is (starting up|shutting down)/i.test(message)) return "connect";
+  return null;
+}
+
 /** Where the database is for the pools: the pooler when there is one. */
 export function connectionConfig(): ClientConfig {
   return configOf(process.env.FOLDRUN_DATABASE_URL!);

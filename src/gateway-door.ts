@@ -40,7 +40,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
-import { databaseEnabled } from "./db.ts";
+import { databaseEnabled, transientDatabaseError } from "./db.ts";
 import { findBatchKey, type ApiKeyRow, meterJobOf, modelGrantOf, type GatewayGrant } from "./api-keys-db.ts";
 import { payerOfKey } from "./member-payer.ts";
 import { cachedKeyByHash, databaseDown, keyLookupReplaced, noteKeyTouch, resetKeyCacheForTests, setKeyLookupForTests, setKeyTouchForTests } from "./key-cache.ts";
@@ -71,7 +71,7 @@ import { platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
-import { noticeFor, noticeHeaders } from "./network-front.ts";
+import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./network-front.ts";
 import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
@@ -1996,7 +1996,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
       // Gone while the check waited: the close already fired (Codex review).
       if (gone || res.destroyed) return void (await held.release());
     } catch (err) {
-      if (queued && databaseDown(err)) res.setHeader("retry-after", "5");
+      if (queued && transientDatabaseError(err)) res.setHeader("retry-after", "5");
       return customerFail(res, err, customer as string);
     }
   }
@@ -2021,7 +2021,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
 async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, customer: string | null, method: string, id?: string, action?: string) {
   try {
     const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
-    const base = process.env.FOLDRUN_GATEWAY_URL?.trim().replace(/\/+$/, "") || (req.headers.host ? `${scheme}://${req.headers.host}` : "");
+    const direct = process.env.FOLDRUN_GATEWAY_URL?.trim().replace(/\/+$/, "") || (req.headers.host ? `${scheme}://${req.headers.host}` : "");
+    const base = direct && brandOf(res) === "foldrun" && fromIranHeaders(req.headers) ? iranFrontUrl() ?? direct : direct;
     let reply: unknown;
     if (!id && method === "POST") {
       const bytes = Number(setting("gateway.batch_max_bytes"));
@@ -2076,7 +2077,7 @@ export async function runBatchMessage(w: BatchWork, signal: AbortSignal) {
   catch (e) {
     opsError("gateway.batch_door_failed", e, { tenant: w.tenant });
     if (!res.headersSent) {
-      const down = databaseDown(e);
+      const down = transientDatabaseError(e);
       fail(res, down ? 503 : 500, "the gateway could not complete this request", down && cap.awaitingBatchDispatch ? { "retry-after": "5" } : {});
     } else {
       cap.destroy();
@@ -2613,7 +2614,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     const served = serveModelCallOnce(req, cap as unknown as http.ServerResponse, who, { ...opts, toolCallExtras, body: Buffer.from(JSON.stringify(b)), isGone }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: who.tenant, key: who.keyId });
       if (opts.batch && cap.writableEnded) return err;
-      if (cap.awaitingBatchDispatch && !cap.headersSent && databaseDown(err)) {
+      if (cap.awaitingBatchDispatch && !cap.headersSent && transientDatabaseError(err)) {
         return fail(cap as unknown as http.ServerResponse, 503, "the gateway could not complete this request", { "retry-after": "5" });
       }
       if (!cap.headersSent) cap.writeHead(502, { "content-type": "application/json" });
