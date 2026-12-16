@@ -900,13 +900,14 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; walletOnlyRoom?: import("../src/model-gateway.ts").GatewayDeps["walletOnlyRoom"]; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; toppedUp?: () => Promise<number | null>; walletOnlyRoom?: import("../src/model-gateway.ts").GatewayDeps["walletOnlyRoom"]; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({
     price: opts.price ?? (() => PRICE),
+    ...(opts.toppedUp && { toppedUp: opts.toppedUp }),
     ...(opts.walletOnlyRoom && { walletOnlyRoom: opts.walletOnlyRoom }),
     balance: async () => opts.balance,
     runSpend: async () => opts.spent ?? 0,
@@ -1700,13 +1701,14 @@ test("egress offers fast mode when the console adds a fast row and forwards the 
   });
 });
 
-test("a fast call checks wallet room at the rounded billing charge and stores the margin in force at reservation", async (t) => {
+test("a fast call checks wallet room at the rounded billing charge and keeps its admission margin through reservation", async (t) => {
   let margin = 1.2;
   const rounded = (usd: number) => Number((usd * margin).toFixed(6));
   await useModelCharge(t, rounded);
   let checked = 0;
   await atBalance({
     balance: 10, price: fastPrices,
+    toppedUp: async () => { margin = 1.19; return 10; },
     walletOnlyRoom: async (_tenant, charge) => {
       checked = charge;
       margin = 1.25;
@@ -1716,9 +1718,14 @@ test("a fast call checks wallet room at the rounded billing charge and stores th
     const admitted = await gw.admitCall({ tenant: "acme", kind: "run", runId: "r-fast" }, "anthropic", "POST", "/v1/messages", fastBody);
     assert.ok("metered" in admitted);
     const bound = gw.estimateOf(admitted.body.byteLength * 3, 100, FAST_PRICE, gw.WALLET_BOUND_EXTRA_TOKENS, false);
-    assert.equal(checked, Number((bound * 1.2).toFixed(6)));
+    const heldListUsd = Math.round(bound * 1e6) / 1e6;
+    assert.equal(checked, Number((heldListUsd * 1.2).toFixed(6)));
     const [row] = await usage.callsOfRun("acme", "r-fast");
-    assert.equal(row.margin, 1.25);
+    assert.equal(row.margin, 1.2);
+    const [hold] = await usage.callCosts("acme", [admitted.call.id]);
+    assert.equal(hold.status, "open");
+    assert.equal(hold.listUsd, heldListUsd);
+    assert.equal(hold.chargedUsd, checked);
     await admitted.call.finish(0, false);
   });
 });

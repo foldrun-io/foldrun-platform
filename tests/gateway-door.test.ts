@@ -261,7 +261,7 @@ function fakeAnthropic() {
           res.writeHead(Number(speed), { "content-type": "application/json", "retry-after": "60" });
           return void res.end('{"type":"error","error":{"message":"fast capacity exhausted"}}');
         }
-        const usage = { input_tokens: 1000, output_tokens: 2000, cache_read_input_tokens: 500, cache_creation_input_tokens: 100, ...(speed === "omit" ? {} : { speed }) };
+        const usage = { input_tokens: 1000, output_tokens: Math.min(2000, j.max_tokens), cache_read_input_tokens: 500, cache_creation_input_tokens: 100, ...(speed === "omit" ? {} : { speed }) };
         if (!j.stream) {
           res.writeHead(200, { "content-type": "application/json" });
           return void res.end(JSON.stringify({ type: "message", usage }));
@@ -1007,10 +1007,10 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
     planCover: async () => ({ kind: "covered" }),
   };
   await withDoor({ deps }, table, async ({ url, up }) => {
-    const ask = (token: string, replySpeed: string, stream = false, sendBeta = true) => fetch(`${url}/v1/messages`, {
+    const ask = (token: string, replySpeed: string, stream = false, sendBeta = true, maxTokens = 4000) => fetch(`${url}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": token, "user-agent": "claude-cli/2.1.3 (external, cli)", ...(sendBeta ? { "anthropic-beta": beta } : {}) },
-      body: JSON.stringify({ model, speed: "fast", max_tokens: 4000, stream, messages: [{ role: "user", content: replySpeed }] }),
+      body: JSON.stringify({ model, speed: "fast", max_tokens: maxTokens, stream, messages: [{ role: "user", content: replySpeed }] }),
     });
 
     const missing = await ask("mda_login", "fast");
@@ -1034,6 +1034,21 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
     assert.equal((await empty.json()).error.code, "wallet_only_unfunded");
     assert.equal(up.seen.length, 2, "only the two standard calls were sent");
     credits = 10;
+
+    const warm = await ask("mda_login", "fast", false, true, 0);
+    assert.equal(warm.status, 200);
+    const reply = await warm.json();
+    const sent = up.seen.at(-1)!;
+    assert.equal(sent.headers.authorization, "Bearer sk-ant-oat01-pool-a");
+    assert.equal(JSON.parse(sent.body).max_tokens, 0);
+    assert.equal(reply.usage.output_tokens, 0);
+    const inputBound = gw.estimateOf(Buffer.byteLength(sent.body) * 3, 0, fastRate, gw.WALLET_BOUND_EXTRA_TOKENS, false);
+    assert.equal(bound, inputBound * margin);
+    const [warmCost] = await usage.callCosts("acme", [warm.headers.get("foldrun-call-id")!]);
+    assert.equal(warmCost.status, "closed");
+    assert.equal(warmCost.tokens.output, 0);
+    const warmUsd = gw.costOf({ input: 1000, output: 0, cacheRead: 500, cacheWrite: 100 }, fastRate);
+    assert.equal(warmCost.chargedUsd, Number((warmUsd * margin).toFixed(6)));
 
     await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, async () => {
       for (const status of [429, 529]) {
