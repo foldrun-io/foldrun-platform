@@ -717,7 +717,8 @@ export interface CodeJobDeps {
   settle(holdId: string, costUsd: number): Promise<void>;
   /** A sign of life on a hold (touchCall), so the meter's sweep never charges it whole. */
   touch(holdId: string): Promise<void>;
-  /** When a pod's program stopped, if it has (the cluster's word); null when it runs or cannot be told. Asked of a
+  /** When a pod's program stopped, if it has (the cluster's word); 0 when the cluster has no such pod (gone: no idle
+   *  is charged past the last call's end, as the sweep does); null when it runs or cannot be told. Asked of a
    *  container's pod found broken, before it is deleted: the last idle ends there if earlier. */
   podStop?(pod: string): Promise<number | null>;
 }
@@ -1068,6 +1069,16 @@ export function readCodeStream(call: CallLines, job: Pick<CodeJob, "size" | "rat
 }
 
 const cancelled = async (id: string) => (await getCodeJob(id))?.cancelRequested === true;
+/** The last word before a container call goes out, on the database's clock: still sent, not cancelled, 2 s or more
+ *  before its start deadline (as markSent asked; read again, as its answer may have come late). */
+async function mayStillSend(id: string): Promise<boolean> {
+  if (!databaseEnabled()) {
+    const j = mem.get(id);
+    return !!j && j.state === "sent" && !j.cancelRequested && j.startDeadline > Date.now() + 2000;
+  }
+  const r = await ormRequired().execute(sql`SELECT 1 FROM code_jobs WHERE id = ${id} AND state = 'sent' AND NOT cancel_requested AND start_deadline > clock_timestamp() + interval '2 seconds'`);
+  return r.rows.length > 0;
+}
 
 /** Run one claimed job to its end. Never throws; never sends a call twice. */
 export async function runCodeJob(job: CodeJob, deps: CodeJobDeps): Promise<void> {
@@ -1137,6 +1148,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // A container's pod found broken may have died long before this call reached it: its stop, asked before it goes,
       // bounds the last call's idle (bounded wait; unknown leaves the send as the bound).
       if (job.containerId && containerEnd === "broken" && deps.podStop) podStoppedAt = await deps.podStop(p).catch(() => null);
+      // Ended now, with that bound, before the outcome is written: a sweep that sees the outcome finds the container
+      // already ended at the pod's stop (never closing the last idle at the send instead). Retried below if it fails.
+      if (job.containerId && containerEnd === "broken") await endContainer(job.containerId, podStoppedAt).catch((err) => opsError("code_job.container_end_failed", err, { tenant: job.tenant }));
       // Not deleted: logged, and the pod sweep deletes it (its job is no longer live) on its next pass.
       await deps.deletePod(p).catch((err) => opsError("code_job.pod_delete_failed", err, { tenant: job.tenant }));
     }
@@ -1225,7 +1239,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // A container call is the persistent sandbox's: a cancel (or the deadline) that came while it was being marked
     // sent is read again now, not left to the watcher's next poll, so a cancelled command never runs in it.
     // Unreadable: taken as cancelled (fails closed: nothing goes out unchecked; the call is freed, its send taken back).
-    if (job.containerId && !abort.signal.aborted && (await cancelled(job.id).catch(() => true))) abort.abort();
+    if (job.containerId && !abort.signal.aborted && !(await mayStillSend(job.id).catch(() => false))) abort.abort();
     // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet. Its
     // send time is taken back, so the container's last call's idle (still named on the container, its charge not
     // settled) runs on past it, from where it began.

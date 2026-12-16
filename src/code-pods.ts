@@ -274,12 +274,13 @@ export async function codePodStates(): Promise<Map<string, { phase: string; stop
   return out;
 }
 
-/** When one code pod's program stopped (an OOM kill, a crash), if the cluster says it has; null otherwise or when it
+/** When one code pod's program stopped (an OOM kill, a crash), if the cluster says it has; 0 when the cluster has no
+ *  such pod (gone, when unknown: the epoch, so no idle is charged past the last call's end); null when it runs or
  *  cannot be told (bounded at 10 s). */
 export async function codePodStop(name: string): Promise<number | null> {
   if (process.env.FOLDRUN_RUN_ISOLATION !== "k8s") return null;
   const r = await kcRaw(["--request-timeout=8s", "get", "pod", name, "-n", namespace(), "-o", "jsonpath={.status.containerStatuses[0].state.terminated.finishedAt}"], undefined, { timeoutMs: 10_000 });
-  if (r.status !== 0) return null;
+  if (r.status !== 0) return /NotFound|not found/i.test(r.err) ? 0 : null;
   const at = Date.parse(r.out.trim());
   return Number.isFinite(at) ? at : null;
 }

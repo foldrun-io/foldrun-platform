@@ -939,3 +939,24 @@ test("a call that finds its container's pod dead: the last idle ends at the pod'
   await boxes.closeEndedTails();
   assert.equal((await cj.getCodeJob("cj_dead1"))?.result?.idle_seconds, 20);
 });
+
+test("a pod the cluster no longer has, found by a call: no idle charged past the last call's end (as the sweep does)", async () => {
+  const c = await box();
+  const f = fakeDeps({
+    call: async (o) => {
+      if (JSON.stringify(o.body).includes("cj_gone2")) return { lines: [JSON.stringify({ t: "refused" })], startAt: null, endAt: null };
+      o.onStart?.();
+      return okLines();
+    },
+    podStop: async () => 0,
+  });
+  await inBox("cj_gone1", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  boxes.patchContainerForTests(c.id, { lastEndAt: Date.now() - 100_000 });
+  await inBox("cj_gone2", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  await boxes.closeEndedTails();
+  assert.equal((await cj.getCodeJob("cj_gone1"))?.result?.idle_seconds, 0);
+});
