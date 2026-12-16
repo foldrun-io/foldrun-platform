@@ -2109,6 +2109,9 @@ export async function runServerToolLoopStream(
       } catch {
         // keep the plain one
       }
+      if (body.speed === "fast" && reply.status === 429 && reply.headers["retry-after"]) {
+        err = { ...err, retry_after: reply.headers["retry-after"] };
+      }
       await write(sse("error", { type: "error", error: err }));
       return result();
     }

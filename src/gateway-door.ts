@@ -51,7 +51,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
-import { jsonObject, accountStands, admitCall, premiumAsk, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
@@ -292,10 +292,18 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
 // The billing sentence is ready to show. Do not prefix it with the
 // catalog's old plan advice (owner, 16 Dec 2026).
 async function paymentFail(res: http.ServerResponse, tenant: string, name: string | undefined,
-  refusal: { message: string; code?: string; creditError?: CreditError }, headers: Record<string, string> = {}, tool = false, claude = false): Promise<void> {
+  refusal: { message: string; code?: string; creditError?: CreditError; fastMode?: true }, headers: Record<string, string> = {}, tool = false, claude = false): Promise<void> {
   try {
-    const error = refusal.creditError ?? (needsCredits(refusal.code) ? await creditErrorFor(tenant, name, claude) : undefined);
+    let error = refusal.creditError ?? (needsCredits(refusal.code) ? await creditErrorFor(tenant, name, claude) : undefined);
     if (error) {
+      if (refusal.fastMode) {
+        // Keep the balances and top-up link from the original refusal.
+        error = {
+          ...error,
+          needs: { ...error.needs, name: "fast mode" },
+          message: `Fast mode is paid from credits, and you don't have enough. Top up at ${error.top_up_url}`,
+        };
+      }
       // A second model's caller can keep the original refusal without
       // trusting a provider's JSON or rereading balances (owner, 16 Dec 2026).
       if (res instanceof CaptureResponse) res.creditError = error;
@@ -2816,6 +2824,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   };
   const passBack = (h: Record<string, string>) => {
     const out: Record<string, string> = {};
+    if (json.speed === "fast" && h["retry-after"]) out["retry-after"] = h["retry-after"];
     // The media header too (FOL-268, D13): what was read for the model, and why a block was not (Codex).
     for (const k of ["request-id", "x-request-id", "foldrun-media-to-text", "foldrun-paid-from"]) if (h[k]) out[k] = h[k]!;
     if (opts.batch && h["retry-after"]) out["retry-after"] = h["retry-after"];
@@ -2899,9 +2908,13 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   }
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
-  if (creditsInBody) {
+  // Once the keepalive has sent the headers, carry Retry-After verbatim in the error.
+  const retryAfter = json.speed === "fast" && done.status === 429 && keep.committed() ? done.headers["retry-after"] : undefined;
+  if (creditsInBody || retryAfter) {
     const body = Buffer.isBuffer(done.body) ? JSON.parse(keptErrorBody(done.status, done.body).toString()) : done.body;
-    return keep.reply(done.status, {}, JSON.stringify({ ...body, paid_from: "credits" }));
+    if (retryAfter) body.error.retry_after = retryAfter;
+    if (creditsInBody) body.paid_from = "credits";
+    return keep.reply(done.status, {}, JSON.stringify(body));
   }
   if (Buffer.isBuffer(done.body)) return keep.reply(done.status, { "content-type": done.headers["content-type"] ?? "application/json", "cache-control": "no-store", ...passBack(done.headers) }, done.body);
   keep.reply(200, { "content-type": "application/json", "cache-control": "no-store", ...passBack(done.headers) }, JSON.stringify(done.body));
@@ -3203,9 +3216,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let onPlatform = false;
   // The pool can refuse before the meter sees the body, including on
   // retry. Only direct Claude messages can use subscription credit.
-  const poolPaymentFail = (refusal: { message: string; code?: string; creditError?: CreditError }) =>
-    paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, refusal, { [UNSENT]: "1" }, false,
+  const poolPaymentFail = (refusal: { message: string; code?: string; creditError?: CreditError }) => {
+    // Without entitlement, standard speed would be refused too.
+    if (route.fastMode && refusal.code === WALLET_ONLY_UNFUNDED) {
+      return paymentFail(res, who.tenant, "fast mode", { ...refusal, fastMode: true }, { [UNSENT]: "1" });
+    }
+    if (refusal.creditError) return paymentFail(res, who.tenant, undefined, refusal, { [UNSENT]: "1" });
+    return paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, refusal, { [UNSENT]: "1" }, false,
       pathname === "/v1/messages" && !meteredOnLogin && !opts.fromLease && !opts.secondModel);
+  };
   // A login key's call naming an end customer is the wallet's in full too,
   // never inside the plan's share: its customer's limits count every dollar
   // (Codex, 2 Dec 2026).
@@ -3349,7 +3368,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       outBody,
     );
     if ("refuse" in admitted) {
-      if (admitted.refuse.creditError) return paymentFail(res, who.tenant, undefined, admitted.refuse, { [UNSENT]: "1" });
+      if (admitted.refuse.creditError) return poolPaymentFail(admitted.refuse);
       // The wallet cannot pay either: both, in one line.
       const limit = onWallet?.message ?? extraOnLogin;
       // A model not for sale is not the wallet's fault: said alone (FOL-591).
@@ -3598,6 +3617,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       threw = err;
     }
     const code = threw ? ((threw as { cause?: { code?: string } })?.cause?.code ?? "") : "";
+    // Fast has its own rate limit. Relay it before login rotation, retries
+    // or a pool-busy rewrite. The normal refusal path releases the hold.
+    if (route.fastMode && reply?.status === 429) {
+      upstream = reply;
+      break;
+    }
     // A login that said no (used up, or its credential refused) is told, and
     // the call goes at once on another login with room, else on the key —
     // none of those answers was billed (FOL-549). Bounded: each login is
@@ -5104,6 +5129,10 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
   const sp = SUPPLY_PROVIDERS[r.provider];
   const { fast, refuse } = messageSpeed(r.provider, r.model, pathname === "/v1/messages" ? json.speed : undefined);
   if (refuse) return { error: refuse.message, status: refuse.status, code: refuse.code };
+  if (fast) {
+    const premium = premiumFields(json, true);
+    if (premium) return { error: `foldrun's models: ${premium} is not offered on this key — send the request without it`, status: 400, code: "premium_not_offered" };
+  }
   if (pathname === "/v1/messages/count_tokens") {
     if (r.provider === "anthropic") return { provider: "anthropic", path: pathname, body: rewrite(json, named, r.model, body) };
     // No count route there: about four bytes a token, marked as an estimate.
