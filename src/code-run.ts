@@ -71,7 +71,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
       return { job: had, replayed: true };
     }
   }
-  if (!(await flagOn(a.tenant, "code-run").catch(() => false))) return { refused: true, status: 403, code: "not_enabled", message: "code_run is not on for this account: it is in the beta (foldrun account beta on), or ask for it" };
+  if (!(await flagOn(a.tenant, "code-run").catch(() => false))) return { refused: true, status: 403, code: "not_enabled", message: "code_run is turned off for this account by the platform's operator" };
   // Where no worker can make code pods (code-pods.ts codePodsUnavailable, checked by the worker at boot), a queued job
   // fails free at its start deadline: the gateway cannot see the runner's setup, so it does not guess at it.
   const why = a.available?.() ?? null;

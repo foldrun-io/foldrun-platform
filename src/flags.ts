@@ -60,6 +60,9 @@ export interface FlagDef {
   owner: string;
   /** On when nothing else decides. */
   default: boolean;
+  /** Where the default depends on the install: read at each evaluation and
+   *  used in place of `default` (which stays what the code says elsewhere). */
+  defaultWhen?: () => boolean;
   /** 0–100: the share of accounts it reaches when no override decides.
    *  Absent: the default decides. */
   rollout?: number;
@@ -96,9 +99,12 @@ export const FLAGS = [
   },
   {
     name: "code-run",
-    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every account; the operator may turn it off for everyone or for one account (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off).",
+    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every account of the hosted platform; the operator may turn it off for everyone or for one account (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off). Off by default on a self-hosted install, which has no gVisor sandboxes to run it.",
     owner: "platform",
-    default: true,
+    default: false,
+    // Only the hosted platform runs code workers (cluster + gVisor, boot.ts); a self-hosted install would offer a tool
+    // whose every call times out (Codex review, 16 Dec 2026). Every hosted pod sets FOLDRUN_EDITION=hosted.
+    defaultWhen: () => process.env.FOLDRUN_EDITION === "hosted",
   },
 ] as const satisfies readonly FlagDef[];
 
@@ -198,12 +204,13 @@ function evaluate(def: FlagDef, tenant: string, rows: FlagRow[]): EffectiveFlag 
   const mine = rows.find((r) => r.flag === def.name && r.tenant === tenant && tenant !== "");
   const global = rows.find((r) => r.flag === def.name && r.tenant === "");
   const rollout = global?.rollout ?? def.rollout ?? null;
-  const base = { name: def.name, description: def.description, owner: def.owner, default: def.default, beta: def.beta === true, rollout };
+  const dflt = def.defaultWhen ? def.defaultWhen() : def.default;
+  const base = { name: def.name, description: def.description, owner: def.owner, default: dflt, beta: def.beta === true, rollout };
   if (mine && mine.enabled !== null) return { ...base, on: mine.enabled, source: "account" };
   if (global && global.enabled !== null) return { ...base, on: global.enabled, source: "global" };
   if (def.beta && def.name !== BETA_PROGRAM && inBeta(tenant, rows)) return { ...base, on: true, source: "beta" };
   if (rollout !== null) return { ...base, on: rolloutBucket(tenant, def.name) < rollout, source: "rollout" };
-  return { ...base, on: def.default, source: "default" };
+  return { ...base, on: dflt, source: "default" };
 }
 
 /** Is the account in the beta? Its own `beta-program` as evaluated (never a

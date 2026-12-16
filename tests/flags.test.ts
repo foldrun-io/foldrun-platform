@@ -152,3 +152,24 @@ test("tenant-delete takes the account's beta opt-in with its other overrides", a
   await f.deleteTenantFlags("acme");
   assert.equal(await f.betaProgram("acme"), false);
 });
+
+test("code-run: on for every account of the hosted platform, off on a self-hosted install; the operator can still turn it off (16 Dec 2026)", async () => {
+  fresh();
+  const was = process.env.FOLDRUN_EDITION;
+  try {
+    delete process.env.FOLDRUN_EDITION;
+    assert.equal(await f.flagOn("acme", "code-run"), false, "self-hosted: no gVisor sandboxes, so not offered");
+    process.env.FOLDRUN_EDITION = "hosted";
+    assert.equal(await f.flagOn("acme", "code-run"), true, "hosted: on with nothing set");
+    const row = (await f.effectiveFlags("acme")).find((x) => x.name === "code-run")!;
+    assert.deepEqual([row.on, row.source, row.beta, row.default], [true, "default", false, true]);
+    putFlag("code-run", "acme", { enabled: false, rollout: null });
+    assert.equal(await f.flagOn("acme", "code-run"), false, "the operator's switch for one account");
+    assert.equal(await f.flagOn("other", "code-run"), true, "the rest keep it");
+    putFlag("code-run", "acme", null);
+    putFlag("code-run", "", { enabled: false, rollout: null });
+    assert.equal(await f.flagOn("other", "code-run"), false, "the operator's switch for everyone");
+  } finally {
+    if (was === undefined) delete process.env.FOLDRUN_EDITION; else process.env.FOLDRUN_EDITION = was;
+  }
+});
