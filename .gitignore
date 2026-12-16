@@ -68,6 +68,7 @@ data/
 /tests/plan-claude-only.test.ts
 /tests/wallet-only-models.test.ts
 /tests/cloud-pays-from-wallet.test.ts
+/tests/tools-pay-from-credits.test.ts
 /tests/billing-money.test.ts
 /tests/claude-list.ts
 /tests/tool-prices.test.ts
