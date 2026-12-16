@@ -1203,7 +1203,8 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       if (job.containerId && containerEnd === "broken" && state !== "done") {
         for (let i = 0; ; i++) {
           try {
-            await endContainer(job.containerId, podStoppedAt);
+            // Each try waits at most 2 s on a held row (five tries, then the outcome goes on regardless).
+            await endContainer(job.containerId, podStoppedAt, 2_000);
             break;
           } catch (err) {
             if (i >= 4) {
@@ -1553,12 +1554,18 @@ export function postCodeCall(target: { host: string; port: number }, token: stri
     };
     const req = http.request({ host: target.host, port: target.port, method: "POST", path: "/call", headers: { "content-type": "application/json", "content-length": data.length, "x-foldrun-code-token": token }, signal }, (res) => {
       ours = res.headers["x-foldrun-code-service"] === "1";
+      // Unmarked: not code-service (another service at a reused address). No frame of it is read: never a start,
+      // never a result; the call is refused, free.
+      if (!ours) {
+        res.resume();
+        return refused(false);
+      }
       if (res.statusCode !== 200) {
         res.resume();
         // Proof of this container's pod only from code-service's own refusals past its token check (400, 409, 413):
         // anything else (another pod's 403, a 404, a redirect, a 5xx) may be someone else at a reused address.
         const s = res.statusCode ?? 0;
-        return refused(ours && (s === 400 || s === 409 || s === 413));
+        return refused(s === 400 || s === 409 || s === 413);
       }
       answered = true;
       res.setEncoding("utf8");

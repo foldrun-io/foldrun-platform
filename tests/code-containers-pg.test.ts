@@ -554,4 +554,24 @@ if (!url) {
     await boxes.closeSentTails({ "pod-st": stop }, null);
     assert.ok([59, 60, 61].includes(Number(await idleOf(tailId))), String(await idleOf(tailId)));
   });
+
+  test("on Postgres: ending a container with a lock wait fails fast on a held row (the worker retries), never waits unbounded", async () => {
+    const t = tenant();
+    const c = created(await boxes.createCodeContainer({ tenant: t, keyId: null, customer: null, size: SMALL }));
+    const { default: pg } = await import("pg");
+    const holder = new pg.Client({ connectionString: process.env.FOLDRUN_TEST_DATABASE_URL });
+    await holder.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT 1 FROM code_containers WHERE id = $1 FOR UPDATE", [c.id]);
+      const at = Date.now();
+      await assert.rejects(boxes.endContainer(c.id, null, 300));
+      assert.ok(Date.now() - at < 5_000, String(Date.now() - at));
+      await holder.query("ROLLBACK");
+      await boxes.endContainer(c.id, null, 300);
+      assert.equal((await boxes.readContainer(c.id))?.state, "ended");
+    } finally {
+      await holder.end();
+    }
+  });
 }

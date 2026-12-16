@@ -327,7 +327,7 @@ function idleEndMem(c: CodeContainer): number {
 
 /** The container ends (its pod lost, broken, idle, past its life or expiry): nothing runs in it again. Its pod's name,
  *  for the caller to delete; null when it had none or was already ended. */
-export async function endContainer(id: string, stoppedAt: number | null = null): Promise<string | null> {
+export async function endContainer(id: string, stoppedAt: number | null = null, lockWaitMs: number | null = null): Promise<string | null> {
   if (!databaseEnabled()) {
     const c = mem.get(id);
     if (!c || c.state !== "live") return null;
@@ -339,12 +339,16 @@ export async function endContainer(id: string, stoppedAt: number | null = null):
   }
   // Its end, for its last call's idle (closeEndedTails): a call sent into it ended that idle at its send — the
   // boundary kept in the same write that clears the busy call, so the idle never runs over the next call's run.
-  const r = await ormRequired().execute(sql`
-    WITH old AS (SELECT pod_name FROM code_containers WHERE id = ${id} AND state = 'live' FOR UPDATE)
-    UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
-      -- Its pod's stop, when the cluster told one earlier (a pod that died before this call reached it).
-      ended_at = least(${IDLE_END_SQL}, greatest(coalesce(c.last_end_at, c.created_at), coalesce(${stoppedAt === null ? null : new Date(stoppedAt)}::timestamptz, ${IDLE_END_SQL})))
-    FROM old WHERE c.id = ${id} RETURNING old.pod_name`);
+  // `lockWaitMs`: a held row fails this write after that long (the worker retries), never waits on it unbounded.
+  const r = await ormRequired().transaction(async (t) => {
+    if (lockWaitMs !== null) await t.execute(sql.raw(`SET LOCAL lock_timeout = '${Math.max(1, Math.floor(lockWaitMs))}ms'`));
+    return t.execute(sql`
+      WITH old AS (SELECT pod_name FROM code_containers WHERE id = ${id} AND state = 'live' FOR UPDATE)
+      UPDATE code_containers c SET state = 'ended', busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL,
+        -- Its pod's stop, when the cluster told one earlier (a pod that died before this call reached it).
+        ended_at = least(${IDLE_END_SQL}, greatest(coalesce(c.last_end_at, c.created_at), coalesce(${stoppedAt === null ? null : new Date(stoppedAt)}::timestamptz, ${IDLE_END_SQL})))
+      FROM old WHERE c.id = ${id} RETURNING old.pod_name`);
+  });
   return (r.rows as { pod_name: string | null }[])[0]?.pod_name ?? null;
 }
 

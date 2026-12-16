@@ -1154,3 +1154,23 @@ test("postCodeCall: only code-service's marked answer past its token check (409)
   assert.equal(gone.answered, false);
   assert.match(gone.lines[0]!, /refused/);
 });
+
+test("postCodeCall: an unmarked 200 with start and exit frames is never a start nor a result", async () => {
+  const http = await import("node:http");
+  const srv = http.createServer((_q, r) => {
+    r.writeHead(200, { "content-type": "application/x-ndjson" });
+    r.end(`${line({ t: "start" })}\n${line({ t: "exit", code: 0, signal: null, timed_out: false, secs: 1, out_bytes: 0, err_bytes: 0 })}\n`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const port = (srv.address() as import("node:net").AddressInfo).port;
+  let started = false;
+  try {
+    const got = await cj.postCodeCall({ host: "127.0.0.1", port }, "t", {}, new AbortController().signal, () => (started = true));
+    assert.equal(started, false);
+    assert.equal(got.startAt, null);
+    assert.equal(got.answered, false);
+    assert.deepEqual(got.lines.map((l) => JSON.parse(l).t), ["refused"]);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
