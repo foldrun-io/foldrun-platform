@@ -230,13 +230,18 @@ export async function containerCallReleased(id: string, job: string): Promise<vo
 
 /** The pod made for a call that never ran it (cancelled, past its start deadline) was deleted: the container is free
  *  again with no pod, its next call makes one; its idle clock where it was. */
-export async function containerPodDropped(id: string, job: string): Promise<void> {
+export async function containerPodDropped(id: string, job: string, pod: string | null): Promise<void> {
+  // The row's pod is cleared only if it is that pod (its write may have landed unseen); any other stays.
   if (!databaseEnabled()) {
     const c = mem.get(id);
-    if (c && c.busyJob === job) Object.assign(c, { busyJob: null, podName: null, podIp: null, tokenSealed: null, podAt: null });
+    if (c && c.busyJob === job) Object.assign(c, { busyJob: null }, c.podName === pod ? { podName: null, podIp: null, tokenSealed: null, podAt: null } : {});
     return;
   }
-  await ormRequired().execute(sql`UPDATE code_containers SET busy_job = NULL, pod_name = NULL, pod_ip = NULL, token_sealed = NULL, pod_at = NULL WHERE id = ${id} AND busy_job = ${job}`);
+  await ormRequired().execute(sql`
+    UPDATE code_containers SET busy_job = NULL,
+      pod_name = CASE WHEN pod_name = ${pod} THEN NULL ELSE pod_name END, pod_ip = CASE WHEN pod_name = ${pod} THEN NULL ELSE pod_ip END,
+      token_sealed = CASE WHEN pod_name = ${pod} THEN NULL ELSE token_sealed END, pod_at = CASE WHEN pod_name = ${pod} THEN NULL ELSE pod_at END
+    WHERE id = ${id} AND busy_job = ${job}`);
 }
 
 /** The container ends (its pod lost, broken, idle, past its life or expiry): nothing runs in it again. Its pod's name,

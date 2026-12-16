@@ -999,6 +999,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   /** The pod was made for this call (the container's first, or after its pod went): if the call is never sent, the
    *  pod is no use to anyone and goes, the container kept with none. */
   let fresh = false;
+  let madePod: string | null = null;
   const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
@@ -1015,7 +1016,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     const landed = await finishSure(job, state, out);
     // A call the pod ran is released only once its outcome is kept; one never sent (nothing ran) or a broken pod is
     // settled whatever the row says (another writer may have ended the job first).
-    if (job.containerId && (landed || containerEnd !== "good")) await settleContainer(job, fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
+    if (job.containerId && (landed || containerEnd !== "good")) await settleContainer(job, fresh && !sent && containerEnd === "untouched" ? "unmade" : containerEnd, madePod).catch((err) => opsError("code_job.container_release_failed", err, { tenant: job.tenant }));
   };
   const free = (state: "failed" | "cancelled", error: string) => end(state, { error, chargeUsd: 0 });
   try {
@@ -1049,6 +1050,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
         ...(job.containerId ? { container: job.containerId, deadlineSec: CONTAINER_POD_LIFE_S } : { deadlineSec: Math.ceil((job.deadline - Date.now()) / 1000) }),
       });
       if (!("error" in made) && job.containerId) {
+        // Made for this call: if the call is never sent it goes, and the row is cleared of it if it names it.
+        fresh = true;
+        madePod = made.pod;
         // Not kept until its row names it: a write that fails or throws leaves a pod no one's, deleted at the end
         // (a write that landed unseen names a pod gone: the next call finds it unreachable and ends the container).
         pod = made.pod;
@@ -1056,7 +1060,6 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
           return void (await free("failed", "unavailable: the container changed while its sandbox was made; nothing ran"));
         }
         kept = true;
-        fresh = true;
       }
     }
     if ("error" in made) {
@@ -1068,6 +1071,11 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
     // The idle seconds this call is charged (a container's): read before the call, on the database's clock.
     const idle = job.containerId ? await idleSecondsBefore(job.containerId) : 0;
     if (!(await markSent(job, made.pod))) {
+      const c = await cancelled(job.id).catch(() => false);
+      return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
+    }
+    // The start deadline passed (or a cancel came) while it was being marked sent: nothing has gone out yet.
+    if (abort.signal.aborted) {
       const c = await cancelled(job.id).catch(() => false);
       return void (await free(c ? "cancelled" : "failed", c ? "cancelled: the caller left before the command began" : "timeout: the sandbox started past its start deadline; nothing ran"));
     }
@@ -1113,9 +1121,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
 
 /** A container's call is over: free again (its idle clock started when the pod ran it), or ended when its pod can no
  *  longer be trusted — then its pod is deleted by whoever ends it (here, or the container sweep). */
-async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken" | "unmade"): Promise<void> {
+async function settleContainer(job: CodeJob, how: "good" | "untouched" | "broken" | "unmade", podMade: string | null = null): Promise<void> {
   if (!job.containerId) return;
-  if (how === "unmade") return containerPodDropped(job.containerId, job.id);
+  if (how === "unmade") return containerPodDropped(job.containerId, job.id, podMade);
   if (how === "good") return containerCallEnded(job.containerId, job.id);
   if (how === "untouched") return containerCallReleased(job.containerId, job.id);
   await endContainer(job.containerId);

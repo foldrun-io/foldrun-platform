@@ -430,6 +430,26 @@ test("a pod made for a call cancelled before it was sent goes; the container sta
   assert.deepEqual(f2.deleted, []);
 });
 
+test("a pod write that landed unseen: the pod goes and the row is cleared of it, never left naming a deleted pod", async () => {
+  const c = await box();
+  const f = fakeDeps();
+  const ensure = f.deps.ensurePod;
+  f.deps.ensurePod = async (o) => {
+    const got = await ensure(o);
+    // As if this worker's write landed but its answer was lost: the row names the pod, the worker sees a failure.
+    boxes.patchContainerForTests(c.id, { podName: "pod-1", podIp: "10.0.0.9" });
+    return got;
+  };
+  await inBox("cj_u", c.id);
+  await cj.drainCodeJobs(f.deps);
+  await settle();
+  assert.deepEqual(f.deleted, ["pod-1"]);
+  const row = await boxes.readContainer(c.id);
+  assert.equal(row?.state, "live");
+  assert.equal(row?.podName, null, "the next call makes a new pod");
+  assert.equal(row?.busyJob, null);
+});
+
 test("a team deleted: its containers end", async () => {
   const c = await box();
   await boxes.endTenantContainers("acme");
