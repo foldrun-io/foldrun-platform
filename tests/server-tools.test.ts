@@ -647,7 +647,7 @@ test("D13 (Codex): a non-streamed tool loop kept alive past its commit still car
   const media = await import("../src/gateway-media.ts");
   media.setMediaToTextForTests({ configured: () => true, extract: async () => ({ text: "OCR" }) });
   const commit = process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
-  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "20";
+  process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "400";
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
@@ -656,7 +656,7 @@ test("D13 (Codex): a non-streamed tool loop kept alive past its commit still car
   door.setGatewayKeyLookupForTests(async (h) => (h === row.hash ? mediaRow : null));
   door.setGatewayTouchForTests(async () => {});
   const runners = fakeRunners();
-  door.setServerToolRunnersForTests(() => ({ ...runners, search: async (q: { query: string }) => (await new Promise((ok) => setTimeout(ok, 200)), runners.search(q)) }) as never);
+  door.setServerToolRunnersForTests(() => ({ ...runners, search: async (q: { query: string }) => (await new Promise((ok) => setTimeout(ok, 1500)), runners.search(q)) }) as never);
   try {
     const img = { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from("shot").toString("base64") } };
     const res = await fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.3 (external, cli)", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [SEARCH], messages: [{ role: "user", content: [img] }] }) });

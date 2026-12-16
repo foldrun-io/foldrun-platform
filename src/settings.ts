@@ -181,7 +181,6 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "gateway.batch_retries", env: "FOLDRUN_GATEWAY_BATCH_RETRIES", consoleOnly: true, type: "integer", min: 0, default: 3, group: "limits", label: "Batch busy retries", help: "Maximum deferred retries after a busy Messages answer." },
   // TODO(owner, 16 Dec 2026): "only ever down to >= 1.20 x foldrun's cost".
   // Billing needs a provable cost for pooled login tokens before a discount can take effect.
-  { key: "pricing.batch_price_factor", env: "FOLDRUN_BATCH_PRICE_FACTOR", consoleOnly: true, type: "number", min: Number.MIN_VALUE, max: 1, default: null, group: "pricing", label: "Batch model price factor", help: "Reserved for token discounts once billing can verify the cost floor. Batch calls currently use direct pricing.", owner: true },
   // Sign-up and access
   { key: "signup.open", env: "FOLDRUN_OPEN_SIGNUP", type: "boolean", default: false, group: "access", label: "Open sign-up", help: "Strangers may create accounts. Off: invite-only once the first account exists.", confirm: "on", owner: true },
   // Own model keys (BYOK), 22 Nov 2026 (owner): off unless a platform admin
