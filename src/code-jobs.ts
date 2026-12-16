@@ -174,6 +174,10 @@ function fileOpFields(raw: unknown): { op: CodeFileOp } | { error: "invalid_tool
   if (!allowed) return bad("op is view, create or str_replace");
   for (const k of Object.keys(i)) if (!allowed.includes(k)) return bad(`${k} is not a field of ${i.op}`);
   if (typeof i.path !== "string" || !i.path || i.path.includes("\0") || !wellFormed(i.path) || Buffer.byteLength(i.path, "utf8") > 4096) return bad("path is a non-empty string of well-formed text, at most 4096 bytes");
+  // The pod's lexical refusals, here before anything is held (code-service.mjs resolveOpPath); containment, which needs
+  // the files, stays the pod's.
+  if (i.path.split("/").includes("..")) return bad("path may not hold `..`: name the file directly");
+  if (i.path.endsWith("/") || i.path === "." || i.path.endsWith("/.")) return bad("path names a file, not a folder: no trailing / or /.");
   const text = (k: string, empty: boolean): string | null => {
     const v = i[k];
     if (typeof v !== "string" || (!empty && !v) || v.includes("\0") || !wellFormed(v)) return null;

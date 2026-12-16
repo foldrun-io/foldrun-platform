@@ -326,8 +326,12 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
   }
   const file = resolveOpPath(body.path, roots);
   if (op === "view") {
-    const lines = splitLines(readText(file, VIEW_FILE_MAX));
-    const total = lines.length;
+    const text = readText(file, VIEW_FILE_MAX);
+    // Lines are found by scanning, and only the ones shown are kept: a file of ten million empty lines never becomes
+    // an array of ten million strings (Codex review).
+    let breaks = 0;
+    for (let k = text.indexOf("\n"); k >= 0; k = text.indexOf("\n", k + 1)) breaks++;
+    const total = text === "" ? 0 : breaks + (text.endsWith("\n") ? 0 : 1);
     let from = 1;
     let to = total;
     if (body.view_range !== undefined) {
@@ -340,8 +344,12 @@ export function runFileOp(op, body, roots, streamMax = STREAM_MAX) {
     // Whole lines up to the stream cap: what is shown is said by start_line and num_lines.
     const shown = [];
     let size = 0;
+    let at = 0;
+    for (let n = 1; n < from; n++) at = text.indexOf("\n", at) + 1;
     for (let i = from; i <= to; i++) {
-      const l = lines[i - 1];
+      const nl = text.indexOf("\n", at);
+      const l = text.slice(at, nl < 0 ? text.length : nl);
+      at = nl + 1;
       const add = Buffer.byteLength(l, "utf8") + (shown.length ? 1 : 0);
       if (size + add > streamMax) {
         if (!shown.length) throw bad(`line ${i} is longer than ${streamMax} bytes: read it with bash (head -c, cut)`);
