@@ -138,22 +138,24 @@ async function call(req, res, opts) {
   seen.add(id);
   busy = true;
   try {
-    return await bashCall(req, res, opts, command, timeoutS, work);
+    return await bashCall(req, res, opts, command, timeoutS, work, id);
   } finally {
     busy = false;
   }
 }
 
-async function bashCall(req, res, opts, command, timeoutS, work) {
+async function bashCall(req, res, opts, command, timeoutS, work, id) {
   try {
     scratch(work);
   } catch {
+    seen.delete(id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
   res.writeHead(200, { "content-type": "application/x-ndjson" });
   const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
   const notStarted = (why) => {
-    // Never started: said as a start-failure with no time, so the worker charges it nothing.
+    // Never started: said as a start-failure with no time, so the worker charges it nothing, and its id is free again.
+    seen.delete(id);
     send({ t: "not_started", why });
     res.end();
   };

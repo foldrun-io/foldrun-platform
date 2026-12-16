@@ -315,7 +315,7 @@ async function service(opts: Record<string, unknown> = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "code-svc-tmp-"));
   const s = (await svc.startCodeService(0, { host: "127.0.0.1", tokenId: crypto.createHash("sha256").update(token).digest("hex"), work, tmp, ...opts })) as http.Server;
   const port = (s.address() as { port: number }).port;
-  const post = (body: unknown, tok = token) => cj.postCodeCall({ host: "127.0.0.1", port }, tok, body, new AbortController().signal);
+  const post = (body: unknown, tok = token, onStart?: () => void) => cj.postCodeCall({ host: "127.0.0.1", port }, tok, body, new AbortController().signal, onStart);
   const SVC = { size: SMALL, rates: RATES, options: { size: "small" as const, timeout_s: 5 } };
   void SVC;
   return { s, post, token, tmp, work };
@@ -468,8 +468,10 @@ test("file ops: one call at a time; no write over a pipe or a link to nothing; n
     return r.result;
   };
   try {
-    const slow = post({ id: "s1", command: "sleep 1; echo done", timeout_s: 5 });
-    await new Promise((r) => setTimeout(r, 200));
+    let started!: () => void;
+    const begun = new Promise<void>((r) => (started = r));
+    const slow = post({ id: "s1", command: "sleep 2; echo done", timeout_s: 5 }, undefined, () => started());
+    await begun; // the first call's start frame is in: it is running
     assert.deepEqual((await post({ id: "s2", op: "view", path: "x" })).lines, [line({ t: "refused" })], "a second call while one runs is refused, nothing ran");
     assert.equal(cj.readCodeStream(await slow, JOB).result?.stdout, "done\n");
     assert.equal((await run("s2", { op: "create", path: "x", file_text: "1" })).exit_code, 0, "the refused id may be sent again once the pod is free");
