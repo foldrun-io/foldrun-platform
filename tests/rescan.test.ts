@@ -171,13 +171,13 @@ test("the rescan leaves out a state/ file over the checks' limit, names it, and 
   assert.ok(second.findings.some((x) => x.fingerprint === old.fingerprint), "unread is not resolved");
 });
 
-test("a workspace whose definitions are over the budget is not read at all, and keeps what it found before", async () => {
+test("a large attachment keeps its earlier findings while the rescan checks the rest of the project", async () => {
   const { setNotice } = await import("../src/notices.ts");
   const { CHECK_LIMITS } = await import("../../foldrun-core/src/workspace-check.ts");
   const dir = workspaceDir("zeta", "desk");
   fs.mkdirSync(path.join(dir, "knowledge"), { recursive: true });
   fs.writeFileSync(path.join(dir, "AGENTS.md"), "---\nname: desk\n---\n");
-  const kept = { rule: "secret/hardcoded", file: "agents/a/agent.md", message: "m", fingerprint: "z1", source: "checks" };
+  const kept = { rule: "secret/hardcoded", file: "knowledge/huge.md", message: "m", fingerprint: "z1", source: "checks" };
   await setNotice("zeta", "security", "desk", { checkedAt: 1, baselined: ["checks"], findings: [kept], pending: [], problems: [], sources: [] }, 1);
   fs.writeFileSync(path.join(dir, "knowledge/huge.md"), Buffer.alloc(CHECK_LIMITS.maxSourceBytes + 1, "x"));
   const n = await rescanWorkspace("zeta", "desk", 5_000);
@@ -205,6 +205,13 @@ test("a workspace held off after a scan that did not finish still has its waitin
 test("the fold keeps an unread file's findings: a pending one stays pending, a delivered one is not told again, and readable again it is not news (Codex review)", () => {
   const a = foldRescan(null, 1, [secret("s1")], ok("checks"), []);
   const withPending = { ...a.notice, pending: a.notice.findings };
+  for (const skipped of ["agents/a", "agents", "."]) {
+    const { notice, fresh } = foldRescan(withPending, 2, [], ok("checks"), [], [skipped]);
+    assert.deepEqual(notice.findings, withPending.findings);
+    assert.deepEqual(notice.pending, withPending.pending);
+    assert.deepEqual(fresh, []);
+  }
+  assert.deepEqual(foldRescan(withPending, 2, [], ok("checks"), [], ["agents/ab"]).notice.findings, []);
   const unreadPending = foldRescan(withPending, 2, [], ok("checks"), [], ["agents/a/agent.md"]);
   assert.deepEqual(unreadPending.notice.findings.map((x) => x.fingerprint), ["s1"]);
   assert.deepEqual(unreadPending.notice.pending.map((x) => x.fingerprint), ["s1"], "still waiting to be told");
@@ -245,4 +252,94 @@ test("a file that stays past PER_FILE_RULE keeps one count, the latest; the old 
   assert.equal(counts.length, 1, "one count, not one per scan");
   assert.ok(notice.pending.filter((x) => x.truncated).length <= 1, "the old counts' pending went with them");
   assert.ok(notice.findings.some((x) => x.fingerprint === oldFp) && notice.pending.some((x) => x.fingerprint === oldFp), "the crowded-out finding stays, and still waits to be told");
+});
+
+test("unread imported agents retain their findings under the runtime path", async t => {
+  const { CHECK_LIMITS } = await import("../../foldrun-core/src/workspace-check.ts");
+  const file = path.join(workspaceDir("imports", "desk"), ".agents/agents/a.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, ["sk", "ant", "api03", crypto.randomBytes(30).toString("hex")].join("-"));
+  const first = await rescanWorkspace("imports", "desk", 1000);
+  const finding = first.findings.find(f => f.file === "agents/a/agent.md" && f.rule === "secret/hardcoded");
+  assert.ok(finding);
+  const list = fs.opendirSync;
+  let blocked = path.dirname(file);
+  t.mock.method(fs, "opendirSync", (...args: Parameters<typeof list>) => {
+    if (args[0] === blocked) throw Object.assign(new Error("unreadable directory"), { code: "EACCES" });
+    return list(...args);
+  });
+  for (const dir of [path.dirname(file), path.dirname(path.dirname(file))]) {
+    blocked = dir;
+    const partial = await rescanWorkspace("imports", "desk", 1500);
+    assert.ok(partial.findings.some(f => f.fingerprint === finding.fingerprint));
+  }
+  blocked = "";
+  fs.truncateSync(file, CHECK_LIMITS.maxDefinitionFileBytes + 1);
+  const next = await rescanWorkspace("imports", "desk", 2000);
+  assert.ok(next.findings.some(f => f.fingerprint === finding.fingerprint));
+  assert.ok(next.problems.some(p => p.includes(".agents/agents/a.md")));
+  const native = path.join(workspaceDir("imports", "desk"), "agents/a/agent.md");
+  fs.mkdirSync(path.dirname(native), { recursive: true });
+  fs.writeFileSync(native, "The native definition takes precedence.");
+  blocked = path.dirname(file);
+  const replaced = await rescanWorkspace("imports", "desk", 3000);
+  assert.ok(!replaced.findings.some(f => f.fingerprint === finding.fingerprint));
+});
+
+test("an unreadable workspace root cannot establish offline or online baselines", async t => {
+  const root = workspaceDir("unread-root", "desk");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "AGENTS.md"), ["sk", "ant", "api03", crypto.randomBytes(30).toString("hex")].join("-"));
+  const list = fs.opendirSync;
+  const denied = t.mock.method(fs, "opendirSync", (...args: Parameters<typeof list>) => {
+    if (args[0] === root) throw Object.assign(new Error("unreadable workspace"), { code: "EACCES" });
+    return list(...args);
+  });
+  const unread = await rescanWorkspace("unread-root", "desk", 1000);
+  assert.deepEqual(unread.baselined, []);
+  assert.ok(unread.problems.some(p => p.includes("not read")));
+  denied.mock.restore();
+  const first = await rescanWorkspace("unread-root", "desk", 2000);
+  assert.ok(first.findings.some(f => f.rule === "secret/hardcoded"));
+  assert.ok(first.baselined.includes("checks"));
+});
+
+test("a truncated rescan records new findings and keeps findings beyond the inventory limit", async t => {
+  const { CHECK_LIMITS } = await import("../../foldrun-core/src/workspace-check.ts");
+  const dir = workspaceDir("truncated", "desk");
+  fs.mkdirSync(dir, { recursive: true });
+  const files = ["one.md", "two.md"];
+  const key = () => ["sk", "ant", "api03", crypto.randomBytes(30).toString("hex")].join("-");
+  for (const name of files) fs.writeFileSync(path.join(dir, name), key());
+  const first = await rescanWorkspace("truncated", "desk", 1000);
+  const saved = CHECK_LIMITS.maxInventoryFiles;
+  t.after(() => Object.assign(CHECK_LIMITS, { maxInventoryFiles: saved }));
+  Object.assign(CHECK_LIMITS, { maxInventoryFiles: 1 });
+  for (const name of files) fs.appendFileSync(path.join(dir, name), "\n" + key());
+  const next = await rescanWorkspace("truncated", "desk", 2000);
+  assert.ok(next.problems.some(p => p.includes("inventory limit")));
+  assert.ok(next.sources.some(s => s.source === "checks" && !s.checked && s.partial));
+  assert.equal(first.findings.length, 2);
+  assert.equal(next.findings.length, 3);
+});
+
+test("a workspace capped from its first scan baselines the files it reads", async t => {
+  const { CHECK_LIMITS } = await import("../../foldrun-core/src/workspace-check.ts");
+  const saved = CHECK_LIMITS.maxInventoryFiles;
+  t.after(() => Object.assign(CHECK_LIMITS, { maxInventoryFiles: saved }));
+  Object.assign(CHECK_LIMITS, { maxInventoryFiles: 1 });
+  const dir = workspaceDir("always-capped", "desk");
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of ["one.md", "two.md"]) fs.writeFileSync(path.join(dir, name), "existing\u200btext");
+  const first = await rescanWorkspace("always-capped", "desk", 1000);
+  assert.ok(first.problems.some(p => p.includes("inventory limit")));
+  assert.ok(first.baselined.includes("checks") && first.baselined.includes("osv"));
+  assert.equal(first.findings.length, 1);
+  const scannedFile = first.findings[0]!.file;
+  fs.appendFileSync(path.join(dir, scannedFile), "\nnew\u200btext");
+  const second = await rescanWorkspace("always-capped", "desk", 2000);
+  const current = second.findings.map(f => ({ ...f, level: "warn" as const }));
+  const { fresh } = foldRescan(first, 2000, current, second.sources, []);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0]!.file, scannedFile);
 });

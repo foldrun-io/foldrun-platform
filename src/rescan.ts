@@ -22,8 +22,9 @@
 
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { listTenants, listWorkspaces, workspaceDir } from "../../foldrun-core/src/store.ts";
-import { checkTree, checkWorkspace } from "../../foldrun-core/src/workspace-check.ts";
-import { TreeTooLarge } from "../../foldrun-core/src/deploy.ts";
+import { SUBAGENT_IMPORT_DIRS } from "../../foldrun-core/src/kinds.ts";
+import { checkPath, checkTree, checkWorkspace } from "../../foldrun-core/src/workspace-check.ts";
+
 import { onlineFindings, ONLINE_MAX_BYTES, type SourceResult } from "../../foldrun-core/src/online-checks.ts";
 import { scanRule, type ScanFinding } from "../../foldrun-core/src/scan.ts";
 import { notifyConfig, sendPlainNotificationOutcome } from "../../foldrun-core/src/notify.ts";
@@ -97,12 +98,22 @@ export function foldRescan(
   // keeps them (Codex review).
   const configured = new Set(sources.map((s) => s.source));
   const notRead = new Set(unread);
+  const wasUnread = (file: string) => {
+    if (notRead.has(".")) return true;
+    let p = file;
+    while (!notRead.has(p)) {
+      const slash = p.lastIndexOf("/");
+      if (slash < 0) return false;
+      p = p.slice(0, slash);
+    }
+    return true;
+  };
   // A rule that said too much in a file listed only part of it (scan.ts
   // PER_FILE_RULE): what it did not list there is not resolved either.
   const truncated = new Set(current.filter((f) => f.truncated).map((f) => `${f.rule}\0${f.file}`));
   const kept = (last?.findings ?? []).filter(
     // The findings it did not list, not its old count: this scan's replaces that.
-    (f) => (!checked.has(f.source) && configured.has(f.source)) || notRead.has(f.file) || (!f.truncated && truncated.has(`${f.rule}\0${f.file}`)),
+    (f) => (!checked.has(f.source) && configured.has(f.source)) || wasUnread(f.file) || (!f.truncated && truncated.has(`${f.rule}\0${f.file}`)),
   );
   const now_ = current.filter((f) => f.level !== "info" && SECURITY.has(scanRule(f.rule)?.category ?? "")).map(stored);
   const read = now_.filter((f) => checked.has(f.source) || partial.has(f.source));
@@ -165,20 +176,10 @@ export async function retryPending(tenant: string, workspace: string, now = Date
 /** One workspace, now. Returns the notice it saved. */
 export async function rescanWorkspace(tenant: string, workspace: string, now = Date.now(), deadline = Date.now() + PASS_DEADLINE_MS): Promise<SecurityNotice> {
   const last = (await getNotice<SecurityNotice>(tenant, "security", workspace))?.payload ?? null;
-  const unread: { file: string; bytes: number }[] = [];
-  let tree;
-  try {
-    tree = checkTree(workspaceDir(tenant, workspace), (file, bytes) => unread.push({ file, bytes }));
-  } catch (err) {
-    if (!(err instanceof TreeTooLarge)) throw err;
-    // Not read at all: everything found before stands, and the Checks page says why.
-    const notice: SecurityNotice = { ...(last ?? { baselined: [], findings: [], pending: [], sources: [] }), checkedAt: now, problems: [err.message], unfinished: false };
-    await deliver(tenant, workspace, notice);
-    await setNotice(tenant, "security", workspace, notice, now);
-    return notice;
-  }
+  const tree = checkTree(workspaceDir(tenant, workspace));
+  const unread = tree.coverage.skipped.map(f => ({ file: f.path, bytes: f.bytes }));
   const offline = checkWorkspace(tenant, workspace, tree);
-  const online = await onlineFindings(tree, {
+  const online = await onlineFindings(tree.files, {
     fetch: (u, i) => platform.fetchUntrusted(u, i, { maxBytes: ONLINE_MAX_BYTES }),
     osvFetch: (u, i) => platform.fetchUntrusted(u, i, { maxBytes: ONLINE_MAX_BYTES }),
     // The pass's budget reaches inside the workspace: one slow server cannot
@@ -190,9 +191,39 @@ export async function rescanWorkspace(tenant: string, workspace: string, now = D
   const problems = [...online.problems];
   if (unread.length) {
     const mib = unread.reduce((n, u) => n + u.bytes, 0) / 1048576;
-    problems.push(`${unread.length} file${unread.length === 1 ? "" : "s"} in state/ or memory/ not read (${mib.toFixed(0)} MiB, over the checks' limits): ${unread.slice(0, 5).map((u) => u.file).join(", ")}${unread.length > 5 ? ", …" : ""}`);
+    problems.push(`${unread.length} file${unread.length === 1 ? "" : "s"} not read (${mib.toFixed(0)} MiB): ${unread.slice(0, 5).map((u) => u.file).join(", ")}${unread.length > 5 ? ", …" : ""}`);
   }
-  const { notice } = foldRescan(last, now, [...offline, ...online.findings], [{ source: "checks", checked: true }, ...online.sources], problems, unread.map((u) => u.file));
+  const readPaths = new Set(tree.files.map(f => f.path));
+  const unreadPaths = unread.map(u => checkPath(u.file)).filter(p => !readPaths.has(p));
+  const omitted = tree.coverage.skippedCount;
+  if (omitted) {
+    problems.push(`Partial coverage: ${omitted} paths skipped at the inventory limit.`);
+    for (const f of last?.findings ?? []) {
+      if (!readPaths.has(f.file)) unreadPaths.push(f.file);
+    }
+  }
+  const importDirUnread = unread.some(({ file }) => SUBAGENT_IMPORT_DIRS.some(dir => dir === file || dir.startsWith(file + "/")));
+  if (importDirUnread) {
+    for (const f of last?.findings ?? []) {
+      if (/^agents\/[^/]+\/agent\.md$/.test(f.file) && !readPaths.has(f.file)) unreadPaths.push(f.file);
+    }
+  }
+  const sources: SourceResult[] = [{ source: "checks", checked: true }, ...online.sources];
+  const inventoryLimited = omitted ? sources.filter(s => s.checked && (s.source === "checks" || s.source === "osv")) : [];
+  if (!readPaths.size && omitted) {
+    for (const source of inventoryLimited) source.checked = false;
+  }
+  if (unreadPaths.includes(".")) {
+    // Every source depends on definitions discovered under the unread root.
+    for (const source of sources) source.checked = false;
+  }
+  const { notice } = foldRescan(last, now, [...offline, ...online.findings], sources, problems, unreadPaths);
+  // The fold baselines the files actually checked. Report the inventory gap
+  // separately; unreadPaths already protects findings outside this pass.
+  for (const source of inventoryLimited) {
+    source.checked = false;
+    source.partial = true;
+  }
   await deliver(tenant, workspace, notice);
   // checkedAt is the scan's, so a failed send does not make the workspace
   // look freshly scanned to anything but the scan clock; the next pass
