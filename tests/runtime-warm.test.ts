@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { behindWarms, janitorPodManifest, needsWarm, nextDisk, noteSharedUse, readWarmStatus, warmWorkspace, parseWarmOutput, sharedKeepList, warmPodManifest, warmPodSize, workspaceRuntimeReport, type WarmStatus } from "../src/runtime-warm.ts";
 import { runPodManifest } from "../src/run-k8s.ts";
-import { readLedger } from "../src/ledger.ts";
+import { append, readLedger } from "../src/ledger.ts";
 import { needsBilling } from "./needs-billing.ts";
 import { fingerprint } from "../../foldrun-core/src/runtime.ts";
 import { SHARED_RUNTIMES } from "../../foldrun-core/src/run-container.ts";
@@ -415,10 +415,11 @@ exit 0
   const agentDir = path.join(root, "acme/workspaces/desk/agents/animator");
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\nsize: heavy\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
-  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS", "FOLDRUN_BILLING", "FOLDRUN_COMPUTE_USD_PER_SEC", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_REDIS_URL", "FOLDRUN_PLATFORM_KEY_ACCOUNTS"];
+  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS", "FOLDRUN_BILLING", "FOLDRUN_COMPUTE_USD_PER_SEC", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_REDIS_URL"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500", FOLDRUN_BILLING: "1", FOLDRUN_COMPUTE_USD_PER_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_CORE_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_GIB_SEC: "0.001", FOLDRUN_PLATFORM_KEY_ACCOUNTS: "acme" }); // the older rule: a team on the operator's credential (a cloud payer's build is held on its credits first, S8)
+  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500", FOLDRUN_BILLING: "1", FOLDRUN_COMPUTE_USD_PER_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_CORE_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_GIB_SEC: "0.001" });
   delete process.env.FOLDRUN_REDIS_URL;
+  await append("acme", { t: new Date().toISOString(), kind: "topup", usd: 10, key: "warm-funding" });
   warmWorkspace("acme", "desk");
   await behindWarms("wait", async () => {});
   return {
@@ -437,8 +438,9 @@ test("a warm pod is billed from when it was placed, at its disk; one never place
   const at = new Date(Date.now() - 1000).toISOString();
   const ran = await warmOnce("Succeeded", `{"status":{"conditions":[{"type":"PodScheduled","status":"True","lastTransitionTime":"${at}"}]}}`);
   try {
-    const lines = await readLedger("acme");
+    const lines = (await readLedger("acme")).filter(e => e.kind !== "topup");
     assert.equal(lines.length, 1);
+    assert.equal(lines[0]!.bucket, "bought");
     assert.match(JSON.stringify(lines[0]), /"diskGiB":20/);
   } finally {
     ran.done();
@@ -447,7 +449,7 @@ test("a warm pod is billed from when it was placed, at its disk; one never place
   // it was seen — seconds, not the whole wait.
   const blind = await warmOnce("Succeeded", "fail");
   try {
-    const lines = await readLedger("acme");
+    const lines = (await readLedger("acme")).filter(e => e.kind !== "topup");
     assert.equal(lines.length, 1);
     assert.ok((lines[0]!.meter?.computeSecs ?? 99) < 5, `billed ${lines[0]!.meter?.computeSecs}s`);
   } finally {
@@ -455,7 +457,7 @@ test("a warm pod is billed from when it was placed, at its disk; one never place
   }
   const never = await warmOnce("Pending", '{"status":{"conditions":[{"type":"PodScheduled","status":"False"}]}}');
   try {
-    assert.equal((await readLedger("acme")).length, 0);
+    assert.equal((await readLedger("acme")).filter(e => e.kind !== "topup").length, 0);
   } finally {
     never.done();
   }

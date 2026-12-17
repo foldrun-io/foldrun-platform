@@ -31,7 +31,7 @@ import crypto from "node:crypto";
 import { sql } from "drizzle-orm";
 import { accountDir, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { windowStartMs, windowName, windowTurnsHint, formatBudget, type Budget } from "../../foldrun-core/src/budget.ts";
-import { databaseEnabled, onConnection, tx, txHolding, orm, type Db } from "./db.ts";
+import { databaseEnabled, onConnection, txHolding, orm, type Db } from "./db.ts";
 import { reservations } from "./schema.ts";
 import { windowSpendDb } from "./ledger-db.ts";
 import { readLedger } from "./ledger.ts";
@@ -188,25 +188,20 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
   if (!money && !wsBudget && !acBudget) return null;
   // No subscription, no new paid work (23 Nov 2026): refused before any
   // money is read or held, whatever the balance says (entitlement.ts).
-  // The run door (FOL-713 B3b-4): a switched account is answered as anyone.
   // The rule resolved once (Codex review): the estimate, the gate and the name read the same.
   // The cloud pays from top-ups (owner, 16 Dec 2026; cloudPayerMark): its
   // run is judged by the top-ups before anything starts, as the Claude-only
   // rule judges compute — whatever a plan's credit says (Codex).
   const cloud = money && cloudPayerMark(tenant).topUpsOnly === true;
-  // The caller's snapshot carries the rule (priceSnapshot(tenant) stamps the
-  // cloud's): honoured as given, so dispatch and settlement agree (Codex).
-  const rule = money ? (claudeOnly ?? (billing().planClaudeOnly?.() === true || cloud)) : false;
+  // Old price snapshots can still price work, but they cannot exempt it
+  // from the current credit hold.
+  const rule = money && (billing().planClaudeOnly?.() === true || cloud || claudeOnly === true);
   if (money) await requireSubscription(tenant, { fresh: true, door: "run" });
   const expected = await expectedRunUsd(tenant, workspace, flow, rule);
   const id = `${rule ? "rco" : "rsv"}-${crypto.randomBytes(8).toString("hex")}`;
   const row: Reservation = { id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected, createdAt: new Date().toISOString() };
 
   if (databaseEnabled()) {
-    let onPot = false;
-    // What the pot's funding reads through the pool, before this admission
-    // holds a connection of its own (FOL-713 B3b-4c).
-    const facts = money ? await billing().runAdmissionFacts?.(tenant) : undefined;
     await txHolding(async (t, c) => {
       // The account's admissions are serialised here: the second worker
       // waits for the first's hold to be visible before it judges.
@@ -218,15 +213,7 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
       // admission lock while holding that one, so the order cannot cross.
       if (money) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"plan-admit:" + tenant}))`);
       const held = await heldDb(tenant, null, t);
-      // A switched account's run is funded on the plan pot here, under these
-      // locks (FOL-713 B3b-4): the pot's rule decides, and the run is the
-      // pot's from here. Any other account: the wallet's gate, as before.
-      // Never on the plan pot for the cloud's run: plan credit no longer pays
-      // the platform (owner, 16 Dec 2026; S8). The pot is off (its cutover
-      // never ran); turning it on needs this revisited (payg plan §0).
-      const funded = money && !(cloud && rule) ? (await billing().fundRun?.(t, tenant, id, expected, facts)) ?? false : false;
-      const pot = funded !== false;
-      if (money && !pot) {
+      if (money) {
         const balance = await billing().balanceUsd(tenant, t);
         // The wallet's gate reads the account's plan, waiver, switch and
         // month through the ORM: on this transaction's connection, never a
@@ -235,7 +222,6 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
         // starts deadlocked a pool of 2 until its connect timeout).
         await onConnection(c, () => billing().assertFunds(tenant, { heldUsd: held.usd, inFlight: held.count, expectedUsd: expected, balance, ...(money && billing().claudeOnlyAt ? { claudeOnly: rule } : {}) }));
       }
-      onPot = pot;
       if (acBudget) {
         const since = new Date(windowStartMs(acBudget.period, budgetCalendar(tenant)) ?? 0);
         checkBudget("this account", acBudget, await windowSpendDb(tenant, null, since, t), held.usd, "the account's AGENTS.md");
@@ -245,11 +231,8 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
         const wsHeld = await heldDb(tenant, workspace, t);
         checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
-      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: (funded !== false ? Math.max(funded.fundedUsd, expected) : expected).toString(), payer });
+      await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected.toString(), payer });
     });
-    // Known as the pot's only once committed (a refusal after the funding
-    // rolled it back).
-    if (onPot) potAdmissions.add(id);
     return id;
   }
 
@@ -275,38 +258,10 @@ async function heldDb(tenant: string, workspace: string | null, on: Db): Promise
   return { usd: Number(r?.usd ?? 0), count: Number(r?.count ?? 0) };
 }
 
-/** Admissions this process funded on the plan pot (FOL-713 B3b-4): the run
- *  made on one records its reservation's id (RunRecord.reservationId), so
- *  recovery can ask about it. */
-const potAdmissions = new Set<string>();
-/** Whether `id` was admitted on the plan pot by this process (and forgets it). */
-export function admittedOnPot(id: string | null): boolean {
-  if (!id || !potAdmissions.has(id)) return false;
-  potAdmissions.delete(id);
-  return true;
-}
-
-/** The hourly fence ended this admission before its run was recorded
- *  (FOL-713 B3b-4, r41-P2): the run must not start. */
-export class AdmissionExpired extends Error {
-  status = 409;
-  code = "admission_expired";
-  constructor() {
-    super("this run's admission expired before it was recorded — nothing was started or charged; start it again");
-    this.name = "AdmissionExpired";
-  }
-}
-
-/** The record exists: the hold is the run's now. A pot admission is bound
- *  under the account's ledger lock, unless the fence ended it first. */
 export async function bindReservation(tenant: string, id: string | null, runId: string): Promise<void> {
   if (!id) return;
   const q = orm();
   if (q) {
-    if (billing().bindAdmission) {
-      await tx(async (t) => bindReservationOn(t, id, runId, tenant));
-      return;
-    }
     await q.update(reservations).set({ runId }).where(sql`${reservations.id} = ${id}`);
     return;
   }
@@ -316,36 +271,14 @@ export async function bindReservation(tenant: string, id: string | null, runId: 
 }
 
 /** bindReservation in the caller's transaction (FOL-690: a shared turn's start binds its hold with its record and job). */
-export async function bindReservationOn(t: Db, id: string | null, runId: string, tenant?: string): Promise<void> {
+export async function bindReservationOn(t: Db, id: string | null, runId: string): Promise<void> {
   if (!id) return;
-  if (billing().bindAdmission) {
-    const [row] = tenant ? [{ tenant }] : await t.select({ tenant: reservations.tenant }).from(reservations).where(sql`${reservations.id} = ${id}`);
-    const answer = row ? await billing().bindAdmission!(t, row.tenant, id, runId) : "not-pot";
-    if (answer === "expired") throw new AdmissionExpired();
-    if (answer === "bound") return;
-  }
   await t.update(reservations).set({ runId }).where(sql`${reservations.id} = ${id}`);
 }
 
-/**
- * A run admitted that no worker ever saw ends (its record could not be
- * written or bound, its snapshot or inputs were gone, dispatch refused it):
- * a pot admission writes its keyed zero line, voids its holds and deletes
- * its row in one transaction (FOL-713 B3b-4); any other lets its hold go as
- * before. `runId` null: the record never existed (or was never bound). A
- * run that recorded an execution is never aborted: its settlement owns it.
- */
-export async function abortReservation(tenant: string, id: string | null, runId: string | null, workspace?: string, opts: { claim?: string; potOnly?: boolean; ifExpired?: boolean } = {}): Promise<"aborted" | "released" | "ran" | "bound" | "kept"> {
+/** Release an admission that failed before the run started. */
+export async function abortReservation(tenant: string, id: string | null, runId: string | null): Promise<"released"> {
   if (!id && !runId) return "released";
-  if (databaseEnabled() && billing().abortAdmission) {
-    const answer = await tx((t) => billing().abortAdmission!(t, tenant, { rsvId: id, runId, workspace: workspace ?? null, claim: opts.claim, ifExpired: opts.ifExpired }));
-    // A run a worker may own (a job of it, or an execution) is never ended
-    // here: the caller leaves its record alone too.
-    if (answer !== "not-pot") return answer;
-    // A pot run's question answered "not the pot's" by a lookup that may
-    // race a bind: no delete by run id on that word (Codex on B3b-4b, r1).
-    if (opts.potOnly) return "kept";
-  }
   if (runId) await releaseReservation(tenant, runId);
   if (id) await dropReservation(tenant, id);
   return "released";
@@ -403,22 +336,9 @@ export async function sweepReservations(tenant: string, now = Date.now()): Promi
     if (r.runId) {
       const run = readRun(tenant, r.workspace, r.runId);
       if (run && run.status !== "completed" && run.status !== "failed") continue;
-      // A run whose money is the plan pot's keeps its hold until its final
-      // line lands (FOL-713 B3b-3): the hourly redrive settles it, and the
-      // settlement lets it go. A check that fails keeps it for the next pass.
-      if ((await billing().runOwed?.(tenant, r.runId).catch(() => true)) === true) continue;
       await releaseReservation(tenant, r.runId);
       released++;
     } else if (now - Date.parse(r.createdAt) > (r.id.startsWith("ivl-") ? INTERVAL_SWEEP_MS : 3600_000)) {
-      // A pot admission is fenced (FOL-713 B3b-4, r41-P2): under the ledger
-      // lock, still unbound, it ends with its void line, its holds void and
-      // its row gone, together — a bind that comes later finds the void and
-      // its run never starts. Bound meanwhile: it is the run's.
-      if (databaseEnabled() && billing().abortAdmission) {
-        const answer = await tx((t) => billing().abortAdmission!(t, tenant, { rsvId: r.id, runId: null, workspace: r.workspace }));
-        if (answer === "aborted") released++;
-        if (answer !== "not-pot") continue;
-      }
       await dropReservation(tenant, r.id);
       released++;
     }

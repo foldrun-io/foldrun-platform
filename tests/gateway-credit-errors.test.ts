@@ -45,7 +45,7 @@ function setup(t: TestContext, deps: Partial<import("../src/model-gateway.ts").G
   gw.setGatewayDepsForTests({
     key: () => "test-key-0000", host: () => "api.example.com",
     price: () => ({ version: 1, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 }),
-    balance: async () => 10, meterPot: async () => null,
+    balance: async () => 10,
     entitlement: async () => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2027-01-10T00:00:00.000Z", renews: true }),
     ...deps,
   });
@@ -55,6 +55,8 @@ function setup(t: TestContext, deps: Partial<import("../src/model-gateway.ts").G
   t.after(async () => {
     await door.drainDirectTools(5000);
     door.setGatewayAccountRouteForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+    door.setGatewayLoginPoolForTests(null);
     door.setGatewayKeyLookupForTests(null);
     door.setGatewayTouchForTests(null);
     door.setServerToolRunnersForTests(null);
@@ -79,7 +81,7 @@ async function request(url: string, body?: object) {
 test("only direct Claude messages can need subscription credit, never an end customer's call", async (t) => {
   setup(t, { balance: async () => 0, planCover: async () => ({ kind: "wallet", creditUsed: true }) });
   for (const customer of ["shopper", undefined]) {
-    const who = { tenant: "acme", kind: "coding" as const, ...(customer ? { customer, planCover: false as const } : {}) };
+    const who = { tenant: "acme", kind: "coding" as const, credentialSource: "login-pool" as const, ...(customer ? { customer, planCover: false as const } : {}) };
     const r = await gw.admitCall(who, "anthropic", "POST", "/v1/messages", Buffer.from(JSON.stringify(message)));
     assert.ok("refuse" in r);
     assert.deepEqual(r.refuse.creditError, creditError(!customer));
@@ -126,6 +128,12 @@ for (const commit of [false, true]) {
   test(`a non-streaming tool turn reports a middle round paid from credits in the ${commit ? "body after keepalive" : "header"}`, async (t) => {
     let round = 0;
     setup(t, { planCover: async () => round === 1 ? { kind: "wallet", creditUsed: true } : { kind: "covered" } });
+    door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+    door.setGatewayLoginAllowedForTests(() => true);
+    door.setGatewayLoginPoolForTests(() => ({
+      pick: async () => ({ login: "first", token: "mock-login", ...(round === 1 && { extra: "limit reached", creditUsed: true as const }) }),
+      record: async () => {}, shareOf: async () => null,
+    }));
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
     t.mock.method(hop_, "fetch", async () => {
       const tool = ++round < 3;
@@ -309,7 +317,16 @@ test("a fast 429 passes through once with retry-after, including through the ser
 });
 
 test("a metered global request can retry at standard speed after a fast credit refusal", async (t) => {
-  pooledClaude(t, { toppedUp: async () => 0, planCover: async () => ({ kind: "covered" }) });
+  const holds: number[] = [];
+  pooledClaude(t, {
+    planCover: async () => assert.fail("a paid platform key cannot use subscription credit"),
+    walletOnlyRoom: async (_tenant, usd) => {
+      holds.push(usd);
+      return holds.length === 1
+        ? { status: 402, message: "fast hold exceeds the available credits", code: "wallet_only_unfunded" }
+        : null;
+    },
+  });
   door.setGatewayAccountRouteForTests(() => ({ kind: "supply", provider: "anthropic" }));
   const sent = t.mock.method(hop_, "fetch", async () => Response.json({ usage: { input_tokens: 10, output_tokens: 5 } }));
   const fast = { ...fastMessage, inference_geo: "global" };
@@ -318,6 +335,9 @@ test("a metered global request can retry at standard speed after a fast credit r
   const standard = { ...fast, speed: "standard" };
   const retry = await request("/v1/messages", standard);
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.headers["foldrun-paid-from"], "credits");
+  assert.equal(holds.length, 2);
+  assert.ok(holds[1] < holds[0], "the standard request has a lower upper bound");
   const premium = await request("/v1/messages", { ...standard, inference_geo: "us" });
   assert.equal(premium.status, 400);
   assert.equal(premium.body.error.code, "unpriced_field");
@@ -394,3 +414,129 @@ for (const stream of [false, true]) {
     assert.deepEqual(payload.error, { ...error, retry_after: "17" });
   });
 }
+
+test("a subscriber with no credits can count tokens and list models through the paid-key routes", async (t) => {
+  setup(t, { balance: async () => 0, planCover: async () => ({ kind: "covered" }) });
+  const seen: string[] = [];
+  t.mock.method(hop_, "fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    seen.push(path);
+    return Response.json(path === "/v1/models" ? { data: [{ id: "claude-x", type: "model" }], has_more: false } : { input_tokens: 7 });
+  });
+  const count = await request("/v1/messages/count_tokens", { model: message.model, messages: message.messages });
+  assert.equal(count.status, 200, JSON.stringify(count.body));
+  assert.equal(count.body.input_tokens, 7);
+  const models = await request("/v1/models");
+  assert.equal(models.status, 200, JSON.stringify(models.body));
+  assert.ok(models.body.data.some((m: { id: string }) => m.id === message.model));
+  const paid = await request("/v1/messages", message);
+  assert.equal(paid.status, 402);
+  assert.deepEqual(paid.body.error, creditError(false));
+  assert.deepEqual(seen, ["/v1/messages/count_tokens", "/v1/models"]);
+  assert.deepEqual(await (await import("../src/model-usage.ts")).unsettledCalls(), []);
+});
+
+for (const route of ["key", "full pool", "retry", "retry after upgrade"] as const) {
+  test(`a paid Claude key always charges credits with subscription room left (${route})`, async (t) => {
+    let picks = 0;
+    const sent: string[] = [];
+    setup(t, {
+      planCover: async () => ({ kind: "covered" }),
+      walletOnlyRoom: async () => null, extraUsageRoom: async () => null,
+    });
+    if (route !== "key") {
+      door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
+      door.setGatewayLoginAllowedForTests(() => true);
+      door.setGatewayLoginPoolForTests(() => ({
+        async pick() {
+          if (++picks === 1 && route.startsWith("retry")) return {
+            login: "first", token: "mock-login",
+            ...(route === "retry after upgrade" && { extra: "used up", creditUsed: true as const }),
+          };
+          return { refuse: { status: 503, message: "busy", supply: true } };
+        },
+        record: async () => {}, shareOf: async () => null,
+      }));
+    }
+    t.mock.method(hop_, "fetch", async (_url: string, opts: RequestInit) => {
+      const headers = new Headers(opts.headers);
+      sent.push(headers.get("x-api-key") ? "key" : "login");
+      if (headers.has("authorization")) return new Response("busy", { status: 529 });
+      return Response.json({ type: "message", role: "assistant", model: message.model, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 5 } });
+    });
+    const result = await request("/v1/messages", message);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.deepEqual(sent, route.startsWith("retry") ? ["login", "key"] : ["key"]);
+    const rows = await (await import("../src/model-usage.ts")).unsettledCalls();
+    const charged = rows.filter(r => r.costUsd > 0);
+    assert.equal(charged.length, 1, JSON.stringify(rows));
+    assert.ok(!charged[0].covered);
+    assert.notEqual(charged[0].payerReason, "plan");
+    assert.equal(result.headers["foldrun-paid-from"], "credits");
+  });
+}
+
+test("trusted login-backed leases use credits after expiry, including the second door", async (t) => {
+  setup(t, {
+    entitlement: async () => ({ kind: "active", source: "wallet", plan: "wallet", paidThrough: null, renews: false, plansSold: false }),
+    toppedUp: async () => 10,
+    walletOnlyRoom: async () => null,
+    planCover: async () => assert.fail("a cloud lease cannot spend subscription credit"),
+  });
+  const { egressHooks, handleEgressRequestForTests } = await import("../src/egress-proxy.ts");
+  const { addSupplyGrant } = await import("../../foldrun-core/src/egress.ts");
+  const { SUPPLY_KEY_NAME } = await import("../../foldrun-core/src/model-supply.ts");
+  door.setGatewayLoginAllowedForTests(() => false);
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick(_who, _model, _now, metered) {
+      assert.equal(metered, true);
+      return { login: "legacy", token: "mock-login" };
+    },
+    record: async () => {}, shareOf: async () => null,
+  }));
+  const sent: Headers[] = [];
+  t.mock.method(hop_, "fetch", async (_url: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    sent.push(headers);
+    if (headers.has("authorization") && headers.get("authorization") !== "Bearer mock-login") {
+      return Response.json({ choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    }
+    return Response.json({ type: "message", role: "assistant", model: message.model, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 5 } });
+  });
+  const previous = process.env.FOLDRUN_EGRESS_URL;
+  process.env.FOLDRUN_EGRESS_URL = "http://proxy.example.com";
+  t.after(() => { if (previous === undefined) delete process.env.FOLDRUN_EGRESS_URL; else process.env.FOLDRUN_EGRESS_URL = previous; });
+  const grant = { secrets: {} };
+  addSupplyGrant(grant, SUPPLY_KEY_NAME, "anthropic", "models.foldrun.internal", "login");
+  const lease = (await egressHooks.lease({ tenant: "acme", runId: "legacy-run", step: 2, grant, secondModel: { tools: ["debate"], model: "deepseek/deep-y" } }))!;
+  t.after(() => lease.release());
+  const leasePath = new URL(lease.url).pathname;
+  const ask = async (url: string, body: object, headers: Record<string, string> = {}) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      method: "POST", url, complete: true, headers: { "content-type": "application/json", ...headers },
+    });
+    const res = new door.GatewayResponseForTests();
+    const reply = text(res.out);
+    await handleEgressRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    return { ...await res.head, body: JSON.parse(await reply) };
+  };
+  const call = await ask(`${leasePath}/https://models.foldrun.internal/v1/messages`, message, { "x-api-key": `\${${SUPPLY_KEY_NAME}}` });
+  assert.equal(call.status, 200, JSON.stringify(call.body));
+  assert.equal(sent[0].get("authorization"), "Bearer mock-login");
+  const second = await ask(`/second/${leasePath.split("/").at(-1)}`, { tool: "debate", input: { topic: "expired plan" } });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  const rows = await (await import("../src/model-usage.ts")).callsOfRun("acme", "legacy-run");
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(r => !r.covered && r.payerReason === gw.WALLET_TOPUP_REASON && r.costUsd > 0));
+  const { setEntitlementForTests } = await import("../src/entitlement.ts");
+  setEntitlementForTests(() => ({ kind: "active", source: "wallet", plan: "wallet", paidThrough: null, renews: false, plansSold: false }));
+  t.after(() => setEntitlementForTests(null));
+  const personal = new door.GatewayResponseForTests();
+  const personalReply = text(personal.out);
+  await door.serveModelCall({ headers: { "anthropic-version": "2023-06-01" } } as http.IncomingMessage,
+    personal as unknown as http.ServerResponse,
+    { tenant: "acme", keyId: "personal", grant: { credential: "login", capUsd: null, dailyUsd: null } },
+    { method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false, body: Buffer.from(JSON.stringify(message)) });
+  assert.equal((await personal.head).status, 403, await personalReply);
+  assert.equal(sent.length, 2);
+});

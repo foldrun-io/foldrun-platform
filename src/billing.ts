@@ -26,7 +26,7 @@ import type { Db } from "./db.ts";
 import { accountDir } from "../../foldrun-core/src/store.ts";
 import { configMatter } from "../../foldrun-core/src/matter.ts";
 import { readLedger, asMeter, micro, type RunMeter, type LedgerEntry } from "./ledger.ts";
-import type { PriceSnapshot, RunRecord } from "../../foldrun-core/src/store.ts";
+import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 import { hosted } from "./billing-hosted.ts";
 import type { ModelPrice } from "./model-gateway.ts";
 import type { SignupOffer } from "./signup.ts";
@@ -91,14 +91,13 @@ export interface SocketSession {
    *  is never applied to time already held (absent: the price now). */
   perHour?: number;
   /** The payer rule this slice began under (FOL-784): true, plan credit
-   *  paid Claude only (billing.plan_claude_only on) and the slice is the
+   *  paid Claude only and the slice is the
    *  top-ups'; false, the older rule. Absent: the rule now. */
   claudeOnly?: boolean;
 }
 
-/** The two pots of an account's balance, USD (credits.ts). */
+/** Spendable credits, including unexpired grants, in USD. */
 export interface CreditPots {
-  planUsd: number;
   boughtUsd: number;
 }
 
@@ -109,14 +108,10 @@ export interface PlanTerms {
   name: string;
   feeUsd: number;
   creditsPerMonth: number;
-  rollover: boolean;
-  /** Most credits a rollover keeps: twice the monthly amount; 0 without. */
-  rolloverCapCredits: number;
   storageGb: number;
   computeAtOnce: { vcpu: number; memGiB: number };
   lane: "normal" | "fast";
-  /** Whether plan credits pay for tokens on foldrun's models: true once one
-   *  wallet is on (FOL-384), false before. */
+  /** Whether this size includes subscription credit for Claude messages. */
   paysForTokens: boolean;
 }
 
@@ -333,17 +328,6 @@ export interface FundsHold {
  *  charges nothing). `unreadable` is not `none`: the billing state could not
  *  be read just now, and the work waits rather than being refused as
  *  unsubscribed or let through as paid. */
-/** One hold's funding as a door sees it (FOL-713 B3). */
-export interface HoldFunding {
-  hold: string;
-  gen: number;
-  planPart: number;
-  boughtPart: number;
-  boughtOnly: boolean;
-  state: "open" | "closed" | "landed" | "void";
-  billableUsd: number | null;
-}
-
 export type Entitlement =
   | { kind: "exempt"; reason: "self-hosted" | "platform" | "operator" }
   | {
@@ -366,10 +350,7 @@ export type Entitlement =
    *  sells no plan (owner, 15 Dec 2026: CloudAgent only), so the way in is
    *  a top-up, never a plan. */
   | { kind: "none"; plansSold?: false }
-  | { kind: "unreadable" }
-  /** FOL-713 B3: the account's money is on the plan pot and the doors that
-   *  fund work from it are not all open yet; new paid work waits (409). */
-  | { kind: "held"; code: string; message: string };
+  | { kind: "unreadable" };
 
 /** Past the allowance, the account's own extra usage: the
  *  monthly limit it set (null: none beyond the balance), and what it has
@@ -467,11 +448,8 @@ export interface LoginPool {
   /** `code` on a refusal: the error code to answer with (`model_unavailable`
    *  for a model the console's price list does not name, FOL-604); absent,
    *  `login_share`. */
-  /** `pot` on a pick (FOL-713 B3c): the account's money is on the plan pot —
-   *  the call is metered as an `extra` one is, its hold funded on the pot,
-   *  and nothing goes on the account's share. */
   /** A retry with `extraHeld` already has the wallet funds reserved (owner, 16 Dec 2026). */
-  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean, extraHeld?: boolean): Promise<{ login: string; token: string; extra?: string; creditUsed?: true; pot?: true } | { refuse: { status: number; message: string; creditUsed?: true; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number; pot?: true } }>;
+  pick(who: LoginCaller, model: string | null, now: Date, metered?: boolean, extraHeld?: boolean): Promise<{ login: string; token: string; extra?: string; creditUsed?: true } | { refuse: { status: number; message: string; creditUsed?: true; wallet?: boolean; supply?: boolean; code?: string; freeAt?: number } }>;
   /** What came back: `usage` when the reply reported it, the provider's
    *  status, and its rate-limit headers (lower-cased names). */
   /** `extra`: the call was metered and paid from the wallet (extra usage),
@@ -480,9 +458,7 @@ export interface LoginPool {
    *  reply with no output answered nothing; a non-streamed one may be a cache
    *  pre-warm (max_tokens: 0, which Anthropic refuses on a stream). Optional:
    *  a pool that is not told counts as before. */
-  /** `meter`: the meter row (model_usage id) the call was metered on, kept
-   *  with the call's record (FOL-713 B3c: the report reads what it drew). */
-  record(who: LoginCaller, call: { login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean; meter?: string }, now: Date): Promise<void>;
+  record(who: LoginCaller, call: { login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean }, now: Date): Promise<void>;
   /** Provisional batch rounds count toward subsequent picks immediately. The pool returns a
    *  JSON receipt for the original windows. Each operation commits atomically with its batch usage record or settlement receipt. */
   batchUsage?: {
@@ -639,16 +615,9 @@ export interface Billing {
   assertFunds(tenant: string, hold?: number | FundsHold): Promise<void>;
   /** The account's credit balance in dollars; `on` is the open transaction. */
   balanceUsd(tenant: string, on?: Db): Promise<number>;
-  /** The part of the balance that is BOUGHT credit (7 Nov 2026, FOL-125):
-   *  what pays for tokens on foldrun's models — plan credit never does. It
-   *  can be negative (a run finishing past zero). Absent: the install has
-   *  one pot, and the total is what the gateway asks. */
+  /** Spendable credits, including unexpired grants. */
   boughtBalanceUsd?(tenant: string): Promise<number>;
-  /** What the account's wallet TOP-UPS hold now (bought credit: top-ups and
-   *  money handed over), never a plan's credit — even once one wallet is on
-   *  (boughtBalanceUsd is then the whole wallet). What pays a wallet-only
-   *  model (wallet-only.ts, owner 10 Dec 2026). Can be negative. Absent: the
-   *  install has one pot, and boughtBalanceUsd/balanceUsd is asked. */
+  /** Spendable credits available to credits-only models and tools. */
   toppedUpUsd?(tenant: string): Promise<number>;
   /** Whether `usd` more (charged, at the margin) of a wallet-only model fits:
    *  the top-ups less what is already held on them, and the account's
@@ -675,116 +644,11 @@ export interface Billing {
    *  (FOL-784), at its own price snapshot: the amount an interval of it is
    *  held at from top-ups before it is opened or kept. Null: not priced. */
   podSessionUsd?(tenant: string, session: PodSession): Promise<number | null>;
-  /** One wallet pays tokens and compute (FOL-384, owner 27 Nov 2026): when
-   *  true, each new debit is stamped `any` (ledger.ts stampBucket) and a
-   *  plan's credit pays its tokens too. Absent or false: no stamp. */
-  oneWallet?(): boolean;
-  /** A debit that only top-up (bought) credit may pay, whatever the plan
-   *  pot holds (owner, 8 and 10 Dec 2026: plan credit pays Claude only;
-   *  FOL-753 M3): stampBucket writes `bucket: "bought"` on it. Absent: no
-   *  such rule (the public edition has one pot). */
+  /** Stamp a charge paid from credits so historical grants cannot fund it. */
   boughtOnlyLine?(e: LedgerEntry): boolean;
-  /** FOL-713 (rollover B): work out what each line about to be written
-   *  draws from the pots, and the pots after it, onto the lines
-   *  (`draw`, `pots`). Called under the account's ledger lock, after the
-   *  lines are ordered, before they are inserted (ledger.ts appendLocked):
-   *  `tail.pots` is the snapshot after the last line, or null when the book
-   *  must be replayed (`tail.book()`). Absent: lines carry no pots. */
-  drawLines?(tenant: string, lines: import("./ledger.ts").LedgerEntry[], tail: import("./ledger.ts").LedgerTail): Promise<void> | void;
-  /** FOL-713 B3: how a switched account's hold is funded, each on the
-   *  door's own transaction `t` under the account's ledger lock (lock
-   *  order: the account's admission locks, then the ledger). `fundHold`
-   *  admits (plan first while live; bought only when `boughtMayPay` and up
-   *  to what is free) or refuses; `resizeHold` puts a metered cost in place
-   *  of the estimate; `closeHold` freezes what the customer is charged and
-   *  its split; `voidHold` ends a hold that charged nothing; `landHolds`
-   *  writes their one keyed line with exactly that split. Absent: the
-   *  edition keeps no pot. */
-  fundHold?(t: Db, tenant: string, hold: string, amount: number, o: { boughtOnly?: boolean; boughtMayPay: boolean }): Promise<{ funding: HoldFunding } | { refused: "plan" | "bought" }>;
-  resizeHold?(t: Db, tenant: string, hold: string, amount: number): Promise<HoldFunding | null>;
-  closeHold?(t: Db, tenant: string, hold: string, billableUsd: number): Promise<HoldFunding | null>;
-  voidHold?(t: Db, tenant: string, hold: string): Promise<HoldFunding | null>;
-  landHolds?(t: Db, tenant: string, holds: readonly string[], line: import("./ledger.ts").LedgerEntry): Promise<import("./ledger.ts").LedgerEntry[] | null>;
-  /** FOL-713 B3b: a switched account's run funded step by step — core's
-   *  step execution hooks (foldrun-core platform.ts stepAdmit, stepAttempted,
-   *  stepClosed), answered for every account; nothing for an unswitched one. */
-  stepAdmit?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAdmit"]>>[0]): Promise<string | null>;
-  stepAttempted?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepAttempted"]>>[0]): Promise<void>;
-  stepClosed?(ask: Parameters<NonNullable<import("../../foldrun-core/src/platform.ts").PlatformHooks["stepClosed"]>>[0]): Promise<void>;
-  /** FOL-713 B3b-3: settle a finished run whose money is the plan pot's (its
-   *  executions were funded step by step, or the account is switched): in
-   *  one transaction under the account's ledger lock, close what core left
-   *  open, write the run's one final line (a zero included) and land every
-   *  hold it charges. `{ entry }`: this run is the pot's (entry null: its
-   *  final line was there already). null: not the pot's — recordRunCost
-   *  settles it as before. `run` null: the record is gone; what the
-   *  executions stored is charged. Throws when it must wait (a close in a
-   *  renewal gap) or failed; the caller retries and marks it unsettled. */
-  settleRun?(tenant: string, workspace: string, runId: string, run: RunRecord | null): Promise<{ entry: LedgerEntry | null } | null>;
-  /** FOL-713 B3b-3: whether this run's money is the pot's and its final line
-   *  is not written yet: its reservation stays held until it is (a stop of a
-   *  driven run, the hourly sweep), and its claim stays with its driver. */
-  runOwed?(tenant: string, runId: string): Promise<boolean>;
-  /** FOL-713 B3b-3: every run of the account whose pot settlement is owed
-   *  (an execution recorded, no final line): the hourly redrive settles
-   *  those no worker holds. */
-  owedRuns?(tenant: string): Promise<{ runId: string; workspace: string }[]>;
-  /** FOL-713 B3b-4: a new run's admission on reserveAdmission's transaction
-   *  (the account's admission locks held). True: the reservation `rsvId` is
-   *  funded on the plan pot at `expectedUsd` and the run is the pot's from
-   *  here (assertFunds is not asked); false: not the pot's — assertFunds
-   *  as before. Throws the door's refusal (402) when it cannot be funded. */
-  fundRun?(t: Db, tenant: string, rsvId: string, expectedUsd: number, facts?: { walletOnly: boolean; waived: unknown }): Promise<{ fundedUsd: number } | false>;
-  /** FOL-713 B3b-4c: what fundRun reads through the pool, read before the
-   *  admission's transaction takes its connection. */
-  runAdmissionFacts?(tenant: string): Promise<{ walletOnly: boolean; waived: unknown }>;
-  /** FOL-713 B3b-4: a run admitted that no worker ever saw ends with nothing
-   *  charged, on the caller's transaction: its keyed zero line (`run:<id>`,
-   *  or `reservation:<rsvId>:void` with no run), its holds void and its
-   *  reservation row deleted together. `not-pot`: the caller lets the hold
-   *  go as before; `bound`: an unbound hold asked about is bound by now;
-   *  `ran`: the run recorded an execution, or has a job a worker may own
-   *  (unless the caller is that worker: `owner`) — its settlement owns the
-   *  hold, and the caller leaves the run alone. */
-  abortAdmission?(t: Db, tenant: string, a: { rsvId: string | null; runId: string | null; workspace?: string | null; claim?: string; ifExpired?: boolean }): Promise<"aborted" | "not-pot" | "bound" | "ran">;
-  /** FOL-713 B3b-4: bind a pot reservation to its run under the ledger
-   *  lock; `expired` when the hourly fence ended it first (the run must not
-   *  start); `not-pot`: bind as before. */
-  bindAdmission?(t: Db, tenant: string, rsvId: string, runId: string): Promise<"bound" | "expired" | "not-pot">;
-  /** FOL-713 B3b-4: before recovery lines a stranded queued run up and at
-   *  its first dispatch: `expired` (its final line or its admission's void
-   *  line is in the book, or no reservation bound to it is held) — it must
-   *  not start; `live`; `not-pot`. */
-  admissionLive?(tenant: string, runId: string, rsvId: string | null): Promise<"live" | "expired" | "not-pot">;
-  /** FOL-713 B3b-4: whether a run's money is the plan pot's (decided at its
-   *  admission): dispatch then asks the entitlement only. */
-  runIsPot?(tenant: string, runId: string, on?: Db): Promise<boolean>;
-  /** FOL-713 B3c: whether this account's new gateway calls are funded on the
-   *  plan pot, and what that admission reads through the pool first (read
-   *  before the row's transaction takes its connection). Null: not the
-   *  pot's — admitCall as before; with the pot off, no query. */
-  meterPot?(tenant: string): Promise<{ walletOnly: boolean; waived: unknown } | null>;
-  /** FOL-713 B3c: fund a call's hold (`meter:<id>`) on the row's own
-   *  transaction `t`, before its counters and the row (plan-admit, then the
-   *  ledger lock). `costUsd` × `margin`: what it is held at, charged. Null: funded;
-   *  else the refusal, and the transaction is rolled back. */
-  fundMeter?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number; provider: string; model: string; fixed: boolean; planOnly?: boolean; /** A wallet-only model (wallet-only.ts): funded from bought credit only. */ walletOnly?: boolean; facts: { walletOnly: boolean; waived: unknown } }): Promise<{ status: number; message: string; code: string } | null>;
-  /** FOL-713 B3c: before a pot call's close transaction (its row says
-   *  payer_reason 'pot', whatever the switch says now): its account and the
-   *  waiver, read once; null when the row is not the pot's. */
-  meterCloseFacts?(id: string): Promise<{ tenant: string; waived: OperatorWaive | null } | null>;
-  /** FOL-713 B3c: on the close's transaction (its ledger lock taken before
-   *  the row's), after the row is written: the charge frozen on its hold at
-   *  `at`, the close's one instant. Throws when the hold is missing. */
-  meterClose?(t: Db, tenant: string, id: string, o: { costUsd: number; margin: number | null; provider: string; model: string; waived: unknown; at: Date }): Promise<void>;
-  /** A plan's cover for a run's calls on this provider (PlanCover), or null
+  /** Subscription credit for direct Claude messages (PlanCover), or null
    *  when no plan covers it — the wallet then, as always. Absent: no plans. */
   planCover?(tenant: string, provider: string, incoming?: { model: string; estimateUsd: number; pooled?: true }): Promise<PlanCover | null>;
-  /** What a plan has left now for a call on this provider, in the dollars a
-   *  foldrun tool weighs (its price): the least room of its limited windows.
-   *  Null: no plan covers it, or no window limits it. Throws when the plan
-   *  cannot be read. code_run splits its hold at this (D10, FOL-303). */
-  planRoomUsd?(tenant: string, provider: string): Promise<number | null>;
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a
    *  model the plan leaves out (Fable on Pro)? What the model catalogue
@@ -863,9 +727,6 @@ export interface Billing {
    *  start. `usage`: extraUsage() as the caller just read it under the same
    *  lock — judged on that, not read again (absent: read here). */
   extraUsageRoom?(tenant: string, usd: number, opts?: { grace?: boolean; wallet?: boolean; startUsd?: number; usage?: ExtraUsage | null }): Promise<{ status: number; code: string; message: string } | null>;
-  /** The plan's cover for an account's compute (a run at dispatch, an
-   *  account pod): like planCover, for no provider. Null: no plan. */
-  computeCover?(tenant: string): Promise<PlanCover | null>;
 
   // ---- after a run's cost is written
   /** An account pod's session (search, browser) ended: its line on the

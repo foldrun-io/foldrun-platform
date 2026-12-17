@@ -1,6 +1,4 @@
-// The ledger lock (FOL-713, rollover B): one writer at a time per account,
-// lines ordered as decided, the edition's draw worked out on the lines
-// before they land, and a pots snapshot trusted only when it is the newest.
+// The ledger lock serializes decisions and writes for each account.
 //
 //   FOLDRUN_TEST_DATABASE_URL=postgres://foldrun:test@localhost:55432/foldrun \
 //     node --test tests/ledger-lock-db.test.ts
@@ -56,71 +54,6 @@ test("a line keeps the instant its writer gave it, even one before the last line
   assert.ok(await L.append(tenant, { t: early, kind: "run", usd: -1, key: "lo:2" }));
   const book = await L.readLedger(tenant);
   assert.deepEqual(book.map((e) => [e.key, e.t]), [["lo:2", early], ["lo:1", now]]);
-});
-
-/** Put a fake drawLines on the billing the ledger actually calls: billing(),
- *  the hosted one when foldrun-admin is laid over, else freeBilling. Faking
- *  freeBilling alone was never called in the hosted build, so both tests
- *  below failed there (6 Dec 2026). Gives back what restores it. */
-function fakeDraw(B: typeof import("../src/billing.ts"), fn: NonNullable<ReturnType<typeof B.billing>["drawLines"]>): () => void {
-  const b = B.billing() as { drawLines?: typeof fn };
-  const had = Object.prototype.hasOwnProperty.call(b, "drawLines");
-  const before = b.drawLines;
-  b.drawLines = fn;
-  return () => {
-    if (had) b.drawLines = before;
-    else delete b.drawLines;
-  };
-}
-
-test("the edition's draw is stored on the line, from the last line's pots", opts, async () => {
-  const L = await import("../src/ledger.ts");
-  const B = await import("../src/billing.ts");
-  const tenant = `ld${Date.now()}`;
-  const tails: (Record<string, unknown> | null)[] = [];
-  const restore = fakeDraw(B, async (_t, lines, tail) => {
-    tails.push(tail.pots);
-    let bought = Number((tail.pots as { bought?: number } | null)?.bought ?? 0);
-    for (const e of lines) {
-      bought += e.usd;
-      e.draw = { plan: 0, bought: e.usd < 0 ? -e.usd : 0 };
-      e.pots = { bought };
-    }
-  });
-  try {
-    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 10, key: "ld:1" }));
-    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "run", usd: -3, key: "ld:2" }));
-    assert.deepEqual(tails, [null, { bought: 10 }]);
-    const book = await L.readLedger(tenant);
-    assert.deepEqual(book[1].draw, { plan: 0, bought: 3 });
-    assert.deepEqual(book[1].pots, { bought: 7 });
-  } finally {
-    restore();
-  }
-});
-
-test("a snapshot behind a line imported later is not trusted", opts, async () => {
-  const L = await import("../src/ledger.ts");
-  const D = await import("../src/ledger-db.ts");
-  const B = await import("../src/billing.ts");
-  const tenant = `ls${Date.now()}`;
-  const tails: (Record<string, unknown> | null)[] = [];
-  const restore = fakeDraw(B, async (_t, lines, tail) => {
-    tails.push(tail.pots);
-    for (const e of lines) e.pots = { n: 1 };
-  });
-  try {
-    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:1" }));
-    // The boot backfill inserts an old line as written: it sorts first but
-    // has the higher id, so the snapshot on ls:1 did not include it.
-    assert.ok(await D.appendDb(tenant, { t: new Date(Date.now() - 86_400_000).toISOString(), kind: "topup", usd: 2, key: "ls:old" }, undefined, true));
-    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:2" }));
-    assert.deepEqual(tails, [null, null], "the second write replays");
-    assert.ok(await L.append(tenant, { t: new Date().toISOString(), kind: "topup", usd: 1, key: "ls:3" }));
-    assert.deepEqual(tails[2], { n: 1 }, "then the snapshot is the newest again");
-  } finally {
-    restore();
-  }
 });
 
 test("a refused key refuses the whole set; a single refused line is false", opts, async () => {

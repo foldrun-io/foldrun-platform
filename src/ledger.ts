@@ -15,7 +15,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { databaseEnabled, tx, type Db } from "./db.ts";
-import { appendDb, readLedgerDb, backfillLedger, runChargedDb, lastLineDb, lockLedgerDb } from "./ledger-db.ts";
+import { appendDb, readLedgerDb, backfillLedger, runChargedDb, lockLedgerDb } from "./ledger-db.ts";
 import path from "node:path";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { setAside } from "./records-import.ts";
@@ -66,10 +66,7 @@ export interface LedgerEntry {
      *  the release before, or waived, and its calls are only marked. */
     planMove?: true;
   };
-  /** On a `grant`: how much of it is last cycle's unused credit rolling
-   *  over, rather than the plan's own bundle. Shown apart, because "you
-   *  have 54,000 credits" and "your plan is 29,000 and you carried 25,000"
-   *  are answers to different questions. */
+  /** Legacy grant metadata, retained for statement replay and trial extensions. */
   carriedUsd?: number;
   /** On a `run`: the legs of the charge this account does not pay, and so
    *  the reason a figure is lower than the meter implies. A zero with no
@@ -101,32 +98,9 @@ export interface LedgerEntry {
    *  (or the pod's, or the job's) start snapshot. Absent on lines from
    *  before snapshots, and where none was taken. */
   pricingVersion?: number;
-  /** Which pot a CREDIT line fills (7 Nov 2026, FOL-125): `plan` — a plan's
-   *  monthly grant, which is lost at the end of its cycle (beyond what rolls
-   *  over) and never pays for tokens on foldrun's models — or `bought` —
-   *  money the customer put in (and an operator's credit), which lasts and
-   *  pays for anything. Set on grants, top-ups, positive adjustments and the
-   *  expiry that drains a pot. A debit carries none: what it drew from each
-   *  pot is worked out by replaying the book (credits.ts creditBuckets), so
-   *  two charges that race can never disagree about it — except a debit
-   *  stamped `bought` (15 Nov 2026), which may draw on bought credit only
-   *  (a fee a plan's allowance must not pay); the stamp is the line's own,
-   *  so the replay still cannot disagree. Lines from before the field get
-   *  it from `entryBucket`.
-   *
-   *  `any` (FOL-384, owner 27 Nov 2026: one wallet pays tokens and
-   *  compute): a debit written under that rule, whose every part — tokens
-   *  too — draws the plan pot first, then bought. Stamped on each new
-   *  debit while billing().oneWallet() is on, so a line written before it
-   *  replays by the rule it was charged under and no existing balance
-   *  moves between pots. Readers that know the stamp ship first; the
-   *  operator turns it on after. */
+  /** Spendable credits use bought. Keep plan and any for historical replay. */
   bucket?: LedgerBucket | "any";
-  /** The payer rule the line's work was admitted under (FOL-784): true,
-   *  plan credit paid Claude only for it (billing.plan_claude_only on at
-   *  its admission); false, the older rule. Read once, by stampBucket, so
-   *  work admitted before the switch moved settles under the rule it began
-   *  with; taken off the line there (the bucket carries the decision). */
+  /** Legacy price snapshot marker, omitted when writing a ledger row. */
   claudeOnly?: boolean;
   /** FOL-595: the member who pays for this line — their user id in the
    *  account, never an email. On a run's line, the run's payer; on a
@@ -135,18 +109,9 @@ export interface LedgerEntry {
    *  is nobody's spend such as a top-up, lines from before). Recorded
    *  only: no balance, cap or report reads it yet. */
   payer?: string | null;
-  /** FOL-713 (rollover B): what this line drew from each pot, worked out by
-   *  the billing edition under the account's ledger lock when it was
-   *  written (billing().drawLines). Absent on lines from before, and in an
-   *  edition that keeps no pots. For a usage draw (B3a) also the plan
-   *  period it counts in (`period`, that period's start; the subscription's
-   *  cap reads it), when the work was used (`usedAt`) and its bought part
-   *  per UTC month where it spans more than one (`boughtByMonth`), which
-   *  the wallet's monthly cap reads. The cutover's own line carries the
-   *  bought usage its period counted before it (`capSpentUsd`). */
+  /** Historical allocation retained for statement and balance replay. */
   draw?: { plan: number; bought: number; period?: string; usedAt?: string; boughtByMonth?: Record<string, number>; capSpentUsd?: number };
-  /** The pots after this line: the snapshot the next line is drawn from.
-   *  Opaque here; the billing edition reads and writes it. */
+  /** Historical balance snapshot. New lines do not create one. */
   pots?: Record<string, unknown>;
   /** FOL-713 B3b-3: on a run's final line (`kind: "run"`) of a run settled
    *  step by step, what the whole run was charged: this line plus every
@@ -264,13 +229,7 @@ export function stampBucket<T extends LedgerEntry>(e: T): T {
   if (!e.bucket) {
     const b = entryBucket(e);
     if (b) e.bucket = b;
-    // A debit with no pot of its own is drawn under one wallet (FOL-384),
-    // once the operator has turned it on: the stamp is what tells the
-    // replay this line came after the change.
-    // Compute, tools and storage are top-up credit's alone once plan credit
-    // pays Claude only (billing().boughtOnlyLine): never drawn from a plan pot.
     else if (e.usd < 0 && e.kind !== "expire" && billing().boughtOnlyLine?.(e) === true) e.bucket = "bought";
-    else if (e.usd < 0 && e.kind !== "expire" && billing().oneWallet?.() === true) e.bucket = "any";
   }
   // The rule was the bucket's input only: the line keeps the decision, and
   // the rule is kept off what is written (JSON skips a non-enumerable key;
@@ -468,10 +427,8 @@ export async function appendAll(tenant: string, entries: LedgerEntry[]): Promise
   return (await appendLocked(tenant, () => entries, true)) !== null;
 }
 
-/** What a line is drawn from: the pots after the account's last line, or
- *  null when they must be worked out by replaying the book (`book`). */
+/** Read the book within the same transaction as the new lines. */
 export interface LedgerTail {
-  pots: Record<string, unknown> | null;
   book: () => Promise<LedgerEntry[]>;
   /** The transaction the lines land in, holding the account's ledger lock:
    *  a writer whose own rows must commit with its lines (a plan row's
@@ -481,20 +438,12 @@ export interface LedgerTail {
 }
 
 /**
- * Write lines under the account's ledger lock (FOL-713, rollover B): one
+ * Write lines under the account's ledger lock: one
  * writer at a time per account, across every pod, so a line is always
  * decided from the book exactly as it stands. In one transaction:
  *   1. the lock (`pg_advisory_xact_lock`, released at commit);
- *   2. `build(tail)` returns the lines, from the pots it is handed (a plan's
- *      rollover is worked out from what the pot holds at this moment, and
- *      nothing can land between that read and this write);
- *   3. lines keep the instant their writer gave them (reports file a line
- *      by its day); the order they were decided in is their id, and every
- *      line decided under the pot stores what it drew, so a replay in the
- *      book's (at, id) order gives the same pots;
- *   4. the billing edition works out what each line drew and the pots after
- *      it (billing().drawLines), stored on the line;
- *   5. the lines are inserted. `all`: one refused (its key or run is there)
+ *   2. build the lines under the lock, then stamp their credit buckets;
+ *   3. the lines are inserted. `all`: one refused (its key or run is there)
  *      refuses the set; otherwise each lands on its own (a single line).
  * Returns the lines written, or null when refused. Without a database the
  * same happens in one process under a per-account queue, the file store's
@@ -510,7 +459,7 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
   const prev = fileQueue.get(tenant) ?? Promise.resolve();
   const run = prev.then(async () => {
     const book = readLedgerFile(tenant);
-    const tail: LedgerTail = { pots: null, book: async () => book, on: null };
+    const tail: LedgerTail = { book: async () => book, on: null };
     const built = await build(tail);
     if (!built.length) return [];
     // The file store's once-only for keyed lines (the database's is its
@@ -525,7 +474,6 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
     if (lines.length < built.length && (all || built.length > 1)) return null;
     if (!lines.length) return null;
     for (const e of lines) stampBucket(e);
-    await billing().drawLines?.(tenant, lines, tail);
     appendLedgerFile(tenant, lines);
     return lines;
   });
@@ -539,12 +487,10 @@ const fileQueue = new Map<string, Promise<unknown>>();
  *  AppendRefused. */
 async function lockedOn(t: Db, tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all: boolean): Promise<LedgerEntry[] | null> {
   await lockLedgerDb(tenant, t);
-  const last = await lastLineDb(tenant, t);
-  const tail: LedgerTail = { pots: (last?.pots as Record<string, unknown> | null) ?? null, book: () => readLedgerDb(tenant, t), on: t };
+  const tail: LedgerTail = { book: () => readLedgerDb(tenant, t), on: t };
   const lines = await build(tail);
   if (!lines.length) return [];
   for (const e of lines) stampBucket(e);
-  await billing().drawLines?.(tenant, lines, tail);
   const written: LedgerEntry[] = [];
   for (const e of lines) {
     if (await appendDb(tenant, e, t)) written.push(e);
@@ -858,8 +804,7 @@ export async function recordRunCost(
 ): Promise<LedgerEntry | null> {
   const m = asMeter(meter);
   const pricing = attribution?.pricing ?? null;
-  // The payer rule the run was admitted under (FOL-784, its snapshot): a
-  // plan's cover and the line's pot follow it, not the switch as it is now.
+  // Waivers and pricing use the run snapshot.
   const waive = await billing().waive(tenant, pricing);
   const claudeOnly = billing().claudeOnlyAt?.(pricing);
   const price = billing().price(m, waive, pricing);

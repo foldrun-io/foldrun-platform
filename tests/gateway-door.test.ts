@@ -4115,10 +4115,15 @@ test("FOL-784: a second model of another provider is paid from top-ups once plan
   });
 });
 
-test("D12 (owner, 16 Dec 2026): a Claude second model is a Claude call once plan credit pays Claude only — on the plan's share of the login pool, as the account's own Claude calls; with the switch off, metered on a login, the wallet's in full", async () => {
+test("D12: a Claude second opinion uses a metered login and charges credits even with subscription credit left", async (t) => {
   const { billing } = await import("../src/billing.ts");
-  const b = billing() as unknown as Record<string, unknown>;
-  const saved = { planClaudeOnly: b.planClaudeOnly, has: Object.prototype.hasOwnProperty.call(b, "planClaudeOnly") };
+  t.mock.method(billing(), "enabled", () => true);
+  const { hop_ } = await import("../src/ssrf.ts");
+  const sent: (string | null)[] = [];
+  t.mock.method(hop_, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(new Headers(init.headers).get("authorization"));
+    return Response.json({ type: "message", role: "assistant", model: "claude-x", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, output_tokens: 5 } });
+  });
   const picks: { keyId: string; metered?: boolean }[] = [];
   const records: { extra?: boolean }[] = [];
   door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
@@ -4135,58 +4140,60 @@ test("D12 (owner, 16 Dec 2026): a Claude second model is a Claude call once plan
       return { windows: [] };
     },
   }));
+  const prev = process.env.FOLDRUN_MODEL_SUPPLY;
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
   try {
-    await withDoor({ noKey: true }, {}, async ({ up }) => {
-      // An OpenAI step's second opinion from Claude (the review or debate tool).
-      const ask = () => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "openai", { model: "anthropic/claude-x", maxTokens: 256, system: "s", prompt: "p" });
-      for (const on of [true, false]) {
-        b.planClaudeOnly = () => on;
-        picks.length = 0;
-        records.length = 0;
-        up.seen.length = 0;
-        const r = await ask();
-        // What the fake upstream answers is not the point here: where the call went and who it was told to.
-        assert.notEqual("error" in r ? r.error : null, "model_not_allowed", JSON.stringify(r));
-        assert.equal(up.seen.length, 1);
-        assert.equal(up.seen[0].headers.authorization, "Bearer sk-ant-oat01-pool-a", "on a login of the pool either way");
-        assert.deepEqual(picks, [{ keyId: "runs:acme", metered: !on }], on ? "the plan's share, as any Claude call" : "the wallet pays it in full, as before");
-        for (let i = 0; i < 20 && !records.length; i++) await new Promise((ok) => setTimeout(ok, 10));
-        assert.deepEqual(records, [{ extra: !on }], on ? "told to the pool as the plan's" : "told to the pool as paid");
-        usage.resetModelUsageForTests();
-      }
-      // The plan's share refusing before anything is sent: said as unsent, so the caller frees what it held (Codex).
-      b.planClaudeOnly = () => true;
-      door.setGatewayLoginPoolForTests(() => ({
-        async pick() {
-          return { refuse: { status: 503, message: "no share is set for this plan", code: "plan_share_unset" } };
-        },
-        async record() {},
-        async shareOf() {
-          return { windows: [] };
-        },
-      }));
-      up.seen.length = 0;
-      assert.deepEqual(await ask(), { error: "unavailable" }, "not maybeCharged");
-      assert.equal(up.seen.length, 0);
-      door.setGatewayLoginPoolForTests(() => ({
-        async pick(who, _model, _now, metered) {
-          picks.push({ keyId: who.keyId, metered });
-          return { login: "a", token: "sk-ant-oat01-pool-a" };
-        },
-        async record() {},
-        async shareOf() {
-          return { windows: [] };
-        },
-      }));
-      // Another provider's second model is never on a login: the switch does not move it (FOL-784's test covers who pays it).
-      b.planClaudeOnly = () => true;
-      picks.length = 0;
-      await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
-      assert.deepEqual(picks, [], "not the pool");
+    gw.setGatewayDepsForTests({
+      price: () => PRICE, key: () => null, host: () => "api.example.com", balance: async () => 10,
+      entitlement: async () => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2100-01-01T00:00:00Z", renews: true }),
+      toppedUp: async () => 10, walletOnlyRoom: async () => null,
+      planCover: async () => assert.fail("a second opinion must never use the plan"),
     });
+    // An OpenAI step's second opinion from Claude (the review or debate tool).
+    const ask = () => door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "openai", { model: "anthropic/claude-x", maxTokens: 256, system: "s", prompt: "p" });
+    const r = await ask();
+    assert.ok("result" in r, JSON.stringify(r));
+    assert.deepEqual(sent, ["Bearer sk-ant-oat01-pool-a"]);
+    assert.deepEqual(picks, [{ keyId: "runs:acme", metered: true }]);
+    for (let i = 0; i < 20 && !records.length; i++) await new Promise((ok) => setTimeout(ok, 10));
+    assert.deepEqual(records, [{ extra: true }]);
+    const rows = await usage.callsOfRun("acme", "r1");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].payerReason, gw.WALLET_TOPUP_REASON);
+    assert.ok(!rows[0].covered);
+    // A pool refusal before dispatch releases the caller's hold.
+    door.setGatewayLoginPoolForTests(() => ({
+      async pick() {
+        return { refuse: { status: 503, message: "no login available", supply: true } };
+      },
+      async record() {},
+      async shareOf() {
+        return { windows: [] };
+      },
+    }));
+    sent.length = 0;
+    assert.deepEqual(await ask(), { error: "unavailable" }, "not maybeCharged");
+    assert.equal(sent.length, 0);
+    door.setGatewayLoginPoolForTests(() => ({
+      async pick(who, _model, _now, metered) {
+        picks.push({ keyId: who.keyId, metered });
+        return { login: "a", token: "sk-ant-oat01-pool-a" };
+      },
+      async record() {},
+      async shareOf() {
+        return { windows: [] };
+      },
+    }));
+    // A second model from another provider never uses this pool.
+    picks.length = 0;
+    await door.callSecondModel({ req: {} as http.IncomingMessage, who: { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, customer: null, isGone: () => false }, { tenant: "acme", kind: "run", runId: "r1", step: 2 }, "anthropic", { model: "deepseek/deepseek-v4", maxTokens: 256, system: "s", prompt: "p" });
+    assert.deepEqual(picks, [], "not the pool");
   } finally {
-    if (saved.has) b.planClaudeOnly = saved.planClaudeOnly;
-    else delete b.planClaudeOnly;
+    if (prev === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = prev;
+    gw.setGatewayDepsForTests(null);
     door.setGatewayLoginPoolForTests(null);
     door.setGatewayLoginAllowedForTests(null);
     door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);

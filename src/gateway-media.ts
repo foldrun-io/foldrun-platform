@@ -46,8 +46,7 @@ type Extract = (tenant: string, bytes: Buffer, opts: { name: string; signal?: Ab
 /** media: text (FOL-268) reads a call's attached images and PDFs before the model is asked. Charged at the extract
  *  tool's prices, from the same console settings (pricing.tool_extract_page / _scanned_page / _media_minute; D13,
  *  owner 16 Dec 2026; it was free until then): held at the file's bound, settled at what was read, a failure and a
- *  block read before (the account's cache) free. Paid as the key's other tools are (its tool payer): with
- *  billing.plan_claude_only on, from top-ups, as every platform tool. A price not set is extract's rule too: not for
+ *  block read before (the account's cache) free. Paid from credits, like other tools. A missing price means not for
  *  sale, so such a block is not read and goes as it was — never read free. Free only where nothing is billed. */
 const MEDIA_TEXT_UNBILLED = { free: "media: text where extraction is not billed (no billing, or every unit priced 0)" } as const;
 

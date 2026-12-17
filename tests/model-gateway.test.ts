@@ -922,7 +922,7 @@ for (const [name, { provider, attempts }] of Object.entries(providerSide)) {
 // allowance; nothing else does. These call admitCall directly, so the rule
 // is read without a proxy in the way.
 
-async function atBalance<T>(opts: { balance: number | null; toppedUp?: () => Promise<number | null>; walletOnlyRoom?: import("../src/model-gateway.ts").GatewayDeps["walletOnlyRoom"]; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[]; planRoom?: number | null }, body: () => Promise<T>): Promise<T> {
+async function atBalance<T>(opts: { balance: number | null; toppedUp?: () => Promise<number | null>; walletOnlyRoom?: import("../src/model-gateway.ts").GatewayDeps["walletOnlyRoom"]; price?: (provider: string, model: string) => ModelPrice | null; spent?: number; grace?: number; cover?: import("../src/billing.ts").PlanCover | null; covers?: (import("../src/billing.ts").PlanCover | null)[]; locks?: string[] }, body: () => Promise<T>): Promise<T> {
   const prev = process.env.FOLDRUN_MODEL_SUPPLY;
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   usage.resetModelUsageForTests();
@@ -941,7 +941,11 @@ async function atBalance<T>(opts: { balance: number | null; toppedUp?: () => Pro
       opts.locks?.push(tenant);
       return fn();
     },
-    planRoom: async () => opts.planRoom ?? null,
+    ...(opts.cover || opts.covers ? {
+      entitlement: async () => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2100-01-01T00:00:00Z", renews: true } as const),
+      extraUsage: async () => null,
+      extraUsageRoom: async () => null,
+    } : {}),
   });
   try {
     return await body();
@@ -991,36 +995,15 @@ test("a run already using the platform's keys finishes past zero, inside its all
   });
 });
 
-test("a plan's allowance stands behind a run's calls in place of bought credit; past it new work waits, a run in flight finishes", async () => {
+test("a subscription never covers runs, drafts or the dashboard assistant", async () => {
   const run = { tenant: "acme", kind: "run" as const, runId: "r1" };
   const rowOf = async () => (await usage.callsOfRun("acme", "r1")).at(-1);
-  // Room in the plan: admitted on an empty wallet, and the row says so.
-  await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" } }, async () => {
-    assert.ok("metered" in (await call(run)));
-    assert.equal((await rowOf())?.covered, true);
-    // An automation's host job (judge, grade, draft) is under the plan too,
-    // and so is the dashboard's assistant (owner LOCK 2 Dec 2026, "one
-    // billing system": the plan's credit first, then the wallet, for the
-    // agents inside the platform too; FOL-752 — it was the wallet's).
-    assert.ok("metered" in (await call({ tenant: "acme", kind: "draft", job: "x" })));
-    assert.ok("metered" in (await call({ tenant: "acme", kind: "assistant", job: "ask-1" })), "the assistant on an empty wallet: the plan pays");
-    const ask = (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((x) => x.job === "ask-1").at(-1);
-    assert.equal(ask?.covered, true, "the assistant's call is the plan's");
-    assert.equal(gw.isPlanKind("assistant"), true);
-    assert.equal(gw.isPlanKind("coding"), true);
-  });
-  // An explicit plan refusal stops a new run with the plan's own words...
-  await atBalance({ balance: 5, spent: 0, cover: { kind: "refused", message: "this plan's usage is at its limit" } }, async () => {
-    const out = await call(run);
-    assert.ok("refuse" in out && out.refuse.status === 402);
-    assert.match((out as { refuse: { message: string } }).refuse.message, /plan's usage is at its limit/);
-    // What costs nothing still passes: a model list, a token count.
-    assert.ok("free" in (await gw.admitCall(run, "anthropic", "GET", "/v1/models", null)));
-  });
-  // ...and one already going finishes on the plan, however much it has used.
-  await atBalance({ balance: 0, spent: 7, grace: 1, cover: { kind: "refused", message: "x" } }, async () => {
-    assert.ok("metered" in (await call(run)));
-    assert.equal((await rowOf())?.covered, true);
+  await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
+    for (const kind of ["run", "assistant", "draft", "judge", "grade"] as const) {
+      const out = await call({ tenant: "acme", kind, job: "x" });
+      assert.ok("refuse" in out && out.refuse.status === 402, kind);
+    }
+    assert.equal(await rowOf(), undefined);
   });
   // Past the allowance: the wallet, by the wallet's own rules, and not marked.
   await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
@@ -1058,7 +1041,7 @@ test("a plan's call for a model the price list does not name says model_unavaila
   // Amir's Pro key, 29-30 Nov: Claude Code's claude-sonnet-5 calls were
   // refused 402 "check your plan and wallet" while the plan had room.
   await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" }, price: (_p, m) => (m === "claude-x" ? PRICE : null) }, async () => {
-    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1", credentialSource: "login-pool" as const };
     const body = Buffer.from(JSON.stringify({ model: "claude-sonnet-5", max_tokens: 100, messages: [{ role: "user", content: "hi" }] }));
     const out = await gw.admitCall(coding, "anthropic", "POST", "/v1/messages", body);
     assert.ok("refuse" in out, "refused: no price, nothing sold");
@@ -1078,7 +1061,7 @@ test("a call the plan stands behind is held at the price list, margin 1; one the
   process.env.FOLDRUN_MARGIN = "1.2";
   try {
     if (gw.chargeMargin() !== 1.2) return t.skip("the margin is not read from FOLDRUN_MARGIN here");
-    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+    const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1", credentialSource: "login-pool" as const };
     const rows = async () => (await usage.callsInDays("acme", "2000-01-01", "2999-12-31")).filter((r) => r.job === "gateway:k1");
     // Covered (Amir's Pro key, 29 Nov): the row said margin 1.2, so the
     // status line showed list x 1.2 while the plan weighed list.
@@ -1092,12 +1075,12 @@ test("a call the plan stands behind is held at the price list, margin 1; one the
       await usage.closeCall(r.id, { tokens: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.004 });
       assert.equal(await usage.spentByJob("acme", "gateway:k1", undefined, gw.chargeMargin(), { finished: true }), 0.004, "the key's usage reads list price");
     });
-    // A run finishing on the plan past its allowance is the plan's too.
-    await atBalance({ balance: 0, spent: 7, grace: 1, cover: { kind: "refused", message: "x" } }, async () => {
+    // A run uses the wallet even with unused subscription credit.
+    await atBalance({ balance: 5, cover: { kind: "covered" } }, async () => {
       assert.ok("metered" in (await call({ tenant: "acme", kind: "run", runId: "r9" })));
       const r = (await usage.callsOfRun("acme", "r9")).at(-1)!;
-      assert.equal(r.covered, true);
-      assert.equal(r.margin, 1);
+      assert.notEqual(r.covered, true);
+      assert.equal(r.margin, 1.2);
     });
     // Wallet-paid: the console's margin, as before.
     await atBalance({ balance: 5, cover: { kind: "wallet" } }, async () => {
@@ -1118,8 +1101,8 @@ test("a call the plan stands behind is held at the price list, margin 1; one the
   }
 });
 
-test("a coding agent's calls through a gateway key stand on the plan like a run's; a plan that cannot be read is a 503, never the wallet", async () => {
-  const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
+test("direct Claude messages can use subscription credit; a plan that cannot be read is a 503, never the wallet", async () => {
+  const coding = { tenant: "acme", kind: "coding" as const, job: "gateway:k1", credentialSource: "login-pool" as const };
   await atBalance({ balance: 0, spent: 0, cover: { kind: "covered" } }, async () => {
     assert.ok("metered" in (await call(coding)), "admitted on an empty wallet: the plan stands behind it");
   });
@@ -1137,7 +1120,8 @@ test("a coding agent's calls through a gateway key stand on the plan like a run'
   });
   // The estimate a client asks for first stands on the same plan.
   await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
-    assert.equal(await gw.accountStands("acme", "deepseek", coding), null);
+    assert.equal(await gw.accountStands("acme", "anthropic", coding), null);
+    assert.equal((await gw.accountStands("acme", "deepseek", coding))?.status, 402);
     assert.equal((await gw.accountStands("acme", "deepseek"))?.status, 402, "no caller named: the wallet's rule");
     assert.equal((await gw.accountStands("acme", "deepseek", { ...coding, planCover: false }))?.status, 402);
   });
@@ -1149,26 +1133,21 @@ test("a coding agent's calls through a gateway key stand on the plan like a run'
     assert.ok("refuse" in out && out.refuse.status === 402, "the second read, under the lock, decides");
     assert.deepEqual(locks, ["acme"]);
   });
-  await atBalance({ balance: 0, spent: 3, covers: [{ kind: "covered" }, { kind: "refused", message: "x" }], locks }, async () => {
-    assert.ok("metered" in (await call({ tenant: "acme", kind: "run", runId: "r1" })), "a run already going still finishes on the plan");
-  });
-  locks.length = 1;
   await atBalance({ balance: 0, covers: [{ kind: "covered" }, { kind: "covered" }], locks }, async () => {
     assert.ok("metered" in (await call(coding)));
     assert.equal(locks.length, 2);
   });
   await atBalance({ balance: 5, cover: { kind: "unreadable" } }, async () => {
-    for (const who of [coding, { tenant: "acme", kind: "run" as const, runId: "r1" }]) {
-      const out = await call(who);
-      assert.ok("refuse" in out && out.refuse.status === 503, "not the wallet, not free: try again");
-    }
+    const out = await call(coding);
+    assert.ok("refuse" in out && out.refuse.status === 503);
+    assert.ok("metered" in await call({ tenant: "acme", kind: "run", runId: "r1" }));
   });
 });
 
 test("a login's extra usage on a run is the wallet's alone: no finish grace below zero", async () => {
   await atBalance({ balance: 0, spent: 0.2, grace: 1, cover: { kind: "covered" } }, async () => {
     const run = { tenant: "acme", kind: "run" as const, runId: "r1" };
-    assert.ok("metered" in (await call(run)), "a run on the plan finishes as before");
+    assert.ok("metered" in (await call(run)), "a wallet-funded run can finish within its grace");
     const out = await call({ ...run, planCover: false });
     assert.ok("refuse" in out && out.refuse.status === 402);
   });
@@ -1810,7 +1789,7 @@ test("a fast call checks wallet room at the rounded billing charge and keeps its
 test("direct admission preserves standard bytes and requires bought credit for fast speed", async (t) => {
   await useModelCharge(t);
   await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
-    const run = { tenant: "acme", kind: "run" as const, runId: "r-fast" };
+    const run = { tenant: "acme", kind: "coding" as const, job: "gateway:k1", credentialSource: "login-pool" as const };
     const body = (speed: string) => Buffer.from(`{ "model": "claude-opus-5", "service_tier": "standard_only", "speed": "${speed}", "max_tokens": 100 }`);
     const standard = body("standard");
     const admitted = await gw.admitCall(run, "anthropic", "POST", "/v1/messages", standard);
@@ -1914,73 +1893,26 @@ test("extract's hold (FOL-569): the bound held as one tool:extract row, settled 
   usage.resetModelUsageForTests();
 });
 
-test("extract's hold splits at the end of the plan's credit (Codex review): the plan's part settled first, so a read the plan can pay never lands on the wallet", async () => {
-  const day = new Date().toISOString().slice(0, 10);
-  const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:extract");
+test("extract and code_run each hold only credits, even with subscription credit left", async () => {
   const who = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
-  await atBalance({ balance: 10, planRoom: 0.015, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
-    const h = await gw.holdExtractCall(who, "anthropic", 0.03);
-    assert.ok(h.ok && h.holdId);
-    const held = await rows();
-    assert.equal(held.length, 2, "two holds: the plan's room and the rest");
-    await h.touch();
-    await h.settle(0.01);
-    const after = await rows();
-    const plan = after.find((r) => r.id === h.holdId)!;
-    const wallet = after.find((r) => r.id !== h.holdId)!;
-    assert.equal(plan.costUsd, 0.01, "all of it on the plan");
-    assert.equal(wallet.costUsd, 0, "nothing on the wallet");
+  await atBalance({ balance: 0, cover: { kind: "covered" } }, async () => {
+    assert.equal((await gw.holdExtractCall(who, "anthropic", 0.03)).ok, false);
+    assert.equal((await gw.holdCodeCall(who, "anthropic", 0.10)).ok, false);
   });
-  usage.resetModelUsageForTests();
-  await atBalance({ balance: 10, planRoom: 0.015, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
-    const h = await gw.holdExtractCall(who, "anthropic", 0.03);
-    assert.ok(h.ok);
-    await h.settle(0.025);
-    const after = await rows();
-    assert.deepEqual(after.map((r) => r.costUsd).sort(), [0.01, 0.015], "the plan's room first, the rest on the wallet");
+  await atBalance({ balance: 10, cover: { kind: "covered" } }, async () => {
+    const read = await gw.holdExtractCall(who, "anthropic", 0.03);
+    const code = await gw.holdCodeCall(who, "anthropic", 0.10, 3);
+    assert.ok(read.ok && read.holdId && !read.splitHoldId);
+    assert.ok(code.ok && code.holdId && !code.split);
+    await read.touch();
+    await read.settle(0.025);
+    await code.release();
+    const rows = await usage.callsInDays("acme", "2000-01-01", "2999-12-31");
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every(r => !r.covered));
+    assert.equal(rows.find(r => r.id === read.holdId)?.costUsd, 0.025);
+    assert.equal(rows.find(r => r.id === code.holdId)?.costUsd, 0);
   });
-  usage.resetModelUsageForTests();
-});
-
-test("code_run's hold splits at the end of the plan's credit (D10): what the plan has left on the plan, the rest on the wallet, each its own row; refused on the wallet, the plan's part is released", async () => {
-  const day = new Date().toISOString().slice(0, 10);
-  const rows = async () => (await usage.callsInDays("acme", day, day)).filter((r) => r.model === "tool:code_run");
-  const who = { tenant: "acme", kind: "coding" as const, job: "gateway:k1" };
-  // The plan has 4¢ left; the hold is 10¢: the plan covers the first part, the wallet (it stands) the rest.
-  await atBalance({ balance: 10, planRoom: 0.04, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "wallet" }, { kind: "wallet" }] }, async () => {
-    const h = await gw.holdCodeCall(who, "anthropic", 0.1, 3);
-    assert.ok(h.ok && h.split, JSON.stringify(h));
-    assert.equal(h.split.holdUsd, 0.04);
-    const got = await rows();
-    const plan = got.find((r) => r.id === h.holdId)!;
-    const wallet = got.find((r) => r.id === h.split!.hold2Id)!;
-    assert.equal(plan.costUsd, 0.04, "an open row holds its estimate");
-    assert.equal(plan.covered, true);
-    assert.equal(wallet.costUsd, 0.06);
-    assert.notEqual(wallet.covered, true);
-    assert.equal(plan.priceVersion, 3, "the price snapshot's version is on the row");
-    await h.release();
-  });
-  usage.resetModelUsageForTests();
-  // The plan's part held, the wallet's refused: the call is refused and the plan's part released.
-  await atBalance({ balance: 10, planRoom: 0.04, covers: [{ kind: "covered" }, { kind: "covered" }, { kind: "refused", message: "used" }, { kind: "refused", message: "used" }] }, async () => {
-    const h = await gw.holdCodeCall(who, "anthropic", 0.1);
-    assert.equal(h.ok, false);
-    const got = await rows();
-    assert.equal(got.length, 1);
-    assert.equal(got[0]!.status, "closed");
-    assert.equal(got[0]!.costUsd, 0, "released at nothing");
-  });
-  usage.resetModelUsageForTests();
-  // Room for all of it, or none: one hold, as before.
-  for (const planRoom of [0.5, 0, null]) {
-    await atBalance({ balance: 10, planRoom, cover: planRoom ? { kind: "covered" } : null }, async () => {
-      const h = await gw.holdCodeCall(who, "anthropic", 0.1);
-      assert.ok(h.ok && !h.split, `room ${planRoom}`);
-      await h.release();
-    });
-    usage.resetModelUsageForTests();
-  }
 });
 
 test("wallet-only calls ignore a legacy off value on both brands (owner, 16 Dec 2026)", async () => {
