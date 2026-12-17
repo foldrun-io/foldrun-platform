@@ -737,7 +737,7 @@ export const apiKeys = pgTable(
      *  typed; this cannot, so it is what a self-rotation is allowed on. */
     origin: text("origin"),
     /** What the key is for, when not the API: "a2a" — an outside agent's
-     *  key (1 Nov 2026). It opens /a2a/<account>/<workspace>/… only, for
+     *  key (1 Nov 2026). It opens the card and inbound RPC endpoint for
      *  the flows `a2a` names; every /v1 platform route refuses it. Null: an API key. */
     purpose: text("purpose"),
     /** An A2A key's grant: { workspace, flows, principal, maxTasks } —
