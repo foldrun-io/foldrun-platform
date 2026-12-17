@@ -40,7 +40,6 @@ import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { resolveAgentPath } from "../../foldrun-core/src/confine.ts";
 import { compactionNow, conversationSummariesSupported, type RunContext, type RunInput, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 import { holdRunInputs, sweepHeldInputs, MissingInput, type RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { admitCustomerStart, withinOpenRuns } from "./customers.ts";
@@ -68,7 +67,9 @@ import {
   whenRowsPath,
 } from "../../foldrun-core/src/store.ts";
 import {
-  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers } from "../../foldrun-core/src/runner.ts";
+  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers,
+  saysUntilMarker,
+} from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
 import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
 import { redriveUnsettled, settleRun } from "./settle.ts";
@@ -1534,7 +1535,7 @@ export async function rerunFrom(
   // that could run between their groups.
   const sourceWriter = source.steps[idx];
   const notes = sourceWriter.loopNotes;
-  if (notes?.criticGroup !== undefined && currentFlow) {
+  if (notes?.criticGroup !== undefined && (!notes.sourceRun || notes.sourceRun === source.id) && currentFlow) {
     const sourceCritics = templates.filter((s) =>
       s.group === notes.criticGroup && s.agent === notes.from && s.loop && s.until);
     const sourceCritic = sourceCritics[0];
@@ -1543,34 +1544,21 @@ export async function rerunFrom(
     const critic = criticIndex > idx ? rebuilt.get(sourceCritic) : undefined;
     const currentWriter = freshStep(idx);
     const currentCritic = critic ? freshStep(criticIndex) : null;
-    const origin = sourceCritic?.each && notes.sourceRun && notes.sourceRun !== source.id
-      ? readRun(tenant, workspace, notes.sourceRun) : source;
-    const root = workspaceDir(tenant, workspace);
-    const conditionCovers = (step: FlowStep, reviewer: FlowStep) => {
-      if (!step.when) return true;
-      if (!reviewer.when) return false;
-      const stepCsv = whenRowsPath(step.when);
-      const reviewerCsv = whenRowsPath(reviewer.when);
-      if (stepCsv === null || reviewerCsv === null) return step.when === reviewer.when;
-      return resolveAgentPath(root, path.join(root, "agents", step.agent), stepCsv)
-        === resolveAgentPath(root, path.join(root, "agents", reviewer.agent), reviewerCsv);
-    };
-    const sameFanOut = (reviewer: FlowStep) => {
-      if (!sourceCritic.each) return !reviewer.each;
-      const sameOptions = (s: FlowStep) => s.each === sourceCritic.each
-        && s.eachPath === sourceCritic.eachPath && s.max === sourceCritic.max;
-      if (!sameOptions(reviewer) || !origin || origin.flow !== source.flow) return false;
-      // Instances are recorded by group and agent. A single template and
-      // instance in the issuing run identify the reviewer across retries.
-      const matches = (s: Step) => s.agent === sourceCritic.agent && s.group === sourceCritic.group
-        && !isSplicedRecord(s) && !s.pickOf;
-      if (templates.filter(matches).length !== 1) return false;
-      const reviewers = origin.steps.filter(matches);
-      const originTemplates = reviewers.filter((s) => !s.item);
-      if (originTemplates.length !== 1 || !sameOptions(originTemplates[0])) return false;
-      const instances = reviewers.filter((s) => s.item);
-      return instances.length === 1 && !!instances[0].loop && !!instances[0].until;
-    };
+    const matchingSteps = sourceCritic?.each ? source.steps.filter((s) =>
+      s.agent === sourceCritic.agent && s.group === sourceCritic.group && !isSplicedRecord(s) && !s.pickOf) : [];
+    const instances = matchingSteps.filter((s) => s.item);
+    const issuer = !sourceCritic?.each ? sourceCritic
+      : matchingSteps.length === 2 && instances.length === 1 ? instances[0] : undefined;
+    const sameFanOut = (reviewer: FlowStep) => reviewer.each === sourceCritic.each
+      && (!reviewer.each || (reviewer.eachPath === sourceCritic.eachPath && reviewer.max === sourceCritic.max));
+    // The rewind clears the reviewer's output. The trace records the actual
+    // decision and the receiving writer, even if the run ends before another pass.
+    const sentBack = issuer?.loop && issuer.until && issuer.status === "skipped"
+      && !saysUntilMarker(issuer.result ?? null, issuer.until)
+      && issuer.events.slice(issuer.tryEventsFrom ?? 0).some((e) =>
+        e.text?.startsWith(`loop: result does not say "${issuer.until}" on a line of its own — winding back one group`))
+      && sourceWriter.events.findLast((e) => e.text?.startsWith("loop: sent back"))
+        ?.text === `loop: sent back with [[${notes.from}]]'s notes (round ${notes.round} of ${notes.of})`;
     const reviewFollows = <T extends FlowStep>(
       layout: T[], worker: T, reviewer: T, original: (step: T, index: number) => Step | undefined,
     ) => {
@@ -1586,10 +1574,12 @@ export async function rerunFrom(
         if (s.group !== reviewer.group) return false;
         // Earlier matching cases win over a case reviewer. A matching case
         // anywhere in the group suppresses a fallback reviewer.
-        // A lines fan-out can instantiate from the result that supplies the
-        // route marker. Other fan-outs need JSON items or a separate CSV.
-        if (route && (!reviewer.case || i < reviewerIndex) && s.case && markerPresent(route, s.case)
-          && (!s.each || s.each === "lines") && conditionCovers(s, reviewer)) return true;
+        if (route && (!reviewer.case || i < reviewerIndex) && s.case && markerPresent(route, s.case)) {
+          // The rerun writer can populate a CSV before the group expands or checks its conditions.
+          if (s.each === "rows" && s.eachPath) return true;
+          if ((!s.each || s.each === "lines")
+            && (!s.when || s.when === reviewer.when || whenRowsPath(s.when) !== null)) return true;
+        }
         if (i >= reviewerIndex || !s.loop || !s.until) return false;
         // The recorded critic was first to complete on that pass. An earlier
         // conditional reviewer may have run on a later pass of the same loop.
@@ -1601,7 +1591,7 @@ export async function rerunFrom(
       });
     };
     const originals = new Map([...rebuilt].map(([before, after]) => [after, before]));
-    if (writer && critic && currentWriter && currentCritic
+    if (sentBack && writer && critic && currentWriter && currentCritic
       && !steps.some((s) => s.pickOf && s.group === writer.group)
       && reviewFollows(currentFlow.steps, currentWriter, currentCritic, (_, i) => templates[i])
       && reviewFollows(steps, writer, critic, (s) => originals.get(s))) {
