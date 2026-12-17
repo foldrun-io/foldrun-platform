@@ -14,6 +14,7 @@ import { maybeRunJanitor, warmWorkspace } from "./runtime-warm.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { normalizeZone } from "../../foldrun-core/src/clock.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
 import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
 import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
@@ -345,7 +346,7 @@ export function resetCatalogue(): void {
 
 export { cronCanFire, parseCron, type Cron };
 
-// Wall-clock fields for a date in an IANA timezone.
+// Wall-clock fields for a date in a flow's timezone.
 // One formatter per zone, kept.
 //
 // Constructing an Intl.DateTimeFormat is expensive — far more so than using
@@ -358,10 +359,13 @@ export { cronCanFire, parseCron, type Cron };
 const FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
 function formatterFor(timeZone: string): Intl.DateTimeFormat {
-  let fmt = FORMATTERS.get(timeZone);
+  const cached = FORMATTERS.get(timeZone);
+  if (cached) return cached;
+  const name = normalizeZone(timeZone)?.name ?? "UTC";
+  let fmt = FORMATTERS.get(name);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat("en-US", {
-      timeZone,
+      timeZone: name,
       year: "numeric",
       month: "numeric",
       day: "numeric",
@@ -370,12 +374,12 @@ function formatterFor(timeZone: string): Intl.DateTimeFormat {
       weekday: "short",
       hour12: false,
     });
-    FORMATTERS.set(timeZone, fmt);
+    FORMATTERS.set(name, fmt);
   }
   return fmt;
 }
 
-function zoned(date: Date, timeZone: string) {
+function wall(date: Date, timeZone: string) {
   const fmt = formatterFor(timeZone);
   const parts: Record<string, string> = {};
   for (const p of fmt.formatToParts(date)) parts[p.type] = p.value;
@@ -407,18 +411,14 @@ export function nextFire(cron: Cron, from: Date, timeZone = "UTC", maxDays = 60)
   while (hourStart.getTime() < end) {
     const hourEnd = new Date(hourStart);
     hourEnd.setUTCMinutes(60, 0, 0);
-    // A zone's offset is a multiple of fifteen minutes, so inside one UTC
-    // hour the local hour can change at :15, :30 or :45 — probe each.
+    // A fixed offset can put the local hour boundary at any UTC minute.
+    // Probe both ends so even a one-minute slice of a matching hour is seen.
     let hourOk = false;
-    for (const offset of [0, 15, 30, 45]) {
+    const lastMinute = (hourEnd.getTime() - hourStart.getTime()) / 60_000 - 1;
+    for (const offset of [0, 15, 30, 45, lastMinute]) {
+      if (offset > lastMinute) continue;
       const at = new Date(hourStart.getTime() + offset * 60_000);
-      if (at.getTime() >= hourEnd.getTime()) break;
-      let probe;
-      try {
-        probe = zoned(at, timeZone);
-      } catch {
-        probe = zoned(at, "UTC");
-      }
+      const probe = wall(at, timeZone);
       if (cron.hour.has(probe.hour) && cron.month.has(probe.month) && domDowMatch(cron, probe.dom, probe.dow)) {
         hourOk = true;
         break;
@@ -465,15 +465,7 @@ export function cronMatches(cron: Cron, date: Date, timeZone = "UTC"): boolean {
   return cron.fixedTime && skippedFire(cron, date, t, timeZone);
 }
 
-type Wall = ReturnType<typeof zoned>;
-
-function wall(date: Date, timeZone: string): Wall {
-  try {
-    return zoned(date, timeZone);
-  } catch {
-    return zoned(date, "UTC"); // unknown timezone → UTC rather than never firing
-  }
-}
+type Wall = ReturnType<typeof wall>;
 
 /** This wall-clock minute already happened earlier today: the clocks went
  *  back over it. Zones step by thirty minutes, an hour, or (rarely) two. */
