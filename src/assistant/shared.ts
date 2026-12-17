@@ -5,9 +5,8 @@
 
 import path from "node:path";
 import { workspaceDir, parseFlow } from "../../../foldrun-core/src/store.ts";
-import { deployIssues } from "../../../foldrun-core/src/deploy.ts";
+import { deployIssues, isSourcePath } from "../../../foldrun-core/src/deploy.ts";
 import { checkTree } from "../../../foldrun-core/src/workspace-check.ts";
-import { TreeTooLarge } from "../../../foldrun-core/src/deploy.ts";
 import { lintFlow } from "../../../foldrun-core/src/flow-lint.ts";
 import { platformModelEnv } from "../../../foldrun-core/src/runner.ts";
 import { accountModelEnv, ModelKeyError } from "../../../foldrun-core/src/model-env.ts";
@@ -41,14 +40,8 @@ export function refuse(message: string, status: number): Error {
  * it, narrowed to those files, and the flow lint `foldrun check` runs on any
  * flow among them. What the flow draft and the assistant both answer with.
  */
-export function mergedIssues(tenant: string, workspace: string, files: { path: string; content: string }[]): DraftIssue[] {
-  let tree;
-  try {
-    tree = checkTree(workspaceDir(tenant, workspace));
-  } catch (err) {
-    if (err instanceof TreeTooLarge) return [{ where: "workspace", message: `${err.message}, so these files were not checked`, level: "warn" }];
-    throw err;
-  }
+export function mergedIssues(tenant: string, workspace: string, files: { path: string; content: string }[], checked = checkTree(workspaceDir(tenant, workspace))): DraftIssue[] {
+  const { files: tree, coverage } = checked;
   const proposed = new Map(files.map((f) => [f.path, f.content]));
   const merged = [...tree.filter((f) => !proposed.has(f.path)), ...files.map((f) => ({ path: f.path, content: f.content }))];
   const issues: DraftIssue[] = [];
@@ -56,12 +49,13 @@ export function mergedIssues(tenant: string, workspace: string, files: { path: s
     if (!issues.some((i) => i.where === where && i.message === message)) issues.push({ where, message, level });
   };
 
-  for (const i of deployIssues(merged)) {
+  if (coverage.read < coverage.total) add("workspace", `Checked ${coverage.read} of ${coverage.total} files`, "warn");
+  for (const i of deployIssues(merged.filter(f => isSourcePath(f.path)), { inventory: checked.paths })) {
     const at = i.where.split(":")[0];
     if (proposed.has(at)) add(i.where, i.message);
   }
 
-  const agentNames = merged.map((f) => AGENT_PATH.exec(f.path)?.[1]).filter((n): n is string => !!n);
+  const agentNames = [...checked.paths, ...proposed.keys()].map(p => AGENT_PATH.exec(p)?.[1]).filter((n): n is string => !!n);
   for (const f of files) {
     if (!FLOW_PATH.test(f.path)) continue;
     try {

@@ -1960,7 +1960,7 @@ async function runStepInK8sOnce(
       // (FOL-96). Without it every file reads as changed: correct for data,
       // just noisier; configuration is refused either way.
       baseline = args.runId ? await readHandedIn(args.workspaceRoot, args.runId, name, args.tenant) : undefined;
-      if (!baseline) args.emit("info", "re-attached without a record of what the sandbox was handed — every changed file is compared with the workspace as it is now");
+      if (!baseline) args.emit("info", "re-attached without a record of the original files — keeping data and approved authored files only");
       // And which revisions it started from, so this driver publishes the
       // copy-back against the same base (FOL-126 fixes).
       const recorded = args.runId && args.tenant ? await readBaseRevision(args.workspaceRoot, args.runId, name, args.tenant) : undefined;
@@ -2966,6 +2966,7 @@ async function runStepInK8sOnce(
       // whole (not only the patch, as for a pod it knows nothing about).
     } else if (back.status === 0) {
       applied = applyContainerChanges(args.workspaceRoot, wsOut, baseline, (m) => args.emit("error", m), args.divert, {
+        onScratch: (m) => args.emit("info", m),
         handedBack: args.handedBack?.(),
         onRefused: (r) => refused.push(r),
         // A person approved the step before it ran (FOL-96): its config and
