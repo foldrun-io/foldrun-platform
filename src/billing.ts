@@ -749,6 +749,8 @@ export interface Billing {
   // ---- what the dashboard and sign-up show
   /** Credits a new hosted account starts with; 0 where none are given. */
   trialCredits(): number;
+  /** Return the USD actually granted for this verified owner, zero if disabled or already claimed. */
+  grantWelcome(tenant: string, email: string, on?: Db): Promise<number>;
   /** Give a new account its trial credit, once. */
   grantTrial(tenant: string): Promise<boolean>;
   /** Paid sign-up as the hosted business sees it (7 Nov 2026, the sign-up
@@ -813,6 +815,7 @@ export const freeBilling: Billing = {
   daily: async () => {},
   bootImports: () => [],
   trialCredits: () => 0,
+  grantWelcome: async () => 0,
   grantTrial: async () => false,
   contactEmail: async (tenant) => accountNotifyEmail(tenant),
   accountClosing: async () => ({ outcome: "nothing billed here" }),

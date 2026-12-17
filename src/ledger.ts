@@ -156,12 +156,13 @@ export type LedgerReason =
   | "dispute"        // a chargeback opened
   | "dispute-won"    // a chargeback decided in our favour: the money is back
   | "plan"           // a plan cycle's grant
+  | "welcome"        // expiring credits for a verified owner
   | "trial"          // a new account's first credits
   | "grant-expired"  // the unused part of a cycle's grant, at its end
   | "credits-expired"; // bought credit past its shelf life
 
 export const LEDGER_REASONS: readonly LedgerReason[] = [
-  "usage", "pod", "fee", "checkout", "auto-topup", "manual", "operator", "refund", "dispute", "dispute-won", "plan", "trial", "grant-expired", "credits-expired",
+  "usage", "pod", "fee", "checkout", "auto-topup", "manual", "operator", "refund", "dispute", "dispute-won", "plan", "trial", "welcome", "grant-expired", "credits-expired",
 ];
 
 /**
@@ -286,6 +287,8 @@ export function ledgerLabel(e: LedgerEntry): string {
       return "Chargeback reversed";
     case "plan":
       return "Plan credits";
+    case "welcome":
+      return "Welcome credits";
     case "trial":
       return "Trial credits";
     case "grant-expired":
