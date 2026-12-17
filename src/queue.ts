@@ -40,6 +40,7 @@ import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { resolveAgentPath } from "../../foldrun-core/src/confine.ts";
 import { compactionNow, conversationSummariesSupported, type RunContext, type RunInput, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 import { holdRunInputs, sweepHeldInputs, MissingInput, type RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { admitCustomerStart, withinOpenRuns } from "./customers.ts";
@@ -63,6 +64,8 @@ import {
   type FlowStep,
   type RunRecord,
   isSplicedRecord,
+  markerPresent,
+  whenRowsPath,
 } from "../../foldrun-core/src/store.ts";
 import {
   loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers } from "../../foldrun-core/src/runner.ts";
@@ -1323,10 +1326,19 @@ export async function rerunFrom(
   // only where the agent still agrees; a reshaped flow falls back to the
   // recorded step, because guessing at alignment would rewrite the wrong
   // step's orders. Carried steps keep their history either way — they ran.
-  const currentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
+  const parentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
+  let currentFlow = parentFlow ?? null;
+  if (parentFlow?.steps.some((s) => s.subflow)) {
+    try {
+      currentFlow = loadFlow(tenant, workspace, source.flow);
+    } catch {
+      // The parent still supplies hooks when the recorded steps supply the layout.
+      currentFlow = null;
+    }
+  }
+  const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
   const freshStep = (runIdx: number) => {
     if (!currentFlow) return null;
-    const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
     if (templates.length !== currentFlow.steps.length) return null;
     const tIdx = templates.indexOf(source.steps[runIdx]);
     const now_ = currentFlow.steps[tIdx];
@@ -1362,7 +1374,7 @@ export async function rerunFrom(
   const rerunStart: RerunStart = {
     target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
     // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
-    flowHooks: adhoc ? undefined : currentFlow ? flowStartHooks(currentFlow) : undefined,
+    flowHooks: !adhoc && parentFlow ? flowStartHooks(parentFlow) : undefined,
     rerunOf: source.id,
     from: idx + 1,
     instruction: edited,
@@ -1379,7 +1391,9 @@ export async function rerunFrom(
     ? () => opts.beforeCreate!({ ...rerunStart, task: steps.find((st) => st.status === "pending")?.instruction ?? rerunStart.task })
     : undefined;
   const now = new Date().toISOString();
-  const steps: RunRecord["steps"] = [];
+  type Step = RunRecord["steps"][number];
+  const steps: Step[] = [];
+  const rebuilt = new Map<Step, Step>();
   // sandbox: own jobs sit at the end of the record, whatever step asked for
   // them: those of a carried step are carried with it.
   // FOL-668: the chooser a delegate pick (pickOf) came from — same agent, a delegate: list, same group, nearest before.
@@ -1404,6 +1418,7 @@ export async function rerunFrom(
         // Its events are replaced below: an empty choice recorded only as an event (before pickedNone) moves onto the record.
         ...(s.delegated && !s.pickedNone && s.events?.some((e) => e.text?.startsWith("delegate: chose nobody")) ? { pickedNone: true } : {}),
         carriedFrom: runId,
+        ...(s.loopNotes ? { loopNotes: { ...s.loopNotes, sourceRun: s.loopNotes.sourceRun ?? source.id } } : {}),
         // Its goes in waiting were the source run's (FOL-713 B3b-4).
         goes: undefined,
         // Its bytes are the source run's; any it moves again here, its own.
@@ -1464,6 +1479,7 @@ export async function rerunFrom(
       // its writer (2026-09-22: three desks, "failed after 3 cycles" with
       // the validator run exactly once).
       loopRemaining: step.loop,
+      loopNotes: undefined,
       // The source step's sandbox is that run's, and long gone: carrying the
       // ref made the runner try to re-attach ("sandbox foldrun-run-… is
       // gone — the step cannot be resumed") instead of renting a fresh one.
@@ -1510,6 +1526,87 @@ export async function rerunFrom(
       // again for this run below.
       inputsTurn: source.inputs?.length && i === idx ? true : undefined,
     });
+    rebuilt.set(s, steps.at(-1)!);
+  }
+
+  // The rerun keeps the recorded groups but takes the current flow's options.
+  // The review must follow the writer in both layouts, including any dispatch
+  // that could run between their groups.
+  const sourceWriter = source.steps[idx];
+  const notes = sourceWriter.loopNotes;
+  if (notes?.criticGroup !== undefined && currentFlow) {
+    const sourceCritics = templates.filter((s) =>
+      s.group === notes.criticGroup && s.agent === notes.from && s.loop && s.until);
+    const sourceCritic = sourceCritics[0];
+    const criticIndex = sourceCritics.length === 1 ? source.steps.indexOf(sourceCritic) : -1;
+    const writer = rebuilt.get(sourceWriter);
+    const critic = criticIndex > idx ? rebuilt.get(sourceCritic) : undefined;
+    const currentWriter = freshStep(idx);
+    const currentCritic = critic ? freshStep(criticIndex) : null;
+    const origin = sourceCritic?.each && notes.sourceRun && notes.sourceRun !== source.id
+      ? readRun(tenant, workspace, notes.sourceRun) : source;
+    const root = workspaceDir(tenant, workspace);
+    const conditionCovers = (step: FlowStep, reviewer: FlowStep) => {
+      if (!step.when) return true;
+      if (!reviewer.when) return false;
+      const stepCsv = whenRowsPath(step.when);
+      const reviewerCsv = whenRowsPath(reviewer.when);
+      if (stepCsv === null || reviewerCsv === null) return step.when === reviewer.when;
+      return resolveAgentPath(root, path.join(root, "agents", step.agent), stepCsv)
+        === resolveAgentPath(root, path.join(root, "agents", reviewer.agent), reviewerCsv);
+    };
+    const sameFanOut = (reviewer: FlowStep) => {
+      if (!sourceCritic.each) return !reviewer.each;
+      const sameOptions = (s: FlowStep) => s.each === sourceCritic.each
+        && s.eachPath === sourceCritic.eachPath && s.max === sourceCritic.max;
+      if (!sameOptions(reviewer) || !origin || origin.flow !== source.flow) return false;
+      // Instances are recorded by group and agent. A single template and
+      // instance in the issuing run identify the reviewer across retries.
+      const matches = (s: Step) => s.agent === sourceCritic.agent && s.group === sourceCritic.group
+        && !isSplicedRecord(s) && !s.pickOf;
+      if (templates.filter(matches).length !== 1) return false;
+      const reviewers = origin.steps.filter(matches);
+      const originTemplates = reviewers.filter((s) => !s.item);
+      if (originTemplates.length !== 1 || !sameOptions(originTemplates[0])) return false;
+      const instances = reviewers.filter((s) => s.item);
+      return instances.length === 1 && !!instances[0].loop && !!instances[0].until;
+    };
+    const reviewFollows = <T extends FlowStep>(
+      layout: T[], worker: T, reviewer: T, original: (step: T, index: number) => Step | undefined,
+    ) => {
+      if (worker.run !== undefined || worker.each || worker.context === "inputs"
+        || !reviewer.loop || !reviewer.until || !sameFanOut(reviewer) || reviewer.group <= worker.group) return false;
+      const reviewerIndex = layout.indexOf(reviewer);
+      const fallbackMarker = reviewer.else && reviewer.when && whenRowsPath(reviewer.when) === null
+        ? reviewer.when : undefined;
+      const route = reviewer.case ?? fallbackMarker;
+      return !layout.some((s, i) => {
+        if (s.group === worker.group && s.delegate?.length) return true;
+        if (s.group > worker.group && s.group < reviewer.group) return true;
+        if (s.group !== reviewer.group) return false;
+        // Earlier matching cases win over a case reviewer. A matching case
+        // anywhere in the group suppresses a fallback reviewer.
+        // A lines fan-out can instantiate from the result that supplies the
+        // route marker. Other fan-outs need JSON items or a separate CSV.
+        if (route && (!reviewer.case || i < reviewerIndex) && s.case && markerPresent(route, s.case)
+          && (!s.each || s.each === "lines") && conditionCovers(s, reviewer)) return true;
+        if (i >= reviewerIndex || !s.loop || !s.until) return false;
+        // The recorded critic was first to complete on that pass. An earlier
+        // conditional reviewer may have run on a later pass of the same loop.
+        const before = original(s, i);
+        return !(before?.loop && before.until && before.group === sourceCritic.group
+          && source.steps.indexOf(before) < criticIndex && (s.when || s.case || s.else) && !s.each && !before.each
+          && reviewer.when === sourceCritic.when && reviewer.case === sourceCritic.case && reviewer.else === sourceCritic.else
+          && before.when === s.when && before.case === s.case && before.else === s.else);
+      });
+    };
+    const originals = new Map([...rebuilt].map(([before, after]) => [after, before]));
+    if (writer && critic && currentWriter && currentCritic
+      && !steps.some((s) => s.pickOf && s.group === writer.group)
+      && reviewFollows(currentFlow.steps, currentWriter, currentCritic, (_, i) => templates[i])
+      && reviewFollows(steps, writer, critic, (s) => originals.get(s))) {
+      writer.loopNotes = { ...notes, sourceRun: notes.sourceRun ?? source.id };
+    }
   }
 
   const run = await admit(tenant, workspace, source.flow, () => {
