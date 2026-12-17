@@ -124,25 +124,14 @@ export const ledger = pgTable(
      *  run-start snapshot, settings.ts); NULL on lines priced before
      *  snapshots, or at no snapshot. */
     pricingVersion: bigint("pricing_version", { mode: "number" }),
-    /** Which pot a credit line fills: `plan` (a plan's monthly grant — lost
-     *  at the cycle's end beyond the rollover, never pays for tokens on
-     *  foldrun's models) or `bought` (money put in; lasts, pays for
-     *  anything). NULL on debits and on rows from before the column;
-     *  ledger.ts `entryBucket` derives those from kind and reason (7 Nov
-     *  2026, FOL-125). */
+    /** New spendable credits use bought. Legacy allocations remain readable. */
     bucket: text("bucket"),
     /** FOL-595: the member who pays for this line — their user id (never an
      *  email). NULL: unattributed (automation, a key not minted for a
      *  person, a line with no member such as a top-up, rows from before). */
     payer: text("payer"),
-    /** FOL-713 (rollover B): what this line drew from each pot, `{plan,
-     *  bought}` in dollars, worked out under the account's ledger lock by
-     *  the billing edition. NULL on rows from before, and where no edition
-     *  works pots out (the public edition). */
+    /** Historical allocation and balance snapshot, retained for replay. */
     draw: jsonb("draw"),
-    /** The pots after this line (`{plan, bought, legacy?}`): the snapshot
-     *  the next line is drawn from, so a write reads one row, not the book.
-     *  NULL where `draw` is. */
     pots: jsonb("pots"),
     /** FOL-713 B3b-3: on a run's final line, what the whole run was charged
      *  (this line and the step lines a boundary booked); NULL elsewhere and

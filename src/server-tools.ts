@@ -206,9 +206,7 @@ export interface SearchResult { url: string; title: string; snippet: string; pag
 export type WalletRefusal = { error: "wallet_only_unfunded"; message?: string; creditError?: import("./billing.ts").CreditError };
 /** What a server tool's top-up refusal tells the caller and the model (FOL-784): no amounts, no brand. */
 export const WALLET_REFUSAL_TEXT = walletRefusalText("this tool");
-/** The one amount-free sentence for a top-up refusal of `what` (FOL-784): the meter says wallet_only_unfunded both
- *  when the top-ups cannot cover the call and when the key may not spend top-ups at all (a wallet budget of 0 on
- *  the plan pot), and it cannot be told which from the code, so both ways out are named (Codex r4). */
+/** The same refusal covers a short balance and a key whose budget forbids spending. */
 export function walletRefusalText(what: string): string {
   return `${what} is paid from wallet top-ups, not from a plan's credit, and this call cannot draw on them now (not enough topped up, or this key may not spend top-ups) — top up under Billing, or raise the key's wallet budget`;
 }

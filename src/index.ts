@@ -168,16 +168,6 @@ export function installPlatform(): void {
     // its sender, links on CloudAgent's address, `koder` in a command. A
     // foldrun team's: none, so core sends exactly what it always did.
     mailFace: teamMailFace,
-    // FOL-713 B3b: step executions funded by the billing that funds them;
-    // registered only where it does (core changes nothing for a run when no
-    // hook is there: self-hosting, an install without billing).
-    ...(billing().stepAdmit
-      ? {
-          stepAdmit: (a) => billing().stepAdmit!(a),
-          stepAttempted: (a) => billing().stepAttempted?.(a) ?? Promise.resolve(),
-          stepClosed: (a) => billing().stepClosed?.(a) ?? Promise.resolve(),
-        }
-      : {}),
     // FOL-713 step 6, slice 4: how long one run may be active, fixed when it
     // is first driven (core RunRecord.runLength). Nothing where no plan
     // limits hold (self-hosting, limits off, an exempt account).

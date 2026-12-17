@@ -36,12 +36,5 @@ test("a direct tool refusal keeps top_up_required (Codex)", async () => {
   assert.equal(toolRefusalCode("subscription_required"), "tool_refused");
   assert.ok(foldrunError("plan_ended", 402));
   assert.ok(foldrunError("login_key_retired", 403));
-});
-
-test("a run whose plan is gone mid-run, where plans are not sold: run it again, or top up; elsewhere the old words (Codex)", async () => {
-  const { runPlanGone } = await import("../src/entitlement.ts");
-  assert.equal(runPlanGone({ kind: "none", plansSold: false })?.code, TOP_UP_REQUIRED);
-  assert.equal(runPlanGone({ kind: "active", plan: "wallet", source: "wallet", paidThrough: null, renews: false, plansSold: false })?.code, "plan_ended");
-  assert.equal(runPlanGone({ kind: "none" }), null);
   assert.ok(foldrunError("login_key_unfunded", 403));
 });

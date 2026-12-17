@@ -102,7 +102,6 @@ test("code_run's hold carries the meter's code: with plan credit paying Claude o
         toppedUp: async () => 0,
         runSpend: async () => 0,
         planCover: async () => null,
-        planRoom: async () => null,
         planLock: async (_t, fn) => fn(),
         key: () => "real-key-0000",
         host: () => "api.anthropic.com",

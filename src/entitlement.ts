@@ -19,7 +19,6 @@
 // that — a 503 to try again — never as "no subscription" and never as room.
 
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
-import { cloudPayerMark } from "./wallet-only.ts";
 import { billing, type CreditError, type Entitlement } from "./billing.ts";
 import type { PriceSnapshot } from "../../foldrun-core/src/store.ts";
 
@@ -40,14 +39,6 @@ export const TOP_UP_REQUIRED_MESSAGE =
  *  choose, or (its brand sells none) a top-up. */
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
   return e.plansSold === false ? { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED } : { message: SUBSCRIPTION_REQUIRED_MESSAGE, code: SUBSCRIPTION_REQUIRED };
-}
-/** What a run on a plan's login is told when the plan is gone mid-run on a
- *  team whose brand sells no plan (owner, 15 Dec 2026): run it again, or top
- *  up first; null where plans are sold (the caller's own words stand). */
-export function runPlanGone(e: Entitlement): { message: string; code: string } | null {
-  if (e.kind === "none" && e.plansSold === false) return { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED };
-  if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return { message: "the plan this run started on has ended — run it again: the team now pays as it goes from its wallet", code: "plan_ended" };
-  return null;
 }
 export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not be read just now — nothing was started or charged; try again in a moment";
 
@@ -128,7 +119,6 @@ export function refusalOf(e: Entitlement): BillingRefusal | null {
     return new BillingRefusal(message, 402, code);
   }
   if (e.kind === "unreadable") return new BillingRefusal(BILLING_UNREADABLE_MESSAGE, 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
-  if (e.kind === "held") return new BillingRefusal(e.message, 409, e.code);
   return null;
 }
 
@@ -150,78 +140,22 @@ export async function requireSubscription(tenant: string, opts: { fresh?: boolea
  * "retry": the billing state could not be read; the run waits its turn
  * again rather than starting or failing.
  */
-export async function dispatchRefusal(tenant: string, runId?: string, /** The run's admission snapshot (FOL-784): its payer rule, not the switch now. */ pricing?: PriceSnapshot | null): Promise<BillingRefusal | "retry" | null> {
+export async function dispatchRefusal(tenant: string, _runId?: string, _pricing?: PriceSnapshot | null): Promise<BillingRefusal | "retry" | null> {
   const b = billing();
   if (!b.enabled()) return null;
   const e = await entitlementOf(tenant, { fresh: true, door: "run" });
   if (e.kind === "unreadable") return "retry";
-  if (e.kind === "none" || e.kind === "held") return refusalOf(e);
+  if (e.kind === "none") return refusalOf(e);
   if (e.kind !== "active") return null;
-  // A run funded on the plan pot (FOL-713 B3b-4): its admission and each of
-  // its steps' goes are funded by the pot's own rule, so neither the
-  // allowance nor the wallet's limit is asked again here.
-  if (runId && b.runIsPot) {
-    try {
-      if (await b.runIsPot(tenant, runId)) return null;
-    } catch {
-      return "retry";
-    }
-  }
-  // Plan credit pays Claude only (billing().planClaudeOnly): the run's
-  // compute is the top-ups', judged again here with its own hold in.
-  // By the rule the run was admitted under (FOL-784): one admitted before the
-  // switch went on keeps the older checks, one admitted after it keeps this
-  // one should the switch go off again. No snapshot: the rule now.
-  // The cloud's rule (owner, 16 Dec 2026): every step's go is the top-ups'
-  // (cloudPayerMark), before its sandbox starts (Codex).
-  // A run's snapshot carries the cloud's rule too (priceSnapshot(tenant)):
-  // judged by what it was admitted under, as settlement is (Codex).
-  const claudeOnly = pricing != null ? (b.claudeOnlyAt?.(pricing) ?? b.planClaudeOnly?.() === true) : b.planClaudeOnly?.() === true || cloudPayerMark(tenant).topUpsOnly === true;
-  if (claudeOnly && b.walletOnlyRoom) {
-    let waived: boolean;
-    try {
-      // An operator's waiver, never a plan's room read as one (Codex).
-      const w = await b.waive(tenant, pricing);
-      waived = w?.compute === true && (w as { plan?: boolean }).plan !== true;
-    } catch {
-      return "retry";
-    }
-    // A compute waiver keeps the older checks below (credits.ts assertFunds
-    // does the same; Codex review: returning here skipped them).
-    if (!waived) {
-      try {
-        const over = await b.walletOnlyRoom(tenant, 0, "run");
-        return over ? new BillingRefusal(over.message, over.status, over.code) : null;
-      } catch {
-        return "retry";
-      }
-    }
-  }
-  let cover;
+  // A full waiver is already exempt. A partial waiver or an older price
+  // snapshot cannot exempt the remaining work from the current credit
+  // balance and monthly limit. The run's reservation is already held.
   try {
-    cover = (await b.computeCover?.(tenant)) ?? null;
+    const over = await b.walletOnlyRoom?.(tenant, 0, "run");
+    return over ? new BillingRefusal(over.message, over.status, over.code) : null;
   } catch {
     return "retry";
   }
-  if (cover?.kind === "unreadable") return "retry";
-  if (cover?.kind === "refused") return new BillingRefusal(cover.message, 402, "allowance_used");
-  // A wallet-only account (FOL-385): its limit and its money,
-  // again — a refund or a lower limit since admission stops it here.
-  if (e.source === "wallet") {
-    try {
-      const over = await b.extraUsageRoom?.(tenant, 0, { wallet: true });
-      return over ? new BillingRefusal(over.message, over.status, over.code) : null;
-    } catch {
-      return "retry";
-    }
-  }
-  if (cover?.kind === "wallet") {
-    // Extra usage: its limit with what is already held (this run's share
-    // among it) — nothing more is added at dispatch.
-    const over = await b.extraUsageRoom?.(tenant, 0);
-    if (over) return new BillingRefusal(over.message, over.status, over.code);
-  }
-  return null;
 }
 
 /**

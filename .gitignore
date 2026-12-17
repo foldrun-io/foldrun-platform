@@ -22,7 +22,6 @@ data/
 # scripts/billing-guard.mjs refuses them in pre-commit, pre-push and CI.
 /src/billing-details.ts
 /src/credits.ts
-/src/plan-pot.ts
 /src/operator-levers.ts
 /src/credit-units.ts
 /src/pricing.ts
@@ -54,12 +53,9 @@ data/
 /src/settings-login-pool.ts
 /src/extra-usage.ts
 /src/codex-logins.ts
-/src/plan-renewal-card.ts
-/src/hold-funding.ts
-/src/run-funding.ts
-/src/meter-funding.ts
 /tests/extra-usage-billing.test.ts
 /tests/subscription-billing.test.ts
+/tests/subscription-runs-credits.test.ts
 /tests/admin-billing.test.ts
 /tests/billing-details.test.ts
 /tests/billing-hosted.test.ts
@@ -90,9 +86,6 @@ data/
 /tests/payer-billing.test.ts
 /tests/payg-plan-brands.test.ts
 /tests/settings-admin.test.ts
-/tests/hold-funding.test.ts
-/tests/run-funding.test.ts
-/tests/meter-funding.test.ts
 /tests/partner-topups.test.ts
 /tests/login-pool.test.ts
 /tests/codex-logins.test.ts

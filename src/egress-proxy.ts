@@ -146,8 +146,8 @@ import {
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
-import { limits as gatewayLimits, LOGIN_STANDING_UNREADABLE, loginStandingOf, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
-import { BillingRefusal, creditErrorFor, needsCredits, entitlementOf, runPlanGone } from "./entitlement.ts";
+import { limits as gatewayLimits, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
+import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
 import { platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
@@ -2967,7 +2967,7 @@ export async function answerCreditRefusal(res: http.ServerResponse, tenant: stri
  * the tools and the model it names, so a consult, a judge or a sub-agent that
  * was not given the tool has nothing to call. Who pays is built from the
  * lease alone, as for the step's own model calls (forwardToDoor): the run's
- * step on the account's meter, a plan's allowance first. Each call is a trace
+ * step on the account's credits meter. Each call is a trace
  * line, written before it is sent (fail closed) and again with its cost.
  */
 async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerResponse, door: { token: string }): Promise<void> {
@@ -3042,20 +3042,6 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
   const firstProvider = named && isSupplyProvider(named) ? named : null;
   if (!firstProvider) return answer(403, { error: "model_not_allowed", message: "second: the provider this step's model is on is not known, so a second opinion from another one cannot be checked; nothing was sent" });
   const via = supply?.via ?? null;
-  // A plan's run is asked again on every call, as at the step's own model door (Codex).
-  if (via === "login") {
-    const standing = await loginStandingOf(lease.tenant).catch((): "unreadable" => "unreadable");
-    if (standing === "unreadable") return answer(503, { error: "unavailable", message: LOGIN_STANDING_UNREADABLE });
-    if (standing === "no") {
-      // Held (FOL-713 B3): a 409 to try later, not "buy a plan".
-      const e = await entitlementOf(lease.tenant, { door: "model" });
-      if (e.kind === "held") return answer(409, { error: e.code, message: e.message });
-      const gone = runPlanGone(e);
-      if (e.kind === "none" && await answerCreditRefusal(res, lease.tenant, tool, true)) return;
-      if (gone) return answer(402, { error: gone.code, message: gone.message });
-      return answer(402, { error: "payment_required", message: "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans" });
-    }
-  }
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   const payer = leaseToolPayer(lease);
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
@@ -3220,16 +3206,14 @@ export const TEXT_DOOR_TIMEOUT_MS = 15 * 60_000;
 /** Who a lease's call is metered as: the run's step, or the host job.
  *  Work in the cloud pays from the wallet's top-ups alone (owner, 16 Dec
  *  2026: "every thing in cloud pays from cloud"; a plan's credit is the
- *  /v1/messages door's): topUpsOnly, so no plan stands behind it. A lease
- *  from before, on the plan's logins (via "login"), keeps its own path to
- *  the end of its run (loginTools, the login door). `via` is the lease's
- *  supply route, as the caller read it. */
+ *  /v1/messages door's). Older login-backed leases keep their supply route
+ *  and use credits for every paid call. */
 export function leaseMeterAs(lease: Lease, customer: string | null, via: "login" | "operator" | null): CallWho {
   // On the operator's credential (the console's platform-key lever) the
   // account pays as it always did until it moves to the waiver (S8 step 3).
   // The lever is read itself (cloudPayerMark), not only the lease: a lease
   // marks "operator" only where the model door is on.
-  const cloud = via === null ? cloudPayerMark(lease.tenant) : {};
+  const cloud = via === "login" && edition() === "hosted" ? { topUpsOnly: true as const } : via === null ? cloudPayerMark(lease.tenant) : {};
   return lease.job
     ? { tenant: lease.tenant, kind: lease.job.kind, job: lease.job.name ?? null, ...(customer ? { customer } : {}), ...cloud }
     : { tenant: lease.tenant, kind: "run", runId: lease.runId, step: lease.step ?? null, ...(lease.meter ? { meter: lease.meter } : {}), ...(customer ? { customer } : {}), ...(lease.grant.payer ? { payer: lease.grant.payer } : {}), ...cloud };
@@ -4353,9 +4337,8 @@ async function forwardExchange(
  * lease alone — never from anything the sandbox sent:
  * - foldrun's models (no `via`): the account's call, admitted, held and
  *   metered as the run's own, the provider by the model's name;
- * - "login", the account's Claude subscription (16 Nov 2026): a login from
- *   the pool, the plan's windows, then the wallet — so a plan's automations and its Claude Code draw on one allowance,
- *   counted once; the plan is asked again on every call;
+ * - "login": an older lease routed to the Claude login pool, metered from
+ *   credits like other cloud model calls;
  * - "operator", the operator's own credential: only for an account the
  *   platform lets use it, asked again here (the marker grants nothing); not
  *   metered — the step's own tokens are billed (store.ts supplyBillsTokens).
@@ -4382,18 +4365,6 @@ async function forwardToDoor(
   }
   const known = (method === "POST" && (url.pathname === "/v1/messages" || url.pathname === "/v1/messages/count_tokens")) || (method === "GET" && url.pathname === "/v1/models");
   if (!known) return refuse(403, `foldrun's models serve POST /v1/messages, POST /v1/messages/count_tokens and GET /v1/models only — not ${method} ${url.pathname}`);
-  if (via === "login") {
-    const standing = await loginStandingOf(lease.tenant).catch((): "unreadable" => "unreadable");
-    if (standing === "unreadable") return refuse(503, LOGIN_STANDING_UNREADABLE);
-    if (standing === "no") {
-      const e = await entitlementOf(lease.tenant, { door: "model" });
-      if (e.kind === "held") return refuse(409, e.message);
-      const gone = runPlanGone(e);
-      if (e.kind === "none" && await answerCreditRefusal(res, lease.tenant, lease.runId)) return;
-      if (gone) return refuse(402, gone.message);
-      return refuse(402, "this account no longer holds an active foldrun subscription, so its runs cannot go on — choose Pro or Max under Billing → Plans");
-    }
-  }
   if (via === "operator" && !platformKeyAllowedFor(lease.tenant, edition() === "hosted")) {
     return refuse(403, "this account may not use the operator's model credential");
   }
@@ -4435,7 +4406,7 @@ async function forwardToDoor(
   } finally {
     await slot.release();
   }
-  const label = via === "login" ? "Claude subscription" : via === "operator" ? "the operator's credential" : "foldrun's models";
+  const label = via === "login" ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
   await store()
     .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${label})`, ms: Date.now() - started, secrets: [name] })
     .catch(() => {});
@@ -5496,6 +5467,8 @@ async function handleConnect(req: http.IncomingMessage, socket: net.Socket, head
     if (opened) void store().append(lease.key, { kind: "call", key: `CONNECT ${target.host}:${target.port}`, ms: Date.now() - started, secrets: [] });
   });
 }
+
+export { handle as handleEgressRequestForTests };
 
 let server: http.Server | null = null;
 let tunnelSweep: NodeJS.Timeout | null = null;

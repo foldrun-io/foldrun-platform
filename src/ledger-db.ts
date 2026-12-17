@@ -19,7 +19,7 @@
 
 import crypto from "node:crypto";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
-import { asc, desc, eq, sql } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
@@ -161,22 +161,6 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
     .where(eq(ledger.tenant, tenant))
     .orderBy(asc(ledger.at), asc(ledger.id));
   return rows.map(toEntry);
-}
-
-/**
- * The account's last line written (the highest id), for the next write under
- * the ledger lock (FOL-713): its pots snapshot. Every line the lock writes
- * stores one; a line inserted without it (the boot backfill of history)
- * stores none, so the next writer replays the book (null pots).
- */
-export async function lastLineDb(tenant: string, on: Db): Promise<{ pots: unknown } | null> {
-  const [last] = await on
-    .select({ pots: ledger.pots })
-    .from(ledger)
-    .where(eq(ledger.tenant, tenant))
-    .orderBy(desc(ledger.id))
-    .limit(1);
-  return last ? { pots: last.pots ?? null } : null;
 }
 
 /** The account's ledger lock, held to the end of the transaction `on`: one
