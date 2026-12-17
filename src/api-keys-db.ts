@@ -58,7 +58,7 @@ export interface ApiKeyRow {
    *  that it ends with the person's password, factor change (FOL-237); absent
    *  for any other. */
   origin?: "cli-login" | "cli-minted";
-  /** "a2a" for an outside agent's key (1 Nov 2026): it opens /a2a only. */
+  /** "a2a" for an outside agent's key (1 Nov 2026): it opens the granted flows' cards and inbound RPC endpoints. */
   purpose?: "a2a" | "gateway";
   /** An A2A key's grant; absent on every other key. */
   a2a?: A2aGrant;
