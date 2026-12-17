@@ -1282,7 +1282,7 @@ export const a2aTasks = pgTable(
  *  provider: block says otherwise — its own key (the vault's, Settings →
  *  Model) or the platform's for one provider. A choice, never an
  *  entitlement: the gateway decides each call (model-gateway.ts). One
- *  validated write per change, through PUT /v1/account/model only; not a
+ *  validated write per change, through PUT /v1/team/model only; not a
  *  vault entry, so the secrets API cannot write it and a workspace cannot
  *  shadow it. */
 export const accountModelChoice = pgTable("account_model_choice", {

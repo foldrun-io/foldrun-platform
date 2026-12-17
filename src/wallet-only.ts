@@ -9,7 +9,7 @@
 // credit, never a plan's allowance, whatever `plans.auto_providers` lists.
 // With no top-up balance the model is refused with the reason and the way
 // to top up, and it shows as unavailable, with that reason, wherever models
-// are listed (GET /v1/account/model: koder's /model, the dashboard).
+// are listed (GET /v1/team/model: koder's /model, the dashboard).
 //
 // The one rule, asked from every place that decides:
 //   - the gateway door and a run's calls: model-gateway.ts admitCall and

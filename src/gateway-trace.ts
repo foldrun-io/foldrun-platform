@@ -4,7 +4,7 @@
 // cut) so "the app opens a window per step" can be read call by call. It never
 // keeps a prompt, the model's text or a tool's result, and it never goes to a
 // log or a metric: only to the account's own admin, through
-// /v1/account/diagnostics/trace. Expires by itself, rows pruned after a day,
+// /v1/team/diagnostics/trace. Expires by itself, rows pruned after a day,
 // deleted with the account.
 
 import crypto from "node:crypto";

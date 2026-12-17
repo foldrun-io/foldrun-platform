@@ -48,7 +48,7 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   assert.equal(ca("send your foldrun gateway key as x-api-key"), "send your CloudAgent gateway key as x-api-key");
   assert.equal(ca("Sign in again (run `foldrun login`): API key revoked"), "Sign in again (run `koder login`): API key revoked");
   assert.equal(ca("make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`)"), "make one with it (`koder login`, or `koder keys create <label> --model-access --daily <usd>`)");
-  assert.equal(ca("a model from another provider may work (foldrun account model prices, or GET /v1/account/models)"), "a model from another provider may work (koder account model prices, or GET /v1/account/models)");
+  assert.equal(ca("a model from another provider may work (foldrun account model prices, or GET /v1/team/model)"), "a model from another provider may work (koder account model prices, or GET /v1/team/model)");
   assert.equal(ca("foldrun's Claude models are at their limit for now"), "CloudAgent's Claude models are at their limit for now");
   assert.equal(ca("this key runs on a foldrun subscription"), "this key runs on a CloudAgent subscription");
   assert.equal(ca("Foldrun says no."), "CloudAgent says no.");
