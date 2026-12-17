@@ -236,11 +236,16 @@ export async function usageBreakdowns(
       // Tokens on foldrun's models — and the operator's through foldrun's
       // door (meteredAtDoor) — are in model_usage (above); the account's own
       // key and the operator's sent directly are read off the step.
-      // `model: [a, b]` (FOL-661): each attempt on its own model — and its own supply — so each attempt is its own
+      // `retry.model`: each attempt on its own model — and its own supply — so each attempt is its own
       // part, read off its row in tries; otherwise the step is one part, as before.
-      const listed = !!s.models?.length && !!s.tries?.length;
+      const listed = !!(s.retryModels?.length || s.models?.length) && !!s.tries?.length;
       const parts = listed
-        ? s.tries!.map((t) => ({ model: t.model ?? s.models![Math.min(t.attempt ?? t.n, s.models!.length) - 1], provider: t.provider, supply: t.supply ?? s.supply, door: t.meteredAtDoor ?? false, tokens: t.tokens ?? null, cost: t.costUsd ?? 0 }))
+        ? s.tries!.map((t) => {
+            const attempt = t.attempt ?? t.n;
+            const models = s.models ?? (attempt > 1 ? s.retryModels : undefined);
+            const index = s.models ? attempt - 1 : attempt - 2;
+            return { model: t.model ?? models?.[Math.min(index, models.length - 1)] ?? "unknown", provider: t.provider, supply: t.supply ?? s.supply, door: t.meteredAtDoor ?? false, tokens: t.tokens ?? null, cost: t.costUsd ?? 0 };
+          })
         : [{ model: s.model ?? "unknown", provider: undefined as string | undefined, supply: s.supply, door: s.meteredAtDoor ?? false, tokens: s.tokens ?? null, cost: s.costUsd ?? 0 }];
       // What reached the account's own key or the operator's sent directly; foldrun's door is in model_usage (above).
       const here = parts.filter((p) => p.supply !== "foldrun" && !p.door && (p.tokens || (listed && p.cost > 0)));

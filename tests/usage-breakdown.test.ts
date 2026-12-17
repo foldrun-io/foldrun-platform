@@ -227,3 +227,21 @@ test("FOL-661: each attempt's own supply decides where its tokens show; one thro
   assert.deepEqual([small.supply, small.inputTokens], ["own", 100], "the own-key attempt is listed though the step ended on foldrun's door");
   assert.equal(u.tokens.byModel.find((r) => r.model === "claude-big" && r.supply === "own"), undefined, "the door's attempt is not counted as own-key");
 });
+
+test("retry usage follows each modeled attempt when attempt one never picked a model", async () => {
+  const tenant = "retry-no-first-model";
+  fs.mkdirSync(path.join(root, tenant, "workspaces/desk/runs"), { recursive: true });
+  const timing = { computeSecs: 1, startedAt: TODAY, finishedAt: TODAY };
+  writeRun(tenant, "desk", run("run-retry", {
+    supply: "foldrun", meteredAtDoor: true, model: "claude-big", retryModels: ["claude-small", "claude-big"], attempts: 3,
+    tokens: { input: 110, output: 22 },
+    tries: [
+      { ...timing, n: 1, status: "failed", costUsd: 0 },
+      { ...timing, n: 2, status: "failed", model: "claude-small", provider: "anthropic", supply: "own", costUsd: 0.1, tokens: { input: 100, output: 20 } },
+      { ...timing, n: 3, status: "completed", model: "claude-big", supply: "foldrun", meteredAtDoor: true, costUsd: 0.4, tokens: { input: 10, output: 2 } },
+    ],
+  }) as never);
+  const usage = await accountUsage(tenant);
+  assert.deepEqual(usage.tokens.byModel.map(r => [r.model, r.provider, r.supply, r.inputTokens, r.outputTokens]),
+    [["claude-small", "anthropic", "own", 100, 20]]);
+});

@@ -163,6 +163,7 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
     }
     return enqueueFlowRun(tenant, workspace, start.steps ?? flow.steps, flow.name, flow.model, start.tags ?? [], start.startedBy ?? null, {
       test: start.test,
+      effortOverride: flow.effort,
       ...(start.fresh ? { fresh: true } : {}),
       ...(start.a2a ? { a2a: start.a2a } : {}),
       ...(start.conversation ? { conversation: start.conversation } : {}),
