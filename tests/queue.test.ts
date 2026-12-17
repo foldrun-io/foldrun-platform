@@ -1353,15 +1353,18 @@ function reviewFixture() {
   fs.mkdirSync(path.join(workspace, "agents/critic"), { recursive: true });
   fs.writeFileSync(path.join(workspace, "agents/critic/agent.md"), "---\nname: critic\ndescription: review\n---\n");
   const flow = "1. [[writer]] — draft\n2. [[critic]] — review\n   loop: 2\n   until: APPROVED\n";
+  const t = new Date().toISOString();
   const source: RunRecord = {
-    id: "run-review-source", flow: "review", status: "completed", startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    id: "run-review-source", flow: "review", status: "failed", startedAt: t, finishedAt: t,
     steps: [
       {
-        ...STEP, status: "completed", events: [], result: "old draft", costUsd: null,
+        ...STEP, status: "failed", result: null, costUsd: null,
+        events: [{ t, type: "info", text: "loop: sent back with [[critic]]'s notes (round 1 of 2)" }],
         loopNotes: { from: "critic", criticGroup: 2, round: 1, of: 2, reply: "unique review notes" },
       },
       {
-        agent: "critic", instruction: "review", group: 2, optional: false, status: "completed", events: [], result: "APPROVED",
+        agent: "critic", instruction: "review", group: 2, optional: false, status: "skipped", result: null,
+        events: [{ t, type: "info", text: 'loop: result does not say "APPROVED" on a line of its own — winding back one group (1 cycle left)' }],
         costUsd: null, loop: 2, until: "APPROVED", loopRemaining: 1,
       },
     ],
@@ -1422,7 +1425,124 @@ test("Reruns can carry notes saved before reviewer identity was recorded", async
     assert.equal(fromWriter.steps[0].loopNotes, undefined);
   }));
 
-test("A second rerun retains critique after the flow's groups are renumbered", async () =>
+test("Rerun seeds only a send-back from the source reviewer's latest attempt", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow, source } = reviewFixture();
+    fs.writeFileSync(flowFile, flow);
+    const writer = source.steps[0], critic = source.steps[1];
+    critic.tryEventsFrom = 0;
+    writeRun("acme", "desk", source);
+    const issued = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(issued.steps[0].loopNotes?.sourceRun, source.id);
+
+    critic.tryEventsFrom = critic.events.length;
+    critic.status = "failed";
+    critic.result = writer.loopNotes!.reply;
+    writeRun("acme", "desk", source);
+    const older = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(older.steps[0].loopNotes, undefined);
+
+    critic.tryEventsFrom = 0;
+    critic.status = "skipped";
+    critic.result = null;
+    writer.loopNotes!.sourceRun = "run-earlier";
+    writeRun("acme", "desk", source);
+    const inherited = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(inherited.steps[0].loopNotes, undefined);
+  }));
+
+test("Rerun preserves a pending reviewer's send-back on a failed run", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow, source } = reviewFixture();
+    const critic = source.steps[1];
+    critic.status = "pending";
+    critic.tryEventsFrom = 0;
+    fs.writeFileSync(flowFile, flow);
+    writeRun("acme", "desk", source);
+    const rewound = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(rewound.steps[0].loopNotes?.sourceRun, source.id);
+
+    critic.tryEventsFrom = critic.events.length;
+    writeRun("acme", "desk", source);
+    const older = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(older.steps[0].loopNotes, undefined);
+
+    critic.tryEventsFrom = 0;
+    source.status = "completed";
+    writeRun("acme", "desk", source);
+    const completed = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(completed.steps[0].loopNotes, undefined);
+  }));
+
+test("Rerun preserves a send-back when the writer's later model output resembles a loop event", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow, source } = reviewFixture();
+    source.steps[0].events.push({ t: source.startedAt, type: "text", text: "loop: sent back to fix the citation." });
+    fs.writeFileSync(flowFile, flow);
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(rerun.steps[0].loopNotes?.sourceRun, source.id);
+  }));
+
+for (const step of [0, 1]) {
+  test(`Rerun requires a runner event for the ${step === 0 ? "writer" : "reviewer"} side of a send-back`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      source.steps[step].events[0].type = "text";
+      fs.writeFileSync(flowFile, flow);
+      writeRun("acme", "desk", source);
+      const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(rerun.steps[0].loopNotes, undefined);
+    }));
+}
+
+test("Rerun seeds a routed review after its actual rewind and a failed revision", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow } = reviewFixture();
+    fs.writeFileSync(flowFile, flow + "   case: READY\n   when: READY\n");
+    const isolation = platform.isolation;
+    const previous = process.env.FOLDRUN_RUN_ISOLATION;
+    process.env.FOLDRUN_RUN_ISOLATION = "review-test";
+    registerPlatform({ isolation: { "review-test": async ({ input }) => {
+      if (input.prompt.includes("sent back by")) return { status: "failed", result: null, costUsd: 0 };
+      return { status: "completed", result: input.prompt.startsWith("review") ? "READY\nFix the citation." : "READY\nDraft", costUsd: 0 };
+    } } });
+    try {
+      const source = createFlowRun("acme", "desk", loadFlow("acme", "desk", "review")!.steps, "review", "running");
+      writeRun("acme", "desk", source);
+      await driveRun("acme", "desk", source);
+      assert.equal(readRun("acme", "desk", source.id)?.status, "failed");
+      const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(rerun.steps[0].loopNotes?.reply, "READY\nFix the citation.");
+      assert.equal(rerun.steps[0].loopNotes?.sourceRun, source.id);
+    } finally {
+      registerPlatform({ isolation });
+      if (previous === undefined) delete process.env.FOLDRUN_RUN_ISOLATION;
+      else process.env.FOLDRUN_RUN_ISOLATION = previous;
+    }
+  }));
+
+for (const gate of ["case", "when"] as const) {
+  test(`Rerun drops a ${gate} review that returns both the route and the approval marker`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      fs.writeFileSync(flowFile, flow + `   ${gate}: READY\n`);
+      source.steps[0].result = "READY\nDraft";
+      source.steps[1][gate] = "READY";
+      writeRun("acme", "desk", source);
+      const sentBack = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(sentBack.steps[0].loopNotes?.sourceRun, source.id);
+
+      source.steps[1].status = "completed";
+      source.steps[1].result = "READY\nAPPROVED";
+      source.steps[0].loopNotes!.reply = "READY\nAPPROVED";
+      writeRun("acme", "desk", source);
+      const approved = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(approved.steps[0].loopNotes, undefined);
+    }));
+}
+
+test("A second rerun drops inherited critique after the reviewer approves", async () =>
   await withWorkspace(async () => {
     const { flowFile, flow, source } = reviewFixture();
     fs.writeFileSync(flowFile, flow.replace(/^1\./m, "10.").replace(/^2\./m, "20."));
@@ -1435,9 +1555,7 @@ test("A second rerun retains critique after the flow's groups are renumbered", a
     writeRun("acme", "desk", finished);
     const second = await rerunFrom("acme", "desk", first.id, { step: 1 });
     assert.equal(first.steps[0].loopNotes?.criticGroup, first.steps[1].group);
-    assert.deepEqual(second.steps[0].loopNotes, {
-      ...source.steps[0].loopNotes, criticGroup: second.steps[1].group, sourceRun: source.id,
-    });
+    assert.equal(second.steps[0].loopNotes, undefined);
   }));
 
 test("Rerun skips critique from ambiguous reviewers that share an agent and group", async () =>
@@ -1514,27 +1632,48 @@ for (const each of [undefined, "lines"] as const) {
     }));
 }
 
-test("Rerun treats CSV conditions as equivalent only when they resolve to the same file", async () =>
-  await withWorkspace(async () => {
-    const { flowFile, flow, source } = reviewFixture();
-    const csv = "rows of input.csv";
-    const criticCsv = path.join(path.dirname(flowFile), "../agents/critic/input.csv");
-    fs.writeFileSync(criticCsv, "name\nAlice\n");
-    const critic = source.steps[1];
-    critic.case = "READY";
-    critic.when = csv;
-    source.steps.splice(1, 0, { ...critic, agent: "peer", loop: undefined, until: undefined, status: "skipped", result: null });
-    writeRun("acme", "desk", source);
-    const routed = flow.replace("2. [[critic]]", `2. [[peer]]\n   case: READY\n   when: ${csv}\n2. [[critic]]`)
-      + `   case: READY\n   when: ${csv}\n`;
-    fs.writeFileSync(flowFile, routed);
-    const reachable = await rerunFrom("acme", "desk", source.id, { step: 1 });
-    assert.equal(reachable.steps[0].loopNotes?.sourceRun, source.id);
+for (const option of ["each", "when"] as const) {
+  test(`Rerun drops critique when an earlier ${option}: rows of case could intercept it`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      const csv = path.join(path.dirname(flowFile), "../agents/critic/input.csv");
+      source.steps[1].case = "READY";
+      source.steps.splice(1, 0, {
+        ...source.steps[1], agent: "peer", loop: undefined, until: undefined, case: "OTHER",
+        ...(option === "each" ? { each: "rows", eachPath: "../critic/input.csv" } : { when: "rows of ../critic/input.csv" }),
+        status: "skipped", result: null,
+      });
+      writeRun("acme", "desk", source);
+      const peer = `2. [[peer]]\n   case: OTHER\n   ${option}: rows of ../critic/input.csv\n`;
+      const routed = flow.replace("2. [[critic]]", peer + "2. [[critic]]") + "   case: READY\n";
+      fs.writeFileSync(flowFile, routed);
+      const reachable = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(reachable.steps[0].loopNotes?.sourceRun, source.id);
 
-    fs.writeFileSync(flowFile, routed.replace(csv, "rows of ../critic/input.csv"));
-    const shadowed = await rerunFrom("acme", "desk", source.id, { step: 1 });
-    assert.equal(shadowed.steps[0].loopNotes, undefined);
-  }));
+      fs.writeFileSync(flowFile, routed.replace("case: OTHER", "case: READY"));
+      for (const contents of [undefined, "name\n", "name\nAlice\n"]) {
+        if (contents !== undefined) fs.writeFileSync(csv, contents);
+        const shadowed = await rerunFrom("acme", "desk", source.id, { step: 1 });
+        assert.equal(shadowed.steps[0].loopNotes, undefined, `CSV contents before rerun: ${JSON.stringify(contents)}`);
+      }
+    }));
+
+  test(`Rerun preserves critique when an earlier ${option}: rows of case points outside the workspace`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      const outside = "../../../desk-other/input.csv";
+      source.steps[1].case = "READY";
+      source.steps.splice(1, 0, {
+        ...source.steps[1], agent: "peer", loop: undefined, until: undefined,
+        ...(option === "each" ? { each: "rows", eachPath: outside } : { when: `rows of ${outside}` }),
+      });
+      const peer = `2. [[peer]]\n   case: READY\n   ${option}: rows of ${outside}\n`;
+      fs.writeFileSync(flowFile, flow.replace("2. [[critic]]", peer + "2. [[critic]]") + "   case: READY\n");
+      writeRun("acme", "desk", source);
+      const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(rerun.steps[0].loopNotes?.sourceRun, source.id);
+    }));
+}
 
 test("Rerun drops critique when an earlier case matches a prefix of the reviewer's marker", async () =>
   await withWorkspace(async () => {
@@ -1562,11 +1701,37 @@ test("Rerun matches the writer and critic in the expanded subflow layout", async
     run.status = "completed";
     for (const step of run.steps) step.status = "completed";
     run.steps[2].loopNotes = { ...source.steps[0].loopNotes!, criticGroup: 4 };
+    run.steps[2].events = source.steps[0].events;
+    Object.assign(run.steps[3], { status: "skipped", events: source.steps[1].events });
     writeRun("acme", "desk", run);
 
     const rerun = await rerunFrom("acme", "desk", run.id, { step: 3 });
     assert.equal(rerun.steps.length, 4);
     assert.deepEqual(rerun.steps[2].loopNotes, { ...run.steps[2].loopNotes, sourceRun: run.id });
+  }));
+
+test("Rerun refreshes the writer by template position after a subflow reshape", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, source } = reviewFixture();
+    const child = path.join(path.dirname(flowFile), "prepare.md");
+    fs.writeFileSync(child, "1. [[writer]] — outline\n   each: lines\n2. [[writer]] — sources\n");
+    fs.writeFileSync(flowFile, "1. [[writer]] — research\n2. [[flow:prepare]]\n3. [[writer]] — draft\n4. [[critic]] — review\n   loop: 2\n   until: APPROVED\n");
+    const run = createFlowRun("acme", "desk", loadFlow("acme", "desk", "review")!.steps, "review", "queued");
+    run.status = "completed";
+    for (const step of run.steps) step.status = "completed";
+    run.steps[1].status = "skipped";
+    run.steps.splice(2, 0, { ...run.steps[1], each: undefined, item: "first item", status: "completed" });
+    run.steps[4].loopNotes = { ...source.steps[0].loopNotes!, criticGroup: run.steps[5].group };
+    run.steps[4].events = source.steps[0].events;
+    Object.assign(run.steps[5], { status: "skipped", events: source.steps[1].events });
+    writeRun("acme", "desk", run);
+
+    fs.writeFileSync(child, "1. [[writer]] — sources\n1. [[writer]] — revised outline\n");
+    fs.writeFileSync(flowFile, fs.readFileSync(flowFile, "utf8").replace("— draft", "— revised draft"));
+    const rerun = await rerunFrom("acme", "desk", run.id, { step: 5 });
+    assert.equal(rerun.steps[4].instruction, "revised draft");
+    assert.equal(rerun.steps[4].loopNotes?.sourceRun, run.id);
+    assert.equal(rerun.steps[5].loopNotes, undefined);
   }));
 
 test("Rerun passes the parent flow's start hooks when a subflow cannot expand", async () =>
@@ -1623,10 +1788,10 @@ test("A carried writer's fan-out critique stays attributed to the issuing run", 
     writeRun("acme", "desk", fromCritic);
 
     const fromWriter = await rerunFrom("acme", "desk", fromCritic.id, { step: 1 });
-    assert.deepEqual(fromWriter.steps[0].loopNotes, expected);
+    assert.equal(fromWriter.steps[0].loopNotes, undefined);
   }));
 
-test("Rerun retains fan-out critique when a retry fails before review expands", async () =>
+test("Rerun drops inherited fan-out critique when a retry fails before review expands", async () =>
   await withWorkspace(async () => {
     const { flowFile, flow, source } = reviewFixture();
     const reviewer = source.steps[1];
@@ -1643,7 +1808,7 @@ test("Rerun retains fan-out critique when a retry fails before review expands", 
     writeRun("acme", "desk", rerun);
 
     const retry = await rerunFrom("acme", "desk", rerun.id, { step: 1 });
-    assert.deepEqual(retry.steps[0].loopNotes, rerun.steps[0].loopNotes);
+    assert.equal(retry.steps[0].loopNotes, undefined);
     assert.equal(retry.steps[1].loopRemaining, 2);
   }));
 
