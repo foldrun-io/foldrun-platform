@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseCron, cronMatches } from "../src/scheduler.ts";
+import { parseCron, cronMatches, nextFire } from "../src/scheduler.ts";
 import { resolveTimezone, localDate } from "../../foldrun-core/src/runner.ts";
 
 // 2026-08-31T23:30Z is already 1 September in Sydney (UTC+10).
@@ -37,6 +37,24 @@ test("timezone: in AGENTS.md wins; unset is UTC; an unknown name falls back to U
   }
 });
 
+test("the scheduler fires at local midnight for each timezone spelling", () => {
+  const cron = parseCron("0 0 * * *")!;
+  const from = new Date("2026-01-01T12:00:00Z");
+  for (const [zone, instant] of [
+    ["UTC+10", "2026-01-01T14:00:00Z"],
+    ["UTC-3:30", "2026-01-02T03:30:00Z"],
+    ["GMT+3", "2026-01-01T21:00:00Z"],
+    ["+10:00", "2026-01-01T14:00:00Z"],
+    ["UTC+0:01", "2026-01-01T23:59:00Z"],
+    ["Australia/Sydney", "2026-01-01T13:00:00Z"],
+    ["", "2026-01-02T00:00:00Z"],
+  ]) {
+    const expected = new Date(instant);
+    assert.equal(cronMatches(cron, expected, zone), true, zone);
+    assert.deepEqual(nextFire(cron, from, zone), expected, zone);
+  }
+});
+
 test("the zone formatter is reused, so a long cron walk stays cheap", () => {
   // The settings page previews the next fire by walking forty days a minute
   // at a time. `zoned` built a fresh Intl.DateTimeFormat for every one of
@@ -48,7 +66,7 @@ test("the zone formatter is reused, so a long cron walk stays cheap", () => {
   const start = Date.UTC(2026, 8, 1);
   // Count formatters made during the walk instead of timing it: a timing
   // bar measured the machine (632ms on a hosted CI runner, under 100 on a
-  // laptop). With the cache it is at most one, for the zone's first use.
+  // laptop). Only the first use needs an IANA validation and a wall-clock formatter.
   const Real = Intl.DateTimeFormat;
   let made = 0;
   (Intl as { DateTimeFormat: unknown }).DateTimeFormat = new Proxy(Real, {
@@ -70,5 +88,5 @@ test("the zone formatter is reused, so a long cron walk stays cheap", () => {
     (Intl as { DateTimeFormat: unknown }).DateTimeFormat = Real;
   }
   assert.equal(hits, 17, "three mornings a week over forty days");
-  assert.ok(made <= 1, `${made} formatters made for one zone over 57,600 minutes — is the formatter cache gone?`);
+  assert.ok(made <= 2, `${made} formatters made for one zone over 57,600 minutes — is the formatter cache gone?`);
 });
