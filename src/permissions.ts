@@ -50,9 +50,9 @@ export const ASSIGNABLE: readonly Role[] = ["viewer", "editor", "admin"];
  */
 export const ACTIONS = {
   /** Read anything in the account: workspaces, runs, files, history, usage. */
-  "workspace:read": "viewer",
+  "project:read": "viewer",
   /** Change a project's source: files, storage, evals, flows, agents, deploys, git push (not its instructions; the library is instructions:write). */
-  "workspace:write": "editor",
+  "project:write": "editor",
   /** Start, stop, re-run, approve or promote a run; test a tool. */
   "run:start": "editor",
   /** Send a folder from your own machine for a run to work on (a snapshot,
@@ -65,7 +65,7 @@ export const ACTIONS = {
    *  scripts, evals, memory, a gallery install, moving a file to shared). */
   "instructions:write": "admin",
   /** Create, rename or delete a workspace; rotate its hook. */
-  "workspace:manage": "admin",
+  "project:manage": "admin",
   /** Write or delete a secret; connect or disconnect an OAuth credential. */
   "secrets:write": "admin",
   /** Invite; remove or re-role members below admin. */
