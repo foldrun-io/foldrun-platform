@@ -1,3 +1,4 @@
+import { resolveCaps } from "../../foldrun-core/src/caps.ts";
 // What an account may run, and how much it may spend: the engine's limits.
 //
 // Queue lanes (`priority:`), how many runs at once (`concurrency:`) and spend
@@ -186,7 +187,6 @@ const positive = (v: unknown): number | null => {
   const n = Number(v);
   return v !== undefined && v !== null && v !== "" && Number.isFinite(n) && n > 0 ? n : null;
 };
-const lower = (a: number | null, b: number | null) => (a === null ? b : b === null ? a : Math.min(a, b));
 
 /**
  * The account's compute pool and step maximum. Per figure: the operator's
@@ -211,9 +211,8 @@ export async function accountCompute(tenant: string, env = settingsEnv()): Promi
   } catch {
     // no account file — nothing of its own
   }
-  const vcpu = lower(ceiling.vcpu, positive(own.vcpu));
-  const memGiB = lower(ceiling.memGiB, positive(own.memGiB));
-  const diskGiB = lower(ceiling.diskGiB, positive(own.diskGiB));
+  const { values } = resolveCaps([{ source: "plan or install", values: ceiling }, { source: "team", values: own }]);
+  const { vcpu = null, memGiB = null, diskGiB = null } = values;
   const lowered =
     (own.vcpu !== undefined && vcpu === own.vcpu && vcpu !== ceiling.vcpu) ||
     (own.memGiB !== undefined && memGiB === own.memGiB && memGiB !== ceiling.memGiB) ||

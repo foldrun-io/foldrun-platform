@@ -1,3 +1,6 @@
+import { readCompute } from "../../foldrun-core/src/resources.ts";
+import { capRefusal, resolveCaps } from "../../foldrun-core/src/caps.ts";
+import { launchBudgetOf, runBudgetOverride } from "../../foldrun-core/src/run-budget.ts";
 // The run queue. A job is a file; claiming it is renaming it. That is the
 // whole mechanism, and it is chosen to match how everything else here works:
 // the run record on disk is already the source of truth for a run's state,
@@ -38,6 +41,7 @@ import { ensureBaseline, headRevision } from "../../foldrun-core/src/history.ts"
 import { syncFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { resolveAgentPath } from "../../foldrun-core/src/confine.ts";
@@ -63,12 +67,12 @@ import {
   summarizeRun,
   type FlowStep,
   type RunRecord,
-  isSplicedRecord,
+  isSplicedRecord, rewindReachableSteps,
   markerPresent,
   whenRowsPath,
 } from "../../foldrun-core/src/store.ts";
 import {
-  loadFlow, createFlowRun, buildFlowRun, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers,
+  loadFlow, createFlowRun, buildFlowRun, launchCaps, launchAllowedHosts, launchBudgetCeiling, newRunId, driveRun, drivingRuns, runNeedsOf, unknownRunNeeds, disarmRunLengthTimers,
   saysUntilMarker,
 } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
@@ -80,7 +84,7 @@ import { billingMetrics } from "./billing-metrics.ts";
 import { egressUrl, renewEgressLeases, startEgressProxy } from "./egress-proxy.ts";
 import { sendRunNotification } from "../../foldrun-core/src/notify.ts";
 import { fireChainedFlows } from "../../foldrun-core/src/triggers.ts";
-import { accountCodeSessions, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
+import { accountCodeSessions, accountCompute, accountConcurrency, accountPriority, accountWeight, assertWaitingRoom, isCodeTurn, priorityWeight } from "./limits.ts";
 import { billing } from "./billing.ts";
 import { abortReservation, bindReservation, bindReservationOn, heldUsd, releaseReservation, reserveAdmission, sweepReservations } from "./reservations.ts";
 import { BillingRefusal, dispatchRefusal } from "./entitlement.ts";
@@ -593,6 +597,26 @@ function settledAbort(answer: unknown): boolean {
  * Create a `queued` run and line it up for a worker. The record exists on
  * disk before the job does, so a claimed job always finds its run.
  */
+export async function checkLaunchCaps(
+  tenant: string, workspace: string, steps: Parameters<typeof launchCaps>[2],
+  flow: Parameters<typeof launchCaps>[3], raw: unknown, inherited?: Record<string, unknown>,
+) {
+  const result = launchCaps(tenant, workspace, steps, flow, raw, inherited);
+  if (result?.compute !== undefined && process.env.FOLDRUN_RUN_ISOLATION !== "k8s") {
+    throw capRefusal("compute", "an executor that enforces a run compute pool");
+  }
+  if (raw && typeof raw === "object" && "compute" in raw) {
+    const { vcpu, memGiB, diskGiB } = await accountCompute(tenant);
+    const { raised } = resolveCaps([
+      { source: "account", values: { vcpu, memGiB, diskGiB } },
+      { source: "run", values: { ...readCompute(raw.compute).value } },
+    ]);
+    const first = raised[0];
+    if (first) throw capRefusal(`compute.${first.key}`, first.ceiling);
+  }
+  return result;
+}
+
 export async function enqueueFlowRun(
   tenant: string,
   workspace: string,
@@ -652,9 +676,10 @@ export async function enqueueFlowRun(
     payer?: string | null;
     /** FOL-695: the hosts the run is held to (RunRecord.allowedHosts). */
     allowedHosts?: string[];
-    /** FOL-669: the start's own budget, USD, over the flow's; null: none
-     *  for this run (RunRecord.budgetUsd, budgetAsked). */
+    /** A budget in USD at or below the target's configured ceiling. */
     budget?: number | null;
+    policyFlow?: string;
+    caps?: unknown;
     /** FOL-686: asked at the last moment, just before the record is written:
      *  false and no run is made (a held trigger connection's holder let go). */
     fence?: () => boolean;
@@ -666,6 +691,10 @@ export async function enqueueFlowRun(
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
   assertHeldRunsOn(opts.allowedHosts);
+  if (opts.caps !== undefined) {
+    const policy = loadFlow(tenant, workspace, opts.policyFlow ?? flowName);
+    await checkLaunchCaps(tenant, workspace, steps, policy, opts.caps);
+  }
   if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.inheritedCustomer ? { inherited: true } : opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Session messages are bound to the run's id before its record exists:
   // no crash after this leaves them claimable by a second turn — at worst
@@ -680,7 +709,7 @@ export async function enqueueFlowRun(
     if (opts.fence && !opts.fence()) throw Object.assign(new Error(`${flowName}: the connection that asked is no longer held here — nothing started`), { status: 409, code: "fenced" });
     return createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
-      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}), effortOverride: opts.effortOverride },
+      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}), effortOverride: opts.effortOverride, policyFlow: opts.policyFlow, caps: opts.caps, computeAdmission: true },
       // An A2A task's correlation (flow-admission.ts): on the record from
       // its first write, so no worker can see the run without it.
       opts.a2a,
@@ -1170,7 +1199,7 @@ export async function startFlowFromStep(
   fromStep: number, // the step number as the flow file numbers it — a GROUP,
   //                   so "from step 3" keeps all of step 3's parallel agents
   startedBy: string | null = null,
-  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; /** In/Out S3: the run.before hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void>; /** The flow as the caller read it (and asked its run.before hooks about): run as is, never read again (Codex S3 r3). */ flow?: ReturnType<typeof listWorkspaceFlows>[number] } = {},
+  opts: { test?: boolean; /** FOL-668 */ fresh?: boolean; customer?: string; /** Plan limits slice 1b: when the request was let in. */ authorizedAt?: number; /** FOL-595: who pays (a user id). */ payer?: string | null; /** FOL-695: RunRecord.allowedHosts. */ allowedHosts?: string[]; /** FOL-669: the start's own budget. */ budget?: number | null; caps?: unknown; /** In/Out S3: the run.before hooks, as enqueueFlowRun's. */ beforeAdmit?: () => Promise<void>; /** The flow as the caller read it (and asked its run.before hooks about): run as is, never read again (Codex S3 r3). */ flow?: ReturnType<typeof listWorkspaceFlows>[number] } = {},
 ): Promise<RunRecord> {
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.customer) await admitCustomerStart(tenant, opts.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
@@ -1182,19 +1211,15 @@ export async function startFlowFromStep(
   }
   await assertAccountActive(tenant);
   await assertNotPaused(tenant, workspace);
+  if (opts.caps !== undefined) await checkLaunchCaps(tenant, workspace, rewindReachableSteps(flow.steps, step => step.group >= fromStep), flow, opts.caps);
   // Who asked, same as a plain start: a person who starts a gated flow from
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}), effortOverride: flow.effort }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts, opts.budget, flow.model);
-    for (const step of r.steps) {
-      if (step.group < fromStep) {
-        step.status = "skipped";
-        step.skipReason = `started from step ${fromStep}`;
-      }
-    }
-    writeRun(tenant, workspace, r);
-    return r;
+    return createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, {
+      test: isTestRun(tenant, workspace, flowName, opts), fresh: opts.fresh, effortOverride: flow.effort,
+      caps: opts.caps, computeAdmission: true, fromGroup: fromStep,
+    }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts, opts.budget, flow.model);
   }, opts.customer, opts.payer ?? null, opts.beforeAdmit);
   try {
     await enqueue({ tenant, workspace, runId: run.id }, { first: true });
@@ -1257,6 +1282,9 @@ export async function rerunFrom(
    *  place of the flow's (FOL-72 step 6) — try a fix before writing it in. */
   opts: {
     instruction?: string;
+    budget?: unknown;
+    caps?: unknown;
+    allowedHosts?: unknown;
     /** FOL-595: who pays for the re-run (a user id): whoever asked for it,
      *  never the source run's payer. Unset: unattributed. */
     payer?: string | null;
@@ -1310,7 +1338,7 @@ export async function rerunFrom(
   // A blocked end customer's run is not re-run either (FOL-168).
   if (source.customer) await admitCustomerStart(tenant, source.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
   // Nor a held one while held runs are off (FOL-695).
-  assertHeldRunsOn(source.allowedHosts);
+
   // FOL-703: nor one that needs a feature this release does not hold — the
   // re-run would drop what it does not know to copy and run wider.
   const unknownNeeds = unknownRunNeeds(source);
@@ -1328,22 +1356,29 @@ export async function rerunFrom(
   // only where the agent still agrees; a reshaped flow falls back to the
   // recorded step, because guessing at alignment would rewrite the wrong
   // step's orders. Carried steps keep their history either way — they ran.
-  const parentFlow = listWorkspaceFlows(tenant, workspace).find((f) => f.name === source.flow);
-  let currentFlow = parentFlow ?? null;
-  if (parentFlow?.steps.some((s) => s.subflow)) {
+  const flows = listWorkspaceFlows(tenant, workspace);
+  const policyFlow = flows.find(f => f.name === (source.policyFlow ?? source.flow));
+  let expandedPolicy = policyFlow ?? null;
+  if (policyFlow?.steps.some(step => step.subflow)) {
     try {
-      currentFlow = loadFlow(tenant, workspace, source.flow);
+      expandedPolicy = loadFlow(tenant, workspace, policyFlow.name);
     } catch {
-      // The parent still supplies hooks when the recorded steps supply the layout.
-      currentFlow = null;
+      // The parent still supplies policy when the recorded steps supply the layout.
+      expandedPolicy = null;
     }
   }
+  const currentFlow = source.policyFlow ? null : expandedPolicy;
+  const budgetCeiling = resolveCaps([
+    { source: "source run", values: { budget: launchBudgetOf(source) } },
+    { source: "current flow", values: { budget: policyFlow?.budget ?? (/^(adhoc|cli|eval):/.test(source.flow) && !source.policyFlow ? launchBudgetCeiling(tenant, workspace, source.flow, source.steps[idx].agent) : null) } },
+  ]).values.budget ?? null;
+  const budget = runBudgetOverride(opts.budget, budgetCeiling);
+
   const templates = source.steps.filter((st) => !st.item && !isSplicedRecord(st) && !st.pickOf);
-  const freshStep = (runIdx: number) => {
-    if (!currentFlow) return null;
-    if (templates.length !== currentFlow.steps.length) return null;
+  const freshStep = (runIdx: number, flow = currentFlow) => {
+    if (!flow || templates.length !== flow.steps.length) return null;
     const tIdx = templates.indexOf(source.steps[runIdx]);
-    const now_ = currentFlow.steps[tIdx];
+    const now_ = flow.steps[tIdx];
     return now_ && now_.agent === source.steps[runIdx].agent ? now_ : null;
   };
   // Every option a flow step carries onto its run record (createRun in core),
@@ -1362,7 +1397,7 @@ export async function rerunFrom(
     onFail: f.onFail, waitSecs: f.waitSecs, waitFor: f.waitFor, ask: f.ask,
     preview: f.preview, delegate: f.delegate, output: f.output,
     schema: f.schema, schemaPath: f.schemaPath, parallel: f.parallel,
-    maxTurns: f.maxTurns, limits: f.limits,
+    maxTurns: f.maxTurns, limits: f.limits, nestedCaps: f.nestedCaps,
     // FOL-668: what the step is handed and whether it may reuse, as the flow says now.
     context: f.context, inputs: f.inputs, reuse: f.reuse,
     // FOL-708: the command as the flow says now, never the source run's (a fixed run: must run fixed).
@@ -1374,9 +1409,9 @@ export async function rerunFrom(
   // One instance of a fan-out re-expands from its template: the task that runs is the template's (Codex S3 r2).
   const runsAt = source.steps[idx].item ? Math.max(0, source.steps.findIndex((st) => st.group === source.steps[idx]!.group && !st.item && !isSplicedRecord(st))) : idx;
   const rerunStart: RerunStart = {
-    target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.flow },
+    target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.policyFlow ?? source.flow },
     // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
-    flowHooks: !adhoc && parentFlow ? flowStartHooks(parentFlow) : undefined,
+    flowHooks: !adhoc && policyFlow ? flowStartHooks(policyFlow) : undefined,
     rerunOf: source.id,
     from: idx + 1,
     instruction: edited,
@@ -1414,9 +1449,16 @@ export async function rerunFrom(
   const carriedJobs = new Set(source.steps.slice(0, idx).flatMap((st) => (st.delegations ?? []).map((d) => d.id)));
   for (let i = 0; i < source.steps.length; i++) {
     const s = source.steps[i];
+    const nestedCaps = [...(s.nestedCaps ?? [])];
+    const current = freshStep(s.pickOf ? chooserOf(i) : i, expandedPolicy);
+    for (const front of current?.nestedCaps ?? []) {
+      if (!nestedCaps.some(previous => isDeepStrictEqual(previous, front))) nestedCaps.push(front);
+    }
+    const heldNestedCaps = nestedCaps.length ? nestedCaps : undefined;
     if (i < idx || (s.subagentOf && s.delegation && carriedJobs.has(s.delegation))) {
       steps.push({
         ...s,
+        nestedCaps: heldNestedCaps,
         // Its events are replaced below: an empty choice recorded only as an event (before pickedNone) moves onto the record.
         ...(s.delegated && !s.pickedNone && s.events?.some((e) => e.text?.startsWith("delegate: chose nobody")) ? { pickedNone: true } : {}),
         carriedFrom: runId,
@@ -1455,6 +1497,7 @@ export async function rerunFrom(
     const step = { ...(fresh ? { ...s, ...freshOptions(fresh) } : s), ...(i === idx && edited ? { instruction: edited } : {}) };
     steps.push({
       ...step,
+      nestedCaps: heldNestedCaps,
       // Resolve settings afresh even if the flow changed shape and this step could not be matched.
       model: undefined, models: undefined, effort: undefined, modelSource: undefined, effortSource: undefined,
       requestModel: undefined, requestEffort: undefined, requestedEffort: undefined,
@@ -1486,6 +1529,7 @@ export async function rerunFrom(
       // ref made the runner try to re-attach ("sandbox foldrun-run-… is
       // gone — the step cannot be resumed") instead of renting a fresh one.
       sandbox: null,
+      launchBudgetReservationUsd: undefined,
       carriedFrom: undefined,
       // So are the bytes its sandboxes moved: this run's goes add their own
       // (Codex, 3 Dec 2026 — copied, a re-run billed the source's again).
@@ -1607,6 +1651,30 @@ export async function rerunFrom(
     }
   }
 
+  const runnable = rewindReachableSteps(steps, step => step.status === "pending");
+  const inheritedFlowCaps = [...(source.inheritedFlowCaps ?? [])];
+  if (source.flowCaps && !isDeepStrictEqual(source.flowCaps, policyFlow?.caps) &&
+      !inheritedFlowCaps.some(front => isDeepStrictEqual(front, source.flowCaps))) inheritedFlowCaps.push(source.flowCaps);
+  const ceilingCompute = resolveCaps([
+    { source: "source run", values: { ...source.compute } },
+    { source: "current flow", values: { ...policyFlow?.compute } },
+  ]).values;
+  const capPolicy = { caps: policyFlow?.caps, inheritedFlowCaps, compute: ceilingCompute };
+  if (opts.allowedHosts === null && source.allowedHosts) {
+    throw capRefusal("allowedHosts", source.allowedHosts.join(", ") || "no hosts");
+  }
+  const allowedHosts = opts.allowedHosts === undefined ? source.allowedHosts :
+    launchAllowedHosts(tenant, workspace, runnable, capPolicy, opts.allowedHosts);
+  if (source.allowedHosts && allowedHosts?.some(host => !source.allowedHosts!.includes(host))) {
+    throw capRefusal("allowedHosts", source.allowedHosts.join(", ") || "no hosts");
+  }
+  assertHeldRunsOn(allowedHosts);
+  const runCaps = await checkLaunchCaps(tenant, workspace, runnable, capPolicy, opts.caps, source.runCaps);
+  const compute = resolveCaps([
+    { source: "flow", values: ceilingCompute },
+    { source: "run", values: { ...readCompute(runCaps?.compute).value } },
+  ]).values;
+
   const run = await admit(tenant, workspace, source.flow, () => {
     const r: RunRecord = {
       id: `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1644,7 +1712,16 @@ export async function rerunFrom(
       // FOL-168: for the same end customer.
       ...(source.customer ? { customer: source.customer } : {}),
       // FOL-695: held to the same hosts — a re-run never runs wider.
-      ...(source.allowedHosts ? { allowedHosts: source.allowedHosts } : {}),
+      ...(source.policyFlow ? { policyFlow: source.policyFlow } : {}),
+      ...(runCaps ? { runCaps } : {}),
+      ...(Object.keys(compute).length ? { compute } : {}),
+      ...(capPolicy.caps ? { flowCaps: capPolicy.caps } : {}),
+      ...(inheritedFlowCaps.length ? { inheritedFlowCaps } : {}),
+      launchBudgetUsd: budget ?? budgetCeiling,
+      budgetUsd: budget ?? budgetCeiling,
+      ...(budget !== undefined ? { budgetFrom: "run" as const, budgetAsked: budget }
+        : budgetCeiling !== null ? { budgetFrom: source.budgetFrom ?? "flow" } : {}),
+      ...(allowedHosts ? { allowedHosts } : {}),
       // FOL-703: and needs what the source needed, and what it carries.
       ...(runNeedsOf(source).length ? { needs: runNeedsOf(source) } : {}),
       // FOL-595: who asked for the re-run pays for it, as they started it.
