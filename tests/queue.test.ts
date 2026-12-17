@@ -1451,6 +1451,51 @@ test("Rerun seeds only a send-back from the source reviewer's latest attempt", a
     assert.equal(inherited.steps[0].loopNotes, undefined);
   }));
 
+test("Rerun preserves a pending reviewer's send-back on a failed run", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow, source } = reviewFixture();
+    const critic = source.steps[1];
+    critic.status = "pending";
+    critic.tryEventsFrom = 0;
+    fs.writeFileSync(flowFile, flow);
+    writeRun("acme", "desk", source);
+    const rewound = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(rewound.steps[0].loopNotes?.sourceRun, source.id);
+
+    critic.tryEventsFrom = critic.events.length;
+    writeRun("acme", "desk", source);
+    const older = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(older.steps[0].loopNotes, undefined);
+
+    critic.tryEventsFrom = 0;
+    source.status = "completed";
+    writeRun("acme", "desk", source);
+    const completed = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(completed.steps[0].loopNotes, undefined);
+  }));
+
+test("Rerun preserves a send-back when the writer's later model output resembles a loop event", async () =>
+  await withWorkspace(async () => {
+    const { flowFile, flow, source } = reviewFixture();
+    source.steps[0].events.push({ t: source.startedAt, type: "text", text: "loop: sent back to fix the citation." });
+    fs.writeFileSync(flowFile, flow);
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(rerun.steps[0].loopNotes?.sourceRun, source.id);
+  }));
+
+for (const step of [0, 1]) {
+  test(`Rerun requires a runner event for the ${step === 0 ? "writer" : "reviewer"} side of a send-back`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      source.steps[step].events[0].type = "text";
+      fs.writeFileSync(flowFile, flow);
+      writeRun("acme", "desk", source);
+      const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(rerun.steps[0].loopNotes, undefined);
+    }));
+}
+
 test("Rerun seeds a routed review after its actual rewind and a failed revision", async () =>
   await withWorkspace(async () => {
     const { flowFile, flow } = reviewFixture();
@@ -1611,6 +1656,22 @@ for (const option of ["each", "when"] as const) {
         const shadowed = await rerunFrom("acme", "desk", source.id, { step: 1 });
         assert.equal(shadowed.steps[0].loopNotes, undefined, `CSV contents before rerun: ${JSON.stringify(contents)}`);
       }
+    }));
+
+  test(`Rerun preserves critique when an earlier ${option}: rows of case points outside the workspace`, async () =>
+    await withWorkspace(async () => {
+      const { flowFile, flow, source } = reviewFixture();
+      const outside = "../../../desk-other/input.csv";
+      source.steps[1].case = "READY";
+      source.steps.splice(1, 0, {
+        ...source.steps[1], agent: "peer", loop: undefined, until: undefined,
+        ...(option === "each" ? { each: "rows", eachPath: outside } : { when: `rows of ${outside}` }),
+      });
+      const peer = `2. [[peer]]\n   case: READY\n   ${option}: rows of ${outside}\n`;
+      fs.writeFileSync(flowFile, flow.replace("2. [[critic]]", peer + "2. [[critic]]") + "   case: READY\n");
+      writeRun("acme", "desk", source);
+      const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+      assert.equal(rerun.steps[0].loopNotes?.sourceRun, source.id);
     }));
 }
 

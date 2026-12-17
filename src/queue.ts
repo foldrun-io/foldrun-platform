@@ -40,6 +40,7 @@ import { mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { resolveAgentPath } from "../../foldrun-core/src/confine.ts";
 import { compactionNow, conversationSummariesSupported, type RunContext, type RunInput, type SessionMessage } from "../../foldrun-core/src/conversation.ts";
 import { holdRunInputs, sweepHeldInputs, MissingInput, type RunInputFile } from "../../foldrun-core/src/storage.ts";
 import { admitCustomerStart, withinOpenRuns } from "./customers.ts";
@@ -1553,12 +1554,17 @@ export async function rerunFrom(
       && (!reviewer.each || (reviewer.eachPath === sourceCritic.eachPath && reviewer.max === sourceCritic.max));
     // The rewind clears the reviewer's output. The trace records the actual
     // decision and the receiving writer, even if the run ends before another pass.
-    const sentBack = issuer?.loop && issuer.until && issuer.status === "skipped"
+    const sentBack = issuer?.loop && issuer.until
+      && (issuer.status === "skipped" || (issuer.status === "pending" && source.status === "failed"))
       && !saysUntilMarker(issuer.result ?? null, issuer.until)
       && issuer.events.slice(issuer.tryEventsFrom ?? 0).some((e) =>
-        e.text?.startsWith(`loop: result does not say "${issuer.until}" on a line of its own — winding back one group`))
-      && sourceWriter.events.findLast((e) => e.text?.startsWith("loop: sent back"))
+        e.type === "info" && e.text?.startsWith(`loop: result does not say "${issuer.until}" on a line of its own — winding back one group`))
+      && sourceWriter.events.findLast((e) => e.type === "info" && e.text?.startsWith("loop: sent back"))
         ?.text === `loop: sent back with [[${notes.from}]]'s notes (round ${notes.round} of ${notes.of})`;
+    const workspaceRoot = workspaceDir(tenant, workspace);
+    const csvWithinWorkspace = (agent: string, raw: string) =>
+      resolveAgentPath(workspaceRoot, path.join(workspaceRoot, "agents", agent), raw)
+        .startsWith(path.resolve(workspaceRoot) + path.sep);
     const reviewFollows = <T extends FlowStep>(
       layout: T[], worker: T, reviewer: T, original: (step: T, index: number) => Step | undefined,
     ) => {
@@ -1576,9 +1582,11 @@ export async function rerunFrom(
         // anywhere in the group suppresses a fallback reviewer.
         if (route && (!reviewer.case || i < reviewerIndex) && s.case && markerPresent(route, s.case)) {
           // The rerun writer can populate a CSV before the group expands or checks its conditions.
-          if (s.each === "rows" && s.eachPath) return true;
+          const whenPath = s.when ? whenRowsPath(s.when) : null;
+          if (whenPath !== null && !csvWithinWorkspace(s.agent, whenPath)) return false;
+          if (s.each === "rows" && s.eachPath) return csvWithinWorkspace(s.agent, s.eachPath);
           if ((!s.each || s.each === "lines")
-            && (!s.when || s.when === reviewer.when || whenRowsPath(s.when) !== null)) return true;
+            && (!s.when || s.when === reviewer.when || whenPath !== null)) return true;
         }
         if (i >= reviewerIndex || !s.loop || !s.until) return false;
         // The recorded critic was first to complete on that pass. An earlier
