@@ -376,7 +376,7 @@ test("a re-run takes the step's options from the flow too, not just its words", 
     fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
     fs.writeFileSync(
       path.join(ws, "flows/send.md"),
-      "---\nname: send\n---\n\n1. [[writer]] — write it\n   retry: 2\n2. [[checker]] — check it\n   on-fail: [[fixer]]\n   verify: contains: GOOD\n",
+      "---\nname: send\nmodel: sonnet\neffort: low\n---\n\n1. [[writer]] — write it\n   retry: 2\n2. [[checker]] — check it\n   retry: {times: 1, model: opus, effort: high}\n   on-fail: [[fixer]]\n   verify: contains: GOOD\n",
     );
     const source = {
       id: "run-opts", flow: "send", status: "failed",
@@ -385,7 +385,8 @@ test("a re-run takes the step's options from the flow too, not just its words", 
         { agent: "writer", instruction: "write it", group: 1, optional: false,
           status: "completed", events: [], result: "done", costUsd: 0.1 },
         { agent: "checker", instruction: "check it", group: 2, optional: false,
-          verify: "test -s old.md", timeout: 60,
+          verify: "test -s old.md", timeout: 60, model: "old", models: ["old"], effort: "max",
+          requestModel: "old", requestEffort: "max",
           status: "failed", events: [], result: "BAD", costUsd: 0.01 },
       ],
     } as unknown as RunRecord;
@@ -393,6 +394,15 @@ test("a re-run takes the step's options from the flow too, not just its words", 
 
     const rerun = await rerunFrom("acme", "desk", "run-opts", { step: 2 });
     assert.equal(rerun.steps[1].onFail, "fixer");
+    assert.equal(rerun.modelOverride, "sonnet");
+    assert.equal(rerun.effortOverride, "low");
+    assert.equal(rerun.steps[1].model, undefined);
+    assert.equal(rerun.steps[1].models, undefined);
+    assert.equal(rerun.steps[1].effort, undefined);
+    assert.equal(rerun.steps[1].requestModel, undefined);
+    assert.equal(rerun.steps[1].requestEffort, undefined);
+    assert.deepEqual(rerun.steps[1].retryModels, ["opus"]);
+    assert.equal(rerun.steps[1].retryEffort, "high");
     assert.notEqual(rerun.steps[1].verify, "test -s old.md");
     assert.ok(rerun.steps[1].verify, "the flow's verify reaches the re-run");
     // An option the flow no longer has is gone, not inherited.
@@ -1288,4 +1298,48 @@ test("FOL-668 r3: a re-run drops the old picks of a chooser it runs again, keeps
     writeRun("acme", "desk", { ...b, status: "completed", steps: b.steps.map((st) => ({ ...st, status: "completed" })) } as unknown as RunRecord);
     const c = await rerunFrom("acme", "desk", b.id, { step: 1 });
     assert.equal(c.steps[0]!.delegated, undefined);
+  }));
+
+test("a queued rerun pins an unset flow model across redeploy", async () =>
+  await withWorkspace(async () => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
+    const file = path.join(dir, "send.md");
+    const flow = "1!. [[writer]] — write\n";
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, flow);
+    writeRun("acme", "desk", {
+      id: "run-unset-model", flow: "send", status: "failed",
+      startedAt: "2026-08-26T00:00:00.000Z", finishedAt: "2026-08-26T00:10:00.000Z",
+      steps: [{ agent: "writer", instruction: "write", group: 1, optional: false, status: "failed", events: [], result: null, costUsd: null }],
+    });
+    const rerun = await rerunFrom("acme", "desk", "run-unset-model", { step: 1 });
+    fs.writeFileSync(file, "---\nmodel: opus\n---\n" + flow);
+    const queued = readRun("acme", "desk", rerun.id)!;
+    assert.equal(queued.modelOverride, null);
+    await driveRun("acme", "desk", queued, undefined, [], { parkOnApproval: true });
+    const parked = readRun("acme", "desk", rerun.id)!;
+    assert.equal(parked.modelOverride, null);
+    assert.equal(parked.steps[0].status, "awaiting-approval");
+  }));
+
+test("a rerun clears historical selections on reset steps in a reshaped flow", async () =>
+  await withWorkspace(async () => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "send.md"), "1. [[writer]] — write it\n2. [[checker]] — check it\n3. [[fixer]] — fix it\n");
+    const source = {
+      id: "run-reshaped", flow: "send", status: "failed",
+      startedAt: "2026-08-26T00:00:00.000Z", finishedAt: "2026-08-26T00:10:00.000Z",
+      steps: [
+        { agent: "writer", instruction: "write it", group: 1, status: "completed", events: [], result: "done", model: "carried-model" },
+        { agent: "checker", instruction: "original check", group: 2, status: "failed", events: [], result: "BAD",
+          model: "old-model", models: ["old-model", "old-retry"], effort: "max", requestModel: "old-model", requestEffort: "max" },
+      ],
+    } as unknown as RunRecord;
+    writeRun("acme", "desk", source);
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 2 });
+    assert.equal(rerun.steps[0].model, "carried-model");
+    const reset = rerun.steps[1];
+    assert.equal(reset.instruction, "original check");
+    assert.deepEqual([reset.model, reset.models, reset.effort, reset.requestModel, reset.requestEffort], Array(5).fill(undefined));
   }));

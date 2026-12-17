@@ -51,6 +51,7 @@ import {
   listWorkspaces,
   listRunSummaries,
   listFlows as listWorkspaceFlows,
+  REMOVED_SETTINGS,
   readRun,
   runStamp,
   writeRunIfUnchanged,
@@ -600,6 +601,8 @@ export async function enqueueFlowRun(
     /** FOL-668: every reuse: step runs fresh; its answers are still kept. */
     fresh?: boolean;
     notBefore?: string;
+    /** The flow effort at admission, including the absence of a default. */
+    effortOverride?: string | null;
     a2a?: { task: string; key: string };
     snapshot?: string;
     /** FOL-162: the conversation this run is a turn of, and what it was asked. */
@@ -672,7 +675,7 @@ export async function enqueueFlowRun(
     if (opts.fence && !opts.fence()) throw Object.assign(new Error(`${flowName}: the connection that asked is no longer held here — nothing started`), { status: 409, code: "fenced" });
     return createFlowRun(
       tenant, workspace, steps, flowName, "queued", tags, startedBy,
-      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) },
+      { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}), effortOverride: opts.effortOverride },
       // An A2A task's correlation (flow-admission.ts): on the record from
       // its first write, so no worker can see the run without it.
       opts.a2a,
@@ -1178,7 +1181,7 @@ export async function startFlowFromStep(
   // step 2 is still the person who started it, and the gate's "not your own
   // run" rule has to see that.
   const run = await admit(tenant, workspace, flowName, () => {
-    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}) }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts, opts.budget);
+    const r = createFlowRun(tenant, workspace, flow.steps, flowName, "queued", [], startedBy, { test: isTestRun(tenant, workspace, flowName, opts), ...(opts.fresh ? { fresh: true } : {}), effortOverride: flow.effort }, undefined, undefined, undefined, undefined, opts.customer, undefined, undefined, undefined, opts.payer ?? undefined, opts.allowedHosts, opts.budget, flow.model);
     for (const step of r.steps) {
       if (step.group < fromStep) {
         step.status = "skipped";
@@ -1335,7 +1338,9 @@ export async function rerunFrom(
   const freshOptions = (f: NonNullable<ReturnType<typeof freshStep>>) => ({
     instruction: f.instruction,
     optional: f.optional ?? false,
-    model: f.model, models: f.models, effort: f.effort, approve: f.approve,
+    retryModels: f.retryModels, retryEffort: f.retryEffort, flowModel: f.flowModel, flowEffort: f.flowEffort,
+    ignoredSettings: f[REMOVED_SETTINGS] ? Object.keys(f[REMOVED_SETTINGS]).filter(k => k !== "models") : undefined,
+    approve: f.approve,
     when: f.when, case: f.case, else: f.else,
     retry: f.retry, timeout: f.timeout, verify: f.verify,
     loop: f.loop, until: f.until,
@@ -1433,6 +1438,9 @@ export async function rerunFrom(
     const step = { ...(fresh ? { ...s, ...freshOptions(fresh) } : s), ...(i === idx && edited ? { instruction: edited } : {}) };
     steps.push({
       ...step,
+      // Resolve settings afresh even if the flow changed shape and this step could not be matched.
+      model: undefined, models: undefined, effort: undefined, modelSource: undefined, effortSource: undefined,
+      requestModel: undefined, requestEffort: undefined, requestedEffort: undefined,
       status: "pending",
       events: [],
       result: null,
@@ -1508,6 +1516,8 @@ export async function rerunFrom(
     const r: RunRecord = {
       id: `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       flow: source.flow,
+      ...(currentFlow ? { modelOverride: currentFlow.model, effortOverride: currentFlow.effort }
+        : { modelOverride: source.modelOverride, effortOverride: source.effortOverride }),
       // An edited compaction turn is an ordinary turn: it drops the compaction tag with the flag.
       tags: edited && source.context?.compaction ? source.tags?.filter((t) => t !== "compaction") : source.tags,
       status: "queued",

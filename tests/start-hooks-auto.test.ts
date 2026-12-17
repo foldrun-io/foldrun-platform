@@ -23,7 +23,7 @@ process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-start-
 const { listRuns, writeRun, parseFlow } = await import("../../foldrun-core/src/store.ts");
 type RunRecord = import("../../foldrun-core/src/store.ts").RunRecord;
 const { readTriggerEvents } = await import("../../foldrun-core/src/trigger-log.ts");
-const { fireChainedFlows } = await import("../../foldrun-core/src/triggers.ts");
+const { fireChainedFlows, fireStorageTriggers } = await import("../../foldrun-core/src/triggers.ts");
 const { runEval } = await import("../../foldrun-core/src/evals.ts");
 type EvalInfo = import("../../foldrun-core/src/evals.ts").EvalInfo;
 await import("../src/index.ts"); // the platform installed: starts go to its queue
@@ -192,7 +192,7 @@ test("a `once:` start asks too; busy, it is unmarked and fires on the next tick"
 });
 
 test("a watched page's change asks its hooks with the page as the task (door watch); refused, no run; busy, its last reading is put back and asked again", async () => {
-  const watch = `---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\nhooks: [gate]\n---\n1. [[a]] — read it\n`;
+  const watch = `---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\neffort: high\nhooks: [gate]\n---\n1. [[a]] — read it\n`;
   const p = project({ page: watch }, `export default (s) => s.door === "watch" && s.task.includes("v2") && !s.task.includes("forbidden") ? { allow: true } : { refuse: "not this change" }`);
   try {
     let body = "v1";
@@ -210,7 +210,7 @@ test("a watched page's change asks its hooks with the page as the task (door wat
     const kept = p.state().watches?.["acme/desk/page"]?.hash;
     setAutoHookBudgetForTests(null);
     await tick(at("08:02:40"));
-    assert.equal(runsOf("page").length, 1, "the change, read again, starts");
+    assert.deepEqual(runsOf("page").map(run => run.effortOverride), ["high"], "the change starts with the admitted effort");
     assert.notEqual(p.state().watches?.["acme/desk/page"]?.hash, kept, "and the reading moves on");
   } finally {
     p.done();
@@ -403,6 +403,26 @@ test("a busy fire is put back only while the schedule still holds what this tick
     });
     await tick(at("09:00:10"));
     assert.equal(p.state().lastFired["acme/desk/daily"], newer, "the newer holder's cursor is kept");
+  } finally {
+    p.done();
+  }
+});
+
+test("immediate chain and storage triggers pin deployed effort, including an unset default", async () => {
+  const p = project({
+    up: "---\nname: up\n---\n1. [[a]] — up\n",
+    next: "---\nname: next\ntrigger: flow\nafter: [[flow:up]]\neffort: high\n---\n1. [[a]] — next\n",
+    upload: "---\nname: upload\ntrigger: storage\npath: incoming/\n---\n1. [[a]] — read it\n",
+  }, "export default () => ({ allow: true })");
+  try {
+    const finished = {
+      id: "run-up", flow: "up", tags: [], status: "completed",
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), steps: [],
+    } as unknown as RunRecord;
+    assert.equal((await fireChainedFlows("acme", "desk", finished)).length, 1);
+    assert.equal((await fireStorageTriggers("acme", "desk", ["incoming/file.txt"], "api")).length, 1);
+    assert.deepEqual(runsOf("next").map(run => run.effortOverride), ["high"]);
+    assert.deepEqual(runsOf("upload").map(run => run.effortOverride), [null]);
   } finally {
     p.done();
   }

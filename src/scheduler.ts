@@ -1014,7 +1014,7 @@ const UNREADABLE_DOOR_WAIT_MS = 10 * 60_000;
 
 /** What a webhook burst's run depends on: a changed one is a different deploy. */
 const flowRevision = (f: FlowInfo) =>
-  JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
+  JSON.stringify({ trigger: f.trigger, hooks: f.hooks ?? null, steps: f.steps, overlap: f.overlap ?? null, model: f.model ?? null, effort: f.effort ?? null, debounce: f.debounce ?? null, idempotency: f.idempotency ?? null });
 
 /** The flow as deployed on disk. Undefined only when its folder is confirmed
  *  there and the flow is not in it; a folder that cannot be read throws, so
@@ -1153,7 +1153,8 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       // process with the worker, and firing five flows at one minute past
       // midnight should respect the same concurrency cap as everything else.
       const make = (id?: string) =>
-        enqueueFlowRun(d.tenant, d.workspace, flow.steps, flow.name, undefined, [], null, {
+        enqueueFlowRun(d.tenant, d.workspace, flow.steps, flow.name, flow.model, [], null, {
+          effortOverride: flow.effort,
           ...(spread ? { notBefore: new Date(now.getTime() + spread).toISOString() } : {}),
           ...(id && gate.request ? { id, request: gate.request } : {}),
           // FOL-796: a new run, so its run.before hooks are asked (door schedule).
@@ -1274,6 +1275,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
       }
       const make = (id?: string) =>
         enqueueFlowRun(w.tenant, w.workspace, withTask(flow.steps, "watched_content", body), flow.name, flow.model, ["watch"], null, {
+          effortOverride: flow.effort,
           ...(id && gate.request ? { id, request: gate.request } : {}),
           // FOL-796: a new run, so its run.before hooks are asked (door watch).
           start: { door: "watch", target: { kind: "flow", name: flow.name }, targetHooks: deployed.hooks, task: body },
@@ -1469,7 +1471,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
         // overlap: skip is held here too, under the flow's admission lock, as
         // every other start of it is (Codex r13): a refusal drops the burst.
         if (flow.overlap === "skip") return admitFlowRun({ tenant: b.tenant, workspace: b.workspace, flow, steps: withTask(flow.steps, burst.tag, body), tags: ["debounced"], id, request, ...(beforeAdmit ? { beforeCreate: beforeAdmit } : {}) });
-        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request, ...(beforeAdmit ? { beforeAdmit } : {}) });
+        return enqueueFlowRun(b.tenant, b.workspace, withTask(flow.steps, burst.tag, body), flow.name, flow.model, ["debounced"], null, { id, request, effortOverride: flow.effort, ...(beforeAdmit ? { beforeAdmit } : {}) });
       }, now.getTime());
       if (fired !== "made") continue; // made on an earlier tick (said then), another's, or ask again
       stamp("started", count > 1 ? `${count} events collapsed by debounce:` : "");
