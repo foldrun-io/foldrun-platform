@@ -3398,7 +3398,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // The same rule the catalogue offers it by (its tier map), and this pod's role.
         if (!bedrockReady() || !supplyCredentialSet("bedrock") || !xlate || !sendBody) {
           await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
-          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/account/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/team/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
         }
         try {
           const bh = supplyHostOf(provider);
@@ -3431,7 +3431,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // nothing. It said "for a
         // moment" and sent people to retry (dev, 20 Nov 2026). Still 503 — the
         // service, not the caller — with its own reason for the ops log.
-        return fail(res, 503, `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help; a model from another provider may work (foldrun account model prices, or GET /v1/account/model, lists what can be had)`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+        return fail(res, 503, `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help; a model from another provider may work (foldrun account model prices, or GET /v1/team/model, lists what can be had)`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
       }
       // Each provider's key in its own header, in its exact shape.
       else credential = sp.auth === "bearer" ? { authorization: `Bearer ${key}` } : { "x-api-key": key };
@@ -3879,7 +3879,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   // The call's own row (6 Dec 2026): a client reads what it was charged, as the platform metered it, from
-  // GET /v1/account/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
+  // GET /v1/team/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
   if (metered) out["foldrun-call-id"] = metered.id;
   res.writeHead(upstream.status, out);
   metered?.start(upstream.headers.get("content-type"));
