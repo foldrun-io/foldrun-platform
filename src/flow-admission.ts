@@ -71,9 +71,9 @@ export interface FlowStart {
   /** FOL-695: the hosts the run is held to, checked (runHostsProblem).
    *  `[]`: no host. Absent: as the agents' network: allows. */
   allowedHosts?: string[];
-  /** FOL-669: the start's own budget, USD (checked: budgetAmountProblem);
-   *  null: none for this run. Absent: the flow's. */
-  budget?: number | null;
+  /** The start's budget in USD, at or below the flow's ceiling. */
+  budget?: number;
+  caps?: unknown;
   /** FOL-595: the member who pays (a user id) — the person who started it,
    *  in the browser or with their own `foldrun login` key. Unset for
    *  automation and other keys: unattributed. */
@@ -159,10 +159,11 @@ export async function admitFlowRun(start: FlowStart): Promise<RunRecord> {
       if (start.inputs?.length) throw new AdmissionRefused("inputs and from can't be combined: the inputs go to the first step, which from skips", 400, "bad-from");
     }
     if (from > 1) {
-      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}), ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}), flow });
+      return startFlowFromStep(tenant, workspace, flow.name, from, start.startedBy ?? null, { test: start.test, caps: start.caps, ...(start.fresh ? { fresh: true } : {}), ...(start.customer ? { customer: start.customer, ...(start.authorizedAt !== undefined ? { authorizedAt: start.authorizedAt } : {}) } : {}), ...(start.payer ? { payer: start.payer } : {}), ...(start.allowedHosts ? { allowedHosts: start.allowedHosts } : {}), ...(start.budget !== undefined ? { budget: start.budget } : {}), ...(start.beforeCreate ? { beforeAdmit: start.beforeCreate } : {}), flow });
     }
     return enqueueFlowRun(tenant, workspace, start.steps ?? flow.steps, flow.name, flow.model, start.tags ?? [], start.startedBy ?? null, {
       test: start.test,
+      caps: start.caps,
       effortOverride: flow.effort,
       ...(start.fresh ? { fresh: true } : {}),
       ...(start.a2a ? { a2a: start.a2a } : {}),

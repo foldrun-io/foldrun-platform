@@ -186,3 +186,23 @@ test("a run record with no index entry that cannot be read: no takeover, no admi
   assert.equal(Tasks.runOfA2aTask("acme", "desk", task.id), null);
   assert.equal(await Tasks.retakeA2aTask("acme", task.id, new Date(Date.now() - 60_000)), true);
 });
+
+test("a partial start validates caps and hosts only on the groups it will run", async t => {
+  const file = path.join(ws, "flows/partial-caps.md");
+  fs.mkdirSync(path.join(ws, "agents/strict"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "agents/strict/agent.md"), "---\nmax_turns: 5\nnetwork: none\n---\nWork.\n");
+  fs.writeFileSync(file, "---\nmax_turns: 20\n---\n1. [[strict]] earlier\n2. [[writer]] later\n");
+  const flow = loadFlow("acme", "desk", "partial-caps")!;
+  const oldHeld = process.env.FOLDRUN_HELD_RUNS;
+  process.env.FOLDRUN_HELD_RUNS = "1";
+  t.after(() => {
+    if (oldHeld === undefined) delete process.env.FOLDRUN_HELD_RUNS;
+    else process.env.FOLDRUN_HELD_RUNS = oldHeld;
+  });
+  const allowedHosts = ["outside.example.test"];
+  const run = await admitFlowRun({ tenant: "acme", workspace: "desk", flow, from: 2, caps: { max_turns: 10 }, allowedHosts });
+  assert.deepEqual(run.allowedHosts, allowedHosts);
+  assert.deepEqual(readRun("acme", "desk", run.id)?.steps.map(s => s.status), ["skipped", "pending"]);
+  assert.deepEqual(run.runCaps, { max_turns: 10 });
+  await assert.rejects(admitFlowRun({ tenant: "acme", workspace: "desk", flow, caps: { max_turns: 10 } }), { code: "cap_override" });
+});

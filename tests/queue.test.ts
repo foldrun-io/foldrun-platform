@@ -1831,3 +1831,129 @@ test("Rerun preserves critique from an unchanged single-instance fan-out reviewe
     const changed = await rerunFrom("acme", "desk", source.id, { step: 1 });
     assert.equal(changed.steps[0].loopNotes, undefined);
   }));
+
+test("reruns keep the recorded flow caps and compute pool when the flow changes", async () => {
+  await withWorkspace(async () => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
+    fs.mkdirSync(dir);
+    const file = path.join(dir, "cap.md");
+    const edit = (front: string, timeout: number) => {
+      fs.writeFileSync(file, `---\n${front}\n---\n1. [[flow:child]]\n`);
+      fs.writeFileSync(path.join(dir, "child.md"), `---\ntimeout: ${timeout}s\n---\n1. [[writer]] work\n`);
+    };
+    edit("max_turns: 10\ncompute: {vcpu: 2}", 15);
+    const source = createFlowRun("acme", "desk", loadFlow("acme", "desk", "cap")!.steps, "cap", "running");
+    writeRun("acme", "desk", { ...source, status: "completed", finishedAt: new Date().toISOString() });
+    edit("max_turns: 20\ncompute: {vcpu: 4}", 20);
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { max_turns: 11 } }), { code: "cap_override" });
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { compute: { vcpu: 3 } } }), { code: "cap_override" });
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { timeout: "16s" } }), { code: "cap_override" });
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.deepEqual(rerun.compute, { vcpu: 2 });
+    assert.equal(rerun.inheritedFlowCaps?.[0].max_turns, 10);
+    assert.deepEqual(readRun("acme", "desk", rerun.id)?.inheritedFlowCaps, rerun.inheritedFlowCaps);
+  });
+});
+
+test("rerun admission uses rebuilt pending steps, including a recorded fallback", async () => {
+  await withWorkspace(async () => {
+    const root = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(root, "agents/strict"), { recursive: true });
+    fs.mkdirSync(path.join(root, "flows"));
+    fs.writeFileSync(path.join(root, "agents/strict/agent.md"), "---\nmax_turns: 5\nnetwork: none\n---\nWork.\n");
+    const flow = path.join(root, "flows/f.md");
+    fs.writeFileSync(flow, "1. [[strict]] first\n2. [[writer]] second\n");
+    const source = createFlowRun("acme", "desk", loadFlow("acme", "desk", "f")!.steps, "f", "running");
+    for (const step of source.steps) step.status = "completed";
+    writeRun("acme", "desk", { ...source, status: "completed", finishedAt: new Date().toISOString() });
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 2 }, null, { caps: { max_turns: 10 } });
+    assert.equal(rerun.steps[0].carriedFrom, source.id);
+    assert.deepEqual(rerun.runCaps, { max_turns: 10 });
+    fs.writeFileSync(flow, "1. [[writer]] replaced\n");
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { max_turns: 10 } }), { code: "cap_override" });
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { allowedHosts: ["outside.example.test"] }), { code: "cap_override" });
+  });
+});
+
+test("a rerun recovers a legacy launch budget from its gate and leaves the approval behind", async () => {
+  await withWorkspace(async () => {
+    const source = createFlowRun("acme", "desk", [STEP], "f", "running");
+    const at = new Date().toISOString();
+    source.steps[0].status = "completed";
+    source.steps[0].budgetGate = { id: "bg-first", at, steps: 1, spentUsd: 2, ceilingUsd: 2, answeredAt: at, raisedTo: 5 };
+    writeRun("acme", "desk", { ...source, status: "completed", finishedAt: at, launchBudgetUsd: undefined, budgetFrom: "flow", budgetUsd: 5 });
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { budget: 3 }), { code: "cap_override" });
+    const run = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(run.launchBudgetUsd, 2);
+    assert.equal(run.budgetUsd, 2);
+  });
+});
+
+
+test("launch compute overrides require a worker with a run compute pool", async () =>
+  withWorkspace(async () => {
+    for (const isolation of ["container", undefined]) {
+      const previous = process.env.FOLDRUN_RUN_ISOLATION;
+      if (isolation === undefined) delete process.env.FOLDRUN_RUN_ISOLATION;
+      else process.env.FOLDRUN_RUN_ISOLATION = isolation;
+      try {
+        await assert.rejects(enqueueFlowRun("acme", "desk", [STEP], "f", null, [], null, { caps: { compute: { vcpu: 1 } } }),
+          { code: "cap_override", message: /executor that enforces a run compute pool/ });
+        assert.equal((await queueStats()).pending, 0);
+      } finally {
+        if (previous === undefined) delete process.env.FOLDRUN_RUN_ISOLATION;
+        else process.env.FOLDRUN_RUN_ISOLATION = previous;
+      }
+    }
+  }));
+
+test("eval reruns merge current subflow caps and keep the case task, even when the child is gone", async () =>
+  withWorkspace(async () => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk/flows");
+    fs.mkdirSync(dir);
+    const child = path.join(dir, "child.md");
+    const writeChild = (timeout: number) => fs.writeFileSync(child, `---\ntimeout: ${timeout}s\n---\n1. [[writer]] Current child.\n`);
+    fs.writeFileSync(path.join(dir, "f.md"), "---\nmax_turns: 6\n---\n1. [[flow:child]]\n");
+    writeChild(20);
+    const template = loadFlow("acme", "desk", "f")!.steps[0];
+    const steps = [{ ...template, instruction: "Recorded eval task" }];
+    const source = createFlowRun("acme", "desk", steps, "eval:quality", "running", [], null, { policyFlow: "f" });
+    writeRun("acme", "desk", { ...source, status: "completed", finishedAt: new Date().toISOString() });
+    writeChild(5);
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { timeout: "10s" } }),
+      { code: "cap_override", message: /timeout.*5/ });
+    const rerun = await rerunFrom("acme", "desk", source.id, { step: 1 });
+    assert.equal(rerun.steps[0].instruction, "Recorded eval task");
+    assert.deepEqual(rerun.steps[0].nestedCaps?.map(cap => cap.timeout), ["20s", "5s"]);
+
+    fs.unlinkSync(child);
+    fs.writeFileSync(path.join(dir, "f.md"), "---\nmax_turns: 4\nhooks: [gate]\n---\n1. [[flow:child]]\n");
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 1 }, null, { caps: { max_turns: 5 } }),
+      { code: "cap_override", message: /max_turns.*4/ });
+    const recovered = await rerunFrom("acme", "desk", source.id, { step: 1 }, null, {
+      beforeCreate: async ({ target, flowHooks, task }) => {
+        assert.deepEqual(target, { kind: "flow", name: "f" });
+        assert.deepEqual(flowHooks, ["gate"]);
+        assert.equal(task, "Recorded eval task");
+      },
+    });
+    assert.equal(recovered.steps[0].instruction, "Recorded eval task");
+    assert.deepEqual(recovered.steps[0].nestedCaps, source.steps[0].nestedCaps);
+  }));
+
+test("partial starts and reruns validate a step that a reviewer can rewind into", async () =>
+  withWorkspace(async () => {
+    const root = path.join(process.env.FOLDRUN_DATA!, "acme/workspaces/desk");
+    fs.mkdirSync(path.join(root, "agents/strict"), { recursive: true });
+    fs.mkdirSync(path.join(root, "flows"));
+    fs.writeFileSync(path.join(root, "agents/strict/agent.md"), "---\nmax_turns: 5\n---\nWrite.\n");
+    fs.writeFileSync(path.join(root, "flows/review.md"), "1. [[strict]] Draft.\n2. [[writer]] Review.\n   loop: 1\n   until: APPROVED\n");
+    const flow = loadFlow("acme", "desk", "review")!;
+    const source = createFlowRun("acme", "desk", flow.steps, "review", "running");
+    source.steps[0].status = "completed";
+    source.steps[1].status = "completed";
+    writeRun("acme", "desk", { ...source, status: "completed", finishedAt: new Date().toISOString() });
+    const caps = { max_turns: 8 };
+    await assert.rejects(startFlowFromStep("acme", "desk", "review", 2, null, { caps, flow }), { code: "cap_override", message: /max_turns.*5/ });
+    await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 2 }, null, { caps }), { code: "cap_override", message: /max_turns.*5/ });
+  }));
