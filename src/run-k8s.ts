@@ -54,6 +54,8 @@ import {
   agentStartSh,
   aptSnapshotKey,
   SHARED_RUNTIMES,
+  retiredScriptPath,
+  stageLibrary,
   stagePinned,
   pinnedTreeChanged,
   type ContainerStepOutcome,
@@ -1509,11 +1511,12 @@ export function runnerImageFor(
  *  inline code, or the file its `run:` names — and, for a folder tool, every
  *  file beside it, since run.mjs may only import the part that browses.
  *  Null when it cannot be found. */
-export function stagedScriptSource(agentDir: string, libraryScripts: string, sc: { run?: string; code?: string }): string | null {
+export function stagedScriptSource(agentDir: string, libraryTools: string, sc: { run?: string; code?: string }): string | null {
   if (sc.code) return sc.code;
   if (!sc.run) return null;
   try {
-    const abs = resolveRunPath(agentDir, sc.run, libraryScripts);
+    const abs = resolveRunPath(agentDir, sc.run, libraryTools);
+    if (!abs) return null;
     const dir = path.dirname(abs);
     const inFolderTool = path.basename(path.dirname(dir)) === "tools";
     if (!inFolderTool) return fs.readFileSync(abs, "utf8");
@@ -2006,7 +2009,7 @@ async function runStepInK8sOnce(
     // From the revision head when `revisions.read` is on and the head can
     // give every blob; otherwise the folder (stage-from-head.ts).
     // A snapshot step never sees the project's agents/*/outputs/ (FOL-496).
-    const skipStaged = args.snapshot ? (rel: string) => isPlatformPath(rel) || sharedOutputsPath(rel) : isPlatformPath;
+    const skipStaged = (rel: string) => isPlatformPath(rel) || retiredScriptPath(rel) || Boolean(args.snapshot && sharedOutputsPath(rel));
     // FOL-668: a reuse: step is given exactly the files its key was made from, and nothing else.
     if (args.pinned) stagePinned(args.pinned, wsIn, libIn);
     const fromHead = args.pinned ? true : args.tenant ? await stageFromHead(args.tenant, path.basename(args.workspaceRoot), args.workspaceRoot, wsIn, skipStaged) : false;
@@ -2069,8 +2072,8 @@ async function runStepInK8sOnce(
     fs.writeFileSync(path.join(jobIn, "mtimes.json"), JSON.stringify(mtimeManifest(wsIn)));
     baseline = wsIn;
     if (!args.pinned) {
-      if (args.galleryRoot && fs.existsSync(args.galleryRoot)) fs.cpSync(args.galleryRoot, libIn, { recursive: true });
-      if (fs.existsSync(args.libraryRoot)) fs.cpSync(args.libraryRoot, libIn, { recursive: true });
+      if (args.galleryRoot && fs.existsSync(args.galleryRoot)) stageLibrary(args.galleryRoot, libIn);
+      if (fs.existsSync(args.libraryRoot)) stageLibrary(args.libraryRoot, libIn);
       else fs.mkdirSync(libIn, { recursive: true });
     }
     fs.writeFileSync(path.join(jobIn, "input.json"), JSON.stringify(args.input, null, 2));
@@ -2119,7 +2122,7 @@ async function runStepInK8sOnce(
     // Which image — after the services, because whether a browsing step
     // may run slim depends on the account's browser pod being up for it.
     const chosen = runnerImageFor(args.input, services.env, (sc) =>
-      stagedScriptSource(path.join(wsIn, args.input.agentRel), path.join(libIn, "scripts"), sc),
+      stagedScriptSource(path.join(wsIn, args.input.agentRel), path.join(libIn, "tools"), sc),
     );
     if (chosen.pod) {
       services.env[POD_ONLY_ENV] = "1";

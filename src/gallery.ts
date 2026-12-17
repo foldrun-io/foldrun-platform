@@ -3,8 +3,8 @@
 // with the shown snippet. Assignment is a copy, deliberately: the tenant's
 // library is theirs — a later platform upgrade never silently changes what
 // their agents run. Nothing here is granted to any agent by default; the
-// grant is in the agent's own markdown (`tools: [name]`, or `scripts:` for
-// a bare script), where a reviewer sees it.
+// grant is in the agent's own markdown (`tools: [name]`, or `skills:` for
+// a skill), where a reviewer sees it.
 //
 // The shelf is deliberately small: the capabilities that are awkward to
 // build from scratch and that most agents building things reach for — the
@@ -43,7 +43,7 @@ export interface GalleryTool {
   name: string;
   /** Which library shelf this installs onto — and which grant wires it in:
    *  `tools: [name]` for a tool, `skills: [name]` for a skill (13 Nov 2026). */
-  kind: "scripts" | "tools" | "skills";
+  kind: "tools" | "skills";
   title: string;
   description: string;
   /** Path within that kind's library dir / workspace dir. */
@@ -317,7 +317,7 @@ export function galleryTool(name: string): GalleryTool | undefined {
 }
 
 /** Copy a gallery tool into the account library, or one workspace. The
- *  tool's kind picks the shelf — scripts and API tools land in different
+ *  tool's kind picks the shelf — skills and tools land in different
  *  directories, and the runner reads each from its own. */
 export function installGalleryTool(tenant: string, name: string, workspace?: string): string {
   const tool = galleryTool(name);
@@ -329,7 +329,7 @@ export function installGalleryTool(tenant: string, name: string, workspace?: str
     const rel = `${tool.kind}/${tool.file}`;
     writeWorkspaceFile(tenant, workspace, rel, tool.content);
     for (const f of [...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])]) {
-      writeWorkspaceFile(tenant, workspace, `${besideKind(tool)}/${f.file}`, writeContent(f));
+      writeWorkspaceFile(tenant, workspace, `${tool.kind}/${f.file}`, writeContent(f));
     }
     return rel;
   }
@@ -369,18 +369,11 @@ function writeStamps(tenant: string, stamps: Stamps) {
   fs.renameSync(tmp, file);
 }
 
-/** The shelf an entry's wrapper and extra files sit on: a script's program
- *  is on the tools shelf beside its definition; a skill's references stay in
- *  the skill's own folder. */
-function besideKind(tool: GalleryTool): "tools" | "skills" {
-  return tool.kind === "skills" ? "skills" : "tools";
-}
-
 /** The library files one gallery tool occupies, with the gallery's content. */
 export function galleryFiles(tool: GalleryTool): (GalleryFile & { kind: GalleryTool["kind"] })[] {
   return [
     { kind: tool.kind, file: tool.file, content: tool.content },
-    ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ kind: besideKind(tool), ...f })),
+    ...[...(tool.wrapper ? [tool.wrapper] : []), ...(tool.extra ?? [])].map((f) => ({ kind: tool.kind, ...f })),
   ];
 }
 

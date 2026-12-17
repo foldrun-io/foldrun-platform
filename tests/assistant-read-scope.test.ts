@@ -26,6 +26,9 @@ test("a workspace's own files read; a link to another account's does not", () =>
   fs.symlinkSync(path.join(theirs, "knowledge"), path.join(mine, "knowledge", "linked-dir"));
   fs.symlinkSync(path.join(theirs, "knowledge", "secret.md"), path.join(mine, "knowledge", "linked.md"));
 
+  fs.mkdirSync(path.join(mine, "scripts"));
+  fs.writeFileSync(path.join(mine, "scripts/report.py"), "print(1)");
+  assert.equal(readReadable("acme", "desk", "scripts/report.py"), "print(1)");
   assert.equal(readReadable("acme", "desk", "knowledge/own.md"), "ours");
   assert.equal(readReadable("acme", "desk", "Knowledge/own.md"), null);
   fs.writeFileSync(path.join(mine, "hooks.json"), "{}");

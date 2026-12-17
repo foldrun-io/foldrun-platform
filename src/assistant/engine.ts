@@ -38,7 +38,7 @@ import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import matter from "../../../foldrun-core/src/matter.ts";
-import { workspaceDir, accountDir, parseToolDef, resolveModel, listWorkspaces, readRun, listRunSummaries } from "../../../foldrun-core/src/store.ts";
+import { assertReadableSourcePath, workspaceDir, accountDir, parseToolDef, resolveModel, listWorkspaces, readRun, listRunSummaries } from "../../../foldrun-core/src/store.ts";
 import { recentRuns, runOverview, stepDetail } from "./run-digest.ts";
 import { CHECK_LIMITS, checkTree } from "../../../foldrun-core/src/workspace-check.ts";
 import { projectInventory, publicProjectPath } from "../../../foldrun-core/src/project-inventory.ts";
@@ -285,10 +285,21 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
 const LIBRARY_KINDS: string[] = SHELVES.filter((k) => k !== "memory");
 const TEXTY = /\.(md|py|mjs|cjs|js|ts|sh|rb|sql|txt|json|ya?ml|toml|csv|graphql|gql|proto)$/i;
 
+// Retired script files stay readable for migration under the source reader's rules.
+function readableProjectFile(rel: string): boolean {
+  if (!/^(?:agents\/[^/]+\/)?scripts\//.test(rel)) return true;
+  try {
+    assertReadableSourcePath(rel);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function assistantInventory(dir: string) {
   let unread = 0;
   const { files, skippedCount } = projectInventory(dir, CHECK_LIMITS, () => { unread++; });
-  return { files, omitted: skippedCount + unread };
+  return { files: files.filter(file => readableProjectFile(file.path)), omitted: skippedCount + unread };
 }
 
 function readableInventory(tenant: string, workspace: string) {

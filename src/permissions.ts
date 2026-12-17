@@ -62,7 +62,7 @@ export const ACTIONS = {
    *  agent (owner, 7 Dec 2026: "all should be handled in permission
    *  management"): the account's AGENTS.md, the text of a project's
    *  AGENTS.md, and the shared library (skills, knowledge, tools, hooks,
-   *  scripts, evals, memory, a gallery install, moving a file to shared). */
+   *  evals, memory, a gallery install, moving a file to shared). */
   "instructions:write": "admin",
   /** Create, rename or delete a workspace; rotate its hook. */
   "project:manage": "admin",
