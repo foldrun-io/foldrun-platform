@@ -136,7 +136,7 @@ const MESSAGES: Readonly<Record<string, string>> = {
   too_many_requests: "the search or fetch engine is busy for this account — try again in a moment",
   url_not_accessible: "the page could not be read: the site refused it, did not answer, or is not a public address",
   url_not_allowed: "a redirect led outside options.allowed_domains, inside options.blocked_domains, or to a URL carrying a credential you did not write",
-  unsupported_content_type: "that address is not a web page: read a file with POST /v1/workspaces/{ws}/storage/extract",
+  unsupported_content_type: "that address is not a web page: read a file with POST /v1/projects/{ws}/storage/extract",
   invalid_tool_input: "the input was refused by the engine",
   query_too_long: `the query is longer than ${QUERY_MAX} characters`,
   url_too_long: "the URL is too long",

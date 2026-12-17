@@ -51,7 +51,7 @@ test("the matrix reads as a ladder: each role has everything below it", () => {
     }
   }
   // The four lines that matter most, spelled out.
-  assert.ok(can("viewer", "workspace:read"));
+  assert.ok(can("viewer", "project:read"));
   assert.ok(!can("viewer", "run:start"), "a viewer starts nothing");
   assert.ok(can("editor", "run:start") && !can("editor", "secrets:write"), "an editor runs but never touches credentials");
   assert.ok(can("admin", "secrets:write") && !can("admin", "billing:manage"), "an admin never spends the owner's money");

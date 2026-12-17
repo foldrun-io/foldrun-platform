@@ -110,7 +110,7 @@ export interface AssistantResult {
   /** "foldrun": foldrun's models — billed per call by the model gateway,
    *  never by the reply. */
   supply: "provider" | "platform" | "foldrun" | "mock";
-  /** A new workspace it proposes, for a person with workspace:manage to
+  /** A new workspace it proposes, for a person with project:manage to
    *  create; the conversation then carries on inside it. */
   workspace: ProposedWorkspace | null;
   /** What the reply used: every model call in it, cache reads included. */
