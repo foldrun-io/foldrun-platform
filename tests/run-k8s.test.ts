@@ -663,9 +663,9 @@ test("a folder tool's source is every file beside its run.mjs, from the staged c
     fs.mkdirSync(path.join(root, "workspace", "tools", "shots", "lib"), { recursive: true });
     fs.writeFileSync(path.join(root, "workspace", "tools", "shots", "run.mjs"), "import './lib/take.mjs';");
     fs.writeFileSync(path.join(root, "workspace", "tools", "shots", "lib", "take.mjs"), "import { chromium } from 'playwright';");
-    const src = stagedScriptSource(agentDir, path.join(root, "library", "scripts"), { run: "workspace/tools/shots/run.mjs" });
+    const src = stagedScriptSource(agentDir, path.join(root, "library", "tools"), { run: "workspace/tools/shots/run.mjs" });
     assert.match(src!, /chromium/, "the import beside run.mjs is read too");
-    assert.equal(stagedScriptSource(agentDir, path.join(root, "library", "scripts"), { run: "workspace/tools/none/run.mjs" }), null);
+    assert.equal(stagedScriptSource(agentDir, path.join(root, "library", "tools"), { run: "workspace/tools/none/run.mjs" }), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

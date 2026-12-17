@@ -161,7 +161,7 @@ test("snapshotKey and sharedOutputsPath", () => {
 
 test("the k8s step stages no shared outputs/ for a snapshot step, and clears its name on a fresh attempt", () => {
   const src = fs.readFileSync(new URL("../src/run-k8s.ts", import.meta.url), "utf8");
-  assert.match(src, /const skipStaged = args\.snapshot \? \(rel: string\) => isPlatformPath\(rel\) \|\| sharedOutputsPath\(rel\) : isPlatformPath;/);
+  assert.match(src, /const skipStaged = \(rel: string\) => isPlatformPath\(rel\) \|\| retiredScriptPath\(rel\) \|\| Boolean\(args\.snapshot && sharedOutputsPath\(rel\)\);/);
   assert.match(src, /stageFromHead\(args\.tenant, .*, wsIn, skipStaged\)/);
   assert.match(src, /filter: \(src\) => !skipStaged\(path\.relative\(args\.workspaceRoot, src\)\)/);
   assert.match(src, /if \(!resuming\) \{[\s\S]{0,300}?if \(clearKey\) await clearSnapshotOutputs\(/);

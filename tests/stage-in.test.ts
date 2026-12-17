@@ -27,7 +27,7 @@ test("the one tar carries all six inputs, with the workspace's real mtimes", asy
   const cap = path.join(dir, "cap"); // stands in for the pod's root
   const log = path.join(dir, "kubectl.log");
   fs.mkdirSync(path.join(staging, "workspace"), { recursive: true });
-  fs.mkdirSync(path.join(staging, "library", "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(staging, "library", "tools", "x"), { recursive: true });
   const jobIn = path.join(staging, "opt", "runner", "job");
   fs.mkdirSync(jobIn, { recursive: true });
   fs.mkdirSync(cap, { recursive: true });
@@ -36,7 +36,7 @@ test("the one tar carries all six inputs, with the workspace's real mtimes", asy
   fs.writeFileSync(wsFile, "hi");
   const old = new Date("2026-09-13T00:00:00Z"); // the stale-freshness date from mtimeManifest's note
   fs.utimesSync(wsFile, old, old);
-  fs.writeFileSync(path.join(staging, "library", "scripts", "x.mjs"), "export default 1");
+  fs.writeFileSync(path.join(staging, "library", "tools", "x", "x.mjs"), "export default 1");
   for (const f of ["input.json", "in.json", "mtimes.json"]) fs.writeFileSync(path.join(jobIn, f), "{}");
   fs.writeFileSync(path.join(jobIn, "env.sh"), "export A=1\n", { mode: 0o600 });
 
@@ -64,7 +64,7 @@ test("the one tar carries all six inputs, with the workspace's real mtimes", asy
       .map((d) => path.relative(cap, path.join(d.parentPath ?? (d as unknown as { path: string }).path, d.name)))
       .sort();
     assert.deepEqual(landed, [
-      "library/scripts/x.mjs",
+      "library/tools/x/x.mjs",
       "opt/runner/job/env.sh",
       "opt/runner/job/in.json",
       "opt/runner/job/input.json",
