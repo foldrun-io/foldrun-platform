@@ -468,7 +468,7 @@ export async function applyProposal(tenant: string, workspace: string, id: strin
   const broke = now.find((i) => i.level === "error");
   if (broke) {
     await release({ status: "ready", issues: now });
-    throw refuse(`${broke.where}: ${broke.message} — the workspace changed since this was drawn up; dismiss it and propose again`, 422);
+    throw refuse(`${broke.where}: ${broke.message} — the project changed since this was drawn up; dismiss it and propose again`, 422);
   }
   // Then written, one after another with nothing in between.
   const written: string[] = [];

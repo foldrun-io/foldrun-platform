@@ -74,15 +74,15 @@ export function assertCanRemove(
   const owner = ownerOf(members, tenant);
 
   if (!owner || owner.id !== actorId) {
-    throw new OwnershipError("only the account owner can remove a member", 403);
+    throw new OwnershipError("only the organization owner can remove a member", 403);
   }
   if (targetId === owner.id) {
     // Leaving would either orphan the account or silently promote whoever
     // happens to be next by date. Neither is a thing to do on a click
     // labelled "Remove".
-    throw new OwnershipError("the owner cannot be removed — transfer the account first", 400);
+    throw new OwnershipError("the owner cannot be removed — transfer the organization first", 400);
   }
   if (ours.length <= 1) {
-    throw new OwnershipError("an account keeps its last member", 400);
+    throw new OwnershipError("an organization keeps its last member", 400);
   }
 }

@@ -178,7 +178,7 @@ export function assertSignupAllowed(state: SignupState): Admission {
   //    address-specific yet.
   let admission: Admission;
   if (state.joining) {
-    if (!state.accountExists) throw new SignupError("that invite's account no longer exists");
+    if (!state.accountExists) throw new SignupError("that invite's organization no longer exists");
     admission = "invite";
   } else if (state.request === "free") {
     // The first account comes in as the install's own bootstrap, whatever
@@ -200,11 +200,11 @@ export function assertSignupAllowed(state: SignupState): Admission {
   //    is registered without an email-verification step it does not have —
   //    that is a product decision rather than a patch — but a CLOSED one
   //    never reaches this line, which is where the leak was.
-  if (state.emailTaken) throw new SignupError("an account with that email already exists");
+  if (state.emailTaken) throw new SignupError("that email is already registered — sign in instead");
 
   // 3. And the account name, which is a different question about a different
   //    thing, asked last so it can never stand in for the address.
-  if (!state.joining && state.nameTaken) throw new SignupError("that account name is taken");
+  if (!state.joining && state.nameTaken) throw new SignupError("that organization name is taken");
   return admission;
 }
 

@@ -24,7 +24,7 @@ async function behaves(tag: string) {
   // Linking again to the same person is fine and keeps the new login name.
   assert.equal((await ids.linkSignInIdentity("github", subject, "u1", "octo2")).login, "octo2");
   // Never moved to another person.
-  await assert.rejects(ids.linkSignInIdentity("github", subject, "u2", "x"), (e: { status?: number }) => e.status === 409);
+  await assert.rejects(ids.linkSignInIdentity("github", subject, "u2", "x"), (e: Error & { status?: number }) => e.status === 409 && /external sign-in identity is already linked/.test(e.message));
   assert.equal((await ids.findSignInIdentity("github", subject))?.userId, "u1");
   // Each GitLab is its own namespace of ids.
   assert.equal(await ids.findSignInIdentity("gitlab:gitlab.com", subject), null);

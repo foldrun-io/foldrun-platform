@@ -91,8 +91,8 @@ if (!url) {
     // a row that will not open: its ciphertext damaged
     pg.pgSyncOne(`UPDATE vault_scopes SET records = jsonb_set(records, '{ACC_KEY,tag}', '"AAAAAAAAAAAAAAAAAAAAAA=="') WHERE tenant = $1 AND workspace = ''`, [T]);
     r = fleet.verifyFleet({ tenants: [T], open: true });
-    assert.deepEqual(r.differs, [`${T}/(account)`, `${T}/desk`], "the file moved on / the row was damaged");
-    assert.deepEqual(r.unreadable, [`${T}/(account)/ACC_KEY`], "the damaged record is named");
+    assert.deepEqual(r.differs, [`${T}/(organization)`, `${T}/desk`], "the file moved on / the row was damaged");
+    assert.deepEqual(r.unreadable, [`${T}/(organization)/ACC_KEY`], "the damaged record is named");
     assert.equal(r.clean, false);
     const report = JSON.stringify(r);
     for (const v of ["acc", "desk", "lab", "rt"].map(C)) assert.ok(!report.includes(v), "no value in a report");
@@ -124,7 +124,10 @@ if (!url) {
     const { s, fleet } = await mods();
     await seedFiles();
     await useStore();
-    fleet.importFileOnly({ tenants: [T] });
+    assert.deepEqual(fleet.verifyFleet({ tenants: [T] }).fileOnly, [`${T}/(organization)`, `${T}/desk`, `${T}/lab`]);
+    assert.deepEqual(fleet.importFileOnly({ tenants: [T] }), {
+      imported: [`${T}/(organization)`, `${T}/desk`, `${T}/lab`], failed: [],
+    });
     assert.equal(fleet.verifyFleet({ tenants: [T], open: true }).clean, true, "everything moved and equal: the gate before the mirror goes off");
     const before = fs.readFileSync(fileOf(), "utf8");
     mirror = false;
@@ -138,7 +141,7 @@ if (!url) {
     assert.equal(s.getSecret(T, "ACC_KEY"), null);
     const strict = fleet.verifyFleet({ tenants: [T] });
     assert.equal(strict.clean, false);
-    assert.deepEqual(strict.differs, [`${T}/(account)`]);
+    assert.deepEqual(strict.differs, [`${T}/(organization)`]);
     assert.deepEqual(strict.rowOnly, [`${T}/fresh`]);
     const rows = fleet.verifyFleet({ tenants: [T], open: true, rowsAuthoritative: true });
     assert.equal(rows.clean, true, "stale files are expected once the rows are the record");

@@ -74,7 +74,7 @@ export async function findSignInIdentity(provider: string, subject: string): Pro
 export async function linkSignInIdentity(provider: string, subject: string, userId: string, login: string | null): Promise<SignInIdentity> {
   check(provider, subject);
   const name = login && /^[\w.@-]{1,255}$/.test(login) ? login : null;
-  const taken = () => Object.assign(new Error("that account is already linked to another login here"), { status: 409 });
+  const taken = () => Object.assign(new Error("that external sign-in identity is already linked to another login here"), { status: 409 });
   if (!databaseEnabled()) {
     const all = readFile();
     const k = keyOf(provider, subject);

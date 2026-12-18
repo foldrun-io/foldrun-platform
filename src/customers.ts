@@ -222,7 +222,7 @@ export async function isBlocked(tenant: string, customer: string): Promise<boole
   return blocked;
 }
 
-const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account — nothing was started (an admin unblocks it in API keys → Customers)`);
+const blockedRefusal = (customer: string) => new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this organization — nothing was started (an admin unblocks it in API keys → Customers)`);
 
 // ---------------------------------------------------------------- the checks
 
@@ -264,7 +264,7 @@ export async function admitCustomerCall(
   takeSlot: (key: string, limit: number) => Promise<{ ok: boolean; release: () => Promise<void> }>,
   authorizedAt?: number,
 ): Promise<{ release: () => Promise<void> }> {
-  if (await isBlocked(tenant, customer)) throw new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this account`);
+  if (await isBlocked(tenant, customer)) throw new CustomerRefused(403, "customer_blocked", `customer ${customer} is blocked by this organization`);
   // Recorded before anything names it, and a new one past the plan refused
   // (plan limits slice 1b).
   await trackCustomer(tenant, customer, "gateway", authorizedAt === undefined ? {} : { authorizedAt });

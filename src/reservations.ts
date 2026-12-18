@@ -224,12 +224,12 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
       }
       if (acBudget) {
         const since = new Date(windowStartMs(acBudget.period, budgetCalendar(tenant)) ?? 0);
-        checkBudget("this account", acBudget, await windowSpendDb(tenant, null, since, t), held.usd, "the account's AGENTS.md");
+        checkBudget("this organization", acBudget, await windowSpendDb(tenant, null, since, t), held.usd, "the organization's AGENTS.md");
       }
       if (wsBudget) {
         const since = new Date(windowStartMs(wsBudget.period, budgetCalendar(tenant, workspace)) ?? 0);
         const wsHeld = await heldDb(tenant, workspace, t);
-        checkBudget(`workspace ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
+        checkBudget(`project ${workspace}`, wsBudget, await windowSpendDb(tenant, workspace, since, t), wsHeld.usd, "its AGENTS.md");
       }
       await t.insert(reservations).values({ id, tenant, workspace, flow: flow ?? null, runId: null, usd: expected.toString(), payer });
     });
@@ -240,10 +240,10 @@ async function reserve(tenant: string, workspace: string, flow: string | null | 
     const rows = readFile(tenant);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
     if (money) await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: expected, balance: await billing().balanceUsd(tenant), ...(billing().claudeOnlyAt ? { claudeOnly: rule } : {}) });
-    if (acBudget) checkBudget("this account", acBudget, await accountWindowSpendUsd(tenant, acBudget.period), heldUsd, "the account's AGENTS.md");
+    if (acBudget) checkBudget("this organization", acBudget, await accountWindowSpendUsd(tenant, acBudget.period), heldUsd, "the organization's AGENTS.md");
     if (wsBudget) {
       const wsHeld = rows.filter((r) => r.workspace === workspace).reduce((n, r) => n + r.usd, 0);
-      checkBudget(`workspace ${workspace}`, wsBudget, await workspaceWindowSpendUsd(tenant, workspace, wsBudget.period), wsHeld, "its AGENTS.md");
+      checkBudget(`project ${workspace}`, wsBudget, await workspaceWindowSpendUsd(tenant, workspace, wsBudget.period), wsHeld, "its AGENTS.md");
     }
     writeFile(tenant, [...rows, row]);
     return id;

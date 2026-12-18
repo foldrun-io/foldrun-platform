@@ -409,7 +409,7 @@ test("a TEST run is handed no browser pod: the in-pod browser stays under the de
     assert.equal(r.failed, undefined, "the step still runs; its browser call fails closed inside the pod");
     assert.equal(r.env.FOLDRUN_BROWSER_WS, undefined);
     assert.equal(lines.length, 1);
-    assert.match(lines[0], /^browser: test run — no account browser pod/);
+    assert.match(lines[0], /^browser: test run — no organization browser pod/);
   }));
 
 test("a browser pod the cluster would not give is not fatal: the tool runs Chromium inside the step", () =>
@@ -429,7 +429,7 @@ test("a browser pod the cluster would not give is not fatal: the tool runs Chrom
     assert.equal(r.env.FOLDRUN_BROWSER_WS, undefined);
     assert.deepEqual(lines, [
       "browser: foldrun-browser-acme never became ready: timed out",
-      "browser: account pod unavailable — the tool runs Chromium inside the step",
+      "browser: organization pod unavailable — the tool runs Chromium inside the step",
     ]);
   }));
 
@@ -447,7 +447,7 @@ test("with per-account search on, a step that cannot get its search pod FAILS �
       },
     });
     assert.ok(r.failed);
-    assert.match(r.failed!, /^search: the account's search pod is unavailable and there is no shared engine/);
+    assert.match(r.failed!, /^search: the organization's search pod is unavailable and there is no shared engine/);
     assert.match(r.failed!, /FOLDRUN_SEARCH_PER_ACCOUNT=1/);
     assert.deepEqual(lines, ["search: could not create foldrun-search-acme: forbidden"]);
     // And when the pod comes, its address replaces the shared one.
@@ -580,7 +580,7 @@ test("a step that grants no browser runs the slim image; one that may browse run
 test("slim browsing: browsing alone, with the account's pod up, runs slim and drives the pod", () => {
   withImages("reg/runner:full", "reg/runner:slim", () => {
     const pod = { FOLDRUN_BROWSER_WS: "ws://foldrun-browser-acme:3000/" };
-    assert.deepEqual(runnerImageFor({ scripts: tools("web") }, pod), { image: "reg/runner:slim", variant: "slim", why: "browses through the account's browser pod", pod: true });
+    assert.deepEqual(runnerImageFor({ scripts: tools("web") }, pod), { image: "reg/runner:slim", variant: "slim", why: "browses through the organization's browser pod", pod: true });
     // chrome and a window are served by the pod too
     assert.equal(runnerImageFor({ scripts: tools("web") }, { ...pod, FOLDRUN_BROWSER_ENGINE: "chrome", FOLDRUN_BROWSER_HEADLESS: "0" }).pod, true);
     // no pod (a test run, a vendor, a cluster that would not give one): full, as before
@@ -1851,7 +1851,8 @@ test("the quiet room look names the workspace's cap when the workspace is full",
     fs.mkdirSync(ws, { recursive: true });
     fs.writeFileSync(path.join(ws, "AGENTS.md"), "---\nname: desk\ncompute: { vcpu: 2 }\n---\n");
     const why = await roomCheckK8s({ tenant: "acme", workspace: "desk", runId: "run-x", since: new Date().toISOString(), cpus: 1, memGiB: 1, diskGiB: 1 });
-    assert.match(why ?? "", /2 of this workspace's 2 vCPU is held/);
+    // Older core readers classify room refusals by the literal scope name.
+    assert.equal(why, "2 of this workspace's 2 vCPU is held by its running steps and this one needs 1");
     const ok = await roomCheckK8s({ tenant: "acme", workspace: "elsewhere", runId: "run-y", since: new Date().toISOString(), cpus: 1, memGiB: 1, diskGiB: 1 });
     assert.equal(ok, null, "another workspace of the account is not held by desk's pool");
   } finally {
@@ -2104,7 +2105,7 @@ test("FOL-46 browser: no browser pod after the step pod exists, full image → t
     assert.equal(imageOf(stub.applied()[0]), "foldrun-runner:full");
     const envOut = fs.readFileSync(path.join(stub.tmp, "env-out.sh"), "utf8");
     assert.doesNotMatch(envOut, /FOLDRUN_BROWSER_WS/, "the browser address is gone from the env the step sources");
-    assert.ok(events.some((e) => e.text === "browser: account pod unavailable — the tool runs Chromium inside the step"), "the same line as inline");
+    assert.ok(events.some((e) => e.text === "browser: organization pod unavailable — the tool runs Chromium inside the step"), "the same line as inline");
     // The stop caught after the repair, before go.
     assert.match(outcome.reason ?? "", /stopped while its sandbox waited for its browser/);
     assert.doesNotMatch(stub.calls(), /touch .*\/opt\/runner\/job\/go/);

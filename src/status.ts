@@ -44,7 +44,7 @@ export const COMPONENTS: { id: ComponentId; name: string; describes: string }[] 
   { id: "scheduler", name: "Scheduler", describes: "scheduled, watched and debounced flows firing on time" },
   { id: "providers", name: "Model providers", describes: "reaching the model API, and step errors that came from it" },
   { id: "email", name: "Email", describes: "the platform's own mail: invites, resets, notices" },
-  { id: "storage", name: "Storage", describes: "the database and the workspace volume" },
+  { id: "storage", name: "Storage", describes: "the database and the project volume" },
 ];
 /** Every component id, for checking one. */
 export const IDS: ReadonlySet<string> = new Set<string>(COMPONENTS.map((c) => c.id));
@@ -251,7 +251,7 @@ async function probeStorage(): Promise<Probe> {
     fs.accessSync(dataRoot(), fs.constants.W_OK);
   } catch {
     down = true;
-    problems.push("the workspace volume is not writable");
+    problems.push("the project volume is not writable");
   }
   return down ? { status: "outage", detail: problems.join("; ") } : { status: "operational", detail: databaseEnabled() ? "database and volume answering" : "volume writable" };
 }

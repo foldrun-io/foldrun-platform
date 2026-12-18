@@ -76,3 +76,21 @@ if (!url) {
     assert.ok(!replaced.has(rows[0].manifest), "the surviving manifest is not among the replaced");
   });
 }
+
+test("every scoped output deletion uses the persisted workspace column", async () => {
+  const { pgRunOutputStore } = await import("../src/run-outputs-pg.ts");
+  const queries: { sql: string; args?: string[] }[] = [];
+  const pool = { connect: async () => ({
+    query: async (sql: string, args?: string[]) => { queries.push({ sql, args }); return { rows: [] }; },
+    release: () => {},
+  }) } as unknown as import("pg").Pool;
+  const store = pgRunOutputStore(() => pool);
+  await store.drop({ tenant: "acme", workspace: "desk" });
+  await store.drop({ tenant: "acme", workspace: "desk", runId: "run" });
+  await store.drop({ tenant: "acme", workspace: "desk", runId: "run", agent: "writer" });
+  assert.deepEqual(queries.filter(({ sql }) => sql.startsWith("DELETE")), [
+    { sql: "DELETE FROM run_outputs WHERE tenant=$1 AND workspace=$2 RETURNING *", args: ["acme", "desk"] },
+    { sql: "DELETE FROM run_outputs WHERE tenant=$1 AND workspace=$2 AND run_id=$3 RETURNING *", args: ["acme", "desk", "run"] },
+    { sql: "DELETE FROM run_outputs WHERE tenant=$1 AND workspace=$2 AND run_id=$3 AND agent=$4 RETURNING *", args: ["acme", "desk", "run", "writer"] },
+  ]);
+});

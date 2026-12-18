@@ -9,7 +9,7 @@
 // credit, never a plan's allowance, whatever `plans.auto_providers` lists.
 // With no top-up balance the model is refused with the reason and the way
 // to top up, and it shows as unavailable, with that reason, wherever models
-// are listed (GET /v1/team/model: koder's /model, the dashboard).
+// are listed (GET /v1/organization/model: koder's /model, the dashboard).
 //
 // The one rule, asked from every place that decides:
 //   - the gateway door and a run's calls: model-gateway.ts admitCall and
@@ -56,12 +56,12 @@ export function walletOnlyProvider(provider: string): boolean {
 /** Why a wallet-only model cannot be used now: the reason the catalogue and
  *  a step's refusal show (no prefix). */
 export function walletOnlyReason(): string {
-  return "paid from wallet top-ups only, never from a plan, and this account has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to use it";
+  return "paid from wallet top-ups only, never from a plan, and this organization has no top-up balance — top up under Billing (`koder billing top-up <usd>`) to use it";
 }
 
 /** The refusal of a call to a wallet-only model with nothing topped up. */
 export function walletOnlyRefusal(provider: string, model?: string): { status: number; message: string; code: string } {
-  return { status: 402, message: `foldrun's models: ${model ? `${provider}/${model}` : `${provider}'s models`} ${walletOnlyReason().replace("this account has", "your wallet has")}`, code: WALLET_ONLY_UNFUNDED };
+  return { status: 402, message: `foldrun's models: ${model ? `${provider}/${model}` : `${provider}'s models`} ${walletOnlyReason().replace("this organization has", "your wallet has")}`, code: WALLET_ONLY_UNFUNDED };
 }
 
 /** What may pay a wallet-only model, for the catalogue and a step's supply:
@@ -71,7 +71,7 @@ export async function walletOnlyFunds(tenant: string): Promise<number | null> {
   // At the model door, as admitCall asks it (Codex review).
   const e = await entitlementOf(tenant, { door: "model" });
   // Unreadable is not a decision: thrown, so callers keep "not known" (Codex review).
-  if (e.kind === "unreadable") throw new Error("the account's billing could not be read");
+  if (e.kind === "unreadable") throw new Error("the organization's billing could not be read");
   if (e.kind === "exempt" && e.reason === "operator") return Number.POSITIVE_INFINITY;
   // No plan or wallet standing: the door refuses before the money,
   // so nothing here is usable either (Codex review).

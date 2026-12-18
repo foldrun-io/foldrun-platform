@@ -15,9 +15,9 @@ export class FileRequestError extends Error {
 export function fileProject(scope: Scope, header: string | null | undefined): string {
   const project = header?.trim() || (scope?.length === 1 ? scope[0] : null);
   if (!project) {
-    throw new FileRequestError(400, `name the project with the ${PROJECT_HEADER} header (its name): this key reaches ${scope === null ? "every project of the team" : `${scope.length} projects`}`);
+    throw new FileRequestError(400, `name the project with the ${PROJECT_HEADER} header (its name): this key reaches ${scope === null ? "every project of the organization" : `${scope.length} projects`}`);
   }
-  if (!scopeAllows(scope, project)) throw new FileRequestError(403, "this workspace is not one you were given access to");
+  if (!scopeAllows(scope, project)) throw new FileRequestError(403, "this project is not one you were given access to");
   try {
     assertSafeName(project, "workspace");
   } catch {

@@ -210,7 +210,7 @@ function readFile(): Record<string, string> {
   // A file that cannot be read as a map is an error, never "no team is
   // CloudAgent's": that would send a CloudAgent team foldrun mail.
   const all = JSON.parse(raw) as unknown;
-  if (!all || typeof all !== "object" || Array.isArray(all)) throw new Error(`${file()} is not a map of teams to brands`);
+  if (!all || typeof all !== "object" || Array.isArray(all)) throw new Error(`${file()} is not a map of organizations to brands`);
   return all as Record<string, string>;
 }
 

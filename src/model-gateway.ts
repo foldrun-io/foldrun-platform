@@ -1574,7 +1574,7 @@ async function admit(
   // A paid Claude key, like pooled overage, checks fresh funds under the lock.
   let paidFromCredits = claudeMessage && who.credentialSource === "paid";
   const cover = directClaude && who.planCover !== false ? await deps.planCover(who.tenant, provider) : null;
-  if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this account's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
+  if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
   const onPlan = cover?.kind === "covered";
   const extraOnly = !walletOnlyCall && ((subscribed && cover === null) || walletOnly);
   // An account charged for nothing — every leg waived by the operator — is
@@ -1696,7 +1696,7 @@ async function admit(
         if (again?.kind === "refused") {
           return { refuse: { status: 402, message: `foldrun's models: ${again.message}`, code: "allowance_used" } };
         }
-        if (again?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this account's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
+        if (again?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
         // Past the allowance or the plan just ended: the wallet, by its rule.
         return onExtra(reasonOf(false, again));
       })

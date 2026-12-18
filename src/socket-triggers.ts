@@ -1162,7 +1162,7 @@ class Held {
         // Another account since this holder chose its cursor: not reopened
         // here with the old one's Last-Event-ID. The changed credentials
         // replace this holder at the next reconcile, which picks its own (Codex).
-        if (fresh.who !== this.openWho) throw new Error("its credentials now open it as another account — waiting to be replaced");
+        if (fresh.who !== this.openWho) throw new Error("its credentials now open it as another organization — waiting to be replaced");
         this.values = fresh.values;
         this.mask = masker(fresh.values);
         this.openDelivery = fresh.delivery;
@@ -1197,7 +1197,7 @@ class Held {
       this.fundOnClock(this.perHour, (no) => {
         if (held.get(this.key) !== this) return;
         held.delete(this.key);
-        track(this.stop(`the account cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
+        track(this.stop(`the organization cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
       });
     }
     this.set({ state: "connected" });
@@ -1795,7 +1795,7 @@ async function renewAll(): Promise<void> {
           h.fundOnClock(price, (no) => {
             if (held.get(k) !== h) return;
             held.delete(k);
-            track(h.stop(`the account cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
+            track(h.stop(`the organization cannot pay for a held connection now: ${no}`, "refused", "no-funds"));
           });
         }
       } else if (held.get(k) === h) {
@@ -1915,7 +1915,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       continue;
     }
     if (overCap.has(k)) {
-      await close(`this account already holds ${MAX_HELD_PER_ACCOUNT} connections — close one (undeploy a flow) to open this`, "limit");
+      await close(`this organization already holds ${MAX_HELD_PER_ACCOUNT} connections — close one (undeploy a flow) to open this`, "limit");
       continue;
     }
     // Not for sale on this platform: never opened.
@@ -1947,7 +1947,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       const no = renewing ? await current!.fund(price) : await deps.funds(w.tenant);
       if (moved()) return;
       if (no) {
-        await close(`the account cannot pay for a held connection now: ${no}`, "no-funds");
+        await close(`the organization cannot pay for a held connection now: ${no}`, "no-funds");
         continue;
       }
     }
@@ -2033,7 +2033,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         if (no || moved() || held.has(k)) {
           await deps.release(w.tenant, h.holdKey).catch(() => {});
           await deps.releaseLease(LEASE_PREFIX + k);
-          if (no && !moved()) await refuse(w, "no-funds", `the account cannot pay for a held connection now: ${no}`);
+          if (no && !moved()) await refuse(w, "no-funds", `the organization cannot pay for a held connection now: ${no}`);
           if (moved()) return;
           continue;
         }

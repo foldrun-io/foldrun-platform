@@ -126,8 +126,8 @@ test("fair order: a later step of an account never passes its older one", () => 
   const young = { account: "acme", since: 2000, needGiB: 1, needCpu: 1, limits };
   const other = { account: "zeta", since: 3000, needGiB: 1, needCpu: 1, limits };
   const pods = [run("16Gi", "x")];
-  assert.match(waitYourTurn(young, [old, young], pods)!, /older step of this account/);
-  assert.match(waitYourTurn(young, [young], pods, [old])!, /older step of this account/, "an older one parked in the queue counts too");
+  assert.match(waitYourTurn(young, [old, young], pods)!, /older step of this organization/);
+  assert.match(waitYourTurn(young, [young], pods, [old])!, /older step of this organization/, "an older one parked in the queue counts too");
   assert.equal(waitYourTurn(old, [old, young], pods), null, "the oldest is never held back by younger ones");
   assert.equal(waitYourTurn(young, [young], pods, [{ ...young }]), null, "its own record (same age) does not hold it back");
   // another account is not held behind acme's line — but the node's room
@@ -340,7 +340,7 @@ test("fair order by scope: a waiter stuck behind its own workspace's pool holds 
   const V = { account: "acme", workspace: "B", runId: "rv", key: "rv#0", since: 2000, needGiB: 2, needCpu: 0, limits };
   const X = { account: "acme", workspace: "A", runId: "rx", key: "rx#0", since: 1500, needGiB: 1, needCpu: 0, limits };
   assert.equal(waitYourTurn(V, [W, V], pods), null, "trace 1: B has room and A's pool is not B's business");
-  assert.match(waitYourTurn(X, [W, X], pods) ?? "", /older step of this workspace/, "within A, the older goes first");
+  assert.match(waitYourTurn(X, [W, X], pods) ?? "", /older step of this project/, "within A, the older goes first");
   // trace 3: X waits behind W — that is not a reason for X to hold back B
   assert.equal(waitYourTurn(V, [W, X, V], pods), null);
 });
@@ -351,7 +351,7 @@ test("fair order by scope: once the older step fits its workspace again, the acc
   const pods = [at({ gib: "4Gi", account: "acme", ws: "B", run: "rb" })];
   const W = { account: "acme", workspace: "A", runId: "rw", key: "rw#0", since: 1000, needGiB: 4, needCpu: 0, limits };
   const V = { account: "acme", workspace: "B", runId: "rv", key: "rv#0", since: 2000, needGiB: 4, needCpu: 0, limits };
-  assert.match(waitYourTurn(V, [W, V], pods) ?? "", /older step of this account/);
+  assert.match(waitYourTurn(V, [W, V], pods) ?? "", /older step of this organization/);
 });
 
 test("node disk is kept for the oldest step of another account that its own caps would let start", () => {
@@ -391,7 +391,7 @@ test("a step queued behind an older one of its own workspace does not hold back 
   const W = { account: "acme", workspace: "A", runId: "rw", key: "rw#0", since: 1000, needGiB: 2, needCpu: 0, limits };
   const X = { account: "acme", workspace: "A", runId: "rx", key: "rx#0", since: 1500, needGiB: 1, needCpu: 0, limits };
   const V = { account: "acme", workspace: "B", runId: "rv", key: "rv#0", since: 2000, needGiB: 1, needCpu: 0, limits };
-  assert.match(waitYourTurn(X, [W, X, V], pods) ?? "", /older step of this workspace/);
+  assert.match(waitYourTurn(X, [W, X, V], pods) ?? "", /older step of this project/);
   assert.equal(waitYourTurn(V, [W, X, V], pods), null, "B is not held behind A's queue");
 });
 

@@ -50,9 +50,10 @@ const workspaceRoot = resolve(cwd, "..", "..");
  *  folder — inside the workspace, or refused. */
 function inside(rel, what) {
   const spelled = rel.replace(/^\.\//, "");
-  const abs = spelled.startsWith("workspace/") ? resolve(workspaceRoot, spelled.slice("workspace/".length)) : resolve(cwd, spelled);
+  const prefix = /^(?:project|workspace)\//.exec(spelled);
+  const abs = prefix ? resolve(workspaceRoot, spelled.slice(prefix[0].length)) : resolve(cwd, spelled);
   const back = relative(workspaceRoot, abs);
-  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} ${rel} is outside the workspace`);
+  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} ${rel} is outside the project`);
   return confined(abs, workspaceRoot, `${what} ${rel}`);
 }
 
@@ -75,7 +76,7 @@ function confined(abs, root, what) {
   try { base = realpathSync(probe); } catch { throw new Fail(`${what} goes through a link that leads nowhere`); }
   const real = rest.length ? join(base, ...rest) : base;
   const back = relative(realRoot, real);
-  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} is outside the workspace`);
+  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} is outside the project`);
   return real;
 }
 

@@ -596,7 +596,7 @@ export async function seedRouting(): Promise<void> {
       const listed = enumerate();
       // An account that cannot be listed may hold workspaces only the
       // database has: nothing is marked done until every one was looked at.
-      if (listed.failed.length) throw new Error(`the workspaces of ${listed.failed.length} account(s) could not be listed — the routing is not seeded yet`);
+      if (listed.failed.length) throw new Error(`the projects of ${listed.failed.length} organization(s) could not be listed — the routing is not seeded yet`);
       const database: { tenant: string; workspace: string }[] = [];
       const legacy: { tenant: string; workspace: string }[] = [];
       for (const w of listed.all) {

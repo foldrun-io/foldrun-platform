@@ -73,7 +73,7 @@ covers embedding it).
 ## Licence
 
 Remotion is free for individuals and companies of up to three people.
-Above that the account's owner needs a Remotion Company License
+Above that the organization's owner needs a Remotion Company License
 (remotion.pro/license) before using renders commercially. Say so when
 handing over a video for a company.
 

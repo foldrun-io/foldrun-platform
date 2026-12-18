@@ -84,11 +84,11 @@ export function backupPolicy(): { schedule: string; keepLocal: number; keepOffsi
     // taken before this rule landed were not.
     encrypted: true,
     covers: [
-      "every workspace's source: agents, flows, knowledge, skills, tools, memory",
-      "each workspace's git history",
+      "every project's source: agents, flows, knowledge, skills, tools, memory",
+      "each project's git history",
       "state/ and run records",
       s3 ? "the storage index (which files exist); the file bytes are in object storage, not in this archive" : "storage/ files",
-      "the account's encrypted secrets (the vault)",
+      "the organization's encrypted secrets (the vault)",
       "the database: people, keys, sessions, the ledger and balances, the queue, the audit log",
     ],
     excludes: [

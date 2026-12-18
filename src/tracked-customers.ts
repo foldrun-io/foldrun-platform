@@ -48,7 +48,7 @@ export class AccountGone extends Error {
   readonly status = 404;
   readonly code = "account_gone";
   constructor() {
-    super("this account was deleted after the request was let in — nothing was started");
+    super("this organization was deleted after the request was let in — nothing was started");
   }
 }
 
@@ -76,7 +76,7 @@ export class TooManyNewCustomers extends Error {
   readonly code = "customer_new_rate";
   readonly retryAfter: number;
   constructor(retryAfter: number) {
-    super(`this account named ${NEW_PER_MINUTE.toLocaleString("en")} new end customers this minute — try again in ${retryAfter}s`);
+    super(`this organization named ${NEW_PER_MINUTE.toLocaleString("en")} new end customers this minute — try again in ${retryAfter}s`);
     this.retryAfter = retryAfter;
   }
 }
@@ -161,7 +161,7 @@ async function liveCount(t: Db, tenant: string): Promise<number> {
  *  the account's number of customers), but the plan offered is the one that
  *  fits the real count (Codex s1b d2 #11). */
 function fullRefusal(a: PlanLimitsAnswer, allowed: number, count: number): PlanLimitRefused {
-  const who = a.tier === "wallet" ? "an account with no plan" : `the ${a.tier[0]!.toUpperCase()}${a.tier.slice(1)} plan`;
+  const who = a.tier === "wallet" ? "an organization with no plan" : `the ${a.tier[0]!.toUpperCase()}${a.tier.slice(1)} plan`;
   return new PlanLimitRefused(a, "end_customers", null, { allowed, needed: count + 1, what: `${who} includes ${allowed} end customers, and this one is new` });
 }
 
@@ -739,13 +739,13 @@ async function projectsOf(tenant: string): Promise<string[]> {
   // project of it may keep its records in files (d5 #3).
   const root = path.join(dataRoot(), tenant);
   if (await mayHaveFileRecords(tenant)) {
-    if (!fs.existsSync(root)) throw new Error("the account's folder is not on this server");
+    if (!fs.existsSync(root)) throw new Error("the organization's folder is not on this server");
     // Its folder is here but no tree of projects in it (current or legacy
     // name): every account has at least its first project, so a missing tree
     // is a mount this server does not have, never "no projects" (Codex s1b
     // d6 #2). A file-only project no list in the database names would be
     // missed: the account's pass stays open instead.
-    if (!fs.existsSync(path.join(root, "workspaces")) && !fs.existsSync(path.join(root, "projects"))) throw new Error("the account's projects are not on this server");
+    if (!fs.existsSync(path.join(root, "workspaces")) && !fs.existsSync(path.join(root, "projects"))) throw new Error("the organization's projects are not on this server");
   }
   for (const w of listWorkspaces(tenant)) names.add(w.name);
   // Both trees, when an account has the old one beside the new (a project

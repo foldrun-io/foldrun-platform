@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseFlow, type FlowInfo } from "../../foldrun-core/src/store.ts";
+import { installKey } from "../../foldrun-core/src/webhook.ts";
 import { setSecret, setSecretSites } from "../../foldrun-core/src/secrets.ts";
 import { SOCKET_TRIGGER_LIMITS } from "../../foldrun-core/src/socket-trigger.ts";
 import {
@@ -413,6 +414,20 @@ test("an SSE answer that is not an event stream is an error, and it tries again"
 });
 
 // ---- secrets
+
+test("authenticated SSE preserves the identity in a saved cursor", async () => {
+  const tenant = "legacy-cursor";
+  fs.mkdirSync(path.join(process.env.FOLDRUN_DATA!, tenant), { recursive: true });
+  setSecret(tenant, "FEED_TOKEN", "first-secret-value");
+  const spec = flowOf("trigger: websocket\nprotocol: sse\nurl: https://stream.example.com/feed\nheaders: {authorization: 'Bearer ${FEED_TOKEN}'}").socket!;
+  const one = await socketSecrets(tenant, "desk", spec);
+  assert.ok(!("refuse" in one));
+  const legacyIdentity = crypto.createHmac("sha256", installKey())
+    .update("foldrun socket account v1\0")
+    .update(JSON.stringify([[["FEED_TOKEN", JSON.stringify(["value", "first-secret-value"])]], []]))
+    .digest("hex");
+  assert.equal(one.who, legacyIdentity, "saved authenticated SSE cursors keep their identity");
+});
 
 test("secrets: filled from the vault, a site-bound one only for its sites, masked out of errors; a rotation replaces the connection", async () => {
   const tenant = `t${crypto.randomBytes(3).toString("hex")}`;

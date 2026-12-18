@@ -417,7 +417,7 @@ export async function queueCodeJob(o: QueueArgs, now = Date.now()): Promise<Code
   const tooMany = (account: number, key: number, total: number) =>
     total >= codeJobsMax() || (!inBox && (account >= codeAtOnce() || (o.keyId !== null && key >= CODE_LIMITS.liveJobsPerKey)));
   const dup = () => new CodeRefusal("duplicate", "this Idempotency-Key already made a code call");
-  const busy = () => new CodeRefusal("too_many_requests", "a code call is already running for this key or account, or the code sandboxes are all busy — wait for it");
+  const busy = () => new CodeRefusal("too_many_requests", "a code call is already running for this key or organization, or the code sandboxes are all busy — wait for it");
   if (!databaseEnabled()) {
     if (job.invocation && [...mem.values()].some((j) => j.tenant === o.tenant && j.invocation === job.invocation)) throw dup();
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state));
@@ -921,7 +921,7 @@ async function finish(job: CodeJob, state: "done" | "failed" | "unknown" | "canc
   }
   const r = await ormRequired().execute(sql`
     WITH up AS (
-      -- A cancelled job's output is not kept: its turn ended, or its account was deleted; only its charge is.
+      -- A cancelled job's output is not kept: its turn ended, or its organization was deleted; only its charge is.
       UPDATE code_jobs SET state = ${state}, result = CASE WHEN cancel_requested THEN NULL ELSE ${out.result ? JSON.stringify(out.result) : null}::jsonb END, error = ${out.error ?? null},
         charged_secs = ${out.result ? out.result.seconds + (out.result.idle_seconds ?? 0) : 0},
         charge_usd = ${out.chargeUsd}, input = '{"command":""}'::jsonb, finished_at = now(),
@@ -1456,7 +1456,7 @@ export async function sweepCodeJobs(settle: CodeJobDeps["settle"], now = Date.no
   const orphans = (await db.execute(sql`
     SELECT u.id FROM model_usage u WHERE u.provider = 'foldrun' AND u.model = ${CODE_MODEL} AND u.status = 'open' AND u.settled_key IS NULL
       AND u.created_at < now() - interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM code_jobs j WHERE j.hold_id = u.id OR j.hold2_id = u.id)
-      -- Never while the account has a claim being admitted: a hold is made after its claim commits, so a hold whose
+      -- Never while the organization has a claim being admitted: a hold is made after its claim commits, so a hold whose
       -- claim could still be activated is seen with that claim here, whatever the gateway's clock wrote on the hold
       -- (Codex review). A claim failed or activated cannot then name this hold.
       AND NOT EXISTS (SELECT 1 FROM code_jobs c WHERE c.tenant = u.tenant AND c.state = 'holding') LIMIT 200`)).rows as { id: string }[];
@@ -1609,7 +1609,7 @@ export async function codeJobDeps(): Promise<CodeJobDeps> {
     room: (job, q) => codeRoom(job, q),
     ensurePod: ({ token, job, untilMs, deadlineSec, signal, container }) => {
       const seg = accountSegment(job.tenant);
-      if (!seg) return Promise.resolve({ error: "the account has no pod name", reason: "no_segment" });
+      if (!seg) return Promise.resolve({ error: "the organization has no pod name", reason: "no_segment" });
       // A container's pod serves every later call too: its label is the container's id (the pod sweep keeps it while
       // the container is live) and it takes any command up to the longest timeout.
       return ensureCodePod({ token, seg, job: container ?? job.id, size: job.size, untilMs, deadlineSec, timeoutMaxS: container ? CODE_LIMITS.timeoutMaxS : job.options.timeout_s, ...(container ? { keepProcs: true } : {}), signal });

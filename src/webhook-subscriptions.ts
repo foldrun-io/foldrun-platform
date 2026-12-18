@@ -86,7 +86,7 @@ export interface SubscriptionInput {
  * (urlProblem), since that may resolve a name.
  */
 export function subscriptionProblem(input: unknown, opts: { partial: boolean }): string | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return "the body is a JSON object: { url, events, workspaces?, description? }";
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "send a JSON object with url and events. Add workspaces to limit it to specified projects.";
   const b = input as Record<string, unknown>;
   const known = new Set(["url", "events", "workspaces", "description", "enabled", "rotateSecret"]);
   const unknown = Object.keys(b).filter((k) => !known.has(k));
@@ -110,11 +110,11 @@ export function subscriptionProblem(input: unknown, opts: { partial: boolean }):
     if (bad.length) return `unknown event${bad.length === 1 ? "" : "s"}: ${bad.map(String).join(", ")} — events are ${WEBHOOK_EVENT_NAMES.filter((e) => e !== "test").join(", ")}, asking, or *`;
   }
   if (b.workspaces !== undefined && b.workspaces !== null) {
-    if (!Array.isArray(b.workspaces) || b.workspaces.length === 0) return "workspaces is a list of workspace names, or null for every workspace";
-    if (b.workspaces.length > MAX_WORKSPACES) return `workspaces lists at most ${MAX_WORKSPACES}`;
+    if (!Array.isArray(b.workspaces) || b.workspaces.length === 0) return "send project names in workspaces, or null for every project";
+    if (b.workspaces.length > MAX_WORKSPACES) return `a subscription can name at most ${MAX_WORKSPACES} projects`;
     // Workspace names as they are made (kebab-case): one that could never
     // match is refused, not saved to miss every event (Codex review).
-    if (b.workspaces.some((w) => typeof w !== "string" || w.length > 200 || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(w))) return "workspaces holds workspace names (lowercase kebab-case, as projects are named)";
+    if (b.workspaces.some((w) => typeof w !== "string" || w.length > 200 || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(w))) return "use lowercase kebab-case project names";
   }
   if (b.description !== undefined && b.description !== null) {
     if (typeof b.description !== "string" || b.description.length > MAX_DESCRIPTION) return `description is text, at most ${MAX_DESCRIPTION} characters`;
@@ -316,7 +316,7 @@ function refuseMissing(tenant: string, names: readonly string[] | null | undefin
   if (!names?.length) return;
   const have = new Set(listWorkspaces(tenant).map((w) => w.name));
   const missing = names.filter((w) => !have.has(w));
-  if (missing.length) throw new UnknownWorkspaces(`no project named ${missing.join(", ")} in this account`);
+  if (missing.length) throw new UnknownWorkspaces(`no project named ${missing.join(", ")} in this organization`);
 }
 
 type Tx = Parameters<Parameters<ReturnType<typeof ormRequired>["transaction"]>[0]>[0];
@@ -359,7 +359,7 @@ export async function createSubscription(
     await holdLocally((row.workspaces ?? []).map((w) => `${tenant}\n${w}`), async () => {
       refuseMissing(tenant, row.workspaces);
       await lockedSubscriptionsFile(tenant, (f) => {
-        if (Object.keys(f.subscriptions).length >= MAX_SUBSCRIPTIONS) throw new SubscriptionLimit(`an account has at most ${MAX_SUBSCRIPTIONS} webhook subscriptions`);
+        if (Object.keys(f.subscriptions).length >= MAX_SUBSCRIPTIONS) throw new SubscriptionLimit(`an organization has at most ${MAX_SUBSCRIPTIONS} webhook subscriptions`);
         f.subscriptions[row.id] = row;
       });
     });
@@ -371,7 +371,7 @@ export async function createSubscription(
       await lockNamesInTx(tx, tenant, row.workspaces);
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`webhook-subscriptions:${tenant}`}))`);
       const have = await tx.select({ id: webhookSubscriptions.id }).from(webhookSubscriptions).where(eq(webhookSubscriptions.tenant, tenant));
-      if (have.length >= MAX_SUBSCRIPTIONS) throw new SubscriptionLimit(`an account has at most ${MAX_SUBSCRIPTIONS} webhook subscriptions`);
+      if (have.length >= MAX_SUBSCRIPTIONS) throw new SubscriptionLimit(`an organization has at most ${MAX_SUBSCRIPTIONS} webhook subscriptions`);
       await tx.insert(webhookSubscriptions).values({ ...row, createdAt: at, updatedAt: at });
     });
   }

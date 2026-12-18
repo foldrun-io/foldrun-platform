@@ -349,7 +349,7 @@ export async function admitTrigger(
   // started: nothing about this fire happened except that it was refused.
   const halt = pauseOf(await beforeAnyWrite(adminState(tenant)), workspace);
   if (halt) {
-    const detail = `${halt.scope === "account" ? "the account" : "this workspace"} is paused by ${halt.by}${halt.reason ? ` — ${halt.reason}` : ""}; resume it to run again`;
+    const detail = `${halt.scope === "account" ? "the organization" : "this project"} is paused by ${halt.by}${halt.reason ? ` — ${halt.reason}` : ""}; resume it to run again`;
     note("halted", detail);
     return { admit: false, reason: "halted", detail };
   }

@@ -217,7 +217,7 @@ export async function createBatch(tenant: string, keyId: string, customer: strin
       AND revoked_at IS NULL AND deleted_at IS NULL FOR SHARE`);
     if (!key.rowCount) throw new BatchError(401, "the submitting API key is no longer active");
     const active = await t.$count(batches, and(eq(batches.tenant, tenant), sql`status <> 'ended'`));
-    if (active >= limit("in_progress_per_team")) throw new BatchError(429, "this team has reached its limit of batches in progress");
+    if (active >= limit("in_progress_per_team")) throw new BatchError(429, "this organization has reached its limit of batches in progress");
     const [b] = await t.insert(batches).values({ id: "msgbatch_" + crypto.randomUUID().replaceAll("-", ""), tenant, keyId, customer, headers, apiVersion, search,
       counts, status: counts.processing ? "in_progress" : "ended", endedAt: counts.processing ? null : sql`now()` }).returning();
     // Chunk the insert so the operator's request limit is independent of Postgres's parameter limit.

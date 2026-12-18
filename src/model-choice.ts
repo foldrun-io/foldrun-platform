@@ -3,7 +3,7 @@
 // platform.modelSupply, asked by the runner for every step).
 //
 // The choice is a record (account_model_choice), written in one validated
-// write by PUT /v1/team/model only. Every pod keeps all of them in
+// write by PUT /v1/organization/model only. Every pod keeps all of them in
 // memory (a row per account that ever chose; small), reloaded every
 // SETTINGS_POLL_MS and at once after a write here, because the runner asks
 // synchronously. An outage keeps the last snapshot: a choice is not an
@@ -559,8 +559,8 @@ export function accountRoute(tenant: string, want?: { provider: SupplyProviderNa
   if (ownModelKeysOn() && accountModelBlock((n) => getSecret(tenant, n)?.value ?? null)) return { kind: "own" };
   if (platformKeyAllowedFor(tenant, edition() === "hosted")) return { kind: "operator" };
   // Own keys off: there is no key to add. Say what the account can do.
-  if (!ownModelKeysOn()) return { kind: "refused", reason: "this account has no plan — pick one in Billing → Plans" };
-  return { kind: "refused", reason: "this account has no model key — add one in Settings → Models, or choose foldrun's models there" };
+  if (!ownModelKeysOn()) return { kind: "refused", reason: "this organization has no plan — pick one in Billing → Plans" };
+  return { kind: "refused", reason: "this organization has no model key — add one in Settings → Models, or choose foldrun's models there" };
 }
 
 /** Who asks: a direct `/v1/messages` call on the team's key (the
@@ -574,7 +574,7 @@ function accountSupply(tenant: string, door: SupplyDoor): SupplyAnswer {
   // Never read yet (the store would not answer at boot): which key this
   // account chose is unknown, so nothing runs as if it were "own" — the
   // account's stored key could be spent against its choice (Codex review).
-  if (!snap && databaseEnabled()) return { kind: "refused", reason: "the platform could not read this account's model choice yet — try again in a minute" };
+  if (!snap && databaseEnabled()) return { kind: "refused", reason: "the platform could not read this organization's model choice yet — try again in a minute" };
   const chosen = modelChoiceOf(tenant);
   // The account's Claude subscription: on a login, never the platform's
   // API key, and not metered — the egress proxy sends it through the
@@ -641,7 +641,7 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model: strin
   return { kind: "foldrun", provider: choice.provider, tiers, ...(Object.keys(ceilings).length ? { ceilings } : {}) };
 }
 
-/** foldrun's models as an account sees them (GET /v1/team/model):
+/** foldrun's models as an account sees them (GET /v1/organization/model):
  *  whether the platform offers them, whether this account may use them,
  *  each provider and why one is not available, the price list and the day's
  *  spend against the cap — the money in what the account pays (the margin
@@ -747,7 +747,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
   const unfunded = !(typeof topped === "number" && topped > 0);
-  const whyNot = topped === undefined ? "this account's wallet could not be read just now — try again in a moment" : walletOnlyReason();
+  const whyNot = topped === undefined ? "this organization's wallet could not be read just now — try again in a moment" : walletOnlyReason();
   // The cloud's own reading is the money alone: an account with no standing
   // or a billing hold is refused at the door for that, never told to top up
   // when it has paid (Codex).
@@ -755,12 +755,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const exempt = cloudRule ? await walletOnlyFunds(tenant).then((v) => v === Number.POSITIVE_INFINITY, () => false) : false;
   const cloudTopped = !cloudRule ? null : exempt ? Number.POSITIVE_INFINITY : await toppedUpUsd(tenant).then((v) => v, () => undefined);
   const cloudUnfunded = cloudRule && cloudTopped !== null && !(typeof cloudTopped === "number" && cloudTopped > 0);
-  const cloudWhyNot = cloudTopped === undefined ? "this account's wallet could not be read just now — try again in a moment" : "runs, agents and flows are paid from wallet top-ups — top up to use it";
+  const cloudWhyNot = cloudTopped === undefined ? "this organization's wallet could not be read just now — try again in a moment" : "runs, agents and flows are paid from wallet top-ups — top up to use it";
   // The provider picker says the same (Codex review).
   if (anyWalletOnly || providers.some((p) => walletOnlyProvider(p.name))) {
     const t = anyWalletOnly ? topped : await walletOnlyFunds(tenant).then((v) => v, () => undefined);
     const short = !(typeof t === "number" && t > 0);
-    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this account's wallet could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
+    for (const p of providers) if (p.available && walletOnlyProvider(p.name) && short) Object.assign(p, { available: false, reason: t === undefined ? "this organization's wallet could not be read just now — try again in a moment" : walletOnlyReason(), tiers: {} });
   }
   // The picker says what the cloud's rows say (Codex review).
   if (cloudUnfunded) for (const p of providers) if (p.available) Object.assign(p, { available: false, reason: cloudWhyNot, tiers: {} });
@@ -825,7 +825,7 @@ export async function apiCatalogueModels(tenant: string): Promise<{ type: "model
 }
 
 /** Why the account may not choose foldrun's models for this provider now,
- *  or null when it may (PUT /v1/team/model). A choice is not an
+ *  or null when it may (PUT /v1/organization/model). A choice is not an
  *  entitlement — each call is still decided at the gateway — but choosing
  *  what cannot run would only fail every step. */
 export function choiceRefused(tenant: string, provider: string): string | null {

@@ -130,7 +130,7 @@ test("the person's own fields: changed on the first record, or on a joined one, 
 
 test("lists no caller should make are refused, not stored", () => {
   const views = expandPeople([bo()]);
-  assert.throws(() => collapsePeople([...views, { ...views[0], tenant: "lab" }]), /two first accounts/);
+  assert.throws(() => collapsePeople([...views, { ...views[0], tenant: "lab" }]), /two first organizations/);
   assert.throws(() => collapsePeople([...views, { ...views[0], joined: "2026-05-01T00:00:00.000Z" }]), /twice/);
 });
 

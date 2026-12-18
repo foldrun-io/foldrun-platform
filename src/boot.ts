@@ -579,7 +579,7 @@ async function prepareOnce(): Promise<void> {
     });
     await importOnce("operator records", async () => {
       const { accounts, audit } = await importOperatorFiles();
-      return accounts || audit ? `${accounts} operator account record(s) and ${audit} audit line(s) from operator/` : null;
+      return accounts || audit ? `${accounts} operator organization record(s) and ${audit} audit line(s) from operator/` : null;
     });
     // The workspaces' own records that were files: every run and its list
     // index, the trigger log, the storage index (FOL-126 phase 2), moved

@@ -72,7 +72,7 @@ export interface PlanLimitDef {
 
 /** The limits built so far, in the order every surface lists them. */
 export const PLAN_LIMITS: readonly PlanLimitDef[] = [
-  { name: "teams_owned", kind: "count", noun: "accounts owned", per: "person" },
+  { name: "teams_owned", kind: "count", noun: "organizations owned", per: "person" },
   { name: "members", kind: "count", noun: "members", per: "account" },
   { name: "projects", kind: "count", noun: "projects", per: "account" },
   { name: "api_keys", kind: "count", noun: "API keys", per: "account" },
@@ -82,8 +82,8 @@ export const PLAN_LIMITS: readonly PlanLimitDef[] = [
   { name: "runs_at_once", kind: "count", noun: "runs at once", per: "account", waits: true },
   { name: "koder_sessions_at_once", kind: "count", noun: "cloud koder sessions at once", per: "account", waits: true },
   { name: "browsers_at_once", kind: "count", noun: "cloud browsers at once", per: "account", waits: true },
-  { name: "compute_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU the account's running steps hold together", per: "account", waits: true },
-  { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the account's running steps hold together", per: "account", waits: true },
+  { name: "compute_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU the organization's running steps hold together", per: "account", waits: true },
+  { name: "compute_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory the organization's running steps hold together", per: "account", waits: true },
   { name: "sandbox_vcpu", kind: "amount", unit: "vCPU", noun: "vCPU in one sandbox", per: "account" },
   { name: "sandbox_memory_gib", kind: "amount", unit: "GiB", noun: "GiB of memory in one sandbox", per: "account" },
   // How long one run may be active (its time parked waiting for a person,
@@ -207,7 +207,7 @@ export async function planRunLength(tenant: string): Promise<{ minutes: number; 
   if (!a) return null;
   const v = allowedOf(a, "run_minutes");
   if (typeof v !== "number" || !(v > 0)) return null;
-  const by = a.overrides?.run_minutes !== undefined ? "the figure set for this account" : a.tier === "wallet" ? "a wallet-only account" : `the ${PLAN_LABEL[a.tier]} plan`;
+  const by = a.overrides?.run_minutes !== undefined ? "the figure set for this organization" : a.tier === "wallet" ? "a wallet-only organization" : `the ${PLAN_LABEL[a.tier]} plan`;
   return { minutes: v, by };
 }
 
@@ -277,14 +277,14 @@ export class PlanLimitRefused extends Error {
     const allowed = opts.allowed !== undefined ? opts.allowed : allowedOf(a, name);
     const up = upgradeFor(a, name, opts.needed ?? (typeof current === "number" && def.kind === "count" ? current + 1 : undefined));
     const plan = PLAN_LABEL[a.tier];
-    const who = a.tier === "wallet" ? "the wallet-only account" : `the ${plan} plan`;
+    const who = a.tier === "wallet" ? "the wallet-only organization" : `the ${plan} plan`;
     const head =
       opts.what ??
       (def.kind === "switch"
-        ? `${a.tier === "wallet" ? "an account with no plan" : `the ${plan} plan`} does not include ${def.noun}`
+        ? `${a.tier === "wallet" ? "an organization with no plan" : `the ${plan} plan`} does not include ${def.noun}`
         : def.kind === "minutes"
           ? `${who} runs a schedule at most every ${allowed} minutes`
-          : `${who} includes ${allowed} ${def.noun}${current === null ? "" : ` and ${def.per === "person" ? "you have" : "the account has"} ${current}`}`);
+          : `${who} includes ${allowed} ${def.noun}${current === null ? "" : ` and ${def.per === "person" ? "you have" : "the organization has"} ${current}`}`);
     const offer = up ? ` — ${PLAN_LABEL[up.plan]} includes ${up.allowed === true ? "it" : up.allowed === "unlimited" ? "any number" : def.kind === "minutes" ? `every ${up.allowed} minutes` : up.allowed}${up.url ? `: ${up.url}` : ""}` : "";
     super(`${head}${offer}`);
     this.planLimit = { limit: name, plan: a.tier, allowed, current, upgrade: up };

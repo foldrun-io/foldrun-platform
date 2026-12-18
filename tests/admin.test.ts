@@ -98,7 +98,7 @@ test("a paused workspace starts no runs; its neighbours and a resume do", () =>
     await setPaused("acme", "desk", { pause: { by: "ana@acme.io", reason: "a bad prompt is posting" } });
     await assert.rejects(
       enqueueFlowRun("acme", "desk", oneStep, "one"),
-      (e: unknown) => e instanceof RunsPaused && (e as RunsPaused).status === 423 && /workspace desk is paused .*ana@acme\.io.*a bad prompt is posting/.test((e as Error).message),
+      (e: unknown) => e instanceof RunsPaused && (e as RunsPaused).status === 423 && /project desk is paused .*ana@acme\.io.*a bad prompt is posting.*foldrun project resume --to desk/.test((e as Error).message),
     );
     await assert.doesNotReject(() => assertNotPaused("acme", "other"));
     assert.deepEqual(auditLines("acme"), [], "a customer's pause is not an operator action");

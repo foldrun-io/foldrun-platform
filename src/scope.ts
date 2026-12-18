@@ -27,8 +27,8 @@ export function scopeAllows(scope: Scope, workspace: string): boolean {
 
 /** For a person: "all workspaces", "leads", "leads and 2 more". */
 export function describeScope(scope: Scope): string {
-  if (scope === null) return "all workspaces";
-  if (scope.length === 0) return "no workspaces";
+  if (scope === null) return "all projects";
+  if (scope.length === 0) return "no projects";
   if (scope.length === 1) return scope[0];
   if (scope.length === 2) return `${scope[0]} and ${scope[1]}`;
   return `${scope[0]} and ${scope.length - 1} more`;

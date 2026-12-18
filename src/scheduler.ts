@@ -685,7 +685,7 @@ export function findDueFlows(
             continue;
           }
           if (paused(tenant, workspace.name, at)) {
-            const detail = `its moment (${flow.at}) fell while the ${workspace.name} workspace or its account was paused, so it is not run`;
+            const detail = `its moment (${flow.at}) fell while the ${workspace.name} project or its organization was paused, so it is not run`;
             opsLog("info", "scheduler.not_fired", { tenant, workspace: workspace.name, flow: flow.name, reason: "paused" });
             recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail });
             continue;
@@ -719,7 +719,7 @@ export function findDueFlows(
             if (now.getTime() - told >= 60 * 60_000) {
               heldTold.set(key, now.getTime());
               opsLog("info", "scheduler.not_fired", { tenant, workspace: workspace.name, flow: flow.name, reason: "plan_limit" });
-              recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail: `the account's plan fires ${allowed.size} scheduled flows, and this one is past them (in project, then flow, order) — it runs again when the plan allows more, or another schedule is removed` });
+              recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail: `the organization's plan fires ${allowed.size} scheduled flows, and this one is past them (in project, then flow, order) — it runs again when the plan allows more, or another schedule is removed` });
             }
           }
           continue;
@@ -743,7 +743,7 @@ export function findDueFlows(
             continue;
           }
           if (paused(tenant, workspace.name, fired.getTime())) {
-            const detail = `its ${fired.toISOString()} fire fell while the ${workspace.name} workspace or its account was paused, so it is not run`;
+            const detail = `its ${fired.toISOString()} fire fell while the ${workspace.name} project or its organization was paused, so it is not run`;
             opsLog("info", "scheduler.not_fired", { tenant, workspace: workspace.name, flow: flow.name, reason: "paused" });
             recordTriggerEvent(tenant, workspace.name, { t: now.toISOString(), flow: flow.name, trigger: flow.trigger, outcome: "halted", detail });
             state.lastFired[key] = now.toISOString();

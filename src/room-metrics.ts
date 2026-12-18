@@ -42,7 +42,7 @@ export function roomMetricsText(now = Date.now()): string[] {
     "# HELP foldrun_room_oldest_wait_seconds How long the longest-waiting step has waited for room.",
     "# TYPE foldrun_room_oldest_wait_seconds gauge",
     `foldrun_room_oldest_wait_seconds ${Math.round(oldest)}`,
-    "# HELP foldrun_room_metrics_errors Accounts whose run records could not be read for these gauges this scrape.",
+    "# HELP foldrun_room_metrics_errors Organizations whose run records could not be read for these gauges this scrape.",
     "# TYPE foldrun_room_metrics_errors gauge",
     `foldrun_room_metrics_errors ${failed}`,
   ];

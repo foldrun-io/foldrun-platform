@@ -998,7 +998,7 @@ async function admit(job: ExtractJob): Promise<void> {
 async function takeSlot(job: ExtractJob): Promise<void> {
   await reapStale(job.tenant);
   const cap = accountCap();
-  const full = () => new ExtractError(429, "too_many_running", `this account already has ${cap} extractions running — try again when one finishes`, 15);
+  const full = () => new ExtractError(429, "too_many_running", `this organization already has ${cap} extractions running — try again when one finishes`, 15);
   if (databaseEnabled() && orm()) {
     const ok = await tx(async (t) => {
       // Count and insert as one step per account, across every web pod.
@@ -1118,7 +1118,7 @@ export async function startExtractJob(input: StartExtractJob): Promise<ExtractJo
   if (input.bytes.length > max) throw new ExtractError(413, "too_large", `the file is ${(input.bytes.length / 1024 / 1024).toFixed(1)} MB; text is extracted from files of at most ${Math.round(max / 1024 / 1024)} MB`);
   if (!extractConfiguredFor(input.tenant)) throw new ExtractError(503, "not_configured", "text extraction is not configured on this server");
   if (input.write) {
-    if (!input.workspace) throw new ExtractError(400, "bad_request", "the text is written into a workspace's storage: name the workspace");
+    if (!input.workspace) throw new ExtractError(400, "bad_request", "the text is written into a project's storage: name the project");
     if (!/\.txt$/i.test(input.write.path)) throw new ExtractError(400, "bad_request", "the text is written to a .txt file");
   }
   const job: ExtractJob = {
@@ -1214,7 +1214,7 @@ export async function extractRunInput(ask: { tenant: string; workspace: string; 
       if (err instanceof ExtractError && err.code === "too_many_running" && !ask.signal.aborted) {
         await sleep(2000, ask.signal);
         if (!ask.signal.aborted) continue;
-        throw new ExtractError(429, "too_many_running", "the account's extractions were all busy until the time for inputs ran out");
+        throw new ExtractError(429, "too_many_running", "the organization's extractions were all busy until the time for inputs ran out");
       }
       throw err;
     }

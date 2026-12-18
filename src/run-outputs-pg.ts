@@ -62,7 +62,7 @@ export function pgRunOutputStore(pool: () => Pool | null = db): RunOutputStore {
       return r.rows.map(rowOf);
     },
     async drop({ tenant, workspace, runId, agent }) {
-      if (agent !== undefined && (workspace === undefined || runId === undefined)) throw new Error("dropping one agent's outputs needs its workspace and run");
+      if (agent !== undefined && (workspace === undefined || runId === undefined)) throw new Error("dropping one agent's outputs needs its project and run");
       const c = await p().connect();
       try {
         await c.query("BEGIN");

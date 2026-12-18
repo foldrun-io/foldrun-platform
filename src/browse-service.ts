@@ -209,7 +209,7 @@ async function runPodUid(name: string): Promise<string | undefined> {
 export async function ensureBrowsePod(o: { token: string; tenant: string; runPod: string; deadlineSec?: number }, log: (line: string) => void = () => {}): Promise<boolean> {
   const seg = accountSegment(o.tenant);
   if (!seg || !browserImage()) {
-    log("browse service: no account label or runner image — not used");
+    log("browse service: no organization label or runner image — not used");
     return false;
   }
   const t0 = Date.now();
@@ -276,7 +276,7 @@ export async function ensureBrowseJobPod(o: { token: string; tenant: string; job
   // the start deadline passes, whatever number of API requests it was making.
   const kc = (args: string[], input?: string) => kcRaw([`--request-timeout=${left()}s`, ...args], input, { ...(o.signal ? { signal: o.signal } : {}), timeoutMs: Math.max(1, until - Date.now()) + 1000 });
   const seg = accountSegment(o.tenant);
-  if (!seg || !browserImage()) return { error: "no account label or runner image", reason: "no_image_or_label" };
+  if (!seg || !browserImage()) return { error: "no organization label or runner image", reason: "no_image_or_label" };
   const cm = programConfigMap() as { metadata: { name: string } };
   const have = await kc(["get", "configmap", cm.metadata.name, "-n", namespace(), "-o", "name"]);
   if (have.status !== 0) {

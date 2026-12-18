@@ -49,8 +49,8 @@ test("people change: a second account and the first writer besides the owner are
   assert.equal(peopleChangeRefusal([owner], [owner, viewer], off), null, "a viewer writes nothing");
   assert.equal(peopleChangeRefusal([owner, editor], [owner], off), null, "removing is never refused");
   assert.equal(peopleChangeRefusal([owner, editor], [owner, editor, { ...viewer, role: "admin" as const }], off), null, "already there: the gate and the next boot decide");
-  assert.match(peopleChangeRefusal([owner], [owner, other], off)!, /second account/, "an owner-only second account (a sign-up link)");
-  assert.match(peopleChangeRefusal([owner], [owner, other], { ...off, ack: true })!, /second account/, "the acknowledgment never allows a second account");
+  assert.match(peopleChangeRefusal([owner], [owner, other], off)!, /second organization/, "an owner-only second account (a sign-up link)");
+  assert.match(peopleChangeRefusal([owner], [owner, other], { ...off, ack: true })!, /second organization/, "the acknowledgment never allows a second account");
   assert.equal(peopleChangeRefusal([owner], [owner, editor], { ...off, ack: true }), null);
   assert.equal(peopleChangeRefusal([owner], [owner, editor, other], { ...off, isolated: true }), null);
   assert.equal(peopleChangeRefusal([], [owner], off), null, "the install's first account");
@@ -68,7 +68,7 @@ test("trustFactsNow: a tenant listing or people read that throws is an unreadabl
   // Settings or the paid offer that cannot be read: open, so refused.
   const unknown = await trustFactsNow({ env, tenants: () => ["acme"], people: async () => [owner], openSignup: () => { throw new Error("settings down"); }, ack: () => false });
   assert.equal(unknown.openSignup, true);
-  await assert.rejects(assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }), /refusing to start: the account list could not be read/);
+  await assert.rejects(assertInProcessTrust({ env, tenants: () => { throw new Error("EIO"); }, people: async () => [], openSignup: () => false, ack: () => false }), /refusing to start: the organization list could not be read/);
   // The database or its pooler out for now (11 Dec 2026): thrown with the read's error as its cause, so boot
   // waits it out (transientReason walks causes) instead of exiting; an unreadable list for another reason stays fatal.
   const { transientReason } = await import("../src/boot.ts");
@@ -130,7 +130,7 @@ test("the worker's gate decides fresh every time: no allow outlives the change, 
 });
 
 test("a people change counts account folders: a bootstrap sign-up beside a folder-only account is a second account", () => {
-  assert.match(peopleChangeRefusal([], [other], { isolated: false, ack: true, folders: ["acme"] })!, /second account/);
+  assert.match(peopleChangeRefusal([], [other], { isolated: false, ack: true, folders: ["acme"] })!, /second organization/);
   assert.equal(peopleChangeRefusal([], [owner], { isolated: false, ack: false, folders: ["acme"] }), null, "the same account: its first person");
 });
 

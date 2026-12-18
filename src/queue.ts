@@ -2627,18 +2627,18 @@ export function assertIsolationSafe(): void {
   } catch (err) {
     // Unreadable is not "one account": without isolation that is refused
     // (in-process trust, 2 Dec 2026). It used to boot as if single-account.
-    throw new Error(`refusing to start: the account list could not be read (${err instanceof Error ? err.message : String(err)}), and FOLDRUN_RUN_ISOLATION is unset, so steps would run in this process. Set FOLDRUN_RUN_ISOLATION=k8s or =container, or fix the data directory.`);
+    throw new Error(`refusing to start: the organization list could not be read (${err instanceof Error ? err.message : String(err)}), and FOLDRUN_RUN_ISOLATION is unset, so steps would run in this process. Set FOLDRUN_RUN_ISOLATION=k8s or =container, or fix the data directory.`);
   }
   if (!declared && tenants.length <= 1) return;
 
   const why = declared
     ? "FOLDRUN_MULTI_TENANT=1 is set"
-    : `${tenants.length} accounts exist (${tenants.slice(0, 4).join(", ")}${tenants.length > 4 ? ", …" : ""})`;
+    : `${tenants.length} organizations exist (${tenants.slice(0, 4).join(", ")}${tenants.length > 4 ? ", …" : ""})`;
   throw new Error(
     `refusing to start: ${why}, but FOLDRUN_RUN_ISOLATION is ` +
       `${isolation ? `"${isolation}", which is not a recognised mode` : "unset"}. ` +
       `Steps would run in this process, sharing the platform's filesystem, vault and ` +
-      `every account's data. Set FOLDRUN_RUN_ISOLATION=k8s (a cluster) or =container ` +
+      `every organization's data. Set FOLDRUN_RUN_ISOLATION=k8s (a cluster) or =container ` +
       `(one box). Single-account installs may run without it.`,
   );
 }

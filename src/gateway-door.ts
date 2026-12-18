@@ -330,7 +330,7 @@ export function customerFail(res: http.ServerResponse, err: unknown, customer: s
   if (err instanceof TrackingUnavailable) return fail(res, 503, err.message, {}, err.code);
   if (err instanceof AccountGone) return fail(res, 404, err.message, {}, err.code);
   const o = err as { status?: number; code?: string; message?: string };
-  if (o?.status === 503 && o.code === "billing_unreadable") return fail(res, 503, o.message ?? "the account's plan could not be read just now — try again in a few seconds", {}, "billing_unreadable");
+  if (o?.status === 503 && o.code === "billing_unreadable") return fail(res, 503, o.message ?? "the organization's plan could not be read just now — try again in a few seconds", {}, "billing_unreadable");
   return fail(res, 503, `the block list for customer ${customer} could not be read — try again in a moment`);
 }
 
@@ -1398,7 +1398,7 @@ async function docsRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       // Context7's own 429 is a read that was admitted and ran, so it is a failed answer, as any other (Codex review).
       if ("error" in got && got.error === "too_many_requests" && !got.vendor) {
         if (!(await release())) return fail(res, 503, "the docs read could not be released — try again in a moment", { "retry-after": "5" }, "unavailable");
-        return fail(res, 429, "too many docs reads at once for this key or account — wait a moment", { "retry-after": String(got.retryAfter && got.retryAfter > 0 ? got.retryAfter : 10) }, "too_many_requests");
+        return fail(res, 429, "too many docs reads at once for this key or organization — wait a moment", { "retry-after": String(got.retryAfter && got.retryAfter > 0 ? got.retryAfter : 10) }, "too_many_requests");
       }
       const id = `docs_${crypto.randomBytes(12).toString("base64url")}`;
       let answer: Record<string, unknown>;
@@ -3260,11 +3260,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // An account key routed onto the pool (routedLogin) is not an older
       // key: its route was read before the plan ended and is retried as the
       // wallet's next time (Codex), so it is told to try again.
-      if (routedLogin && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 503, "this team's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
+      if (routedLogin && e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 503, "this organization's plan has just ended and it now pays as it goes from the wallet — try again in a moment", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
       if (e.kind === "none" && (routedLogin || opts.fromLease)) return paymentFail(res, who.tenant, namedModel(routedBody) ?? undefined, { code: TOP_UP_REQUIRED, message: TOP_UP_REQUIRED_MESSAGE }, { [UNSENT]: "1" });
-      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, "login_key_unfunded");
-      if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this team pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
-      return fail(res, 403, "this key runs on a foldrun subscription and this account has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
+      if (e.kind === "none" && e.plansSold === false) return fail(res, 403, `this is an older login key, which runs on a subscription, and this organization pays as it goes from its wallet with no top-up paid yet — ${TOP_UP_HINT}, then make a new key (sign in again, or the API keys page); this one opens nothing`, { [UNSENT]: "1" }, "login_key_unfunded");
+      if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this organization pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
+      return fail(res, 403, "this key runs on a foldrun subscription and this organization has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
     // Where the install keeps several logins (billing().loginPool), the pool
     // says which one this call goes on — or that the key's share is used.
@@ -3398,7 +3398,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // The same rule the catalogue offers it by (its tier map), and this pod's role.
         if (!bedrockReady() || !supplyCredentialSet("bedrock") || !xlate || !sendBody) {
           await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
-          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/team/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+          return fail(res, 503, "foldrun's models: bedrock is not available on this platform right now — a model from another provider may work (GET /v1/organization/model lists what can be had)", { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
         }
         try {
           const bh = supplyHostOf(provider);
@@ -3431,7 +3431,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         // nothing. It said "for a
         // moment" and sent people to retry (dev, 20 Nov 2026). Still 503 — the
         // service, not the caller — with its own reason for the ops log.
-        return fail(res, 503, `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help; a model from another provider may work (foldrun account model prices, or GET /v1/team/model, lists what can be had)`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
+        return fail(res, 503, `foldrun's models: ${provider} has no usable key on this platform — the operator has to add or fix it, so retrying will not help; a model from another provider may work (foldrun organization model prices, or GET /v1/organization/model, lists what can be had)`, { "x-should-retry": "false", [UNSENT]: "1" }, "no_supply_key");
       }
       // Each provider's key in its own header, in its exact shape.
       else credential = sp.auth === "bearer" ? { authorization: `Bearer ${key}` } : { "x-api-key": key };
@@ -3879,7 +3879,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return;
   }
   // The call's own row (6 Dec 2026): a client reads what it was charged, as the platform metered it, from
-  // GET /v1/team/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
+  // GET /v1/organization/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
   if (metered) out["foldrun-call-id"] = metered.id;
   res.writeHead(upstream.status, out);
   metered?.start(upstream.headers.get("content-type"));
@@ -5268,7 +5268,7 @@ export async function loginStandingOf(tenant: string): Promise<"yes" | "no" | "u
   if (e.kind === "active") return e.source === "subscription" ? "yes" : "no";
   return e.kind === "exempt" && e.reason !== "self-hosted" ? "yes" : "no";
 }
-export const LOGIN_STANDING_UNREADABLE = "this account's subscription could not be read just now — nothing was sent or charged; try again in a moment";
+export const LOGIN_STANDING_UNREADABLE = "this organization's subscription could not be read just now — nothing was sent or charged; try again in a moment";
 export function setGatewayLoginAllowedForTests(fn: ((tenant: string) => boolean) | null): void {
   loginAllowedFn = fn ?? ((tenant) => platformKeyAllowedFor(tenant, edition() === "hosted"));
 }

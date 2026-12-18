@@ -94,8 +94,8 @@ test("with only the paid door open, a free request is closed — whatever the ad
   const modes = { bootstrap: false, free: false, paid: true };
   assert.equal(door({ modes, request: "free", emailTaken: true }), door({ modes, request: "free", emailTaken: false }));
   // And through the paid door the order holds: address before account name.
-  assert.match(door({ modes, request: "paid", emailTaken: true, nameTaken: true }), /email already exists/);
-  assert.match(door({ modes, request: "paid", nameTaken: true }), /account name is taken/);
+  assert.match(door({ modes, request: "paid", emailTaken: true, nameTaken: true }), /email is already registered — sign in instead/);
+  assert.match(door({ modes, request: "paid", nameTaken: true }), /organization name is taken/);
 });
 
 test("the trial goes to the doors that earn it, and to accounts from before the record", () => {

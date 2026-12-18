@@ -1,6 +1,6 @@
 ---
 name: cloudhost-deploy
-description: Deploy a website or app to cloudhost (cloudhost.ir) — where it goes, how to configure it (cloudhost.toml, bindings, build), how a preview becomes production, and how to give it a SQL database, cache, bucket, secrets or a domain through cloudhost's MCP tools. Use whenever the workspace deploys to cloudhost or the person asks to put a site on cloudhost.
+description: Deploy a website or app to cloudhost (cloudhost.ir) — where it goes, how to configure it (cloudhost.toml, bindings, build), how a preview becomes production, and how to give it a SQL database, cache, bucket, secrets or a domain through cloudhost's MCP tools. Use whenever the project deploys to cloudhost or the person asks to put a site on cloudhost.
 license: FSL-1.1-ALv2
 metadata:
   maintainer: foldrun
@@ -17,7 +17,7 @@ deploy runs inside it. Read `references/config.md` before writing a
 
 ## What you deploy with
 
-The workspace grants a **cloudhost MCP tool** (a remote MCP server holding
+The project grants a **cloudhost MCP tool** (a remote MCP server holding
 one project's key; the key never enters your sandbox). Everything below is
 a call on it. At the start of a run:
 
@@ -102,4 +102,4 @@ cloudhost's customers see cloudhost only. In anything you say to them, use
 cloudhost's product words — app, function, SQL database, cache, storage,
 bucket, secrets, queue, flag — and never name the software underneath, the
 vendors, or the model and platform you run on. In Persian, use the terms in
-the workspace's glossary when it has one; do not invent a technical term.
+the project's glossary when it has one; do not invent a technical term.

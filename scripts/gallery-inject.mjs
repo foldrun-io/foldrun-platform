@@ -55,7 +55,7 @@ ${extra.map(skillFile).join("\n")}
 const BEGIN = "  // ---- generated from foldrun-platform/gallery/ by scripts/gallery-inject.mjs: docs, video, skills ----";
 const END = "  // ---- end generated ----";
 const block = [BEGIN,
-  tool("docs", "Library docs", "A library's or framework's current documentation and code examples, pinned to a version, from Context7's index — so code is written against today's API, not the model's memory. Keyless by default; an account's own CONTEXT7_API_KEY raises the limit.", "tools: [docs]"),
+  tool("docs", "Library docs", "A library's or framework's current documentation and code examples, pinned to a version, from Context7's index — so code is written against today's API, not the model's memory. Keyless by default; an organization's own CONTEXT7_API_KEY raises the limit.", "tools: [docs]"),
   tool("video", "Video (Remotion)", "Motion graphics and video written as React code with Remotion: start a project from a template, list its compositions, render a frame to check, render the video to MP4, WebM, GIF or ProRes. Remotion needs a Company License for companies of four or more.", "tools: [video]\nsize: large"),
   skill("modern-website", "Modern website", "Build a modern, high-end website or web app: Astro for content sites and Next.js for apps when nothing is named, the current stack, design and motion, bundled assets, and the checks a launch-ready site passes.", "skills: [modern-website]\ntools: [write, code, web, docs]"),
   skill("motion-video", "Motion video", "Make motion graphics and short videos as React code with Remotion and the video tool — intros, animated heroes, social clips, title cards, in Persian or English.", "skills: [motion-video]\ntools: [write, code, video, docs]\nsize: large"),

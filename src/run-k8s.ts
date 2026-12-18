@@ -1363,10 +1363,10 @@ export function resumedNetworkLine(podFiltered: boolean, wanted: boolean): strin
 }
 
 /** The lines a browsing step held to its list carries (accountServiceEnv). */
-export const BROWSER_CONFINED_LINE = "browser: held to network: — it runs inside this step's sandbox, whose network reaches only the egress proxy; the account's browser pod is not used";
+export const BROWSER_CONFINED_LINE = "browser: held to network: — it runs inside this step's sandbox, whose network reaches only the egress proxy; the organization's browser pod is not used";
 /** A walled step that searches our engine but was not given the search
  *  door (core search-egress.ts said why, or an older runner did not say). */
-export const SEARCH_CONFINED_LINE = "search: this step's sandbox is walled to the egress proxy and was not given its search door, so the account's search pod is not reachable from it — web search fails here; name a search provider in web: (it goes through the proxy) or drop search from the step";
+export const SEARCH_CONFINED_LINE = "search: this step's sandbox is walled to the egress proxy and was not given its search door, so the organization's search pod is not reachable from it — web search fails here; name a search provider in web: (it goes through the proxy) or drop search from the step";
 
 /** The lines a browsing step that uses the browse service carries (FOL-128
  *  phase 2, browse-door.ts). */
@@ -1375,13 +1375,13 @@ export const BROWSE_SERVICE_UNAVAILABLE = "browser: the browse service could not
 
 /** The line a step's trace carries when its account's browser pod could not
  *  be had — inline or at the gate, the same words. */
-export const BROWSER_UNAVAILABLE = "browser: account pod unavailable — the tool runs Chromium inside the step";
+export const BROWSER_UNAVAILABLE = "browser: organization pod unavailable — the tool runs Chromium inside the step";
 
 /** The one wording for "the search pod could not be had", shared by the
  *  await-now path (below) and the defer-to-go gate (gateGoOnSearch), so the
  *  run record reads the same however search was resolved. */
 export const SEARCH_UNAVAILABLE =
-  "search: the account's search pod is unavailable and there is no shared engine — " +
+  "search: the organization's search pod is unavailable and there is no shared engine — " +
   "the step cannot search (FOLDRUN_SEARCH_PER_ACCOUNT=1; the cluster gave no pod, see the lines above)";
 
 /**
@@ -1504,7 +1504,7 @@ export function runnerImageFor(
     : step.outward ? "it can act outward, so it keeps a browser of its own"
     : browserNeed(step, env, readSource, { browsing: false }) ?? slimBrowseBlocker(env);
   if (blocker) return { image: full, variant: "full", why: `${why}; ${blocker}` };
-  return { image: slim, variant: "slim", why: "browses through the account's browser pod", pod: true };
+  return { image: slim, variant: "slim", why: "browses through the organization's browser pod", pod: true };
 }
 
 /** A script's program as the pod will run it, from the staged copy: the
@@ -1690,10 +1690,10 @@ export async function accountServiceEnv(opts: {
     // wrapper connects there over CDP; the account's pod is not started
     // and not addressed, so a run that chose a vendor never rents ours.
     delete env.FOLDRUN_BROWSER_WS;
-    opts.emit(`browser: ${env.FOLDRUN_BROWSER_VENDOR} named in frontmatter — no account browser pod for this step`);
+    opts.emit(`browser: ${env.FOLDRUN_BROWSER_VENDOR} named in frontmatter — no organization browser pod for this step`);
   } else if (perAccountBrowserEnabled() && opts.tenant && grantsBrowsing(opts.scripts, env)) {
     if (opts.test) {
-      opts.emit("browser: test run — no account browser pod; the tool's in-pod Chromium is denied the world by the run policy");
+      opts.emit("browser: test run — no organization browser pod; the tool's in-pod Chromium is denied the world by the run policy");
       delete env.FOLDRUN_BROWSER_WS;
     } else if (opts.deferBrowser) {
       // As search: the address is known before the pod is Ready, so the
@@ -2031,7 +2031,7 @@ async function runStepInK8sOnce(
     // it is what the step was handed. A workspace's own folder of that name
     // never mixes in.
     if (args.snapshot) {
-      if (!args.tenant) throw new Error("a snapshot step needs its account");
+      if (!args.tenant) throw new Error("a snapshot step needs its organization");
       const into = path.join(wsIn, args.input.agentRel, "snapshot");
       fs.rmSync(into, { recursive: true, force: true });
       const entries = await snapshotEntries(args.tenant, path.basename(args.workspaceRoot), args.snapshot.id);
@@ -2046,7 +2046,7 @@ async function runStepInK8sOnce(
     // for the run when it was made, written fresh, before the times and the
     // baseline, so they are what the step was handed and never come back.
     if (args.inputs?.files.length) {
-      if (!args.tenant) throw new Error("a step with inputs needs its account");
+      if (!args.tenant) throw new Error("a step with inputs needs its organization");
       const inputsDir = path.join(wsIn, args.input.agentRel, INPUTS_DIR);
       const staged = await stageRunInputs(args.tenant, path.basename(args.workspaceRoot), args.inputs.runId, args.inputs.files, inputsDir);
       args.emit("info", stagedLine(staged.files, staged.bytes));
@@ -2224,7 +2224,7 @@ async function runStepInK8sOnce(
     // A wait for a person's answer does not count against timeout: (FOL-654),
     // so both deadlines also leave room for every question the step may ask.
     const deadlineSec = stepDeadlineSec(args.input, 180);
-    if (chosen.pod) args.emit("info", "image: slim — browses through the account's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
+    if (chosen.pod) args.emit("info", "image: slim — browses through the organization's browser pod (a lost pod is reconnected; past that, a step that has only read re-runs on full)");
     else if (chosen.variant === "slim") args.emit("info", "image: slim (this step grants no browser)");
     else if (chosen.why) args.emit("info", `image: full (${chosen.why})`);
     let applied: { status: number | null; out: string } | undefined;

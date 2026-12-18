@@ -91,7 +91,7 @@ export class RecordsBusy extends Error {
 export class RoutingUnavailable extends Error {
   readonly code = "RECORDS_ROUTING_UNAVAILABLE";
   constructor(cause?: unknown) {
-    super(`where this workspace's records live could not be read from the database${cause instanceof Error ? ` (${cause.message})` : ""}`);
+    super(`where this project's records live could not be read from the database${cause instanceof Error ? ` (${cause.message})` : ""}`);
     this.name = "RoutingUnavailable";
   }
 }

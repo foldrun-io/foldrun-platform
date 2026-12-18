@@ -109,7 +109,7 @@ test("a token whose secret is not in the vault fails before any request is made"
     const spec = parseProvider({ base_url: "https://example.invalid", token: "${NOT_IN_VAULT}" })!;
     const check = await checkProvider("acme", null, spec, "m");
     assert.equal(check.verdict, "credential");
-    assert.match(check.detail, /not in this account's vault/);
+    assert.match(check.detail, /not in this organization's vault/);
   }));
 
 test("providers are read from the account, its workspaces and its agents, and deduplicated", () =>
@@ -269,8 +269,8 @@ test("the account budget refuses at admission, and is separate from a workspace'
         () => assertAccountBudget("acme"),
         (err: Error & { status?: number }) => {
           assert.equal(err.status, 402);
-          assert.match(err.message, /account is at its budget — \$11\.00 spent this month of \$10\/month/);
-          assert.match(err.message, /account's AGENTS\.md/);
+          assert.match(err.message, /organization is at its budget — \$11\.00 spent this month of \$10\/month/);
+          assert.match(err.message, /organization's AGENTS\.md/);
           return true;
         },
       );

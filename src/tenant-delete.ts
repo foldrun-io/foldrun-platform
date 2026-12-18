@@ -104,7 +104,7 @@ export async function deleteTenant(
   }
   // Folders at the data root that are the install's own, not an account's (FOL-574, Codex): deleting one by
   // name would take the operator's audit and every account's settings with it.
-  if (INSTALL_DIRS.has(tenant)) throw new Error(`refusing to delete: "${tenant}" is the install's own folder, not an account`);
+  if (INSTALL_DIRS.has(tenant)) throw new Error(`refusing to delete: "${tenant}" is the install's own folder, not an organization`);
   // Without a database, audited before anything is destroyed (with one, the row below, as before).
   // And its name retired (retired-names.ts), under the lock a sign-up takes, so no new account is given it
   // while this runs, after it stops halfway, or later, when a request authorized for this one lands.
@@ -112,7 +112,7 @@ export async function deleteTenant(
     // Only a name this install has: retiring one it never had would shut a fresh install's setup door
     // (retired-names.ts anyAccountRetired; Codex). A rerun of a delete finds the name retired already.
     await withDataLock(() => {
-      if (!accountOnRecord(tenant)) throw Object.assign(new Error(`no account "${tenant}" on this install`), { status: 404 });
+      if (!accountOnRecord(tenant)) throw Object.assign(new Error(`no organization "${tenant}" on this install`), { status: 404 });
     });
     await appendAudit({ t: new Date().toISOString(), by: opts.by, tenant, action: "tenant.deleted" });
     await withDataLock(() => retireAccountName(tenant, opts.by));
@@ -229,7 +229,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
         UPDATE code_jobs SET cancel_requested = true,
           state = CASE WHEN state IN ('holding', 'queued') THEN 'cancelled' ELSE state END,
           charge_usd = CASE WHEN state IN ('holding', 'queued') THEN 0 ELSE charge_usd END,
-          error = CASE WHEN state IN ('holding', 'queued') THEN 'cancelled: the account was deleted before the command began' ELSE error END,
+          error = CASE WHEN state IN ('holding', 'queued') THEN 'cancelled: the organization was deleted before the command began' ELSE error END,
           finished_at = CASE WHEN state IN ('holding', 'queued') THEN now() ELSE finished_at END,
           input = '{"command":""}'::jsonb, result = NULL
         WHERE tenant = ${tenant}`);

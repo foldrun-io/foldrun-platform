@@ -119,7 +119,7 @@ test("search, browser and warm builds are their own meters: hours, sessions, net
   assert.deepEqual([m.browser!.quantity, m.browser!.sessions, m.browser!.networkGb, m.browser!.credits], [2.5, 2, 0.466, 8], "the pool pod and the per-step browse pod are both the browser");
   assert.deepEqual([m.warm!.quantity, m.warm!.sessions, m.warm!.networkGb, m.warm!.credits], [0.025, 1, 0.931, 0.2]);
   assert.deepEqual([m.search!.networkInGb, m.search!.networkOutGb], [0.75, 0.25], "each way apart, a GB 10^9 bytes");
-  assert.match(m.warm!.note!, /account pays/);
+  assert.match(m.warm!.note!, /organization pays/);
 });
 
 test("pod traffic: a session the plan covered ($0) still counts; a line from before the split is its own figure", async () => {

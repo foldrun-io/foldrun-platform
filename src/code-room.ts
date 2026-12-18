@@ -53,7 +53,7 @@ export function codeRoomFrom(pods: PodLike[], seg: string, reserved: { gib: numb
 
 export async function codeRoom(job: CodeJob, q?: Parameters<typeof codeReservations>[2]): Promise<{ ok: true } | { wait: string } | { never: string }> {
   const seg = accountSegment(job.tenant);
-  if (!seg) return { never: "this account has no sandbox name" };
+  if (!seg) return { never: "this organization has no sandbox name" };
   const limits = await codeLimits(job.tenant);
   // Every pod, not just the account's: the install's node budgets count them all.
   const got = await kc(["--request-timeout=15s", "get", "pods", "-n", namespace(), "-o", "json"]);

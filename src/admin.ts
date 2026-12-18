@@ -121,7 +121,7 @@ function adminDir() {
   return path.join(dataRoot(), "operator");
 }
 function stateFile(tenant: string) {
-  if (!SAFE.test(tenant)) throw new Error(`bad tenant name: ${tenant}`);
+  if (!SAFE.test(tenant)) throw new Error(`invalid organization name: ${tenant}`);
   return path.join(adminDir(), "accounts", `${tenant}.json`);
 }
 function auditFile() {
@@ -174,7 +174,7 @@ export async function updateAdminState<S extends AdminState = AdminState>(
   action: string,
   detail?: Record<string, unknown>,
 ): Promise<S> {
-  if (!SAFE.test(tenant)) throw new Error(`bad tenant name: ${tenant}`);
+  if (!SAFE.test(tenant)) throw new Error(`invalid organization name: ${tenant}`);
   const at = new Date().toISOString();
   if (!databaseEnabled()) {
     const current = readStateFile(tenant) as S;
@@ -217,7 +217,7 @@ export async function setPaused(
   workspace: string | null,
   change: { pause: { by: string; reason?: string } } | { resume: { by: string } },
 ): Promise<AdminState> {
-  if (!SAFE.test(tenant)) throw new Error(`bad tenant name: ${tenant}`);
+  if (!SAFE.test(tenant)) throw new Error(`invalid organization name: ${tenant}`);
   const at = new Date().toISOString();
   const apply = (prev: AdminState): AdminState => {
     const paused = { ...(prev.paused ?? {}), workspaces: { ...(prev.paused?.workspaces ?? {}) } };
@@ -296,7 +296,7 @@ export class RunsPaused extends Error {
   status = 423;
   constructor(workspace: string, mark: PauseMark & { scope: "account" | "workspace" }) {
     super(
-      `${mark.scope === "account" ? "this account" : `workspace ${workspace}`} is paused — no new runs (by ${mark.by} at ${mark.at.slice(0, 16).replace("T", " ")}Z${mark.reason ? `: ${mark.reason}` : ""}). Resume it in Settings or \`foldrun ${mark.scope === "account" ? "account" : "workspace"} resume\`.`,
+      `${mark.scope === "account" ? "this organization" : `project ${workspace}`} is paused — no new runs (by ${mark.by} at ${mark.at.slice(0, 16).replace("T", " ")}Z${mark.reason ? `: ${mark.reason}` : ""}). Resume it in Settings or \`foldrun ${mark.scope === "account" ? "organization resume" : `project resume --to ${workspace}`}\`.`,
     );
   }
 }
@@ -394,7 +394,7 @@ export async function deleteAdminState(tenant: string): Promise<boolean> {
 export class AccountSuspended extends Error {
   status = 423;
   constructor(tenant: string, reason: string) {
-    super(`account ${tenant} is suspended: ${reason}`);
+    super(`organization ${tenant} is suspended: ${reason}`);
   }
 }
 
@@ -405,9 +405,9 @@ export class AccountSuspended extends Error {
 export async function accountHalt(tenant: string, workspace?: string): Promise<{ kind: "suspended" | "paused"; message: string } | null> {
   if (databaseEnabled()) return haltedAccount(tenant, workspace);
   const state = await adminState(tenant);
-  if (state.suspended) return { kind: "suspended", message: `account ${tenant} is suspended: ${state.suspended.reason}` };
+  if (state.suspended) return { kind: "suspended", message: `organization ${tenant} is suspended: ${state.suspended.reason}` };
   const mark = pauseOf(state, workspace ?? null);
-  return mark ? { kind: "paused", message: `${mark.scope === "account" ? `account ${tenant}` : `workspace ${workspace}`} is paused by ${mark.by}${mark.reason ? `: ${mark.reason}` : ""}` } : null;
+  return mark ? { kind: "paused", message: `${mark.scope === "account" ? `organization ${tenant}` : `project ${workspace}`} is paused by ${mark.by}${mark.reason ? `: ${mark.reason}` : ""}` } : null;
 }
 
 export async function assertAccountActive(tenant: string): Promise<void> {

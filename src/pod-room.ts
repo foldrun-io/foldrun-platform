@@ -268,6 +268,7 @@ const fmt = (x: number) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
  *  budget, never waits here: tooBig fails it at once. */
 export function roomBlock(taken: RoomTaken, needGiB: number, limits: RoomLimits, needCpu = 0, needDisk = 0): { why: string; level: RoomLevel } | null {
   const over = (cap: number | undefined, held: number | undefined, need: number) => !!cap && (held ?? 0) > 0 && (held ?? 0) + need > cap + 1e-9;
+  // Older core readers classify these refusals by their literal scope names.
   type Check = [number | undefined, number | undefined, number, string];
   const levels: [RoomLevel, string, Check[]][] = [
     ["run", "this run's", [[limits.runGiB, taken.runGiB, needGiB, "GiB"], [limits.runVcpu, taken.runCpu, needCpu, "vCPU"], [limits.runDiskGiB, taken.runDiskGiB, needDisk, "GiB of disk"]]],
@@ -417,7 +418,7 @@ export function waitYourTurn(me: RoomWaiter, others: readonly RoomWaiter[], pods
       const level = scopes.get(w);
       if (level === "run" && (!w.runId || w.runId !== me.runId)) continue;
       if (level === "workspace" && (!w.workspace || w.workspace !== me.workspace)) continue;
-      const scope = level === "run" ? "of this run" : level === "workspace" ? "of this workspace" : "of this account";
+      const scope = level === "run" ? "of this run" : level === "workspace" ? "of this project" : "of this organization";
       return `an older step ${scope} has waited ${age(w)} for room and starts first`;
     }
   }
@@ -552,7 +553,7 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
         try {
           taken = withReserved(taken, await o.reserved(pods));
         } catch {
-          unread = "the account's code calls could not be read";
+          unread = "the organization's code calls could not be read";
         }
       }
       const block = taken ? roomBlock(taken, o.needGiB, limits, needCpu, needDisk) : null;
@@ -570,7 +571,7 @@ export async function admitPod(o: AdmitOptions): Promise<{ release: (created?: b
           if ("wait" in c) why = c.wait;
           else dropReservation = c.release;
         } catch {
-          why = "the account's room could not be reserved just now";
+          why = "the organization's room could not be reserved just now";
         }
       }
       if (!why) {

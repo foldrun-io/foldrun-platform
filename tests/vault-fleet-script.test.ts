@@ -60,7 +60,7 @@ if (!url) {
 
     let r = sh("verify", "--tenant", T);
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /only a file \(import it\)\s+fs-acct\/\(account\)/);
+    assert.match(r.out, /only a file \(import it\)\s+fs-acct\/\(organization\)/);
     assert.match(r.out, /only a file \(import it\)\s+fs-acct\/desk/);
     assert.match(r.out, /NOT clean/);
 
