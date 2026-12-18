@@ -39,7 +39,7 @@ test("what a create or a patch may say", () => {
   assert.match(subs.subscriptionProblem({ ...ok, events: [] }, { partial: false }) ?? "", /events is a list/);
   assert.match(subs.subscriptionProblem({ ...ok, events: ["running"] }, { partial: false }) ?? "", /unknown event: running/);
   assert.match(subs.subscriptionProblem({ ...ok, events: ["test"] }, { partial: false }) ?? "", /unknown event: test/);
-  assert.match(subs.subscriptionProblem({ ...ok, workspaces: ["../x"] }, { partial: false }) ?? "", /workspace names/);
+  assert.match(subs.subscriptionProblem({ ...ok, workspaces: ["../x"] }, { partial: false }) ?? "", /project names/);
   assert.match(subs.subscriptionProblem({ ...ok, secret: "mine" }, { partial: false }) ?? "", /unknown field: secret/);
   assert.equal(subs.subscriptionProblem({ enabled: false }, { partial: true }), null);
   assert.match(subs.subscriptionProblem({ enabled: "no" }, { partial: true }) ?? "", /true or false/);

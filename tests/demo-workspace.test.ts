@@ -10,6 +10,7 @@ const files = demoWorkspaceFiles();
 
 test("the demo says workspace/… for the workspace root, and never the retired files/", () => {
   for (const f of files) {
+    assert.doesNotMatch(f.content, /\bproject\/storage\//, `${f.path} uses a runtime path the deployed core cannot resolve`);
     assert.doesNotMatch(f.content, /\.\.\/\.\.\//, `${f.path} climbs with ../../`);
     assert.doesNotMatch(f.content, /(^|[\s`=(])files\//m, `${f.path} names the retired files/`);
   }

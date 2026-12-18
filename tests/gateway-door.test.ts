@@ -2515,7 +2515,7 @@ test("an end customer stays internal: a blocked one and one past its rate are re
     await customers.blockCustomer("acme", "c-bad", "ana@acme.test", "abuse");
     const blocked = await call(url, { "x-api-key": "mda_good", "x-foldrun-customer": "c-bad" });
     assert.equal(blocked.status, 403);
-    assert.match(await blocked.text(), /c-bad is blocked by this account/);
+    assert.match(await blocked.text(), /c-bad is blocked by this organization/);
     const others = await call(url, { "x-api-key": "mda_good", "x-foldrun-customer": "c-good" });
     assert.equal(others.status, 200, "the partner's other customers carry on");
     await others.text();

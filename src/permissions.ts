@@ -69,7 +69,7 @@ export const ACTIONS = {
   /** Write or delete a secret; connect or disconnect an OAuth credential. */
   "secrets:write": "admin",
   /** Invite; remove or re-role members below admin. */
-  "team:manage": "admin",
+  "organization:manage": "admin",
   /** Mint or revoke API keys. */
   "keys:manage": "admin",
   /** Read the account's audit log: who signed in, minted, invited, deployed. */
@@ -133,11 +133,11 @@ export function assertCanChangeRole(
 ): void {
   const actor = roleOf(members, tenant, actorId);
   const target = roleOf(members, tenant, targetId);
-  if (!actor) throw new OwnershipError("you are not a member of this account", 403);
+  if (!actor) throw new OwnershipError("you are not a member of this organization", 403);
   if (!target) throw new OwnershipError("no such member", 404);
-  if (!can(actor, "team:manage")) throw new OwnershipError("only an admin or the owner can change roles", 403);
+  if (!can(actor, "organization:manage")) throw new OwnershipError("only an admin or the owner can change roles", 403);
   if (targetId === actorId) throw new OwnershipError("you cannot change your own role", 400);
-  if (target === "owner") throw new OwnershipError("the owner's role is changed by transferring the account", 400);
+  if (target === "owner") throw new OwnershipError("the owner's role is changed by transferring the organization", 400);
   if (next === "owner") throw new OwnershipError("ownership is transferred, not assigned", 400);
   if (!ASSIGNABLE.includes(next)) throw new OwnershipError(`not a role: ${next}`, 400);
   if ((next === "admin" || target === "admin") && !can(actor, "admins:manage")) {
@@ -159,20 +159,20 @@ export function assertCanRemoveMember(
   const ours = members.filter((m) => m.tenant === tenant);
   const actor = roleOf(members, tenant, actorId);
   const target = roleOf(members, tenant, targetId);
-  if (!actor) throw new OwnershipError("you are not a member of this account", 403);
+  if (!actor) throw new OwnershipError("you are not a member of this organization", 403);
   if (!target) throw new OwnershipError("no such member", 404);
-  if (!can(actor, "team:manage")) throw new OwnershipError("only an admin or the owner can remove a member", 403);
+  if (!can(actor, "organization:manage")) throw new OwnershipError("only an admin or the owner can remove a member", 403);
   if (target === "owner") {
     // Leaving would either orphan the account or silently promote whoever
     // happens to be next by date. Neither is a thing to do on a click
     // labelled "Remove".
-    throw new OwnershipError("the owner cannot be removed — transfer the account first", 400);
+    throw new OwnershipError("the owner cannot be removed — transfer the organization first", 400);
   }
   if (targetId === actorId) throw new OwnershipError("you cannot remove yourself", 400);
   if (target === "admin" && !can(actor, "admins:manage")) {
     throw new OwnershipError("only the owner can remove an admin", 403);
   }
-  if (ours.length <= 1) throw new OwnershipError("an account keeps its last member", 400);
+  if (ours.length <= 1) throw new OwnershipError("an organization keeps its last member", 400);
 }
 
 /**
@@ -188,7 +188,7 @@ export function assertCanTransfer(
 ): void {
   const actor = roleOf(members, tenant, actorId);
   const target = roleOf(members, tenant, targetId);
-  if (!actor || !can(actor, "owner:transfer")) throw new OwnershipError("only the owner can transfer the account", 403);
+  if (!actor || !can(actor, "owner:transfer")) throw new OwnershipError("only the owner can transfer the organization", 403);
   if (!target) throw new OwnershipError("no such member", 404);
-  if (targetId === actorId) throw new OwnershipError("you already own this account", 400);
+  if (targetId === actorId) throw new OwnershipError("you already own this organization", 400);
 }

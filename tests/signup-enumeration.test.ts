@@ -55,14 +55,14 @@ test("with signups closed, a registered address and an unknown one are indisting
 
 test("with signups open, a fresh address is allowed and a taken one says so", () => {
   assert.equal(refusal({ open: true }), "(allowed)");
-  assert.match(refusal({ open: true, emailTaken: true }), /email already exists/);
+  assert.match(refusal({ open: true, emailTaken: true }), /email is already registered — sign in instead/);
   // An open install cannot hide a registered address without an email
   // verification step it does not have — that is a product decision, not a
   // patch. What it must not do is leak it through a different question, so
   // the address is answered before the account name whatever the name is.
-  assert.match(refusal({ open: true, emailTaken: true, nameTaken: true }), /email already exists/);
-  assert.match(refusal({ open: true, emailTaken: true, nameTaken: false }), /email already exists/);
-  assert.match(refusal({ open: true, emailTaken: false, nameTaken: true }), /account name is taken/);
+  assert.match(refusal({ open: true, emailTaken: true, nameTaken: true }), /email is already registered — sign in instead/);
+  assert.match(refusal({ open: true, emailTaken: true, nameTaken: false }), /email is already registered — sign in instead/);
+  assert.match(refusal({ open: true, emailTaken: false, nameTaken: true }), /organization name is taken/);
 });
 
 test("an invite bypasses the closed gate, and is judged on the invite first", () => {
@@ -71,7 +71,7 @@ test("an invite bypasses the closed gate, and is judged on the invite first", ()
   assert.equal(refusal({ joining: true, open: false, accountExists: true }), "(allowed)");
   // An invite to an account that no longer exists fails on the invite — not
   // on whether the address is registered, which would leak again.
-  assert.match(refusal({ joining: true, open: false, accountExists: false }), /invite's account no longer exists/);
+  assert.match(refusal({ joining: true, open: false, accountExists: false }), /invite's organization no longer exists/);
   assert.equal(
     refusal({ joining: true, open: false, accountExists: false, emailTaken: true }),
     refusal({ joining: true, open: false, accountExists: false, emailTaken: false }),
@@ -81,5 +81,5 @@ test("an invite bypasses the closed gate, and is judged on the invite first", ()
   // is taken; it is the account they are joining.
   assert.equal(refusal({ joining: true, open: false, accountExists: true, nameTaken: true }), "(allowed)");
   // But an address already registered still cannot join twice.
-  assert.match(refusal({ joining: true, open: false, accountExists: true, emailTaken: true }), /email already exists/);
+  assert.match(refusal({ joining: true, open: false, accountExists: true, emailTaken: true }), /email is already registered — sign in instead/);
 });

@@ -93,7 +93,7 @@ const SEAL_INFO = "foldrun repo-connections seal v1";
 function sealKeyFor(tenant: string, which: "t" | "i"): Buffer {
   if (which === "t") {
     const k = tenantKey(tenant);
-    if (!k) throw status("this team's key is not loaded here yet: try again in a moment", 503);
+    if (!k) throw status("this organization's key is not loaded here yet: try again in a moment", 503);
     return crypto.createHmac("sha256", k).update(SEAL_INFO).digest();
   }
   return crypto.createHmac("sha256", installKey()).update(SEAL_INFO).digest();
@@ -217,8 +217,8 @@ export async function findGithubInstallation(brand: RepoBrand, installationId: s
   return r ? publicOf(fromRow(r)) : null;
 }
 
-const taken = () => status("that GitHub installation is already connected to another team: it can belong to one team only", 409);
-const full = () => status(`a team holds at most ${MAX_CONNECTIONS} connections: disconnect one first`, 409);
+const taken = () => status("that GitHub installation is already connected to another organization: it can belong to one organization only", 409);
+const full = () => status(`an organization holds at most ${MAX_CONNECTIONS} connections: disconnect one first`, 409);
 
 /**
  * Bind a brand's GitHub installation to a team. The caller has checked, with

@@ -21,8 +21,8 @@ test("allows and describes", () => {
   assert.equal(scopeAllows(null, "anything"), true);
   assert.equal(scopeAllows(["leads"], "leads"), true);
   assert.equal(scopeAllows(["leads"], "seo"), false);
-  assert.equal(describeScope(null), "all workspaces");
-  assert.equal(describeScope([]), "no workspaces");
+  assert.equal(describeScope(null), "all projects");
+  assert.equal(describeScope([]), "no projects");
   assert.equal(describeScope(["leads"]), "leads");
   assert.equal(describeScope(["leads", "seo"]), "leads and seo");
   assert.equal(describeScope(["a", "b", "c", "d"]), "a and 3 more");

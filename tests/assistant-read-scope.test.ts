@@ -57,7 +57,7 @@ test("project tools list all pages and continue a UTF-8 file at a byte boundary"
   const prefix = "a".repeat(ASSISTANT_LIMITS.workspaceRead - 1);
   fs.writeFileSync(path.join(dir, "100"), prefix + "🐦tail");
   const tools = assistantTools("acme", "pages", new Map(), new Map(), () => {}, { current: null });
-  const list = tools.find(t => t.name === "list_workspace")!;
+  const list = tools.find(t => t.name === "list_project")!;
   assert.match(await list.run({}), /Next offset: 100/);
   fs.writeFileSync(path.join(dir, "000-before"), "inserted after the first page");
   assert.equal(await list.run({ offset: "100" }), "state/100 (" + Buffer.byteLength(prefix + "🐦tail") + " bytes)");
@@ -66,7 +66,7 @@ test("project tools list all pages and continue a UTF-8 file at a byte boundary"
   assert.match(await list.run({}), /flows\/new.md .*\(proposed\)/);
   await tools.find(t => t.name === "drop_file")!.run({ path: "flows/new.md" });
   assert.doesNotMatch(await list.run({}), /flows\/new.md|000-before/);
-  const read = tools.find(t => t.name === "read_workspace_file")!;
+  const read = tools.find(t => t.name === "read_project_file")!;
   assert.ok((await read.run({ path: "state/100" })).includes("Next byte offset: " + prefix.length));
   assert.match(await read.run({ path: "state/100", offset: String(prefix.length) }), /🐦tail/);
   fs.renameSync(dir, path.join(path.dirname(dir), "State"));
@@ -81,7 +81,7 @@ test("neither a direct read nor the inventory exposes staged credentials or vaul
     fs.writeFileSync(path.join(ws, rel), "private fixture");
     assert.equal(readReadable("acme", "private", rel), null);
     const tools = assistantTools("acme", "private", new Map(), new Map(), () => {}, { current: null });
-    assert.ok(!(await tools.find(t => t.name === "list_workspace")!.run({})).includes(rel));
+    assert.ok(!(await tools.find(t => t.name === "list_project")!.run({})).includes(rel));
   }
 });
 
@@ -94,10 +94,10 @@ test("stored files use the artifact index, the byte range and the secret mark", 
   fs.writeFileSync(path.join(ws, "storage", "marked.txt"), "private text");
   await harvestFiles("acme", "stored", "run:fixture", { check: async () => "contains a secret" });
   const tools = assistantTools("acme", "stored", new Map(), new Map(), () => {}, { current: null });
-  const list = await tools.find(t => t.name === "list_workspace")!.run({});
+  const list = await tools.find(t => t.name === "list_project")!.run({});
   assert.match(list, /storage\/note.txt/);
   assert.doesNotMatch(list, /marked.txt/);
-  const read = tools.find(t => t.name === "read_workspace_file")!;
+  const read = tools.find(t => t.name === "read_project_file")!;
   assert.match(await read.run({ path: "storage/note.txt", offset: "7" }), /\ntext\n/);
   const indexFile = path.join(process.env.FOLDRUN_DATA!, "acme/storage/stored/index.json");
   const index = JSON.parse(fs.readFileSync(indexFile, "utf8"));
@@ -137,7 +137,7 @@ test("the assistant lists only retained paths and reports an incomplete inventor
   fs.mkdirSync(root, { recursive: true });
   for (const name of ["one.md", "two.md"]) fs.writeFileSync(path.join(root, name), "x");
   const tools = assistantTools("acme", "bounded", new Map(), new Map(), () => {}, { current: null });
-  const list = await tools.find(t => t.name === "list_workspace")!.run({});
+  const list = await tools.find(t => t.name === "list_project")!.run({});
   assert.equal(list.match(/(?:one|two)\.md/g)?.length, 1);
   assert.match(list, /Partial project inventory.*omitted paths: 1/);
   assert.ok(mergedIssues("acme", "bounded", []).some(i => i.level === "warn" && i.message.includes("1 of 2")));

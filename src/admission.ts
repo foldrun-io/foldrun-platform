@@ -80,7 +80,7 @@ export class Busy extends Error {
     const what = door === "run_start" ? "starting runs" : door === "deploy" ? "deploys" : "uploads";
     super(
       scope === "account"
-        ? `this account already has ${limit} ${what} in progress, its limit — nothing was started. Try again in ${retryAfter} s`
+        ? `this organization already has ${limit} ${what} in progress, its limit — nothing was started. Try again in ${retryAfter} s`
         : `foldrun is busy with ${what} right now — nothing was started. Try again in ${retryAfter} s`,
     );
     this.name = "Busy";
@@ -144,7 +144,7 @@ local vnow = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local now = tonumber(ARGV[1])
 local id = ARGV[5]
 -- A replay of a granted look: its permit still in both sets (another
--- account's cleanup may have taken it from the install's: then it is gone, r5 #1).
+-- organization's cleanup may have taken it from the install's: then it is gone, r5 #1).
 if redis.call('ZSCORE', KEYS[1], id) and (tonumber(ARGV[4]) <= 0 or redis.call('ZSCORE', KEYS[2], id)) then return 0 end
 redis.call('ZREM', KEYS[1], id)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)

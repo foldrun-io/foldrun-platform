@@ -392,7 +392,7 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
     for (const j of mem.values()) if (j.state === "queued" && sendBy(j) <= now) Object.assign(j, { state: "failed", error: "timeout: its browser was not started in time" });
     const all = [...mem.values()].filter((j) => LIVE.includes(j.state) && j.deadline > now);
     const live = all.filter((j) => j.tenant === o.tenant);
-    if (tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or account — wait for it");
+    if (tooMany(live.length, live.filter((j) => j.keyId === o.keyId).length, all.length)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or organization — wait for it");
     mem.set(job.id, { ...job });
     memWake();
     return job;
@@ -421,7 +421,7 @@ export async function queueBrowseJob(o: { tenant: string; keyId: string | null; 
         count(*) FILTER (WHERE tenant = ${o.tenant} AND key_id IS NOT DISTINCT FROM ${o.keyId})::int AS key FROM browse_jobs
       WHERE state IN ('queued', 'running', 'sent') AND deadline > now()`);
     const row = (c.rows as { account: number; key: number; total: number }[])[0] ?? { account: 0, key: 0, total: 0 };
-    if (tooMany(row.account, row.key, row.total)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or account, or the browsers are all busy — wait for it");
+    if (tooMany(row.account, row.key, row.total)) throw new BrowseRefusal("too_many_requests", "a browser call is already running for this key or organization, or the browsers are all busy — wait for it");
     const ins = await t.execute(sql`
       INSERT INTO browse_jobs (id, tenant, key_id, invocation, input, state, deadline, created_at)
       VALUES (${job.id}, ${job.tenant}, ${job.keyId}, ${job.invocation}, ${JSON.stringify(job.input)}::jsonb, 'queued', ${new Date(job.deadline).toISOString()}, ${new Date(now).toISOString()})

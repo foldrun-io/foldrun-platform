@@ -612,21 +612,21 @@ export function switchedOffMail(d: { brand: Brand; workspace: string; subId: str
     return {
       subject: `${name} switched off a webhook subscription (${subId})`,
       text:
-        `The account's webhook subscription ${subId}${d.description ? ` ("${d.description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
+        `The organization's webhook subscription ${subId}${d.description ? ` ("${d.description}")` : ""} to ${d.origin} has been switched off: ${d.reason}.\n\n` +
         `Until it is back on, the events it subscribes to are recorded but not sent there.\n\n` +
         `To turn it back on, fix the receiver and then either redeliver any of its deliveries or send a test ` +
         `(Webhooks (Out), or \`${cli} webhooks subscriptions test ${subId}\`). An accepted delivery switches it on again. ` +
         `Changing its URL starts it fresh.\n` +
-        (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=api#webhook-subscriptions\n` : ""),
+        (base ? `\nIts deliveries: ${base}/dashboard/settings?tab=subscriptions#webhook-subscriptions\n` : ""),
     };
   }
   return {
     subject: `${name} switched off ${workspace}'s notification webhook`,
     text:
-      `The notify: webhook for the workspace "${workspace}" (${d.shown}) has been switched off: ${d.reason}.\n\n` +
+      `The notify: webhook for the project "${workspace}" (${d.shown}) has been switched off: ${d.reason}.\n\n` +
       `Until it is back on, run failures and approval requests from ${workspace} are recorded but not sent there.\n\n` +
       `To turn it back on, fix the receiver and then either press Redeliver on any delivery, or send a test notification ` +
-      `(Workspace settings → Notifications, or \`${cli} notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
+      `(Project settings → Notifications, or \`${cli} notify test --to ${workspace}\`). An accepted delivery switches it on again. ` +
       `Changing the URL in notify: starts it fresh.\n` +
       (base ? `\nThe deliveries: ${base}/dashboard/${workspace}/notifications#deliveries\n` : ""),
   };
@@ -709,7 +709,7 @@ async function attemptForSubscription(
   // "" is an account-wide notice (for a subscription to every project) or a
   // person's test (sent whatever the scope).
   if ((workspace || d.event !== "test") && !coversWorkspace(got.sub, workspace)) {
-    return { ...base, ok: false, skip: true, error: `not attempted: the subscription no longer covers ${workspace || "the whole account"}` };
+    return { ...base, ok: false, skip: true, error: `not attempted: the subscription no longer covers ${workspace || "the whole organization"}` };
   }
   // Turned off after this event was handed out: no POST. A person's test
   // or redelivery still goes — it is how they check it before turning it on.

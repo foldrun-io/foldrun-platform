@@ -357,7 +357,7 @@ async function reportRoomWait(tenant: string, workspace: string, run: RunRecord,
     detail:
       `${first.agent} has waited ${Math.round(waited / 60_000)} minutes — ${first.roomWait!.why}. ` +
       `It keeps its place in line and starts when there is room; nothing is charged while it waits. ` +
-      `To start it sooner, ask for less (size:, resources:) or allow the account more compute.`,
+      `To start it sooner, ask for less (size:, resources:) or allow the organization more compute.`,
     flow: run.flow,
     runId: run.id,
   }).catch(() => ({ ok: false, retrying: false }));
@@ -396,7 +396,7 @@ async function warnOnBudget(tenant: string, workspace: string, now: number): Pro
     event: "budget",
     headline: `⚠ ${workspace} has spent ${Math.round(mark * 100)}% of its budget ${windowName(cap.period)}`,
     detail:
-      `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the workspace AGENTS.md). ` +
+      `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the project AGENTS.md). ` +
       `At the cap, new runs are refused — raise it or ${windowTurnsHint(cap.period)}.`,
   }).catch(() => false);
   opsLog("info", "watchdog.budget", { tenant, workspace, percent: Math.round(fraction * 100) });
@@ -432,10 +432,10 @@ async function warnOnAccountBudget(tenant: string, now: number): Promise<boolean
   const first = safely(() => listWorkspaces(tenant), [])[0]?.name;
   await sendPlainNotification(tenant, first ?? "", {
     event: "budget",
-    headline: `⚠ this account has spent ${Math.round(mark * 100)}% of its budget ${windowName(cap.period)}`,
+    headline: `⚠ this organization has spent ${Math.round(mark * 100)}% of its budget ${windowName(cap.period)}`,
     detail:
-      `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the account AGENTS.md). ` +
-      `At the cap, every workspace stops starting new runs — raise it or ${windowTurnsHint(cap.period)}.`,
+      `$${spent.toFixed(2)} of ${formatBudget(cap)} (budget: in the organization AGENTS.md). ` +
+      `At the cap, every project stops starting new runs — raise it or ${windowTurnsHint(cap.period)}.`,
   }, { accountWide: true }).catch(() => false);
   opsLog("info", "watchdog.account_budget", { tenant, percent: Math.round(fraction * 100) });
   return true;

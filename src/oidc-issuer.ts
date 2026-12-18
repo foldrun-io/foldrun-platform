@@ -195,7 +195,12 @@ export function subjectOf(c: Pick<IdentityContext, "tenant" | "workspace" | "age
   for (const [what, v] of [["account", c.tenant], ["workspace", c.workspace], ["agent", c.agent]] as const) {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(v)) throw new Error(`${what} "${v}" cannot be part of a subject`);
   }
-  return `account:${c.tenant}:workspace:${c.workspace}:agent:${c.agent}`;
+  return subjectTemplate(c.tenant, c.workspace, c.agent);
+}
+
+/** A trust-policy example has the same segments as a signed subject. */
+export function subjectTemplate(tenant: string, workspace = "<project>", agent = "<agent>"): string {
+  return `account:${tenant}:workspace:${workspace}:agent:${agent}`;
 }
 
 const b64url = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");

@@ -429,7 +429,7 @@ test("the account must stand: switched off, refused by the operator, or out of c
   await withGateway({ denied: ["acme"] }, async ({ url, up }) => {
     const r = await anthropicCall(url);
     assert.equal(r.status, 403);
-    assert.match(await r.text(), /not available to this account/);
+    assert.match(await r.text(), /not available to this organization/);
     assert.equal(up.seen.length, 0);
   });
   await withGateway({ balance: 0 }, async ({ url }) => {
@@ -1201,7 +1201,7 @@ test("a run's end customer (FOL-168): its id stays in the proxy's own records â€
   await withGateway({ customer: "c-bad" }, async ({ url, up }) => {
     const r = await anthropicCall(url);
     assert.equal(r.status, 403);
-    assert.match(await r.text(), /c-bad is blocked by this account/);
+    assert.match(await r.text(), /c-bad is blocked by this organization/);
     assert.equal(up.seen.length, 0, "never reached the provider");
   });
   await withGateway({}, async ({ url, up }) => {

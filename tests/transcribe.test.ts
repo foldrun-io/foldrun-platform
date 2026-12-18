@@ -269,7 +269,7 @@ test("the door: an end customer is checked first — a blocked one is refused be
     await customers.blockCustomer("acme", "c-bad", "ana@acme.test", "abuse");
     const blocked = await post({ "x-foldrun-customer": "c-bad" });
     assert.equal(blocked.status, 403);
-    assert.match(await blocked.text(), /c-bad is blocked by this account/);
+    assert.match(await blocked.text(), /c-bad is blocked by this organization/);
     assert.equal((await post({ "x-foldrun-customer": "has space" })).status, 400);
     assert.equal(seen.length, 0, "neither reached Whisper");
     const ok = await post({ "x-foldrun-customer": "c-good" });

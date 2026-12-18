@@ -51,7 +51,7 @@ test("an invitee cannot delete the founder", () =>
     const all = [member("boss", "acme", true), member("guest", "acme", false)];
     assert.throws(
       () => assertCanRemove(all, "acme", "boss", "guest"),
-      /only the account owner can remove a member/,
+      /only the organization owner can remove a member/,
       "this is the whole bug: it used to succeed",
     );
   }));
@@ -63,7 +63,7 @@ test("an invitee cannot delete another invitee either", () =>
       member("one", "acme", false),
       member("two", "acme", false),
     ];
-    assert.throws(() => assertCanRemove(all, "acme", "two", "one"), /only the account owner/);
+    assert.throws(() => assertCanRemove(all, "acme", "two", "one"), /only the organization owner/);
   }));
 
 test("the owner can remove a member, but never themselves", () =>
@@ -90,7 +90,7 @@ test("an account created before the field has its founder as owner", () =>
     // so the fix needs no one-way rewrite of anybody's users file.
     const all = [member("boss", "acme"), member("guest", "acme")];
     assert.equal(ownerOf(all, "acme")!.id, "boss", "the earliest member is the founder");
-    assert.throws(() => assertCanRemove(all, "acme", "boss", "guest"), /only the account owner/);
+    assert.throws(() => assertCanRemove(all, "acme", "boss", "guest"), /only the organization owner/);
     assertCanRemove(all, "acme", "guest", "boss");
   }));
 
@@ -106,7 +106,7 @@ test("an empty account has no owner and no crash", () =>
   withUsers(() => {
     assert.equal(ownerOf([], "acme"), null);
     assert.equal(isOwner([], "acme", "anyone"), false);
-    assert.throws(() => assertCanRemove([], "acme", "x", "y"), /only the account owner/);
+    assert.throws(() => assertCanRemove([], "acme", "x", "y"), /only the organization owner/);
   }));
 
 test("accounts do not leak into each other's ownership", () =>
@@ -118,5 +118,5 @@ test("accounts do not leak into each other's ownership", () =>
     ];
     assert.equal(ownerOf(all, "beta")!.id, "other");
     assert.equal(isOwner(all, "acme", "other"), false, "owning beta is not owning acme");
-    assert.throws(() => assertCanRemove(all, "acme", "boss", "other"), /only the account owner/);
+    assert.throws(() => assertCanRemove(all, "acme", "boss", "other"), /only the organization owner/);
   }));

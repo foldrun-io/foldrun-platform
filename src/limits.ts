@@ -495,7 +495,7 @@ export async function assertWaitingRoom(tenant: string, queuedJobs?: () => Promi
         : `${WAITING_PER_SLOT} for each of the ${cap.slots} run${cap.slots === 1 ? "" : "s"} it may drive at once, at least ${WAITING_FLOOR}`;
   throw Object.assign(
     new Error(
-      `this account already has ${waiting} runs waiting for their turn, its limit (${cap.limit}: ${why}) — ` +
+      `this organization already has ${waiting} runs waiting for their turn, its limit (${cap.limit}: ${why}) — ` +
         "nothing was started. Runs start as earlier ones finish; stop some (`foldrun stop --status queued`) or try again later",
     ),
     { status: 409, code: "waiting_cap", limit: cap.limit, waiting },
@@ -642,8 +642,8 @@ export async function assertAccountBudget(tenant: string) {
   const spent = await accountWindowSpendUsd(tenant, budget.period);
   if (spent < budget.usd) return;
   const err = new Error(
-    `this account is at its budget — $${spent.toFixed(2)} spent ${windowName(budget.period)} of ` +
-      `${formatBudget(budget)} (budget: in the account's AGENTS.md; raise it or ${windowTurnsHint(budget.period)})`,
+    `this organization is at its budget — $${spent.toFixed(2)} spent ${windowName(budget.period)} of ` +
+      `${formatBudget(budget)} (budget: in the organization's AGENTS.md; raise it or ${windowTurnsHint(budget.period)})`,
   );
   (err as Error & { status: number }).status = 402;
   throw err;
@@ -661,7 +661,7 @@ export async function assertWorkspaceBudget(tenant: string, workspace: string) {
   const spent = await workspaceWindowSpendUsd(tenant, workspace, budget.period);
   if (spent < budget.usd) return;
   const err = new Error(
-    `workspace ${workspace} is at its budget — $${spent.toFixed(2)} spent ${windowName(budget.period)} of ` +
+    `project ${workspace} is at its budget — $${spent.toFixed(2)} spent ${windowName(budget.period)} of ` +
       `${formatBudget(budget)} (budget: in its AGENTS.md; raise it or ${windowTurnsHint(budget.period)})`,
   );
   (err as Error & { status: number }).status = 402;

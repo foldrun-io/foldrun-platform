@@ -23,11 +23,11 @@ description: A working demo — extract leads from the knowledge file, enrich an
 budget: 5
 ---
 
-This workspace is safe to play in: the crm-upload tool here only VALIDATES
+This project is safe to play in: the crm-upload tool here only VALIDATES
 and reports — it never sends anything anywhere. The budget: line caps the
 month at $5 so experiments cannot run away.
 
-Delete this workspace freely; the "New workspace → demo" button recreates it.
+Delete this project freely; the "New project → demo" button recreates it.
 `,
     },
     {
@@ -106,7 +106,7 @@ tools: [crm-upload]
 
 Call the crm-upload tool ONCE with csv=workspace/storage/leads-enriched.csv.
 Report its summary verbatim, and say clearly that nothing left this
-workspace — the tool validates and reports, it does not send.
+project — the tool validates and reports, it does not send.
 `,
     },
     {

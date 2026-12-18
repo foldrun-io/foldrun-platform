@@ -3032,7 +3032,7 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
     } catch {
       return answer(503, { error: "unavailable", message: `the block list for customer ${customer} could not be read; try again in a moment` });
     }
-    if (blocked) return answer(403, { error: "refused", message: `customer ${customer} is blocked by this account` });
+    if (blocked) return answer(403, { error: "refused", message: `customer ${customer} is blocked by this organization` });
   }
   // The step's own model: its provider (never asked of the second model) and how it is paid.
   const supply = Object.values(lease.grant.secrets ?? {}).find((s) => s?.supply)?.supply;
@@ -3045,9 +3045,9 @@ async function handleSecondDoor(req: http.IncomingMessage, res: http.ServerRespo
   const who: GatewayWho = { tenant: lease.tenant, keyId: `runs:${lease.tenant}`, grant: { capUsd: null, dailyUsd: null, credential: via === "login" ? "login" : "account" } };
   const payer = leaseToolPayer(lease);
   const gw = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
-  if (!gw.allowed) return answer(429, { error: "too_many_requests", message: `this account's runs send ${gatewayLimits().rpm} model calls a minute at most; slowing down` }, { "retry-after": String(gw.retryAfter) });
+  if (!gw.allowed) return answer(429, { error: "too_many_requests", message: `this organization's runs send ${gatewayLimits().rpm} model calls a minute at most; slowing down` }, { "retry-after": String(gw.retryAfter) });
   const slot = await takeSlot(who.keyId, gatewayLimits().concurrency);
-  if (!slot.ok) return answer(429, { error: "too_many_requests", message: `this account's runs have ${gatewayLimits().concurrency} model calls open at once already; waiting for one to finish` }, { "retry-after": "2" });
+  if (!slot.ok) return answer(429, { error: "too_many_requests", message: `this organization's runs have ${gatewayLimits().concurrency} model calls open at once already; waiting for one to finish` }, { "retry-after": "2" });
   const started = Date.now();
   try {
     // Said before it is sent, or not sent (fail closed).
@@ -4074,7 +4074,7 @@ async function forwardExchange(
       } catch {
         return supplyCall.refuse(503, `the block list for customer ${customer} could not be read — try again in a moment`, true);
       }
-      if (blocked) return supplyCall.refuse(403, `customer ${customer} is blocked by this account`);
+      if (blocked) return supplyCall.refuse(403, `customer ${customer} is blocked by this organization`);
     }
     // Before the body is written out again for its identity (on Node 22 a
     // deeply nested one overflows the stack there): a call that names provider
@@ -4366,7 +4366,7 @@ async function forwardToDoor(
   const known = (method === "POST" && (url.pathname === "/v1/messages" || url.pathname === "/v1/messages/count_tokens")) || (method === "GET" && url.pathname === "/v1/models");
   if (!known) return refuse(403, `foldrun's models serve POST /v1/messages, POST /v1/messages/count_tokens and GET /v1/models only — not ${method} ${url.pathname}`);
   if (via === "operator" && !platformKeyAllowedFor(lease.tenant, edition() === "hosted")) {
-    return refuse(403, "this account may not use the operator's model credential");
+    return refuse(403, "this organization may not use the operator's model credential");
   }
   const customer = lease.grant.customer ?? null;
   if (customer) {
@@ -4376,7 +4376,7 @@ async function forwardToDoor(
     } catch {
       return refuse(503, `the block list for customer ${customer} could not be read — try again in a moment`);
     }
-    if (blocked) return refuse(403, `customer ${customer} is blocked by this account`);
+    if (blocked) return refuse(403, `customer ${customer} is blocked by this organization`);
   }
   // One caller per account: every run of it prefers the same login (the
   // pool's rendezvous pick), so the prompt cache a run writes is there for
@@ -4391,12 +4391,12 @@ async function forwardToDoor(
   const rate = await rateLimit(`gw:${who.keyId}`, gatewayLimits().rpm, 60);
   if (!rate.allowed) {
     res.writeHead(429, { "content-type": "application/json", "retry-after": String(rate.retryAfter) });
-    return void res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `this account's runs send ${gatewayLimits().rpm} model calls a minute at most — slowing down` } }));
+    return void res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `this organization's runs send ${gatewayLimits().rpm} model calls a minute at most — slowing down` } }));
   }
   const slot = await takeSlot(who.keyId, gatewayLimits().concurrency);
   if (!slot.ok) {
     res.writeHead(429, { "content-type": "application/json", "retry-after": "2" });
-    return void res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `this account's runs have ${gatewayLimits().concurrency} model calls open at once already — waiting for one to finish` } }));
+    return void res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: `this organization's runs have ${gatewayLimits().concurrency} model calls open at once already — waiting for one to finish` } }));
   }
   try {
     // The lease's own decision goes with the call: its provider (a model of

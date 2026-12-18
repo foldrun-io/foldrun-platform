@@ -191,7 +191,7 @@ export async function backfillRunFiles(opts: { write: boolean; verify?: boolean;
             else if (got === "present") r.calls.present++;
             else {
               r.calls.failed++;
-              r.failures.push(`${where} calls/${name}: the call store is not set up for this workspace`);
+              r.failures.push(`${where} calls/${name}: the call store is not set up for this project`);
             }
           } catch (err) {
             r.calls.failed++;

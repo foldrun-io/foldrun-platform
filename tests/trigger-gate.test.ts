@@ -704,7 +704,7 @@ test("a paused workspace refuses a fire as halted, before the delivery is rememb
     await setPaused("acme", "desk", { pause: { by: "ana@acme.io", reason: "incident" } });
     const held = await admitTrigger("acme", "desk", f, { deliveryKey: "d-1" });
     assert.equal(held.admit === false && held.reason, "halted");
-    assert.match(held.admit === false ? held.detail : "", /this workspace is paused by ana@acme\.io — incident/);
+    assert.match(held.admit === false ? held.detail : "", /this project is paused by ana@acme\.io — incident/);
     await setPaused("acme", "desk", { resume: { by: "ana@acme.io" } });
     assert.equal((await admitTrigger("acme", "desk", f, { deliveryKey: "d-1" })).admit, true, "the held delivery is not a duplicate");
   } finally {

@@ -51,10 +51,10 @@ export function accountNameRetired(tenant: string): boolean {
  *  status): never an account's name, in either mode, and never deleted as one. */
 export const INSTALL_DIRS: ReadonlySet<string> = new Set(["operator", "queue", "audit", "status"]);
 export const installDirError = (tenant: string) =>
-  Object.assign(new Error(`"${tenant}" is a folder the install keeps for itself, not an account name`), { status: 409 });
+  Object.assign(new Error(`"${tenant}" is a folder the install keeps for itself, not an organization name`), { status: 409 });
 
 export const retiredNameError = (tenant: string) =>
-  Object.assign(new Error(`the account name "${tenant}" belonged to an account deleted on this install and is not given again`), { status: 409 });
+  Object.assign(new Error(`the organization name "${tenant}" belonged to an organization deleted on this install and is not given again`), { status: 409 });
 
 /**
  * Without a database, run `write` under the people-files lock and only while the account is there and its
@@ -68,7 +68,7 @@ export async function whileAccountLive<T>(tenant: string, write: () => T | Promi
     // Retired under this lock before a delete removes anything, so retirement alone is the test: an account
     // whose folder its first write makes (a setup key's) is not refused (Codex).
     if (accountNameRetired(tenant)) {
-      throw Object.assign(new Error("this account no longer exists — nothing was stored"), { status: 404 });
+      throw Object.assign(new Error("this organization no longer exists — nothing was stored"), { status: 404 });
     }
     return write();
   });

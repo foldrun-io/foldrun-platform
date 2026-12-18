@@ -418,7 +418,7 @@ export function warmLimits(disk?: string) {
 async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promise<{ log: string[]; error: string | null }> {
   // Warming is best effort. Retry later when billing cannot be read.
   const ent = (await entitlementOf(tenant)).kind;
-  if (ent === "unreadable") return { log: [], error: "not warmed: new paid work waits on this account" };
+  if (ent === "unreadable") return { log: [], error: "not warmed: new paid work waits on this organization" };
   // Slim when there is one: warming never browses, and it is the image most
   // steps that use this runtime will run on anyway.
   const { image } = runnerImageFor([], {});

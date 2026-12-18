@@ -32,12 +32,12 @@ export function brandOfHost(host: string | null | undefined, setting = process.e
 const BEFORE = String.raw`(?<![\w.\-/@$])`;
 const AFTER = String.raw`(?![\w\-/@]|\.\w)`;
 /** The CLI's verbs a message names as a command without backticks. */
-const VERBS = "login|logout|keys|billing|account|doctor|secrets|deploy|init|approve";
+const VERBS = "login|logout|keys|billing|organization|profiles|project|projects|doctor|secrets|deploy|init|approve";
 /** A noun the platform puts before a name the caller chose ("flow foldrun
  *  already exists", "customer foldrun is blocked"): what follows is that
  *  name, kept as written. Not after an article: "a model foldrun offers"
  *  is the platform's sentence. */
-const NAMED = "flow|flows|workspace|project|agent|team|account|customer|model|key|secret|tool|skill|eval|hook|file|library|script|session|run|step|named|called";
+const NAMED = "flow|flows|project|agent|organization|profile|customer|model|key|secret|tool|skill|eval|hook|file|library|script|session|run|step|named|called";
 
 /** `text` as the brand says it: foldrun's unchanged; CloudAgent's with its
  *  name, koder's commands and its own docs. */

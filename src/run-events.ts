@@ -718,7 +718,7 @@ export async function runEventMetricsText(now = Date.now()): Promise<string[]> {
       rows.set(labels, (rows.get(labels) ?? 0) + Number(r.n));
     }
     lines.push(
-      "# HELP foldrun_runs_finished_total Runs that finished, ever, by outcome (completed | failed) and error class (none for a completed run). Test runs are not counted; no account, workspace or run is named. Replicas answer the same numbers: aggregate with max().",
+      "# HELP foldrun_runs_finished_total Runs that finished, ever, by outcome (completed | failed) and error class (none for a completed run). Test runs are not counted; no organization, project or run is named. Replicas answer the same numbers: aggregate with max().",
       "# TYPE foldrun_runs_finished_total counter",
       ...[...rows].sort(([a], [b]) => a.localeCompare(b)).map(([labels, n]) => `foldrun_runs_finished_total{${labels}} ${n}`),
     );

@@ -336,7 +336,7 @@ test("a run whose approval was granted, then abandoned, is picked back up", asyn
     assert.equal(run.status, "failed");
     assert.match(
       run.steps[1].events.at(-1).text,
-      /not found in workspace/,
+      /agent "publisher" not found in project/,
       "the resumed run should reach a real verdict, not another dead end",
     );
     assert.equal(run.steps[0].status, "completed", "finished work must survive a resume");

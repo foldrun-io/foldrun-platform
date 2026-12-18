@@ -111,11 +111,11 @@ const SET_ISOLATION = "Set FOLDRUN_RUN_ISOLATION=container (one box) or =k8s (a 
 export function inProcessVerdict(f: TrustFacts): TrustVerdict {
   if (f.isolated) return { kind: "ok" };
   if (f.tenants === null) {
-    return { kind: "refuse", reason: "unreadable", why: `the account list could not be read, so this worker cannot tell whether steps may run in its own process. ${SET_ISOLATION}` };
+    return { kind: "refuse", reason: "unreadable", why: `the organization list could not be read, so this worker cannot tell whether steps may run in its own process. ${SET_ISOLATION}` };
   }
   if (f.declared) return { kind: "refuse", reason: "multi_tenant", why: `FOLDRUN_MULTI_TENANT=1 is set, and steps would run in this worker's own process. ${SET_ISOLATION}` };
   if (f.tenants.length > 1) {
-    return { kind: "refuse", reason: "accounts", why: `${f.tenants.length} accounts exist, and steps would run in this worker's own process, with every account's data in reach. ${SET_ISOLATION}` };
+    return { kind: "refuse", reason: "accounts", why: `${f.tenants.length} organizations exist, and steps would run in this worker's own process, with every organization's data in reach. ${SET_ISOLATION}` };
   }
   if (f.openSignup) {
     return { kind: "refuse", reason: "open_signup", why: `sign-up is open (signup.open), so anyone could write an agent that runs in this worker's own process. Close sign-up, or ${SET_ISOLATION.charAt(0).toLowerCase()}${SET_ISOLATION.slice(1)}` };
@@ -164,7 +164,7 @@ export function peopleChangeRefusal(
   const was = new Set([...before.map((p) => p.tenant), ...(opts.folders ?? [])]);
   const now = new Set([...after.map((p) => p.tenant), ...(opts.folders ?? [])]);
   if (now.size > 1 && [...now].some((t) => !was.has(t))) {
-    return `steps run in this worker's own process (FOLDRUN_RUN_ISOLATION is not set), so a second account cannot be made here: its agents would reach the first's files and vault. ${SET_ISOLATION}`;
+    return `steps run in this worker's own process (FOLDRUN_RUN_ISOLATION is not set), so a second organization cannot be made here: its agents would reach the first's files and vault. ${SET_ISOLATION}`;
   }
   if (opts.ack) return null;
   const w0 = extraWritersOf(before);
@@ -334,7 +334,7 @@ export function assertPeopleChange(before: RoleMembership[], after: RoleMembersh
   try {
     folders = accountFolders();
   } catch {
-    throw new InProcessRefused(`the account list could not be read, and steps run in this worker's own process. ${SET_ISOLATION}`);
+    throw new InProcessRefused(`the organization list could not be read, and steps run in this worker's own process. ${SET_ISOLATION}`);
   }
   const why = peopleChangeRefusal(before, after, { isolated: false, ack: ackNow(), folders });
   if (why) throw new InProcessRefused(why);

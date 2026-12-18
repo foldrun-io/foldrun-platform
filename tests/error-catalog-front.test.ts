@@ -174,7 +174,7 @@ test("a model the gateway does not offer is refused as model_unavailable, with w
   const r = door.routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "nosuch/thing" })));
   assert.ok("error" in r);
   assert.equal((r as { code?: string }).code, "model_unavailable");
-  assert.equal(cat.foldrunError("model_unavailable")!.command, "foldrun account model prices");
+  assert.equal(cat.foldrunError("model_unavailable")!.command, "foldrun organization model prices");
 });
 
 test("a notice cut at 400 never splits a character, and an upstream cannot set the notice headers", () => {

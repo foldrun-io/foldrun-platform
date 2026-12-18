@@ -23,7 +23,7 @@ export interface ScopeRef {
   tenant: string;
   workspace?: string;
 }
-const label = (s: ScopeRef) => (s.workspace ? `${s.tenant}/${s.workspace}` : `${s.tenant}/(account)`);
+const label = (s: ScopeRef) => (s.workspace ? `${s.tenant}/${s.workspace}` : `${s.tenant}/(organization)`);
 const keyOf = (s: ScopeRef) => `${s.tenant}\u0000${s.workspace ?? ""}`;
 
 /** JSON with every object's keys in order: two records are equal when their
@@ -71,7 +71,7 @@ export interface FleetReport {
   clean: boolean;
 }
 
-export function verifyFleet(opts: FleetScope & { open?: boolean; rowsAuthoritative?: boolean } = {}): FleetReport {
+function inspectFleet(opts: FleetScope & { open?: boolean; rowsAuthoritative?: boolean }) {
   const files = new Map(vaultFileScopes().filter((s) => !opts.tenants || opts.tenants.includes(s.tenant)).map((s) => [keyOf(s), s]));
   const r: FleetReport = { equal: 0, fileOnly: [], rowOnly: [], differs: [], unreadable: [], scopes: 0, records: 0, clean: true };
   for (const row of rows(opts.tenants)) {
@@ -84,33 +84,36 @@ export function verifyFleet(opts: FleetScope & { open?: boolean; rowsAuthoritati
     else r.differs.push(label(row));
     if (opts.open) for (const [name, rec] of Object.entries(row.records)) if (!vaultRecordOpens(row.tenant, row.workspace, name, rec)) r.unreadable.push(`${label(row)}/${name}`);
   }
-  for (const s of files.values()) r.fileOnly.push(label(s));
   // A file with no records and no row is nothing to move.
-  r.fileOnly = r.fileOnly.filter((l) => {
-    const [tenant, rest] = [l.split("/")[0], l.split("/").slice(1).join("/")];
-    return Object.keys(readVaultFile(vaultFilePath(tenant, rest === "(account)" ? undefined : rest))).length > 0;
-  });
+  const fileOnly = [...files.values()].filter(({ tenant, workspace }) =>
+    Object.keys(readVaultFile(vaultFilePath(tenant, workspace))).length > 0,
+  );
+  r.fileOnly = fileOnly.map(label);
   r.fileOnly.sort();
   r.rowOnly.sort();
   r.differs.sort();
   r.clean = r.fileOnly.length === 0 && r.unreadable.length === 0 && (opts.rowsAuthoritative || (r.rowOnly.length === 0 && r.differs.length === 0));
-  return r;
+  return { report: r, fileOnly };
+}
+
+export function verifyFleet(opts: FleetScope & { open?: boolean; rowsAuthoritative?: boolean } = {}): FleetReport {
+  return inspectFleet(opts).report;
 }
 
 /** Import every file-only scope. Returns what was imported and what failed. */
 export function importFileOnly(opts: FleetScope = {}): { imported: string[]; failed: string[] } {
   const store = pgVaultStore(() => true);
   const out = { imported: [] as string[], failed: [] as string[] };
-  for (const l of verifyFleet({ tenants: opts.tenants }).fileOnly) {
-    const [tenant, rest] = [l.split("/")[0], l.split("/").slice(1).join("/")];
-    const workspace = rest === "(account)" ? undefined : rest;
+  for (const scope of inspectFleet(opts).fileOnly) {
     try {
-      store.read(tenant, workspace); // the store's first-use import
-      out.imported.push(l);
+      store.read(scope.tenant, scope.workspace); // the store's first-use import
+      out.imported.push(label(scope));
     } catch {
-      out.failed.push(l);
+      out.failed.push(label(scope));
     }
   }
+  out.imported.sort();
+  out.failed.sort();
   return out;
 }
 

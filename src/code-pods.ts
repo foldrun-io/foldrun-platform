@@ -296,5 +296,5 @@ export async function codePodStop(name: string): Promise<number | null> {
 /** Every code pod of an account being deleted. */
 export async function deleteAccountCodePods(seg: string): Promise<void> {
   const r = await kcRaw(["--request-timeout=20s", "delete", "pods", "-n", namespace(), "-l", `app=${CODE_APP},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false", "--grace-period=0"]);
-  if (r.status !== 0) throw new Error(`the account's code pods were not deleted: ${r.err.slice(0, 200)}`);
+  if (r.status !== 0) throw new Error(`the organization's code pods were not deleted: ${r.err.slice(0, 200)}`);
 }

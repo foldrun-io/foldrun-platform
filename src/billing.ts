@@ -652,7 +652,7 @@ export interface Billing {
   /** Does this account's subscription pay for this model on foldrun's keys
    *  now — a live plan, its provider in plans.auto_providers, and not a
    *  model the plan leaves out (Fable on Pro)? What the model catalogue
-   *  shows (GET /v1/team/model); the gateway still decides each call.
+   *  shows (GET /v1/organization/model); the gateway still decides each call.
    *  Absent: no plans, so none. */
   coveredModel?(tenant: string, provider: string, model: string, via?: "steps" | "api"): Promise<boolean>;
   /** The plan the account holds now ("pro", "max"), or null (15 Nov 2026):

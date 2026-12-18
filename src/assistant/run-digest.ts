@@ -130,7 +130,7 @@ export function stepDetail(run: RunRecord, index: number): string | null {
 
 /** The latest runs, failed ones marked, for when no id is named. */
 export function recentRuns(runs: RunSummary[]): string {
-  if (!runs.length) return "This workspace has no runs yet.";
+  if (!runs.length) return "This project has no runs yet.";
   return runs
     .slice(0, DIGEST_LIMITS.runs)
     .map((r) => `${r.id} · ${r.flow} · ${r.status} · ${r.startedAt}${r.summary ? ` · ${oneLine(r.summary, 160)}` : ""}`)

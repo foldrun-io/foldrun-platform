@@ -174,7 +174,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
     ok: false,
     spentUsd: round6(spent),
     capUsd,
-    reason: `this account's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today, UTC) — it resets at 00:00 UTC; the operator can raise it`,
+    reason: `this organization's daily limit on foldrun's models is reached (${usdText(spent)} of ${usdText(capUsd)} today, UTC) — it resets at 00:00 UTC; the operator can raise it`,
   });
   const keyFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's spending limit has no room for this call (each call is held at the most it could cost) — raise it or mint a new key" });
   const keyDayFull = (spent: number, cap: number): Reserved => ({ ok: false, spentUsd: round6(spent), capUsd: cap, reason: "this key's daily limit has no room for this call today (each call is held at the most it could cost) — it resets at 00:00 UTC" });
@@ -266,7 +266,7 @@ export async function reserveCall(call: OpenCall, capUsd: number, now = new Date
       });
       if (got === "ok") return { ok: true as const, id };
       if (typeof got !== "string") return got;
-      if (round >= 3) return { ok: false, spentUsd: 0, capUsd, reason: "foldrun's models: this account's spend is being recounted — try the call again in a moment" };
+      if (round >= 3) return { ok: false, spentUsd: 0, capUsd, reason: "foldrun's models: this organization's spend is being recounted — try the call again in a moment" };
       await fillCounters(call.tenant, scopes.map((sc) => sc.scope), day, job, call.legacyMargin ?? margin);
     }
   }

@@ -109,13 +109,13 @@ export function collapsePeople<T extends PersonLike>(views: T[], before: Map<str
   for (const [id, group] of groups) {
     const tenants = new Set<string>();
     for (const v of group) {
-      if (tenants.has(v.tenant)) throw new Error(`person ${id} is in account ${v.tenant} twice`);
+      if (tenants.has(v.tenant)) throw new Error(`person ${id} is in organization ${v.tenant} twice`);
       tenants.add(v.tenant);
     }
     const homes = group.filter((v) => !v.joined);
-    if (homes.length > 1) throw new Error(`person ${id} has two first accounts (${homes.map((h) => h.tenant).join(", ")}): a joined account's record says when it was joined`);
+    if (homes.length > 1) throw new Error(`person ${id} has two first organizations (${homes.map((h) => h.tenant).join(", ")}): a joined organization's record says when it was joined`);
     const joined = group.filter((v) => v.joined).sort((a, b) => a.joined!.localeCompare(b.joined!) || a.tenant.localeCompare(b.tenant));
-    for (const v of joined) if (!v.membership) throw new Error(`person ${id}'s record for account ${v.tenant} has no membership id: a joined account's record carries one`);
+    for (const v of joined) if (!v.membership) throw new Error(`person ${id}'s record for organization ${v.tenant} has no membership id: a joined organization's record carries one`);
     const promoted = homes.length === 0;
     const home = homes[0] ?? joined.shift()!;
     const person = { ...home } as Record<string, unknown>;

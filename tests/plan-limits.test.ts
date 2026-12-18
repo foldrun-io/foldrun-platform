@@ -38,7 +38,7 @@ test("a count past its figure is refused with plan_limit, the figures and the pl
       assert.equal(r.status, 402);
       assert.equal(r.code, "plan_limit");
       assert.deepEqual(r.planLimit, { limit: "api_keys", plan: "starter", allowed: 5, current: 5, upgrade: { plan: "pro", allowed: 20, url: "https://dash.example/dashboard/billing/plans" } });
-      assert.match(r.message, /the Starter plan includes 5 API keys and the account has 5 — Pro includes 20/);
+      assert.match(r.message, /the Starter plan includes 5 API keys and the organization has 5 — Pro includes 20/);
       return true;
     },
   );

@@ -29,18 +29,18 @@ export const SUBSCRIPTION_REQUIRED = "subscription_required";
 export const BILLING_UNREADABLE = "billing_unreadable";
 
 export const SUBSCRIPTION_REQUIRED_MESSAGE =
-  "this account has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `koder billing plan pro`) to start new work; your balance, billing and history stay as they are";
+  "this organization has no active foldrun subscription — choose Pro or Max under Billing → Plans (or `koder billing plan pro`) to start new work; your balance, billing and history stay as they are";
 /** No plan and nothing in the wallet, on a brand that sells no plan (owner,
  *  15 Dec 2026: subscriptions are CloudAgent's only): the way in is a top-up. */
 export const TOP_UP_REQUIRED = "top_up_required";
 export const TOP_UP_REQUIRED_MESSAGE =
-  "no top-up has been paid into this team's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run";
+  "no top-up has been paid into this organization's wallet yet — top up under Billing → Balance (or `foldrun billing top-up <usd>`) to start new work; it then pays as it goes for every model, tool and run";
 /** What an account with no entitlement is told, and the code: a plan to
  *  choose, or (its brand sells none) a top-up. */
 export function noEntitlement(e: { kind: "none"; plansSold?: false }): { message: string; code: string } {
   return e.plansSold === false ? { message: TOP_UP_REQUIRED_MESSAGE, code: TOP_UP_REQUIRED } : { message: SUBSCRIPTION_REQUIRED_MESSAGE, code: SUBSCRIPTION_REQUIRED };
 }
-export const BILLING_UNREADABLE_MESSAGE = "this account's subscription could not be read just now — nothing was started or charged; try again in a moment";
+export const BILLING_UNREADABLE_MESSAGE = "this organization's subscription could not be read just now — nothing was started or charged; try again in a moment";
 
 /** A refusal before any work or money: an HTTP status and a code. */
 export class BillingRefusal extends Error {
@@ -175,7 +175,7 @@ export async function assertStorageFunded(tenant: string, addBytes = 0): Promise
   } catch {
     // A read that failed is for now, never the upload's answer: a retryable
     // 503, not kept for an Idempotency-Key's replay (Codex r4).
-    throw new BillingRefusal("this account's wallet could not be read just now — nothing was stored; try again in a moment", 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
+    throw new BillingRefusal("this organization's wallet could not be read just now — nothing was stored; try again in a moment", 503, BILLING_UNREADABLE, BILLING_UNREADABLE_RETRY_AFTER);
   }
   if (no) return creditFailure(tenant, new BillingRefusal(no.message, no.status, no.code), "storage");
 }

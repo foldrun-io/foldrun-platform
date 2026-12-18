@@ -568,7 +568,7 @@ export class ToolStartError extends Error {
  *  caller gives up. */
 export async function waitForTool(tenant: string, signal: AbortSignal, env: NodeJS.ProcessEnv = process.env, startMs = toolStartMs(env), kind: ToolKind = EXTRACT): Promise<string> {
   const seg = accountSegment(tenant);
-  if (!seg) throw new ToolStartError("this account's name cannot name a pod");
+  if (!seg) throw new ToolStartError("this organization's name cannot name a pod");
   const url = podUrl(kind, seg);
   const deadline = Date.now() + startMs;
   let wait = 500;

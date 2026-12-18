@@ -43,7 +43,7 @@ test("a required category cannot be turned off — refused with the reason, 409"
   }
   await p.setPreference("acme", "me@example.test", "security", true); // a no-op, not an error
   await assert.rejects(p.setPreference("acme", "me@example.test", "nonsense", false), /no category/);
-  await assert.rejects(p.setPreference("acme", "me@example.test", "low-balance", false, { workspace: "desk" }), /account-wide/);
+  await assert.rejects(p.setPreference("acme", "me@example.test", "low-balance", false, { workspace: "desk" }), /organization-wide/);
 });
 
 test("the summary is every category, with the required ones locked on", async () => {

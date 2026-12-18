@@ -116,7 +116,7 @@ test("an environment address is held to the console's check: no query, space or 
 test("the assistant: the page's brand wins; names and doc headings put in as they are; findings and headings branded (Codex)", async () => {
   const { assistantSystem, brandText } = await import("../src/assistant/engine.ts");
   const c = assistantSystem("foldrun-demo", "cloudagent");
-  assert.match(c, /workspace "foldrun-demo"/, "the workspace's own name is kept");
+  assert.match(c, /project "foldrun-demo"/, "the workspace's own name is kept");
   assert.equal(brandText("name it in secrets: (Settings → Secrets, or foldrun secrets set)", "cloudagent"), "name it in secrets: (Settings → Secrets, or koder secrets set)");
   assert.equal(brandText("appears nowhere in the foldrun docs — foldrun does not read it", "cloudagent"), "appears nowhere in the CloudAgent docs — CloudAgent does not read it");
   assert.equal(brandText("foldrun's models", "foldrun"), "foldrun's models");

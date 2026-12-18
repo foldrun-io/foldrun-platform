@@ -737,7 +737,7 @@ test("device authorization (RFC 8628): started for a saved app, pending until ap
       const parkedDir = path.join(process.env.FOLDRUN_DATA!, ".oauth-pending");
       for (const f of fs.readdirSync(parkedDir)) assert.doesNotMatch(fs.readFileSync(path.join(parkedDir, f), "utf8"), /"dc"|shh/, "the device code and secret are sealed");
       assert.deepEqual(await pollDeviceConnect("acme", started.id), { status: "pending" });
-      await assert.rejects(pollDeviceConnect("other", started.id), /another account/);
+      await assert.rejects(pollDeviceConnect("other", started.id), /another organization's/);
       await assert.rejects(completeOAuthConnect(started.id, "c", REDIRECT), /expired or was already used/, "a device id is never a consent's state");
       answer = "ok";
       const done = await pollDeviceConnect("acme", started.id);

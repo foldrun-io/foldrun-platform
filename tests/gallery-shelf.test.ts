@@ -143,7 +143,7 @@ test("docs refuses a call it cannot make before anything leaves", () => {
 test("video new writes a project, refuses to write over one, and keeps inside the workspace", () => {
   const { ws, dir } = agentDir();
   fs.symlinkSync("../..", path.join(dir, "workspace"));
-  let r = runTool("video", ["--action", "new", "--project", "workspace/storage/video/launch"], dir);
+  let r = runTool("video", ["--action", "new", "--project", "project/storage/video/launch"], dir);
   assert.equal(r.status, 0, r.stderr);
   for (const f of ["package.json", "src/index.ts", "src/Root.tsx", "src/Intro.tsx", "remotion.config.ts"]) {
     assert.ok(fs.existsSync(path.join(ws, "storage", "video", "launch", f)), f);
@@ -156,7 +156,7 @@ test("video new writes a project, refuses to write over one, and keeps inside th
   assert.equal(r.status, 1);
   assert.match(r.stderr, /already has a project/);
   r = runTool("video", ["--action", "new", "--project", "../../../elsewhere"], dir);
-  assert.match(r.stderr, /outside the workspace/);
+  assert.match(r.stderr, /outside the project/);
   r = runTool("video", ["--action", "render", "--project", "workspace/storage/video/none"], dir);
   assert.match(r.stderr, /has no package\.json/);
   r = runTool("video", ["--action", "render", "--project", "workspace/storage/video/launch", "--props", "[1]"], dir);
@@ -173,16 +173,16 @@ test("a link inside the workspace that leads out of it is refused, by both progr
 
   let r = runTool("video", ["--action", "new", "--project", "workspace/storage/link/new"], dir);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /outside the workspace/);
+  assert.match(r.stderr, /outside the project/);
   assert.equal(fs.existsSync(path.join(outside, "new")), false, "nothing written out there");
   r = runTool("video", ["--action", "new", "--project", "workspace/storage/dangling"], dir);
-  assert.match(r.stderr, /outside the workspace|leads nowhere/);
+  assert.match(r.stderr, /outside the project|leads nowhere/);
 
   r = runTool("docs", ["--action", "get", "--library", "/x/y", "--query", "q", "--save", "workspace/storage/link/victim.md"], dir);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /outside the workspace/);
+  assert.match(r.stderr, /outside the project/);
   r = runTool("docs", ["--action", "get", "--library", "/x/y", "--query", "q", "--save", "../../storage/link/victim.md"], dir);
-  assert.match(r.stderr, /outside the workspace/);
+  assert.match(r.stderr, /outside the project/);
   assert.equal(fs.existsSync(path.join(outside, "victim.md")), false);
 });
 

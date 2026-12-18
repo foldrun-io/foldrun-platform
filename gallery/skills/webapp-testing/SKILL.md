@@ -139,7 +139,7 @@ a test honest:
   meant for phones.
 - **Test the change, then the path around it**: the feature, a wrong input,
   and the page it leads to.
-- Logging in: use a test account the person gives you, its password from
+- Logging in: use a test sign-in the person gives you, its password from
   `secrets:` (never typed into the script). A saved signed-in state
   (`context.storageState({ path })`) holds live session cookies: keep it in
   a temporary folder outside the project and outside `workspace/storage`,

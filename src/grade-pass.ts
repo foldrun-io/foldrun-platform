@@ -131,7 +131,7 @@ export async function gradePass(
 /** For the log line: a pass that graded nothing says nothing. */
 export function describePass(r: GradePassResult): string | null {
   if (!r.graded && !r.errors.length) return null;
-  return `graded ${r.graded} run(s) in ${r.workspaces} workspace(s), ${r.failed} failed${r.errors.length ? `; ${r.errors.length} could not be graded: ${r.errors.slice(0, 3).join(" · ")}` : ""}${r.stopped ? " (stopped: no longer the scheduler)" : ""}`;
+  return `graded ${r.graded} run(s) in ${r.workspaces} project(s), ${r.failed} failed${r.errors.length ? `; ${r.errors.length} could not be graded: ${r.errors.slice(0, 3).join(" · ")}` : ""}${r.stopped ? " (stopped: no longer the scheduler)" : ""}`;
 }
 
 /** The kill switch as it stands now, read fresh — a judge can take minutes. */

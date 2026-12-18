@@ -96,5 +96,5 @@ sitemap. Report what you checked and what you could not.
 ## 7. Deploying
 
 Deploying is the host's business: follow the skill for the host the
-workspace deploys to (`cloudhost-deploy` for cloudhost). Without one, leave
+project deploys to (`cloudhost-deploy` for cloudhost). Without one, leave
 a project that builds with `npm run build` and say where its output is.

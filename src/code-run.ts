@@ -79,7 +79,7 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
       return { job: had, replayed: true };
     }
   }
-  if (!(await flagOn(a.tenant, "code-run").catch(() => false))) return { refused: true, status: 403, code: "not_enabled", message: "code_run is not on for this account" };
+  if (!(await flagOn(a.tenant, "code-run").catch(() => false))) return { refused: true, status: 403, code: "not_enabled", message: "code_run is not on for this organization" };
   // Where no worker can make code pods (code-pods.ts codePodsUnavailable, checked by the worker at boot), a queued job
   // fails free at its start deadline: the gateway cannot see the runner's setup, so it does not guess at it.
   const why = a.available?.() ?? null;
@@ -87,12 +87,12 @@ async function startInner(a: StartArgs, off: (() => void)[]): Promise<Started | 
   const size = a.containerSize ?? codeSize(a.options.size);
   // The account's limits unreadable: refused before any hold (never a 202 the worker would then refuse).
   const never = await codeNeverFits(a.tenant, size).catch(() => "unreadable" as const);
-  if (never === "unreadable") return { refused: true, status: 503, code: "unavailable", message: "this account's sandbox limits could not be read — try again in a moment", retryAfter: 5 };
+  if (never === "unreadable") return { refused: true, status: 503, code: "unavailable", message: "this organization's sandbox limits could not be read — try again in a moment", retryAfter: 5 };
   if (never) return { refused: true, status: 400, code: "too_large", message: `size ${size.name}: ${never}` };
   const rates = codeRates();
   if (rates === "unpriced") return { refused: true, status: 503, code: "unavailable", message: "code_run is not priced on this platform yet" };
   const rate = await rateLimit(`gwc:${a.tenant}`, CODE_LIMITS.startsPerMinute, 60).catch(() => ({ allowed: true, retryAfter: 0 }));
-  if (!rate.allowed) return { refused: true, status: 429, code: "too_many_requests", message: `this account may start ${CODE_LIMITS.startsPerMinute} code calls a minute — wait a moment`, retryAfter: rate.retryAfter > 0 ? rate.retryAfter : 10 };
+  if (!rate.allowed) return { refused: true, status: 429, code: "too_many_requests", message: `this organization may start ${CODE_LIMITS.startsPerMinute} code calls a minute — wait a moment`, retryAfter: rate.retryAfter > 0 ? rate.retryAfter : 10 };
   // Billing on and nobody to charge: refused, never run free.
   if (rates && !a.payer) return { refused: true, status: 503, code: "unavailable", message: "code_run cannot be charged on this request" };
   // In a container the call may also be charged the idle seconds before it (at most CONTAINER_IDLE_S): held too.

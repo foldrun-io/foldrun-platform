@@ -65,7 +65,7 @@ const writeBound = () => process.env.FOLDRUN_VAULT_WRITE_BOUND === "1";
 
 function installKey(): Buffer {
   const fromEnv = process.env.FOLDRUN_SECRET_KEY;
-  if (!fromEnv) throw new Error("FOLDRUN_SECRET_KEY is required to wrap an account key");
+  if (!fromEnv) throw new Error("FOLDRUN_SECRET_KEY is required to wrap an organization key");
   return crypto.createHash("sha256").update(fromEnv).digest();
 }
 
@@ -131,7 +131,7 @@ async function unwrap(tenant: string, wrapped: string): Promise<Buffer> {
     if (!out.Plaintext) throw new Error("KMS returned no plaintext");
     return Buffer.from(out.Plaintext);
   }
-  throw new Error(`account key is sealed by the "${provider}" root-key provider, which this build cannot open`);
+  throw new Error(`organization key is sealed by the "${provider}" root-key provider, which this build cannot open`);
 }
 
 /** Which provider sealed a stored key — for an operator asking what is where. */

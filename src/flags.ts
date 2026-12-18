@@ -25,7 +25,7 @@
 // The beta (owner, 13 Nov 2026): an account may opt in to beta features
 // before they reach everyone. Its opt-in is the flag `beta-program`, the one
 // decision an account makes for itself (setBetaProgram — its admins, in
-// Settings → General, `foldrun account beta on`, PUT /v1/team/beta); the
+// Settings → General, `foldrun account beta on`, PUT /v1/organization/beta); the
 // operator may set it too. A flag marked `beta: true` is then on for it ahead
 // of its rollout; an operator's override, for the account or everyone, still
 // decides first. New work ships dark with `beta: true`, reaches the beta
@@ -87,20 +87,20 @@ export const FLAGS = [
   },
   {
     name: "beta-program",
-    description: "This account's opt-in to beta features: every flag marked beta is on for it before its rollout reaches it. The account's admins turn it on or off (Settings → General); the operator may too.",
+    description: "This organization's opt-in to beta features: every flag marked beta is on for it before its rollout reaches it. The organization's admins turn it on or off (Settings → General); the operator may too.",
     owner: "platform",
     default: false,
   },
   {
     name: "example-beta",
-    description: "The registered example of a beta flag: on for accounts in the beta, off for the rest, and read by nothing — turning it on changes no behaviour.",
+    description: "The registered example of a beta flag: on for organizations in the beta, off for the rest, and read by nothing — turning it on changes no behaviour.",
     owner: "platform",
     default: false,
     beta: true,
   },
   {
     name: "code-run",
-    description: "code_run (FOL-303): the account's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every account of the hosted platform; the operator may turn it off for everyone or for one account (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off). Off by default on a self-hosted install, which has no gVisor sandboxes to run it.",
+    description: "code_run (FOL-303): the organization's keys and MCP may run bash in a cloud sandbox of its own (POST /v1/code, the code_run server tool), charged at compute prices. On for every organization of the hosted platform; the operator may turn it off for everyone or for one organization (owner, 16 Dec 2026: \"why should people need to turn on a tool\"; D10: a switch the owner can turn off). Off by default on a self-hosted install, which has no gVisor sandboxes to run it.",
     owner: "platform",
     default: false,
     // Only the hosted platform runs code workers (cluster + gVisor, boot.ts); a self-hosted install would offer a tool
@@ -239,7 +239,7 @@ export async function betaProgram(tenant: string): Promise<boolean> {
  * `account.beta.on|off`). Returns whether it changed anything.
  */
 export async function setBetaProgram(tenant: string, on: boolean, by: string): Promise<boolean> {
-  if (!tenant) throw new Error("setBetaProgram: no account");
+  if (!tenant) throw new Error("setBetaProgram: no organization");
   const was = await betaProgram(tenant);
   const at = new Date();
   try {

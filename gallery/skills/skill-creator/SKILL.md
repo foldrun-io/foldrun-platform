@@ -32,7 +32,7 @@ skills/<name>/
 Where it lives decides who can use it. Looked up in this order, the first
 of a name winning: the agent's own `agents/<agent>/skills/`, the project's
 `skills/`, the project's `.agents/skills/` (the folder other coding tools
-share), the account's `library/skills/` (every project), and last the
+share), the organization's `library/skills/` (every project), and last the
 platform's gallery. So your own skill of a gallery skill's name replaces it.
 
 `<name>`: lowercase words joined by hyphens (`invoice-check`), the same as

@@ -91,11 +91,11 @@ export const REFUSED = {
   url: "search: a URL in a query is refused here — an engine could fetch it. Search for words; fetch the page itself with action=fetch, which is held to network:",
   engine: `search: only these engines answer a step held to its network: list — ${[...DOOR_ENGINES].join(", ")}`,
   category: `search: only these categories are offered to a step held to its network: list — ${Object.keys(DOOR_CATEGORIES).join(", ")}`,
-  unloaded: "search: none of those engines is loaded on the account's search engine",
+  unloaded: "search: none of those engines is loaded on the organization's search engine",
   option: "search: plugins, a DOI resolver and a timeout are not chosen by a step held to its network: list — the engine's defaults apply",
-  answerEngine: "search: the account's search engine answered from an engine the door does not allow — refused",
-  unreachable: "search: the account's search engine could not be reached",
-  notJson: "search: the account's search engine did not answer JSON",
+  answerEngine: "search: the organization's search engine answered from an engine the door does not allow — refused",
+  unreachable: "search: the organization's search engine could not be reached",
+  notJson: "search: the organization's search engine did not answer JSON",
 } as const;
 
 /** The query as the door sends it, or why it will not. */
@@ -278,7 +278,7 @@ export async function answerSearchDoor(
   const image = (deps.image ?? (() => process.env.FOLDRUN_SEARCH_IMAGE ?? DEFAULT_SEARCH_IMAGE))();
   if (image !== DOOR_AUDITED_IMAGE) return fail(503, "search: this install's search image is not the one the door's engines were checked in — the door is closed until they are");
   const base = (deps.upstream ?? defaultUpstream)(lease.tenant);
-  if (!base) return fail(502, "search: this account's search engine cannot be named");
+  if (!base) return fail(502, "search: this organization's search engine cannot be named");
   const get = deps.get ?? upstreamGet;
   const fetchJson = async (path: string): Promise<{ ok: true; json: Json } | { ok: false; message: string }> => {
     let r: { status: number; body: string };
@@ -287,7 +287,7 @@ export async function answerSearchDoor(
     } catch {
       return { ok: false, message: REFUSED.unreachable };
     }
-    if (r.status !== 200) return { ok: false, message: `search: the account's search engine answered ${r.status}` };
+    if (r.status !== 200) return { ok: false, message: `search: the organization's search engine answered ${r.status}` };
     try {
       const json = JSON.parse(r.body) as unknown;
       return json && typeof json === "object" && !Array.isArray(json) ? { ok: true, json: json as Json } : { ok: false, message: REFUSED.notJson };
@@ -304,7 +304,7 @@ export async function answerSearchDoor(
     return got.json;
   };
   const cfg = await loadedConfig();
-  if (!cfg) return fail(502, "search: the account's search engine did not give its configuration");
+  if (!cfg) return fail(502, "search: the organization's search engine did not give its configuration");
   if (door.route === "config") return { status: 200, body: trimConfig(cfg) };
   const loaded = new Set((Array.isArray(cfg.engines) ? cfg.engines : []).map((e: Json) => String(e?.name ?? "").toLowerCase()).filter(Boolean));
   const built = doorSearchParams(door.query, loaded);
@@ -327,7 +327,7 @@ export async function answerSearchDoor(
     const words = built.q.split(" ").length;
     // On the record before it is sent, or not sent.
     try {
-      await deps.line(lease, `search: a query (${built.q.length} characters, ${words} word${words === 1 ? "" : "s"}) sent to ${built.engines.join(", ")} through the account's engine — its words may reach those public search engines`);
+      await deps.line(lease, `search: a query (${built.q.length} characters, ${words} word${words === 1 ? "" : "s"}) sent to ${built.engines.join(", ")} through the organization's engine — its words may reach those public search engines`);
     } catch {
       return fail(503, "search: the door could not put this search on the run's record — nothing was sent");
     }

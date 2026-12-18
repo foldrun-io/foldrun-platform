@@ -678,7 +678,7 @@ export type DevicePollResult =
 export async function pollDeviceConnect(tenant: string, id: string): Promise<DevicePollResult> {
   if (!/^[a-f0-9]{48}$/.test(id)) throw new Error("no such device authorization");
   const seen = await peekDevice(id);
-  if (!seen || seen.rec.kind !== "device" || seen.rec.tenant !== tenant) throw new Error("no such device authorization — it was used, ran out, or is another account's");
+  if (!seen || seen.rec.kind !== "device" || seen.rec.tenant !== tenant) throw new Error("no such device authorization — it was used, ran out, or is another organization's");
   // Ran out: said as the terminal answer it is, before any lock — taking the
   // lock sweeps expired rows, and a database read hides them (Codex review).
   if (seen.expired || Date.now() > (seen.rec as unknown as ParkedDevice).expiresAt) {
@@ -707,7 +707,7 @@ export async function pollDeviceConnect(tenant: string, id: string): Promise<Dev
     // Read again under the lock: another poll may have used it up between
     // the first read and taking the lock (Codex review).
     const fresh = await peekDevice(id);
-    if (!fresh || fresh.rec.kind !== "device" || fresh.rec.tenant !== tenant) throw new Error("no such device authorization — it was used, ran out, or is another account's");
+    if (!fresh || fresh.rec.kind !== "device" || fresh.rec.tenant !== tenant) throw new Error("no such device authorization — it was used, ran out, or is another organization's");
     if (fresh.expired) return { status: "expired", reason: "the code ran out before anyone approved it" };
     return await pollLocked(tenant, id, fresh.rec as unknown as ParkedDevice);
   } finally {

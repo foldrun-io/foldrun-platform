@@ -217,7 +217,7 @@ export async function backfillState(opts: { write: boolean; tenants?: string[] }
       }
       const v = f.value;
       if (!isObj(v) || (v.tenant !== undefined && v.tenant !== tenant) || (v.runId !== undefined && v.runId !== id)) {
-        note("marks:unsettled", `${where}: names another account or run`);
+        note("marks:unsettled", `${where}: names another organization or run`);
         continue;
       }
       mark(tenant, "unsettled", id, v, where);

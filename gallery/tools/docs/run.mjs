@@ -123,7 +123,7 @@ function safePath(rel) {
   const abs = resolve(process.cwd(), rel);
   const root = resolve(process.cwd(), "..", "..");
   const back = relative(root, abs);
-  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`save= ${rel} is outside the workspace`);
+  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`save= ${rel} is outside the project`);
   // And once links are resolved: `workspace/…` goes through the agent
   // folder's own link to the root, which is inside; any other link is not.
   return confined(abs, root, `save= ${rel}`);
@@ -148,7 +148,7 @@ function confined(abs, root, what) {
   try { base = realpathSync(probe); } catch { throw new Fail(`${what} goes through a link that leads nowhere`); }
   const real = rest.length ? join(base, ...rest) : base;
   const back = relative(realRoot, real);
-  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} is outside the workspace`);
+  if (back === ".." || back.startsWith(`..${sep}`) || isAbsolute(back)) throw new Fail(`${what} is outside the project`);
   return real;
 }
 

@@ -117,7 +117,7 @@ export function liveContainerCountMem(tenant: string, now = Date.now()): number 
 export async function createCodeContainer(o: { tenant: string; keyId: string | null; customer: string | null; size: CodeSize }, now = Date.now()): Promise<{ id: string; expiresAt: number } | { refused: { status: 429; code: "too_many_requests"; message: string; limit: number } }> {
   const id = newContainerId();
   const cap = codeAtOnce();
-  const refused = (n: number) => ({ refused: { status: 429 as const, code: "too_many_requests" as const, limit: cap, message: `this team may hold ${cap} code sandbox${cap === 1 ? "" : "es"} at once (code_run at once: ${n} in use) — reuse a container, or wait for one to end` } });
+  const refused = (n: number) => ({ refused: { status: 429 as const, code: "too_many_requests" as const, limit: cap, message: `this organization may hold ${cap} code sandbox${cap === 1 ? "" : "es"} at once (code_run at once: ${n} in use) — reuse a container, or wait for one to end` } });
   if (!databaseEnabled()) {
     // Synchronous from the count to the insert: two at once never both take the last place.
     const n = liveContainerCountMem(o.tenant, now) + liveOneCallJobs(o.tenant);

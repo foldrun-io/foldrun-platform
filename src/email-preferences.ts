@@ -150,7 +150,7 @@ export async function setPreference(
     throw new PreferenceError(`${cat.label} mail cannot be turned off: ${cat.why}`, 409);
   }
   const workspace = opts.workspace ?? "";
-  if (workspace && !cat.perWorkspace) throw new PreferenceError(`${cat.label} is account-wide — it is not set per workspace`, 400);
+  if (workspace && !cat.perWorkspace) throw new PreferenceError(`${cat.label} is organization-wide — it is not set per project`, 400);
   const who = norm(email);
   if (!who.includes("@")) throw new PreferenceError("an email address is needed", 400);
   const source = opts.source ?? "settings";

@@ -189,12 +189,12 @@ export async function saveSnapshot(
       );
       if (others.length + 1 > SNAPSHOT_QUOTA.count)
         throw new SnapshotRefused(
-          `this account has ${others.length} snapshots — the most is ${SNAPSHOT_QUOTA.count}; they expire ${SNAPSHOT_TTL_MS / 86_400_000} days after they were sent`,
+          `this organization has ${others.length} snapshots — the most is ${SNAPSHOT_QUOTA.count}; they expire ${SNAPSHOT_TTL_MS / 86_400_000} days after they were sent`,
         );
       const used = others.reduce((n, r) => n + r.bytes, 0);
       if (used + bytes > SNAPSHOT_QUOTA.bytes)
         throw new SnapshotRefused(
-          `this account's snapshots would hold ${used + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}`,
+          `this organization's snapshots would hold ${used + bytes} bytes — the most is ${SNAPSHOT_QUOTA.bytes}`,
         );
     }
     const put = await blobStore().putIfAbsent(blobKey(tenant, sha256), archive);
