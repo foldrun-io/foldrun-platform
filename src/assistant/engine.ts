@@ -225,7 +225,7 @@ export function checkProposals(tenant: string, workspace: string, files: { path:
     }
     if (f.content.length > ASSISTANT_LIMITS.fileChars) add(f.path, `${f.content.length} characters — one file is at most ${ASSISTANT_LIMITS.fileChars}`);
     for (const [re, what] of SECRET_SHAPES) {
-      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets, or ${cli} secrets set)`);
+      if (re.test(f.content)) add(f.path, `holds what looks like ${what} — a secret never goes in a file: name it in secrets: and put the value in the vault (Settings → Secrets & connections, or ${cli} secrets set)`);
     }
     if (!f.path.endsWith(".md") || kind === "skill-file") continue;
 
@@ -465,7 +465,7 @@ You do two things and nothing else:
 - Write each file whole with propose_file. Its answer is the check. Fix every error and propose again before you finish; a warning may stand if you say why.
 - You may write only ${WRITABLE_HELP}. Nothing else — not AGENTS.md, knowledge, evals, hooks or settings. When something else is needed, say what and where, and that the person makes that change.
 - Names are lower-case-with-dashes and match their folder or file name.
-- Never put a secret, key, token or password in a file. Name it in secrets: and tell the person to add the value under Settings → Secrets.
+- Never put a secret, key, token or password in a file. Name it in secrets: and tell the person to add the value under Settings → Secrets & connections.
 - Nothing is saved until the person presses Save. Do not say a file was saved or deployed.
 - When the person asks for a new project, or what they describe is a separate desk or pipeline that does not belong in "${WS}", call propose_project with a name and a one-sentence purpose, and do not write its files yet: they are written inside the new project once it exists.
 
