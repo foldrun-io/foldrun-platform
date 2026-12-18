@@ -262,10 +262,11 @@ export function galleryTemplate(
 ): GalleryFile[] | null {
   const tool = GALLERY.find((t) => t.name === template && t.kind === kind);
   if (!tool) return null;
+  const manifestName = kind === "tools" ? JSON.stringify(name) : name;
   const rename = (text: string) =>
     text
-      .replace(/^name: .*$/m, `name: ${name}`)
-      .replaceAll(`tools: [${tool.name}]`, `tools: [${name}]`);
+      .replace(/^name: .*$/m, () => `name: ${manifestName}`)
+      .replaceAll(`tools: [${tool.name}]`, () => `tools: [${manifestName}]`);
 
   // A folder tool starts from a folder — a list, because a script entry is a
   // definition AND the program it runs, and handing back only the first would

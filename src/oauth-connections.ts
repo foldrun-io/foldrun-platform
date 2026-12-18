@@ -93,6 +93,7 @@ export interface ConnectInput {
   issuer?: string;
   /** How the app authenticates at the token endpoint (core oauth-token.ts). */
   token_auth?: TokenAuth;
+  token_format?: "json";
   iss_parameter?: boolean;
   revocation_url?: string;
   device_url?: string;
@@ -149,16 +150,19 @@ export async function rememberConnection(
   const provider = providerOf(input.token_url);
   const preset = provider ? OAUTH_PRESETS[provider] : undefined;
   const authorize = input.authorize_url ?? preset?.authorize_url;
+  // Resource and encoding distinguish apps that otherwise use the same token
+  // endpoint and client ID. An omitted format means form, as in the exchange.
+  const matchesApp = (c: Pick<ConnectInput, "token_url" | "client_id" | "resource" | "token_format">) =>
+    c.token_url === input.token_url && c.client_id === input.client_id &&
+    (c.resource ?? "") === (input.resource ?? "") && c.token_format === input.token_format;
 
   let client: string | null = null;
   if (authorize && opts.keepSavedClients) {
     const saved = await listOAuthClients(tenant);
-    client = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""))?.name ?? null;
+    client = saved.find(matchesApp)?.name ?? null;
   } else if (authorize) {
     const saved = await listOAuthClients(tenant);
-    // Two MCP servers may share an authorization server and one client id
-    // (a metadata document): the resource tells their apps apart.
-    const same = saved.find((c) => c.token_url === input.token_url && c.client_id === input.client_id && (c.resource ?? "") === (input.resource ?? ""));
+    const same = saved.find(matchesApp);
     const base = provider ?? (new URL(input.token_url).hostname.split(".").slice(-2, -1)[0] ?? "oauth").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     // A name not taken yet: the base, then the client id, then (apps for
     // different resources sharing both) a hash of the resource.
@@ -179,6 +183,7 @@ export async function rememberConnection(
       // How the app authenticates is a fact about the app, not a connection:
       // one stated now is newer than the saved one.
       ...((input.token_auth ?? same?.token_auth) ? { token_auth: input.token_auth ?? same?.token_auth } : {}),
+      ...(input.token_format ? { token_format: input.token_format } : {}),
       // What discovery found about the server is the server's, like token_auth.
       ...(typeof (input.iss_parameter ?? same?.iss_parameter) === "boolean" ? { iss_parameter: input.iss_parameter ?? same?.iss_parameter } : {}),
       ...((input.revocation_url ?? same?.revocation_url) ? { revocation_url: input.revocation_url ?? same?.revocation_url } : {}),
@@ -272,7 +277,7 @@ export async function migrateConnections(tenant: string): Promise<number> {
     // stays unlinked: its secret's config (its own app, its own consent
     // page) is not the account's to save (Codex, 30 Oct 2026).
     if (existing?.linkOnly) {
-      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (mcpResourceOf(cfg) ?? ""))?.name ?? null;
+      const linked = (await listOAuthClients(tenant)).find((c) => c.token_url === cfg.token_url && c.client_id === cfg.client_id && (c.resource ?? "") === (mcpResourceOf(cfg) ?? "") && c.token_format === cfg.token_format)?.name ?? null;
       if (linked !== existing.client) {
         await store.put(tenant, keyOf(s.name, s.workspace), { ...existing, client: linked });
         moved++;

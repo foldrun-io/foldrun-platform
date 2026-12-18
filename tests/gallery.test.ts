@@ -108,7 +108,7 @@ test("starting from a folder gallery entry seeds both of its files", () => {
   // run: still names the file beside it — the folder was renamed, not the
   // program, and neither travels without the other.
   assert.equal(data.run, "run.mjs");
-  assert.match(seed[0].content, /tools: \[my-browser\]/);
+  assert.match(seed[0].content, /tools: \["my-browser"\]/);
   assert.match(seed.find((f) => f.file === "my-browser/browse.mjs")!.content, /engine\.launch/);
 });
 

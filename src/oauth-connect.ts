@@ -54,6 +54,7 @@ export interface OAuthProviderConfig {
    *  (absent: the form body), client_secret_basic, or none (a public app).
    *  Notion, Spotify, Reddit and Zoom take Basic only (core oauth-token.ts). */
   token_auth?: TokenAuth;
+  token_format?: "json";
   /** Whether the server sends `iss` with every authorization response
    *  (RFC 9207 metadata). With an issuer set: true or absent, a callback
    *  without `iss` is refused; false (discovered, not advertised), a missing
@@ -107,6 +108,7 @@ import { whileAccountLive } from "./retired-names.ts";
 export { OAUTH_PRESETS } from "../../foldrun-core/src/oauth-presets.ts";
 
 interface Pending {
+  createOnly?: boolean;
   tenant: string;
   name: string;
   workspace?: string;
@@ -124,6 +126,7 @@ interface Pending {
 /** A CLI-started consent waiting for a signed-in person to accept it in the
  *  browser (the hand-off page) before any provider is asked. */
 export interface Handoff {
+  createOnly?: boolean;
   kind: "handoff";
   tenant: string;
   client: string;
@@ -313,6 +316,7 @@ export async function startOAuthConnect(
   /** The hand-off being accepted, if any: it stays until a consent from it
    *  completes, so a lost answer to Accept can be retried. */
   handoff?: string,
+  createOnly = false,
 ): Promise<{ url: string; nonce: string }> {
   if (!SECRET_NAME.test(name)) throw new Error(`secret name "${name}" must be UPPER_SNAKE_CASE`);
   for (const field of ["authorize_url", "token_url", "client_id"] as const) {
@@ -327,7 +331,7 @@ export async function startOAuthConnect(
   // RFC 7636: 32 random bytes as an unpadded base64url verifier (43 chars),
   // and its S256 challenge.
   const verifier = config.pkce === false ? undefined : crypto.randomBytes(32).toString("base64url");
-  await savePending(nonce, { tenant, name, workspace, config, createdAt: Date.now(), ...(verifier ? { verifier } : {}), ...(binding ? { binding } : {}), ...(handoff ? { handoff } : {}) });
+  await savePending(nonce, { tenant, name, workspace, config, ...(createOnly ? { createOnly } : {}), createdAt: Date.now(), ...(verifier ? { verifier } : {}), ...(binding ? { binding } : {}), ...(handoff ? { handoff } : {}) });
 
   const url = new URL(config.authorize_url);
   // Extras first, so nothing they (or the authorize URL's own query) say
@@ -516,7 +520,7 @@ function resourceSites(config: OAuthProviderConfig): { sites?: string[] } {
 
 /** Store what a provider granted — a consent's code exchange or an approved
  *  device code — as the connection's secret, the same way for both. */
-async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace" | "config">, payload: TokenResponse, dpopKey?: string): Promise<ConnectResult> {
+async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace" | "config" | "createOnly">, payload: TokenResponse, dpopKey?: string): Promise<ConnectResult> {
   // A DPoP- or certificate-bound token is useless without its key, and only
   // a refreshing recipe carries one: refused, not stored unusable (Codex review).
   // DPoP asked for, Bearer given: the server ignored the proof, and a DPoP
@@ -532,6 +536,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   // Read inside the same hold as the write below (Codex): two callbacks for one secret must not both read
   // the same grant across a wait for the lock, or the one stored first is never revoked.
   let before!: ReturnType<typeof oauthBefore>;
+  const limit = { ...resourceSites(pending.config), createOnly: pending.createOnly };
 
   if (payload.refresh_token) {
     // The secret and the app beside it in one hold (Codex): a delete lands before both or after both.
@@ -546,6 +551,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
           ...(pending.config.client_secret ? { client_secret: pending.config.client_secret } : {}),
           refresh_token: payload.refresh_token,
           ...(pending.config.token_auth ? { token_auth: pending.config.token_auth } : {}),
+          ...(pending.config.token_format ? { token_format: pending.config.token_format } : {}),
           ...(pending.config.revocation_url ? { revocation_url: pending.config.revocation_url } : {}),
           ...(pending.config.client_assertion_key ? {
             client_assertion_key: pending.config.client_assertion_key,
@@ -564,7 +570,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
           ...(pending.config.resource ? { extra: { resource: pending.config.resource } } : {}),
         },
         pending.workspace,
-        resourceSites(pending.config),
+        limit,
       );
       // Keep the client beside the secret, so the next reconnect is one click.
       await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config, {
@@ -585,7 +591,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   }
   await whileAccountLive(pending.tenant, async () => {
     before = oauthBefore(pending.tenant, pending.name, pending.workspace);
-    setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, resourceSites(pending.config));
+    setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, limit);
     // Which app made it, and at what scopes: Reconnect needs both.
     await rememberConnection(pending.tenant, pending.name, pending.workspace, pending.config);
   });
@@ -598,6 +604,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
 /** A device authorization waiting for a person (RFC 8628), parked like a
  *  consent: the device code and the app's credentials sealed. */
 interface ParkedDevice {
+  createOnly?: boolean;
   kind: "device";
   tenant: string;
   name: string;
@@ -622,7 +629,7 @@ export interface DeviceStarted {
 }
 
 /** Ask the provider for a device code for a saved app; park it. */
-export async function startDeviceConnect(tenant: string, name: string, config: OAuthProviderConfig, workspace?: string): Promise<DeviceStarted> {
+export async function startDeviceConnect(tenant: string, name: string, config: OAuthProviderConfig, workspace?: string, createOnly = false): Promise<DeviceStarted> {
   if (!SECRET_NAME.test(name)) throw new Error(`secret name "${name}" must be UPPER_SNAKE_CASE`);
   if (!config.device_url) throw new Error("this app has no device authorization endpoint — Discover it from the issuer, or give device_url");
   if (config.dpop) throw new Error("connecting with a code is not supported for a DPoP app — connect with the browser instead");
@@ -637,6 +644,7 @@ export async function startDeviceConnect(tenant: string, name: string, config: O
   const { client_assertion_key: _key, tls_client_key: _tk, tls_client_passphrase: _tp, ...plain } = config;
   const parked: ParkedDevice = {
     kind: "device",
+    ...(createOnly ? { createOnly } : {}),
     tenant,
     name,
     ...(workspace ? { workspace } : {}),
@@ -752,7 +760,7 @@ async function pollLocked(tenant: string, id: string, d: ParkedDevice): Promise<
   // holds the lock.
   await takeParked(id);
   if (poll.status === "approved") {
-    const stored = await storeGrant({ tenant, name: d.name, workspace: d.workspace, config }, poll.token);
+    const stored = await storeGrant({ tenant, name: d.name, workspace: d.workspace, config, createOnly: d.createOnly }, poll.token);
     return { status: "connected", ...stored };
   }
   return { status: poll.status, reason: poll.reason };
