@@ -280,8 +280,124 @@ test("one list of provider names for the gateway and a step's model: (core model
   assert.deepEqual(mc.providerOfModel("kimi/kimi-k2"), { provider: "moonshot", model: "kimi-k2" });
   assert.deepEqual(mc.providerOfModel("gpt-5"), { provider: "openai", model: "gpt-5" });
   assert.deepEqual(mc.providerOfModel("claude-opus-5-5"), { provider: "anthropic", model: "claude-opus-5-5" });
+  assert.deepEqual(mc.providerOfModel("ergo"), { provider: "bedrock", model: "ergo" });
   assert.equal(mc.providerOfModel("mistral/large"), null);
 });
+
+test(
+  "operator-backed Claude steps can name non-Claude supply on the model door",
+  env({ ...ON, FOLDRUN_EDITION: "hosted", FOLDRUN_BYOK: "0", FOLDRUN_PLATFORM_KEY_ACCOUNTS: "operator", FOLDRUN_MODEL_SUPPLY_OPENAI_TIERS: "default=gpt-6-luna", FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS: "default=us.amazon.ergo-1.0", FOLDRUN_BEDROCK_INVOKE: "enabled" }, async () => {
+    // Only the hosted build (billing overlaid) serves foldrun's supply to an operator account.
+    if (edition() !== "hosted") return;
+    mc.resetModelChoicesForTests();
+    await platformKeys(["anthropic", "openai"]);
+    setSupplyLeversForTest([]);
+    assert.deepEqual(mc.modelSupplyFor("operator", undefined, "run"), { kind: "none" });
+    assert.deepEqual(mc.modelSupplyFor("operator", mc.providerOfModel("anthropic/claude-sonnet-5-5")!, "run"), { kind: "none" });
+    for (const id of ["ergo", "bedrock/us.amazon.ergo-1.0", "openai/gpt-6-luna"]) {
+      const want = mc.providerOfModel(id)!;
+      const answer = mc.modelSupplyFor("operator", want, "run");
+      assert.equal(answer.kind === "foldrun" && answer.provider, want.provider, JSON.stringify(answer));
+      assert.deepEqual(mc.accountRoute("operator", want), { kind: "supply", provider: want.provider });
+    }
+    process.env.FOLDRUN_BYOK = "1";
+    const { setSecret } = await import("../../foldrun-core/src/secrets.ts");
+    setSecret("operator", "FOLDRUN_MODEL_API_KEY", "fixture-key");
+    assert.deepEqual(mc.modelSupplyFor("operator", mc.providerOfModel("ergo")!, "run"), { kind: "none" });
+    assert.deepEqual(mc.accountRoute("operator", mc.providerOfModel("ergo")!), { kind: "own" });
+  }),
+);
+
+test(
+  "a family routes to the newest enabled catalogue entry, which carries its alias",
+  env({ ...ON, FOLDRUN_EDITION: "hosted", FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS: "default=us.amazon.ergo-1.9", FOLDRUN_BEDROCK_INVOKE: "enabled" }, async () => {
+    const { billing } = await import("../src/billing.ts");
+    const { routeOf } = await import("../src/gateway-door.ts");
+    const hooks = billing();
+    const priceList = hooks.modelPriceList;
+    const older = "us.amazon.ergo-1.9";
+    const newer = "us.amazon.ergo-1.10";
+    const rates = { inputPerMTok: 1, outputPerMTok: 2, cacheReadPerMTok: null, cacheWritePerMTok: null };
+    const rows = [
+      { provider: "bedrock", model: newer, ...rates },
+      { provider: "bedrock", model: older, ...rates },
+      { provider: "bedrock", model: "us.amazon.superergo-9.0", ...rates },
+      { provider: "anthropic", model: "claude-sonnet-5-4", ...rates },
+      { provider: "anthropic", model: "claude-sonnet-5-5", ...rates },
+    ];
+    hooks.modelPriceList = () => rows;
+    const routed = (model: string, lease?: "bedrock") => {
+      const route = routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model })), lease);
+      assert.ok("provider" in route && route.body);
+      return { provider: route.provider, model: JSON.parse(route.body.toString()).model };
+    };
+    const ergoAliases = async () => (await mc.foldrunModelsView("operator")).catalog
+      .filter((row) => row.aliases?.includes("ergo"))
+      .map((row) => row.model);
+    try {
+      assert.deepEqual(routed("ergo"), { provider: "bedrock", model: newer });
+      assert.deepEqual(routed("bedrock/ergo", "bedrock"), { provider: "bedrock", model: newer });
+      assert.deepEqual(routed(`bedrock/${older}`), { provider: "bedrock", model: older });
+      assert.deepEqual(routed("sonnet"), { provider: "anthropic", model: "claude-sonnet-5-5" });
+      if (edition() === "hosted") assert.deepEqual(await ergoAliases(), [newer]);
+      rows.shift(); // The operator removes the newer entry from the enabled catalogue.
+      assert.deepEqual(routed("ergo"), { provider: "bedrock", model: older });
+      if (edition() === "hosted") assert.deepEqual(await ergoAliases(), [older]);
+      rows.shift();
+      const missing = routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "ergo" })));
+      assert.ok("error" in missing && missing.code === "model_unavailable");
+      if (edition() === "hosted") assert.deepEqual(await ergoAliases(), []);
+    } finally {
+      hooks.modelPriceList = priceList;
+    }
+  }),
+);
+
+test("core and platform source contain no fixed Ergo model ID", () => {
+  for (const root of [new URL("../../foldrun-core/src/", import.meta.url), new URL("../src/", import.meta.url)]) {
+    for (const file of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const source = path.join(file.parentPath, file.name);
+      assert.ok(!fs.readFileSync(source, "utf8").includes("us.amazon.ergo"), source);
+    }
+  }
+});
+
+test(
+  "operator Claude catalogue rows require a credential or an operator-capable pool",
+  env({ ...ON, FOLDRUN_EDITION: "hosted", FOLDRUN_BYOK: "0", FOLDRUN_PLATFORM_KEY_ACCOUNTS: "operator", ANTHROPIC_BASE_URL: undefined }, async () => {
+    if (edition() !== "hosted") return;
+    mc.resetModelChoicesForTests();
+    await platformKeys(["anthropic"]);
+    setSupplyLeversForTest([]);
+    const { billing } = await import("../src/billing.ts");
+    const { setGatewayLoginPoolForTests, setGatewayOperatorCredentialForTests } = await import("../src/gateway-door.ts");
+    const hooks = billing();
+    const priceList = hooks.modelPriceList;
+    hooks.modelPriceList = () => [{ provider: "anthropic", model: "claude-sonnet-5-5", inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: null, cacheWritePerMTok: null }];
+    const catalogueRow = async () => (await mc.foldrunModelsView("operator")).catalog[0];
+    try {
+      setGatewayOperatorCredentialForTests(() => null);
+      setGatewayLoginPoolForTests(() => null);
+      assert.equal((await catalogueRow()).available, false, "a platform supply key does not serve the operator route");
+      assert.equal((await catalogueRow()).api.available, true, "the separate API supply still has a key");
+      setGatewayOperatorCredentialForTests(() => ({ kind: "key", value: "operator-fixture-key" }));
+      assert.equal((await catalogueRow()).available, true);
+      setGatewayOperatorCredentialForTests(() => null);
+      setGatewayLoginPoolForTests(() => ({
+        async pick() { return { login: "plan", token: "plan-token" }; },
+        async record() {},
+        async shareOf() { return null; },
+        async operatorPick() { return { login: "operator", token: "operator-token" }; },
+      }));
+      assert.equal((await catalogueRow()).available, true);
+    } finally {
+      hooks.modelPriceList = priceList;
+      setGatewayOperatorCredentialForTests(null);
+      setGatewayLoginPoolForTests(null);
+    }
+  }),
+);
 
 test(
   "the account's own provider cannot be had now: a step naming another, available one still gets it — standing asked again",

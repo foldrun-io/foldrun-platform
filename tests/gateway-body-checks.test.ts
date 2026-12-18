@@ -702,6 +702,64 @@ test("unknown query parameters never reach the provider; the documented ones do"
   });
 });
 
+test("model list metadata preserves upstream paging and follows the key's mapping and metering", async (t) => {
+  const row = { id: "claude-sonnet-5-5", type: "model" };
+  const upstream = { data: [row], has_more: true, first_id: row.id, last_id: row.id };
+  const send = t.mock.method(hop_, "fetch", async (_url: string) => Response.json(upstream));
+  const hooks = billing();
+  const fableIncluded = hooks.fableIncluded;
+  const walletOnly = process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY;
+  const supplyEnabled = process.env.FOLDRUN_MODEL_SUPPLY;
+  hooks.fableIncluded = async () => true;
+  process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY = "openai";
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  setSupplyLeversForTest([]);
+  gw.setGatewayDepsForTests({
+    price: (provider, model) => (provider === "anthropic" && model === row.id || provider === "openai" && model === "gpt-x") ? PRICE : null,
+    balance: async () => 10,
+    key: () => "fixture-key",
+  });
+  door.setGatewayLoginAllowedForTests(() => true);
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick() { return { login: "a", token: "fixture-token" }; },
+    async record() {},
+    async shareOf() { return null; },
+  }));
+  const get = async (grant: NonNullable<ApiKeyRow["gateway"]>, search = "", customer: string | null = null) => {
+    const req = Object.assign(Readable.from([]), { headers: {} });
+    const res = new door.GatewayResponseForTests();
+    const reply = buffer(res.out);
+    await door.serveModelCall(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, { tenant: "acme", keyId: "model-list", grant }, {
+      method: "GET", pathname: "/v1/models", search, customer, isGone: () => false,
+    });
+    const body = (await reply).toString();
+    assert.equal(res.statusCode, 200, body);
+    return JSON.parse(body);
+  };
+  try {
+    const login = { capUsd: null, dailyUsd: null, credential: "login" } as const;
+    const search = "?limit=1&after_id=earlier";
+    assert.deepEqual(await get(login, search), {
+      ...upstream, data: [{ ...row, provider: "anthropic", payer: "plan credit, then credits", family: "sonnet" }],
+    });
+    assert.match(String(send.mock.calls[0].arguments[0]), /\?limit=1&after_id=earlier$/);
+    assert.deepEqual(await get(login, "?lifecycle=retired"), upstream);
+    const mapped = await get({ capUsd: 5, dailyUsd: null, models: { sonnet: "openai/gpt-x" } });
+    assert.deepEqual(mapped.data, [{ ...row, provider: "openai", payer: "wallet top-ups", family: "sonnet" }]);
+    const metered = await get(login, "", "c-1");
+    assert.deepEqual(metered.data, [{ ...row, provider: "anthropic", payer: "credits", family: "sonnet" }]);
+  } finally {
+    hooks.fableIncluded = fableIncluded;
+    if (walletOnly === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY_WALLET_ONLY = walletOnly;
+    if (supplyEnabled === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+    else process.env.FOLDRUN_MODEL_SUPPLY = supplyEnabled;
+    door.setGatewayLoginAllowedForTests(null);
+    door.setGatewayLoginPoolForTests(null);
+    gw.setGatewayDepsForTests(null);
+  }
+});
+
 // ------------------------------------------------- the caller's own key
 
 test("a run's own provider key (the egress proxy's secret fill, not the door): container, files, MCP servers and diagnostics go through as sent", async () => {

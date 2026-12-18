@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
+import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
 import { SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
@@ -29,6 +29,7 @@ import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
+import { operatorSupplyReady } from "./gateway-door.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -294,6 +295,32 @@ export function codeTierModel(named: string): string | null {
 // step's own model: (core model-supply.ts, 23 Nov 2026).
 export { PROVIDER_ALIASES, providerOfModel } from "../../foldrun-core/src/model-supply.ts";
 
+/** The console's price list holds the enabled models. Compare the numeric
+ *  version after the family word so a provider or region prefix cannot
+ *  make an older release win. */
+export function resolveCatalogueFamily(
+  provider: SupplyProviderName,
+  name: string,
+  prices?: readonly CustomerModelPrice[],
+): string | undefined {
+  const family = name.toLowerCase();
+  if (MODEL_FAMILY_PROVIDERS.get(family) !== provider || !offeredProviders().includes(provider)) return undefined;
+  let newest: { model: string; version: string } | undefined;
+  for (const { provider: listedProvider, model } of prices ?? billing().modelPriceList?.() ?? []) {
+    if (listedProvider !== provider || isFastPriceRow(provider, model)) continue;
+    const words = model.toLowerCase().split(/[^a-z0-9]+/);
+    const at = words.indexOf(family);
+    if (at < 0) continue;
+    const version = words.slice(at + 1).join(".");
+    if (newest) {
+      const order = version.localeCompare(newest.version, "en", { numeric: true });
+      if (order < 0 || (order === 0 && model >= newest.model)) continue;
+    }
+    newest = { model, version };
+  }
+  return newest?.model;
+}
+
 /** The provider and model a foldrun code tier is served by, or null. */
 export function codeTierServedBy(tier: "fast" | "default" | "max"): { provider: SupplyProviderName; model: string } | null {
   const v = codeTierModel(`foldrun/${tier}`);
@@ -496,13 +523,15 @@ function forcedProvider(door: SupplyDoor): SupplyProviderName | null {
 /** core platform.modelSupply: the runner's answer for one account — and,
  *  with `want`, for the provider a step's `model:` names outright (23 Nov
  *  2026: any model behind foldrun's proxy, on one subscription). `want` is
- *  answered only for an account that runs on foldrun's models at all, on
- *  the same terms as a chosen provider: its standing, the provider
- *  offered; Claude on the account's subscription stays on its login. */
+ *  answered on the same terms as a chosen provider. Organizations on the
+ *  operator's Claude credential can also name a non-Claude provider. */
 export function modelSupplyFor(tenant: string, want: { provider: SupplyProviderName; model?: string } | undefined, door: SupplyDoor): SupplyAnswer {
   const base = accountSupply(tenant, door);
   if (!want || !isSupplyProvider(want.provider)) return base;
-  if (base.kind === "none") return base;
+  if (base.kind === "none") {
+    if (want.provider === "anthropic" || !operatorUsesCatalogue(tenant, door)) return base;
+    return supplyAnswer(tenant, want.provider, want.model, door, false);
+  }
   if (base.kind === "refused") {
     // The account chose foldrun's models and its own provider cannot be
     // had now: a step naming another, available one still runs on it — the
@@ -613,9 +642,15 @@ function accountSupply(tenant: string, door: SupplyDoor): SupplyAnswer {
   return supplyAnswer(tenant, choice.provider, undefined, door);
 }
 
+function operatorUsesCatalogue(tenant: string, door: SupplyDoor): boolean {
+  return edition() === "hosted" && platformKeyAllowedFor(tenant, true)
+    && (door === "messages" || process.env.FOLDRUN_MODEL_DOOR === "1")
+    && !(ownModelKeysOn() && accountModelBlock((n) => getSecret(tenant, n)?.value ?? null));
+}
+
 /** The answer for one provider: refused when the account or the provider
  *  cannot have it now, else the provider's tiers and their ceilings. */
-function supplyAnswer(tenant: string, provider: SupplyProviderName, model: string | undefined, door: SupplyDoor): SupplyAnswer {
+function supplyAnswer(tenant: string, provider: SupplyProviderName, model: string | undefined, door: SupplyDoor, checkCachedFunds = true): SupplyAnswer {
   const standing = supplyStanding(tenant);
   if (!standing.ok) return { kind: "refused", reason: standing.reason };
   // The pool route is the cloud payer's only (gateway-door cloudOnPool): a
@@ -625,7 +660,9 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model: strin
   // Paid from top-ups only (wallet-only.ts): known to have none, the step is
   // refused with the reason up front; not known yet, it goes ahead and the
   // gateway decides its first call.
-  if (walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
+  // Operator-backed steps on named supply need the gateway's structured
+  // 402, even when this process already saw an empty wallet.
+  if (checkCachedFunds && walletOnlyProvider(provider) && knownUnfunded(tenant)) return { kind: "refused", reason: `${SUPPLY_TITLES[provider]}'s models are ${walletOnlyReason()}` };
   // No refusal here for a cloud run with no top-up: a worker resolving a
   // live sandbox's supply again must reach its old lease, which keeps its
   // payer; a new call is refused at the door (cloudTopUpRefusal; Codex).
@@ -635,7 +672,8 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model: strin
   // tells the runtime its real limit up front (max_output_tokens).
   const ceilings: Record<string, number> = {};
   for (const id of [...Object.values(tiers), ...(model ? [model] : [])]) {
-    const max = id ? billing().modelPrice?.(choice.provider, id)?.maxOutputTokens : undefined;
+    const resolved = id ? resolveCatalogueFamily(provider, id) ?? id : undefined;
+    const max = resolved ? billing().modelPrice?.(provider, resolved)?.maxOutputTokens : undefined;
     if (id && max) ceilings[id] = max;
   }
   return { kind: "foldrun", provider: choice.provider, tiers, ...(Object.keys(ceilings).length ? { ceilings } : {}) };
@@ -667,6 +705,8 @@ export interface FoldrunModelsView {
    *  whether THIS account's subscription pays for it now (a live plan, the
    *  provider covered, not Fable on Pro). */
   catalog: CatalogModel[];
+  /** Cloud steps on the operator's Claude credential can name catalogue providers. */
+  platformCatalogue?: true;
   /** What foldrun code's tier words run on (models.code.tiers): fast,
    *  default and max, each a catalogue id; a tier left unset is absent. */
   codeTiers: Partial<Record<"fast" | "default" | "max", { id: string; provider: SupplyProviderName; model: string }>>;
@@ -677,6 +717,7 @@ export interface CatalogModel {
   provider: SupplyProviderName;
   providerTitle: string;
   model: string;
+  aliases?: string[];
   inputPerMTok: number;
   outputPerMTok: number;
   cacheReadPerMTok: number | null;
@@ -733,17 +774,24 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // operator's credential (the console lever) keeps its old reading until
   // it moves to the waiver.
   const cloudRule = hosted && !platformKeyAllowedFor(tenant, true);
+  const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
+  const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";
   if (hosted && !cloudRule && onSubscription(tenant)) ready.add("anthropic");
   // A run's Claude goes on the login pool, metered to the wallet, where the
   // platform keeps one and holds no Anthropic key.
   if (cloudRule && providerUnavailable("anthropic", "run") === null) ready.add("anthropic");
+  // With the model door, Claude on this route uses the operator's supply.
+  if (platformCatalogue) {
+    if (offeredProviders().includes("anthropic") && operatorSupplyReady()) ready.add("anthropic");
+    else ready.delete("anthropic");
+  }
   const coveredOf = billing().coveredModel;
   const coverOf = (via: "steps" | "api") =>
     Promise.all(prices.map((p) => (coveredOf && isSupplyProvider(p.provider) ? coveredOf(tenant, p.provider, p.model, via).catch(() => false) : Promise.resolve(false))));
   const [covers, apiCovers] = await Promise.all([coverOf("steps"), coverOf("api")]);
   // Wallet-only models (wallet-only.ts): offered only with a top-up balance,
   // never covered, whatever the plan. Read once, only when one is listed.
-  const anyWalletOnly = hosted && (cloudRule || prices.some((p) => walletOnlyProvider(p.provider)));
+  const anyWalletOnly = hosted && (cloudRule || platformCatalogue || prices.some((p) => walletOnlyProvider(p.provider)));
   // Unreadable is not empty: said as a wait, never as "top up" (Codex review).
   const topped = anyWalletOnly ? await walletOnlyFunds(tenant).then((v) => v, () => undefined) : null;
   const unfunded = !(typeof topped === "number" && topped > 0);
@@ -764,28 +812,41 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   }
   // The picker says what the cloud's rows say (Codex review).
   if (cloudUnfunded) for (const p of providers) if (p.available) Object.assign(p, { available: false, reason: cloudWhyNot, tiers: {} });
+  const aliasesById = new Map<string, string[]>();
+  for (const [family, provider] of MODEL_FAMILY_PROVIDERS) {
+    const model = resolveCatalogueFamily(provider, family, prices);
+    if (!model) continue;
+    const id = `${provider}/${model}`;
+    aliasesById.set(id, [...(aliasesById.get(id) ?? []), family]);
+  }
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const wo = walletOnlyProvider(p.provider);
     const blocked = wo && unfunded;
-    const stepBlocked = blocked || cloudUnfunded;
+    const operatorPaid = platformCatalogue && p.provider !== "anthropic";
+    const stepTopUps = wo || cloudRule || operatorPaid;
+    const stepBlocked = ((wo || operatorPaid) && unfunded) || cloudUnfunded;
+    const id = `${p.provider}/${p.model}`;
+    const aliases = aliasesById.get(id);
     return [{
-      id: `${p.provider}/${p.model}`,
+      id,
       provider: p.provider,
       providerTitle: SUPPLY_TITLES[p.provider],
       model: p.model,
+      ...(aliases ? { aliases } : {}),
       inputPerMTok: p.inputPerMTok,
       outputPerMTok: p.outputPerMTok,
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: ready.has(p.provider) && !stepBlocked,
-      covered: wo || cloudRule ? false : (covers[i] ?? false),
-      ...(wo || cloudRule ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER } : {}),
+      available: ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
+      covered: stepTopUps ? false : (covers[i] ?? false),
+      ...(stepTopUps ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER }
+        : platformCatalogue && p.provider === "anthropic" ? { payer: "credits" } : {}),
       // A cloud-only refusal is said apart (cloudReason): the top-level reason
       // also reads as the model's for the person's own /v1/messages calls,
       // which the plan may still pay (koder's /model list; Codex).
-      ...(stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
+      ...(stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
       api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
@@ -802,26 +863,37 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     providers,
     prices,
     catalog,
+    ...(platformCatalogue ? { platformCatalogue: true as const } : {}),
     codeTiers,
     dailyCapUsd: standing.ok && standing.dailyUsd > 0 ? charge(standing.dailyUsd) : null,
     spentTodayUsd: charge(spent),
   };
 }
 
+/** Available rows for a cloud step or an account-key call. Bedrock's cloud
+ *  readiness comes from the deployed invoke flag in the view: egress has
+ *  its own signing identity. An API call is signed by this process. */
+export function availableCatalogueModels(view: FoldrunModelsView, via: "steps" | "api"): CatalogModel[] {
+  if (view.refused) return [];
+  return view.catalog.filter((m) => via === "steps"
+    ? m.available
+    : m.api.available && (m.provider !== "bedrock" || bedrockReady()));
+}
+
 /** The catalogue's models other than Claude's that an account key can call
  *  through the API now, as GET /v1/models lists them after Anthropic's own
  *  (owner, 16 Dec 2026: "ever where we have models it should list them").
  *  Claude's come from the provider's list, which keeps its own rules. */
-export async function apiCatalogueModels(tenant: string): Promise<{ type: "model"; id: string; display_name: string; created_at: string }[]> {
+export async function apiCatalogueModels(tenant: string) {
   if (edition() !== "hosted") return [];
   const view = await foldrunModelsView(tenant);
-  // An account foldrun's models are refused to (switched off, denied) is
-  // listed none of them; Bedrock only where this process can sign for it
-  // (Codex review).
-  if (view.refused) return [];
-  return view.catalog
-    .filter((m) => m.provider !== "anthropic" && m.api.available && (m.provider !== "bedrock" || bedrockReady()))
-    .map((m) => ({ type: "model" as const, id: m.id, display_name: `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z" }));
+  return availableCatalogueModels(view, "api")
+    .filter((m) => m.provider !== "anthropic")
+    .map((m) => ({
+      type: "model" as const, id: m.id, display_name: `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
+      provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),
+      ...(m.aliases ? { aliases: m.aliases } : {}),
+    }));
 }
 
 /** Why the account may not choose foldrun's models for this provider now,
