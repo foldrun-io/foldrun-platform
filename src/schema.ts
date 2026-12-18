@@ -2820,3 +2820,23 @@ export const messageBatchLoginSettlements = pgTable("message_batch_login_settlem
   billable: boolean("billable").notNull(),
   retryAt: timestamp("retry_at", { withTimezone: true }).notNull().default(now()),
 }, t => [index("message_batch_login_due_idx").on(t.retryAt)]);
+
+// Consent records outlive the source project. The partial index serializes
+// active offers across web replicas and leaves past receipts readable.
+export const projectMoves = pgTable("project_moves", {
+  id: text("id").primaryKey(),
+  source: text("source").notNull(),
+  project: text("project").notNull(),
+  target: text("target"),
+  status: text("status").notNull(),
+  revision: integer("revision").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  pending: boolean("pending").notNull(),
+  detail: jsonb("detail").notNull(),
+}, (t) => [
+  uniqueIndex("project_moves_active").on(t.source, t.project)
+    .where(sql`${t.status} IN ('requested', 'awaiting_name_confirmation', 'accepted')`),
+  index("project_moves_outgoing").on(t.source, t.id),
+  index("project_moves_incoming").on(t.target, t.id),
+  index("project_moves_pending").on(t.id).where(sql`${t.pending}`),
+]);

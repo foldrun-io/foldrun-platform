@@ -65,6 +65,7 @@ const projectTables = {
 const separatelyClassified = new Set([
   "workspace_files", "workspace_revisions", "workspace_docs", "workspace_logs", "vault_scopes",
   "run_step_state", "run_outputs", "snapshots", "users", "memberships", "invites", "api_keys", "webhook_subscriptions",
+  "project_moves", // Offer receipts are retained by the organizations.
 ]);
 
 const documentKinds: Record<string, [string, MoveDisposition]> = {
@@ -708,4 +709,28 @@ export async function moveSourceExists(tenant: string, project: string) {
   const backend = revisionBackend();
   if (backend) return !!(await headsOf(backend, { tenant, workspace: project })).workspace;
   return false;
+}
+
+
+// Prefer the authored history when making an offer. An offer made before the
+// first publish can still identify the project by its original directory.
+export async function projectMoveIdentity(tenant: string, project: string, offeredInstance?: string) {
+  const tree = await moveProjectTree(tenant, project, true);
+  if (tree.unsupported) return { instance: "unsupported", head: null };
+  const stat = tree.dir && await moveStat(tree.dir);
+  const directoryInstance = stat ? JSON.stringify([stat.dev, stat.ino, stat.birthtimeMs]) : null;
+  const pool = db();
+  if (pool) {
+    const { rows } = await pool.query<{ id: string; revision_id: string }>(
+      `SELECT r.id, h.revision_id FROM workspace_heads h
+       JOIN LATERAL (SELECT id FROM workspace_revisions WHERE tenant = h.tenant AND workspace = h.workspace
+         AND scope = h.scope ORDER BY seq LIMIT 1) r ON true
+       WHERE h.tenant = $1 AND h.workspace = $2 AND h.scope = 'workspace'`, [tenant, project],
+    );
+    if (rows[0]) {
+      const instance = directoryInstance && directoryInstance === offeredInstance ? directoryInstance : rows[0].id;
+      return { instance, head: rows[0].revision_id };
+    }
+  }
+  return directoryInstance ? { instance: directoryInstance, head: null } : null;
 }
