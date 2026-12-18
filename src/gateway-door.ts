@@ -45,7 +45,7 @@ import { databaseEnabled, transientDatabaseError } from "./db.ts";
 import { findBatchKey, type ApiKeyRow, meterJobOf, modelGrantOf, type GatewayGrant } from "./api-keys-db.ts";
 import { payerOfKey } from "./member-payer.ts";
 import { cachedKeyByHash, databaseDown, keyLookupReplaced, noteKeyTouch, resetKeyCacheForTests, setKeyLookupForTests, setKeyTouchForTests } from "./key-cache.ts";
-import { SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
+import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, type SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
@@ -77,7 +77,8 @@ import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
+import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet } from "./model-choice.ts";
+import { claudeFamily } from "../../foldrun-core/src/model-names.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
 import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError } from "./transcribe.ts";
@@ -1195,7 +1196,7 @@ export async function secondOpinionOfRun(
   }
   const system = tool === "debate" ? DEBATE_SYSTEM : REVIEW_SYSTEM;
   const target = providerOfModel(c.model);
-  const price = target ? listedPrice(target.provider, target.model) : null;
+  const price = target ? listedPrice(target.provider, resolveCatalogueFamily(target.provider, target.model) ?? target.model) : null;
   // What the account is charged: the list price at the margin in force, as the meter charges it (Codex).
   const margin = chargeMargin();
   // Input at the dearest input rate there is (a cache write can cost more than plain input; Codex): it can
@@ -2594,9 +2595,10 @@ export async function callSecondModel(
   // any provider, the executor's own included (Anthropic's advisor is Claude advising Claude).
   const target = providerOfModel(model);
   if (!target || (target.provider === firstProvider && !q.sameProvider)) return refused("model_not_allowed");
+  const resolved = resolveCatalogueFamily(target.provider, target.model);
   // A model with no price on the console's list is not for sale: said as
   // that, before anything is asked of the meter or sent.
-  if (!listedPrice(target.provider, target.model)) return refused("unavailable");
+  if (!listedPrice(target.provider, resolved ?? target.model)) return refused("unavailable");
   // Nor one with no key or login here: said before the call, so it is known
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
@@ -2627,7 +2629,7 @@ export async function callSecondModel(
   const mark = { type: "ephemeral", ...(q.cacheTtl === "1h" ? { ttl: "1h" } : {}) };
   const parts = q.promptParts?.length ? q.promptParts : [q.prompt];
   const content = q.cacheTtl ? parts.map((text, i) => ({ type: "text", text, ...(i === Math.max(0, parts.length - 2) ? { cache_control: mark } : {}) })) : q.prompt;
-  const body = Buffer.from(JSON.stringify({ model, max_tokens: q.maxTokens, system: q.system, messages: [{ role: "user", content }] }));
+  const body = Buffer.from(JSON.stringify({ model: resolved ? `${target.provider}/${resolved}` : model, max_tokens: q.maxTokens, system: q.system, messages: [{ role: "user", content }] }));
   try {
     const served = serveModelCallOnce(asReq, cap as unknown as http.ServerResponse, asWho, { method: "POST", pathname: "/v1/messages", search: "", customer: c.customer, isGone: c.isGone, meterAs: payer, body, secondModel: true, batch: c.batch, testRun: c.testRun === true }).catch((err) => {
       opsError("gateway.server_tools_round_failed", err, { tenant: c.who.tenant, key: c.who.keyId });
@@ -3002,9 +3004,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     };
     // Nor read, where reads are charged, for a call the door will refuse whatever it reads (Codex): a model with no
     // price (not for sale, model_unavailable), or another provider's on a Claude login key (its 403).
-    // A token count another provider cannot answer is estimated with no body (routeOf): its model is the request's.
-    const askedModel = namedModel(mapModel(body, who.grant.models));
-    const modelId = namedModel(asSentRoute.body) ?? (asSentRoute.estimate !== undefined && askedModel ? (providerOfModel(askedModel)?.model ?? askedModel) : null);
+    const modelId = namedModel(asSentRoute.body) ?? asSentRoute.estimatedModel;
     const unservable = who.grant.credential === "login" && asSentRoute.provider !== "anthropic" ? "login_claude_only" : !modelId || !listedPrice(asSentRoute.provider, modelId) ? "model_unavailable" : undefined;
     const m = await mediaToText(who.tenant, body, { signal: gone.signal, actor: `gateway:${who.keyId}`, payer, ...(unservable ? { unservable } : {}) }).finally(() => res.off("close", stop));
     if (isGone()) return;
@@ -3185,11 +3185,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // the wallet, the provider's own answer) says which model it was for. Only
   // a caller the door noted gets it — the egress proxy's run calls have none,
   // and are left as they were.
-  // routeOf hands back no body for a count it estimates (another provider's
-  // count_tokens): the name as asked, its provider prefix taken off as
-  // routing takes it off (`z-ai/glm-4.7` is `glm-4.7`).
-  const asked = namedModel(mapped);
-  const loggedModel = logModel(namedModel(routedBody) ?? (asked ? providerOfModel(asked)?.model ?? asked : null));
+  // For an estimated count, routeOf returns the resolved model without a body.
+  const loggedModel = logModel(namedModel(routedBody) ?? route.estimatedModel ?? null);
   const caller = callers.get(res);
   if (caller && loggedModel) caller.model = loggedModel;
 
@@ -3458,7 +3455,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Left out: a key made as a Claude login key (it is refused every other
   // provider), and a list asked by lifecycle for anything but active models.
   // Each one must pass the price check a call does (Codex review).
-  const listsAll = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && !opts.fromLease && !(who.grant.credential === "login" && !routedLogin) && activeListed(opts.search);
+  const listActiveModels = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && !opts.fromLease && activeListed(opts.search);
+  const listsAll = listActiveModels && (who.grant.credential !== "login" || routedLogin);
   // A key held to its plan alone (walletUsd 0) cannot pay a top-ups-only
   // model; an account whose plan has no Fable is shown none, whoever serves
   // it (Codex review, round 2).
@@ -3468,10 +3466,18 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         (m) => callablePrice(m) && !(planOnlyKey && walletOnlyProvider(m.id.slice(0, m.id.indexOf("/")))) && !(hideFable && FABLE_ID.test(m.id.slice(m.id.indexOf("/") + 1))),
       )
     : [];
-  const merge = extras.length > 0;
+  const listedRoute = (id: string) => resolvedListModel(id, who.grant.models, opts.fromLease?.provider);
+  const describeClaude = listActiveModels ? (id: string) => {
+    const listedProvider = (listPriced ? listedRoute(id)?.provider : undefined) ?? "anthropic";
+    const payer = walletOnlyProvider(listedProvider) ? "wallet top-ups"
+      : who.grant.credential === "login" && !meteredOnLogin ? "plan credit, then credits" : "credits";
+    const family = claudeFamily(id);
+    return { provider: listedProvider, payer, ...(family ? { family } : {}) };
+  } : undefined;
+  const pageLocally = listPriced || hideFable || extras.length > 0;
   // FOL-508: only the route's documented parameters go on; the rest are dropped.
   const search = allowedQuery(route.path, opts.search, sp.format === "anthropic" ? "anthropic" : "other");
-  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${listPriced || hideFable || merge ? wholeListQuery(search) : search}`;
+  const keyTarget = `${supplySchemeOk(`http://${host}`) ? "http" : "https"}://${host}${route.path}${pageLocally ? wholeListQuery(search) : search}`;
   let target = onLogin ? onLogin.url : bedrockCall ? bedrockCall.url : keyTarget;
   if (!supplySchemeOk(target)) {
     await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
@@ -3844,16 +3850,14 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const offered = offeredProviders();
     const listed = pricedModels(got, search, (id) => {
       if (extras.some((x) => x.id === id)) return true;
-      const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), who.grant.models), opts.fromLease?.provider);
-      if ("error" in routed || !routed.body) return false;
-      const model = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;
-      if (typeof model !== "string") return false;
+      const routed = listedRoute(id);
+      if (!routed) return false;
       // A model mapped to a provider taken off the list is refused too (Codex).
       if (routed.provider !== "anthropic" && !offered.includes(routed.provider)) return false;
-      if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(model))) return false;
-      const price = listedPrice(routed.provider, model);
+      if (hideFable && (FABLE_ID.test(id) || FABLE_ID.test(routed.model))) return false;
+      const price = listedPrice(routed.provider, routed.model);
       return price !== null && priceProblem(SUPPLY_PROVIDERS[routed.provider], price) === null;
-    }, extras);
+    }, extras, describeClaude);
     if (typeof listed !== "string") return fail(res, 400, listed.error);
     const shown = listed;
     out["content-type"] = "application/json";
@@ -3861,17 +3865,16 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     res.end(shown);
     return;
   }
-  if ((hideFable || merge) && upstream.status === 200) {
-    // The login's own list (a subscriber's key on the Claude logins): asked
-    // for whole above, Fable left out, then paged as the caller asked, so no
-    // page comes back empty with a cursor missing (Codex). A model the key
-    // maps onto Fable is left out too.
+  if ((hideFable || listActiveModels) && upstream.status === 200) {
+    // Keep the upstream page when only adding metadata. For a merge or
+    // Fable filter, page the combined rows after filtering, including any
+    // model the key maps onto Fable.
     const got = await readCapped(upstream, MODEL_LIST_MAX_BYTES);
     clearTimeout(idle);
     if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
-    const listed = pricedModels(got, search, (id) => extras.some((x) => x.id === id) || !hideFable || (!FABLE_ID.test(id) && !FABLE_ID.test(resolvedModelOf(id, who.grant.models, opts.fromLease?.provider))), extras);
+    const listed = pricedModels(got, pageLocally ? search : null, (id) => extras.some((x) => x.id === id) || !hideFable || (!FABLE_ID.test(id) && !FABLE_ID.test(listedRoute(id)?.model ?? id)), extras, describeClaude);
     if (typeof listed !== "string") return fail(res, 400, listed.error);
     out["content-type"] = "application/json";
     res.writeHead(200, out);
@@ -4942,7 +4945,7 @@ export function withClaudeCodeIdentity(body: Buffer | null): Buffer | null {
 const SERVED = new Set<SupplyProviderName>(["anthropic", "deepseek", "moonshot", "openai", "gemini", "zai", "qwen", "minimax", "mimo", "bedrock"]);
 
 type Route =
-  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number; fastMode?: true }
+  | { provider: SupplyProviderName; path: string; body: Buffer | null; estimate?: number; estimatedModel?: string; fastMode?: true }
   | { error: string; status: number; code?: string };
 
 /** Where a call goes: the provider, its path, and the body with the model
@@ -4983,15 +4986,11 @@ export const FABLE_ID = /fable/i;
 
 /** The model a call naming `id` is sent as: the key's own model map, then
  *  the route (a tier name resolved), as the priced list reads it (Codex). */
-function resolvedModelOf(id: string, models: GatewayWho["grant"]["models"], leased?: Parameters<typeof routeOf>[3]): string {
+function resolvedListModel(id: string, models: GatewayWho["grant"]["models"], leased?: Parameters<typeof routeOf>[3]): { provider: SupplyProviderName; model: string } | null {
   const routed = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify({ model: id })), models), leased);
-  if ("error" in routed || !routed.body) return id;
-  try {
-    const m = (JSON.parse(routed.body.toString("utf8")) as { model?: unknown }).model;
-    return typeof m === "string" ? m : id;
-  } catch {
-    return id;
-  }
+  if ("error" in routed || !routed.body) return null;
+  const model = namedModel(routed.body);
+  return model ? { provider: routed.provider, model } : null;
 }
 
 /** Whether an account's model list leaves Fable out: every account whose
@@ -5017,6 +5016,9 @@ export interface ListedModel {
   id: string;
   display_name: string;
   created_at: string;
+  provider?: string;
+  payer?: string;
+  aliases?: string[];
 }
 
 /** Whether a model list asked for these lifecycles takes active models: no
@@ -5045,8 +5047,9 @@ export function setGatewayCatalogueModelsForTests(fn: ((tenant: string) => Promi
 
 /** `extra` goes after the provider's own rows, before paging, so a cursor
  *  walks both (owner, 16 Dec 2026: every model is listed). A row already in
- *  the provider's list is not added twice. */
-export function pricedModels(body: string, search: string, priced: (id: string) => boolean, extra: ListedModel[] = []): string | { error: string } {
+ *  the provider's list is not added twice. A null search preserves the
+ *  upstream page and only adds metadata. */
+export function pricedModels(body: string, search: string | null, priced: (id: string) => boolean, extra: ListedModel[] = [], describeOwn?: (id: string) => object): string | { error: string } {
   let j: { data?: unknown; first_id?: unknown; last_id?: unknown };
   try {
     j = JSON.parse(body);
@@ -5054,6 +5057,11 @@ export function pricedModels(body: string, search: string, priced: (id: string) 
     return body;
   }
   if (!j || typeof j !== "object" || !Array.isArray(j.data)) return body;
+  // An upstream page keeps its cursors and has_more when only adding metadata.
+  if (search === null) {
+    if (!describeOwn) return body;
+    return JSON.stringify({ ...j, data: j.data.map((m) => m && typeof m.id === "string" ? { ...m, ...describeOwn(m.id) } : m) });
+  }
   const q = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const raw = q.get("limit");
   // As Anthropic answers it: a limit that is not a whole number 1–1000 is the
@@ -5066,7 +5074,10 @@ export function pricedModels(body: string, search: string, priced: (id: string) 
   // its side is paged: a cursor model that lost its price since the last
   // page still marks the place (Codex).
   const own = (j.data as { id?: unknown }[]).filter((m) => m && typeof m.id === "string") as { id: string }[];
-  const rows = [...own, ...extra.filter((x) => !own.some((m) => m.id === x.id))];
+  const rows = [
+    ...own.map((m) => describeOwn ? { ...m, ...describeOwn(m.id) } : m),
+    ...extra.filter((x) => !own.some((m) => m.id === x.id)),
+  ];
   const keep = (xs: { id: string }[]) => xs.filter((m) => priced(m.id));
   let data: { id: string }[];
   let hasMore: boolean;
@@ -5113,20 +5124,25 @@ export function routeOf(method: string, pathname: string, body: Buffer | null, l
   const r = providerOfModel(tier ?? leaseNamed ?? named);
   if (!r) return { code: "model_unavailable", error: `${named}: no provider of that name — write anthropic/, openai/, gemini/, deepseek/, kimi/, zai/, qwen/, minimax/, mimo/ or bedrock/ before the model, or a model name with a known prefix (claude-, gpt-, gemini-, deepseek-, kimi-, glm-, qwen, minimax-, mimo-)`, status: 400 };
   if (!SERVED.has(r.provider)) return { code: "model_unavailable", error: `${r.provider}'s models are not offered through the gateway`, status: 400 };
+  const resolved = resolveCatalogueFamily(r.provider, r.model);
+  if (!resolved && r.provider !== "anthropic" && MODEL_FAMILY_PROVIDERS.get(r.model.toLowerCase()) === r.provider) {
+    return { code: "model_unavailable", error: `${named}: no enabled model of that family in the catalogue`, status: 400 };
+  }
+  const model = resolved ?? r.model;
   const sp = SUPPLY_PROVIDERS[r.provider];
-  const { fast, refuse } = messageSpeed(r.provider, r.model, pathname === "/v1/messages" ? json.speed : undefined);
+  const { fast, refuse } = messageSpeed(r.provider, model, pathname === "/v1/messages" ? json.speed : undefined);
   if (refuse) return { error: refuse.message, status: refuse.status, code: refuse.code };
   if (fast) {
     const premium = premiumFields(json, true);
     if (premium) return { error: `foldrun's models: ${premium} is not offered on this key — send the request without it`, status: 400, code: "premium_not_offered" };
   }
   if (pathname === "/v1/messages/count_tokens") {
-    if (r.provider === "anthropic") return { provider: "anthropic", path: pathname, body: rewrite(json, named, r.model, body) };
+    if (r.provider === "anthropic") return { provider: "anthropic", path: pathname, body: rewrite(json, named, model, body) };
     // No count route there: about four bytes a token, marked as an estimate.
-    return { provider: r.provider, path: pathname, body: null, estimate: Math.ceil((body?.byteLength ?? 0) / 4) };
+    return { provider: r.provider, path: pathname, body: null, estimate: Math.ceil((body?.byteLength ?? 0) / 4), estimatedModel: model };
   }
   const path = r.provider === "anthropic" ? pathname : sp.metered[0]!;
-  return { provider: r.provider, path, body: rewrite(json, named, r.model, body), ...(fast ? { fastMode: true } : {}) };
+  return { provider: r.provider, path, body: rewrite(json, named, model, body), ...(fast ? { fastMode: true } : {}) };
 }
 
 function rewrite(json: Record<string, unknown>, named: string, model: string, body: Buffer | null): Buffer | null {
@@ -5222,6 +5238,11 @@ function operatorOrPool(): OperatorCredential | null {
   if (own) return own;
   return operatorEndpointOk() && loginPoolFn()?.operatorPick ? { kind: "login", value: "" } : null;
 }
+/** Whether the gateway has an operator credential or an operator-capable pool. */
+export function operatorSupplyReady(): boolean {
+  return operatorOrPool() !== null;
+}
+
 export function setGatewayOperatorCredentialForTests(fn: (() => OperatorCredential | null) | null): void {
   operatorCredentialFn = fn ?? (() => operatorCredential());
 }

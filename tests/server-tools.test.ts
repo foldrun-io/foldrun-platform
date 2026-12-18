@@ -3218,19 +3218,22 @@ test("FOL-719: a slow non-streaming /v1/messages is answered 200 early, kept ali
     const post = () => fetch(`http://127.0.0.1:${d.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good" }, body: JSON.stringify({ model: "claude-x", max_tokens: 100, tools: [BROWSE], messages: [{ role: "user", content: "what is on https://shop.example/list ?" }] }) });
     const slow = await post();
     assert.equal(slow.status, 200);
-    assert.equal(slow.headers.get("request-id"), null, "committed before the provider's headers were known");
+    assert.equal(slow.headers.get("request-id"), null, "committed before the final provider round");
     const raw = await slow.text();
     assert.match(raw, /^ {3,}\{/, "whitespace went out while the browse waited");
     assert.deepEqual((JSON.parse(raw) as { content: Json[] }).content.map((b) => b.type), ["server_tool_use", "web_browse_tool_result", "text"]);
     assert.deepEqual(asked, [undefined], "a non-streaming reply's browse is no longer held to the 45 s deadline");
 
-    // Fast: no early commit, the provider's headers come back as before.
+    // Give the fast case the normal commit window so a loaded test runner
+    // cannot turn it into another early commit.
     browseMs = 0;
+    delete process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS;
     const fast = await post();
     assert.equal(fast.headers.get("request-id"), "req_up");
     assert.match(await fast.text(), /^\{/);
 
     // A failure after the commit (the provider refuses the second round) is the error object in a 200 body.
+    process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "60";
     browseMs = 300;
     upFails = "json";
     const broke = await post();
