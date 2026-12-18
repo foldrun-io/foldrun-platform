@@ -80,7 +80,8 @@ import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./netwo
 import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, supplyCredentialSet } from "./model-choice.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
-import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError } from "./transcribe.ts";
+import { extractCost, extractPrices, holdPricedExtract } from "./extract.ts";
+import { MAX_BYTES as TRANSCRIBE_MAX_BYTES, MAX_SECONDS as TRANSCRIBE_MAX_SECONDS, langProblem, transcribe, TranscribeError, validateRecording } from "./transcribe.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { accountHalt } from "./admin.ts";
 import { isReadSafeHost } from "../../foldrun-core/src/test-mode.ts";
@@ -347,8 +348,6 @@ export interface GatewayWho {
   authenticatedAt?: number;
   /** FOL-168: this key's calls must name an end customer (x-foldrun-customer). */
   requireCustomer?: boolean;
-  /** An API key's model grant (one key), not a gateway key. */
-  apiKey?: boolean;
   /** An API key with no project scope: it reads GET /v1/billing's whole
    *  wallet already, so its usage answer may carry the same figures. A
    *  gateway-only key never does: it opens the model door alone, and its
@@ -406,7 +405,7 @@ export interface GatewayRefusal { status: number; message: string; reason: strin
 
 export async function authenticate(headers: http.IncomingHttpHeaders, now = Date.now()): Promise<{ who: GatewayWho } | GatewayRefusal> {
   const keys = presentedKeys(headers);
-  if (!keys.length) return { status: 401, message: "send your foldrun gateway key as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
+  if (!keys.length) return { status: 401, message: "send your foldrun API key with model access as x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)", reason: "no_key" };
   // Both headers: the first that opens the door wins; else the refusal of
   // the first one foldrun knows (revoked, expired, no model access), else
   // unknown — never an answer that says which header held what.
@@ -435,8 +434,8 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   // are refused here, not honoured — each keeps exactly its old reach.
   const grant = modelGrantOf(record);
   if (!grant) {
-    if (record.purpose === undefined && !record.scope) return { status: 403, message: "this API key has no model access — make one with it (`foldrun login`, or `foldrun keys create <label> --model-access --daily <usd>`) or mint a gateway key on the API keys page", reason: "no_model_grant", tenant: record.tenant, keyId: record.id };
-    return { status: 403, message: "this is not a gateway key — mint one on the API keys page (or `foldrun keys create --gateway`)", reason: "not_gateway_key", tenant: record.tenant, keyId: record.id };
+    if (record.purpose === undefined && !record.scope) return { status: 403, message: "this API key has no model access — make one with it on the API keys page or with `foldrun keys create <label> --model-access`", reason: "no_model_grant", tenant: record.tenant, keyId: record.id };
+    return { status: 403, message: "this key cannot call models — create an API key with model access", reason: "not_gateway_key", tenant: record.tenant, keyId: record.id };
   }
   // A suspended or paused account's keys are held, not only its new runs
   // (FOL-237): from the pod's snapshot of the operator records, no query.
@@ -445,7 +444,7 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
   const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer" } : undefined;
-  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { apiKey: true, fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
+  return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
 async function readBody(req: http.IncomingMessage, max = MAX_BODY): Promise<Buffer | "too-large"> {
@@ -713,10 +712,10 @@ export function usageLine(u: GatewayUsage, brand: Brand = "foldrun"): string {
 export function refusalLine(status: number, message: string, brand: Brand = "foldrun"): string {
   const name = BRAND_NAMES[brand];
   if (status === 403 && /no model access/.test(message)) return `${name} · key has no model access`;
-  if (status === 403) return `${name} · not a gateway key`;
+  if (status === 403) return `${name} · key cannot call models`;
   if (/revoked/.test(message)) return `${name} · key revoked`;
   if (/expired/.test(message)) return `${name} · key expired`;
-  if (/^send your (foldrun|CloudAgent) gateway key/.test(message)) return `${name} · no key set`;
+  if (/^send your (foldrun|CloudAgent) (?:API key with model access|gateway key)/.test(message)) return `${name} · no key set`;
   if (status === 401) return `${name} · key not valid`;
   if (status === 429) return `${name} · usage asked too often`;
   return `${name} · usage not available`;
@@ -772,9 +771,7 @@ const TRANSCRIBE_RPM = 30;
 
 /** POST /v1/transcribe?lang=auto|fa|en|…: a WAV (PCM 16-bit, 16 kHz,
  *  mono, at most TRANSCRIBE_MAX_SECONDS) in, `{text, language, model,
- *  seconds}` out. Any gateway key, login keys included; held to the key's
- *  open-call slots and a rate of its own. Not metered yet: extraction prices
- *  are the owner's to set (media-to-text design, open question 1). */
+ *  seconds}` out. Keys with model access share the same rate, concurrency and extract media price. */
 async function transcribeRoute(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   let gone = false;
   // A caller gone stops the work it asked for: the Whisper call is aborted
@@ -797,13 +794,10 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
   }
   const { who } = auth;
   noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: "transcribe" });
-  // Not metered yet, so no model budget could hold it: an API key's model
-  // grant (one key, 22 Nov 2026) opens the metered routes only, and
-  // transcription stays a gateway key's (Codex review).
-  if (who.apiKey) return fail(res, 403, "transcription is not metered yet, so it takes a gateway key — an API key's model access opens /v1/messages, count_tokens, /v1/models and /v1/usage", {}, "not_gateway_key");
   // The end customer (FOL-168), checked before the key's buckets as on
   // /v1/messages: a blocked or busy customer never spends the key's
   // allowance, and a block list that cannot be read refuses.
+  let customer: string | undefined;
   let customerHeld: { release: () => Promise<void> } | null = null;
   const rawCustomer = req.headers["x-foldrun-customer"];
   // A key that requires one refuses a recording that names none, as a call does.
@@ -814,6 +808,7 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
     if (problem) return fail(res, 400, `x-foldrun-customer: ${problem}`);
     try {
       customerHeld = await admitCustomerCall(who.tenant, v as string, takeSlot, who.authenticatedAt);
+      customer = v as string;
     } catch (err) {
       return customerFail(res, err, v as string);
     }
@@ -838,8 +833,32 @@ async function transcribeRoute(req: http.IncomingMessage, res: http.ServerRespon
       }
       const started = Date.now();
       try {
-        // The account's own Whisper pods when tools are on demand (tool-pod.ts).
-        const t = await transcribe(Buffer.concat(chunks), lang, process.env, cancel.signal, who.tenant);
+        const wav = Buffer.concat(chunks);
+        const { seconds } = validateRecording(wav);
+        const prices = extractPrices();
+        const usd = prices ? extractCost({ pages: 0, scannedPages: 0, seconds }, prices) : 0;
+        if (usd === "unpriced") return fail(res, 503, "audio extraction is not priced on this platform yet", {}, "not_priced");
+        const held = usd > 0
+          ? await toolPayerOf(who, customer)
+            .then((payer) => holdPricedExtract(payer, null, usd))
+            .catch(() => ({ ok: false as const, message: "the meter did not answer", status: 503, code: "unavailable" }))
+          : null;
+        if (held && !held.ok) {
+          if (held.status === 402 || held.status === undefined) return paymentFail(res, who.tenant, "transcribe", held, {}, true);
+          return fail(res, held.status, toolsMessage(held.message), {}, held.code);
+        }
+        let charged = 0;
+        const beat = held ? setInterval(() => void held.touch().catch(() => undefined), 60_000) : null;
+        beat?.unref();
+        let t: Awaited<ReturnType<typeof transcribe>>;
+        try {
+          if (gone || res.destroyed) return;
+          t = await transcribe(wav, lang, process.env, cancel.signal, who.tenant);
+          charged = usd;
+        } finally {
+          if (beat) clearInterval(beat);
+          await held?.settle(charged);
+        }
         opsLog("info", "gateway.transcribed", { tenant: who.tenant, key: who.keyId, secs: t.seconds, model: t.model, kind: t.language, ms: Date.now() - started });
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
         res.end(JSON.stringify(t));
@@ -3241,7 +3260,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   }
   if (who.grant.credential === "login") {
     // A Claude login is Anthropic's alone.
-    if (provider !== "anthropic") return fail(res, 403, `this key is for Claude models only — ${provider} needs a gateway key with a spending limit`);
+    if (provider !== "anthropic") return fail(res, 403, `this key is for Claude models only — ${provider} needs an API key with model access`);
     if (route.estimate !== undefined) return fail(res, 400, "a login gateway key counts tokens on Anthropic's models only");
     // The operator's own Claude login (owner, 10 Nov 2026: "subscription, my
     // own use only"): for an account the operator allows its credential —

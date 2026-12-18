@@ -630,7 +630,7 @@ export async function extractFile(tenant: string, bytes: Buffer, opts: ExtractOp
   // Refuse before starting a pod or sending the file to /probe. Cached
   // and explicitly free reads still cost nothing (owner, 16 Dec 2026).
   const { charge } = opts;
-  const prices = "who" in charge ? currentPrices() : null;
+  const prices = "who" in charge ? extractPrices() : null;
   const paid = "who" in charge && prices !== null && !isFree(prices);
   if (paid) {
     if (prices.pageUsd === null && prices.scannedPageUsd === null && prices.mediaMinuteUsd === null) throw notPriced();
@@ -690,8 +690,9 @@ const MAX_PROBE_JSON = 64 * 1024;
 const HOLD_TOUCH_MS = 60_000;
 
 /** The hold maker (model-gateway.ts holdExtractCall), loaded when first needed; replaced by tests. */
-type HoldFn = (who: CallWho, provider: SupplyProviderName, usd: number) => Promise<ExtractHold>;
+type HoldFn = (who: CallWho, provider: SupplyProviderName | null, usd: number) => Promise<ExtractHold>;
 let holdFn: HoldFn = async (who, provider, usd) => (await import("./model-gateway.ts")).holdExtractCall(who, provider, usd);
+export const holdPricedExtract: HoldFn = (who, provider, usd) => holdFn(who, provider, usd);
 /** Test seam: how an extraction is held. */
 export function setExtractHoldForTests(fn: HoldFn | null): void {
   holdFn = fn ?? (async (who, provider, usd) => (await import("./model-gateway.ts")).holdExtractCall(who, provider, usd));
@@ -718,7 +719,7 @@ async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOp
   if (holdUsd === "unpriced") throw notPriced();
   let held: ExtractHold;
   try {
-    held = await holdFn(charge.who, charge.provider ?? "anthropic", holdUsd);
+    held = await holdPricedExtract(charge.who, charge.provider ?? "anthropic", holdUsd);
   } catch {
     throw new ExtractError(503, "unavailable", "foldrun's tools: the meter did not answer — try again in a moment", 5);
   }
@@ -737,7 +738,7 @@ async function meterFor(tenant: string, base: string, bytes: Buffer, o: ParsedOp
 /** Whether extraction is charged on this install (FOL-569): billing reads its prices. A caller with nobody to
  *  charge is refused there, never read free. */
 export function extractPriced(): boolean {
-  const p = currentPrices();
+  const p = extractPrices();
   return p !== null && !isFree(p);
 }
 
@@ -753,7 +754,7 @@ const billedPrices = (): ExtractPrices | null => {
   return typeof b.extractPrices === "function" ? b.extractPrices() : { pageUsd: null, scannedPageUsd: null, mediaMinuteUsd: null };
 };
 let pricesFn: () => ExtractPrices | null = billedPrices;
-const currentPrices = () => pricesFn();
+export const extractPrices = () => pricesFn();
 /** Test seam: the prices extraction is charged at (null: an install without billing). */
 export function setExtractPricesForTests(fn: (() => ExtractPrices | null) | null): void {
   pricesFn = fn ?? billedPrices;

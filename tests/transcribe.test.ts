@@ -7,10 +7,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { text } from "node:stream/consumers";
 
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-transcribe-"));
 delete process.env.FOLDRUN_DATABASE_URL;
@@ -206,28 +209,49 @@ const row = (secret: string, over: Partial<ApiKeyRow> = {}): ApiKeyRow => ({
   ...over,
 });
 
-test("the door: a gateway key and a WAV in, the words out; anything else refused before Whisper is asked", async () => {
+test("the door meters both model-enabled API keys and older Claude Code keys at the extract audio price", async (test) => {
+  const { setExtractPricesForTests, setExtractHoldForTests } = await import("../src/extract.ts");
+  const { offeredProviders, setGatewayDepsForTests } = await import("../src/model-gateway.ts");
+  const { setSupplyLeversForTest } = await import("../src/settings.ts");
+  let priced = true;
+  setExtractPricesForTests(() => ({ pageUsd: null, scannedPageUsd: null, mediaMinuteUsd: priced ? 0.006 : null }));
+  const holds: { job: string; usd: number; charged?: number }[] = [];
+  let overBudget = false;
+  let duringHold: (() => Promise<void>) | undefined;
+  setExtractHoldForTests(async (who, provider, usd) => {
+    assert.equal(provider, null);
+    if (overBudget) return { ok: false, status: 429, message: "daily limit reached" };
+    const entry = { job: who.job, usd, charged: undefined as number | undefined };
+    holds.push(entry);
+    await duringHold?.();
+    return { ok: true, holdId: "held", touch: async () => {}, settle: async (charged) => { entry.charged = charged; } };
+  });
   const rows = [
     row("mda_good"),
     row("mda_account", { id: "k2", purpose: undefined, gateway: undefined }),
-    row("mda_unified", { id: "k3", purpose: undefined, gateway: { capUsd: null, dailyUsd: 5, credential: "account", walletUsd: 0, principal: "k3" } }),
+    row("mda_unified", { id: "k3", purpose: undefined, gateway: { capUsd: null, dailyUsd: 5, credential: "account", walletUsd: 5, principal: "k3" } }),
     row("mda_cust", { id: "k4", requireCustomer: true }),
+    row("mda_plan_only", { id: "k5", purpose: undefined, gateway: { capUsd: null, dailyUsd: null, credential: "account", walletUsd: 0 } }),
   ];
   door.setGatewayKeyLookupForTests(async (h) => rows.find((r) => r.hash === h) ?? null);
   door.setGatewayTouchForTests(async () => {});
-  const seen = fakeWhisper(() => ({ text: "سلام", language: "fa" }));
+  let failWhisper = false;
+  const seen = fakeWhisper(() => failWhisper ? { status: 500 } : { text: "سلام", language: "fa" });
   Object.assign(process.env, ENV);
-  const d = await door.startGatewayDoor(0);
-  const post = (q: string, headers: Record<string, string>, body: Buffer) =>
-    new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const r = http.request({ host: "127.0.0.1", port: d.port, path: `/v1/transcribe${q}`, method: "POST", headers: { "content-type": "audio/wav", ...headers } }, (res) => {
-        let b = "";
-        res.on("data", (c: Buffer) => (b += c.toString()));
-        res.on("end", () => resolve({ status: res.statusCode!, body: b }));
-      });
-      r.on("error", reject);
-      r.end(body);
+  const post = async (query: string, headers: Record<string, string>, body: Buffer, onHold?: boolean) => {
+    const req = Object.assign(Readable.from([body]), {
+      url: `/v1/transcribe${query}`, method: "POST", headers: { "content-type": "audio/wav", ...headers },
     });
+    const res = new door.GatewayResponseForTests();
+    duringHold = onHold ? async () => {
+      const closed = once(res, "close");
+      res.destroy();
+      await closed;
+    } : undefined;
+    const reply = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    return { status: res.statusCode, body: await reply };
+  };
   try {
     const ok = await post("?lang=fa", { authorization: "Bearer mda_good" }, wav(1.5));
     assert.equal(ok.status, 200, ok.body);
@@ -236,8 +260,19 @@ test("the door: a gateway key and a WAV in, the words out; anything else refused
     assert.equal((await post("?lang=fa", {}, wav(1))).status, 401, "no key");
     assert.equal((await post("?lang=fa", { "x-api-key": "mda_account" }, wav(1))).status, 403, "an account key is not a gateway key");
     const unified = await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1));
-    assert.equal(unified.status, 403, "an API key's model access is for the metered routes; transcription is not metered yet");
-    assert.match(JSON.parse(unified.body).error.message, /not metered yet/);
+    assert.equal(unified.status, 200, unified.body);
+    assert.deepEqual(holds, [
+      { job: "gateway:k1", usd: 0.00015, charged: 0.00015 },
+      { job: "gateway:k3", usd: 0.0001, charged: 0.0001 },
+    ]);
+    overBudget = true;
+    assert.equal((await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1))).status, 429);
+    overBudget = false;
+    priced = false;
+    const unpriced = await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1));
+    assert.equal(unpriced.status, 503);
+    assert.match(unpriced.body, /not_priced/);
+    priced = true;
     assert.equal((await post("?lang=fa", { "x-api-key": "mda_cust" }, wav(1))).status, 400, "a key that requires a customer refuses a recording that names none");
     assert.equal((await post("?lang=f%3Bx", { "x-api-key": "mda_good" }, wav(1))).status, 400, "a language that is not a code");
     const big = await post("?lang=fa", { "x-api-key": "mda_good" }, Buffer.alloc(t.MAX_BYTES + 10));
@@ -245,9 +280,41 @@ test("the door: a gateway key and a WAV in, the words out; anything else refused
     const notWav = await post("", { "x-api-key": "mda_good" }, Buffer.alloc(2000, 7));
     assert.equal(notWav.status, 400);
     assert.match(JSON.parse(notWav.body).error.message, /not a WAV/);
-    assert.equal(seen.length, 1, "only the good recording reached Whisper");
+    assert.equal(seen.length, 2, "only the admitted recordings reached Whisper");
+    failWhisper = true;
+    assert.ok((await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1))).status >= 400);
+    assert.deepEqual(holds.at(-1), { job: "gateway:k3", usd: 0.0001, charged: 0 });
+    failWhisper = false;
+    const callsBeforeDisconnect = seen.length;
+    const disconnected = await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1), true);
+    assert.equal(disconnected.body, "");
+    assert.equal(seen.length, callsBeforeDisconnect, "a disconnect during admission skips Whisper");
+    assert.deepEqual(holds.at(-1), { job: "gateway:k3", usd: 0.0001, charged: 0 });
+
+    const previousSupply = process.env.FOLDRUN_MODEL_SUPPLY;
+    const previousProviders = process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+    test.after(() => {
+      if (previousSupply === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY;
+      else process.env.FOLDRUN_MODEL_SUPPLY = previousSupply;
+      if (previousProviders === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+      else process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = previousProviders;
+    });
+    process.env.FOLDRUN_MODEL_SUPPLY = "1";
+    process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = "openai";
+    setSupplyLeversForTest([]);
+    assert.deepEqual(offeredProviders(), ["openai"]);
+    setGatewayDepsForTests({ balance: async () => 10 });
+    setExtractHoldForTests(null);
+    const funded = await post("?lang=fa", { "x-api-key": "mda_unified" }, wav(1));
+    assert.equal(funded.status, 200, funded.body);
+    const planOnly = await post("?lang=fa", { "x-api-key": "mda_plan_only" }, wav(1));
+    assert.equal(planOnly.status, 429, planOnly.body);
+    assert.match(planOnly.body, /paid by the plan only/);
+    assert.equal(seen.length, callsBeforeDisconnect + 1, "only the wallet-enabled key reaches Whisper");
   } finally {
-    await d.close();
+    setGatewayDepsForTests(null);
+    setExtractPricesForTests(null);
+    setExtractHoldForTests(null);
     t.setTranscribeFetchForTests(null);
     door.setGatewayKeyLookupForTests(null);
     door.setGatewayTouchForTests(null);
