@@ -34,6 +34,7 @@ export interface OAuthClientRecord {
   issuer?: string;
   /** How it authenticates at the token endpoint; absent is the form body. */
   token_auth?: TokenAuth;
+  token_format?: "json";
   /** From discovery (oauth-connect.ts OAuthProviderConfig). */
   iss_parameter?: boolean;
   revocation_url?: string;
@@ -66,7 +67,7 @@ export const oauthClientFile = (tenant: string) => path.join(accountDir(tenant),
 const store = keyedStore<OAuthClientRecord>(oauthClients, oauthClientFile);
 
 const TEXT_FIELDS = [
-  "authorize_url", "token_url", "client_id", "client_secret", "scopes", "issuer", "token_auth",
+  "authorize_url", "token_url", "client_id", "client_secret", "scopes", "issuer", "token_auth", "token_format",
   "revocation_url", "device_url", "par_url", "resource",
   "client_assertion_key", "client_assertion_kid", "client_assertion_alg", "client_assertion_cert",
 ] as const;
@@ -83,8 +84,9 @@ export async function saveOAuthClient(
     /** Only replace a saved app this one may stand in for: checked inside
      *  the write, against the stored record, so two connects racing for one
      *  name cannot both win (FOL-677). `resource`: the same resource;
-     *  `identity`: the same token URL, client id and resource. */
-    only?: "resource" | "identity";
+     *  `identity`: the same token URL, client id and resource;
+     *  `absent`: the name must be unused. */
+    only?: "resource" | "identity" | "absent";
   } = {},
 ): Promise<{ publicJwk?: Record<string, unknown> }> {
   if (typeof name !== "string" || !CLIENT_NAME.test(name)) throw new Error(`client name "${String(name)}" — kebab-case only`);
@@ -139,6 +141,7 @@ export async function saveOAuthClient(
     ...(config.pkce === false ? { pkce: false } : {}),
     ...(config.issuer ? { issuer: config.issuer } : {}),
     ...(config.token_auth ? { token_auth: config.token_auth } : {}),
+    ...(config.token_format ? { token_format: config.token_format } : {}),
     ...(typeof config.iss_parameter === "boolean" ? { iss_parameter: config.iss_parameter } : {}),
     ...(config.revocation_url ? { revocation_url: config.revocation_url } : {}),
     ...(config.device_url ? { device_url: config.device_url } : {}),
@@ -165,11 +168,15 @@ export async function saveOAuthClient(
   return publicJwk ? { publicJwk } : {};
 }
 
-async function writeClient(tenant: string, name: string, record: OAuthClientRecord, config: OAuthProviderConfig, opts: { only?: "resource" | "identity" }): Promise<void> {
-  if (opts.only) {
+async function writeClient(tenant: string, name: string, record: OAuthClientRecord, config: OAuthProviderConfig, opts: { only?: "resource" | "identity" | "absent" }): Promise<void> {
+  if (opts.only === "absent") {
+    if (!(await store.claim(tenant, name, record))) {
+      throw Object.assign(new Error(`a saved app named ${name} already exists — choose it or give this one another name`), { status: 409 });
+    }
+  } else if (opts.only) {
     const fits = (current: OAuthClientRecord) =>
       (current.resource ?? "") === (config.resource ?? "") &&
-      (opts.only === "resource" || (current.token_url === config.token_url && current.client_id === config.client_id));
+      (opts.only === "resource" || (current.token_url === config.token_url && current.client_id === config.client_id && current.token_format === config.token_format));
     // A name nobody holds: one insert-if-absent, which of two racing callers
     // exactly one wins (a row that is not there cannot be locked).
     // A name removed between a failed claim and the locked read is claimed
@@ -233,6 +240,7 @@ export async function getOAuthClient(tenant: string, name: string): Promise<OAut
     ...(rec.pkce === false ? { pkce: false } : {}),
     ...(rec.issuer ? { issuer: rec.issuer } : {}),
     ...(rec.token_auth ? { token_auth: rec.token_auth } : {}),
+    ...(rec.token_format ? { token_format: rec.token_format } : {}),
     ...(typeof rec.iss_parameter === "boolean" ? { iss_parameter: rec.iss_parameter } : {}),
     ...(rec.revocation_url ? { revocation_url: rec.revocation_url } : {}),
     ...(rec.device_url ? { device_url: rec.device_url } : {}),

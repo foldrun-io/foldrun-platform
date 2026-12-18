@@ -75,7 +75,7 @@ function fileStore<R>(fileOf: (tenant: string) => string): KeyedStore<R> {
     claim(tenant, key, record) {
       return locked(tenant, () => {
         const all = read(tenant);
-        if (key in all) return false;
+        if (Object.hasOwn(all, key)) return false;
         all[key] = record;
         write(tenant, all);
         return true;

@@ -778,3 +778,34 @@ test("a device poll's lease left by a dead process is taken over after 30 second
       server.close();
     }
   }));
+
+test("create-only saved apps can claim constructor once on the file store", () =>
+  withVault(async () => {
+    const config = CONFIG("https://provider.test/token");
+    await saveOAuthClient("acme", "constructor", config, { only: "absent" });
+    await assert.rejects(saveOAuthClient("acme", "constructor", { ...config, client_id: "replacement" }, { only: "absent" }), { status: 409 });
+    assert.equal((await getOAuthClient("acme", "constructor"))?.client_id, config.client_id);
+  }));
+
+test("a successful form consent keeps its encoding when a JSON app has the same endpoints and client ID", (t) =>
+  withVault(async () => {
+    const config = CONFIG("https://provider.test/token");
+    const { hop_ } = await import("../src/ssrf.ts");
+    const { clientForSecret } = await import("../src/oauth-connections.ts");
+    t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, config.token_url);
+      assert.match(new Headers(init.headers).get("content-type") ?? "", /^application\/x-www-form-urlencoded/);
+      assert.equal(new URLSearchParams(String(init.body)).get("code"), "good-code");
+      return Response.json({ access_token: "at-1", refresh_token: "rt-1", expires_in: 3600 });
+    });
+    await saveOAuthClient("acme", "json-app", { ...config, token_format: "json" });
+    const { nonce } = await startOAuthConnect("acme", "FORM_TOKEN", config, REDIRECT, "desk");
+    await completeOAuthConnect(nonce, "good-code", REDIRECT);
+    const client = await clientForSecret("acme", "FORM_TOKEN", "desk");
+    assert.ok(client);
+    assert.notEqual(client, "json-app");
+    const form = await getOAuthClient("acme", client);
+    assert.ok(form);
+    assert.equal(form.token_format, undefined);
+    assert.equal((await getOAuthClient("acme", "json-app"))?.token_format, "json");
+  }));

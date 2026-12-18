@@ -43,7 +43,7 @@ test("starting from a gallery tool seeds a renamed folder", () => {
   const seed = galleryTemplate("tools", "web", "my-browser")!;
   assert.deepEqual(seed.slice(0, 2).map((f) => f.file), ["my-browser/tool.md", "my-browser/run.mjs"]);
   assert.equal(matter(seed[0].content).data.run, "run.mjs");
-  assert.match(seed[0].content, /tools: \[my-browser\]/);
+  assert.match(seed[0].content, /tools: \["my-browser"\]/);
 });
 
 function withData(body: () => void) {
