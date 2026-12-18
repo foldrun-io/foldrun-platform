@@ -29,7 +29,6 @@ import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
-import { operatorSupplyReady } from "./gateway-door.ts";
 
 export type ModelSource = "own" | "foldrun";
 
@@ -782,6 +781,8 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   if (cloudRule && providerUnavailable("anthropic", "run") === null) ready.add("anthropic");
   // With the model door, Claude on this route uses the operator's supply.
   if (platformCatalogue) {
+    // The gateway imports model choice for request routing.
+    const { operatorSupplyReady } = await import("./gateway-door.ts");
     if (offeredProviders().includes("anthropic") && operatorSupplyReady()) ready.add("anthropic");
     else ready.delete("anthropic");
   }
