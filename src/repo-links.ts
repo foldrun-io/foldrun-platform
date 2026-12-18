@@ -43,7 +43,7 @@ export function branchProblem(b: string): string | null {
 
 const file = (tenant: string, workspace: string) => path.join(workspaceDir(tenant, workspace), REPO_LINK_FILE);
 
-function valid(v: unknown): v is RepoLink {
+export function isRepoLink(v: unknown): v is RepoLink {
   const r = v as RepoLink;
   return !!r && typeof r === "object" && typeof r.connectionId === "string" && (r.provider === "github" || r.provider === "gitlab") && typeof r.repo === "string" && REPO_NAME.test(r.repo) && typeof r.repoId === "string" && typeof r.branch === "string" && branchProblem(r.branch) === null && typeof r.linkedBy === "string" && typeof r.linkedAt === "string";
 }
@@ -52,7 +52,7 @@ function valid(v: unknown): v is RepoLink {
 export function readRepoLink(tenant: string, workspace: string): RepoLink | null {
   try {
     const v = JSON.parse(fs.readFileSync(file(tenant, workspace), "utf8")) as unknown;
-    return valid(v) ? v : null;
+    return isRepoLink(v) ? v : null;
   } catch {
     return null;
   }
@@ -60,7 +60,7 @@ export function readRepoLink(tenant: string, workspace: string): RepoLink | null
 
 /** Link the project (replacing any link it had). Into a project that exists, never making one. */
 export function writeRepoLink(tenant: string, workspace: string, link: RepoLink): void {
-  if (!valid(link)) throw Object.assign(new Error("not a repository link"), { status: 400 });
+  if (!isRepoLink(link)) throw Object.assign(new Error("not a repository link"), { status: 400 });
   const dir = workspaceDir(tenant, workspace);
   if (!fs.existsSync(dir)) throw Object.assign(new Error(`project ${workspace} not found`), { status: 404 });
   writeFileWhole(file(tenant, workspace), JSON.stringify(link, null, 2));
