@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { accountCompute, computeInUse, computeHeld, workspaceCompute, roomWaiting } from "../src/limits.ts";
+import { accountCompute, computeInUse, computeHeld, workspaceCompute, sandboxComputeCaps, roomWaiting } from "../src/limits.ts";
 import { accountDir, writeRun, type RunRecord } from "../../foldrun-core/src/store.ts";
 
 async function withAccount(agentsMd: string | null, body: () => Promise<void>) {
@@ -129,4 +129,10 @@ test("a caller scoped to some workspaces sees only theirs: holdings, runs and wa
     const waiting = roomWaiting("acme", ["mine"]);
     assert.deepEqual(waiting.map((w) => w.workspace), ["mine"]);
     assert.ok(!JSON.stringify({ held, waiting }).includes("theirs"), "nothing of the other workspace, not even its name");
+  }));
+
+test("a sandbox is capped by both the account pool and the plan’s per-agent maximum", () =>
+  withAccount("---\ncompute: {vcpu: 2, disk: 6Gi}\n---\n", async () => {
+    const env = { ...INSTALL, FOLDRUN_ACCOUNT_DISK_GIB: "80", FOLDRUN_STEP_MAX_DISK_GIB: "20" };
+    assert.deepEqual(await sandboxComputeCaps("acme", env), { vcpu: 2, memGiB: 8, diskGiB: 6 });
   }));

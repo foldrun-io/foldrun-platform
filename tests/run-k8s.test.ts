@@ -134,7 +134,7 @@ test("a CPU request is never above its limit, however an install tunes them", ()
   }
 });
 
-test("an agent's resources: reach the pod: its cores, its memory, its disk", () => {
+test("an agent's compute: reaches the pod: its cores, its memory, its disk", () => {
   type Res = { requests: { cpu: string; "ephemeral-storage": string }; limits: { cpu: string; memory: string; "ephemeral-storage": string } };
   const res = (m: unknown) => (m as { spec: { containers: { resources: Res }[] } }).spec.containers[0].resources;
   const pod = runPodManifest("p", "img", "run-x", "large", undefined, undefined, false, false, { cpus: "1", memory: "3072Mi", disk: "12Gi" });
@@ -147,6 +147,10 @@ test("an agent's resources: reach the pod: its cores, its memory, its disk", () 
   assert.equal(res(half).limits.cpu, "0.5");
   assert.equal(res(half).requests.cpu, "500m");
   assert.equal(res(half).limits["ephemeral-storage"], "20Gi", "no disk override: the class's");
+  const tight = runPodManifest("p", "img", "run-x", "heavy", undefined, undefined, false, false, { cpus: "0.25", memory: "256Mi", disk: "512Mi" });
+  assert.equal(res(tight).requests.cpu, "0.25");
+  assert.equal(res(tight).requests["ephemeral-storage"], "512Mi");
+  assert.equal(res(tight).limits["ephemeral-storage"], "512Mi");
 });
 
 // ---------- the dependency cache ----------
@@ -764,7 +768,7 @@ esac
 // /opt/runner/job/done.json as well; the host reads it when the line is cut.
 // FOL-717: `follow` is what the live stream prints before it goes quiet; `reads` are what each re-read of the log
 // returns in turn (the last one repeats) — a log the cluster rotated between them. `command` makes it a run: step.
-async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean; follow?: string; reads?: string[]; command?: boolean; cursor?: "line" | "seq" }) {
+async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean; follow?: string; reads?: string[]; command?: boolean; cursor?: "line" | "seq"; disk?: { pod?: string; recordedGiB?: number } }) {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-donefile-"));
   fs.writeFileSync(path.join(dir, "log"), opts.log);
@@ -773,13 +777,19 @@ async function exitWatchRun(opts: { log: string; doneFile: string | null; readFa
   if (opts.follow !== undefined) fs.writeFileSync(path.join(dir, "follow"), opts.follow);
   (opts.reads ?? []).forEach((r, i) => fs.writeFileSync(path.join(dir, `read-${i}`), r));
   fs.writeFileSync(path.join(dir, "count"), "0");
+  if (opts.disk) {
+    fs.mkdirSync(path.join(dir, "pod/state"), { recursive: true });
+    const output = path.join(dir, "pod/state/collected.bin");
+    fs.writeFileSync(output, "");
+    fs.truncateSync(output, 66 * 1024 ** 2);
+  }
   const fake = path.join(dir, "kubectl");
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
-  get) case "$*" in *jsonpath*) printf ${opts.ended ? "Succeeded" : "Running"} ;; *) echo '{"status":{"phase":"${opts.ended ? "Succeeded" : "Running"}"}}' ;; esac ;;
-  exec) ${opts.ended ? 'echo "error: container not found" >&2; exit 1;' : ""} case "$*" in
+  get) case "$*" in *ephemeral-storage*) printf '%s' '${opts.disk?.pod ?? ""}' ;; *jsonpath*) printf ${opts.ended ? "Succeeded" : "Running"} ;; *) echo '{"status":{"phase":"${opts.ended ? "Succeeded" : "Running"}"}}' ;; esac ;;
+  exec) ${opts.ended && !opts.disk ? 'echo "error: container not found" >&2; exit 1;' : ""} case "$*" in
     *"cat /opt/runner/job/exit"*) echo 0 ;;
-    *"tar -cf -"*) echo "error: unable to upgrade connection" >&2; exit 1 ;;
+    *"tar -cf -"*) ${opts.disk ? `exec tar -cf - -C "${dir}/pod" .` : 'echo "error: unable to upgrade connection" >&2; exit 1'} ;;
     *"runuser -u agent -- node -e"*"/opt/runner/job/done.json"*)
       f=$(cat "${dir}/fails"); if [ "$f" -gt 0 ]; then echo $((f-1)) > "${dir}/fails"; echo "error: unable to upgrade connection" >&2; exit 1; fi
       ${opts.notRegular ? "exit 4" : `[ -f "${dir}/done.json" ] || exit 3; cat "${dir}/done.json"`} ;;
@@ -808,9 +818,10 @@ esac
         void (type === "error" ? errors.push(text) : type === "info" && infos.push(text));
       },
       checkpoint: (_ref, consumed, cursor) => void checkpoints.push({ consumed, ...(cursor ? { cursor } : {}) }),
-      resume: { ref: "foldrun-run-held", consumed: opts.consumed ?? 0, ...(opts.cursor ? { cursor: opts.cursor } : {}) },
+      ...(opts.disk ? { limits: { cpus: "1", memory: "1Gi", disk: "1Mi" } } : {}),
+      resume: { ref: "foldrun-run-held", consumed: opts.consumed ?? 0, ...(opts.cursor ? { cursor: opts.cursor } : {}), diskGiB: opts.disk?.recordedGiB },
     });
-    return { out, errors, infos, events, checkpoints };
+    return { out, errors, infos, events, checkpoints, copiedBytes: fs.statSync(path.join(dir, "state/collected.bin"), { throwIfNoEntry: false })?.size };
   } finally {
     keys.forEach((k, i) => (prev[i] === undefined ? delete process.env[k] : (process.env[k] = prev[i]!)));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -820,6 +831,17 @@ esac
 const LONG_RESULT = "I've built FOL-356. ".repeat(20000);
 const FULL_DONE = JSON.stringify({ e: "done", status: "completed", result: LONG_RESULT, costUsd: 7.15 });
 const CUT_LOG = ['{"e":"mark","name":"model","at":1795667729275}', FULL_DONE.slice(0, 300), ""].join("\n");
+
+test("resume copies outputs using the pod's original disk allowance", async () => {
+  for (const disk of [{ pod: "80Mi", recordedGiB: 1 / 1024 }, { recordedGiB: 80 / 1024 }]) {
+    const { out, errors, copiedBytes } = await exitWatchRun({
+      log: '{"e":"done","status":"completed","result":"done","costUsd":0}\n',
+      doneFile: null, consumed: 1, ended: true, disk,
+    });
+    assert.equal(out.status, "completed");
+    assert.equal(copiedBytes, 66 * 1024 ** 2, errors.join(" | "));
+  }
+});
 
 test("FOL-374: a done line cut in the log is read from the sandbox's done.json, and the finished job completes", async () => {
   const { out, errors, infos } = await exitWatchRun({ log: CUT_LOG, doneFile: FULL_DONE });
@@ -2264,6 +2286,24 @@ for (const [phase, why] of [["Running", "its pod is up but was never handed go"]
     }
   });
 }
+
+test("a pending legacy sandbox can be cleaned up without starting a replacement", async () => {
+  const stub = resumeStub("Pending", "absent");
+  try {
+    const problem = "config/removed-field: replace size: with compute:";
+    const outcome = await runStepInK8s({
+      ...webStep(stub.ws, stub.tmp),
+      resume: { ref: "foldrun-run-held", consumed: 0 },
+      startProblem: problem,
+      emit: () => {},
+    });
+    assert.equal(outcome.reason, problem);
+    assert.match(stub.calls(), /delete pod\/foldrun-run-held/);
+    assert.equal(stub.applied().length, 0);
+  } finally {
+    stub.done();
+  }
+});
 
 test("FOL-743: a resume whose pod did get go, or that already consumed output, is re-attached to as before", async () => {
   for (const { go, consumed } of [{ go: "present", consumed: 0 }, { go: "absent", consumed: 3 }] as const) {

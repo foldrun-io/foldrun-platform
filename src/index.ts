@@ -41,6 +41,7 @@ import { setRunOutputsBackend } from "../../foldrun-core/src/run-outputs.ts";
 import { pgRunOutputStore } from "./run-outputs-pg.ts";
 import { secretHealthDbStore } from "./secret-health-db.ts";
 import { enqueueFlowRun, enqueueResume } from "./queue.ts";
+import { sandboxComputeCaps } from "./limits.ts";
 import { runStepInK8s, killRunPods, killRunPodsAsync, killRunPod, killOrphanPods, roomCheckK8s } from "./run-k8s.ts";
 import { syncPublicShares } from "./shares.ts";
 import { tenantKey } from "./tenant-keys.ts";
@@ -157,6 +158,7 @@ export function installPlatform(): void {
     process.once("beforeExit", () => void flushRevisions());
   }
   registerPlatform({
+    sandboxComputeCaps,
     // Runs, the run index, the trigger log and the storage file index are
     // rows where there is a database (FOL-126 phase 2) — per workspace, as
     // the routing every process shares says (records-routing.ts, FOL-152).

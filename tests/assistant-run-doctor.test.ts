@@ -132,7 +132,7 @@ test("a step's detail says what its sandbox really held, never a default from th
   assert.match(d, /sandbox: large class — held 3 CPU · 6 GiB memory · 8 GiB disk/);
   assert.doesNotMatch(d, /2 ?GiB|2Gi/);
   const asked = stepDetail({ ...failed, steps: [failed.steps[0]!, { ...step, resources: { memory: "12Gi" } }] } as never, 1)!;
-  assert.match(asked, /the agent's resources: memory 12Gi/);
+  assert.match(asked, /the agent's compute: memory 12Gi/);
 });
 
 test("a step with no record of its sandbox shows this install's own class figures, read from its config (FOL-111)", () => {

@@ -46,7 +46,7 @@ const cwd = process.cwd();
 // The workspace root: the agent runs in agents/<name>/, two levels down.
 const workspaceRoot = resolve(cwd, "..", "..");
 
-/** A path the agent wrote — `workspace/storage/…` or relative to its own
+/** A path the agent wrote — `project/storage/…` or relative to its own
  *  folder — inside the workspace, or refused. */
 function inside(rel, what) {
   const spelled = rel.replace(/^\.\//, "");
@@ -81,14 +81,14 @@ function confined(abs, root, what) {
 }
 
 
-/** How a path reads back to the agent: `workspace/…` when it is under the
+/** How a path reads back to the agent: `project/…` when it is under the
  *  workspace, the way it is written everywhere else. */
 const shown = (abs) => {
   const back = relative(realpathSync(workspaceRoot), abs).split(sep).join("/");
-  return back.startsWith("..") ? abs : `workspace/${back}`;
+  return back.startsWith("..") ? abs : `project/${back}`;
 };
 
-const project = inside(values.project?.trim() || "workspace/storage/video", "project=");
+const project = inside(values.project?.trim() || "project/storage/video", "project=");
 
 function props() {
   if (!values.props) return {};

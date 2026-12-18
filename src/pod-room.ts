@@ -315,7 +315,7 @@ export function stopWaitingFor(runId: string): void {
  *  whole pool, or than the node's disk budget. Said at once rather than
  *  waited on — no running step finishing makes room. */
 export function tooBig(needGiB: number, needCpu: number, limits: RoomLimits, needDisk = 0): string | null {
-  const fix = "— ask for less with size: or resources:, or allow more";
+  const fix = "— ask for less with compute:, or allow more";
   // An unset cap (0) is null, never 0: `??` would stop at a 0 and skip
   // every check after it (Codex review).
   const one = (cap: number | undefined, need: number, unit: string) =>
