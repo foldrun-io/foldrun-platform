@@ -1206,12 +1206,12 @@ async function subscriptionRefusal(tenant: string, inRun: string | null, ent: En
 
 /** Whether the account may use the platform's keys at all, and whether it
  *  has bought credit behind the call. `deps.balance` is the bought pot. */
-async function standingOf(tenant: string, provider: SupplyProviderName): Promise<{ refuse: Refusal } | { funded: boolean }> {
+async function standingOf(tenant: string, provider: SupplyProviderName | null): Promise<{ refuse: Refusal } | { funded: boolean }> {
   const standing = supplyStanding(tenant);
   if (!standing.ok) return { refuse: { status: 403, message: `foldrun's models: ${standing.reason}` } };
   // Asked per call, so taking a provider off the list stops leases already
   // handed out, not only new steps (Codex review).
-  if (!offeredProviders().includes(provider)) return { refuse: { status: 403, message: `foldrun's models: ${provider} is no longer offered on this platform` } };
+  if (provider !== null && !offeredProviders().includes(provider)) return { refuse: { status: 403, message: `foldrun's models: ${provider} is no longer offered on this platform` } };
   const balance = await deps.balance(tenant);
   if (balance === null) return { refuse: { status: 403, message: "foldrun's models: not offered on this install" } };
   return { funded: balance > 0 };
@@ -1375,7 +1375,7 @@ export type ExtractHold =
  * audio), so the meter's sweep never charges the open row whole. No price
  * or no billing: nothing held.
  */
-export async function holdExtractCall(who: CallWho, provider: SupplyProviderName, usd: number): Promise<ExtractHold> {
+export async function holdExtractCall(who: CallWho, provider: SupplyProviderName | null, usd: number): Promise<ExtractHold> {
   const none: ExtractHold = { ok: true, holdId: null, touch: async () => {}, settle: async () => {} };
   if (!(usd > 0) || !Number.isFinite(usd)) return none;
   const held = await holdCodeCall(who, provider, usd, 0, "tool:extract");
@@ -1410,9 +1410,9 @@ export type CodeHold =
   | { ok: false; creditError?: CreditError; message: string; status?: number; /** The meter's refusal code (wallet_only_unfunded, allowance_used…), kept for the door's answer (FOL-784). */ code?: string };
 
 /** Hold the entire tool charge against spendable credits. */
-export async function holdCodeCall(who: CallWho, provider: SupplyProviderName, usd: number, priceVersion = 0, model = "tool:code_run"): Promise<CodeHold> {
+export async function holdCodeCall(who: CallWho, provider: SupplyProviderName | null, usd: number, priceVersion = 0, model = "tool:code_run"): Promise<CodeHold> {
   if (!(usd > 0) || !Number.isFinite(usd)) return { ok: true, holdId: null, release: async () => {} };
-  const admitted = await admitCall(who, provider, "POST", "/v1/messages", null, { model, usd, priceVersion });
+  const admitted = await admitCall(who, provider ?? "anthropic", "POST", "/v1/messages", null, { model, usd, priceVersion, standalone: provider === null });
   if ("refuse" in admitted) return { ok: false, ...admitted.refuse };
   if (!("metered" in admitted)) return { ok: true, holdId: null, release: async () => {} };
   const call = admitted.call;
@@ -1444,6 +1444,8 @@ type FixedCall = {
   usd: number;
   /** The price snapshot the usd came from (code_run's compute prices); 0 otherwise. */
   priceVersion?: number;
+  /** A standalone tool does not require a model provider to be offered. */
+  standalone?: boolean;
 };
 
 function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: FastPrice, fixed?: FixedCall) {
@@ -1517,7 +1519,7 @@ async function admit(
   /** A server tool's call at a fixed price (FOL-313, holdToolCall): the
    *  same account, key and customer limits as a model call, but its row
    *  is provider "foldrun", model "tool:<name>", at this price, margin 1;
-   *  `provider` is the round's, for the account's standing on it. */
+   *  `provider` is the round's when the call comes from a model. */
   fixed?: FixedCall,
 ): Promise<Admission & { directClaude?: boolean }> {
   const p = SUPPLY_PROVIDERS[provider];
@@ -1533,7 +1535,7 @@ async function admit(
   // Price the fast hold synchronously with messageSpeed's margin check, before
   // an account read or the wallet lock can span a pricing change.
   const fastQuote = fast ? quoteCall(provider, body, fast) : null;
-  const stands = await standingOf(who.tenant, provider);
+  const stands = await standingOf(who.tenant, fixed?.standalone ? null : provider);
   if ("refuse" in stands) return { refuse: stands.refuse };
   // A call that belongs to a run in flight (a step's own calls carry its run).
   const inRun = payerRunId(who);

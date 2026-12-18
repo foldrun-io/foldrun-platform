@@ -247,12 +247,18 @@ export async function transcribeWav(wav: Buffer, opts: TranscribeWavOptions): Pr
   });
 }
 
-async function transcribeWith(wav: Buffer, lang: string, env: NodeJS.ProcessEnv, o: { maxSeconds: number; timeoutMs: number; cancel?: AbortSignal; tenant?: string }): Promise<Transcript> {
+/** The validated WAV duration can be priced before starting inference. */
+export function validateRecording(wav: Buffer, maxSeconds = MAX_SECONDS): Wav {
   const head = readWav(wav);
   if ("error" in head) throw new TranscribeError(400, head.error);
-  if (head.seconds > o.maxSeconds) throw new TranscribeError(413, `the recording is ${Math.round(head.seconds)} s — at most ${o.maxSeconds} s`);
+  if (head.seconds > maxSeconds) throw new TranscribeError(413, `the recording is ${Math.round(head.seconds)} s — at most ${maxSeconds} s`);
   if (head.seconds < 0.3) throw new TranscribeError(400, "the recording is empty");
   if (head.peak < SILENCE_PEAK) throw new TranscribeError(422, "the recording level is too low — it is all but silent; check that the microphone is on and not muted");
+  return head;
+}
+
+async function transcribeWith(wav: Buffer, lang: string, env: NodeJS.ProcessEnv, o: { maxSeconds: number; timeoutMs: number; cancel?: AbortSignal; tenant?: string }): Promise<Transcript> {
+  const head = validateRecording(wav, o.maxSeconds);
   const s = servers(env);
   // Fixed Whisper servers win; else the account's own pods, made on demand
   // (tool-pod.ts) — both models, from one image.
