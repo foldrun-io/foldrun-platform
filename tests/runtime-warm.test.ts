@@ -300,11 +300,11 @@ test("a warm pod gets the disk of the biggest agent sharing the runtime, and is 
   const { parseRuntime } = await import("../../foldrun-core/src/runtime.ts");
   type Ctr = { resources: { limits: Record<string, string>; requests: Record<string, string> } };
   const spec = parseRuntime({ packages: ["manim"] })!;
-  const heavy = (warmPodManifest("foldrun-warm-h", "img", "acme", spec, "20Gi") as { spec: { containers: Ctr[] } }).spec.containers[0];
-  assert.equal(heavy.resources.limits["ephemeral-storage"], "20Gi");
-  assert.equal(heavy.resources.limits.memory, (warmPodManifest("foldrun-warm-s", "img", "acme", spec) as { spec: { containers: Ctr[] } }).spec.containers[0].resources.limits.memory);
-  assert.equal(warmPodSize("20Gi").diskGiB, 20);
-  assert.equal(warmPodSize("20Gi").vcpu, 1);
+  const larger = (warmPodManifest("foldrun-warm-h", "img", "acme", spec, "30Gi") as { spec: { containers: Ctr[] } }).spec.containers[0];
+  assert.equal(larger.resources.limits["ephemeral-storage"], "30Gi");
+  assert.equal(larger.resources.limits.memory, (warmPodManifest("foldrun-warm-s", "img", "acme", spec) as { spec: { containers: Ctr[] } }).spec.containers[0].resources.limits.memory);
+  assert.equal(warmPodSize("30Gi").diskGiB, 30);
+  assert.equal(warmPodSize("30Gi").vcpu, 1);
   // Never below the small class.
   const tiny = (warmPodManifest("foldrun-warm-t", "img", "acme", spec, "1Gi") as { spec: { containers: Ctr[] } }).spec.containers[0];
   assert.equal(tiny.resources.limits["ephemeral-storage"], "2Gi");
@@ -329,7 +329,7 @@ test("a failed warm is tried again only with more disk than the pod that failed 
   assert.equal(nextDisk("1536Mi", "1Gi"), null);
 });
 
-test("a heavy agent's runtime is warmed at its disk; a pod never placed is a failed build", async () => {
+test("warming respects the sandbox disk ceiling; a pod never placed is a failed build", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-warm-disk-"));
   const applied = path.join(root, "applied.json");
   const fake = path.join(root, "kubectl");
@@ -343,15 +343,17 @@ exit 0
 `, { mode: 0o755 });
   const agentDir = path.join(root, "acme/workspaces/desk/agents/animator");
   fs.mkdirSync(agentDir, { recursive: true });
-  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\nsize: heavy\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
-  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS"];
+  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\ncompute: {disk: 30Gi}\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
+  const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS", "FOLDRUN_STEP_MAX_DISK_GIB"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500" });
+  Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500", FOLDRUN_STEP_MAX_DISK_GIB: "10" });
   try {
     warmWorkspace("acme", "desk");
     await behindWarms("wait", async () => {});
     const pod = JSON.parse(fs.readFileSync(applied, "utf8")) as { spec: { containers: { resources: { limits: Record<string, string> } }[] } };
-    assert.equal(pod.spec.containers[0]!.resources.limits["ephemeral-storage"], "20Gi");
+    assert.equal(pod.spec.containers[0]!.resources.limits["ephemeral-storage"], "10Gi");
+    assert.equal(warmPodSize("30Gi", 10).diskGiB, 10);
+    assert.equal(nextDisk("40Gi", "30Gi", 10), null);
     const status = Object.values(readWarmStatus("acme"));
     assert.equal(status.length, 1);
     assert.equal(status[0]!.state, "failed");
@@ -379,7 +381,7 @@ exit 0
 `, { mode: 0o755 });
   const agentDir = path.join(root, "acme/workspaces/desk/agents/animator");
   fs.mkdirSync(agentDir, { recursive: true });
-  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\nsize: heavy\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
+  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\ncompute: {disk: 30Gi}\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500" });
@@ -389,7 +391,7 @@ exit 0
     const status = Object.values(readWarmStatus("acme"));
     assert.equal(status[0]!.state, "failed");
     assert.match(status[0]!.error ?? "", /did not finish/);
-    assert.match(status[0]!.error ?? "", /asks for 20Gi of disk and was not placed: 0\/3 nodes are available: 3 Insufficient ephemeral-storage/);
+    assert.match(status[0]!.error ?? "", /asks for 30Gi of disk and was not placed: 0\/3 nodes are available: 3 Insufficient ephemeral-storage/);
   } finally {
     for (const k of keys) {
       if (prev[k] === undefined) delete process.env[k];
@@ -399,7 +401,7 @@ exit 0
   }
 });
 
-/** One warm of a heavy agent against a fake kubectl: `phase` is what the pod
+/** One warm of a disk-intensive agent against a fake kubectl: `phase` is what the pod
  *  reports, `placement` the pod JSON (or "fail" for a lookup that errors). */
 async function warmOnce(phase: string, placement: string): Promise<{ root: string; done: () => void }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-warm-bill-"));
@@ -414,7 +416,7 @@ exit 0
 `, { mode: 0o755 });
   const agentDir = path.join(root, "acme/workspaces/desk/agents/animator");
   fs.mkdirSync(agentDir, { recursive: true });
-  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\nsize: heavy\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
+  fs.writeFileSync(path.join(agentDir, "agent.md"), "---\nname: animator\ncompute: {disk: 30Gi}\nruntime:\n  packages: [manim]\n---\nAnimate.\n");
   const keys = ["FOLDRUN_KUBECTL", "FOLDRUN_RUN_ISOLATION", "FOLDRUN_DATA", "FOLDRUN_RUNNER_IMAGE", "FOLDRUN_RUNTIME_WARM_MS", "FOLDRUN_BILLING", "FOLDRUN_COMPUTE_USD_PER_SEC", "FOLDRUN_COMPUTE_USD_PER_CORE_SEC", "FOLDRUN_COMPUTE_USD_PER_GIB_SEC", "FOLDRUN_REDIS_URL"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { FOLDRUN_KUBECTL: fake, FOLDRUN_RUN_ISOLATION: "k8s", FOLDRUN_DATA: root, FOLDRUN_RUNNER_IMAGE: "reg/runner:1", FOLDRUN_RUNTIME_WARM_MS: "2500", FOLDRUN_BILLING: "1", FOLDRUN_COMPUTE_USD_PER_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_CORE_SEC: "0.001", FOLDRUN_COMPUTE_USD_PER_GIB_SEC: "0.001" });
@@ -434,14 +436,14 @@ exit 0
   };
 }
 
-test("a warm pod is billed from when it was placed, at its disk; one never placed is not billed", { skip: needsBilling }, async () => {
+test("a warm pod is billed from when it was placed, at its capped disk; one never placed is not billed", { skip: needsBilling }, async () => {
   const at = new Date(Date.now() - 1000).toISOString();
   const ran = await warmOnce("Succeeded", `{"status":{"conditions":[{"type":"PodScheduled","status":"True","lastTransitionTime":"${at}"}]}}`);
   try {
     const lines = (await readLedger("acme")).filter(e => e.kind !== "topup");
     assert.equal(lines.length, 1);
     assert.equal(lines[0]!.bucket, "bought");
-    assert.match(JSON.stringify(lines[0]), /"diskGiB":20/);
+    assert.equal(lines[0]!.meter?.podHold?.diskGiB, 10);
   } finally {
     ran.done();
   }

@@ -14,7 +14,7 @@ scenes; the `video` tool installs, bundles and renders them.
 
 ## The loop
 
-1. `video action=new project=workspace/storage/video/<name>` — a working
+1. `video action=new project=project/storage/video/<name>` — a working
    project with one composition (`intro`, 1920x1080, 30 fps, 5 s).
 2. Plan the video before code: its length, the scenes and how long each
    holds (in frames: seconds × fps), the type, the palette, the motion

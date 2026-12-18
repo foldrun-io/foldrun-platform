@@ -252,6 +252,15 @@ export async function accountCompute(tenant: string, env = settingsEnv()): Promi
   };
 }
 
+/** A single sandbox must fit both the account pool and the per-agent maximum. */
+export async function sandboxComputeCaps(tenant: string, env = settingsEnv()) {
+  const a = await accountCompute(tenant, env);
+  return resolveCaps([
+    { source: "account", values: { vcpu: a.vcpu, memGiB: a.memGiB, diskGiB: a.diskGiB } },
+    { source: "plan", values: { vcpu: a.stepVcpu, memGiB: a.stepMemGiB, diskGiB: a.stepDiskGiB } },
+  ]).values;
+}
+
 /** A pool's three figures; null is no cap of its own. */
 export interface ComputePool {
   vcpu: number | null;

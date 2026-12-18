@@ -33,6 +33,7 @@ import { kc, namespace, netOf, podNetIO, fundOneOffPod, releaseOneOffPod } from 
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { entitlementOf } from "./entitlement.ts";
+import { sandboxComputeCaps } from "./limits.ts";
 import type { PodSize } from "./pod-sizes.ts";
 import { runPodManifest, runnerImageFor, scheduledAt, sharedLayerEnabled, SHARED_SUBPATH, unschedulable } from "./run-k8s.ts";
 import { expireRuntimeArchives, runtimeStoreOn, saveRuntime, SHARED_SCOPE, variantOf } from "./runtime-archives.ts";
@@ -165,13 +166,13 @@ type PodShape = {
  * ever runs what it built — and that account asked for the same code. Off,
  * it builds into the account's own cache, as a step would.
  */
-export function warmPodManifest(name: string, image: string, tenant: string, spec: RuntimeSpec, disk?: string): object {
+export function warmPodManifest(name: string, image: string, tenant: string, spec: RuntimeSpec, disk?: string, diskCap?: number): object {
   // Small-class cores and memory, but the disk of the biggest agent that
   // shares the runtime (the plan's `disk`): the build lands on the pod's own
   // disk when the cache is in the object store, and a heavy agent's
   // environment (manim, ffmpeg, whisper) did not fit the small class's 2Gi —
   // the pod was evicted while the result was packed, every time (22 Nov 2026).
-  const pod = runPodManifest(name, image, undefined, "small", Math.ceil(warmMs() / 1000) + 60, tenant, undefined, undefined, warmLimits(disk)) as PodShape;
+  const pod = runPodManifest(name, image, undefined, "small", Math.ceil(warmMs() / 1000) + 60, tenant, undefined, undefined, warmLimits(disk, diskCap)) as PodShape;
   pod.metadata.labels["foldrun.io/purpose"] = "runtime-warm";
   const c = pod.spec.containers[0];
   // With the cache in the object store there is no volume: the entry is
@@ -402,20 +403,22 @@ export function parseWarmOutput(out: string): { log: string[]; error: string | n
  * "warm builds" line, so nothing is hidden. The shared-layer janitor has no
  * account and stays the platform's overhead.
  */
-export function warmPodSize(disk?: string): PodSize {
-  const lim = warmLimits(disk);
+export function warmPodSize(disk?: string, diskCap?: number): PodSize {
+  const lim = warmLimits(disk, diskCap);
   return { vcpu: heldCores(lim.cpus, process.env.FOLDRUN_RUN_ISOLATION), memGiB: memoryGiB(lim.memory), diskGiB: memoryGiB(lim.disk ?? classDisk("small")) };
 }
 
-/** The small class's figures, with `disk` over its disk when that is more —
- *  never less, so a warm pod always has at least what a small step has. */
-export function warmLimits(disk?: string) {
+/** The small class's figures, with extra disk for larger builds within the sandbox ceiling. */
+export function warmLimits(disk?: string, diskCap?: number) {
   const lim = resolveResources("small");
   const small = anyMemoryMi(classDisk("small"));
+  if (diskCap !== undefined && Math.max(small, disk ? anyMemoryMi(disk) : 0) > diskCap * 1024) {
+    return { ...lim, disk: `${diskCap}Gi` };
+  }
   return disk && anyMemoryMi(disk) > small ? { ...lim, disk } : lim;
 }
 
-async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promise<{ log: string[]; error: string | null }> {
+async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap?: number): Promise<{ log: string[]; error: string | null }> {
   // Warming is best effort. Retry later when billing cannot be read.
   const ent = (await entitlementOf(tenant)).kind;
   if (ent === "unreadable") return { log: [], error: "not warmed: new paid work waits on this organization" };
@@ -434,11 +437,12 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
   let placed: number | null = null;
   let seenAt: number | null = null;
   // The manifest first: one that cannot be built takes no hold (Codex r5).
-  const manifest = JSON.stringify(warmPodManifest(name, image, tenant, spec, disk));
+  const manifest = JSON.stringify(warmPodManifest(name, image, tenant, spec, disk, diskCap));
+  const size = warmPodSize(disk, diskCap);
   // Its time held from the top-ups first, once plan credit pays Claude only
   // (FOL-784): the poll's bound, the pod's own minute past it, and the
   // packing and clean-up after (Codex r4).
-  const unfunded = await fundOneOffPod(tenant, "warm", name, warmMs() / 1000 + 180, warmPodSize(disk), pricing);
+  const unfunded = await fundOneOffPod(tenant, "warm", name, warmMs() / 1000 + 180, size, pricing);
   if (unfunded) return { log: [], error: `not warmed: ${unfunded}` };
   const applied = await kc(["apply", "-f", "-"], manifest);
   if (applied.status !== 0) {
@@ -510,7 +514,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
       // its disk on a node (request = limit), and a node short of room for it
       // left only "pod Pending" in the status, which reads as a slow build.
       const room = !phase || phase === "Pending" ? await unschedulable(ns, name).catch(() => null) : null;
-      const asked = warmLimits(disk).disk ?? classDisk("small");
+      const asked = warmLimits(disk, diskCap).disk ?? classDisk("small");
       return { log: result.log, error: `the build did not finish in ${Math.round(warmMs() / 60000)} minutes (pod ${phase || "unknown"}${room ? ` — it asks for ${asked} of disk and was not placed: ${room}` : ""})` };
     }
     // A stored build waits to be packed out and never ends by itself: a pod
@@ -537,7 +541,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk?: string): Promi
       // first seen running, never from the request (it may have waited).
       const from = new Date(Math.max(placed ?? seenAt ?? Date.now(), startedAt.getTime()));
       const secs = Math.max(1, (Date.now() - from.getTime()) / 1000);
-      billed = await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...warmPodSize(disk), pricing }).then(
+      billed = await recordAccountPodSession(tenant, { kind: "warm", podName: name, secs, ...net, from: from.toISOString(), ...size, pricing }).then(
         () => true,
         (err) => (opsError("runtime_warm.bill_failed", err, { tenant }, "warn"), false),
       );
@@ -560,10 +564,10 @@ const wantDisk = new Map<string, string>();
 const lateDisk = new Map<string, string>();
 /** A late ask worth another attempt: more disk than the pod that just tried
  *  had, once the small-class floor is applied to both. */
-export function nextDisk(late: string | undefined, tried: string): string | null {
+export function nextDisk(late: string | undefined, tried: string, diskCap?: number): string | null {
   if (!late) return null;
-  const have = anyMemoryMi(warmLimits(tried).disk ?? classDisk("small"));
-  return anyMemoryMi(warmLimits(late).disk ?? classDisk("small")) > have ? late : null;
+  const have = anyMemoryMi(warmLimits(tried, diskCap).disk ?? classDisk("small"));
+  return anyMemoryMi(warmLimits(late, diskCap).disk ?? classDisk("small")) > have ? late : null;
 }
 const bigger = (a: string | undefined, b: string) => (a && anyMemoryMi(a) >= anyMemoryMi(b) ? a : b);
 
@@ -610,20 +614,21 @@ export function warmWorkspace(tenant: string, workspace: string): void {
     writeWarmStatus(tenant, entry.fingerprint, { ...base, ok: false, state: "building", error: null, at: new Date().toISOString() });
     void behindWarms(`${tenant}/${workspace} ${entry.fingerprint}`, async () => {
       try {
+        const { diskGiB: diskCap } = await sandboxComputeCaps(tenant);
         const disk = wantDisk.get(key) ?? entry.disk;
         wantDisk.delete(key); // started: a later ask is a later build
-        let r = await buildOne(tenant, entry.spec, disk);
+        let r = await buildOne(tenant, entry.spec, disk, diskCap);
         // It failed, and a bigger ask came while it ran: again at that size
         // rather than leave the bigger project with no build at all — and
         // again after that while asks keep coming bigger than the pod just
         // tried (compared after the small-class floor, so an ask the pod
         // already met is not a second billable attempt).
         for (let tried = disk; r.error; ) {
-          const late = nextDisk(lateDisk.get(key), tried);
+          const late = nextDisk(lateDisk.get(key), tried, diskCap);
           if (!late) break;
           lateDisk.delete(key);
           tried = late;
-          r = await buildOne(tenant, entry.spec, late);
+          r = await buildOne(tenant, entry.spec, late, diskCap);
         }
         writeWarmStatus(tenant, entry.fingerprint, {
           ...base,

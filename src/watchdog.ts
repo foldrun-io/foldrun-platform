@@ -357,7 +357,7 @@ async function reportRoomWait(tenant: string, workspace: string, run: RunRecord,
     detail:
       `${first.agent} has waited ${Math.round(waited / 60_000)} minutes — ${first.roomWait!.why}. ` +
       `It keeps its place in line and starts when there is room; nothing is charged while it waits. ` +
-      `To start it sooner, ask for less (size:, resources:) or allow the organization more compute.`,
+      `To start it sooner, ask for less with compute: or allow the organization more compute.`,
     flow: run.flow,
     runId: run.id,
   }).catch(() => ({ ok: false, retrying: false }));

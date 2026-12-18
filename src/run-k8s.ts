@@ -78,6 +78,7 @@ import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAl
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
 import { RunGrower, growsFrom, resumeGrower, watchMemory, withGrow } from "./run-grow.ts";
+import { diskQuantityMi } from "../../foldrun-core/src/resources.ts";
 
 /** A deadline outside the step (the pod's activeDeadlineSeconds, the
  *  worker's backstop): its `timeout:`, room for the paid waiting for
@@ -763,11 +764,14 @@ export function runPodManifest(
   walledDns?: { hostAliases: HostAlias[] },
 ): object {
   const noDns = filtered === true && walledDns !== undefined;
-  // The class's figures, or the agent's `resources:` over them (core
-  // resolveResources): cores and memory as hard limits, and disk where the
-  // agent set its own.
+  // The effective compute limits passed by the runner, with defaults for
+  // callers that did not set them.
   const lim = limits ?? resolveResources(size);
-  const disk = lim.disk ? { request: diskFor(size).request, limit: lim.disk } : diskFor(size);
+  const disk = diskFor(size);
+  if (lim.disk) {
+    disk.limit = lim.disk;
+    if (memGiB(disk.request) > memGiB(disk.limit)) disk.request = disk.limit;
+  }
   // The dependency cache: one claim, one sub-directory per tenant. subPath is
   // what keeps tenants apart — the pod sees only its own sub-tree, so a step
   // cannot read, let alone poison, the venvs another account's steps execute.
@@ -879,7 +883,7 @@ export function runPodManifest(
           },
           resources: {
             // CPU is capped at the cores the step is billed for (the class's,
-            // or the agent's `resources: cpu`). Until 26 Oct 2026 it
+            // or the agent's effective `compute.vcpu`). Until 26 Oct 2026 it
             // was uncapped, so one step could take every core on the node and
             // a heavy step paying for four had no more claim on the CPU than a
             // small one. Every sandbox platform caps what it sells; so do we.
@@ -1081,7 +1085,7 @@ export function stageInArgs(staging: string, ns: string, name: string): { create
  *  for tar's headers and padding, plus 64 MiB so a tiny limit is not tight.
  *  An unreadable limit falls back to 20 GiB rather than to no cap. */
 export function copyBackCap(diskLimit: string): number {
-  const gib = memGiB(diskLimit);
+  const gib = diskQuantityMi(diskLimit) / 1024;
   const bytes = Number.isFinite(gib) && gib > 0 ? gib * 1024 ** 3 : 20 * 1024 ** 3;
   return Math.ceil(bytes * 1.1) + 64 * 1024 ** 2;
 }
@@ -1852,6 +1856,10 @@ export async function runStepInK8s(
   // production — the real ensureSearchPod/ensureBrowserPod are used.
   hooks: ServiceHooks = {},
 ): Promise<ContainerStepOutcome> {
+  if (!args.resume && args.startProblem) {
+    args.emit("error", args.startProblem);
+    return { status: "failed", result: null, costUsd: null, reason: args.startProblem };
+  }
   const first = await runStepInK8sOnce(args, hooks);
   if (NOT_STARTED_AGAIN.has(first)) {
     // Not the same pod: a new one, from the start, as the first driver would have made it.
@@ -1907,6 +1915,7 @@ async function runStepInK8sOnce(
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-k8s-"));
   let runtimeState: RestoreState | null = null;
   let created = false;
+  let copyBackDisk = "";
   /** The watch on a fresh pod's placement (placement-watch.ts), until it is placed. */
   let placement: PlacementWatch | null = null;
   let growing = false;
@@ -1958,6 +1967,10 @@ async function runStepInK8sOnce(
         }
       }
       created = true; // ours to delete when done, as if we had made it
+      const disk = await kc(["get", "pod", name, "-n", ns, "-o",
+        'jsonpath={.spec.containers[?(@.name=="runner")].resources.limits.ephemeral-storage}']);
+      const quantity = disk.status === 0 ? disk.out.trim() : "";
+      copyBackDisk = diskQuantityMi(quantity) > 0 ? quantity : resuming.diskGiB === undefined ? "" : String(resuming.diskGiB * 2 ** 30);
       // What the first driver handed in, as the HOST noted it — never read
       // back out of the pod, where the step could have rewritten it
       // (FOL-96). Without it every file reads as changed: correct for data,
@@ -2140,6 +2153,7 @@ async function runStepInK8sOnce(
     // Room on the cluster before the pod exists (pod-room.ts): the wait is
     // before the rent clock, so it is never billed.
     const held = args.limits ?? resolveResources(args.size);
+    copyBackDisk = diskOf(args.size, held.disk);
     // The account's compute pool and step maximum (limits.ts): the plan's,
     // the install's, or lower by the account's own `compute:`.
     // Every level's cap (27 Oct 2026): the account's pool and step maximum
@@ -2924,7 +2938,7 @@ async function runStepInK8sOnce(
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
-    const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(diskOf(args.size, (args.limits ?? resolveResources(args.size)).disk)));
+    const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(copyBackDisk));
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);

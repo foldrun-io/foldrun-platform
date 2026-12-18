@@ -56,19 +56,22 @@ function stepBlock(s: StepRecord, i: number): string {
  * What the step's sandbox held, for the doctor to quote instead of a figure
  * from the docs (FOL-111: it said a default step holds 2 GiB where the install
  * gives 6). The step's own record wins — it is what the sandbox really held,
- * the agent's `resources:` included; a step that never got a sandbox, or one
+ * the agent's `compute:` included; a step that never got a sandbox, or one
  * from before sizes were recorded, is shown with the figures this install sets
  * for its class (the platform's config, read now) and says so.
  */
 export function sandboxLine(s: StepRecord): string {
   const size = s.size ?? "large";
   const r = s.reserved;
-  const asked = s.resources ? Object.entries(s.resources).map(([k, v]) => `${k} ${v}`).join(", ") : "";
+  const { cpu, memory, disk } = s.resources ?? {};
+  const asked = Object.entries(s.compute ?? { vcpu: cpu, memory, disk })
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key} ${value}`).join(", ");
   if (r && Number.isFinite(r.memGiB) && r.memGiB > 0) {
-    return `sandbox: ${size} class — held ${r.cpus} CPU · ${r.memGiB} GiB memory${r.diskGiB ? ` · ${r.diskGiB} GiB disk` : ""}${asked ? ` (the agent's resources: ${asked})` : ""}`;
+    return `sandbox: ${size} class — held ${r.cpus} CPU · ${r.memGiB} GiB memory${r.diskGiB ? ` · ${r.diskGiB} GiB disk` : ""}${asked ? ` (the agent's compute: ${asked})` : ""}`;
   }
   const c = sizeLimits(s.size);
-  return `sandbox: not recorded for this step — this install's ${size} class is ${c.cpus} CPU · ${c.memory} memory${asked ? ` (the agent's resources: ${asked})` : ""}`;
+  return `sandbox: not recorded for this step — this install's ${size} class is ${c.cpus} CPU · ${c.memory} memory${asked ? ` (the agent's compute: ${asked})` : ""}`;
 }
 
 /**

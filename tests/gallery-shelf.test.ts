@@ -39,6 +39,13 @@ test("the shelf: docs and video beside web, and its skills", () => {
   assert.deepEqual(names("skills"), SKILLS);
 });
 
+test("video snippets inherit the install's sandbox defaults", () => {
+  for (const name of ["video", "motion-video"]) {
+    const entry = GALLERY.find(tool => tool.name === name)!;
+    assert.doesNotMatch(entry.snippet, /^(?:compute|size|resources):/m);
+  }
+});
+
 test("the shelf materialises skills as Agent Skills folders, references beside SKILL.md", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gallery-shelf-"));
   const written = materialiseGallery(root);
@@ -151,7 +158,7 @@ test("video new writes a project, refuses to write over one, and keeps inside th
   const pkg = JSON.parse(fs.readFileSync(path.join(ws, "storage", "video", "launch", "package.json"), "utf8"));
   const remotion = Object.entries(pkg.dependencies).filter(([n]) => n === "remotion" || n.startsWith("@remotion/")).map(([, v]) => v);
   assert.equal(new Set(remotion).size, 1, "every Remotion package at one version");
-  assert.match(r.stdout, /workspace\/storage\/video\/launch/);
+  assert.match(r.stdout, /project\/storage\/video\/launch/);
   r = runTool("video", ["--action", "new", "--project", "workspace/storage/video/launch"], dir);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /already has a project/);

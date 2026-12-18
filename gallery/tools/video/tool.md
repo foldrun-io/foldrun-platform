@@ -3,7 +3,7 @@ transport: script
 name: video
 run: run.mjs
 # Rendering runs a headless browser and an encoder for minutes: no clock
-# shorter than half an hour, and a large sandbox (`size: large`) is advised.
+# shorter than half an hour. Start with the install's default sandbox.
 timeout: 1800
 # What the program reaches: the npm registry for the project's packages
 # (on the trusted list already) and Remotion's browser download (remotion.media).
@@ -25,7 +25,7 @@ description: >
   renders them. Rendering is CPU-bound: preview with still first.
 args:
   action: "new | compositions | still | render"
-  project: "The project folder (default workspace/storage/video). new creates it; the others read it"
+  project: "The project folder (default project/storage/video). new creates it; the others read it"
   composition: "(still, render) The composition's id, as compositions lists it. Unset: the project's only one"
   props: "(compositions, still, render) Optional — the composition's input props, as a JSON object: {\"title\": \"Salam\"}"
   frame: "(still) Which frame, from 0 (default 0)"
@@ -41,10 +41,10 @@ frame at a time from `useCurrentFrame()`; the tool bundles it and renders
 every frame in a headless browser, then encodes them.
 
 ```
-video action=new project=workspace/storage/video/launch
-# edit workspace/storage/video/launch/src/Intro.tsx, then:
-video action=still project=workspace/storage/video/launch frame=45
-video action=render project=workspace/storage/video/launch props={"title":"Launch day"}
+video action=new project=project/storage/video/launch
+# edit project/storage/video/launch/src/Intro.tsx, then:
+video action=still project=project/storage/video/launch frame=45
+video action=render project=project/storage/video/launch props={"title":"Launch day"}
 ```
 
 The first call in a project installs its packages (a minute or two) and
