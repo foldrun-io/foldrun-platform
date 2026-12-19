@@ -20,7 +20,7 @@ function storage() {
   if (process.env.FOLDRUN_STORAGE_DRIVER !== "s3") return null;
   const cfg = s3Config();
   if (!cfg) throw new Error("Repository object storage unavailable");
-  return cfg;
+  return { ...cfg, bucket: cfg.bucket + "-git" };
 }
 
 const bundleKey = (repo: RepoHead) => `organization-repos/${repo.id}/main.bundle`;

@@ -5,10 +5,10 @@ import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, list
 import { fileBytes, isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
 import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
 import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
-import { snapshotFiles } from "../../foldrun-core/src/workspace-revisions.ts";
+import { snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { readPlain } from "../../foldrun-core/src/safe-open.ts";
 import { ormRequired } from "./db.ts";
-import { organizationRepoOutbox as outbox } from "./schema.ts";
+import { organizationRepos, organizationRepoOutbox as outbox } from "./schema.ts";
 import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
 import { organizationRepo, publishBundle, readBundle, type RepoHead } from "./organization-repo.ts";
 
@@ -66,6 +66,7 @@ export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
   let base = await organizationRepo(tenant);
   if (base.mainSha) await git.restore(await readBundle(base, git.signal), base.mainSha);
   else {
+    if ((await syncTenantFromHeads(tenant)).failed) throw new Error("Organization source unavailable");
     await stage(git, seedEntries(tenant));
     const sha = await commitIndex(git, base, "Foldrun", "Initialize Organization repository");
     base = await publishBundle(base, sha, await git.bundle(), { actor: "Foldrun", projects: [] }, git.signal);
@@ -75,7 +76,11 @@ export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
 
 export async function commitNextSource() {
   const [entry] = await ormRequired().select().from(outbox).orderBy(asc(outbox.id)).limit(1);
-  if (!entry) return;
+  if (!entry) {
+    const [empty] = await ormRequired().select({ tenant: organizationRepos.tenant }).from(organizationRepos).where(eq(organizationRepos.generation, 0)).limit(1);
+    if (empty) await withGit(null, new AbortController().signal, git => loadOrganizationMain(git, empty.tenant));
+    return;
+  }
   await withGit(null, new AbortController().signal, async git => {
     const base = await loadOrganizationMain(git, entry.tenant);
     const movedAway = entry.revision.startsWith("move-away:");
@@ -86,7 +91,7 @@ export async function commitNextSource() {
     const old = await git.command(["ls-files", "-z", "--", prefix, ...(entry.project === "@library" ? ["AGENTS.md"] : [])]);
     const removals = old.toString().split("\0").filter(Boolean).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
     await git.command(["update-index", "-z", "--index-info"], Buffer.from(removals.join("")));
-    const entries = files.filter(f => entry.project === "@library" || projectSource(f.path)).map(f => ({
+    const entries = files.filter(f => entry.project === "@library" ? f.path === "AGENTS.md" || f.path.startsWith("library/") : projectSource(f.path)).map(f => ({
       path: entry.project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (entry.project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f),
     }));
     if (!entries.length && !movedAway) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0) });

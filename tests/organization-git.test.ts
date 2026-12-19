@@ -47,3 +47,25 @@ test("receive accepts one update of main and checks the old SHA", () => {
   }
   assert.throws(() => receiveCommand(Buffer.from(cmd("refs/heads/main") + "0000"), next), /Pull first/);
 });
+
+test("receive-pack accepts a real client pack and publishes its fast-forward in the private repo", async () => {
+  const signal = new AbortController().signal;
+  await withGit(null, signal, async server => {
+    const tree = (await server.command(["mktree"], Buffer.alloc(0))).toString().trim();
+    const base = (await server.command(["commit-tree", tree, "-m", "First"])).toString().trim();
+    await server.command(["update-ref", "refs/heads/main", base]);
+    await withGit(null, signal, async client => {
+      await client.restore(await server.bundle(), base);
+      const blob = (await client.command(["hash-object", "-w", "--stdin"], Buffer.from("Instructions\n"))).toString().trim();
+      const nextTree = (await client.command(["mktree"], Buffer.from("100644 blob " + blob + "\tAGENTS.md\n"))).toString().trim();
+      const sha = (await client.command(["commit-tree", nextTree, "-p", base, "-m", "Add instructions"])).toString().trim();
+      const pack = await client.command(["pack-objects", "--stdout", "--revs"], Buffer.from(sha + "\n^" + base + "\n"));
+      const cmd = base + " " + sha + " refs/heads/main\0report-status\n";
+      const request = Buffer.concat([Buffer.from((4 + cmd.length).toString(16).padStart(4, "0") + cmd + "0000"), pack]);
+      const result = await server.receive(request, base);
+      assert.equal(result.sha, sha);
+      assert.match(result.report.toString(), /ok refs\/heads\/main/);
+      assert.equal((await server.command(["show", "HEAD:AGENTS.md"])).toString(), "Instructions\n");
+    });
+  });
+});

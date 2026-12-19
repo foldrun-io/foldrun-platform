@@ -130,7 +130,7 @@ test("Postgres: the same, with the migration's tables and indexes", { skip: url 
   }
 });
 
-test("a project's link lives in its folder, is checked, and goes with its connection", () => {
+test("a project's link lives in its folder, is checked, and goes with its connection", async () => {
   const tenant = "link-co";
   fs.mkdirSync(workspaceDir(tenant, "site"), { recursive: true });
   fs.mkdirSync(workspaceDir(tenant, "ops"), { recursive: true });
@@ -145,7 +145,7 @@ test("a project's link lives in its folder, is checked, and goes with its connec
   assert.equal(links.REPO_NAME.test("grp/sub/app.js"), true);
   assert.equal(links.branchProblem("feature/x-1"), null);
   for (const bad of ["", "a..b", "-x", "x.lock", "a//b", ".hidden", "a b", "x/"]) assert.ok(links.branchProblem(bad), bad);
-  assert.deepEqual(links.clearLinksOfConnection(tenant, "rc_aaaaaaaaaaaa"), ["site"]);
+  assert.deepEqual(await links.clearLinksOfConnection(tenant, "rc_aaaaaaaaaaaa"), ["site"]);
   assert.equal(links.readRepoLink(tenant, "site"), null);
   assert.equal(links.readRepoLink(tenant, "ops")?.repo, "acme/ops");
   assert.equal(links.clearRepoLink(tenant, "ops"), true);

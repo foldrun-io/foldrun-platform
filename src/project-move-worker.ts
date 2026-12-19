@@ -489,13 +489,6 @@ async function failMove(move: MoveOffer, failure: Failure) {
     const live = await readMove(move.id, tx, true);
     if (!sameCheckpoint(live, move) || live.status !== "moving") return;
     const actor = live.acceptedBy!;
-  // Revision ownership and the Git work naming that revision switch together.
-  await tx.execute(sql`DELETE FROM organization_repo_outbox WHERE tenant=${source} AND project=${project}`);
-  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
-    SELECT ${target}, ${name}, revision_id, ${actor} FROM workspace_heads
-    WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
-  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
-    VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
     const at = Date.now();
     await tx.insert(auditLog).values(endpoints(live).map(([tenant, subject]) => ({
       tenant, subject, actor, action: "project_move.failed", detail: { moveId: live.id, failure },
