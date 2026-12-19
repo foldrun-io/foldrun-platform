@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { behindWarms, janitorPodManifest, needsWarm, nextDisk, noteSharedUse, readWarmStatus, warmWorkspace, parseWarmOutput, sharedKeepList, warmPodManifest, warmPodSize, workspaceRuntimeReport, type WarmStatus } from "../src/runtime-warm.ts";
+import { behindWarms, janitorPodManifest, keptOutcome, needsWarm, nextDisk, noteSharedUse, readWarmStatus, warmWorkspace, parseWarmOutput, sharedKeepList, warmPodManifest, warmPodSize, workspaceRuntimeReport, type WarmStatus } from "../src/runtime-warm.ts";
 import { runPodManifest } from "../src/run-k8s.ts";
 import { append, readLedger } from "../src/ledger.ts";
 import { needsBilling } from "./needs-billing.ts";
@@ -463,4 +463,15 @@ test("a warm pod is billed from when it was placed, at its capped disk; one neve
   } finally {
     never.done();
   }
+});
+
+test("a warm of system packages alone is built when they install: nothing to keep is not a failure", () => {
+  const sys = { packages: [], npm: [], system: ["ffmpeg"] };
+  assert.deepEqual(keptOutcome(sys, ["system packages ready: ffmpeg"], []), { log: ["system packages ready: ffmpeg"], error: null });
+  // A language environment that was not kept is still a failed warm, in its own words when it gave them.
+  const py = { packages: ["manim"], npm: [], system: ["ffmpeg"] };
+  assert.equal(keptOutcome(py, [], []).error, "the built environment could not be stored");
+  assert.match(keptOutcome(py, [], ["runtime ab: not kept (too big) — the next step installs again"]).error ?? "", /not kept \(too big\)/);
+  assert.equal(keptOutcome({ ...py, packages: [], python: "3.12" }, [], []).error, "the built environment could not be stored", "a python: alone is an environment");
+  assert.equal(keptOutcome(py, [], ["runtime ab: kept for the next step (12 MiB)"]).error, null);
 });

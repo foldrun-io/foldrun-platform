@@ -418,6 +418,20 @@ export function warmLimits(disk?: string, diskCap?: number) {
   return disk && anyMemoryMi(disk) > small ? { ...lim, disk } : lim;
 }
 
+/** A spec of system packages alone: no python or node environment to build,
+ *  so no entry to keep (core prepareRuntime returns before building one). */
+const systemOnly = (spec: RuntimeSpec) =>
+  !spec.packages.length && !spec.npm.length && (spec.python === undefined || spec.python === false) && (spec.node === undefined || spec.node === false);
+
+/** A warm build that exited 0, once what it built was packed (or not). A
+ *  system-only spec has nothing to pack: the packages installed and that is
+ *  the build. It read as "could not be stored", and a failed warm is built
+ *  again, and billed, on every change of the project (staging, 19 Dec 2026). */
+export function keptOutcome(spec: RuntimeSpec, log: string[], kept: string[]): { log: string[]; error: string | null } {
+  if (kept.some((l) => l.includes("kept for the next step")) || systemOnly(spec)) return { log: [...log, ...kept], error: null };
+  return { log: [...log, ...kept], error: kept.find((l) => l.includes("not kept")) ?? "the built environment could not be stored" };
+}
+
 async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap?: number): Promise<{ log: string[]; error: string | null }> {
   // Warming is best effort. Retry later when billing cannot be read.
   const ent = (await entitlementOf(tenant)).kind;
@@ -504,8 +518,7 @@ async function buildOne(tenant: string, spec: RuntimeSpec, disk: string, diskCap
       if (exit === "0" && !result.error) {
         const fp = fingerprint(spec);
         const kept = await saveRuntime({ tenant, scope: SHARED_SCOPE, spec, state: { variant: variantOf(image), fp, env: null, sysGens: [], lines: [] }, place: { ns, pod: name } });
-        if (!kept.some((l) => l.includes("kept for the next step"))) return { log: [...result.log, ...kept], error: kept.find((l) => l.includes("not kept")) ?? "the built environment could not be stored" };
-        return { log: [...result.log, ...kept], error: null };
+        return keptOutcome(spec, result.log, kept);
       }
       return { log: result.log, error: result.error ?? `the build exited ${exit}` };
     }
