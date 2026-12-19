@@ -243,6 +243,10 @@ test("Postgres: a built-in push deploy is retried only while git.enabled is on",
     process.env.FOLDRUN_GIT_ENABLED = "1";
     assert.equal((await retryPush(tenant, "app", job.id, false)).manual, true);
   } finally {
+    const { ormRequired } = await import("../src/db.ts");
+    const { repoPushJobs } = await import("../src/schema.ts");
+    const { eq } = await import("drizzle-orm");
+    await ormRequired().delete(repoPushJobs).where(eq(repoPushJobs.tenant, tenant));
     if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior;
     delete process.env.FOLDRUN_DATABASE_URL;
   }
