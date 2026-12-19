@@ -95,7 +95,7 @@ export async function applyCurrentPush<T>(job: PushJob, stale: Error, write: () 
 export async function saveProviderCheck(job: PushJob, id: number) {
   await ormRequired().update(jobs).set({ providerCheckId: String(id) }).where(eq(jobs.id, job.id));
 }
-export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string }>) {
+export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string; sourceRace?: boolean }>) {
   const db = ormRequired();
   // Only a project's oldest job may run. Omit sleeping heads before the batch
   // limit, unless a newer automatic delivery can supersede one immediately.
@@ -116,15 +116,17 @@ export async function workPush(run: (job: PushJob) => Promise<{ status: string; 
       // A lost process may have finished the filesystem swap. Never automatically
       // run its hooks or swap again. An editor can retry the recorded commit.
       if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress', retry_at = NULL WHERE id = $1", [job.id]);
-      const outcome = await run(job).catch(() => ({ status: "failed", reason: "Deploy failed. Check the repository connection and project." }));
+      const outcome = await run(job).catch(() => ({ status: "failed", sourceRace: false, reason: "Deploy failed. Check the repository connection and project." }));
       if (outcome.status === "queued") {
         // Start the budget on the first refusal. Space attempts 5–60 seconds
         // apart, and wake by the deadline even if the next interval is longer.
-        await lock.query(`UPDATE repo_push_jobs SET status = 'queued', reason = $2,
-          waiting_since = coalesce(waiting_since, now()),
-          retry_at = least(coalesce(waiting_since, now()) + $3 * interval '1 millisecond',
-            now() + least(interval '60 seconds', interval '5 seconds' + (now() - coalesce(waiting_since, now()))))
-          WHERE id = $1`, [job.id, outcome.reason, RUN_WAIT_MS]);
+        await lock.query(`WITH wait AS (
+          SELECT CASE WHEN reason = $2 THEN coalesce(waiting_since, now()) ELSE now() END AS since
+          FROM repo_push_jobs WHERE id = $1
+        ) UPDATE repo_push_jobs SET status = 'queued', reason = $2, waiting_since = wait.since,
+          retry_at = least(CASE WHEN NOT $4 THEN wait.since + $3 * interval '1 millisecond' END,
+            now() + least(interval '60 seconds', interval '5 seconds' + (now() - wait.since)))
+          FROM wait WHERE id = $1`, [job.id, outcome.reason, RUN_WAIT_MS, !!outcome.sourceRace]);
         return true;
       }
       await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3 WHERE id = $1", [job.id, outcome.status, outcome.reason ?? null]);

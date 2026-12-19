@@ -67,6 +67,17 @@ export class RepoRace extends Error {
   constructor() { super("Organization main changed. Pull first, then retry."); }
 }
 
+// The caller holds the scope's source lock. Serialize the final head check
+// and filesystem swap with publication of pushes and commit-backs.
+export function withOrganizationMain<T>(base: RepoHead, apply: (db: Db) => Promise<T>) {
+  return tx(async db => {
+    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
+    const [head] = await db.select().from(repos).where(eq(repos.tenant, base.tenant));
+    if (head?.id !== base.id || head.generation !== base.generation || await pendingSource(base.tenant, db)) throw new RepoRace();
+    return apply(db);
+  });
+}
+
 export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, change: {
   actor: string; projects: string[]; outboxId?: number; localReceipt?: string; push?: boolean;
 }, signal?: AbortSignal) {
