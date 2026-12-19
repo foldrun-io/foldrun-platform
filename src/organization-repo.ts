@@ -4,7 +4,7 @@ import path from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { s3Config, s3Request } from "../../foldrun-core/src/storage.ts";
-import { ormRequired, tx } from "./db.ts";
+import { ormRequired, tx, type Db } from "./db.ts";
 import { platformMarks, auditLog, organizationRepos as repos, organizationRepoOutbox as outbox, repoPushJobs } from "./schema.ts";
 
 export type RepoHead = typeof repos.$inferSelect;
@@ -55,6 +55,14 @@ export async function readBundle(repo: RepoHead, signal?: AbortSignal) {
   return Buffer.from(await res.arrayBuffer());
 }
 
+export async function pendingSource(tenant: string, db: Db = ormRequired()) {
+  const result = await db.execute<{ pending: boolean }>(sql`SELECT
+    EXISTS (SELECT 1 FROM organization_repo_outbox WHERE tenant=${tenant}) OR
+    EXISTS (SELECT 1 FROM revision_journal WHERE tenant=${tenant} AND NOT aside
+      AND NOT (entry ? 'baseRev') AND NOT (entry @> '{"fromOrganizationGit":true}'::jsonb)) AS pending`);
+  return result.rows[0].pending;
+}
+
 export class RepoRace extends Error {
   constructor() { super("Organization main changed. Pull first, then retry."); }
 }
@@ -67,10 +75,7 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
   try {
     await tx(async db => {
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
-      if (change.push) {
-        const [pending] = await db.select({ id: outbox.id }).from(outbox).where(eq(outbox.tenant, base.tenant)).limit(1);
-        if (pending) throw new RepoRace();
-      }
+      if (change.push && await pendingSource(base.tenant, db)) throw new RepoRace();
       const updated = await db.update(repos).set(next).where(and(eq(repos.id, base.id),
         eq(repos.generation, base.generation), base.mainSha ? eq(repos.mainSha, base.mainSha) : isNull(repos.mainSha),
         base.bundleVersion ? eq(repos.bundleVersion, base.bundleVersion) : isNull(repos.bundleVersion))).returning({ id: repos.id });

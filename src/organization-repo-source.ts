@@ -144,7 +144,4 @@ export async function commitNextSource() {
   }).catch(error => { retryAfter.set(entry.tenant, Date.now() + 5000); throw error; });
 }
 
-export async function pendingSource(tenant: string) {
-  const [pending] = await ormRequired().select({ id: outbox.id }).from(outbox).where(eq(outbox.tenant, tenant)).limit(1);
-  return !!pending;
-}
+export { pendingSource } from "./organization-repo.ts";
