@@ -5,7 +5,7 @@ import { inArray, sql } from "drizzle-orm";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 import { migrate, ormRequired } from "../src/db.ts";
 import { repoPushJobs } from "../src/schema.ts";
-import { retryPushReports, workPush } from "../src/repo-push.ts";
+import { retryPush, retryPushReports, workPush } from "../src/repo-push.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
 const skip = !url && "needs FOLDRUN_TEST_DATABASE_URL";
@@ -23,9 +23,9 @@ afterEach(async () => {
   if (url) await ormRequired().delete(repoPushJobs).where(inArray(repoPushJobs.tenant, tenants));
 });
 
-async function enqueue(tenant: string, delivery: string) {
+async function enqueue(tenant: string, delivery: string, provider = "github") {
   const [job] = await ormRequired().insert(repoPushJobs).values({
-    tenant, project: "site", connectionId: "conn", provider: "github", repoId: "42", repo: "org/repo",
+    tenant, project: "site", connectionId: "conn", provider, repoId: "42", repo: "org/repo",
     folder: "", branch: "main", linkedAt: "now", sha: "a".repeat(40), pusher: "dev", delivery,
   }).returning();
   return job;
@@ -118,4 +118,24 @@ test("a thrown deploy leaves its claim for recovery and another project runs", {
     return { status: "success" };
   });
   assert.deepEqual(seen, [a.id, b.id]);
+});
+
+test("built-in git off: its queued pushes wait in order and are not retried; a linked repo's still run", { skip }, async () => {
+  const before = process.env.FOLDRUN_GIT_ENABLED;
+  process.env.FOLDRUN_GIT_ENABLED = "false";
+  try {
+    const own = await enqueue(tenants[0], "builtin", "foldrun");
+    const linked = await enqueue(tenants[1], "linked");
+    const ran: number[] = [];
+    await workPush(async job => { ran.push(job.id); return { status: "success" }; });
+    assert.deepEqual(ran, [linked.id], "only the linked repository's push ran");
+    const [waiting] = await ormRequired().select().from(repoPushJobs).where(inArray(repoPushJobs.id, [own.id]));
+    assert.equal(waiting.status, "queued");
+    await assert.rejects(retryPush(tenants[0], "site", own.id, false), (err: Error & { status?: number }) => err.status === 409);
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    await workPush(async job => { ran.push(job.id); return { status: "success" }; });
+    assert.deepEqual(ran, [linked.id, own.id], "switched back on, it runs");
+  } finally {
+    if (before === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = before;
+  }
 });
