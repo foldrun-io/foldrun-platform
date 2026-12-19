@@ -88,6 +88,23 @@ if (!url) {
     assert.equal(await wr.sourceOperationCommitted(T, W, "push-418"), false);
   });
 
+  test("a late old-name revision cannot replace destination history on replay", async () => {
+    const store = await import("../../foldrun-core/src/store.ts");
+    const wr = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { pgRevisionStore } = await import("../src/revision-store-pg.ts");
+    const revisions = pgRevisionStore(), to = W + "-moved";
+    store.writeWorkspaceFile(T, W, "memory/first.md", "keep");
+    await wr.flushRevisions();
+    await revisions.move(T, W, to, true);
+    const head = await revisions.head({ tenant: T, workspace: to });
+    assert.ok(head);
+    store.writeWorkspaceFile(T, W, "state/late.json", "{}");
+    await wr.flushRevisions();
+    await assert.rejects(revisions.move(T, W, to, true), { status: 409 });
+    assert.deepEqual(await revisions.head({ tenant: T, workspace: to }), head);
+    assert.ok(await revisions.head({ tenant: T, workspace: W, scope: "state" }));
+  });
+
   test("two processes' worth of writers to different workspaces and one to the same all land, in order, with no duplicate", async () => {
     const store = await import("../../foldrun-core/src/store.ts");
     const wr = await import("../../foldrun-core/src/workspace-revisions.ts");

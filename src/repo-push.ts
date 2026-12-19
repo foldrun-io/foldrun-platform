@@ -1,5 +1,6 @@
 // Git push delivery and fan-out are a single commit. Serialize receipt per
 // connection so the job sequence is also the order pushes were accepted.
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { listWorkspaceNames } from "../../foldrun-core/src/store.ts";
 import { databaseEnabled, ormRequired, tx, tryNamedLock } from "./db.ts";
@@ -118,7 +119,12 @@ export async function workPush(run: (job: PushJob) => Promise<{ status: string; 
       if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress', retry_at = NULL WHERE id = $1", [job.id]);
       // A thrown error may follow a successful swap. Keep the durable claim
       // until a worker can read the revision and decide the outcome.
-      const outcome = await run(job);
+      let outcome;
+      try { outcome = await run(job); }
+      catch (err) {
+        opsError("repo_push.job_failed", err, { tenant, project, job: job.id });
+        return;
+      }
       if (outcome.status === "queued") {
         // Start the budget on the first refusal. Space attempts 5–60 seconds
         // apart, and wake by the deadline even if the next interval is longer.

@@ -107,3 +107,15 @@ test("terminal provider reports survive a failed retry without running deploy ag
   await workPush(async () => assert.fail("terminal deploy ran again"));
   assert.deepEqual(reported, [job.id]);
 });
+
+test("a thrown deploy leaves its claim for recovery and another project runs", { skip }, async () => {
+  const a = await enqueue(tenants[0], "throws");
+  const b = await enqueue(tenants[1], "ready");
+  const seen: number[] = [];
+  await workPush(async job => {
+    seen.push(job.id);
+    if (job.id === a.id) throw Error("receipt unavailable");
+    return { status: "success" };
+  });
+  assert.deepEqual(seen, [a.id, b.id]);
+});

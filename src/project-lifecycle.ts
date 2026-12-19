@@ -15,6 +15,8 @@ export interface ProjectOperation {
   actor: string;
   webhookFlows: string[];
   phase: string;
+  failures?: number;
+  stopped?: { at: string; reason: string };
 }
 
 const directory = (tenant: string) => {
@@ -35,7 +37,24 @@ export function projectOperations(tenant: string): ProjectOperation[] {
   return files.filter(f => f.endsWith(".json")).map(f => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
 }
 
+const accessCache = new Map<string, { generation: string; operations: ProjectOperation[] }>();
+
+function fileOperation(tenant: string, name: string) {
+  const dir = directory(tenant);
+  const stat = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return undefined;
+  const generation = [stat.ino, stat.mtimeNs, stat.ctimeNs].join("/");
+  let entry = accessCache.get(dir);
+  if (entry?.generation !== generation) {
+    entry = { generation, operations: projectOperations(tenant) };
+    if (accessCache.size >= 256) accessCache.clear();
+    accessCache.set(dir, entry);
+  }
+  return entry.operations.find(op => op.project === name || op.to === name);
+}
+
 export function projectOperation(tenant: string, name: string) {
+  if (!marksInDatabase()) return fileOperation(tenant, name);
   return projectOperations(tenant).find(op => op.project === name || op.to === name);
 }
 

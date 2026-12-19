@@ -49,13 +49,13 @@ export function projectMoveGeneration(tenant: string, project: string): string {
 }
 
 export async function assertProjectMoveAccess(tenant: string, project: string, write: boolean, create = false, resumeId?: string) {
-  const operation = projectOperation(tenant, project);
-  if (operation && operation.id !== resumeId) {
+  const pool = db();
+  if (!pool) {
+    const operation = projectOperation(tenant, project);
+    if (!operation || operation.id === resumeId) return;
     if (write) throw new ProjectMoving();
     throw Object.assign(new Error("Project not found."), { status: 404 });
   }
-  const pool = db();
-  if (!pool) return;
   const { rows } = await pool.query<{ status: string; source_side: boolean; head: boolean; cleaned: boolean }>(`
     SELECT status, source = $1 AS source_side, detail->'execution'->>'phase'='done' AS cleaned,
       EXISTS (SELECT 1 FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace') AS head
@@ -67,7 +67,14 @@ export async function assertProjectMoveAccess(tenant: string, project: string, w
     WHERE tenant=$1 AND kind='project-move-setup' AND key=(
       SELECT id FROM workspace_revisions WHERE tenant=$1 AND workspace=$2 AND scope='workspace' ORDER BY seq LIMIT 1
     )
-  `, [tenant, project]);
+    UNION ALL SELECT 'operation', false, false, false FROM platform_marks
+    WHERE tenant=$1 AND kind='project-lifecycle' AND (key=$2 OR data->>'to'=$2)
+      AND data->>'id' IS DISTINCT FROM $3
+  `, [tenant, project, resumeId ?? null]);
+  if (rows.some(r => r.status === "operation")) {
+    if (write) throw new ProjectMoving();
+    throw Object.assign(new Error("Project not found."), { status: 404 });
+  }
   if (rows.some((r) => (r.status === "moved" && r.source_side && !r.head && !(create && r.cleaned)) || (!write && !r.source_side && (r.status === "moving" || r.status === "failed")))) {
     throw Object.assign(new Error("Project not found."), { status: 404, code: "project_not_found" });
   }
@@ -109,6 +116,6 @@ export async function projectMoveNames(tenant: string, ignoring?: string) {
   return {
     reserved: new Set([...local, ...rows.filter((r) => r.status === "moving").map((r) => r.name)]),
     retired: new Set([...local, ...rows.filter((r) => r.status === "moved").map((r) => r.name)]),
-    cleaning: new Set(rows.filter((r) => r.cleaning).map((r) => r.name)),
+    cleaning: new Set([...local, ...rows.filter((r) => r.cleaning).map((r) => r.name)]),
   };
 }
