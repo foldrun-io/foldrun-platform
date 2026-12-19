@@ -260,6 +260,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "network.iran_notice_action", env: "FOLDRUN_IRAN_NOTICE_ACTION", type: "string", pattern: /^$|^(restart_claude_code|run_doctor|sign_in_again)$/, maxLength: 40, default: null, group: "access", label: "Notice: what to do", help: "The one thing the notice asks, as a fixed command the clients show beside it: restart_claude_code, run_doctor (foldrun doctor) or sign_in_again (foldrun login). Empty: nothing to do.", owner: true },
 
   // Limits — the plan for an account with none, and the fleet's guards
+  { key: "git.enabled", env: "FOLDRUN_GIT_ENABLED", type: "boolean", default: false, group: "limits", label: "Built-in Git", help: "Enable Organization repositories and commit platform source changes to Git." },
   { key: "git.repo_bytes", env: "FOLDRUN_GIT_REPO_BYTES", type: "integer", min: 1, default: 52428800, group: "limits", label: "Git repo bytes", help: "Maximum size of an Organization repository bundle in bytes." },
   { key: "git.push_bytes", env: "FOLDRUN_GIT_PUSH_BYTES", type: "integer", min: 1, default: 16777216, group: "limits", label: "Git push bytes", help: "Maximum decoded Git request size in bytes." },
   { key: "git.request_ms", env: "FOLDRUN_GIT_REQUEST_MS", type: "integer", min: 1, default: 120000, group: "limits", label: "Git request ms", help: "Maximum duration of a Git request in milliseconds." },
@@ -650,7 +651,7 @@ export function parseSettingValue(def: SettingDef, raw: unknown): { value: Setti
  *  Number() makes of it. null when unset, empty or unreadable. */
 export function parseEnvValue(def: SettingDef, text: string | undefined): SettingValue | null {
   if (def.consoleOnly || text === undefined || text.trim() === "") return null;
-  if (def.type === "boolean") return text.trim() === "1";
+  if (def.type === "boolean") return text.trim() === "1" || (def.key === "git.enabled" && text.trim() === "true");
   if (def.type === "number" || def.type === "integer") {
     const n = Number(text.trim());
     return Number.isFinite(n) ? n : null;

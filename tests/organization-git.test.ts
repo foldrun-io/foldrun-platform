@@ -100,3 +100,38 @@ test("receive refuses a small pack whose objects inflate past the repository lim
     if (prior === undefined) delete process.env.FOLDRUN_GIT_REPO_BYTES; else process.env.FOLDRUN_GIT_REPO_BYTES = prior;
   }
 });
+
+test("disabled outbox skips local snapshots and worker database access", async t => {
+  const previous = process.env.FOLDRUN_GIT_ENABLED;
+  process.env.FOLDRUN_GIT_ENABLED = "false";
+  t.after(() => { if (previous === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = previous; });
+  const { enqueueLocalRevision, commitNextSource } = await import("../src/organization-repo-source.ts");
+  enqueueLocalRevision("org", "absent", "absent", "test");
+  await commitNextSource();
+});
+
+test("competing S3 writes leave the published object current and legacy pins readable", async t => {
+  const env = {
+    FOLDRUN_STORAGE_DRIVER: "s3", FOLDRUN_S3_ENDPOINT: "https://storage.invalid",
+    FOLDRUN_S3_BUCKET: "test", FOLDRUN_S3_ACCESS_KEY_ID: "fixture", FOLDRUN_S3_SECRET_ACCESS_KEY: "fixture",
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const objects = new Map<string, Buffer>();
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    if (init.method === "PUT") objects.set(url.pathname, Buffer.from(init.body as Uint8Array));
+    else assert.equal(url.searchParams.get("versionId"), "v1");
+    return new Response(new Uint8Array(objects.get(url.pathname)!), { headers: { "x-amz-version-id": "v1" } });
+  });
+  const repo = { id: "repo", tenant: "org", mainSha: "head", bundleVersion: null, generation: 1, bytes: 0 };
+  const pin = await writeBundle(repo, Buffer.from("published"));
+  await writeBundle(repo, Buffer.from("losing candidate"));
+  assert.equal(objects.size, 2);
+  assert.equal((await readBundle({ ...repo, bundleVersion: pin })).toString(), "published");
+  objects.set("/test-git/organization-repos/repo/main.bundle", Buffer.from("legacy"));
+  assert.equal((await readBundle({ ...repo, bundleVersion: "v1" })).toString(), "legacy");
+});

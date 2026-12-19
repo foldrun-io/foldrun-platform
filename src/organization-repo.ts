@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { s3Config, s3Request } from "../../foldrun-core/src/storage.ts";
 import { ormRequired, tx, type Db } from "./db.ts";
@@ -23,15 +23,38 @@ function storage() {
   return { ...cfg, bucket: cfg.bucket + "-git" };
 }
 
-const bundleKey = (repo: RepoHead) => `organization-repos/${repo.id}/main.bundle`;
+// An uploaded candidate must never make the live database pin noncurrent.
+const bundleKey = (repo: RepoHead, file: string) => `organization-repos/${repo.id}/${file}.bundle`;
+const retirement = (tenant: string, key: string) => ({ tenant, kind: "organization-git-retire", key });
+function pinnedObject(repo: RepoHead) {
+  const pin = repo.bundleVersion!;
+  const split = /^object:([a-f0-9-]{36}):(.+)$/.exec(pin);
+  return { key: bundleKey(repo, split?.[1] ?? "main"), version: split?.[2] ?? pin };
+}
 
-export async function writeBundle(repo: RepoHead, bytes: Buffer, signal?: AbortSignal) {
+// DELETE without a version ID leaves the bytes as a noncurrent version.
+// The database intent survives a crash or storage outage and is retried.
+export async function retireGitBundles() {
+  const cfg = storage();
+  if (!cfg) return;
+  await tx(async db => {
+    const records = await db.select().from(platformMarks).where(and(eq(platformMarks.kind, "organization-git-retire"),
+      lt(platformMarks.updatedAt, new Date(Date.now() - 60_000)))).limit(20).for("update", { skipLocked: true });
+    for (const row of records) {
+      const res = await s3Request(cfg, "DELETE", row.key, undefined, undefined, {}, AbortSignal.timeout(10000));
+      if (!res.ok) throw new Error("Could not retire Git bundle");
+      await db.delete(platformMarks).where(and(eq(platformMarks.kind, row.kind), eq(platformMarks.tenant, row.tenant), eq(platformMarks.key, row.key)));
+    }
+  });
+}
+
+export async function writeBundle(repo: RepoHead, bytes: Buffer, signal?: AbortSignal, objectId = randomUUID()) {
   const cfg = storage();
   if (cfg) {
-    const result = await s3Request(cfg, "PUT", bundleKey(repo), bytes, "application/octet-stream", {}, signal);
+    const result = await s3Request(cfg, "PUT", bundleKey(repo, objectId), bytes, "application/octet-stream", {}, signal);
     const version = result.headers.get("x-amz-version-id");
     if (!result.ok || !version || version === "null") throw new Error("Repository bundle needs versioned object storage");
-    return version;
+    return "object:" + objectId + ":" + version;
   }
   const dir = path.join(dataRoot(), ".organization-repos", repo.id);
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -50,8 +73,9 @@ export async function readBundle(repo: RepoHead, signal?: AbortSignal) {
   if (!repo.bundleVersion || !repo.mainSha) throw new Error("Repository has no pinned bundle");
   const cfg = storage();
   if (!cfg) return fs.readFile(path.join(dataRoot(), ".organization-repos", repo.id, repo.bundleVersion));
-  const res = await s3Request(cfg, "GET", bundleKey(repo), undefined, undefined, {}, signal, { query: { versionId: repo.bundleVersion } });
-  if (!res.ok || res.headers.get("x-amz-version-id") !== repo.bundleVersion) throw new Error("Pinned repository bundle unavailable");
+  const { key, version } = pinnedObject(repo);
+  const res = await s3Request(cfg, "GET", key, undefined, undefined, {}, signal, { query: { versionId: version } });
+  if (!res.ok || res.headers.get("x-amz-version-id") !== version) throw new Error("Pinned repository bundle unavailable");
   return Buffer.from(await res.arrayBuffer());
 }
 
@@ -107,19 +131,32 @@ export async function landReceipt(base: RepoHead, owner: string, sha: string) {
 export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, change: {
   actor: string; projects: string[]; outboxId?: number; localReceipt?: string; push?: boolean; proposal?: { ref: string; owner: string; sha: string }; land?: LandRecord;
 }, signal?: AbortSignal) {
-  const version = await writeBundle(base, bytes, signal);
-  const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length, bundleVersion: version };
+  const file = randomUUID();
+  const candidate = storage() && retirement(base.tenant, bundleKey(base, file));
+  if (candidate) await ormRequired().insert(platformMarks).values({ ...candidate, data: true });
+  let version: string | undefined;
+  const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length };
   try {
     await tx(async db => {
+      if (candidate) {
+        // Hold the cleanup intent until commit. Rollback leaves it for the worker.
+        const taken = await db.delete(platformMarks).where(and(eq(platformMarks.tenant, candidate.tenant),
+          eq(platformMarks.kind, candidate.kind), eq(platformMarks.key, candidate.key))).returning({ key: platformMarks.key });
+        if (!taken.length) throw new RepoRace();
+      }
+      version = await writeBundle(base, bytes, signal, file);
       // Deploy journals can acquire organization-source while applying a tree.
       // Take the publication lock first so a publisher cannot block that journal.
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-main:" + base.tenant}, 0))`);
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
       if ((change.push || change.proposal || change.land) && await pendingSource(base.tenant, db)) throw new RepoRace();
-      const updated = await db.update(repos).set(next).where(and(eq(repos.id, base.id),
+      const updated = await db.update(repos).set({ ...next, bundleVersion: version }).where(and(eq(repos.id, base.id),
         eq(repos.generation, base.generation), base.mainSha ? eq(repos.mainSha, base.mainSha) : isNull(repos.mainSha),
         base.bundleVersion ? eq(repos.bundleVersion, base.bundleVersion) : isNull(repos.bundleVersion))).returning({ id: repos.id });
       if (!updated.length) throw new RepoRace();
+      if (candidate && base.bundleVersion) await db.insert(platformMarks).values({
+        ...retirement(base.tenant, pinnedObject(base).key), data: true,
+      });
       if (change.outboxId !== undefined) {
         const taken = await db.delete(outbox).where(and(eq(outbox.tenant, base.tenant), eq(outbox.id, change.outboxId))).returning({ id: outbox.id });
         if (!taken.length) throw new RepoRace();
@@ -150,7 +187,7 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
   } catch (err) {
     if (err instanceof RepoRace) throw err;
     const [current] = await ormRequired().select().from(repos).where(eq(repos.id, base.id));
-    if (current?.bundleVersion !== version) throw err;
+    if (!version || current?.bundleVersion !== version) throw err;
   }
-  return { ...base, ...next };
+  return { ...base, ...next, bundleVersion: version! };
 }

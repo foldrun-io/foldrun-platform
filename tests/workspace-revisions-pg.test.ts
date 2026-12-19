@@ -75,6 +75,20 @@ if (!url) {
     assert.ok(Number(pgSyncOne("SELECT count(*) AS n FROM workspace_revisions WHERE tenant = $1 AND workspace = $2", [T, W]).rows[0].n) >= 3);
   });
 
+  test("workspace writes still commit while built-in Git skips its outbox", async t => {
+    const prior = process.env.FOLDRUN_GIT_ENABLED;
+    process.env.FOLDRUN_GIT_ENABLED = "false";
+    t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
+    const { writeWorkspaceFile } = await import("../../foldrun-core/src/store.ts");
+    const { flushRevisions, readAtHead } = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { db } = await import("../src/db.ts");
+    writeWorkspaceFile(T, W, "AGENTS.md", "Changed instructions");
+    assert.equal((await flushRevisions({ tenant: T, workspace: W })).pending, 0);
+    assert.equal((await readAtHead(T, W, "AGENTS.md"))?.toString(), "Changed instructions\n");
+    const queued = await db()!.query("SELECT id FROM organization_repo_outbox WHERE tenant=$1 AND project=$2", [T, W]);
+    assert.equal(queued.rowCount, 0);
+  });
+
   test("a fresh pod recovers a push receipt after later revisions land", async () => {
     const store = await import("../../foldrun-core/src/store.ts");
     const wr = await import("../../foldrun-core/src/workspace-revisions.ts");
