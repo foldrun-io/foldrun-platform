@@ -2,7 +2,7 @@
 // connection so the job sequence is also the order pushes were accepted.
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { listWorkspaceNames } from "../../foldrun-core/src/store.ts";
-import { databaseEnabled, ormRequired, tx, withNamedLock } from "./db.ts";
+import { databaseEnabled, ormRequired, tx, tryNamedLock } from "./db.ts";
 import { repoConnections, gitlabRepoHooks as hooks, repoDeliveries, repoPushJobs as jobs } from "./schema.ts";
 import type { RepoConnection } from "./repo-connections.ts";
 import { readRepoLink, type RepoLink } from "./repo-links.ts";
@@ -97,19 +97,22 @@ export async function saveProviderCheck(job: PushJob, id: number) {
 export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string }>) {
   const db = ormRequired();
   const pending = await db.select({ project: jobs.project, tenant: jobs.tenant }).from(jobs)
-    .where(sql`${jobs.status} IN ('queued','in_progress')`).orderBy(jobs.id).limit(1);
-  if (!pending[0]) return;
-  const { tenant, project } = pending[0];
-  await withNamedLock("repo-deploy:" + JSON.stringify([tenant, project]), async lock => {
-    const [job] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project),
-      sql`${jobs.status} IN ('queued','in_progress')`)).orderBy(jobs.id).limit(1);
-    if (!job) return;
-    // A lost process may have finished the filesystem swap. Never automatically
-    // run its hooks or swap again. An editor can retry the recorded commit.
-    if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress' WHERE id = $1", [job.id]);
-    const outcome = await run(job).catch(() => ({ status: "failed", reason: "Deploy failed. Check the repository connection and project." }));
-    await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3 WHERE id = $1", [job.id, outcome.status, outcome.reason ?? null]);
-  });
+    .where(sql`${jobs.status} IN ('queued','in_progress')`)
+    .groupBy(jobs.tenant, jobs.project).orderBy(sql`min(${jobs.id})`).limit(32);
+  for (const { tenant, project } of pending) {
+    const worked = await tryNamedLock("repo-deploy:" + JSON.stringify([tenant, project]), async lock => {
+      const [job] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project),
+        sql`${jobs.status} IN ('queued','in_progress')`)).orderBy(jobs.id).limit(1);
+      if (!job) return;
+      // A lost process may have finished the filesystem swap. Never automatically
+      // run its hooks or swap again. An editor can retry the recorded commit.
+      if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress' WHERE id = $1", [job.id]);
+      const outcome = await run(job).catch(() => ({ status: "failed", reason: "Deploy failed. Check the repository connection and project." }));
+      await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3 WHERE id = $1", [job.id, outcome.status, outcome.reason ?? null]);
+      return true;
+    });
+    if (worked) return;
+  }
 }
 
 export async function hooksForConnection(connectionId: string) {
