@@ -75,6 +75,19 @@ if (!url) {
     assert.ok(Number(pgSyncOne("SELECT count(*) AS n FROM workspace_revisions WHERE tenant = $1 AND workspace = $2", [T, W]).rows[0].n) >= 3);
   });
 
+  test("a fresh pod recovers a push receipt after later revisions land", async () => {
+    const store = await import("../../foldrun-core/src/store.ts");
+    const wr = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { dropLocalHistory } = await import("../../foldrun-core/src/history.ts");
+    const id = "push-417";
+    store.saveWorkspace(T, W, [{ path: "AGENTS.md", content: "# Pushed" }], { operationId: id, forceRevision: true });
+    store.writeWorkspaceFile(T, W, "memory/later.md", "later", { by: "user:test" });
+    assert.equal((await wr.flushRevisions({ tenant: T, workspace: W })).pending, 0);
+    dropLocalHistory(T, W);
+    assert.equal(await wr.sourceOperationCommitted(T, W, id), true);
+    assert.equal(await wr.sourceOperationCommitted(T, W, "push-418"), false);
+  });
+
   test("two processes' worth of writers to different workspaces and one to the same all land, in order, with no duplicate", async () => {
     const store = await import("../../foldrun-core/src/store.ts");
     const wr = await import("../../foldrun-core/src/workspace-revisions.ts");

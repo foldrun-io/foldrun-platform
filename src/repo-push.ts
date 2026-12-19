@@ -95,7 +95,7 @@ export async function applyCurrentPush<T>(job: PushJob, stale: Error, write: () 
 export async function saveProviderCheck(job: PushJob, id: number) {
   await ormRequired().update(jobs).set({ providerCheckId: String(id) }).where(eq(jobs.id, job.id));
 }
-export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string; sourceRace?: boolean }>) {
+export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string; sourceRace?: boolean; reportPending?: boolean }>) {
   const db = ormRequired();
   // Only a project's oldest job may run. Omit sleeping heads before the batch
   // limit, unless a newer automatic delivery can supersede one immediately.
@@ -116,7 +116,9 @@ export async function workPush(run: (job: PushJob) => Promise<{ status: string; 
       // A lost process may have finished the filesystem swap. Never automatically
       // run its hooks or swap again. An editor can retry the recorded commit.
       if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress', retry_at = NULL WHERE id = $1", [job.id]);
-      const outcome = await run(job).catch(() => ({ status: "failed", sourceRace: false, reason: "Deploy failed. Check the repository connection and project." }));
+      // A thrown error may follow a successful swap. Keep the durable claim
+      // until a worker can read the revision and decide the outcome.
+      const outcome = await run(job);
       if (outcome.status === "queued") {
         // Start the budget on the first refusal. Space attempts 5–60 seconds
         // apart, and wake by the deadline even if the next interval is longer.
@@ -129,11 +131,30 @@ export async function workPush(run: (job: PushJob) => Promise<{ status: string; 
           FROM wait WHERE id = $1`, [job.id, outcome.reason, RUN_WAIT_MS, !!outcome.sourceRace]);
         return true;
       }
-      await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3 WHERE id = $1", [job.id, outcome.status, outcome.reason ?? null]);
+      await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3, retry_at = CASE WHEN $4 THEN now() + interval '1 minute' END WHERE id = $1",
+        [job.id, outcome.status, outcome.reason ?? null, !!outcome.reportPending]);
       return true;
     });
     if (worked) return;
   }
+}
+
+/** A terminal job with retry_at set is its own pending provider notification. */
+export async function retryPushReports(send: (job: PushJob) => Promise<void>) {
+  if (!databaseEnabled()) return;
+  const db = ormRequired();
+  const pending = sql`${jobs.status} NOT IN ('queued','in_progress') AND ${jobs.retryAt} <= now()`;
+  const due = await db.select({ id: jobs.id }).from(jobs).where(pending).orderBy(jobs.retryAt).limit(8);
+  for (const { id } of due) await tryNamedLock("push-report:" + id, async lock => {
+    const [job] = await db.select().from(jobs).where(and(eq(jobs.id, id), pending));
+    if (!job) return;
+    try { await send(job); }
+    catch {
+      await lock.query("UPDATE repo_push_jobs SET retry_at = now() + interval '5 minutes' WHERE id=$1", [id]);
+      return;
+    }
+    await lock.query("UPDATE repo_push_jobs SET retry_at=NULL WHERE id=$1", [id]);
+  });
 }
 
 export async function hooksForConnection(connectionId: string) {

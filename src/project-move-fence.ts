@@ -1,3 +1,5 @@
+import { listTenants } from "../../foldrun-core/src/store.ts";
+import { projectOperation, projectOperations } from "./project-lifecycle.ts";
 import { sql } from "drizzle-orm";
 import { pgSyncOne } from "./pg-sync.ts";
 import { databaseEnabled, db, type Db } from "./db.ts";
@@ -46,7 +48,12 @@ export function projectMoveGeneration(tenant: string, project: string): string {
   return row?.move_id ? `${row.move_id}:${row.instance ?? "retired"}` : "";
 }
 
-export async function assertProjectMoveAccess(tenant: string, project: string, write: boolean, create = false) {
+export async function assertProjectMoveAccess(tenant: string, project: string, write: boolean, create = false, resumeId?: string) {
+  const operation = projectOperation(tenant, project);
+  if (operation && operation.id !== resumeId) {
+    if (write) throw new ProjectMoving();
+    throw Object.assign(new Error("Project not found."), { status: 404 });
+  }
   const pool = db();
   if (!pool) return;
   const { rows } = await pool.query<{ status: string; source_side: boolean; head: boolean; cleaned: boolean }>(`
@@ -72,12 +79,15 @@ export async function assertProjectMoveAccess(tenant: string, project: string, w
 
 export async function schedulerMoveFences() {
   const pool = db();
-  if (!pool) return new Set<string>();
+  if (!pool) return new Set(listTenants().flatMap(tenant => projectOperations(tenant).flatMap(op =>
+    (op.to ? [op.project, op.to] : [op.project]).map(project => tenant + "/" + project))));
   const { rows } = await pool.query<{ key: string }>(`
     SELECT source || '/' || project AS key FROM project_moves m WHERE status='moving' OR (status='moved'
       AND NOT EXISTS (SELECT 1 FROM workspace_heads h WHERE h.tenant=m.source AND h.workspace=m.project AND h.scope='workspace'))
     UNION SELECT target || '/' || reserved_name FROM project_moves
       WHERE status='moving' OR (status='failed' AND detail->'execution'->>'phase'='cleanup')
+    UNION SELECT tenant || '/' || key FROM platform_marks WHERE kind='project-lifecycle'
+    UNION SELECT tenant || '/' || (data->>'to') FROM platform_marks WHERE kind='project-lifecycle' AND data->>'to' IS NOT NULL
     UNION SELECT r.tenant || '/' || r.workspace FROM platform_marks m
       JOIN workspace_revisions r ON r.tenant=m.tenant AND r.id=m.key AND r.scope='workspace'
       JOIN workspace_heads h ON h.tenant=r.tenant AND h.workspace=r.workspace AND h.scope=r.scope
@@ -88,7 +98,8 @@ export async function schedulerMoveFences() {
 
 export async function projectMoveNames(tenant: string, ignoring?: string) {
   const pool = db();
-  if (!pool) return { reserved: new Set<string>(), retired: new Set<string>(), cleaning: new Set<string>() };
+  const local = projectOperations(tenant).flatMap(op => op.to ? [op.project, op.to] : [op.project]);
+  if (!pool) return { reserved: new Set(local), retired: new Set(local), cleaning: new Set(local) };
   const { rows } = await pool.query<{ status: string; name: string; cleaning: boolean }>(`
     SELECT 'moving' AS status, reserved_name AS name, false AS cleaning FROM project_moves
     WHERE target=$1 AND id IS DISTINCT FROM $2 AND (status='moving' OR (status='failed' AND detail->'execution'->>'phase'='cleanup'))
@@ -96,8 +107,8 @@ export async function projectMoveNames(tenant: string, ignoring?: string) {
       AND NOT EXISTS (SELECT 1 FROM workspace_heads h WHERE h.tenant=m.source AND h.workspace=m.project AND h.scope='workspace')
   `, [tenant, ignoring ?? null]);
   return {
-    reserved: new Set(rows.filter((r) => r.status === "moving").map((r) => r.name)),
-    retired: new Set(rows.filter((r) => r.status === "moved").map((r) => r.name)),
+    reserved: new Set([...local, ...rows.filter((r) => r.status === "moving").map((r) => r.name)]),
+    retired: new Set([...local, ...rows.filter((r) => r.status === "moved").map((r) => r.name)]),
     cleaning: new Set(rows.filter((r) => r.cleaning).map((r) => r.name)),
   };
 }

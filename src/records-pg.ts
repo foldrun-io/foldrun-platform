@@ -791,12 +791,14 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       return r.rows.map(fileRecord);
     },
     filePutCommitsDoc: true,
-    filePut(tenant, workspace, f: FileRecord, doc) {
+    filePutCommitsEvent: true,
+    filePut(tenant, workspace, f: FileRecord, doc, event) {
       const statements: Stmt[] = [{
         text: `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by", secret) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha = EXCLUDED.sha, size = EXCLUDED.size, mime = EXCLUDED.mime, updated_at = EXCLUDED.updated_at, "by" = EXCLUDED."by", secret = EXCLUDED.secret`,
         values: [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by, f.secret ?? null],
       }];
+      if (event) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, event.kind, event.key, JSON.stringify(event.data)] });
       if (doc) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, doc.kind, doc.key, JSON.stringify(doc.data)] });
       pgSync(statements, { fence: held.getStore() });
     },

@@ -5,7 +5,7 @@ import { inArray, sql } from "drizzle-orm";
 import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 import { migrate, ormRequired } from "../src/db.ts";
 import { repoPushJobs } from "../src/schema.ts";
-import { workPush } from "../src/repo-push.ts";
+import { retryPushReports, workPush } from "../src/repo-push.ts";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
 const skip = !url && "needs FOLDRUN_TEST_DATABASE_URL";
@@ -88,4 +88,22 @@ test("waiting backs off across ticks, keeps project order and yields to a newer 
   });
   await tick();
   assert.deepEqual(seen, [second.id, first.id, first.id, latest.id]);
+});
+
+test("terminal provider reports survive a failed retry without running deploy again", { skip }, async () => {
+  const job = await enqueue(tenants[0], "report");
+  const sameJob = inArray(repoPushJobs.id, [job.id]);
+  const due = () => ormRequired().update(repoPushJobs).set({ retryAt: new Date(0) }).where(sameJob);
+  await workPush(async () => ({ status: "success", reportPending: true }));
+  await due();
+  await retryPushReports(async () => { throw new Error("provider unavailable"); });
+  const [waiting] = await ormRequired().select().from(repoPushJobs).where(sameJob);
+  assert.ok(waiting.retryAt && waiting.retryAt.getTime() > Date.now());
+  await due();
+  const reported: number[] = [];
+  const send = async (row: typeof job) => { assert.equal(row.status, "success"); reported.push(row.id); };
+  await retryPushReports(send);
+  await retryPushReports(send);
+  await workPush(async () => assert.fail("terminal deploy ran again"));
+  assert.deepEqual(reported, [job.id]);
 });

@@ -55,3 +55,28 @@ test("what is refused: too big, not an image, a path for an id", () =>
     assert.throws(() => setAvatar("acme", "user", "../x", PNG), /invalid avatar id/);
     assert.throws(() => setAvatar("acme", "user", "u1", Buffer.alloc(0)), /empty/);
   }));
+
+test("a reader sees the previous image while a replacement is being written", (t) =>
+  withData(() => {
+    setAvatar("acme", "user", "one", PNG);
+    const write = fs.writeFileSync;
+    let observed: Buffer | undefined;
+    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => {
+      observed = readAvatar("acme", "user", "one")?.bytes;
+      return write(...args);
+    });
+    setAvatar("acme", "user", "one", JPG);
+    assert.deepEqual(observed, PNG);
+  }));
+
+test("a legacy avatar remains readable through its first canonical replacement", () =>
+  withData(() => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme", "avatars");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "user-one.png"), PNG);
+    assert.deepEqual(readAvatar("acme", "user", "one")?.bytes, PNG);
+    assert.ok(avatarUrl("acme", "user", "one"));
+    setAvatar("acme", "user", "one", WEBP);
+    assert.deepEqual(readAvatar("acme", "user", "one")?.bytes, WEBP);
+    assert.deepEqual(fs.readdirSync(dir), ["user-one.image"]);
+  }));

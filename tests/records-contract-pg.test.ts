@@ -44,6 +44,42 @@ if (!url) {
     return { port: pgRecords({ routed: false }), done() {} };
   });
 
+  test("[postgres] upload publication, ticket and event commit together", async () => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const port = pgRecords({ routed: false });
+    const tenant = "atomic-upload", workspace = "desk";
+    const file = { path: "a.txt", sha: "first", size: 1, mime: "text/plain", updatedAt: new Date().toISOString(), by: "test" };
+    const ticket = { kind: "tickets", key: "ticket", data: { consumed: true } };
+    const event = { kind: "storage-upload-events", key: "event", data: { path: file.path } };
+    try {
+      port.filePut(tenant, workspace, file, ticket, event);
+      assert.deepEqual(port.docs!.get(tenant, workspace, event.kind, event.key), event.data);
+      assert.deepEqual(port.docs!.get(tenant, workspace, ticket.kind, ticket.key), ticket.data);
+      // Fail the last SQL statement after the replacement file and event writes.
+      assert.throws(() => port.filePut(tenant, workspace, { ...file, sha: "second" },
+        { ...ticket, kind: null as unknown as string }, { ...event, key: "failed" }));
+      assert.equal(port.fileList(tenant, workspace)[0].sha, "first");
+      assert.ok(!port.docs!.get(tenant, workspace, event.kind, "failed"));
+    } finally { port.workspaceDrop(tenant, workspace); }
+  });
+
+  test("[postgres] a pending rename reserves both names through phase changes", async () => {
+    const { saveProjectOperation, finishProjectOperation, projectOperation } = await import("../src/project-lifecycle.ts");
+    const { assertProjectMoveAccess, schedulerMoveFences } = await import("../src/project-move-fence.ts");
+    const op = { id: "rename-test", tenant: "atomic-project", project: "from", to: "dest", actor: "test", phase: "prepare", webhookFlows: [] };
+    try {
+      saveProjectOperation(op);
+      for (const name of [op.project, op.to]) {
+        await assert.rejects(assertProjectMoveAccess(op.tenant, name, true), { status: 409 });
+        assert.ok((await schedulerMoveFences()).has(op.tenant + "/" + name));
+      }
+      saveProjectOperation({ ...op, phase: "references" });
+      assert.equal(projectOperation(op.tenant, op.to)?.phase, "references");
+      await assertProjectMoveAccess(op.tenant, op.project, true, false, op.id);
+    } finally { finishProjectOperation(op); }
+    await assertProjectMoveAccess(op.tenant, op.to, true);
+  });
+
   test("[postgres] attachment lookup isolates tenant, project and file ID", async () => {
     const { pgRecords } = await import("../src/records-pg.ts");
     const { apiFilePath, newFileId } = await import("../../foldrun-core/src/api-files.ts");
