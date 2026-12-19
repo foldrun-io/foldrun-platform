@@ -149,3 +149,67 @@ test("a project's link lives in its folder, is checked, and goes with its connec
   assert.equal(links.clearRepoLink(tenant, "ops"), true);
   assert.equal(links.clearRepoLink(tenant, "ops"), false);
 });
+
+test("file installations refuse an actionable push and retain no delivery claim", async () => {
+  const { receivePush } = await import("../src/repo-push.ts");
+  const tenant = "file-push";
+  const { connection } = await rc.bindGithubInstallation({ tenant, brand: "foldrun", installationId: "118287", account: "org", accountType: "Organization", createdBy: "creator" });
+  fs.mkdirSync(workspaceDir(tenant, "app"), { recursive: true });
+  const link = { connectionId: connection.id, provider: "github" as const, repo: "org/site", repoId: "1", branch: "main", linkedBy: "editor", linkedAt: "now" };
+  links.writeRepoLink(tenant, "app", link);
+  const push = { delivery: "github:foldrun:file-push", fingerprint: "123", repo: link.repo, repoId: link.repoId, ref: "refs/heads/main", pusher: "ci", sha: "b".repeat(40) };
+  await assert.rejects(receivePush(connection, push), /Postgres/);
+  links.writeRepoLink(tenant, "app", { ...link, deployOnPush: false, path: "deploy/desk" });
+  assert.deepEqual(await receivePush(connection, push), { duplicate: false, queued: 0 });
+  assert.deepEqual(await receivePush(connection, push), { duplicate: true, queued: 0 });
+  for (const path of ["../outside", "/abs", "nested//app", "a/./b", "a\\b", ".git/config", "C:/app"]) {
+    assert.throws(() => links.writeRepoLink(tenant, "app", { ...link, path }), status(400), path);
+  }
+});
+
+test("Postgres push fan-out deduplicates concurrent deliveries and fences stale commits", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL" }, async () => {
+  const u = new URL(url!);
+  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  const tenant = "push-" + Date.now();
+  try {
+    const { migrate, ormRequired } = await import("../src/db.ts");
+    const { sql, eq } = await import("drizzle-orm");
+    const { repoPushJobs } = await import("../src/schema.ts");
+    const { receivePush, projectPushes, applyCurrentPush, retryPush } = await import("../src/repo-push.ts");
+    await migrate();
+    const db = ormRequired();
+    await Promise.all([1,2,3,4].map(() => db.execute(sql`SELECT pg_sleep(0.05)`)));
+    const { connection } = await rc.bindGithubInstallation({ tenant, brand: "foldrun", installationId: String(Date.now()), account: "org", accountType: "Organization", createdBy: "gone" });
+    for (const [name, branch, deployOnPush] of [["one", "main", true], ["two", "main", true], ["third", "main", false], ["four", "other", true]] as const) {
+      fs.mkdirSync(workspaceDir(tenant, name), { recursive: true });
+      links.writeRepoLink(tenant, name, { connectionId: connection.id, provider: "github", repo: "org/app", repoId: "42", branch, deployOnPush, linkedBy: "gone", linkedAt: "now" });
+    }
+    const push = { delivery: "github:foldrun:" + tenant, fingerprint: "body1", repo: "org/app", repoId: "42", ref: "refs/heads/main", pusher: "external", sha: "a".repeat(40) };
+    // Force a real insert failure after the receipt insert. The same delivery
+    // must still be actionable, with neither a receipt nor partial fan-out.
+    await assert.rejects(receivePush(connection, { ...push, pusher: null as unknown as string }));
+    const received = await Promise.all([1,2,3,4].map(() => receivePush(connection, push)));
+    assert.equal(received.filter(r => r.queued === 2).length, 1);
+    assert.equal(received.filter(r => r.duplicate).length, 3);
+    assert.equal((await receivePush(connection, { ...push, delivery: push.delivery + "-copy" })).queued, 0);
+    assert.equal((await projectPushes(tenant, "two")).length, 1);
+    assert.equal((await projectPushes(tenant, "third")).length, 0);
+    assert.equal((await projectPushes(tenant, "four")).length, 0);
+    const [old] = await projectPushes(tenant, "one");
+    await db.update(repoPushJobs).set({ status: "in_progress" }).where(eq(repoPushJobs.id, old.id));
+    assert.equal(await applyCurrentPush(old, Error("stale job"), () => "applied"), "applied");
+    await receivePush(connection, { ...push, delivery: push.delivery + "-next", fingerprint: "body2", sha: "b".repeat(40) });
+    await assert.rejects(applyCurrentPush(old, Error("stale job"), () => assert.fail("stale swap")), /stale job/);
+    await assert.rejects(retryPush(tenant, "two", old.id, false), status(404));
+    assert.equal((await retryPush(tenant, "one", old.id, false)).manual, true);
+    const deletion = await receivePush(connection, { ...push, delivery: push.delivery + "-delete", fingerprint: "deleted", sha: "0".repeat(40) });
+    assert.equal(deletion.queued, 0);
+    const [ignored] = await projectPushes(tenant, "one");
+    assert.equal(ignored.status, "ignored");
+    await assert.rejects(retryPush(tenant, "one", ignored.id, false), status(404));
+    assert.equal((await receivePush(connection, { ...push, delivery: push.delivery + "-tag", fingerprint: "tag", ref: "refs/tags/v1" })).queued, 0);
+  } finally {
+    try { await rc.deleteTenantRepoConnections(tenant); } finally { delete process.env.FOLDRUN_DATABASE_URL; }
+  }
+});
