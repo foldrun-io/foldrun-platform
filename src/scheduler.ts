@@ -1,3 +1,5 @@
+import { withSchedulerFence } from "../../foldrun-core/src/flow-rename-state.ts";
+import { recoverSchedulerChange } from "../../foldrun-core/src/deploy-journal.ts";
 // Cron scheduler for flows with `trigger: schedule`.
 //
 // A single interval ticks every 30s, scans every tenant's flows, and starts
@@ -1041,7 +1043,19 @@ function deployedFlow(tenant: string, workspace: string, name: string, file?: st
   return readFlow(tenant, workspace, name) ?? undefined;
 }
 
+let seenFlowChange = "";
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
+  return withSchedulerFence(async () => {
+    const generation = await recoverSchedulerChange();
+    if (generation !== seenFlowChange) {
+      resetCatalogue();
+      seenFlowChange = generation;
+    }
+    return tickUnderFence(now, opts);
+  });
+}
+
+async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   if (!(await holdsSchedulerLease(now.getTime()))) {
     // trigger: websocket (FOL-686): the connections go with the scheduler.
     // A pod that lost it lets them go, and their leases, for the new holder.

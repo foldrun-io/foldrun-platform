@@ -38,7 +38,13 @@ test("an account's tick fires only its due flows and pins queued effort, includi
     assert.equal(state().lastFired["other/desk/nightly"], otherSeen, "another account's schedule is not touched");
     assert.deepEqual(listRuns("acme", "desk").map(run => run.effortOverride), ["high"]);
 
+    const { renameWorkspaceFile } = await import("../../foldrun-core/src/store.ts");
+    renameWorkspaceFile("acme", "desk", "flows/nightly.md", "flows/morning.md");
+    assert.equal(state().lastFired["acme/desk/nightly"], undefined);
+    assert.deepEqual(await tick(new Date(t0.getTime() + 60_000), {tenant: "acme"}), []);
     const all = await tick(new Date(t0.getTime() + 120_000));
+    assert.deepEqual(all.filter(d => d.tenant === "acme").map(d => d.flow.name), ["morning"]);
+    assert.deepEqual(listRuns("acme","desk").map(r => r.flow).sort(), ["morning","nightly"]);
     assert.ok(all.some((d) => d.tenant === "other"), "the full tick still fires the other account");
     assert.deepEqual(listRuns("other", "desk").map(run => run.effortOverride), [null]);
   } finally {

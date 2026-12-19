@@ -1,3 +1,4 @@
+import { callbackIdentity } from "../../foldrun-core/src/flow-identity.ts";
 // Starting a flow on request — one function for every door a caller can
 // knock on: POST /v1/projects/<ws>/flows/<f>/run (a person, a key, the CLI)
 // and A2A's SendMessage (an outside agent, foldrun-web server/a2a-service.ts).
@@ -96,7 +97,8 @@ export { runOfA2aTask };
 
 /** A run of this flow that is live now, or null — what `overlap: skip` holds to. */
 export function liveRunOf(tenant: string, workspace: string, flowName: string): string | null {
-  return listRunSummaries(tenant, workspace).find((r) => r.flow === flowName && LIVE.has(r.status))?.id ?? null;
+  const id = callbackIdentity(tenant, workspace, flowName);
+  return listRunSummaries(tenant, workspace).find((r) => (r.flowIdentity ?? r.flow) === id && LIVE.has(r.status))?.id ?? null;
 }
 
 // This process's queue per flow: the advisory lock serialises pods, but two

@@ -585,8 +585,9 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 ORDER BY started_at DESC, run_id DESC", [tenant, workspace]);
       return r.rows.map((x) => asRun(x.record));
     },
-    runRecent(tenant, workspace, flow, limit) {
-      const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND flow = $3 ORDER BY started_at DESC, run_id DESC LIMIT $4", [tenant, workspace, flow, limit]);
+    runRecent(tenant, workspace, flow, limit, stableIdentity) {
+      const column = stableIdentity ? "coalesce(summary->>'flowIdentity', flow)" : "flow";
+      const r = pgSyncOne(`SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND ${column} = $3 ORDER BY started_at DESC, run_id DESC LIMIT $4`, [tenant, workspace, flow, limit]);
       return r.rows.map((x) => asRun(x.record));
     },
     runsSince(tenant, workspace, sinceMs) {
@@ -811,6 +812,38 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       if (event) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, event.kind, event.key, JSON.stringify(event.data)] });
       if (doc) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, doc.kind, doc.key, JSON.stringify(doc.data)] });
       pgSync(statements, { fence: held.getStore() });
+    },
+    moveFlowState(tenant, workspace, moves) {
+      const statements: Stmt[] = [];
+      for (const {from, to, oldDigest, newDigest} of moves) {
+        const values = [tenant, workspace, from, to];
+        statements.push({
+          text: "UPDATE flow_state SET flow = $4 || substr(flow, length($3) + 1) WHERE tenant = $1 AND workspace = $2 AND (flow = $3 OR starts_with(flow, $3 || '@'))",
+          values,
+        }, {
+          text: "UPDATE workspace_docs SET key = $4 WHERE tenant = $1 AND workspace = $2 AND kind = 'hook' AND key = $3",
+          values,
+        }, {
+          // A transferred project's publication was reviewed for exact bytes.
+          // Carry that review only when the old definition still matched it.
+          text: `UPDATE platform_marks SET data = jsonb_set(data, '{a2a}',
+              ((data->'a2a') - $3::text - $4::text) ||
+              CASE WHEN data->'a2a'->>$3 = $5 THEN jsonb_build_object($4::text, $6::text) ELSE '{}'::jsonb END)
+            WHERE tenant=$1 AND kind='project-move-setup' AND (data->'a2a') ? $3 AND key=(
+              SELECT id FROM workspace_revisions WHERE tenant=$1 AND workspace=$2 AND scope='workspace' ORDER BY seq LIMIT 1)`,
+          values: [...values, oldDigest, newDigest],
+        });
+      }
+      pgSync(statements, { fence: held.getStore() });
+    },
+    hasFlowCursor(tenant, workspace, name) {
+      return pgSyncOne("SELECT 1 FROM flow_state WHERE tenant = $1 AND workspace = $2 AND (flow = $3 OR starts_with(flow, $3 || '@')) LIMIT 1", [tenant, workspace, name]).rows.length > 0;
+    },
+    fileRename(tenant, workspace, moves) {
+      pgSync([{
+        text: 'UPDATE workspace_files f SET path = m.new_path FROM unnest($3::text[], $4::text[]) AS m(old_path, new_path) WHERE f.tenant = $1 AND f.workspace = $2 AND f.path = m.old_path',
+        values: [tenant, workspace, moves.map(m => m.from), moves.map(m => m.to)],
+      }], { fence: held.getStore() });
     },
     fileDelete(tenant, workspace, path) {
       return one("DELETE FROM workspace_files WHERE tenant = $1 AND workspace = $2 AND path = $3", [tenant, workspace, path]).rowCount > 0;
