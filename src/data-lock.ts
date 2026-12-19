@@ -38,10 +38,9 @@ let sqlite: typeof import("node:sqlite") | null = null;
 // from nothing: the garbage collector closes it, and closing it lets go of the kernel lock while the holder
 // still runs. It did on Node 24 in CI, after FOL-574 merged; tests/data-lock.test.ts forces the collection.
 const holding = new Set<DatabaseSync>();
-async function openLock(): Promise<DatabaseSync> {
+async function openLock(file: string): Promise<DatabaseSync> {
   // Loaded only here, so an install with a database never loads it (Node 22 prints it as experimental).
   sqlite ??= await import("node:sqlite");
-  const file = dataLockFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const fresh = !fs.existsSync(file);
   const db = new sqlite.DatabaseSync(file);
@@ -70,8 +69,8 @@ const busy = (err: unknown) => /database is locked|SQLITE_BUSY/i.test(String((er
 export const dataLockTimeout = () =>
   Object.assign(new Error("the install's people files are busy — retry in a moment"), { status: 503, code: "data_lock_timeout" });
 
-async function acquire(until: number): Promise<() => void> {
-  const db = await openLock();
+async function acquire(until: number, file = dataLockFile()): Promise<() => void> {
+  const db = await openLock(file);
   let pause = 5;
   for (;;) {
     try {
@@ -106,6 +105,13 @@ async function acquire(until: number): Promise<() => void> {
       db.close();
     }
   };
+}
+
+/** A distinct file transaction for a store with its own lock order.
+ * Never steal the lock from a paused writer. Process exit releases it. */
+export async function withStoreLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const release = await acquire(Date.now() + waitMs(), file);
+  try { return await fn(); } finally { release(); }
 }
 
 /**
@@ -153,13 +159,17 @@ export async function withDataLock<T>(fn: () => T | Promise<T>): Promise<T> {
 }
 
 /** Write a data-root file whole: a temporary file beside it, renamed over, 0600. */
-export function writeFileWhole(file: string, text: string): void {
+export function writeFileWhole(file: string, text: string, durable = false): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.writeFileSync(tmp, text, { flag: "wx", mode: 0o600, flush: durable });
     ownedLike(tmp, fs.existsSync(file) ? file : path.dirname(file));
     fs.renameSync(tmp, file);
+    if (durable) {
+      const fd = fs.openSync(path.dirname(file), "r");
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    }
   } catch (err) {
     fs.rmSync(tmp, { force: true });
     throw err;

@@ -109,3 +109,23 @@ test("the policy says storage bytes are not in the archive when they live in S3"
     else process.env.FOLDRUN_STORAGE_DRIVER = prev;
   }
 });
+
+test("a restore request created during notification remains on the list", async (t) => {
+  await inTempData(async (root) => {
+    const input = { tenant: "acme", target: "yesterday", what: "runs", by: "a@b.c" };
+    const first = await createRestoreRequest(input);
+    const read = fs.readFileSync;
+    let concurrent: Promise<unknown> | undefined;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+      const snapshot = read(...args);
+      if (args[0] === path.join(root, "restore-requests.jsonl") && !concurrent) {
+        concurrent = createRestoreRequest(input);
+      }
+      return snapshot;
+    });
+    const marking = markRestoreRequestNotified(first.id, true);
+    concurrent ??= createRestoreRequest(input);
+    await Promise.all([marking, concurrent]);
+    assert.equal((await listRestoreRequests("acme")).length, 2);
+  });
+});

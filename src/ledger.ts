@@ -12,8 +12,8 @@
 // observability — the "Spent" tile with a paper trail — and the CLI never
 // sets it, so local runs are never refused. The hosted platform sets it.
 
+import { withStoreLock, writeFileWhole } from "./data-lock.ts";
 import fs from "node:fs";
-import crypto from "node:crypto";
 import { databaseEnabled, tx, type Db } from "./db.ts";
 import { appendDb, readLedgerDb, backfillLedger, runChargedDb, lockLedgerDb } from "./ledger-db.ts";
 import path from "node:path";
@@ -87,8 +87,10 @@ export interface LedgerEntry {
    *  line. `run:<id>` for a charge, `accrual:base-fee:<day>`,
    *  `pod:<kind>:<name>:<from>`, `grant:<marker>`. The database refuses a
    *  second row with the same key (ledger-db.ts); the file store checks
-   *  it with a marker. Absent on lines from before keys existed. */
+   *  it under its writer lock. Absent on lines from before keys existed. */
   key?: string;
+  /** Reconciliation facts committed with this entry, including zero-value receipts. */
+  receipt?: Record<string, unknown>;
   /** Why this line exists, finer than `kind`: a refund and an operator's
    *  goodwill credit are both adjustments, and a report that cannot tell
    *  them apart counts a refund as spend. Absent on lines from before it
@@ -368,16 +370,25 @@ export function edition(): "self-hosted" | "hosted" {
  * depending on the caller is how a ledger stops agreeing with itself.
  */
 export async function readLedger(tenant: string): Promise<LedgerEntry[]> {
-  if (databaseEnabled()) return readLedgerDb(tenant);
-  return readLedgerFile(tenant);
+  const book = databaseEnabled() ? await readLedgerDb(tenant) : readLedgerFile(tenant);
+  return book.filter(e => !(e.receipt && e.usd === 0));
 }
 
 /** The file, which stays the fallback and the thing backups already carry. */
 export function readLedgerFile(tenant: string): LedgerEntry[] {
-  const file = ledgerFile(tenant);
-  if (!fs.existsSync(file)) return [];
-  return fs
-    .readFileSync(file, "utf8")
+  return parseLedger(readLedgerText(tenant));
+}
+
+function readLedgerText(tenant: string): string {
+  try { return fs.readFileSync(ledgerFile(tenant), "utf8"); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  }
+}
+
+function parseLedger(contents: string): LedgerEntry[] {
+  return contents
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => {
@@ -395,13 +406,6 @@ export function readLedgerFile(tenant: string): LedgerEntry[] {
  * held a line for the same run or the same key, and nothing was written
  * anywhere.
  *
- * BOTH stores while a database is configured, DATABASE FIRST. The database
- * is where once-only is decided — a unique index is the only thing that
- * holds across worker pods — so it has to say yes before the file gets the
- * line, or the file would carry a charge the books refused. The file is
- * still what backups carry and what an install falls back to; a crash
- * between the two writes loses one file line, which the next backfill
- * cannot restore but also cannot double — the safe side.
  */
 export async function append(tenant: string, entry: LedgerEntry): Promise<boolean> {
   // With a database the table is the ledger and ledger.jsonl is not written
@@ -421,9 +425,7 @@ class AppendRefused extends Error {}
  * where a refusal or a crash between two separate writes would lose the
  * carry. One transaction: any entry whose run or key is already there
  * refuses the set and nothing is written (false). The file copy then gets
- * the lines in one write. Without a database the file is all there is, and
- * one write is not crash-proof (a full disk can cut it short): what needs
- * the guarantee — hosted billing — always runs with a database.
+ * the complete batch under its account lock by synced replacement.
  */
 export async function appendAll(tenant: string, entries: LedgerEntry[]): Promise<boolean> {
   if (!entries.length) return true;
@@ -449,8 +451,7 @@ export interface LedgerTail {
  *   3. the lines are inserted. `all`: one refused (its key or run is there)
  *      refuses the set; otherwise each lands on its own (a single line).
  * Returns the lines written, or null when refused. Without a database the
- * same happens in one process under a per-account queue, the file store's
- * promise.
+ * file writers take the account's kernel lock and publish the complete batch.
  */
 export async function appendLocked(tenant: string, build: (tail: LedgerTail) => LedgerEntry[] | Promise<LedgerEntry[]>, all = true): Promise<LedgerEntry[] | null> {
   if (databaseEnabled()) {
@@ -459,9 +460,9 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
       throw err;
     });
   }
-  const prev = fileQueue.get(tenant) ?? Promise.resolve();
-  const run = prev.then(async () => {
-    const book = readLedgerFile(tenant);
+  return withStoreLock(ledgerFile(tenant) + ".sqlite", async () => {
+    const contents = readLedgerText(tenant);
+    const book = parseLedger(contents);
     const tail: LedgerTail = { book: async () => book, on: null };
     const built = await build(tail);
     if (!built.length) return [];
@@ -477,13 +478,14 @@ export async function appendLocked(tenant: string, build: (tail: LedgerTail) => 
     if (lines.length < built.length && (all || built.length > 1)) return null;
     if (!lines.length) return null;
     for (const e of lines) stampBucket(e);
-    appendLedgerFile(tenant, lines);
+    const file = ledgerFile(tenant);
+    // Honour a ledger explicitly made read-only by its owner.
+    if (fs.existsSync(file)) fs.accessSync(file, fs.constants.W_OK);
+    const separator = contents && !contents.endsWith("\n") ? "\n" : "";
+    writeFileWhole(file, contents + separator + lines.map(e => JSON.stringify(e)).join("\n") + "\n", true);
     return lines;
   });
-  fileQueue.set(tenant, run.catch(() => undefined));
-  return run;
 }
-const fileQueue = new Map<string, Promise<unknown>>();
 
 /** The locked write's steps on a transaction already open: the lock, the
  *  tail, `build`, the draw, the inserts. A refused set throws
@@ -546,36 +548,13 @@ export function appendLedgerFile(tenant: string, entries: LedgerEntry[]): void {
   fs.appendFileSync(file, entries.map((e) => JSON.stringify(e) + "\n").join(""));
 }
 
-/**
- * The file store's once-only: a marker created with O_EXCL under the
- * account directory, atomic on one filesystem, so exactly one caller wins.
- * On the database path this is a fast path only — the second pod's disk
- * has no marker, and there the index decides. The key is hashed into the
- * filename because it is not a kebab-case name.
- */
+/** Compatibility preflight. The locked insert of the keyed line decides ownership. */
 export function claimOnce(tenant: string, key: string): boolean {
-  // With a database the ledger's unique key is the claim (appendDb says
-  // whether a line landed); a marker on this pod's disk would only disagree
-  // with another pod's.
-  if (databaseEnabled()) return true;
-  const dir = path.join(accountDir(tenant), "once");
-  fs.mkdirSync(dir, { recursive: true });
-  const file = crypto.createHash("sha256").update(key).digest("hex");
-  try {
-    fs.writeFileSync(path.join(dir, file), key, { flag: "wx" });
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw err;
-  }
+  return databaseEnabled() || !readLedgerFile(tenant).some(entry => entry.key === key);
 }
 
-/** Give a claim back: the write it guarded threw, so nothing was recorded
- *  and the next caller must be free to try. */
-export function unclaimOnce(tenant: string, key: string): void {
-  if (databaseEnabled()) return;
-  const file = crypto.createHash("sha256").update(key).digest("hex");
-  fs.rmSync(path.join(accountDir(tenant), "once", file), { force: true });
+export function unclaimOnce(_tenant: string, _key: string): void {
+  // No separate claim to release.
 }
 
 /**
@@ -600,51 +579,15 @@ export async function noteRunDeleted(tenant: string, workspace: string, runId: s
 /**
  * Once-only for a keyed line on whichever store this install has: the
  * database's index decides when there is one (append returns false and
- * nothing else happens); the file marker decides otherwise.
+ * nothing else happens). File writers check again inside the publishing lock.
  */
 export async function claimKeyed(tenant: string, key: string): Promise<boolean> {
   if (databaseEnabled()) return true; // the insert itself is the claim
   return claimOnce(tenant, key);
 }
 
-/**
- * Append a line whose once-only marker was just claimed. An append that
- * THROWS gives the marker back and rethrows: a marker left behind a refused
- * write reads as "written already" to every retry, and the line is lost for
- * good. (A crash between the two still loses it rather than doubling it.)
- * No key, or the database path, has no file marker to give back.
- */
 export async function appendClaimed(tenant: string, entry: LedgerEntry, key: string | undefined): Promise<boolean> {
-  try {
-    return await append(tenant, entry);
-  } catch (err) {
-    if (key && !databaseEnabled()) unclaimOnce(tenant, key);
-    throw err;
-  }
-}
-
-/**
- * The run's own marker. The ledger scan stays, first, because runs billed
- * before markers existed have a line but no marker — without the scan an
- * upgrade would re-bill history. Ordering the marker before the append
- * means a crash between the two loses one run's charge rather than ever
- * doubling one; between those failure modes, the one the customer can't be
- * hurt by is the right one. With a database the index is the guard and this
- * is only the fast path that spares the insert.
- *
- * A crash, not a throw: an append that THROWS gives the marker back
- * (recordRunCost), because a marker left behind a refused write reads as
- * "charged" to every retry — settle took that null as settled, and the run
- * was never billed and never marked unsettled either.
- */
-function claimSettle(tenant: string, runId: string): boolean {
-  assertSafeName(runId, "run id");
-  // The marker as it was written before keys: billed/<runId>. Honoured, so
-  // a run settled by the old code the moment before an upgrade is not
-  // settled again by the new.
-  if (databaseEnabled()) return true; // the run's unique row decides, at the insert
-  if (fs.existsSync(path.join(accountDir(tenant), "billed", runId))) return false;
-  return claimOnce(tenant, `run:${runId}`);
+  return append(tenant, key ? { ...entry, key } : entry);
 }
 
 /**
@@ -777,14 +720,8 @@ export function attributeToAgents(
  * with no pricing configured, whose ledger stays empty rather than filling
  * with zero-dollar lines — and null when the run was charged already.
  *
- * Idempotence has to hold under *concurrency*, not just repetition: a parked
- * run is re-enqueued by the approval API while its previous drive may still
- * be settling, so two drivers can reach this function for one run at once,
- * and since 2026-09-07 those drivers can be on different pods. A
- * read-then-append check leaves a window where both see "not billed" and
- * both charge. On one pod the marker file closes it (O_EXCL is atomic on a
- * filesystem); across pods only the database's partial unique index on
- * (tenant, run_id) can, and `append` returns false when it refused.
+ * Concurrent drivers share the ledger's account lock. The ledger entry
+ * claims the run ID on both stores.
  */
 export async function recordRunCost(
   tenant: string,
@@ -826,10 +763,10 @@ export async function recordRunCost(
   // line at zero, with the meter and the reason on it.
   if (!(charge > 0) && !(waive && (m.tokenCostUsd > 0 || m.steps > 0 || m.computeSecs > 0))) return null;
   // Charged already? One indexed read on the database; the file scan
-  // otherwise. Then the marker, and — with a database — the insert itself,
-  // which is the only check that holds across worker pods.
+  // otherwise. The insert repeats the check under the ledger lock.
   if (databaseEnabled() ? await runChargedDb(tenant, runId) : (await readLedgerFile(tenant)).some((e) => e.kind === "run" && e.runId === runId)) return null;
-  if (!claimSettle(tenant, runId)) return null;
+  assertSafeName(runId, "run id");
+  if (!databaseEnabled() && fs.existsSync(path.join(accountDir(tenant), "billed", runId))) return null;
   const steps = m.steps > 0 ? m.steps : 0;
   const computeSecs = m.computeSecs > 0 ? micro(m.computeSecs) : 0;
   const netBytes = Math.round(m.netBytes ?? 0);
@@ -861,15 +798,10 @@ export async function recordRunCost(
         })()
       : {}),
   };
-  let landed: boolean;
-  try {
-    landed = await append(tenant, entry);
-  } catch (err) {
-    // Nothing was recorded — or only the database line, which the check
-    // above finds next time. Hand the marker back and let the caller's
-    // retry, and after it the unsettled mark, do their jobs.
-    unclaimOnce(tenant, `run:${runId}`);
-    throw err;
+  const landed = await append(tenant, entry);
+  if (landed && !databaseEnabled()) {
+    // Preserve the historical receipt even if an operator later rotates the ledger.
+    writeFileWhole(path.join(accountDir(tenant), "billed", runId), runId, true);
   }
   return landed ? entry : null;
 }

@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -162,3 +163,22 @@ test("tokens on the account's own key are not on the Usage page's model line —
   });
 });
 
+
+test("retry after interruption between claim and append records one keyed line", async () => {
+  const { claimKeyed, appendClaimed } = await import("../src/ledger.ts");
+  await withAccount(async () => {
+    const key = "test:credit";
+    const entry = { t: new Date().toISOString(), kind: "adjustment" as const, usd: 1, key };
+    const module = new URL("../src/ledger.ts", import.meta.url);
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { claimKeyed } from ${JSON.stringify(module.href)};
+      await claimKeyed("acme", ${JSON.stringify(key)});
+      process.kill(process.pid, "SIGKILL");
+    `], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(child.signal, "SIGKILL", child.stderr);
+    for (let i = 0; i < 2; i++) {
+      if (await claimKeyed("acme", key)) await appendClaimed("acme", entry, key);
+    }
+    assert.equal((await readLedger("acme")).length, 1);
+  });
+});

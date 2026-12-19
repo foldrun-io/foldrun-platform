@@ -139,6 +139,7 @@ export const ledger = pgTable(
     runTotalUsd: numeric("run_total_usd", { precision: 14, scale: 6 }),
     /** FOL-713 B3b-3: on a run's final line, its step executions. */
     executions: integer("executions"),
+    receipt: jsonb("receipt").$type<Record<string, unknown>>(),
   },
   (t) => [
     check("ledger_kind_check", sql`${t.kind} IN ('topup','run','adjustment','grant','expire')`),
