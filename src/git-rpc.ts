@@ -6,11 +6,16 @@ import { processState } from "../../foldrun-core/src/process-state.ts";
 import { setting } from "./settings.ts";
 
 export const gitLimit = (key: "repo_bytes" | "push_bytes" | "request_ms" | "concurrency") => Number(setting("git." + key));
-const pod = processState("organization-git", () => ({ active: 0, scratch: undefined as Promise<string> | undefined }));
 export class GitRefusal extends Error {
   readonly status: number;
   constructor(message: string, status = 422) { super(message); this.status = status; }
 }
+/** git.enabled: the built-in repository's customer doors (clone, push, land, push deploy, clone URL). */
+export const gitEnabled = () => setting("git.enabled") === true;
+export function assertGitEnabled() {
+  if (!gitEnabled()) throw new GitRefusal("Organization Git is turned off on this install", 404);
+}
+const pod = processState("organization-git", () => ({ active: 0, scratch: undefined as Promise<string> | undefined }));
 
 export const agentRef = /^refs\/agents\/[a-zA-Z0-9_-]{1,128}$/;
 
