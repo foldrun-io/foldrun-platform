@@ -2091,6 +2091,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   return serveModelCall(req, res, who, { toolCallExtras, method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
 }
 
+// A batch the account cannot pay for is refused at create, as a direct call
+// is (B, 19 Dec 2026): the same account check per provider (and fast mode)
+// its requests name. An unroutable request is left to the item's own error.
+async function batchCreditRefusal(who: GatewayWho, body: unknown): Promise<(NonNullable<Awaited<ReturnType<typeof accountStands>>> & { name?: string }) | null> {
+  const requests = (body as { requests?: unknown } | null)?.requests;
+  if (!Array.isArray(requests)) return null;
+  const seen = new Set<string>();
+  for (const r of requests) {
+    const params = (r as { params?: unknown } | null)?.params;
+    if (!params || typeof params !== "object") continue;
+    const route = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify(params)), who.grant.models));
+    if ("error" in route) continue;
+    const seat = `${route.provider}:${route.fastMode ? "fast" : ""}`;
+    if (seen.has(seat)) continue;
+    seen.add(seat);
+    const mark = route.fastMode ? { topUpsOnly: true as const } : cloudPayerMark(who.tenant);
+    const refused = await accountStands(who.tenant, route.provider, { kind: "coding", ...mark });
+    if (refused) return { ...refused, name: namedModel(route.body) ?? undefined };
+  }
+  return null;
+}
+
 async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, customer: string | null, method: string, id?: string, action?: string) {
   try {
     const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
@@ -2109,9 +2131,12 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
         const v = req.headers[name];
         if (typeof v === "string") kept[name] = v;
       }
+      const parsed = jsonObject(body);
+      const refused = await batchCreditRefusal(who, parsed);
+      if (refused) return refused.status === 402 && needsCredits(refused.code) ? paymentFail(res, who.tenant, refused.name, refused) : fail(res, refused.status, refused.message, {}, refused.code);
       const version = req.headers["anthropic-version"];
       const search = allowedQuery("/v1/messages", new URL(req.url!, "http://localhost").search, "anthropic");
-      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, jsonObject(body), search,
+      reply = batchView(await createBatch(who.tenant, who.keyId, customer, typeof version === "string" ? version : null, kept, parsed, search,
         async params => (await historyExtras(who.tenant, params)).entries()), base);
     } else if (!id && method === "GET") reply = await listBatches(who.tenant, new URLSearchParams(req.url?.split("?")[1]), base);
     else if (id && !action && method === "GET") reply = batchView(await getBatch(who.tenant, id), base);
