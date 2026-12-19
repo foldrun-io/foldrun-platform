@@ -7,6 +7,7 @@ import { databaseEnabled, ormRequired, tx, tryNamedLock } from "./db.ts";
 import { repoConnections, gitlabRepoHooks as hooks, repoDeliveries, repoPushJobs as jobs } from "./schema.ts";
 import type { RepoConnection } from "./repo-connections.ts";
 import { readRepoLink, type RepoLink } from "./repo-links.ts";
+import { setting } from "./settings.ts";
 
 export type PushJob = typeof jobs.$inferSelect;
 export const RUN_WAIT_MS = 30 * 60_000;
@@ -62,6 +63,8 @@ export async function retryPush(tenant: string, project: string, id: number, con
   requirePushDatabase();
   const db = ormRequired();
   const [prior] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project), eq(jobs.id, id)));
+  // Built-in git switched off (git.enabled): its pushes are not retried.
+  if (prior?.provider === "foldrun" && !setting("git.enabled")) throw Object.assign(new Error("Built-in git is not enabled here"), { status: 409 });
   if (!prior || prior.status === "ignored" || !(prior.provider === "foldrun" ? !readRepoLink(tenant, project) : samePushLink({ ...prior, manual: true }, readRepoLink(tenant, project)))) throw Object.assign(new Error("No such commit on the current repository link"), { status: 404 });
   let confirmedRemoved: string[] | null = null;
   if (confirmDeletes) {
@@ -103,11 +106,14 @@ export async function workPush(run: (job: PushJob) => Promise<{ status: string; 
   const heads = db.selectDistinctOn([jobs.tenant, jobs.project]).from(jobs)
     .where(sql`${jobs.status} IN ('queued','in_progress')`)
     .orderBy(jobs.tenant, jobs.project, jobs.id).as("heads");
+  // With built-in git off (git.enabled), its queued pushes wait, in order,
+  // until it is on again: paused, never dropped or run.
+  const builtInPaused = !setting("git.enabled");
   const pending = await db.select({ id: heads.id, tenant: heads.tenant, project: heads.project }).from(heads)
-    .where(sql`${heads.retryAt} IS NULL OR ${heads.retryAt} <= now() OR
+    .where(sql`(${builtInPaused ? sql`${heads.provider} <> 'foldrun'` : sql`TRUE`}) AND (${heads.retryAt} IS NULL OR ${heads.retryAt} <= now() OR
       (NOT ${heads.manual} AND EXISTS (SELECT 1 FROM ${jobs} WHERE ${jobs.tenant} = ${heads.tenant}
         AND ${jobs.project} = ${heads.project} AND ${jobs.linkedAt} = ${heads.linkedAt}
-        AND NOT ${jobs.manual} AND ${jobs.id} > ${heads.id}))`).orderBy(heads.id).limit(32);
+        AND NOT ${jobs.manual} AND ${jobs.id} > ${heads.id})))`).orderBy(heads.id).limit(32);
   for (const { id, tenant, project } of pending) {
     const worked = await tryNamedLock("repo-deploy:" + JSON.stringify([tenant, project]), async lock => {
       const [job] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project),
