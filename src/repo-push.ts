@@ -7,6 +7,7 @@ import { databaseEnabled, ormRequired, tx, tryNamedLock } from "./db.ts";
 import { repoConnections, gitlabRepoHooks as hooks, repoDeliveries, repoPushJobs as jobs } from "./schema.ts";
 import type { RepoConnection } from "./repo-connections.ts";
 import { readRepoLink, type RepoLink } from "./repo-links.ts";
+import { assertGitEnabled } from "./git-rpc.ts";
 
 export type PushJob = typeof jobs.$inferSelect;
 export const RUN_WAIT_MS = 30 * 60_000;
@@ -63,6 +64,7 @@ export async function retryPush(tenant: string, project: string, id: number, con
   const db = ormRequired();
   const [prior] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project), eq(jobs.id, id)));
   if (!prior || prior.status === "ignored" || !(prior.provider === "foldrun" ? !readRepoLink(tenant, project) : samePushLink({ ...prior, manual: true }, readRepoLink(tenant, project)))) throw Object.assign(new Error("No such commit on the current repository link"), { status: 404 });
+  if (prior.provider === "foldrun") assertGitEnabled();
   let confirmedRemoved: string[] | null = null;
   if (confirmDeletes) {
     let removed: unknown;
