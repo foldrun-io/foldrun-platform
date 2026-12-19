@@ -556,6 +556,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(lines.tool.message.content[1].type, "web_search_tool_result");
     assert.equal(searches, 2);
     await tick();
+    await tick();
     const spent = Number(((await spend()) - before).toFixed(6));
     // "tool" paid 0.0109 for both its rounds and its search; "late" pays its first round and search, not the refused second.
     assert.ok(spent > 0.0109 && spent < 0.0218, `spent ${spent}`);
