@@ -42,7 +42,9 @@ import { setSecretInheritanceGuard } from "../../foldrun-core/src/secrets.ts";
 import { setMovedSkillIds } from "../../foldrun-core/src/api-skills.ts";
 import { moveSetup, moveSetupAllowsNotifications, moveSetupAllowsOutbound } from "./project-move-setup.ts";
 import { setInboundGeneration } from "../../foldrun-core/src/inbound.ts";
-import { assertProjectMoveAccess, projectMoveGeneration } from "./project-move-fence.ts";
+import { assertProjectMoveAccess, projectMoveGeneration, ProjectMoving } from "./project-move-fence.ts";
+import { projectOperation } from "./project-lifecycle.ts";
+import { setFilePublicationGuard } from "../../foldrun-core/src/storage.ts";
 import { setSourceWriteGuard } from "../../foldrun-core/src/source-lock.ts";
 import { syncFromHeads, setRevisionBackend, flushRevisions } from "../../foldrun-core/src/workspace-revisions.ts";
 import { setRunOutputsBackend } from "../../foldrun-core/src/run-outputs.ts";
@@ -111,6 +113,10 @@ export function installPlatform(): void {
   if (databaseEnabled()) setSecretHealthStore(secretHealthDbStore);
   // The vault's scopes as rows (FOL-126 phase 6), when `secrets.store` is on.
   if (databaseEnabled()) setVaultStore(pgVaultStore(() => setting("secrets.store") === true, () => setting("secrets.mirror") !== false));
+  setFilePublicationGuard((tenant, project) => { if (projectOperation(tenant, project)) throw new ProjectMoving(); });
+  setSourceWriteGuard(async (tenant, scope) => {
+    if (scope !== "@library" && await assertProjectMoveAccess(tenant, scope, true) === "moved_target") await syncFromHeads(tenant, scope);
+  });
   // Workspace revisions (FOL-126 phase 3b): with a database the store is
   // wired, but nothing happens until the operator turns `revisions.journal`
   // on (settings.ts; FOLDRUN_REVISIONS=1 is the same switch from the
@@ -133,9 +139,6 @@ export function installPlatform(): void {
     setMovedSkillIds((tenant, scope) => moveSetup(tenant, scope)?.skillIds);
     setOutboundNotificationGuard(moveSetupAllowsNotifications);
     setSecretInheritanceGuard(moveSetupAllowsOutbound);
-    setSourceWriteGuard(async (tenant, scope) => {
-      if (scope !== "@library" && await assertProjectMoveAccess(tenant, scope, true) === "moved_target") await syncFromHeads(tenant, scope);
-    });
     setLocalDiskGate(() => process.env.FOLDRUN_DATA_LOCAL === "1");
     setMirrorGate(() => process.env.FOLDRUN_DATA_LOCAL === "1" && ["web", "worker", "assistant", "all"].includes(process.env.FOLDRUN_ROLE ?? "all") && setting("revisions.journal") === true && setting("revisions.read") === true && setting("revisions.mirror") === true);
     setRevisionBackend(

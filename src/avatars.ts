@@ -8,6 +8,7 @@
 // file's mtime, so a browser may cache forever and a new picture is a new
 // URL.
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { accountDir } from "../../foldrun-core/src/store.ts";
@@ -34,13 +35,26 @@ function assertId(id: string) {
 
 const dirOf = (tenant: string) => path.join(accountDir(tenant), "avatars");
 
-function existing(tenant: string, kind: AvatarKind, id: string): { file: string; ext: string } | null {
+// One name across formats. Opening before reading both bytes and metadata
+// pins the same image even if another writer publishes a replacement.
+function fileAvatar(tenant: string, kind: AvatarKind, id: string) {
   assertId(id);
-  for (const ext of Object.keys(EXT)) {
-    const file = path.join(dirOf(tenant), `${kind}-${id}.${ext}`);
-    if (fs.existsSync(file)) return { file, ext };
+  for (const suffix of ["image", ...Object.keys(EXT)]) {
+    const file = path.join(dirOf(tenant), `${kind}-${id}.${suffix}`);
+    let fd: number;
+    try { fd = fs.openSync(file, "r"); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; throw err; }
+    try {
+      const bytes = fs.readFileSync(fd);
+      const ext = sniffImage(bytes);
+      if (ext) return { bytes, ext, mtimeMs: fs.fstatSync(fd).mtimeMs };
+    } finally { fs.closeSync(fd); }
   }
   return null;
+}
+
+function removeLegacy(tenant: string, kind: AvatarKind, id: string) {
+  for (const ext of Object.keys(EXT)) fs.rmSync(path.join(dirOf(tenant), `${kind}-${id}.${ext}`), { force: true });
 }
 
 /** An avatar as a row with a database (FOL-126): set on one web pod, shown by
@@ -69,16 +83,23 @@ export function setAvatar(tenant: string, kind: AvatarKind, id: string, bytes: B
   if (bytes.length > AVATAR_MAX_BYTES) throw new Error(`image too large — the limit is ${AVATAR_MAX_BYTES / 1024 / 1024} MB`);
   const ext = sniffImage(bytes);
   if (!ext) throw new Error("not a PNG, JPEG or WebP image");
-  const old = existing(tenant, kind, id);
+  const file = path.join(dirOf(tenant), `${kind}-${id}.image`);
   if (marksInDatabase()) {
     // The row first: an upload that fails leaves the old picture (Codex review).
     markPut(tenant, "avatar", rowKey(kind, id), { ext, b64: bytes.toString("base64"), at: Date.now() } satisfies AvatarRow);
-    if (old) fs.rmSync(old.file, { force: true });
+    removeLegacy(tenant, kind, id);
+    fs.rmSync(file, { force: true });
     return { ext };
   }
-  if (old) fs.rmSync(old.file, { force: true });
   fs.mkdirSync(dirOf(tenant), { recursive: true });
-  fs.writeFileSync(path.join(dirOf(tenant), `${kind}-${id}.${ext}`), bytes);
+  const temp = path.join(dirOf(tenant), ".upload-" + randomUUID());
+  try {
+    fs.writeFileSync(temp, bytes, { flag: "wx", flush: true });
+    fs.renameSync(temp, file);
+    removeLegacy(tenant, kind, id);
+    const dir = fs.openSync(dirOf(tenant), "r");
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  } finally { fs.rmSync(temp, { force: true }); }
   return { ext };
 }
 
@@ -86,18 +107,19 @@ export function readAvatar(tenant: string, kind: AvatarKind, id: string): { byte
   const row = avatarRow(tenant, kind, id);
   if (row?.deleted) return null;
   if (row) return { bytes: Buffer.from(row.b64, "base64"), mime: EXT[row.ext], mtimeMs: row.at };
-  const hit = existing(tenant, kind, id);
+  const hit = fileAvatar(tenant, kind, id);
   if (!hit) return null;
-  return { bytes: fs.readFileSync(hit.file), mime: EXT[hit.ext], mtimeMs: fs.statSync(hit.file).mtimeMs };
+  return { bytes: hit.bytes, mime: EXT[hit.ext], mtimeMs: hit.mtimeMs };
 }
 
 export function deleteAvatar(tenant: string, kind: AvatarKind, id: string): boolean {
   const row = avatarRow(tenant, kind, id);
-  const hit = existing(tenant, kind, id);
+  const hit = fileAvatar(tenant, kind, id);
   const had = (!!row && !row.deleted) || (!row && !!hit);
   // A marker, not a missing row: another pod's old file must not bring it back.
   if (marksInDatabase()) markPut(tenant, "avatar", rowKey(kind, id), { ext: "", b64: "", at: Date.now(), deleted: true } satisfies AvatarRow);
-  if (hit) fs.rmSync(hit.file, { force: true });
+  removeLegacy(tenant, kind, id);
+  fs.rmSync(path.join(dirOf(tenant), `${kind}-${id}.image`), { force: true });
   return had;
 }
 
@@ -116,11 +138,12 @@ export function importAvatarFiles(tenant: string): number {
   let n = 0;
   for (const name of names) {
     const m = /^(user|workspace|account)-(.+)\.([a-z]+)$/.exec(name);
-    if (!m || !(m[3] in EXT) || !SAFE_ID.test(m[2])) continue;
+    if (!m || !(m[3] === "image" || m[3] in EXT) || !SAFE_ID.test(m[2])) continue;
     const kind = m[1] as AvatarKind;
-    const file = path.join(dirOf(tenant), name);
+    const hit = fileAvatar(tenant, kind, m[2]);
+    if (!hit) continue;
     // Only where no row is yet: an upload or a delete made meanwhile wins (Codex review).
-    if (markInsert(tenant, "avatar", rowKey(kind, m[2]), { ext: m[3], b64: fs.readFileSync(file).toString("base64"), at: Math.round(fs.statSync(file).mtimeMs) } satisfies AvatarRow)) n++;
+    if (markInsert(tenant, "avatar", rowKey(kind, m[2]), { ext: hit.ext, b64: hit.bytes.toString("base64"), at: Math.round(hit.mtimeMs) } satisfies AvatarRow)) n++;
   }
   return n;
 }
@@ -131,7 +154,9 @@ export function avatarUrl(tenant: string, kind: AvatarKind, id: string): string 
   const row = avatarRow(tenant, kind, id);
   if (row?.deleted) return null;
   if (row) return `/v1/avatars/${kind}/${encodeURIComponent(id)}?v=${row.at}`;
-  const hit = existing(tenant, kind, id);
-  if (!hit) return null;
-  return `/v1/avatars/${kind}/${encodeURIComponent(id)}?v=${Math.round(fs.statSync(hit.file).mtimeMs)}`;
+  for (const ext of ["image", ...Object.keys(EXT)]) {
+    const stat = fs.statSync(path.join(dirOf(tenant), `${kind}-${id}.${ext}`), { throwIfNoEntry: false });
+    if (stat?.isFile()) return `/v1/avatars/${kind}/${encodeURIComponent(id)}?v=${Math.round(stat.mtimeMs)}`;
+  }
+  return null;
 }

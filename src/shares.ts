@@ -629,9 +629,9 @@ export async function revokeWorkspaceShares(tenant: string, workspace: string): 
  * under the new name by a workspace that no longer exists are revoked first,
  * so none of them starts serving this workspace's files.
  */
-export async function moveWorkspaceShares(tenant: string, from: string, to: string): Promise<number> {
+export async function moveWorkspaceShares(tenant: string, from: string, to: string, prepared = false): Promise<number> {
   if (from === to) return 0;
-  await revokeWorkspaceShares(tenant, to);
+  if (!prepared) await revokeWorkspaceShares(tenant, to);
   if (!databaseEnabled()) {
     return withDataLock(() => {
       const shares = readAll();

@@ -298,7 +298,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         return dropRows(c, target.tenant, target.workspace);
       });
     },
-    async move(tenant, from, to) {
+    async move(tenant, from, to, prepared) {
       assertSafeName(tenant, "tenant");
       assertSafeName(from, "workspace");
       assertSafeName(to, "workspace");
@@ -306,8 +306,14 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
       await inTx(p(), async (c) => {
         // Both names, in a fixed order, so two crossing renames cannot wait on each other.
         for (const n of [from, to].sort()) await lock(c, "exclusive", "ws", tenant, n);
-        // Whatever the new name holds is a workspace that no longer exists.
-        await dropRows(c, tenant, to, { keepFiles: true });
+        if (prepared) {
+          const dest = await c.query(`SELECT 1 FROM workspace_heads WHERE tenant=$1 AND workspace=$2
+            UNION ALL SELECT 1 FROM workspace_revisions WHERE tenant=$1 AND workspace=$2
+            UNION ALL SELECT 1 FROM workspace_ops WHERE tenant=$1 AND workspace=$2 LIMIT 1`, [tenant, to]);
+          if (dest.rowCount) throw Object.assign(new Error("Revision history exists under both project names. Reconcile the histories before retrying."), { status: 409 });
+        } else {
+          await dropRows(c, tenant, to, { keepFiles: true });
+        }
         // Revision ids do not change, so the pins on their manifests stay valid.
         await c.query(`UPDATE workspace_heads SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
         await c.query(`UPDATE workspace_revisions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);

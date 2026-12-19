@@ -86,12 +86,12 @@ export function pgRunOutputStore(pool: () => Pool | null = db): RunOutputStore {
     bytes(tenant, workspace) {
       return Number(pgSyncOne(`SELECT coalesce(sum(bytes), 0) AS n FROM run_outputs WHERE tenant = $1 AND workspace = $2`, [tenant, workspace]).rows[0]?.n ?? 0);
     },
-    async move(tenant, from, to) {
+    async move(tenant, from, to, prepared) {
       const c = await p().connect();
       try {
         await c.query("BEGIN");
         // What `to` held belonged to a workspace that no longer exists; its pins go with it.
-        const stale = (await c.query<Row>(`DELETE FROM run_outputs WHERE tenant=$1 AND workspace=$2 RETURNING *`, [tenant, to])).rows.map(rowOf);
+        const stale = prepared ? [] : (await c.query<Row>(`DELETE FROM run_outputs WHERE tenant=$1 AND workspace=$2 RETURNING *`, [tenant, to])).rows.map(rowOf);
         if (stale.length) await c.query(`DELETE FROM blob_pins WHERE tenant=$1 AND holder_kind='run' AND holder_id = ANY($2::text[])`, [tenant, holderIds(stale)]);
         await c.query(`UPDATE run_outputs SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
         await c.query("COMMIT");

@@ -66,13 +66,23 @@ function asRun(v: unknown): RunRecord {
   return v as RunRecord;
 }
 
-/** Rows of `from` become rows of `to`; what `to` already held (when `from` has rows) is dropped first. */
-function moveRows(tables: string[], tenant: string, from: string, to: string): void {
+// Within a workspace, these columns identify the same logical row.
+// Log and trigger IDs are globally unique, so all of their rows can move.
+const moveKeys: Record<string, string[]> = {
+  run_records: ["run_id"], run_step_state: ["run_id", "kind", "ref"], vault_scopes: [],
+  workspace_docs: ["kind", "key"], run_requests: ["request"], workspace_files: ["path"],
+};
+function moveRows(tables: string[], tenant: string, from: string, to: string, prepared = false): void {
   if (from === to) return;
   const stmts: Stmt[] = [];
   for (const table of tables) {
-    // What a workspace of the new name once left is not this one's.
-    stmts.push({ text: `DELETE FROM ${table} WHERE tenant = $1 AND workspace = $2 AND EXISTS (SELECT 1 FROM ${table} WHERE tenant = $1 AND workspace = $3)`, values: [tenant, to, from] });
+    if (!prepared) {
+      stmts.push({ text: `DELETE FROM ${table} WHERE tenant = $1 AND workspace = $2 AND EXISTS (SELECT 1 FROM ${table} WHERE tenant = $1 AND workspace = $3)`, values: [tenant, to, from] });
+    } else if (moveKeys[table]) {
+      const match = moveKeys[table].map(key => ` AND dest.${key} = src.${key}`).join("");
+      stmts.push({ text: `DELETE FROM ${table} AS src WHERE tenant=$1 AND workspace=$3
+        AND EXISTS (SELECT 1 FROM ${table} AS dest WHERE dest.tenant=$1 AND dest.workspace=$2${match})`, values: [tenant, to, from] });
+    }
     stmts.push({ text: `UPDATE ${table} SET workspace = $2 WHERE tenant = $1 AND workspace = $3`, values: [tenant, to, from] });
   }
   pgSync(stmts, { fence: held.getStore() });
@@ -274,14 +284,14 @@ async function write(text: string, values: unknown[]): Promise<void> {
  * old name's row stays either way: core moves the storage index after this
  * and asks the old name where it is. Its `legacy` mark goes with the rows.
  */
-function moveRouting(tenant: string, from: string, to: string): void {
+function moveRouting(tenant: string, from: string, to: string, checkOnly = false): void {
   if (from === to) return;
   const a = routeForLifecycle(tenant, from);
   const b = routeForLifecycle(tenant, to);
   if (a === b) {
     // Rows of an earlier release travel with the name (moveRows): so does
     // the mark that keeps a move from deleting them for having no file.
-    if (a === "files") {
+    if (!checkOnly && a === "files") {
       pgSync(
         [
           {
@@ -791,12 +801,14 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       return r.rows.map(fileRecord);
     },
     filePutCommitsDoc: true,
-    filePut(tenant, workspace, f: FileRecord, doc) {
+    filePutCommitsEvent: true,
+    filePut(tenant, workspace, f: FileRecord, doc, event) {
       const statements: Stmt[] = [{
         text: `INSERT INTO workspace_files (tenant, workspace, path, sha, size, mime, updated_at, "by", secret) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (tenant, workspace, path) DO UPDATE SET sha = EXCLUDED.sha, size = EXCLUDED.size, mime = EXCLUDED.mime, updated_at = EXCLUDED.updated_at, "by" = EXCLUDED."by", secret = EXCLUDED.secret`,
         values: [tenant, workspace, f.path, f.sha, f.size, f.mime, f.updatedAt, f.by, f.secret ?? null],
       }];
+      if (event) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, event.kind, event.key, JSON.stringify(event.data)] });
       if (doc) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, doc.kind, doc.key, JSON.stringify(doc.data)] });
       pgSync(statements, { fence: held.getStore() });
     },
@@ -804,6 +816,11 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       return one("DELETE FROM workspace_files WHERE tenant = $1 AND workspace = $2 AND path = $3", [tenant, workspace, path]).rowCount > 0;
     },
 
+    checkWorkspaceLifecycle(tenant, from, to) {
+      if (!routed) return;
+      if (to === null) routeForLifecycle(tenant, from);
+      else moveRouting(tenant, from, to, true);
+    },
     workspaceDrop(tenant, workspace) {
       // Not while its records are moving (refused at once, see
       // routeForLifecycle). The routing row stays: a workspace made again
@@ -815,12 +832,12 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
         { fence: held.getStore() },
       );
     },
-    workspaceMove(tenant, from, to) {
+    workspaceMove(tenant, from, to, prepared) {
       if (routed) moveRouting(tenant, from, to);
-      moveRows(["run_records", "run_step_state", "trigger_events", "vault_scopes", "workspace_docs", "workspace_logs", "run_requests"], tenant, from, to);
+      moveRows(["run_records", "run_step_state", "trigger_events", "vault_scopes", "workspace_docs", "workspace_logs", "run_requests"], tenant, from, to, prepared);
     },
-    fileMove(tenant, from, to) {
-      moveRows(["workspace_files"], tenant, from, to);
+    fileMove(tenant, from, to, prepared) {
+      moveRows(["workspace_files"], tenant, from, to, prepared);
     },
 
     async lock(name, fn) {
