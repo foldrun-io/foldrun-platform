@@ -84,7 +84,7 @@ if (!url) {
     const { db } = await import("../src/db.ts");
     writeWorkspaceFile(T, W, "AGENTS.md", "Changed instructions");
     assert.equal((await flushRevisions({ tenant: T, workspace: W })).pending, 0);
-    assert.equal((await readAtHead(T, W, "AGENTS.md"))?.toString(), "Changed instructions");
+    assert.equal((await readAtHead(T, W, "AGENTS.md"))?.toString(), "Changed instructions\n");
     const queued = await db()!.query("SELECT id FROM organization_repo_outbox WHERE tenant=$1 AND project=$2", [T, W]);
     assert.equal(queued.rowCount, 0);
   });
