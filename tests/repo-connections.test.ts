@@ -7,12 +7,14 @@
 //
 //     node --test tests/repo-connections.test.ts
 import test from "node:test";
+import { takeTurnsOnLiveDb } from "./live-db-lock.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const url = process.env.FOLDRUN_TEST_DATABASE_URL;
+takeTurnsOnLiveDb(url);
 delete process.env.FOLDRUN_DATABASE_URL;
 process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-repo-connections-"));
 process.env.FOLDRUN_SECRET_KEY ??= "repo-connections-test-key";

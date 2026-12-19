@@ -2868,6 +2868,8 @@ export const repoPushJobs = pgTable("repo_push_jobs", {
   confirmedRemoved: jsonb("confirmed_removed").$type<string[]>(),
   status: text("status").notNull().default("queued"),
   reason: text("reason"),
+  waitingSince: timestamp("waiting_since", { withTimezone: true }),
+  retryAt: timestamp("retry_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
 }, t => [
   uniqueIndex("repo_push_delivery_project").on(t.delivery, t.tenant, t.project).where(sql`NOT ${t.manual}`),

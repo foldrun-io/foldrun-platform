@@ -61,3 +61,31 @@ test("a busy organization's project neither blocks another deploy nor rejects th
     await Promise.all([first, second]);
   }
 });
+
+test("waiting backs off across ticks, keeps project order and yields to a newer push", { skip }, async () => {
+  const first = await enqueue(tenants[0], "waiting");
+  const second = await enqueue(tenants[1], "ready");
+  await workPush(async () => ({ status: "queued", reason: "Waiting for runs" }));
+  const seen: number[] = [];
+  const tick = () => workPush(async job => { seen.push(job.id); return { status: "success" }; });
+  await tick();
+  await tick();
+  assert.deepEqual(seen, [second.id]);
+  const [waiting] = await ormRequired().select().from(repoPushJobs).where(inArray(repoPushJobs.id, [first.id]));
+  assert.equal(waiting.reason, "Waiting for runs");
+  assert.ok(waiting.retryAt && waiting.waitingSince && waiting.retryAt > waiting.waitingSince);
+  await ormRequired().update(repoPushJobs).set({ retryAt: new Date(0) }).where(inArray(repoPushJobs.id, [first.id]));
+  await workPush(async job => {
+    seen.push(job.id);
+    assert.equal(job.waitingSince?.getTime(), waiting.waitingSince!.getTime());
+    return { status: "queued", reason: "Waiting for runs" };
+  });
+  assert.deepEqual(seen, [second.id, first.id]);
+  const latest = await enqueue(tenants[0], "newer");
+  await workPush(async job => {
+    seen.push(job.id);
+    return { status: "superseded" };
+  });
+  await tick();
+  assert.deepEqual(seen, [second.id, first.id, first.id, latest.id]);
+});

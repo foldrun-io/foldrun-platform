@@ -8,6 +8,7 @@ import type { RepoConnection } from "./repo-connections.ts";
 import { readRepoLink, type RepoLink } from "./repo-links.ts";
 
 export type PushJob = typeof jobs.$inferSelect;
+export const RUN_WAIT_MS = 30 * 60_000;
 export interface Push {
   repoId: string;
   repo: string;
@@ -69,7 +70,7 @@ export async function retryPush(tenant: string, project: string, id: number, con
     confirmedRemoved = removed;
   }
   const { id: _id, createdAt: _time, ...values } = prior;
-  const [job] = await db.insert(jobs).values({ ...values, manual: true, status: "queued", providerCheckId: null, reason: null, confirmedRemoved }).returning();
+  const [job] = await db.insert(jobs).values({ ...values, manual: true, status: "queued", waitingSince: null, retryAt: null, providerCheckId: null, reason: null, confirmedRemoved }).returning();
   return job;
 }
 export async function newerPush(job: PushJob, db: import("./db.ts").Db = ormRequired()) {
@@ -96,18 +97,36 @@ export async function saveProviderCheck(job: PushJob, id: number) {
 }
 export async function workPush(run: (job: PushJob) => Promise<{ status: string; reason?: string }>) {
   const db = ormRequired();
-  const pending = await db.select({ project: jobs.project, tenant: jobs.tenant }).from(jobs)
+  // Only a project's oldest job may run. Omit sleeping heads before the batch
+  // limit, unless a newer automatic delivery can supersede one immediately.
+  const heads = db.selectDistinctOn([jobs.tenant, jobs.project]).from(jobs)
     .where(sql`${jobs.status} IN ('queued','in_progress')`)
-    .groupBy(jobs.tenant, jobs.project).orderBy(sql`min(${jobs.id})`).limit(32);
-  for (const { tenant, project } of pending) {
+    .orderBy(jobs.tenant, jobs.project, jobs.id).as("heads");
+  const pending = await db.select({ id: heads.id, tenant: heads.tenant, project: heads.project }).from(heads)
+    .where(sql`${heads.retryAt} IS NULL OR ${heads.retryAt} <= now() OR
+      (NOT ${heads.manual} AND EXISTS (SELECT 1 FROM ${jobs} WHERE ${jobs.tenant} = ${heads.tenant}
+        AND ${jobs.project} = ${heads.project} AND ${jobs.linkedAt} = ${heads.linkedAt}
+        AND NOT ${jobs.manual} AND ${jobs.id} > ${heads.id}))`).orderBy(heads.id).limit(32);
+  for (const { id, tenant, project } of pending) {
     const worked = await tryNamedLock("repo-deploy:" + JSON.stringify([tenant, project]), async lock => {
       const [job] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project),
         sql`${jobs.status} IN ('queued','in_progress')`)).orderBy(jobs.id).limit(1);
-      if (!job) return;
+      if (!job || job.id !== id) return;
+      if (job.retryAt && job.retryAt.getTime() > Date.now() && !await newerPush(job)) return;
       // A lost process may have finished the filesystem swap. Never automatically
       // run its hooks or swap again. An editor can retry the recorded commit.
-      if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress' WHERE id = $1", [job.id]);
+      if (job.status === "queued") await lock.query("UPDATE repo_push_jobs SET status = 'in_progress', retry_at = NULL WHERE id = $1", [job.id]);
       const outcome = await run(job).catch(() => ({ status: "failed", reason: "Deploy failed. Check the repository connection and project." }));
+      if (outcome.status === "queued") {
+        // Start the budget on the first refusal. Space attempts 5–60 seconds
+        // apart, and wake by the deadline even if the next interval is longer.
+        await lock.query(`UPDATE repo_push_jobs SET status = 'queued', reason = $2,
+          waiting_since = coalesce(waiting_since, now()),
+          retry_at = least(coalesce(waiting_since, now()) + $3 * interval '1 millisecond',
+            now() + least(interval '60 seconds', interval '5 seconds' + (now() - coalesce(waiting_since, now()))))
+          WHERE id = $1`, [job.id, outcome.reason, RUN_WAIT_MS]);
+        return true;
+      }
       await lock.query("UPDATE repo_push_jobs SET status = $2, reason = $3 WHERE id = $1", [job.id, outcome.status, outcome.reason ?? null]);
       return true;
     });
