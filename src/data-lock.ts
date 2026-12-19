@@ -1,3 +1,4 @@
+import { syncDirectory } from "../../foldrun-core/src/sync-directory.ts";
 // One lock for the install's people files, without a database (FOL-574).
 //
 // With Postgres every change to people, keys, shares and OAuth codes takes the people advisory lock
@@ -144,6 +145,8 @@ export async function withDataLock<T>(fn: () => T | Promise<T>): Promise<T> {
     waiting = false;
     const state = { open: true };
     try {
+      recoverDataFiles();
+      recoverMembership();
       return await held.run(state, fn);
     } finally {
       state.open = false;
@@ -159,19 +162,105 @@ export async function withDataLock<T>(fn: () => T | Promise<T>): Promise<T> {
 }
 
 /** Write a data-root file whole: a temporary file beside it, renamed over, 0600. */
-export function writeFileWhole(file: string, text: string, durable = false): void {
+export function writeFileWhole(file: string, text: string, _durable = false): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmp, text, { flag: "wx", mode: 0o600, flush: durable });
+    fs.writeFileSync(tmp, text, { flag: "wx", mode: 0o600, flush: true });
     ownedLike(tmp, fs.existsSync(file) ? file : path.dirname(file));
     fs.renameSync(tmp, file);
-    if (durable) {
-      const fd = fs.openSync(path.dirname(file), "r");
-      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    }
+    syncDirectory(path.dirname(file));
   } catch (err) {
     fs.rmSync(tmp, { force: true });
     throw err;
   }
+}
+
+type MemberFiles = { users: string; invites: string };
+const membershipJournal = () => path.join(dataRoot(), ".membership-change.json");
+
+const readText = (file: string) => fs.readFileSync(file, "utf8");
+
+function membershipIntent(read = readText): MemberFiles | undefined {
+  try {
+    return JSON.parse(read(membershipJournal()));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+/** Readers see the committed pair even while its files are being installed. */
+export function memberFileContents(kind: keyof MemberFiles, read = readText): string {
+  const intent = membershipIntent(read);
+  if (intent) return intent[kind];
+  try {
+    return read(path.join(dataRoot(), kind + ".json"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "[]";
+    throw err;
+  }
+}
+
+function recoverMembership() {
+  const intent = membershipIntent();
+  if (!intent) return;
+  for (const kind of ["invites", "users"] as const) {
+    writeFileWhole(path.join(dataRoot(), kind + ".json"), intent[kind]);
+  }
+  fs.unlinkSync(membershipJournal());
+  syncDirectory(dataRoot());
+}
+
+/** Caller holds the people lock. The intent rename commits both files. */
+export function commitMembership(pair: MemberFiles) {
+  if (!held.getStore()?.open) throw new Error("membership commit requires the people lock");
+  writeFileWhole(membershipJournal(), JSON.stringify(pair));
+  recoverMembership();
+}
+
+/** Commit a short set of private data-root files. Caller holds withDataLock.
+ * Each destination is a fixed store name or a hashed HTTP receipt. */
+export type FileWrites = Map<string, string>;
+const changeJournal = () => path.join(dataRoot(), ".pending-data-change.json");
+function applyDataFiles(entries: [string, string][]) {
+  for (const [name, contents] of entries) {
+    if (!/^(?:schedule\.json|\.schedule-recovery\.json|keys\.json|cli-logins\.json|restore-requests\.jsonl|\.restore-mail\.json|\.http-receipts\/[a-f0-9]{40}\.json)$/.test(name)) throw new Error("Unknown data journal destination");
+    writeFileWhole(path.join(dataRoot(), name), contents);
+  }
+  fs.unlinkSync(changeJournal());
+  syncDirectory(dataRoot());
+}
+function recoverDataFiles() {
+  let intent: string;
+  try { intent = fs.readFileSync(changeJournal(), "utf8"); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  applyDataFiles(JSON.parse(intent));
+}
+export function commitDataFiles(writes: FileWrites) {
+  if (!held.getStore()?.open) throw new Error("data commit requires the install lock");
+  if (!writes.size) return;
+  const entries = [...writes];
+  writeFileWhole(changeJournal(), JSON.stringify(entries));
+  applyDataFiles(entries);
+}
+
+/** Shared queue and receipt filenames contain no owner. Keep an unreadable record
+ * outside the active store rather than deleting another organization's bytes. */
+export function cleanupRecordOwner(file: string): string | undefined {
+  const raw = fs.readFileSync(file, "utf8");
+  try {
+    const row = JSON.parse(raw);
+    if (typeof row?.tenant === "string") return row.tenant;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+  }
+  const dir = path.join(dataRoot(), ".corrupt-records", path.relative(dataRoot(), path.dirname(file)));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.renameSync(file, path.join(dir, path.basename(file) + "." + crypto.randomUUID()));
+  syncDirectory(dir);
+  syncDirectory(path.dirname(file));
+  return undefined;
 }

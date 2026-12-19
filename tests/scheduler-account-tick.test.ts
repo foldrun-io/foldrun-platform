@@ -45,6 +45,11 @@ test("an account's tick fires only its due flows and pins queued effort, includi
     const all = await tick(new Date(t0.getTime() + 120_000));
     assert.deepEqual(all.filter(d => d.tenant === "acme").map(d => d.flow.name), ["morning"]);
     assert.deepEqual(listRuns("acme","desk").map(r => r.flow).sort(), ["morning","nightly"]);
+    const marker = (await import("../src/organization-deletion.ts")).deletionFile("acme");
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, "{}");
+    const afterDeletion = await tick(new Date(t0.getTime() + 180_000), { tenant: "acme" });
+    assert.deepEqual(afterDeletion, [], "a deleting organization fires nothing");
     assert.ok(all.some((d) => d.tenant === "other"), "the full tick still fires the other account");
     assert.deepEqual(listRuns("other", "desk").map(run => run.effortOverride), [null]);
   } finally {
@@ -90,4 +95,98 @@ test("debounced runs pin admitted effort with and without overlap protection", a
     else process.env.FOLDRUN_DATA = previous;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a scheduler interrupted just after saving its cursor still dispatches the fire", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scheduler-cursor-"));
+  const old = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = root;
+  t.after(() => {
+    if (old === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ws = path.join(root, "acme/workspaces/desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "agents/writer"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "agents/writer/agent.md"), "---\nname: writer\n---\nWrite.\n");
+  fs.writeFileSync(path.join(ws, "flows/nightly.md"), flow("nightly"));
+  const { tick, resetCatalogue } = await import("../src/scheduler.ts");
+  const { listRuns } = await import("../../foldrun-core/src/store.ts");
+  resetCatalogue();
+  const start = new Date("2026-09-08T10:00:05Z");
+  const fire = new Date(start.getTime() + 60_000);
+  await tick(start, { tenant: "acme" });
+  const stop = (file: unknown) => {
+    if (file === path.join(root, "schedule.json")) throw new Error("cursor committed");
+  };
+  const write = fs.writeFileSync, rename = fs.renameSync;
+  const a = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => { write(...args); stop(args[0]); });
+  const b = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => { rename(...args); stop(args[1]); });
+  await assert.rejects(tick(fire, { tenant: "acme" }), /cursor committed/);
+  a.mock.restore(); b.mock.restore();
+  await tick(fire, { tenant: "acme" });
+  await tick(fire, { tenant: "acme" });
+  assert.equal(listRuns("acme", "desk").length, 1);
+  const file = path.join(root, "schedule.json");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+  const flowKey = ["acme", "desk", "nightly"].join("/");
+  const item = { key: flowKey, tenant: "acme", workspace: "desk", flow: parseFlow("nightly.md", flow("nightly")), fire: start.toISOString() };
+  saved.occurrences = { stale: { id: "stale", kind: "schedule", item } };
+  saved.occurrences.watch = { id: "watch", createdAt: start.getTime(), kind: "watch", item: { ...item, body: "content" } };
+  saved.lastFired[item.key] = new Date(fire.getTime() + 600_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(saved));
+  await tick(new Date(fire.getTime() + 600_000), { tenant: "acme" });
+  assert.equal(listRuns("acme", "desk").length, 1, "an expired pending start is retired before dispatch");
+  assert.ok(!JSON.parse(fs.readFileSync(file, "utf8")).occurrences.stale);
+  assert.deepEqual((await (await import("../src/flow-state.ts")).missedStarts("acme")).map(issue => issue.id).sort(), ["stale", "watch"]);
+});
+
+test("Postgres atomically records a schedule cursor and one pending occurrence under contention", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL && "set FOLDRUN_TEST_DATABASE_URL" }, async () => {
+  const release = await (await import("./live-db-lock.ts")).holdLiveDb(process.env.FOLDRUN_TEST_DATABASE_URL);
+  const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  u.password = "";
+  process.env.FOLDRUN_DATABASE_URL = u.toString();
+  try {
+    await (await import("../src/db.ts")).migrate();
+    const { saveScheduleState, pendingOccurrences, finishOccurrence, loadScheduleState, deleteFlowState } = await import("../src/flow-state.ts");
+    const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+    const tenant = "schedule-" + Date.now();
+    const key = tenant + "/desk/nightly";
+    const before = { lastFired: {} };
+    const fire = new Date().toISOString();
+    const item = { key, tenant, workspace: "desk", flow: parseFlow("nightly.md", flow("nightly")), fire };
+    const occurrence = { kind: "schedule" as const, id: tenant, item };
+    const after = { lastFired: { [key]: fire } };
+    const results = await Promise.all([1, 2].map(() => saveScheduleState(before, after, [occurrence])));
+    assert.equal(results.filter(r => r.has(key)).length, 1);
+    assert.equal((await loadScheduleState()).lastFired[key], fire);
+    assert.deepEqual((await pendingOccurrences(tenant)).map(o => o.id), [occurrence.id]);
+    await finishOccurrence(occurrence);
+    assert.deepEqual(await pendingOccurrences(tenant), []);
+    await deleteFlowState(tenant);
+  } finally {
+    delete process.env.FOLDRUN_DATABASE_URL;
+    release();
+  }
+});
+
+test("quarantine an unreadable JSON schedule before the next tick", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "schedule-corrupt-"));
+  const old = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = root;
+  t.after(() => { if (old === undefined) delete process.env.FOLDRUN_DATA; else process.env.FOLDRUN_DATA = old; fs.rmSync(root, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(root, "schedule.json"), "{");
+  const { loadScheduleState } = await import("../src/flow-state.ts");
+  assert.deepEqual(await loadScheduleState(), { lastFired: {} });
+  const saved = fs.readdirSync(root).filter(n => n.startsWith("schedule.json.corrupt-"));
+  assert.equal(saved.length, 1);
+  assert.equal(fs.readFileSync(path.join(root, saved[0]), "utf8"), "{");
+  const at = new Date().toISOString();
+  const state = { lastFired: { "other/desk/flow": at } };
+  await (await import("../src/flow-state.ts")).saveScheduleState({ lastFired: {} }, state);
+  fs.writeFileSync(path.join(root, "schedule.json"), "{");
+  assert.equal((await loadScheduleState()).lastFired["other/desk/flow"], at, "a malformed shared file preserves other organizations' committed cursors");
 });

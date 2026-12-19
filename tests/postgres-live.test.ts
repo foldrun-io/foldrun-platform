@@ -543,7 +543,7 @@ test("an approval claims the cli login first: one of two claims wins, and the po
   assert.equal(got.state, "decided");
 });
 
-test("an approved sign-in nobody collected stays for retry until revoked or a day past expiry", opts, async () => {
+test("an approved sign-in nobody collected stays for retry until revocation succeeds", opts, async () => {
   const q = await freshShortLived();
   const s = await import("../src/short-lived-db.ts");
   const past = new Date(Date.now() - 1000);
@@ -573,7 +573,9 @@ test("an approved sign-in nobody collected stays for retry until revoked or a da
   assert.equal(calls, 1, "a second sweep at the same moment skips the held row");
   await q.execute(sql`UPDATE cli_logins SET expires_at = now() - interval '25 hours' WHERE id = 'u-2'`);
   const last = await s.sweepCliLoginsUncollectedDb();
-  assert.deepEqual(last.uncollected.map((g) => g.keyId), ["k2"]);
+  assert.deepEqual(last.uncollected, []);
+  assert.deepEqual(await left(), ["UNCO-LLE2"]);
+  assert.equal(await s.revokeUncollectedCliLoginsDb(async () => true), 1);
   assert.deepEqual(await left(), []);
   assert.deepEqual((await s.sweepCliLoginsUncollectedDb()).uncollected, []);
   await s.insertCliLoginDb({ id: "d-1", code: "DENY-NOW1", hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });
@@ -1073,4 +1075,31 @@ test("the audit log's window (FOL-124): rows older than it go — every account'
   assert.equal(await pruneAuditLog(), null, "0 keeps for ever");
   delete process.env.FOLDRUN_AUDIT_RETENTION_DAYS;
   resetSettingsSnapshot();
+});
+
+test("deleting organizations are fenced without blocking another cursor or worker", opts, async () => {
+  const { ormRequired } = await import("../src/db.ts");
+  const db = ormRequired();
+  const q = await import("../src/queue-db.ts");
+  const { saveScheduleState, deleteFlowState } = await import("../src/flow-state.ts");
+  await db.execute(sql`truncate queue`);
+  const tenant = "deleting-" + Date.now(), other = "active-" + Date.now();
+  await q.enqueueDb({ tenant, workspace: "w", runId: "held" });
+  await q.claimNextDb("worker");
+  await q.lineUpDb({ tenant, workspace: "w", runId: "held" });
+  await q.enqueueDb({ tenant, workspace: "w", runId: "fenced", priority: 100 });
+  await q.enqueueDb({ tenant: other, workspace: "w", runId: "available" });
+  await db.execute(sql`insert into organization_deletions(tenant, actor, phase) values (${tenant}, 'test', 'cleanup')`);
+  try {
+    const at = new Date().toISOString();
+    const result = await saveScheduleState({ lastFired: {} }, { lastFired: { [tenant + "/w/f"]: at, [other + "/w/f"]: at } });
+    assert.deepEqual([...result], [tenant + "/w/f"]);
+    assert.equal((await q.claimNextDb("worker"))?.runId, "available");
+    assert.equal(await q.touchClaimDb("held", "worker"), false);
+    await q.releaseDb("held", "worker");
+  } finally {
+    await db.execute(sql`delete from organization_deletions where tenant = ${tenant}`);
+    await deleteFlowState(other);
+    await db.execute(sql`truncate queue`);
+  }
 });

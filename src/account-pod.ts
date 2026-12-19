@@ -857,22 +857,24 @@ export async function fundAccountPods(k: AccountPodKind, tenantOf: (seg: string)
   return stopped;
 }
 
-async function deleteShared(k: AccountPodKind, seg: string): Promise<void> {
-  const ns = namespace();
-  const name = podName(k, seg);
-  await kc(["delete", "service", name, "-n", ns, "--ignore-not-found", "--wait=false"]);
-  await kc(["delete", "networkpolicy", name, `${name}-from-runs`, "-n", ns, "--ignore-not-found"]);
+export async function deleteAccountResource(args: string[]) {
+  const result = await kc(["--request-timeout=20s", ...args], undefined, { timeoutMs: 25_000 });
+  if (result.status !== 0) throw new Error(`Failed to delete account resources: ${result.err.slice(0, 200)}`);
 }
 
-/** Everything this kind created for a tenant being deleted. Best effort:
- *  the pods hold nothing of theirs, but they are running processes with
- *  their name on them, and the reaper would otherwise bill a deleted
- *  account. */
+async function deleteShared(k: AccountPodKind, seg: string, remove: (args: string[]) => Promise<unknown> = kc): Promise<void> {
+  const ns = namespace();
+  const name = podName(k, seg);
+  await remove(["delete", "service", name, "-n", ns, "--ignore-not-found", "--wait=false"]);
+  await remove(["delete", "networkpolicy", name, `${name}-from-runs`, "-n", ns, "--ignore-not-found"]);
+}
+
+/** Remove this kind’s pods, service and network policies before account cleanup. */
 export async function deleteAccountPod(k: AccountPodKind, tenant: string): Promise<void> {
   const seg = accountSegment(tenant);
   if (!seg) return;
-  await kc(["delete", "pods", "-n", namespace(), "-l", `app=${k.app},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false"]);
-  await deleteShared(k, seg);
+  await deleteAccountResource(["delete", "pods", "-n", namespace(), "-l", `app=${k.app},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false"]);
+  await deleteShared(k, seg, deleteAccountResource);
 }
 
 /**

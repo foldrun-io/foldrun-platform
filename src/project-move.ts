@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readPlainText } from "../../foldrun-core/src/safe-open.ts";
+import { memberFileContents } from "./data-lock.ts";
 import { sql as drizzleSql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -597,7 +599,7 @@ async function filePlatformInventory(tenant: string, project: string, root: stri
     moveJson(path.join(dataRoot(), "keys.json")),
     moveJson(path.join(dataRoot(), "shares.json")),
     moveJson(path.join(root, "snapshots.json")),
-    moveJson(path.join(dataRoot(), "users.json")),
+    JSON.parse(memberFileContents("users", file => readPlainText(file, { root: dataRoot(), noParentLinks: true }))),
     moveJson(path.join(dataRoot(), "service-accounts.json")),
     moveJson(path.join(root, "reservations.json")),
   ])).map(readArray);

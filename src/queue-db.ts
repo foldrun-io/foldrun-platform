@@ -22,6 +22,7 @@
 
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
+import { isDeletionFence } from "./organization-deletion.ts";
 import { queue } from "./schema.ts";
 
 export interface QueueJobRow {
@@ -204,6 +205,7 @@ export async function claimNextDb(owner: string, defaultAccountCap = 0): Promise
        SELECT q.id FROM queue q
          LEFT JOIN load l ON l.tenant = q.tenant
         WHERE q.claimed_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.tenant = q.tenant)
           AND (q.not_before IS NULL OR q.not_before <= now())
           AND (COALESCE(q.account_cap, ${defaultAccountCap}::int) <= 0 OR
                COALESCE(l.n, 0) < COALESCE(q.account_cap, ${defaultAccountCap}::int))
@@ -214,7 +216,10 @@ export async function claimNextDb(owner: string, defaultAccountCap = 0): Promise
         LIMIT 1
      )
        AND claimed_at IS NULL
-     RETURNING tenant, workspace, run_id, model_override, tags, not_before`);
+     RETURNING tenant, workspace, run_id, model_override, tags, not_before`).catch(err => {
+    if (isDeletionFence(err)) return { rows: [] };
+    throw err;
+  });
   return rows[0] ? toJob(rows[0]) : null;
 }
 
@@ -245,7 +250,7 @@ export async function releaseDb(runId: string, owner?: string): Promise<void> {
       return;
     }
     await t.delete(queue).where(eq(queue.id, row.id));
-  });
+  }).catch(err => { if (!isDeletionFence(err)) throw err; });
 }
 
 /**
@@ -300,8 +305,11 @@ export async function recoverStaleDb(olderThanMs: number): Promise<number> {
   const rows = await q
     .update(queue)
     .set({ claimedAt: null, claimedBy: null })
-    .where(and(isNotNull(queue.claimedAt), sql`${queue.claimedAt} < now() - (${ms}::bigint * interval '1 millisecond')`))
-    .returning({ id: queue.id });
+    .where(and(isNotNull(queue.claimedAt), sql`not exists (select 1 from organization_deletions d where d.tenant = ${queue.tenant})`, sql`${queue.claimedAt} < now() - (${ms}::bigint * interval '1 millisecond')`))
+    .returning({ id: queue.id }).catch(err => {
+      if (isDeletionFence(err)) return [];
+      throw err;
+    });
   return rows.length;
 }
 
@@ -325,7 +333,10 @@ export async function handBackDb(runId: string, owner: string, notBefore?: strin
     .update(queue)
     .set({ claimedAt: null, claimedBy: null, ...(notBefore !== undefined ? { notBefore: notBefore ? new Date(notBefore) : null } : {}) })
     .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
-    .returning({ id: queue.id });
+    .returning({ id: queue.id }).catch(err => {
+      if (isDeletionFence(err)) return [];
+      throw err;
+    });
   return rows.length > 0;
 }
 
@@ -339,7 +350,10 @@ export async function touchClaimDb(runId: string, owner: string): Promise<boolea
     .update(queue)
     .set({ claimedAt: sql`now()` })
     .where(and(eq(queue.runId, runId), eq(queue.claimedBy, owner)))
-    .returning({ id: queue.id });
+    .returning({ id: queue.id }).catch(err => {
+      if (isDeletionFence(err)) return [];
+      throw err;
+    });
   return rows.length > 0;
 }
 

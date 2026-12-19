@@ -132,7 +132,7 @@ test("an account's door set on its plan is heard at once, and lifted with the pl
   }
 });
 
-test("only a check of both settings and grants renews the lease; a grants notice applies but extends nothing", opts, async () => {
+test("a grants notice checks the joint revision and recovers a missed settings change", opts, async () => {
   const { migrate, ormRequired } = await import("../src/db.ts");
   await migrate();
   const { sql } = await import("drizzle-orm");
@@ -147,20 +147,23 @@ test("only a check of both settings and grants renews the lease; a grants notice
     await A.updateAdminState(tenant, { platformKey: true }, "test", "platform-key");
     assert.ok(await until(() => S.platformKeyAccounts().includes(tenant)), "the grant was heard");
 
-    // The lease nearly spent; a grants notice arrives (another account's grant).
-    S.ageSnapshotForTest(S.PLATFORM_KEY_MAX_AGE_MS - 2_000);
+    const before = S.settingsVersion();
+    // Another writer commits a setting without sending a notice.
+    await ormRequired().execute(sql`INSERT INTO platform_settings (key, value, updated_by) VALUES ('test.heartbeat', NULL, 'heartbeat') ON CONFLICT (key) DO UPDATE SET version = nextval('platform_settings_version_seq')`);
+    S.ageSnapshotForTest(S.PLATFORM_KEY_MAX_AGE_MS + 2_000);
     const other = `${tenant}x`;
     await A.updateAdminState(other, { platformKey: true }, "test", "platform-key");
     assert.ok(await until(() => S.platformKeyAccounts().includes(other)), "the notice applied the new grant");
-    await new Promise((r) => setTimeout(r, 2_100));
-    assert.equal(S.platformKeyAllowedFor(tenant, true, env), false, "the notice renewed nothing: the lease ran out");
-
-    // A poll reads settings (fingerprint) and grants: that renews it.
-    await S.pollSettings();
-    assert.equal(S.platformKeyAllowedFor(tenant, true, env), true, "a full check renewed the lease");
+    assert.ok(S.settingsVersion() > before, "the missed setting was reconciled too");
+    assert.equal(S.platformKeyAllowedFor(tenant, true, env), true, "the joint check renewed the expired lease");
+    S.ageSnapshotForTest(S.PLATFORM_KEY_MAX_AGE_MS + 2_000);
+    assert.equal(S.platformKeyAllowedFor(tenant, true, env), false);
+    await S.announceSettings(ormRequired(), "grants");
+    assert.ok(await until(() => S.platformKeyAllowedFor(tenant, true, env)), "an unchanged joint revision confirms the lease");
     await A.deleteAdminState(other);
   } finally {
     await A.deleteAdminState(tenant);
+    await ormRequired().execute(sql`DELETE FROM platform_settings WHERE key = 'test.heartbeat'`);
     await ormRequired().execute(sql`DELETE FROM operator_accounts WHERE tenant LIKE ${tenant + "%"}`).catch(() => {});
     S.stopSettings();
     await stopListening();

@@ -648,6 +648,52 @@ test("GET /v1/models lists foldrun's other models after Claude's, and pages over
   }
 });
 
+test("Fable visibility depends on coverage only for plan-only keys", async () => {
+  const { billing } = await import("../src/billing.ts");
+  const b = billing();
+  const original = b.fableIncluded;
+  try {
+    b.fableIncluded = async () => false;
+    assert.equal(await door.fableListing("acme", false, true), "credits");
+    assert.equal(await door.fableListing("acme", true, true), "hidden");
+    b.fableIncluded = async () => true;
+    assert.equal(await door.fableListing("acme", true, true), "included");
+  } finally {
+    if (original) b.fableIncluded = original;
+    else delete b.fableIncluded;
+  }
+});
+
+test("GET /v1/models lists Fable for credits when subscription credit excludes it", async t => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const { hop_ } = await import("../src/ssrf.ts");
+  const b = (await import("../src/billing.ts")).billing();
+  const original = b.fableIncluded;
+  b.fableIncluded = async () => false;
+  t.after(() => { if (original) b.fableIncluded = original; else delete b.fableIncluded; });
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good");
+  add(table, "mda_plan", { id: "plan", gateway: { credential: "account", capUsd: null, dailyUsd: null, walletUsd: 0 } });
+  keys(table);
+  t.after(() => door.setGatewayKeyLookupForTests(null));
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, key: () => "fake", host: () => "provider.example.com", balance: async () => 10 });
+  t.after(() => gw.setGatewayDepsForTests(null));
+  const id = "claude-fable-5-2";
+  t.mock.method(hop_, "fetch", async () => Response.json({ data: [{ id, type: "model" }], has_more: false }));
+  for (const [key, expected] of [["mda_good", true], ["mda_plan", false]] as const) {
+    const req = Object.assign(Readable.from([]), { method: "GET", url: "/v1/models", complete: true, headers: { "x-api-key": key } });
+    const res = new door.GatewayResponseForTests();
+    const body = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const reply = await body;
+    assert.equal(res.statusCode, 200, reply);
+    assert.equal(JSON.parse(reply).data.some((m: { id: string }) => m.id === id), expected, key);
+  }
+});
+
 test("activeListed: a list takes catalogue rows unless it asks only for other lifecycles", () => {
   assert.equal(door.activeListed(""), true);
   assert.equal(door.activeListed("?limit=5"), true);
@@ -3966,6 +4012,12 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
   // with the password in it (CI's) otherwise left the driver none.
   const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  const previousPassword = process.env.FOLDRUN_DATABASE_PASSWORD;
+  t.after(() => {
+    delete process.env.FOLDRUN_DATABASE_URL;
+    if (previousPassword === undefined) delete process.env.FOLDRUN_DATABASE_PASSWORD;
+    else process.env.FOLDRUN_DATABASE_PASSWORD = previousPassword;
+  });
   if (u.password) process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
   u.password = "";
   process.env.FOLDRUN_DATABASE_URL = u.href;
@@ -4051,7 +4103,7 @@ test("one key (owner, 2 Dec 2026): a subscriber's key pays its tools as the plan
   }
 });
 
-test("Starter and Pro are not offered Fable (owner, 2 Dec 2026): the whole list without Fable, paged after, so a first page is never empty with a cursor missing", () => {
+test("a plan-only key without Fable coverage: the whole list without Fable, paged after, so a first page is never empty with a cursor missing", () => {
   const body = JSON.stringify({ data: [{ id: "claude-fable-5-2" }, { id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }], has_more: false, first_id: "claude-fable-5-2", last_id: "claude-sonnet-5-5" });
   const keep = (id: string) => !door.FABLE_ID.test(id);
   assert.deepEqual(JSON.parse(door.pricedModels(body, "?limit=1", keep) as string), { data: [{ id: "claude-opus-5-5" }], has_more: true, first_id: "claude-opus-5-5", last_id: "claude-opus-5-5" });

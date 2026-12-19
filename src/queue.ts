@@ -1,4 +1,7 @@
 import { recordedFlowName, runFlowIdentities } from "../../foldrun-core/src/flow-identity.ts";
+import { syncDirectory } from "../../foldrun-core/src/sync-directory.ts";
+import { accountNameRetired, retiredNameError } from "./retired-names.ts";
+import { cleanupRecordOwner, writeFileWhole } from "./data-lock.ts";
 import { readCompute } from "../../foldrun-core/src/resources.ts";
 import { capRefusal, resolveCaps } from "../../foldrun-core/src/caps.ts";
 import { launchBudgetOf, runBudgetOverride } from "../../foldrun-core/src/run-budget.ts";
@@ -100,6 +103,7 @@ import { queue as queueTable } from "./schema.ts";
 import { anyLeaseHeld, cacheEnabled, leaseHeld, leaseOwner, releaseLease, takeLease } from "./cache.ts";
 import os from "node:os";
 import crypto from "node:crypto";
+import { lockFileForProcess } from "../../foldrun-core/src/secrets.ts";
 import {
   claimNextDb,
   accountQueueTopDb,
@@ -300,12 +304,12 @@ async function admitNow<T extends RunRecord>(tenant: string, workspace: string, 
  *  claim is no longer this worker's (FOL-713 B3b-4c): the job stays claimed
  *  meanwhile, never deleted. Stops when the worker stops. */
 async function handBackUntilDone(job: QueueJob, token: string | undefined, waitMs = Number(process.env.FOLDRUN_HANDBACK_RETRY_MS) || 5_000): Promise<void> {
-  if (!token || !databaseEnabled()) return;
+  if (!token) return;
   for (let i = 0; i < 10_000 && started; i++) {
     await new Promise((r) => setTimeout(r, Math.min(60_000, waitMs * 2 ** Math.min(i, 4))));
     try {
       await dispatchFaults.beforeHandBack?.();
-      await handBackDb(job.runId, token, job.notBefore ?? null);
+      await handBack(job, token);
       return;
     } catch {
       // still unreachable: try again
@@ -396,8 +400,7 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
   // A CLAIMED row is not "lined up" on the table, though: its worker
   // deletes it on release. lineUpDb flags it instead, and the release puts
   // it back — the approval that lands as a run parks is not lost. The file
-  // queue has no such trap: a claimed file is not a pending one, so a fresh
-  // pending file is written and the release removes only the claimed one.
+  // queue records the same wake-up on the token-specific claimed file.
   if (databaseEnabled()) {
     const lined = { ...job, ...(await laneOf(job)) };
     if (opts.first) {
@@ -413,15 +416,53 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
     return;
   }
 
+  underQueueLock(() => publishPending(job));
+}
+
+function underQueueLock<T>(fn: () => T): T {
+  fs.mkdirSync(dataRoot(), { recursive: true });
+  const unlock = lockFileForProcess(path.join(dataRoot(), ".queue"));
+  try { return fn(); } finally { unlock(); }
+}
+
+export function deleteTenantQueueFiles(tenant: string): number {
+  return underQueueLock(() => {
+    let removed = 0;
+    for (const state of ["pending", "claimed"] as const) {
+      const dir = queueDir(state);
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.endsWith(".json")) continue;
+        const file = path.join(dir, name);
+        if (cleanupRecordOwner(file) === tenant) { fs.unlinkSync(file); removed++; }
+      }
+      syncDirectory(dir);
+    }
+    return removed;
+  });
+}
+
+function publishPending(job: QueueJob) {
+  if (accountNameRetired(job.tenant)) throw retiredNameError(job.tenant);
   const dir = queueDir("pending");
   fs.mkdirSync(dir, { recursive: true });
   const existing = pendingFileFor(job.runId);
   if (existing) return;
+  const claim = claimedFileFor(job.runId);
+  if (claim) {
+    writeFileWhole(claim, JSON.stringify({ ...job, requeue: true }));
+    return;
+  }
 
   const file = path.join(dir, jobFileName(job));
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
-  fs.renameSync(tmp, file);
+  const tmp = file + "." + crypto.randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(job, null, 2), { flag: "wx", flush: true });
+    fs.linkSync(tmp, file);
+    syncDirectory(dir);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 /**
@@ -433,8 +474,8 @@ async function enqueue(job: QueueJob, opts: { first?: boolean } = {}) {
  * release then deletes it — the run sat `queued` with an empty queue, and
  * on Postgres every wait: step did exactly that. The upsert is the right
  * verb here: it clears the claim, keeps the run's original position, and
- * sets the not-before. The file store has no such guard problem — a fresh
- * pending file is written and the finally removes the claimed one.
+ * sets the not-before. The file store renames the token-specific
+ * claim back to pending after recording its deadline.
  */
 async function handBack(job: QueueJob, token?: string) {
   if (databaseEnabled()) {
@@ -453,7 +494,13 @@ async function handBack(job: QueueJob, token?: string) {
     await enqueueDb({ ...job, ...(await laneOf(job)) });
     return;
   }
-  await enqueue(job);
+  underQueueLock(() => {
+    const claim = token ? path.join(queueDir("claimed"), token) : null;
+    if (claim && !fs.existsSync(claim)) return;
+    if (!claim) return publishPending(job);
+    writeFileWhole(claim, JSON.stringify(job));
+    moveClaimToPending(claim, job);
+  });
 }
 
 /**
@@ -1832,7 +1879,7 @@ function pendingWithTenant(dir: string): { name: string; tenant: string }[] {
       // Held by its own deadline: not a candidate, and not counted against
       // its account's share either.
       if (job.notBefore && new Date(job.notBefore).getTime() > Date.now()) continue;
-      out.push({ name, tenant: job.tenant });
+      if (!accountNameRetired(job.tenant) && !claimedFileFor(job.runId)) out.push({ name, tenant: job.tenant });
     } catch {
       out.push({ name, tenant: "" }); // mid-write; the claim path settles it
     }
@@ -1918,6 +1965,18 @@ export async function claimNext(): Promise<
     };
   }
 
+  return underQueueLock(claimFileJob);
+}
+
+function moveClaimToPending(claim: string, job: QueueJob) {
+  if (pendingFileFor(job.runId)) return fs.unlinkSync(claim); // existing installations with a pending wake-up
+  fs.mkdirSync(queueDir("pending"), { recursive: true });
+  fs.renameSync(claim, path.join(queueDir("pending"), jobFileName(job)));
+  syncDirectory(queueDir("pending"));
+  syncDirectory(queueDir("claimed"));
+}
+
+function claimFileJob() {
   const pending = queueDir("pending");
   if (!fs.existsSync(pending)) return null;
   // A job with an unexpired notBefore stays where it is: a wait: is a deadline
@@ -1925,17 +1984,46 @@ export async function claimNext(): Promise<
   // now lives in pendingWithTenant, which has to open each job anyway.
   for (const name of fairOrder(pendingWithTenant(pending), claimedByTenant())) {
     const from = path.join(pending, name);
-    const to = path.join(queueDir("claimed"), name);
+    const token = crypto.randomUUID() + "~" + name;
+    const to = path.join(queueDir("claimed"), token);
     fs.mkdirSync(queueDir("claimed"), { recursive: true });
     try {
       fs.renameSync(from, to);
     } catch {
       continue; // someone else claimed it between readdir and rename
     }
+    syncDirectory(queueDir("claimed"));
+    syncDirectory(pending);
     try {
-      const job = JSON.parse(fs.readFileSync(to, "utf8")) as QueueJob;
-      return { job, release: async () => fs.rmSync(to, { force: true }), touch: async () => true };
-    } catch {
+      const job = JSON.parse(fs.readFileSync(to, "utf8")) as QueueJob & { requeue?: boolean };
+      if (job.requeue) {
+        delete job.requeue;
+        writeFileWhole(to, JSON.stringify(job));
+      }
+      return {
+        job, token,
+        release: async () => underQueueLock(() => {
+          if (!fs.existsSync(to)) return;
+          const record = JSON.parse(fs.readFileSync(to, "utf8")) as QueueJob & { requeue?: boolean };
+          if (record.requeue) moveClaimToPending(to, record);
+          else {
+            fs.unlinkSync(to);
+            syncDirectory(queueDir("claimed"));
+          }
+        }),
+        touch: async () => {
+          try {
+            const now = new Date();
+            fs.utimesSync(to, now, now);
+            return true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+            throw err;
+          }
+        },
+      };
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
       fs.rmSync(to, { force: true }); // unreadable job — drop it, the run
       continue; //                       record survives for reconcile to see
     }
@@ -2056,47 +2144,55 @@ export async function recoverQueue(): Promise<QueueRecovery> {
     return { requeued, dropped };
   }
 
-  const claimed = queueDir("claimed");
-  if (fs.existsSync(claimed)) {
-    for (const name of fs.readdirSync(claimed)) {
-      if (!name.endsWith(".json")) continue;
-      fs.mkdirSync(queueDir("pending"), { recursive: true });
-      try {
-        fs.renameSync(path.join(claimed, name), path.join(queueDir("pending"), name));
-        requeued.push(name);
-      } catch {
-        // a racing recovery already moved it
+  underQueueLock(() => {
+    const claimed = queueDir("claimed");
+    if (fs.existsSync(claimed)) {
+      for (const name of fs.readdirSync(claimed)) {
+        if (!name.endsWith(".json")) continue;
+        fs.mkdirSync(queueDir("pending"), { recursive: true });
+        try {
+          const source = path.join(claimed, name);
+          const job: QueueJob = JSON.parse(fs.readFileSync(source, "utf8"));
+          if (pendingFileFor(job.runId)) fs.unlinkSync(source);
+          else fs.renameSync(source, path.join(queueDir("pending"), name.slice(name.lastIndexOf("~") + 1)));
+          requeued.push(name);
+        } catch {
+          // a racing recovery already moved it
+        }
       }
     }
-  }
 
-  const pending = queueDir("pending");
-  if (fs.existsSync(pending)) {
-    for (const name of fs.readdirSync(pending)) {
-      if (!name.endsWith(".json")) continue;
-      const file = path.join(pending, name);
-      try {
-        const job = JSON.parse(fs.readFileSync(file, "utf8")) as QueueJob;
-        const run = readRun(job.tenant, job.workspace, job.runId);
-        if (!run || run.status === "completed" || run.status === "failed") {
+    const pending = queueDir("pending");
+    if (fs.existsSync(pending)) {
+      for (const name of fs.readdirSync(pending)) {
+        if (!name.endsWith(".json")) continue;
+        const file = path.join(pending, name);
+        try {
+          const job = JSON.parse(fs.readFileSync(file, "utf8")) as QueueJob;
+          const run = readRun(job.tenant, job.workspace, job.runId);
+          if (!run || run.status === "completed" || run.status === "failed") {
+            fs.rmSync(file, { force: true });
+            dropped.push(name);
+          }
+        } catch {
           fs.rmSync(file, { force: true });
           dropped.push(name);
         }
-      } catch {
-        fs.rmSync(file, { force: true });
-        dropped.push(name);
       }
     }
-  }
+  });
 
   for (const tenant of listTenants()) {
     for (const workspace of listWorkspaces(tenant)) {
       for (const summary of listRunSummaries(tenant, workspace.name)) {
         if (summary.status !== "queued") continue;
-        if (pendingFileFor(summary.id)) continue;
+        if (pendingFileFor(summary.id) || claimedFileFor(summary.id)) continue;
         if (!(await snapshotKeptOrFailed(tenant, workspace.name, summary.id))) continue;
-        await enqueue({ tenant, workspace: workspace.name, runId: summary.id, tags: summary.tags });
-        requeued.push(summary.id);
+        underQueueLock(() => {
+          if (pendingFileFor(summary.id) || claimedFileFor(summary.id)) return;
+          publishPending({ tenant, workspace: workspace.name, runId: summary.id, tags: summary.tags });
+          requeued.push(summary.id);
+        });
       }
     }
   }
@@ -2521,6 +2617,10 @@ export async function holdsWorkerLease(now = Date.now()): Promise<boolean> {
     return state.held;
   }
 
+  return underQueueLock(() => renewFileWorkerLease(now));
+}
+
+function renewFileWorkerLease(now: number): boolean {
   const file = workerLeaseFile();
   try {
     const current = JSON.parse(fs.readFileSync(file, "utf8")) as { owner: string; renewedAt: number };
@@ -2761,7 +2861,7 @@ export function startWorker() {
         const defer = async (job: QueueJob) => {
           // The file queue's hand-back writes a fresh pending file: its
           // claimed one is still the release's to remove.
-          if (databaseEnabled()) keepClaim = true;
+          keepClaim = true;
           try {
             await dispatchFaults.beforeHandBack?.();
             await handBack(job, claim.token);

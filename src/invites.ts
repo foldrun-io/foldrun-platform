@@ -13,13 +13,12 @@
 // (0600), which the web server reads and writes inside the same queue as
 // users.json, so an acceptance and the member it creates land together.
 
-import fs from "node:fs";
 import path from "node:path";
 import { and, eq, gt, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, orm, type Db } from "./db.ts";
 import { invites, type InviteDbRow } from "./schema.ts";
-import { withDataLock, writeFileWhole } from "./data-lock.ts";
+import { memberFileContents, withDataLock, writeFileWhole } from "./data-lock.ts";
 
 export interface InviteRow {
   id: string;
@@ -210,9 +209,7 @@ export function claimExpiredUnnoticedFile(withinDays: number, limit: number, ski
 export const invitesFile = () => path.join(dataRoot(), "invites.json");
 
 export function readInvitesFile(): InviteRow[] {
-  const file = invitesFile();
-  if (!fs.existsSync(file)) return [];
-  return JSON.parse(fs.readFileSync(file, "utf8")) as InviteRow[];
+  return JSON.parse(memberFileContents("invites")) as InviteRow[];
 }
 
 /** Whole-file write: a temp file beside it, renamed over, 0600 — a reader

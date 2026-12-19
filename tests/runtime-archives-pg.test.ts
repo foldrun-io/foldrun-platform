@@ -252,7 +252,7 @@ if (!url) {
     }
   });
 
-  test("a deleted account's archives go; unused ones expire", async () => {
+  test("a deleted account's archives go; unused ones expire", async ctx => {
     const m = await mod();
     const { fingerprint } = await import("../../foldrun-core/src/runtime.ts");
     const { blobStore } = await import("../../foldrun-core/src/blob-store.ts");
@@ -266,6 +266,14 @@ if (!url) {
       await m.saveRuntime({ tenant: t, spec: s, state: st, place: a });
     }
     const shaT = (await rows(T))[0]!.sha256, shaU = (await rows(U))[0]!.sha256;
+    const rm = fs.rmSync;
+    const fault = ctx.mock.method(fs, "rmSync", (...args: Parameters<typeof rm>) => {
+      if (String(args[0]).endsWith(`/${T}/${shaT}.tgz`)) throw Error("object store unavailable");
+      return rm(...args);
+    });
+    await assert.rejects(m.deleteTenantRuntimeArchives(T), /object store unavailable/);
+    fault.mock.restore();
+    assert.equal((await rows(T)).length, 1, "a failed external deletion preserves its retry record");
     assert.equal(await m.deleteTenantRuntimeArchives(T), 1);
     assert.equal(await blobStore().head(`runtimes/${T}/${shaT}.tgz`), null);
     await db()!.query(`UPDATE runtime_archives SET used_at = now() - interval '40 days' WHERE tenant=$1`, [U]);

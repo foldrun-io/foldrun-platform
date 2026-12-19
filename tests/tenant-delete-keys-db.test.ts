@@ -58,3 +58,17 @@ test("deleting an account revokes every key it had, and only its keys", opts, as
     await stopListening();
   }
 });
+
+test("full deletion commits the completion audit and releases its checkpoint", opts, async () => {
+  const { migrate, ormRequired } = await import("../src/db.ts");
+  await migrate();
+  const { sql } = await import("drizzle-orm");
+  const tenant = "del-complete-" + Date.now();
+  const db = ormRequired();
+  const { cliLogins } = await import("../src/schema.ts");
+  await db.insert(cliLogins).values({ id: tenant, code: tenant, hostname: "test", status: "approved", grant: { tenant }, expiresAt: new Date(Date.now() + 60_000) });
+  await (await import("../src/tenant-delete.ts")).deleteTenant(tenant, { confirm: tenant, by: "test" });
+  assert.equal((await db.execute(sql`select 1 from cli_logins where id = ${tenant}`)).rows.length, 0);
+  assert.equal((await db.execute(sql`select 1 from organization_deletions where tenant = ${tenant}`)).rows.length, 0);
+  assert.equal((await db.execute(sql`select 1 from audit_log where tenant = ${tenant} and action = 'tenant.deleted'`)).rows.length, 1);
+});

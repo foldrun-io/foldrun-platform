@@ -390,8 +390,14 @@ export async function expireRuntimeArchives(): Promise<number> {
 /** An account is deleted: its archives and their rows go. */
 export async function deleteTenantRuntimeArchives(tenant: string): Promise<number> {
   if (!db() || tenant === SHARED_SCOPE) return 0;
-  const r = await db()!.query<{ sha256: string }>(`DELETE FROM runtime_archives WHERE tenant=$1 RETURNING sha256`, [tenant]);
+  const pool = db()!;
+  const rows = await pool.query<{ sha256: string }>("SELECT DISTINCT sha256 FROM runtime_archives WHERE tenant=$1", [tenant]);
   const scope = scopeSegment(tenant);
-  if (scope) for (const x of r.rows) await blobStore().delete(blobKey(scope, x.sha256)).catch(() => {});
-  return r.rowCount ?? 0;
+  if (!scope) throw new Error("Invalid organization archive scope");
+  const store = blobStore();
+  const objects = new Set(rows.rows.map(row => blobKey(scope, row.sha256)));
+  if (store.list) for await (const object of store.list(`runtimes/${scope}/`)) objects.add(object.key);
+  for (const key of objects) await store.delete(key);
+  const removed = await pool.query("DELETE FROM runtime_archives WHERE tenant=$1", [tenant]);
+  return removed.rowCount ?? 0;
 }

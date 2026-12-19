@@ -84,3 +84,31 @@ test("an account named wrong is refused before billing is asked", async () => {
     assert.equal(asked, false);
   });
 });
+
+test("deletion retries a transient accountDeleted failure before completing", async t => {
+  await withAccount(async () => {
+    let calls = 0;
+    t.mock.method(billing(), "accountDeleted", async () => { if (++calls === 1) throw Error("retry deletion"); });
+    await deleteTenant("acme", { confirm: "acme", by: "test" });
+    assert.equal(calls, 2);
+  });
+});
+
+test("a failed browse pod deletion is reported", async t => {
+  const previous = process.env.FOLDRUN_KUBECTL;
+  process.env.FOLDRUN_KUBECTL = "/usr/bin/false";
+  t.after(() => { if (previous === undefined) delete process.env.FOLDRUN_KUBECTL; else process.env.FOLDRUN_KUBECTL = previous; });
+  await assert.rejects((await import("../src/browse-service.ts")).deleteAccountBrowsePods("acme"), /delet/i);
+});
+
+test("a persistent cleanup failure leaves the checkpoint and an operator report", async t => {
+  await withAccount(async () => {
+    let calls = 0;
+    t.mock.method(billing(), "accountDeleted", async () => { calls++; throw Error("billing offline"); });
+    await assert.rejects(deleteTenant("acme", { confirm: "acme", by: "test" }), /billing offline/);
+    assert.equal(calls, 4);
+    assert.equal(await (await import("../src/organization-deletion.ts")).organizationDeleting("acme"), true);
+    const reports = await (await import("../src/feedback.ts")).listFeedback();
+    assert.ok(reports.rows.some(r => r.actor === "tenant-delete" && r.text?.includes("acme")));
+  });
+});

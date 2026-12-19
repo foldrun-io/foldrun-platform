@@ -184,3 +184,12 @@ test("a call queued in this process behind a slow one is refused once its wait i
     }
   });
 });
+
+test("unlocked membership lookups see a committed change before file installation", () => withRoot(async root => {
+  const person = { id: "first", email: "first@example.test", tenant: "team", createdAt: "2026-01-01", owner: true };
+  fs.writeFileSync(path.join(root, ".membership-change.json"), JSON.stringify({ users: JSON.stringify([person]), invites: "[]" }));
+  assert.equal((await (await import("../src/in-process-trust.ts")).everyoneNow())[0]?.id, person.id);
+  assert.equal(await (await import("../src/webhook-deliveries.ts")).ownerLoginEmail("team"), person.email);
+  assert.equal(await (await import("../src/member-payer.ts")).memberIdOf("team", person.email), person.id);
+  assert.equal((await (await import("../src/shared-agent.ts")).sharedMember("team", "desk", person.id))?.email, person.email);
+}));

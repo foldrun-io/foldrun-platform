@@ -291,3 +291,43 @@ test("no database: deleting a name the install never had is refused and retires 
     assert.ok(!fs.existsSync(path.join(root, ".retired-accounts", "never-was")));
   });
 });
+
+test("a failed connection cleanup leaves deletion pending for a retry", () =>
+  withAccounts(async root => {
+    const connectionFile = path.join(root, ".repo-connections.json");
+    fs.mkdirSync(connectionFile);
+    await assert.rejects(deleteTenant("acme", { confirm: "acme", by: "test" }));
+    const { organizationDeleting } = await import("../src/organization-deletion.ts");
+    assert.equal(await organizationDeleting("acme"), true);
+    await assert.rejects((await import("../src/admin.ts")).assertAccountActive("acme"), /deletion is in progress/);
+    const checkpoint = JSON.parse(fs.readFileSync(path.join(root, ".organization-deletions/acme.json"), "utf8"));
+    assert.ok(checkpoint.report.completed.includes("invites"));
+    assert.ok(!checkpoint.report.completed.includes("connections"));
+    fs.rmdirSync(connectionFile);
+    const report = await deleteTenant("acme", { confirm: "acme", by: "test" });
+    assert.equal(report.filesRemoved, true);
+  }));
+
+test("deleting a file-backed account removes its pending and claimed jobs", () =>
+  withAccounts(async root => {
+    for (const state of ["pending", "claimed"]) {
+      const dir = path.join(root, "queue", state);
+      fs.mkdirSync(dir, { recursive: true });
+      for (const tenant of ["acme", "other"]) {
+        fs.writeFileSync(path.join(dir, "000-run-" + tenant + ".json"), JSON.stringify({ tenant, runId: "run-" + tenant, workspace: "w" }));
+      }
+    }
+    const receipts = path.join(root, ".http-receipts");
+    fs.mkdirSync(receipts, { recursive: true });
+    const receipt = path.join(receipts, "a".repeat(40) + ".json");
+    fs.writeFileSync(receipt, "{");
+    fs.writeFileSync(path.join(root, "queue/pending/truncated.json"), "{");
+    const report = await deleteTenant("acme", { confirm: "acme", by: "test" });
+    assert.ok(!fs.existsSync(receipt));
+    for (const name of [".http-receipts", "queue/pending"]) {
+      const quarantined = path.join(root, ".corrupt-records", name);
+      assert.deepEqual(fs.readdirSync(quarantined).map(n => fs.readFileSync(path.join(quarantined, n), "utf8")), ["{"]);
+    }
+    assert.equal(report.queueJobsRemoved, 2);
+    for (const state of ["pending", "claimed"]) assert.deepEqual(fs.readdirSync(path.join(root, "queue", state)), ["000-run-other.json"]);
+  }));

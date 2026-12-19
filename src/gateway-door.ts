@@ -3461,11 +3461,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The model list kept to what can be called (below) is asked for whole, so
   // no page of it comes back empty to a paging SDK, which stops there (Codex).
   const listPriced = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (who.grant.credential !== "login" || meteredOnLogin) && !(opts.operatorRun && operator && !opts.operatorMetered);
-  // Fable is a Max model (owner, 16 Nov 2026; 2 Dec 2026: "models doesn't
-  // offer fable, only offers for max"): an account on Starter or Pro is not
-  // offered it, whichever way the list comes (a priced list, or the login's
-  // own), so Claude Desktop never picks a model its plan refuses.
-  const hideFable = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && (await fableHiddenFor(who.tenant));
+  const planOnlyKey = who.grant.walletUsd === 0;
+  const subscriptionList = who.grant.credential === "login" && !meteredOnLogin;
+  const fable = method === "GET" && pathname === "/v1/models" && provider === "anthropic"
+    ? await fableListing(who.tenant, planOnlyKey, subscriptionList) : "credits";
+  const hideFable = fable === "hidden";
   // Every model foldrun serves is listed, not Claude's alone (owner, 16 Dec
   // 2026: "ever where we have models it should list them"): the catalogue's
   // other models this key can call now, by `provider/model`, after the
@@ -3476,10 +3476,6 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Each one must pass the price check a call does (Codex review).
   const listActiveModels = method === "GET" && pathname === "/v1/models" && provider === "anthropic" && !opts.fromLease && activeListed(opts.search);
   const listsAll = listActiveModels && (who.grant.credential !== "login" || routedLogin);
-  // A key held to its plan alone (walletUsd 0) cannot pay a top-ups-only
-  // model; an account whose plan has no Fable is shown none, whoever serves
-  // it (Codex review, round 2).
-  const planOnlyKey = who.grant.walletUsd === 0;
   const extras = listsAll
     ? (await catalogueModelsFn(who.tenant).catch(() => [])).filter(
         (m) => callablePrice(m) && !(planOnlyKey && walletOnlyProvider(m.id.slice(0, m.id.indexOf("/")))) && !(hideFable && FABLE_ID.test(m.id.slice(m.id.indexOf("/") + 1))),
@@ -3488,8 +3484,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const listedRoute = (id: string) => resolvedListModel(id, who.grant.models, opts.fromLease?.provider);
   const describeClaude = listActiveModels ? (id: string) => {
     const listedProvider = (listPriced ? listedRoute(id)?.provider : undefined) ?? "anthropic";
+    const onSubscription = subscriptionList && (!(FABLE_ID.test(id) || FABLE_ID.test(listedRoute(id)?.model ?? id)) || fable === "included");
     const payer = walletOnlyProvider(listedProvider) ? "wallet top-ups"
-      : who.grant.credential === "login" && !meteredOnLogin ? "plan credit, then credits" : "credits";
+      : onSubscription ? "plan credit, then credits" : "credits";
     const family = claudeFamily(id);
     return { provider: listedProvider, payer, ...(family ? { family } : {}) };
   } : undefined;
@@ -5012,20 +5009,16 @@ function resolvedListModel(id: string, models: GatewayWho["grant"]["models"], le
   return model ? { provider: routed.provider, model } : null;
 }
 
-/** Whether an account's model list leaves Fable out: every account whose
- *  plan does not include Fable (owner, 2 Dec 2026: "only offers for max";
- *  plan limits slice 7: the `fable_models` figure decides). Unread plan:
- *  left out. An install that sells no plans (no livePlan): offered. */
-async function fableHiddenFor(tenant: string): Promise<boolean> {
+/** Subscription coverage affects visibility only on a key restricted to that subscription. */
+export async function fableListing(tenant: string, planOnlyKey: boolean, subscriptionList: boolean) {
+  if (!planOnlyKey && !subscriptionList) return "credits";
   const read = billing().fableIncluded;
-  // A billing that sells plans but cannot say (an overlay from before slice
-  // 7, mid-rollout): left out, as an unread plan is (Codex s7 r1 #6).
-  if (!read) return Boolean(billing().livePlan);
   try {
-    return !(await read(tenant));
+    if (read ? await read(tenant) : !billing().livePlan) return "included";
   } catch {
-    return true;
+    // Without a coverage answer, only offer a way to pay the key actually has.
   }
+  return planOnlyKey ? "hidden" : "credits";
 }
 
 /** One model of foldrun's own catalogue in the list's shape (Anthropic's

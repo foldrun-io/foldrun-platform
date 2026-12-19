@@ -1149,6 +1149,11 @@ const jsonbOnce = customType<{ data: unknown; driverData: unknown }>({
   fromDriver: (v) => v,
 });
 
+export const settingsHeartbeat = pgTable("settings_heartbeat", {
+  singleton: boolean("singleton").primaryKey(),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+});
+
 export const platformSettings = pgTable("platform_settings", {
   key: text("key").primaryKey(),
   value: jsonbOnce("value"),
@@ -2904,3 +2909,11 @@ export const organizationRepoOutbox = pgTable("organization_repo_outbox", {
   revision: text("revision").notNull().unique(),
   author: text("author").notNull(),
 }, t => [index("organization_repo_outbox_tenant").on(t.tenant, t.id)]);
+
+/** An operator-confirmed deletion, present until cleanup has completed. */
+export const organizationDeletions = pgTable("organization_deletions", {
+  tenant: text("tenant").primaryKey(),
+  actor: text("actor").notNull(),
+  phase: text("phase").notNull(),
+  report: jsonb("report"),
+});

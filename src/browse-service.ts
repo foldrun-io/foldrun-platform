@@ -21,7 +21,7 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
+import { deleteAccountResource, ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
@@ -419,6 +419,6 @@ async function collectPrograms(podListing: string): Promise<void> {
 export async function deleteAccountBrowsePods(tenant: string): Promise<void> {
   const seg = accountSegment(tenant);
   if (!seg) return;
-  await kc(["delete", "pods", "-n", namespace(), "-l", `app=${BROWSE_APP},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false"]);
+  await deleteAccountResource(["delete", "pods", "-n", namespace(), "-l", `app=${BROWSE_APP},${ACCOUNT_LABEL}=${seg}`, "--ignore-not-found", "--wait=false"]);
 }
 

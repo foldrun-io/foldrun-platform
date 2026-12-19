@@ -146,3 +146,16 @@ test("a workspace named like an Object property is paused only when someone paus
     await setPaused("acme", "constructor", { pause: { by: "a" } });
     await assert.rejects(() => assertNotPaused("acme", "constructor"), RunsPaused);
   }));
+
+test("a failed audit publication is recovered with the operator change", t =>
+  withData(async () => {
+    const append = fs.appendFileSync;
+    const fault = t.mock.method(fs, "appendFileSync", (...args: Parameters<typeof append>) => {
+      if (String(args[0]).endsWith("audit.jsonl")) throw new Error("audit unavailable");
+      return append(...args);
+    });
+    await assert.rejects(updateAdminState("acme", { apiVersion: "next" }, "ops", "version"), /audit unavailable/);
+    fault.mock.restore();
+    assert.equal((await adminState("acme")).apiVersion, "next");
+    assert.equal(auditLines("acme").length, 1);
+  }));

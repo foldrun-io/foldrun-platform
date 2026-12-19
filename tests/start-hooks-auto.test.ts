@@ -427,3 +427,49 @@ test("immediate chain and storage triggers pin deployed effort, including an uns
     p.done();
   }
 });
+
+test("a watch recovers the changed page after its cursor was saved", async t => {
+  const watch = "---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\n---\n1. [[a]] — read it\n";
+  const p = project({ page: watch }, "");
+  try {
+    let body = "first page";
+    setWatchReadForTests(async () => body);
+    await tick(at("08:00:05"));
+    body = "changed page";
+    const rename = fs.renameSync;
+    const hook = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      rename(...args);
+      if (args[1] === path.join(p.root, "schedule.json")) throw Error("interrupted watch");
+    });
+    await assert.rejects(tick(at("08:01:10")), /interrupted watch/);
+    hook.mock.restore();
+    await tick(at("08:01:10"));
+    await tick(at("08:01:10"));
+    assert.equal(runsOf("page").length, 1);
+  } finally {
+    p.done();
+  }
+});
+
+test("replaying a watch after its debounce write counts the change once", async t => {
+  const file = "---\nname: page\ntrigger: watch\nurl: https://watched.example/\nevery: 60\ndebounce: 300\n---\n1. [[a]] — go\n";
+  const p = project({ page: file }, "");
+  try {
+    let body = "v1";
+    setWatchReadForTests(async () => body);
+    await tick(at("08:00:05"), { tenant: "acme" });
+    body = "v2";
+    const rename = fs.renameSync;
+    const hook = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+      rename(...args);
+      if (args[1] === path.join(p.root, "triggers.json")) throw Error("interrupted after debounce");
+    });
+    await tick(at("08:01:10"), { tenant: "acme" });
+    hook.mock.restore();
+    await tick(at("08:01:10"), { tenant: "acme" });
+    const { getCursor } = await import("../src/flow-state.ts");
+    assert.equal((await getCursor("acme", "desk", "page")).pending?.count, 1);
+  } finally {
+    p.done();
+  }
+});

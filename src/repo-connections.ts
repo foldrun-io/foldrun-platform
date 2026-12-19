@@ -54,6 +54,7 @@ export interface RepoConnection {
   updatedAt: string;
   /** GitHub suspended the installation (its owner did): calls stop until it is lifted. */
   suspendedAt: string | null;
+  reconnectNeeded?: boolean;
 }
 
 /** GitLab's pair, as kept (sealed) on the row. */
@@ -173,7 +174,7 @@ function fromRow(r: Row): StoredRow {
 
 function publicOf(r: StoredRow): RepoConnection {
   const { sealed: _sealed, ...rest } = r;
-  return rest;
+  return { ...rest, ...(refreshAbandoned(r) ? { reconnectNeeded: true } : {}) };
 }
 
 const newId = () => `rc_${crypto.randomBytes(12).toString("base64url")}`;
@@ -329,45 +330,68 @@ export async function saveGitlabConnection(o: { tenant: string; brand: RepoBrand
 /** Refresh within this long of the end, so a token handed out still has time to be used. */
 const REFRESH_MARGIN_MS = 60_000;
 
-/**
- * A GitLab connection's live access token. When it is near its end the
- * refresh token is spent through `refresh`, under the row's lock, and the
- * new pair is written before the lock goes: a second caller waits, then
- * reads the new pair and spends nothing. A refresh GitLab refuses leaves
- * the row as it was and is the caller's error to report ("connect again").
- */
-export async function gitlabAccessToken(tenant: string, id: string, refresh: (refreshToken: string) => Promise<GitlabTokens>): Promise<string> {
-  checkId(id);
-  const fresh = (t: GitlabTokens) => t.expiresAt - Date.now() > REFRESH_MARGIN_MS;
+// Reserving the pair replaces its sealed value before the provider call. The
+// random attempt id is also the condition for completion: a reconnect wins
+// over every late reply. No other caller can retrieve the spent pair.
+const REFRESH_WAIT_MS = 60_000;
+function refreshAbandoned(r: StoredRow): boolean {
+  return r.sealed === "reconnect" || (!!r.sealed?.startsWith("refresh:") && Date.now() - Date.parse(r.updatedAt) >= REFRESH_WAIT_MS);
+}
+
+async function replacePair(tenant: string, id: string, expected: string, sealed: string): Promise<boolean> {
   if (!databaseEnabled()) {
-    return withDataLock(async () => {
+    return withDataLock(() => {
       const all = readFile();
-      const row = Object.hasOwn(all.connections, id) ? all.connections[id] : null;
-      if (!row || row.tenant !== tenant || row.provider !== "gitlab" || !row.sealed) throw status("no such GitLab connection", 404);
-      const now = openFor<GitlabTokens>(tenant, id, row.sealed);
-      if (fresh(now)) return now.access;
-      const next = await refresh(now.refresh);
-      // Read again under the lock: the file is the lock's, so nothing moved.
-      row.sealed = sealFor(tenant, id, next);
-      row.updatedAt = new Date().toISOString();
+      const row = all.connections[id];
+      if (!row || row.tenant !== tenant || row.sealed !== expected) return false;
+      Object.assign(row, { sealed, updatedAt: new Date().toISOString() });
       writeFile(all);
-      return next.access;
+      return true;
     });
   }
-  return ormRequired().transaction(async (t) => {
-    const [row] = await t
-      .select()
-      .from(repoConnections)
-      .where(and(eq(repoConnections.id, id), eq(repoConnections.tenant, tenant), eq(repoConnections.provider, "gitlab")))
-      .for("update")
-      .limit(1);
-    if (!row || !row.sealed) throw status("no such GitLab connection", 404);
-    const now = openFor<GitlabTokens>(tenant, id, row.sealed);
-    if (fresh(now)) return now.access;
-    const next = await refresh(now.refresh);
-    await t.update(repoConnections).set({ sealed: sealFor(tenant, id, next), updatedAt: new Date() }).where(eq(repoConnections.id, id));
-    return next.access;
-  });
+  const changed = await ormRequired().update(repoConnections).set({ sealed, updatedAt: new Date() })
+    .where(and(eq(repoConnections.id, id), eq(repoConnections.tenant, tenant), eq(repoConnections.sealed, expected)))
+    .returning({ id: repoConnections.id });
+  return changed.length === 1;
+}
+
+export async function gitlabAccessToken(tenant: string, id: string, refresh: (refreshToken: string) => Promise<GitlabTokens>): Promise<string> {
+  checkId(id);
+  for (;;) {
+    let row: StoredRow | undefined;
+    if (databaseEnabled()) {
+      const [found] = await ormRequired().select().from(repoConnections)
+        .where(and(eq(repoConnections.id, id), eq(repoConnections.tenant, tenant))).limit(1);
+      if (found) row = fromRow(found);
+    } else {
+      row = readFile().connections[id];
+    }
+    if (!row || row.tenant !== tenant || row.provider !== "gitlab" || !row.sealed) throw status("no such GitLab connection", 404);
+    if (refreshAbandoned(row)) throw status("Reconnect this GitLab account to continue", 409);
+    if (row.sealed.startsWith("refresh:")) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      continue;
+    }
+    const pair = openFor<GitlabTokens>(tenant, id, row.sealed);
+    if (pair.expiresAt - Date.now() > REFRESH_MARGIN_MS) return pair.access;
+    const attempt = "refresh:" + crypto.randomUUID();
+    if (!await replacePair(tenant, id, row.sealed, attempt)) continue;
+    let next: GitlabTokens;
+    try {
+      next = await refresh(pair.refresh);
+    } catch (err) {
+      const rejected = (err as { code?: string } | null)?.code === "invalid_grant";
+      await replacePair(tenant, id, attempt, rejected ? "reconnect" : row.sealed);
+      throw err;
+    }
+    try {
+      if (await replacePair(tenant, id, attempt, sealFor(tenant, id, next))) return next.access;
+      throw status("GitLab connection changed during refresh", 409);
+    } catch (err) {
+      await replacePair(tenant, id, attempt, "reconnect");
+      throw err;
+    }
+  }
 }
 
 /** The tokens a GitLab connection holds, to revoke them at disconnect. Null when it has none. */

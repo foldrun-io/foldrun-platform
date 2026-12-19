@@ -1,3 +1,4 @@
+import { syncDirectory } from "../../foldrun-core/src/sync-directory.ts";
 // An account's state beside the account: what the platform knows about a
 // customer that does not live in the customer's own files.
 //
@@ -24,8 +25,9 @@
 // never drops one this file does not name. On an install without the
 // console every read of an absent row is "an ordinary account".
 
+import { assertOrganizationWritable } from "./organization-deletion.ts";
 import fs from "node:fs";
-import { ownedLike } from "./data-lock.ts";
+import { ownedLike, withDataLock, writeFileWhole } from "./data-lock.ts";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
@@ -128,6 +130,45 @@ function auditFile() {
   return path.join(adminDir(), "audit.jsonl");
 }
 
+interface OperatorChange {
+  state?: AdminState;
+  entry: AuditEntry;
+  offset: number;
+}
+
+const operatorIntent = () => path.join(adminDir(), ".pending-change.json");
+
+function recoverOperator() {
+  let change: OperatorChange;
+  try {
+    change = JSON.parse(fs.readFileSync(operatorIntent(), "utf8"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  const audit = auditFile();
+  // Every append holds the same lock and replays this intent first. Only
+  // this entry can occupy bytes at or after its saved offset.
+  const line = JSON.stringify(change.entry) + "\n";
+  const length = fs.statSync(audit, { throwIfNoEntry: false })?.size ?? 0;
+  if (length !== change.offset + Buffer.byteLength(line)) {
+    if (length < change.offset) throw new Error("Operator audit shortened during change");
+    if (length > change.offset) fs.truncateSync(audit, change.offset);
+    fs.appendFileSync(audit, line, { flush: true, mode: 0o600 });
+    ownedLike(audit, dataRoot());
+  }
+  if (change.state) writeFileWhole(stateFile(change.entry.tenant), JSON.stringify(change.state, null, 2) + "\n");
+  fs.unlinkSync(operatorIntent());
+  syncDirectory(adminDir());
+}
+
+function operatorWrite<T>(fn: () => T) {
+  return withDataLock(() => {
+    recoverOperator();
+    return fn();
+  });
+}
+
 /**
  * The platform's own account: the install's, not a customer's. Its owner is
  * who a customer's requests that need a person (closing an account, a
@@ -143,7 +184,8 @@ export function platformAccount(): string {
 function readStateFile(tenant: string): AdminState {
   try {
     return JSON.parse(fs.readFileSync(stateFile(tenant), "utf8")) as AdminState;
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return {};
   }
 }
@@ -151,7 +193,10 @@ function readStateFile(tenant: string): AdminState {
 /** The account's state. `S` widens it for a writer that keeps fields of
  *  its own on the row (the hosted console's notes and contact). */
 export async function adminState<S extends AdminState = AdminState>(tenant: string): Promise<S> {
-  if (!databaseEnabled()) return readStateFile(tenant) as S;
+  if (!databaseEnabled()) {
+    if (fs.existsSync(operatorIntent())) return operatorWrite(() => readStateFile(tenant) as S);
+    return readStateFile(tenant) as S;
+  }
   const [r] = await ormRequired().select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant));
   return ((r?.state as S | undefined) ?? {}) as S;
 }
@@ -176,16 +221,18 @@ export async function updateAdminState<S extends AdminState = AdminState>(
 ): Promise<S> {
   if (!SAFE.test(tenant)) throw new Error(`invalid organization name: ${tenant}`);
   const at = new Date().toISOString();
-  if (!databaseEnabled()) {
+  if (!databaseEnabled()) return operatorWrite(() => {
     const current = readStateFile(tenant) as S;
     const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
     const next = { ...current, ...patch, updatedAt: at, updatedBy: by } as S;
-    const file = stateFile(tenant);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
-    await appendAudit({ t: at, by, tenant, action, detail });
+    const entry = { t: at, by, tenant, action, detail };
+    const offset = fs.statSync(auditFile(), { throwIfNoEntry: false })?.size ?? 0;
+    fs.mkdirSync(adminDir(), { recursive: true });
+    ownedLike(adminDir(), dataRoot());
+    writeFileWhole(operatorIntent(), JSON.stringify({ state: next, entry, offset }));
+    recoverOperator();
     return next;
-  }
+  });
   return tx(async (t) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
@@ -245,13 +292,11 @@ export async function setPaused(
     } else if (mark) paused.account = mark;
     return { ...prev, paused, updatedAt: at, updatedBy: "pause" in change ? change.pause.by : change.resume.by };
   };
-  if (!databaseEnabled()) {
+  if (!databaseEnabled()) return operatorWrite(() => {
     const next = apply(readStateFile(tenant));
-    const file = stateFile(tenant);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
+    writeFileWhole(stateFile(tenant), JSON.stringify(next, null, 2) + "\n");
     return next;
-  }
+  });
   const store = async (t: Db) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
@@ -311,19 +356,25 @@ export async function assertNotPaused(tenant: string, workspace: string): Promis
 
 /** For actions that change something OTHER than the state — a ledger
  *  adjustment, a member removed — and still belong on the record. */
-export async function appendAudit(entry: AuditEntry): Promise<void> {
-  if (!databaseEnabled()) {
+export async function appendAudit(entry: AuditEntry, deduplicate = false): Promise<void> {
+  if (!databaseEnabled()) return operatorWrite(() => {
     const file = auditFile();
-    const fresh = !fs.existsSync(file);
     if (!fs.existsSync(path.dirname(file))) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      ownedLike(path.dirname(file), dataRoot()); // root running a delete first: the server still writes here
+      ownedLike(path.dirname(file), dataRoot());
     }
-    // O_APPEND: a whole line lands whole even if two admins act at once.
-    fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+    if (deduplicate) {
+      const line = JSON.stringify(entry);
+      if (fs.existsSync(file) && fs.readFileSync(file, "utf8").split("\n").includes(line)) return;
+      const offset = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+      writeFileWhole(operatorIntent(), JSON.stringify({ entry, offset }));
+      recoverOperator();
+      return;
+    }
+    const fresh = !fs.existsSync(file);
+    fs.appendFileSync(file, JSON.stringify(entry) + "\n", { flush: true });
     if (fresh) ownedLike(file, dataRoot());
-    return;
-  }
+  });
   await ormRequired().insert(auditLog).values({
     tenant: entry.tenant,
     actor: entry.by,
@@ -340,6 +391,7 @@ export async function appendAudit(entry: AuditEntry): Promise<void> {
 export async function importOperatorFiles(): Promise<{ accounts: number; audit: number }> {
   const out = { accounts: 0, audit: 0 };
   if (!databaseEnabled() || !fs.existsSync(adminDir())) return out;
+  await operatorWrite(() => {});
   const accounts = path.join(adminDir(), "accounts");
   if (fs.existsSync(accounts)) {
     for (const name of fs.readdirSync(accounts)) {
@@ -373,14 +425,14 @@ export async function importOperatorFiles(): Promise<{ accounts: number; audit: 
 export async function deleteAdminState(tenant: string): Promise<boolean> {
   // Once it is gone, its admission door leaves this pod's snapshot at once;
   // other pods re-read on the notice (or their next poll).
-  if (!databaseEnabled()) {
+  if (!databaseEnabled()) return operatorWrite(() => {
     // Its file too (FOL-574): a new account given its name must not inherit its plan or model-key lever.
     const file = stateFile(tenant);
     if (!fs.existsSync(file)) return false;
     fs.rmSync(file, { force: true });
     forgetAccountDoor(tenant);
     return true;
-  }
+  });
   return tx(async (t) => {
     const gone = (await t.delete(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).returning({ tenant: operatorAccounts.tenant })).length === 1;
     if (gone) await announceSettings(t, "grants");
@@ -414,6 +466,7 @@ export async function accountHalt(tenant: string, workspace?: string): Promise<{
 }
 
 export async function assertAccountActive(tenant: string): Promise<void> {
+  await assertOrganizationWritable(tenant);
   const s = (await adminState(tenant)).suspended;
   if (s) throw new AccountSuspended(tenant, s.reason);
 }

@@ -7,7 +7,7 @@
 // nonce, cannot both get the key or the consent. The secret each carries is
 // encrypted before it is written, under the account's key.
 
-import { and, count, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { ormRequired, type Db } from "./db.ts";
 import { cliLogins, oauthPending } from "./schema.ts";
 
@@ -39,21 +39,17 @@ const asRow = (r: typeof cliLogins.$inferSelect): CliLoginRow => ({
   expiresAt: r.expiresAt,
 });
 
-// A failed revoke must not keep a sign-in around forever (16 Dec 2026).
-export const CLI_REVOKE_RETRY_MS = 24 * 60 * 60 * 1000;
-
 export async function sweepCliLoginsDb(on?: Db): Promise<number> {
   return (await sweepCliLoginsUncollectedDb(on)).waiting;
 }
 
-/** Keep the row until its key is revoked. After a day, hand the grant back for one last try (16 Dec 2026). */
+/** Keep the row until its key is revoked. Expired receipts remain inaccessible to collectors. */
 export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: number; uncollected: Record<string, unknown>[] }> {
   return (on ?? ormRequired()).transaction(async (q) => {
     const now = new Date();
-    const cutoff = new Date(now.getTime() - CLI_REVOKE_RETRY_MS);
     const gone = await q
       .delete(cliLogins)
-      .where(and(lte(cliLogins.expiresAt, now), or(ne(cliLogins.status, "approved"), isNull(cliLogins.grant), lt(cliLogins.expiresAt, cutoff))))
+      .where(and(lte(cliLogins.expiresAt, now), or(ne(cliLogins.status, "approved"), isNull(cliLogins.grant))))
       .returning({ status: cliLogins.status, grant: cliLogins.grant });
     const [{ n }] = await q.select({ n: count() }).from(cliLogins).where(gt(cliLogins.expiresAt, now));
     const uncollected = gone.filter((r) => r.status === "approved" && r.grant && typeof r.grant === "object").map((r) => r.grant as Record<string, unknown>);
@@ -61,21 +57,23 @@ export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: n
   });
 }
 
+export const CLI_ACK_GRACE_MS = 60_000;
+
 /**
  * Approved sign-ins no app collected, held while `revoke` runs on each, and deleted when it says so (16 Dec 2026).
  * One transaction: the rows stay locked until the revokes are done, so two sign-ins starting at once never both
  * revoke the same key (Codex), and a poll still committing its collection is skipped (SKIP LOCKED). `id` picks one.
  */
-export async function revokeUncollectedCliLoginsDb(revoke: (grant: Record<string, unknown>) => Promise<boolean>, opts: { id?: string } = {}, on?: Db): Promise<number> {
+export async function revokeUncollectedCliLoginsDb(revoke: (grant: Record<string, unknown>, on: Db) => Promise<boolean>, opts: { id?: string } = {}, on?: Db): Promise<number> {
   return (on ?? ormRequired()).transaction(async (q) => {
     const rows = await q
       .select({ code: cliLogins.code, grant: cliLogins.grant })
       .from(cliLogins)
-      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp()`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
+      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp() - case when ${cliLogins.grant}->>'received' = 'true' then ${CLI_ACK_GRACE_MS}::int * interval '1 millisecond' else interval '0' end`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
       .for("update", { skipLocked: true });
     let done = 0;
     for (const r of rows) {
-      if (!(await revoke(r.grant as Record<string, unknown>))) continue;
+      if (!(await revoke(r.grant as Record<string, unknown>, q))) continue;
       await q.delete(cliLogins).where(eq(cliLogins.code, r.code));
       done++;
     }
@@ -158,9 +156,22 @@ export async function decideCliLoginDb(
 export async function pollCliLoginDb(
   id: string,
   on?: Db,
+  replay = false,
+  accepts?: (grant: Record<string, unknown>) => boolean,
 ): Promise<{ state: "pending" } | { state: "expired" } | { state: "decided"; row: CliLoginRow }> {
   const q = on ?? ormRequired();
   const now = sql`clock_timestamp()`;
+  if (replay || accepts) return q.transaction(async t => {
+    const [row] = await t.select().from(cliLogins).where(and(eq(cliLogins.id, id), gt(cliLogins.expiresAt, now))).for("update");
+    if (!row) return { state: "expired" as const };
+    if (row.status !== "approved" && row.status !== "denied") return { state: "pending" as const };
+    const grant = row.grant as Record<string, unknown> | null;
+    if (row.status === "approved" && accepts && (!grant || !accepts(grant))) return { state: "expired" as const };
+    if (replay && row.status === "approved" && grant) {
+      if (!grant.received) await t.update(cliLogins).set({ grant: { ...grant, received: true } }).where(eq(cliLogins.id, id));
+    } else await t.delete(cliLogins).where(eq(cliLogins.id, id));
+    return { state: "decided" as const, row: asRow(row) };
+  });
   const [taken] = await q
     .delete(cliLogins)
     // Only a finished decision: a claimed request has no key yet.
