@@ -221,3 +221,29 @@ test("Postgres push fan-out deduplicates concurrent deliveries and fences stale 
     try { await rc.deleteTenantRepoConnections(tenant); } finally { delete process.env.FOLDRUN_DATABASE_URL; }
   }
 });
+
+test("Postgres: a built-in push deploy is retried only while git.enabled is on", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL" }, async () => {
+  const u = new URL(url!);
+  process.env.FOLDRUN_DATABASE_URL = `${u.protocol}//${u.username}@${u.host}${u.pathname}`;
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  const prior = process.env.FOLDRUN_GIT_ENABLED;
+  const tenant = "builtin-" + Date.now();
+  try {
+    const { migrate, ormRequired } = await import("../src/db.ts");
+    const { repoPushJobs } = await import("../src/schema.ts");
+    const { retryPush } = await import("../src/repo-push.ts");
+    await migrate();
+    fs.mkdirSync(workspaceDir(tenant, "app"), { recursive: true });
+    const [job] = await ormRequired().insert(repoPushJobs).values({
+      tenant, project: "app", connectionId: "foldrun", provider: "foldrun", repoId: "repo", repo: tenant + ".git", branch: "main",
+      folder: "projects/app", linkedAt: "now", sha: "a".repeat(40), pusher: "key", delivery: "foldrun-push:" + tenant, status: "failed",
+    }).returning();
+    delete process.env.FOLDRUN_GIT_ENABLED;
+    await assert.rejects(retryPush(tenant, "app", job.id, false), (e: Error & { status?: number }) => e.status === 404 && /turned off/.test(e.message));
+    process.env.FOLDRUN_GIT_ENABLED = "1";
+    assert.equal((await retryPush(tenant, "app", job.id, false)).manual, true);
+  } finally {
+    if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior;
+    delete process.env.FOLDRUN_DATABASE_URL;
+  }
+});
