@@ -71,7 +71,7 @@ export class RepoRace extends Error {
 // and filesystem swap with publication of pushes and commit-backs.
 export function withOrganizationMain<T>(base: RepoHead, apply: (db: Db) => Promise<T>) {
   return tx(async db => {
-    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
+    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-main:" + base.tenant}, 0))`);
     const [head] = await db.select().from(repos).where(eq(repos.tenant, base.tenant));
     if (head?.id !== base.id || head.generation !== base.generation || await pendingSource(base.tenant, db)) throw new RepoRace();
     return apply(db);
@@ -85,6 +85,9 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
   const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length, bundleVersion: version };
   try {
     await tx(async db => {
+      // Deploy journals can acquire organization-source while applying a tree.
+      // Take the publication lock first so a publisher cannot block that journal.
+      await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-main:" + base.tenant}, 0))`);
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
       if (change.push && await pendingSource(base.tenant, db)) throw new RepoRace();
       const updated = await db.update(repos).set(next).where(and(eq(repos.id, base.id),
