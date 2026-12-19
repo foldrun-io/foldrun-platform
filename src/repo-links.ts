@@ -6,12 +6,12 @@
 // leaves it out, a rename carries it with the folder and a delete takes it
 // away, so a new project given an old name never inherits a link. Nothing
 // secret is in it: the connection's id, the repository's name and id, the
-// branch, who linked it and when. Deploying on a push to that branch is the
-// next step (FOL-56) and reads this file.
+// branch, source folder, deployment preference, who linked it and when.
 
 import fs from "node:fs";
 import path from "node:path";
 import { workspaceDir, listWorkspaces } from "../../foldrun-core/src/store.ts";
+import { snapshotPathProblem } from "../../foldrun-core/src/snapshot-archive.ts";
 import { writeFileWhole } from "./data-lock.ts";
 
 export interface RepoLink {
@@ -22,6 +22,8 @@ export interface RepoLink {
   /** The provider's id for it, so a rename there still finds it. */
   repoId: string;
   branch: string;
+  path?: string;
+  deployOnPush?: boolean;
   /** Who linked it (an address) and when. */
   linkedBy: string;
   linkedAt: string;
@@ -41,11 +43,16 @@ export function branchProblem(b: string): string | null {
   return null;
 }
 
+/** An empty path selects the repository root. */
+export function validRepoFolder(value: unknown): value is string {
+  return typeof value === "string" && (value === "" || (!value.includes(":") && snapshotPathProblem(value) === null));
+}
+
 const file = (tenant: string, workspace: string) => path.join(workspaceDir(tenant, workspace), REPO_LINK_FILE);
 
 export function isRepoLink(v: unknown): v is RepoLink {
   const r = v as RepoLink;
-  return !!r && typeof r === "object" && typeof r.connectionId === "string" && (r.provider === "github" || r.provider === "gitlab") && typeof r.repo === "string" && REPO_NAME.test(r.repo) && typeof r.repoId === "string" && typeof r.branch === "string" && branchProblem(r.branch) === null && typeof r.linkedBy === "string" && typeof r.linkedAt === "string";
+  return !!r && typeof r === "object" && typeof r.connectionId === "string" && (r.provider === "github" || r.provider === "gitlab") && typeof r.repo === "string" && REPO_NAME.test(r.repo) && typeof r.repoId === "string" && typeof r.branch === "string" && branchProblem(r.branch) === null && (r.path === undefined || validRepoFolder(r.path)) && (r.deployOnPush === undefined || typeof r.deployOnPush === "boolean") && typeof r.linkedBy === "string" && typeof r.linkedAt === "string";
 }
 
 /** The project's link, or null (none, or a file that does not read as one). */

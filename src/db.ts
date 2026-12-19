@@ -248,12 +248,23 @@ export async function withNamedLock<T>(
   waitMs = 60_000,
   opts: { wide?: boolean } = {},
 ): Promise<T> {
+  return namedLock(name, fn, waitMs, opts, () => { throw lockTimeout(name, waitMs); });
+}
+
+/** Try once. A held name is ordinary contention. Connection and callback errors still propagate. */
+export function tryNamedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>): Promise<T | undefined> {
+  return namedLock<T | undefined>(name, fn, 0, {}, () => undefined);
+}
+
+async function namedLock<T>(name: string, fn: (lock: HeldLock) => Promise<T>, waitMs: number,
+  opts: { wide?: boolean }, busy: () => T): Promise<T> {
   const st = lockState();
   const deadline = Date.now() + waitMs;
   const key = opts.wide ? "hashtextextended($1, 0)" : "hashtext($1)";
   const local = `${opts.wide ? "w" : "n"}:${name}`;
   // In this process: one holder of a name at a time, in order of arrival. A session takes an advisory lock
   // it already holds again (they are re-entrant), so this line is what keeps two callers here apart.
+  if (waitMs === 0 && st.chains.has(local)) return busy();
   const prev = st.chains.get(local) ?? Promise.resolve();
   let free!: () => void;
   const mine = new Promise<void>((r) => (free = r));
@@ -261,18 +272,18 @@ export async function withNamedLock<T>(
   st.chains.set(local, tail);
   wanted(+1);
   try {
-    if (!(await settlesBy(prev, deadline))) throw lockTimeout(name, waitMs);
+    if (waitMs && !(await settlesBy(prev, deadline))) return busy();
     let gen = -1;
     for (let pause = 20; ; pause = Math.min(pause * 2, 500)) {
       const { client, gen: g } = await lockClient();
       // Not sent at all once the caller's wait is over (it may have waited in line behind other locks' statements).
-      const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name], { notAfter: deadline, late: () => lockTimeout(name, waitMs) });
+      const r = await lockQuery(client, `SELECT pg_try_advisory_lock(${key}) AS ok`, [name], waitMs ? { notAfter: deadline, late: () => lockTimeout(name, waitMs) } : {});
       if (r.rows[0]?.ok) {
         gen = g;
         break;
       }
       const left = deadline - Date.now();
-      if (left <= 0) throw lockTimeout(name, waitMs);
+      if (left <= 0) return busy();
       await new Promise((res) => setTimeout(res, Math.min(pause, left)));
     }
     st.held++;
@@ -290,7 +301,7 @@ export async function withNamedLock<T>(
     };
     try {
       // Taken, but past the caller's wait (the last try, or the connection, was slow): it is not entered.
-      if (Date.now() > deadline) throw lockTimeout(name, waitMs);
+      if (waitMs && Date.now() > deadline) return busy();
       return await fn({
         query: (text, values = []) => {
           if (unlocked) return Promise.reject(new Error(`the lock ${name} is no longer held`));

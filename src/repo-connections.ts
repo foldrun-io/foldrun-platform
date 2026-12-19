@@ -27,7 +27,7 @@ import { and, desc, eq, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { installKey } from "../../foldrun-core/src/webhook.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { repoConnections, repoDeliveries } from "./schema.ts";
+import { repoConnections, repoDeliveries, repoPushJobs, gitlabRepoHooks } from "./schema.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { tenantKey } from "./tenant-keys.ts";
 
@@ -524,6 +524,8 @@ export async function deleteTenantRepoConnections(tenant: string): Promise<numbe
     });
   }
   const db = ormRequired();
+  await db.delete(repoPushJobs).where(eq(repoPushJobs.tenant, tenant));
+  await db.delete(gitlabRepoHooks).where(eq(gitlabRepoHooks.tenant, tenant));
   await db.delete(repoDeliveries).where(eq(repoDeliveries.tenant, tenant));
   const gone = await db.delete(repoConnections).where(eq(repoConnections.tenant, tenant)).returning({ id: repoConnections.id });
   return gone.length;

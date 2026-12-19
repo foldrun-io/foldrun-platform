@@ -390,6 +390,7 @@ export const repoDeliveries = pgTable(
   {
     /** <provider>:<brand>:<the provider's delivery id> */
     key: text("key").primaryKey(),
+    fingerprint: text("fingerprint"),
     tenant: text("tenant"),
     connectionId: text("connection_id"),
     event: text("event").notNull(),
@@ -399,7 +400,7 @@ export const repoDeliveries = pgTable(
     sha: text("sha"),
     receivedAt: timestamp("received_at", { withTimezone: true }).notNull().default(now()),
   },
-  (t) => [index("repo_deliveries_received_idx").on(t.receivedAt), index("repo_deliveries_tenant_idx").on(t.tenant, t.receivedAt)],
+  (t) => [uniqueIndex("repo_deliveries_fingerprint_idx").on(t.fingerprint).where(sql`${t.fingerprint} IS NOT NULL`), index("repo_deliveries_received_idx").on(t.receivedAt), index("repo_deliveries_tenant_idx").on(t.tenant, t.receivedAt)],
 );
 
 /** People. Email is unique per install (one person, one sign-in); an
@@ -2846,3 +2847,41 @@ export const projectMoves = pgTable("project_moves", {
   index("project_moves_incoming").on(t.target, t.id),
   index("project_moves_pending").on(t.id).where(sql`${t.pending}`),
 ]);
+
+/** A push is recorded once for each linked project in the same transaction as its delivery. */
+export const repoPushJobs = pgTable("repo_push_jobs", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  tenant: text("tenant").notNull(),
+  project: text("project").notNull(),
+  connectionId: text("connection_id").notNull(),
+  provider: text("provider").notNull(),
+  repoId: text("repo_id").notNull(),
+  repo: text("repo").notNull(),
+  branch: text("branch").notNull(),
+  folder: text("folder").notNull(),
+  linkedAt: text("linked_at").notNull(),
+  sha: text("sha").notNull(),
+  pusher: text("pusher").notNull(),
+  delivery: text("delivery").notNull(),
+  manual: boolean("manual").notNull().default(false),
+  providerCheckId: text("provider_check_id"),
+  confirmedRemoved: jsonb("confirmed_removed").$type<string[]>(),
+  status: text("status").notNull().default("queued"),
+  reason: text("reason"),
+  waitingSince: timestamp("waiting_since", { withTimezone: true }),
+  retryAt: timestamp("retry_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
+}, t => [
+  uniqueIndex("repo_push_delivery_project").on(t.delivery, t.tenant, t.project).where(sql`NOT ${t.manual}`),
+  index("repo_push_queue").on(t.status, t.id),
+  index("repo_push_project").on(t.tenant, t.project, t.id),
+]);
+
+export const gitlabRepoHooks = pgTable("gitlab_repo_hooks", {
+  id: text("id").primaryKey(),
+  tenant: text("tenant").notNull(),
+  connectionId: text("connection_id").notNull(),
+  repoId: text("repo_id").notNull(),
+  hookId: text("hook_id").notNull(),
+  sealed: text("sealed").notNull(),
+}, t => [uniqueIndex("gitlab_repo_hooks_repo").on(t.connectionId, t.repoId)]);

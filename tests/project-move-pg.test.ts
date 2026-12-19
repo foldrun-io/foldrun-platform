@@ -29,7 +29,7 @@ test("Postgres move inventory scopes row counts, blocks live work and detects un
   const tables = [
     "records_routing", "shared_agents", "shared_turns", "session_turns", "workspace_docs", "workspace_logs", "run_records",
     "reservations", "flow_state", "workspace_files", "vault_scopes", "api_keys", "service_accounts", "oauth_connections",
-    "snapshots", "webhook_deliveries", "a2a_tasks", "trigger_events", "model_usage", ...(hosted ? ["run_executions"] : []),
+    "repo_push_jobs", "gitlab_repo_hooks", "snapshots", "webhook_deliveries", "a2a_tasks", "trigger_events", "model_usage", ...(hosted ? ["run_executions"] : []),
   ];
   t.after(async () => {
     setVaultStore(null);
@@ -45,6 +45,10 @@ test("Postgres move inventory scopes row counts, blocks live work and detects un
   await fs.writeFile(path.join(root, tenant, "secrets.json"), JSON.stringify({ STALE_GRANT: { workspaces: ["desk"] } }));
   const seed = (statement: string) => pool.query(statement, [tenant]);
 
+  await seed(`INSERT INTO repo_push_jobs (tenant,project,connection_id,provider,repo_id,repo,branch,folder,linked_at,sha,pusher,delivery,status)
+    SELECT $1,project,'conn','gitlab','1','org/repo','main','','now','sha','user',$1||delivery,status
+    FROM (VALUES ('desk','a','success'),('desk','b','queued'),('other','c','in_progress')) jobs(project,delivery,status)`);
+  await seed(`INSERT INTO gitlab_repo_hooks (id,tenant,connection_id,repo_id,hook_id,sealed) VALUES ($1,$1,$1,'1','hook','sealed')`);
   await seed(`INSERT INTO records_routing (tenant,workspace,state,gen)
     VALUES ($1,'desk','database',0)`);
   await seed(`INSERT INTO run_records (tenant,workspace,run_id,flow,status,live,started_at,summary,record)
@@ -80,8 +84,13 @@ test("Postgres move inventory scopes row counts, blocks live work and detects un
     VALUES ($1,'','{"STALE_GRANT":{"workspaces":["other"]}}')`);
   const preview = await inventoryProjectMove(tenant, "desk");
   assert.ok(preview);
-  for (const [code, count] of [["live_runs", 2], ["shared_turns", 1], ["pending_deliveries", 1], ["unsettled_charges", 1], ["unclassified_records", 1]]) {
+  for (const [code, count] of [["active_work", 1], ["live_runs", 2], ["shared_turns", 1], ["pending_deliveries", 1], ["unsettled_charges", 1], ["unclassified_records", 1]]) {
     assert.equal(preview.blockers.find((blocker) => blocker.code === code)?.count, count, String(code));
+  }
+  for (const [kind, count] of [["repo_push_jobs", 2], ["gitlab_repo_hooks", 1]] as const) {
+    const item = preview.impact.find((row) => row.kind === kind);
+    assert.equal(item?.count, count);
+    assert.equal(item.disposition, "stays");
   }
   assert.equal(preview.impact.find((item) => item.kind === "storage_objects")?.bytes, 12);
   assert.equal(preview.impact.find((item) => item.kind === "api_key_grants")?.count, 1);

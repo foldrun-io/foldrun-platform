@@ -52,7 +52,7 @@ const allowedImpact = new Set([
   "message_claims", "shared_grants", "session_trust", "start_claims", "run_executions", "model_usage",
   "secret_grants", "dynamic_secret_references", "inherited_library", "oauth_connections", "repo_link",
   "a2a_publications", "a2a_tasks", "inbound_endpoints", "email_callbacks", "trigger_definitions",
-  "trigger_history", "inbound_ids", "notify_config", "notify_history", "org_repo_connections", "org_repo_deliveries",
+  "trigger_history", "inbound_ids", "notify_config", "notify_history", "org_repo_connections", "org_repo_deliveries", "repo_push_jobs", "gitlab_repo_hooks",
   "audit_history", "upload_tickets", "avatar", "assistant_history", "extract_jobs", "eval_history", "socket_clients",
   "notification_preferences", "restore_requests",
 ]);
