@@ -15,20 +15,86 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
-DO $$
-DECLARE table_name text;
-BEGIN
-  FOREACH table_name IN ARRAY ARRAY['users','memberships','queue','tenant_keys','repo_connections','invites','flow_state','restore_requests',
-    'service_accounts','team_brands','operator_accounts','runtime_archives','notices','shares',
-    'email_preferences','feature_flags','webhook_deliveries','a2a_tasks','account_model_choice',
-    'extract_artifacts','extract_jobs','media_reads','feedback','organization_repo_outbox','organization_repos'] LOOP
-    EXECUTE format('CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write()', table_name);
-  END LOOP;
-  FOREACH table_name IN ARRAY ARRAY['api_keys','sessions'] LOOP
-    EXECUTE format('CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON %I FOR EACH ROW WHEN (NEW.revoked_at IS NULL) EXECUTE FUNCTION foldrun_check_organization_write()', table_name);
-  END LOOP;
-END;
-$$;
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON users
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON memberships
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON queue
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON tenant_keys
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON repo_connections
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON invites
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON flow_state
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON restore_requests
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON service_accounts
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON team_brands
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON operator_accounts
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON runtime_archives
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON notices
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON shares
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON email_preferences
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON feature_flags
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON webhook_deliveries
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON a2a_tasks
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON account_model_choice
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON extract_artifacts
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON extract_jobs
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON media_reads
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON feedback
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON organization_repo_outbox
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON organization_repos
+  FOR EACH ROW EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON api_keys
+  FOR EACH ROW WHEN (NEW.revoked_at IS NULL) EXECUTE FUNCTION foldrun_check_organization_write();
+--> statement-breakpoint
+CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON sessions
+  FOR EACH ROW WHEN (NEW.revoked_at IS NULL) EXECUTE FUNCTION foldrun_check_organization_write();
 --> statement-breakpoint
 CREATE TRIGGER organization_writable BEFORE INSERT OR UPDATE ON platform_marks
   FOR EACH ROW WHEN (NEW.kind IN ('signup-provision','restore-mail','http-receipt','schedule-occurrence'))
