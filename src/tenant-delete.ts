@@ -14,6 +14,8 @@
 // sense — there is no second copy of the key to recover from — so it lives
 // behind a script an operator runs on purpose, with the account named twice.
 
+import { lockFileForProcess } from "../../foldrun-core/src/secrets.ts";
+import { deletionFile } from "./organization-deletion.ts";
 import { closeTenantTracking, deleteTenantTracking } from "./tracked-customers.ts";
 import { deleteTenantMediaReads } from "./media-reads.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -21,8 +23,9 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { withFencedLock, assertFence, type Fence } from "./fenced-lock.ts";
 import { orm, databaseEnabled } from "./db.ts";
-import { organizationRepos, organizationRepoOutbox, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
+import { organizationDeletions, organizationRepos, organizationRepoOutbox, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
@@ -105,60 +108,103 @@ export async function deleteTenant(
   // Folders at the data root that are the install's own, not an account's (FOL-574, Codex): deleting one by
   // name would take the operator's audit and every account's settings with it.
   if (INSTALL_DIRS.has(tenant)) throw new Error(`refusing to delete: "${tenant}" is the install's own folder, not an organization`);
-  // Without a database, audited before anything is destroyed (with one, the row below, as before).
-  // And its name retired (retired-names.ts), under the lock a sign-up takes, so no new account is given it
-  // while this runs, after it stops halfway, or later, when a request authorized for this one lands.
-  if (!databaseEnabled()) {
-    // Only a name this install has: retiring one it never had would shut a fresh install's setup door
-    // (retired-names.ts anyAccountRetired; Codex). A rerun of a delete finds the name retired already.
-    await withDataLock(() => {
-      if (!accountOnRecord(tenant)) throw Object.assign(new Error(`no organization "${tenant}" on this install`), { status: 404 });
+  const run = (fence?: Fence) => resumeDeletion(tenant, opts, fence);
+  if (databaseEnabled()) return withFencedLock("organization-lifecycle:" + tenant, run, 0);
+  const file = deletionFile(tenant);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  ownedLike(path.dirname(file), dataRoot());
+  const unlock = lockFileForProcess(file);
+  try { return await run(); } finally { unlock(); }
+}
+
+type CleanupReport = DeletionReport & { completed?: string[] };
+interface DeletionJob { startedAt?: string; phase: string; actor: string; report: CleanupReport | null }
+
+async function resumeDeletion(tenant: string, opts: { confirm: string; by: string }, fence?: Fence): Promise<DeletionReport> {
+  const file = deletionFile(tenant);
+  const db = orm();
+  const match = eq(organizationDeletions.tenant, tenant);
+  let job: DeletionJob = { phase: "prepare", actor: opts.by, report: null };
+  if (db) {
+    await db.transaction(async t => {
+      if (fence) await assertFence(t, fence);
+      await t.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"org-delete:" + tenant}, 0))`);
+      await t.insert(organizationDeletions).values({ tenant, ...job }).onConflictDoNothing();
     });
-    await appendAudit({ t: new Date().toISOString(), by: opts.by, tenant, action: "tenant.deleted" });
-    await withDataLock(() => retireAccountName(tenant, opts.by));
-    // Its code_execution containers end (the database's are ended in the deletion's transaction).
-    await (await import("./code-containers.ts")).endTenantContainers(tenant);
+    const [saved] = await db.select().from(organizationDeletions).where(match);
+    job = saved as DeletionJob;
+  } else await withDataLock(() => {
+    if (!accountOnRecord(tenant)) throw Object.assign(new Error(`no organization "${tenant}" on this install`), { status: 404 });
+    if (fs.existsSync(file)) job = JSON.parse(fs.readFileSync(file, "utf8"));
+    else {
+      job.startedAt = new Date().toISOString();
+      writeFileWhole(file, JSON.stringify(job));
+    }
+    retireAccountName(tenant, job.actor);
+  });
+  const checkpoint = async (phase: string, report: DeletionReport | null = null) => {
+    job = { ...job, phase, report };
+    if (db) await db.transaction(async t => {
+      if (fence) await assertFence(t, fence);
+      await t.update(organizationDeletions).set({ phase, report }).where(match);
+    });
+    else writeFileWhole(file, JSON.stringify(job));
+  };
+  if (job.phase === "prepare") {
+    if (!db) await (await import("./code-containers.ts")).endTenantContainers(tenant);
+    // The account's search and browser pods, if it has them right now. Best
+    // effort and first: they hold nothing of theirs, but they are running
+    // processes with their name on them, and the reaper would otherwise bill
+    // a deleted account.
+    if (perAccountSearchEnabled()) await deleteSearchPod(tenant);
+    if (perAccountBrowserEnabled()) await deleteBrowserPod(tenant);
+    if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await deleteAccountBrowsePods(tenant);
+    if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
+      const seg = accountSegment(tenant);
+      if (seg) await deleteAccountCodePods(seg);
+    }
+
+    // Its plan ends before anything else goes (FOL-582): no renewal, no card
+    // charge, no accrual for an account being deleted. No catch: if billing
+    // cannot do it (or a card charge for it still waits for Stripe's answer),
+    // the delete stops here before any of its data goes, and is run again.
+    const plan = await billing().accountDeleting?.(tenant);
+    if (plan) opsLog("info", "tenant_delete.plan_ended", { tenant });
+
+    // The folders it sent for agents to work on (snapshots.ts): outside its
+    // `t/` prefix and not sealed with its key, so removed by name — and FIRST,
+    // with no catch: if one cannot go, the delete stops before anything else is
+    // destroyed, with the records still there to find them by, and is run again
+    // (the folder removed below holds the file-mode index; Codex).
+    await deleteTenantSnapshots(tenant);
+
+    await checkpoint("cleanup");
   }
-
-  // The account's search and browser pods, if it has them right now. Best
-  // effort and first: they hold nothing of theirs, but they are running
-  // processes with their name on them, and the reaper would otherwise bill
-  // a deleted account.
-  if (perAccountSearchEnabled()) await deleteSearchPod(tenant).catch(() => {});
-  if (perAccountBrowserEnabled()) await deleteBrowserPod(tenant).catch(() => {});
-  if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await deleteAccountBrowsePods(tenant).catch(() => {});
-  if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
-    const seg = accountSegment(tenant);
-    if (seg) await deleteAccountCodePods(seg).catch((err) => opsError("tenant_delete.code_pods_failed", err, { tenant }));
-  }
-
-  // Its plan ends before anything else goes (FOL-582): no renewal, no card
-  // charge, no accrual for an account being deleted. No catch: if billing
-  // cannot do it (or a card charge for it still waits for Stripe's answer),
-  // the delete stops here before any of its data goes, and is run again.
-  const plan = await billing().accountDeleting?.(tenant);
-  if (plan) opsLog("info", "tenant_delete.plan_ended", { tenant });
-
-  // The folders it sent for agents to work on (snapshots.ts): outside its
-  // `t/` prefix and not sealed with its key, so removed by name — and FIRST,
-  // with no catch: if one cannot go, the delete stops before anything else is
-  // destroyed, with the records still there to find them by, and is run again
-  // (the folder removed below holds the file-mode index; Codex).
-  await deleteTenantSnapshots(tenant);
-
   // Without a database everything from here runs holding the install's people-files lock (FOL-574): the
   // web server writes keys.json, users.json, shares and OAuth codes from its own process, and a sign-up or a
   // key for this name must not land between one cleanup by name and the next (it would find the name free
   // and lose its files to the rest of this delete). Calls inside that take the lock themselves run straight
   // through. A sign-up meanwhile waits, or is told to retry.
-  if (databaseEnabled()) return deleteTenantRest(tenant, opts);
-  const report = await withDataLock(() => deleteTenantRest(tenant, opts));
-  // Its folder, moved aside under the lock, is removed outside it: a large one must not keep every other
-  // account's sign-ups and keys waiting (Codex). Aside under its own name, so a delete stopped here is
-  // finished by running it again.
+  if (job.phase === "cleanup") {
+    const cleanup = () => deleteTenantRest(tenant, job.report, report => checkpoint("cleanup", report), fence);
+    const report = db ? await cleanup() : await withDataLock(cleanup);
+    await checkpoint("finish", report);
+  }
+  if (!job.report) throw new Error("Deletion checkpoint is missing its report");
+  const report = job.report;
   for (const aside of asideFolders(tenant)) {
     fs.rmSync(aside, { recursive: true, force: true });
     report.filesRemoved = true;
+  }
+  if (fs.existsSync(path.join(dataRoot(), tenant))) throw new Error("Organization folder still exists");
+  if (db) await db.transaction(async t => {
+    if (fence) await assertFence(t, fence);
+    await t.insert(auditLog).values({ tenant, actor: job.actor, action: "tenant.deleted", subject: tenant, detail: {} });
+    await t.delete(organizationDeletions).where(match);
+  });
+  else {
+    await appendAudit({ t: job.startedAt ?? fs.statSync(file).mtime.toISOString(), by: job.actor, tenant, action: "tenant.deleted" }, true);
+    fs.unlinkSync(file);
   }
   return report;
 }
@@ -170,8 +216,8 @@ function asideFolders(tenant: string): string[] {
   return fs.existsSync(mine) ? [mine] : [];
 }
 
-async function deleteTenantRest(tenant: string, opts: { confirm: string; by: string }): Promise<DeletionReport> {
-  const report: DeletionReport = {
+async function deleteTenantRest(tenant: string, saved: CleanupReport | null, persist: (report: CleanupReport) => Promise<void>, fence?: Fence): Promise<DeletionReport> {
+  const report: CleanupReport = saved ?? {
     tenant,
     keyDestroyed: false,
     queueJobsRemoved: 0,
@@ -181,11 +227,18 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     invitesRemoved: 0,
   };
 
+  const completed = new Set(report.completed ?? []);
+  async function step(name: string, work: () => unknown | Promise<unknown>) {
+    if (completed.has(name)) return;
+    if (fence && q) await assertFence(q, fence);
+    await work();
+    completed.add(name);
+    report.completed = [...completed];
+    await persist(report);
+  }
+
   const q = orm();
   if (databaseEnabled() && q) {
-    // Audited BEFORE anything is destroyed, so the record of who did this
-    // survives even if a later step fails halfway.
-    await q.insert(auditLog).values({ tenant, actor: opts.by, action: "tenant.deleted", subject: tenant, detail: {} });
     // Then, before its rows: an install that moved to Postgres keeps service-accounts.json (an import pending)
     // or its archives. Their rows for this account go under the data lock the importer holds across read,
     // insert and archive, so an import cannot bring them back; only when there is such a file, so a
@@ -197,7 +250,8 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     // all (FOL-469): a person whose first account this was moves on to the
     // one they joined earliest, and one with no other account goes with it. So do its API keys (revoked,
     // the rows kept for the spend and audit that name them).
-    await q.transaction(async t => {
+    if (!completed.has("people")) await q.transaction(async t => {
+      if (fence) await assertFence(t, fence);
       // Under the people lock (FOL-572), as key minting is: a mint already under way commits before the
       // key sweep below and is swept; one after it finds no person on the team and is refused.
       await t.execute(sql`select pg_advisory_xact_lock(${PEOPLE_LOCK})`);
@@ -236,6 +290,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       // Its code_execution containers end with it (their pods go with the account's code pods).
       await (await import("./code-containers.ts")).endTenantContainers(tenant, t);
 
+      await t.execute(sql`delete from cli_logins where grant->>'tenant' = ${tenant}`);
       const people = await deleteTenantPeopleDb(tenant, t);
       // Its end customers' lifetime ends in the same transaction as its
       // people (plan limits slice 1b): a rollback leaves the account as it
@@ -244,96 +299,108 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
       await closeTenantTracking(tenant, t);
       report.peopleRemoved = people.removed;
       report.peopleMoved = people.moved;
+      completed.add("people");
+      report.completed = [...completed];
+      await t.update(organizationDeletions).set({ report }).where(eq(organizationDeletions.tenant, tenant));
     });
-    await deleteTenantBatches(tenant);
+    await step("batches", () => deleteTenantBatches(tenant));
 
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
       const seg = accountSegment(tenant);
-      if (seg) await deleteAccountCodePods(seg).catch((err) => opsError("tenant_delete.code_pods_failed", err, { tenant }));
+      if (seg) await deleteAccountCodePods(seg);
     }
 
     // The platform's records about the account: its flows' cursors, the
     // notices sent, the links it minted, what the operator set. The audit
     // of the operator's actions stays, as every audit does.
-    await deleteFlowState(tenant);
-    await deleteNotices(tenant);
-    await deleteShares(tenant);
-    await deleteAdminState(tenant);
+    await step("notices", () => deleteNotices(tenant));
+    await step("shares", () => deleteShares(tenant));
+    await step("operator", () => deleteAdminState(tenant));
 
     const [l] = await q.select({ c: sql<string>`count(*)::text` }).from(ledger).where(eq(ledger.tenant, tenant));
     report.ledgerKept = Number(l.c);
 
     // The shred, last of the database work: once this is gone, anything of
     // theirs that survives anywhere is noise.
-    report.keyDestroyed = await destroyTenantKey(tenant);
+    await step("tenant-key", async () => { report.keyDestroyed = await destroyTenantKey(tenant); });
   } else {
     // Without a database (FOL-574) the same records are files at the data root, outside its folder: its
     // links, invites and unfinished OAuth connections, and what the operator set for it. Its keys and people
     // go last (below), so a delete stopped halfway leaves the account's own people able to see it, never an
     // empty install whose first-sign-up door opens onto its files.
-    report.sharesRemoved = await deleteShares(tenant);
-    report.invitesRemoved = await deleteTenantInvites(tenant);
+    await step("queue", async () => { report.queueJobsRemoved = (await import("./queue.ts")).deleteTenantQueueFiles(tenant); });
+    await step("shares", async () => { report.sharesRemoved = await deleteShares(tenant); });
+    await step("invites", async () => { report.invitesRemoved = await deleteTenantInvites(tenant); });
     sweepOAuthPendingFiles(tenant);
-    await deleteAdminState(tenant);
+    await step("receipts", () => {
+      const dir = path.join(dataRoot(), ".http-receipts");
+      if (fs.existsSync(dir)) for (const name of fs.readdirSync(dir)) {
+        if (!/^[a-f0-9]{40}\.json$/.test(name)) continue;
+        const file = path.join(dir, name);
+        if (JSON.parse(fs.readFileSync(file, "utf8")).tenant === tenant) fs.unlinkSync(file);
+      }
+      const notices = readRoot<Array<{ tenant: string }>>(".restore-mail.json", []);
+      const kept = notices.filter(n => n.tenant !== tenant);
+      if (kept.length !== notices.length) writeRoot(".restore-mail.json", kept);
+      const grants = readRoot<Array<{ grant?: { tenant: string } }>>("cli-logins.json", []);
+      const remaining = grants.filter(row => row.grant?.tenant !== tenant);
+      if (remaining.length !== grants.length) writeRoot("cli-logins.json", remaining);
+    });
+    await step("operator", () => deleteAdminState(tenant));
   }
+
+  await step("flows", () => deleteFlowState(tenant));
 
   // Its outbound webhook log, the mail choices made in it and the feature
   // flags set for it alone — rows with a database, files without one.
-  await deleteTenantDeliveries(tenant).catch(() => {});
-  await deleteTenantPreferences(tenant).catch(() => {});
-  await deleteTenantFlags(tenant).catch(() => {});
-  await deleteApiUsageFor(tenant).catch(() => {});
-  await deleteGatewayCallsFor(tenant).catch(() => {});
-  await deleteGatewayTraceFor(tenant).catch(() => {});
+  await step("webhooks", () => deleteTenantDeliveries(tenant));
+  await step("preferences", () => deleteTenantPreferences(tenant));
+  await step("flags", () => deleteTenantFlags(tenant));
+  await step("api-usage", () => deleteApiUsageFor(tenant));
+  await step("gateway-calls", () => deleteGatewayCallsFor(tenant));
+  await step("gateway-trace", () => deleteGatewayTraceFor(tenant));
   // The text extracted from its files, and its extraction jobs (extract.ts).
-  await deleteTenantExtracts(tenant).catch(() => {});
+  await step("extracts", () => deleteTenantExtracts(tenant));
   // Its images and PDFs from gateway calls, waiting or read (media-reads.ts).
-  await deleteTenantMediaReads(tenant).catch(() => {});
+  await step("media", () => deleteTenantMediaReads(tenant));
   // What it chose to run its models on (foldrun's models or its own key).
-  await deleteModelChoice(tenant).catch(() => {});
+  await step("model", () => deleteModelChoice(tenant));
   // Its GitHub / GitLab connections (repo-connections.ts): a name given again connects afresh.
   if (databaseEnabled()) await orm()!.transaction(async db => {
     await db.delete(organizationRepoOutbox).where(eq(organizationRepoOutbox.tenant, tenant));
     await db.delete(organizationRepos).where(eq(organizationRepos.tenant, tenant));
   });
-  await deleteTenantRepoConnections(tenant).catch((err) => opsError("tenant_delete.repo_connections_failed", err, { tenant }));
+  await step("connections", () => deleteTenantRepoConnections(tenant));
   // Its home brand (foldrun or CloudAgent): a name given again starts afresh.
-  await deleteTeamBrand(tenant).catch(() => {});
+  await step("brand", () => deleteTeamBrand(tenant));
   // Its A2A tasks: who called its published flows, and what they sent.
-  await deleteTenantA2aTasks(tenant).catch(() => {});
-  await deleteTenantSessionMessages(tenant).catch(() => {});
+  await step("a2a", () => deleteTenantA2aTasks(tenant));
+  await step("session-messages", () => deleteTenantSessionMessages(tenant));
   // The feedback and bug reports its people sent foldrun (feedback.ts): their words, and the person who sent them.
-  await deleteTenantFeedback(tenant).catch((err) => opsError("tenant_delete.feedback_failed", err, { tenant }));
+  await step("feedback", () => deleteTenantFeedback(tenant));
   // Its runs' wide events (run-events.ts): ids and figures, but its own.
-  await deleteTenantRunEvents(tenant).catch(() => {});
+  await step("run-events", () => deleteTenantRunEvents(tenant));
   // Its runs, trigger log and storage index (records-pg.ts), where they are rows.
   // By whether there is a database, not by which backend is selected now:
   // rows written before FOLDRUN_RECORDS=files must not outlive the account.
-  if (databaseEnabled()) await deleteTenantRecords(tenant);
+  if (databaseEnabled()) await step("records", () => deleteTenantRecords(tenant));
   // Its end customers tracked for the plan (tracked-customers.ts), with the
   // import's checkpoints: a name given again starts afresh.
-  await deleteTenantTracking(tenant);
-  deleteTenantMarks(tenant);
+  await step("tracking", () => deleteTenantTracking(tenant));
+  await step("marks", () => deleteTenantMarks(tenant));
   // Its built runtimes in the object store (runtime-archives.ts).
-  if (databaseEnabled()) await deleteTenantRuntimeArchives(tenant);
+  if (databaseEnabled()) await step("runtime-archives", () => deleteTenantRuntimeArchives(tenant));
   // Its team invites: an address each was sent to, and a pending one must
   // not outlive the account it would join.
-  report.invitesRemoved += await deleteTenantInvites(tenant).catch((err) => {
-    opsError("tenant_delete.invites_failed", err, { tenant });
-    return 0;
-  });
+  await step("invites", async () => { report.invitesRemoved = await deleteTenantInvites(tenant); });
   // What billing keeps that names a person (kept Stripe events, hosted).
-  await billing().accountDeleted(tenant).catch((err) => opsError("tenant_delete.billing_failed", err, { tenant }));
+  await billing().accountDeleted(tenant);
 
   // Its revision journal (queued changes and the files they were written to:
   // workspace text, outside the folder removed below), its history (heads,
   // revisions, operations, the pins on their manifests) and its blobs. A name
   // given to a new account later must not find any of it (8 Nov 2026).
-  try {
-    await dropTenantRevisions(tenant);
-  } catch (err) {
-    opsError("tenant_delete.journal_failed", err, { tenant });
-  }
+  await dropTenantRevisions(tenant);
 
   const dir = path.join(dataRoot(), tenant);
   if (fs.existsSync(dir)) {
@@ -357,11 +424,7 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
 
   // Again, now that the folder is gone: a commit from another pod that passed
   // its guard while the account's folder still existed has left rows behind.
-  try {
-    await dropTenantRevisions(tenant);
-  } catch (err) {
-    opsError("tenant_delete.journal_failed", err, { tenant });
-  }
+  await dropTenantRevisions(tenant);
   // And its plan once more (FOL-582): a grant that checked the account while
   // its folder still existed may have written a live plan since the first.
   try {
@@ -370,7 +433,8 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
     opsError("tenant_delete.billing_failed", err, { tenant });
   }
   // Without a database, last: its keys, people and OAuth codes and tokens (see above).
-  if (!databaseEnabled()) Object.assign(report, sweepPeopleFiles(tenant));
+  if (!databaseEnabled()) await step("people-files", () => Object.assign(report, sweepPeopleFiles(tenant)));
+  delete report.completed;
   return report;
 }
 

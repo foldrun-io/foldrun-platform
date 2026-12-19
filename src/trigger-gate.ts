@@ -330,7 +330,7 @@ export async function admitTrigger(
   tenant: string,
   workspace: string,
   flow: FlowInfo,
-  opts: { deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as run.before hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** FOL-796: the same occurrence asked again after busy run.before hooks: its admission was written down the first time. */ again?: boolean; } = {},
+  opts: { occurrenceId?: string; deliveryKey?: string | null; body?: string; tag?: string; fields?: unknown; now?: number; fence?: () => boolean; startsThroughGate?: boolean; /** In/Out S3: the flow's own hooks the door took as run.before hooks, kept with a debounced burst. */ startHooks?: string[]; /** deliveryRevision() of what the door checked; a door's held delivery without one is refused. */ deliveryRevision?: string; /** When the door received it (ms): a burst's newest event is by this. */ arrivedAt?: number; /** FOL-796: the same occurrence asked again after busy run.before hooks: its admission was written down the first time. */ again?: boolean; } = {},
 ): Promise<Admission> {
   const now = opts.now ?? Date.now();
   const cursor = await beforeAnyWrite(getCursor(tenant, workspace, flow.name));
@@ -537,7 +537,7 @@ export async function admitTrigger(
       // Each door hands the fingerprint of the checks it ran, never worked
       // out here after them (Codex). A burst without one is refused at fire.
       ...(opts.deliveryRevision ? { deliveryRevision: opts.deliveryRevision } : {}),
-    }, opts.fence);
+    }, opts.fence, opts.occurrenceId);
     if (!merged) return { admit: false, reason: "fenced", detail: "the connection that asked is no longer held here — nothing written" };
     cursor.pending = merged.pending;
     const detail = `debounce: ${flow.debounce}s — held, and fires once the events stop`;

@@ -543,7 +543,7 @@ test("an approval claims the cli login first: one of two claims wins, and the po
   assert.equal(got.state, "decided");
 });
 
-test("an approved sign-in nobody collected stays for retry until revoked or a day past expiry", opts, async () => {
+test("an approved sign-in nobody collected stays for retry until revocation succeeds", opts, async () => {
   const q = await freshShortLived();
   const s = await import("../src/short-lived-db.ts");
   const past = new Date(Date.now() - 1000);
@@ -573,7 +573,9 @@ test("an approved sign-in nobody collected stays for retry until revoked or a da
   assert.equal(calls, 1, "a second sweep at the same moment skips the held row");
   await q.execute(sql`UPDATE cli_logins SET expires_at = now() - interval '25 hours' WHERE id = 'u-2'`);
   const last = await s.sweepCliLoginsUncollectedDb();
-  assert.deepEqual(last.uncollected.map((g) => g.keyId), ["k2"]);
+  assert.deepEqual(last.uncollected, []);
+  assert.deepEqual(await left(), ["UNCO-LLE2"]);
+  assert.equal(await s.revokeUncollectedCliLoginsDb(async () => true), 1);
   assert.deepEqual(await left(), []);
   assert.deepEqual((await s.sweepCliLoginsUncollectedDb()).uncollected, []);
   await s.insertCliLoginDb({ id: "d-1", code: "DENY-NOW1", hostname: "h", status: "pending", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000) });

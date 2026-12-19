@@ -91,3 +91,66 @@ test("debounced runs pin admitted effort with and without overlap protection", a
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a scheduler interrupted just after saving its cursor still dispatches the fire", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scheduler-cursor-"));
+  const old = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = root;
+  t.after(() => {
+    if (old === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = old;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ws = path.join(root, "acme/workspaces/desk");
+  fs.mkdirSync(path.join(ws, "flows"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "agents/writer"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "agents/writer/agent.md"), "---\nname: writer\n---\nWrite.\n");
+  fs.writeFileSync(path.join(ws, "flows/nightly.md"), flow("nightly"));
+  const { tick, resetCatalogue } = await import("../src/scheduler.ts");
+  const { listRuns } = await import("../../foldrun-core/src/store.ts");
+  resetCatalogue();
+  const start = new Date("2026-09-08T10:00:05Z");
+  const fire = new Date(start.getTime() + 60_000);
+  await tick(start, { tenant: "acme" });
+  const stop = (file: unknown) => {
+    if (file === path.join(root, "schedule.json")) throw new Error("cursor committed");
+  };
+  const write = fs.writeFileSync, rename = fs.renameSync;
+  const a = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof write>) => { write(...args); stop(args[0]); });
+  const b = t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => { rename(...args); stop(args[1]); });
+  await assert.rejects(tick(fire, { tenant: "acme" }), /cursor committed/);
+  a.mock.restore(); b.mock.restore();
+  await tick(fire, { tenant: "acme" });
+  await tick(fire, { tenant: "acme" });
+  assert.equal(listRuns("acme", "desk").length, 1);
+});
+
+test("Postgres atomically records a schedule cursor and one pending occurrence under contention", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL && "set FOLDRUN_TEST_DATABASE_URL" }, async () => {
+  const release = await (await import("./live-db-lock.ts")).holdLiveDb(process.env.FOLDRUN_TEST_DATABASE_URL);
+  const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  process.env.FOLDRUN_DATABASE_PASSWORD = u.password;
+  u.password = "";
+  process.env.FOLDRUN_DATABASE_URL = u.toString();
+  try {
+    await (await import("../src/db.ts")).migrate();
+    const { saveScheduleState, pendingOccurrences, finishOccurrence, loadScheduleState, deleteFlowState } = await import("../src/flow-state.ts");
+    const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+    const tenant = "schedule-" + Date.now();
+    const key = tenant + "/desk/nightly";
+    const before = { lastFired: {} };
+    const fire = new Date().toISOString();
+    const item = { key, tenant, workspace: "desk", flow: parseFlow("nightly.md", flow("nightly")), fire };
+    const occurrence = { kind: "schedule" as const, id: tenant, item };
+    const after = { lastFired: { [key]: fire } };
+    const results = await Promise.all([1, 2].map(() => saveScheduleState(before, after, [occurrence])));
+    assert.equal(results.filter(r => r.has(key)).length, 1);
+    assert.equal((await loadScheduleState()).lastFired[key], fire);
+    assert.deepEqual((await pendingOccurrences(tenant)).map(o => o.id), [occurrence.id]);
+    await finishOccurrence(occurrence);
+    assert.deepEqual(await pendingOccurrences(tenant), []);
+    await deleteFlowState(tenant);
+  } finally {
+    delete process.env.FOLDRUN_DATABASE_URL;
+    release();
+  }
+});

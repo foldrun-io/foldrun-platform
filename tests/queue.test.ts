@@ -928,6 +928,7 @@ test("a wait: hands the job back BEFORE the claim is released, and it survives t
     assert.equal(parked.status, "queued");
 
     await enqueueResume("acme", "desk", run.id); // hand back, claim still held
+    assert.equal(fs.readdirSync(pendingDir()).filter(name => name.endsWith(`-${run.id}.json`)).length, 0, "the wake-up is recorded on the existing claim");
     await claim.release(); //                       then the finally lets go
     const pending = fs.readdirSync(pendingDir()).filter((f) => f.includes(run.id));
     assert.equal(pending.length, 1, "exactly one pending job remains after the release");
@@ -1956,4 +1957,17 @@ test("partial starts and reruns validate a step that a reviewer can rewind into"
     const caps = { max_turns: 8 };
     await assert.rejects(startFlowFromStep("acme", "desk", "review", 2, null, { caps, flow }), { code: "cap_override", message: /max_turns.*5/ });
     await assert.rejects(rerunFrom("acme", "desk", source.id, { step: 2 }, null, { caps }), { code: "cap_override", message: /max_turns.*5/ });
+  }));
+
+test("late release and renewal cannot touch a recovered successor", () =>
+  withWorkspace(async () => {
+    await enqueueFlowRun("acme", "desk", [STEP], "handover");
+    const old = (await claimNext())!;
+    await recoverQueue();
+    const next = (await claimNext())!;
+    await old.release();
+    assert.equal(await old.touch(), false);
+    assert.equal(await next.touch(), true);
+    assert.equal(fs.readdirSync(claimedDir()).length, 1);
+    await next.release();
   }));

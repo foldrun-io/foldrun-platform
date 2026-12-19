@@ -23,7 +23,9 @@ import crypto from "node:crypto";
 import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { flowState } from "./schema.ts";
+import { withDataLock, writeFileWhole } from "./data-lock.ts";
+import type { DueFlow, checkWatches } from "./scheduler.ts";
+import { platformMarks, flowState } from "./schema.ts";
 
 // ------------------------------------------------------------------ keys
 
@@ -43,24 +45,42 @@ export function splitKey(key: string): { tenant: string; workspace: string; flow
 export interface ScheduleState {
   /** key → ISO timestamp of the last fire (or first sighting). */
   lastFired: Record<string, string>;
+  occurrences?: Record<string, Occurrence>;
   /** `trigger: watch` — when each URL was last read and what it hashed to. */
   watches?: Record<string, { checkedAt: string; hash: string }>;
+}
+
+type WatchChange = Awaited<ReturnType<typeof checkWatches>>[number];
+export type Occurrence = { id: string; kind: "schedule"; item: DueFlow } | { id: string; kind: "watch"; item: WatchChange };
+const occurrenceKind = "schedule-occurrence";
+
+export async function pendingOccurrences(tenant?: string): Promise<Occurrence[]> {
+  if (!databaseEnabled()) return Object.values(readScheduleFile().occurrences ?? {}).filter(o => !tenant || o.item.tenant === tenant);
+  const rows = await ormRequired().select({ data: platformMarks.data }).from(platformMarks)
+    .where(and(eq(platformMarks.kind, occurrenceKind), tenant ? eq(platformMarks.tenant, tenant) : undefined));
+  return rows.map(row => row.data as Occurrence);
+}
+
+export async function finishOccurrence(occurrence: Occurrence) {
+  if (!databaseEnabled()) return withDataLock(() => {
+    const state = readScheduleFile();
+    if (!state.occurrences?.[occurrence.id]) return;
+    delete state.occurrences[occurrence.id];
+    writeScheduleFile(state);
+  });
+  await ormRequired().delete(platformMarks).where(and(eq(platformMarks.kind, occurrenceKind), eq(platformMarks.key, occurrence.id), eq(platformMarks.tenant, occurrence.item.tenant)));
 }
 
 const scheduleFile = () => path.join(dataRoot(), "schedule.json");
 
 function readScheduleFile(): ScheduleState {
   if (!fs.existsSync(scheduleFile())) return { lastFired: {} };
-  try {
-    return JSON.parse(fs.readFileSync(scheduleFile(), "utf8"));
-  } catch {
-    return { lastFired: {} };
-  }
+  return JSON.parse(fs.readFileSync(scheduleFile(), "utf8"));
 }
 
 function writeScheduleFile(state: ScheduleState) {
   fs.mkdirSync(path.dirname(scheduleFile()), { recursive: true });
-  fs.writeFileSync(scheduleFile(), JSON.stringify(state, null, 2));
+  writeFileWhole(scheduleFile(), JSON.stringify(state, null, 2));
 }
 
 /** The whole schedule state. On the database this is every row's fire and
@@ -90,12 +110,8 @@ export async function loadScheduleState(): Promise<ScheduleState> {
 /** Write back what changed since `before`. Only the touched rows are
  *  upserted, so a tick that fired two flows writes two rows, not the
  *  history of every flow on the install. */
-export async function saveScheduleState(before: ScheduleState, after: ScheduleState): Promise<Set<string>> {
+export async function saveScheduleState(before: ScheduleState, after: ScheduleState, occurrences: Occurrence[] = [], putBack: Occurrence[] = []): Promise<Set<string>> {
   const fenced = new Set<string>();
-  if (!databaseEnabled()) {
-    if (JSON.stringify(before) !== JSON.stringify(after)) writeScheduleFile(after);
-    return fenced;
-  }
   const patches = new Map<string, { lastFiredAt?: Date | null; watchCheckedAt?: Date; watchHash?: string }>();
   for (const [key, at] of Object.entries(after.lastFired)) {
     if (before.lastFired[key] !== at) patches.set(key, { ...patches.get(key), lastFiredAt: new Date(at) });
@@ -111,11 +127,49 @@ export async function saveScheduleState(before: ScheduleState, after: ScheduleSt
       patches.set(key, { ...patches.get(key), watchCheckedAt: new Date(w.checkedAt), watchHash: w.hash });
     }
   }
+  const pending = new Map(occurrences.map(o => [o.item.key, o]));
+  const retried = new Map(putBack.map(o => [o.item.key, o]));
+  if (!databaseEnabled()) {
+    if (patches.size) await withDataLock(() => {
+      const state = readScheduleFile();
+      for (const [key, patch] of patches) {
+        if ("lastFiredAt" in patch) {
+          if (state.lastFired[key] !== before.lastFired[key]) { fenced.add(key); continue; }
+          if (patch.lastFiredAt) state.lastFired[key] = patch.lastFiredAt.toISOString();
+          else delete state.lastFired[key];
+        }
+        if (patch.watchCheckedAt && patch.watchHash) {
+          if (state.watches?.[key]?.checkedAt !== before.watches?.[key]?.checkedAt) { fenced.add(key); continue; }
+          (state.watches ??= {})[key] = { checkedAt: patch.watchCheckedAt.toISOString(), hash: patch.watchHash };
+        }
+        const retry = retried.get(key);
+        if (retry && state.occurrences) delete state.occurrences[retry.id];
+        const o = pending.get(key);
+        if (o) (state.occurrences ??= {})[o.id] = o;
+      }
+      writeScheduleFile(state);
+    });
+    return fenced;
+  }
   for (const [key, patch] of patches) {
     const k = splitKey(key);
     if (!k) continue;
     try {
-      await upsertFlowRow(k, patch);
+      await ormRequired().transaction(async t => {
+        await t.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"schedule-cursor:" + key}, 0))`);
+        const [row] = await t.select().from(flowState).where(and(eq(flowState.tenant, k.tenant),
+          eq(flowState.workspace, k.workspace), eq(flowState.flow, k.flow)));
+        if (("lastFiredAt" in patch && row?.lastFiredAt?.toISOString() !== before.lastFired[key]) ||
+          (patch.watchCheckedAt && row?.watchCheckedAt?.toISOString() !== before.watches?.[key]?.checkedAt)) {
+          fenced.add(key);
+          return;
+        }
+        const o = pending.get(key);
+        await upsertFlowRow(k, patch, t);
+        const retry = retried.get(key);
+        if (retry) await t.delete(platformMarks).where(and(eq(platformMarks.tenant, k.tenant), eq(platformMarks.kind, occurrenceKind), eq(platformMarks.key, retry.id)));
+        if (o) await t.insert(platformMarks).values({ tenant: k.tenant, kind: occurrenceKind, key: o.id, data: o }).onConflictDoNothing();
+      });
     } catch (err) {
       const cause = (err as { code?: string; cause?: { code?: string } });
       if (cause.code !== "FR409" && cause.cause?.code !== "FR409") throw err;
@@ -226,6 +280,7 @@ export interface Seen {
 
 /** The file's shape, kept so an install without a database changes nothing. */
 export interface TriggerFile {
+  mergedOccurrences?: Record<string, true>;
   lastRun?: Record<string, number>;
   pending?: Record<string, Pending>;
   seen?: Seen[];
@@ -373,9 +428,9 @@ type Patch = Partial<{
 }>;
 
 /** Insert or update one flow's row, touching only the columns given. */
-async function upsertFlowRow(k: { tenant: string; workspace: string; flow: string }, patch: Patch): Promise<void> {
+async function upsertFlowRow(k: { tenant: string; workspace: string; flow: string }, patch: Patch, on: import("./db.ts").Db = ormRequired()): Promise<void> {
   const set = { ...patch, updatedAt: new Date() };
-  await ormRequired()
+  await on
     .insert(flowState)
     .values({ ...k, ...patch })
     .onConflictDoUpdate({ target: [flowState.tenant, flowState.workspace, flowState.flow], set });
@@ -398,6 +453,9 @@ export async function importFlowStateFiles(): Promise<number> {
         .values({ ...k, lastFiredAt: at ? new Date(at) : null, watchCheckedAt: w ? new Date(w.checkedAt) : null, watchHash: w?.hash ?? null })
         .onConflictDoNothing();
       n++;
+    }
+    for (const o of Object.values(s.occurrences ?? {})) {
+      await ormRequired().insert(platformMarks).values({ tenant: o.item.tenant, kind: occurrenceKind, key: o.id, data: o }).onConflictDoNothing();
     }
     fs.renameSync(scheduleFile(), `${scheduleFile()}.imported-${day}`);
   }
@@ -436,7 +494,19 @@ export async function importFlowStateFiles(): Promise<number> {
 
 /** Everything the platform remembered about an account's flows. */
 export async function deleteFlowState(tenant: string): Promise<number> {
-  if (!databaseEnabled()) return 0;
+  if (!databaseEnabled()) return withDataLock(() => {
+    const state = readScheduleFile();
+    let removed = 0;
+    const prefix = tenant + "/";
+    for (const [id, occurrence] of Object.entries(state.occurrences ?? {})) {
+      if (occurrence.item.tenant === tenant) { delete state.occurrences![id]; removed++; }
+    }
+    for (const cursors of [state.lastFired, state.watches ?? {}]) {
+      for (const key of Object.keys(cursors)) if (key.startsWith(prefix)) { delete cursors[key]; removed++; }
+    }
+    if (removed) writeScheduleFile(state);
+    return removed;
+  });
   return (await ormRequired().delete(flowState).where(eq(flowState.tenant, tenant)).returning({ flow: flowState.flow })).length;
 }
 
@@ -454,11 +524,19 @@ export async function mergeBurst(
   /** Asked just before the write, after every await: false writes nothing
    *  and answers null (a held connection's holder that let go, FOL-729). */
   fence?: () => boolean,
+  occurrenceId?: string,
 ): Promise<{ pending: Pending } | null> {
-  if (!databaseEnabled()) {
+  const mergeFile = () => {
     // One process, synchronous: nothing else runs between the read and the write.
     if (fence && !fence()) return null;
     const f = readTriggerFile();
+    if (occurrenceId) {
+      const pending = readScheduleFile().occurrences ?? {};
+      if (!pending[occurrenceId] || f.mergedOccurrences?.[occurrenceId]) return null;
+      const seen = f.mergedOccurrences ??= {};
+      for (const id of Object.keys(seen)) if (!pending[id]) delete seen[id];
+      seen[occurrenceId] = true;
+    }
     const k = keyOf(tenant, workspace, flow);
     const prev = f.pending?.[k];
     const live = liveBurst(prev) ? prev : undefined;
@@ -487,14 +565,15 @@ export async function mergeBurst(
     f.pending[k] = pending;
     writeTriggerFile(f);
     return { pending };
-  }
+  };
+  if (!databaseEnabled()) return occurrenceId ? withDataLock(mergeFile) : mergeFile();
   const id = newBurstId();
   const hooksJson = next.startHooks ? JSON.stringify(next.startHooks) : null;
   const revision = next.deliveryRevision ?? null;
   const arrived = next.arrivedAt ?? null;
   const orm = ormRequired();
   if (fence && !fence()) return null;
-  const r = await orm.execute<{ pending: Pending }>(sql`
+  const statement = sql`
     INSERT INTO flow_state (tenant, workspace, flow, pending, updated_at)
     VALUES (${tenant}, ${workspace}, ${flow},
       jsonb_strip_nulls(jsonb_build_object('firesAt', ${next.firesAt}::bigint, 'arrivedAt', ${arrived}::double precision, 'body', ${next.body}::text, 'tag', ${next.tag}::text, 'startHooks', ${hooksJson}::jsonb, 'deliveryRevision', ${revision}::text, 'count', 1, 'id', ${id}::text)),
@@ -516,8 +595,17 @@ export async function mergeBurst(
           'count', COALESCE((flow_state.pending->>'count')::int, 0) + 1)
         || jsonb_strip_nulls(jsonb_build_object('firing', flow_state.pending->'firing')),
       updated_at = now()
-    RETURNING pending`);
-  return { pending: r.rows[0].pending };
+    RETURNING pending`;
+  const merge = async (on: import("./db.ts").Db) => {
+    const r = await on.execute<{ pending: Pending }>(statement);
+    return { pending: r.rows[0].pending };
+  };
+  if (!occurrenceId) return merge(orm);
+  return orm.transaction(async t => {
+    const taken = await t.delete(platformMarks).where(and(eq(platformMarks.kind, occurrenceKind),
+      eq(platformMarks.tenant, tenant), eq(platformMarks.key, occurrenceId))).returning({ key: platformMarks.key });
+    return taken.length ? merge(t) : null;
+  });
 }
 
 /**
