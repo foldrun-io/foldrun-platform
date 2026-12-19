@@ -172,8 +172,11 @@ async function resumeDeletion(tenant: string, opts: { confirm: string; by: strin
     if (!db) await (await import("./code-containers.ts")).endTenantContainers(tenant);
     // Remove live pods before cleanup. An exhausted retry leaves the prepare
     // checkpoint in place and creates a report for the operator.
-    if (perAccountSearchEnabled()) await retryCleanup(tenant, "search pods", () => deleteSearchPod(tenant));
-    if (perAccountBrowserEnabled()) await retryCleanup(tenant, "browser pods", () => deleteBrowserPod(tenant));
+    // Pods exist only where runs are Kubernetes pods: anywhere else (a laptop,
+    // a test) kubectl would reach whatever cluster its context names.
+    const onK8s = process.env.FOLDRUN_RUN_ISOLATION === "k8s";
+    if (onK8s && perAccountSearchEnabled()) await retryCleanup(tenant, "search pods", () => deleteSearchPod(tenant));
+    if (onK8s && perAccountBrowserEnabled()) await retryCleanup(tenant, "browser pods", () => deleteBrowserPod(tenant));
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await retryCleanup(tenant, "browse pods", () => deleteAccountBrowsePods(tenant));
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
       const seg = accountSegment(tenant);
