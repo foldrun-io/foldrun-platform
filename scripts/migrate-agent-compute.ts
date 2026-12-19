@@ -1,6 +1,9 @@
 // Run against the platform data and revision store before deploying row 12.
 // Dry run: node scripts/migrate-agent-compute.ts
 // Apply:   node scripts/migrate-agent-compute.ts --apply
+// Back:    node scripts/migrate-agent-compute.ts --revert [--apply] — before a
+//          rollback to a release older than row 12, which reads compute: on
+//          flows only: resources: {cpu, memory, disk} again, the same sandbox.
 import fs from "node:fs";
 import path from "node:path";
 import { databaseEnabled, resetPool } from "../src/db.ts";
@@ -11,7 +14,7 @@ import { readAll } from "../../foldrun-core/src/blob-types.ts";
 import { blobObjectKey, entryId, sha256Hex } from "../../foldrun-core/src/manifest.ts";
 import { loadManifest, type Deps } from "../../foldrun-core/src/publish.ts";
 import { registerPlatform } from "../../foldrun-core/src/platform.ts";
-import { migrateAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
+import { migrateAgentCompute, revertAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
 import { revisionFile } from "../../foldrun-core/src/history.ts";
 import { headsSeen, localDisk, mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import { withSourceLock } from "../../foldrun-core/src/source-lock.ts";
@@ -47,16 +50,16 @@ function* localAgents(root: string) {
   }
 }
 
-function prepare(rel: string, before: Buffer) {
+function prepare(rel: string, before: Buffer, revert = false) {
   try {
-    const after = migrateAgentCompute(before.toString("utf8"));
+    const after = (revert ? revertAgentCompute : migrateAgentCompute)(before.toString("utf8"));
     return after === null ? null : revisionFile(rel, before, Buffer.from(after));
   } catch (err) {
     throw new Error(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-export async function migrateProject(tenant: string, workspace: string, apply: boolean, backend: Deps | null, journal = revisionJournalOn()) {
+export async function migrateProject(tenant: string, workspace: string, apply: boolean, backend: Deps | null, journal = revisionJournalOn(), revert = false) {
   if (journal && !backend) throw new Error("revision journal is enabled but its store is unavailable");
   const store = journal ? backend : null;
   const root = workspaceDir(tenant, workspace);
@@ -66,10 +69,10 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
     if (store && head) {
       localAgentPaths(root);
       for (const [rel, entry] of Object.entries(head.files)) {
-        if (agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)))) count++;
+        if (agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) count++;
       }
     } else {
-      for (const [rel, before] of localAgents(root)) if (prepare(rel, before)) count++;
+      for (const [rel, before] of localAgents(root)) if (prepare(rel, before, revert)) count++;
     }
     return { count, conflicts: [] };
   }
@@ -86,7 +89,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
     const sourceEntries = new Map<string, string | null>();
     const conflicts = new Set<string>();
     const files = [...localAgents(root)].flatMap(([rel, before]) => {
-      const file = prepare(rel, before);
+      const file = prepare(rel, before, revert);
       if (!file) return [];
       const entry = source?.files[rel];
       if (source && (!entry || entry.sha !== sha256Hex(before))) {
@@ -97,7 +100,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
       return [file];
     });
     if (files.length) {
-      writeSourceFiles(tenant, workspace, root, files, { by: "system", message: "Migrate agent sandbox settings to compute", sourceEntries });
+      writeSourceFiles(tenant, workspace, root, files, { by: "system", message: revert ? "Revert agent sandbox settings to resources (rollback)" : "Migrate agent sandbox settings to compute", sourceEntries });
       if (store) {
         const { pending } = await flushRevisions({ tenant, workspace });
         if (pending) throw new Error("source revision is still pending");
@@ -110,7 +113,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
       if (head?.files[file.path]?.sha !== sha256Hex(Buffer.from(file.after!, file.enc))) conflicts.add(file.path);
     }
     for (const [rel, entry] of Object.entries(head?.files ?? {})) {
-      if (!conflicts.has(rel) && agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)))) {
+      if (!conflicts.has(rel) && agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) {
         conflicts.add(rel);
       }
     }
@@ -118,7 +121,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
   });
 }
 
-async function migrate(apply: boolean) {
+async function migrate(apply: boolean, revert = false) {
   if (!await loadSettings()) throw new Error("could not read the install’s sandbox settings");
   if (apply) await import("../src/index.ts");
   else registerPlatform({ setting: settingText });
@@ -149,7 +152,7 @@ async function migrate(apply: boolean) {
     let count = 0;
     for (const workspace of names) {
       try {
-        const result = await migrateProject(tenant, workspace, apply, backend, journal);
+        const result = await migrateProject(tenant, workspace, apply, backend, journal, revert);
         count += result.count;
         if (result.conflicts.length) throw new Error(`migration did not reach the canonical head for ${result.conflicts.join(", ")}`);
       } catch (err) {
@@ -164,8 +167,8 @@ async function migrate(apply: boolean) {
 
 if (import.meta.main) try {
   const args = process.argv.slice(2);
-  if (args.some(arg => arg !== "--apply")) throw new Error("usage: migrate-agent-compute.ts [--apply]");
-  await migrate(args.includes("--apply"));
+  if (args.some(arg => arg !== "--apply" && arg !== "--revert")) throw new Error("usage: migrate-agent-compute.ts [--revert] [--apply]");
+  await migrate(args.includes("--apply"), args.includes("--revert"));
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
   process.exitCode = 1;
