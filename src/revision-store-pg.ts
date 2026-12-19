@@ -1,3 +1,4 @@
+import { setting } from "./settings.ts";
 // RevisionStore on Postgres: the hosted implementation (FOL-126, phase 1).
 //
 // Interface and semantics are foldrun-core/src/revision-store.ts; the contract
@@ -216,7 +217,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
           `INSERT INTO workspace_ops (tenant, workspace, scope, op_id, digest, outcome, revision_id) VALUES ($1,$2,$3,$4,$5,'committed',$6)`,
           [tenant, workspace, scope, input.opId, input.digest, id],
         );
-        if (scope === "workspace" && !input.fromOrganizationGit) {
+        if (scope === "workspace" && !input.fromOrganizationGit && setting("git.enabled")) {
           await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
           await c.query(
             "INSERT INTO organization_repo_outbox (tenant, project, revision, author) VALUES ($1,$2,$3,$4)",
@@ -320,7 +321,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         await c.query(`UPDATE workspace_ops SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
         await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
         await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND project=$2", [tenant, from]);
-        await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
+        if (setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
           SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'
           UNION ALL SELECT $1,$3,revision_id,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'`, [tenant, from, to]);
       });
@@ -389,7 +390,7 @@ async function dropRows(c: PoolClient, tenant: string, workspace: string | undef
   const w = workspace ?? null;
   await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
   await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
-  if (w && !opts.keepFiles) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
+  if (w && !opts.keepFiles && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
     SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'

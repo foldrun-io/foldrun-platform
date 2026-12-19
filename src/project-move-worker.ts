@@ -1,3 +1,4 @@
+import { setting } from "./settings.ts";
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { BlobNotFound, bufferSource, readAll, type BlobStore, type BlobSweeper } from "../../foldrun-core/src/blob-types.ts";
@@ -424,11 +425,13 @@ export async function switchMove(tx: Db, move: MoveOffer) {
   // Revision ownership and the Git work naming that revision switch together.
   for (const tenant of [source, target].sort()) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + tenant}, 0))`);
   await tx.execute(sql`DELETE FROM organization_repo_outbox WHERE tenant=${source} AND project=${project}`);
-  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
-    SELECT ${target}, ${name}, revision_id, ${actor} FROM workspace_heads
-    WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
-  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
-    VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
+  if (setting("git.enabled")) {
+    await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+      SELECT ${target}, ${name}, revision_id, ${actor} FROM workspace_heads
+      WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
+    await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+      VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
+  }
   await setPaused(target, name, { pause: {
     by: actor, reason: "Project move setup", since: new Date(live.execution.startedAt).toISOString(),
   } }, tx);

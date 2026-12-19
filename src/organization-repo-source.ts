@@ -1,3 +1,4 @@
+import { setting } from "./settings.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
@@ -87,6 +88,7 @@ export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
  * with the outbox entry while the revision writer still holds its lock.
  * The receipt survives acknowledgment so replay of an intent stays idempotent. */
 export function enqueueLocalRevision(tenant: string, project: string, id: string, by: string) {
+  if (!setting("git.enabled")) return;
   const revision = "local:" + JSON.stringify([tenant, project, id]);
   const snapshot = snapshotAtLocal(tenant, project, id);
   if (!snapshot) throw new Error("Local source revision unavailable");
@@ -160,6 +162,7 @@ export async function stageSourceRevision(git: PrivateGit, project: string, file
 // Keep a temporarily unavailable Organization in order without stalling other Organizations.
 const retryAfter = new Map<string, number>();
 export async function commitNextSource() {
+  if (!setting("git.enabled")) return;
   for (const [tenant, at] of retryAfter) if (at <= Date.now()) retryAfter.delete(tenant);
   const waiting = [...retryAfter.keys()];
   const [entry] = await ormRequired().select().from(outbox).where(waiting.length ? notInArray(outbox.tenant, waiting) : undefined).orderBy(asc(outbox.id)).limit(1);
