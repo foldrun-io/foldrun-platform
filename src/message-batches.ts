@@ -420,7 +420,15 @@ async function finish(w: Claim, result: Result, opts: { retryAt?: Date; continua
       WHERE batch_attempt = ${w.attempt} AND ${sharedExtract}
       AND status = 'open' AND settled_key IS NULL AND batch_billable IS NULL`);
     await queueLoginSettlement(t, w.attempt, r.loginUsage, result.type === "succeeded");
-    await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} OR ${sharedExtract} WHERE batch_attempt = ${w.attempt}`);
+    // An item that errors still pays for the rounds it used, as the same call
+    // sent directly would (B, 19 Dec 2026): a row whose outcome the provider
+    // measured is a round it answered. An estimate (no usage came back, as when
+    // a worker or login is lost) and a media read (its own rule above) stay
+    // free, as do canceled and expired items.
+    const used = result.type === "errored"
+      ? sql`(batch_outcome IS NOT NULL AND NOT coalesce((batch_outcome->>'estimated')::boolean, false) AND NOT (provider = 'foldrun' AND model = 'tool:extract'))`
+      : sql`false`;
+    await t.execute(sql`UPDATE model_usage SET batch_billable = ${result.type === "succeeded"} OR ${sharedExtract} OR ${used} WHERE batch_attempt = ${w.attempt}`);
     if (!retry) await moveCounts(t, b, result.type, 1);
   });
 }
