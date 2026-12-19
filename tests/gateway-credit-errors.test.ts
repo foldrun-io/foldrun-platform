@@ -540,3 +540,23 @@ test("trusted login-backed leases use credits after expiry, including the second
   assert.equal((await personal.head).status, 403, await personalReply);
   assert.equal(sent.length, 2);
 });
+
+test("a batch at 0 credits is refused at create with the same credits_empty as a direct call", async (t) => {
+  setup(t, {
+    balance: async () => 0,
+    entitlement: async () => ({ kind: "active", source: "wallet", plan: "wallet", paidThrough: null, renews: false }),
+  });
+  const direct = await request("/v1/messages", message);
+  const batch = await request("/v1/messages/batches", { requests: [{ custom_id: "a", params: message }] });
+  assert.equal(direct.status, 402);
+  assert.equal(batch.status, 402);
+  assert.equal(batch.body.error.type, "credits_empty");
+  assert.deepEqual(batch.body.error.balances, direct.body.error.balances);
+  assert.equal(batch.body.error.top_up_url, direct.body.error.top_up_url);
+});
+
+test("a subscription's Claude batch is not refused at create for an empty wallet", async (t) => {
+  setup(t, { balance: async () => 0 });
+  // Past the credit check the batch is stored, which needs the database this test has not.
+  await assert.rejects(request("/v1/messages/batches", { requests: [{ custom_id: "a", params: message }] }), /no database configured/);
+});
