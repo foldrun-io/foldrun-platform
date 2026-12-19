@@ -21,6 +21,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { withSourceLock } from "../../foldrun-core/src/source-lock.ts";
+import { assertProjectMoveAccess } from "./project-move-fence.ts";
 import { setSecret, setOAuth2Secret, isRecipeValue, SECRET_NAME, encryptValue, decryptValue } from "../../foldrun-core/src/secrets.ts";
 import { oauthTokenRequest, readTokenResponse, type TokenAuth, type TokenResponse } from "../../foldrun-core/src/oauth-token.ts";
 import { startDeviceAuthorization, pollDeviceToken } from "../../foldrun-core/src/oauth-device.ts";
@@ -521,6 +523,14 @@ function resourceSites(config: OAuthProviderConfig): { sites?: string[] } {
 /** Store what a provider granted — a consent's code exchange or an approved
  *  device code — as the connection's secret, the same way for both. */
 async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace" | "config" | "createOnly">, payload: TokenResponse, dpopKey?: string): Promise<ConnectResult> {
+  const writeGrant = (write: () => Promise<void>) => whileAccountLive(pending.tenant, async () => {
+    const workspace = pending.workspace;
+    if (!workspace) return write();
+    await withSourceLock(pending.tenant, workspace, async () => {
+      await assertProjectMoveAccess(pending.tenant, workspace, true);
+      await write();
+    });
+  });
   // A DPoP- or certificate-bound token is useless without its key, and only
   // a refreshing recipe carries one: refused, not stored unusable (Codex review).
   // DPoP asked for, Bearer given: the server ignored the proof, and a DPoP
@@ -540,7 +550,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
 
   if (payload.refresh_token) {
     // The secret and the app beside it in one hold (Codex): a delete lands before both or after both.
-    await whileAccountLive(pending.tenant, async () => {
+    await writeGrant(async () => {
       before = oauthBefore(pending.tenant, pending.name, pending.workspace);
       setOAuth2Secret(
         pending.tenant,
@@ -589,7 +599,7 @@ async function storeGrant(pending: Pick<Pending, "tenant" | "name" | "workspace"
   if (isRecipeValue(payload.access_token!)) {
     throw new Error("the provider's access token begins like one of foldrun's stored recipes (@…) — refused, nothing stored");
   }
-  await whileAccountLive(pending.tenant, async () => {
+  await writeGrant(async () => {
     before = oauthBefore(pending.tenant, pending.name, pending.workspace);
     setSecret(pending.tenant, pending.name, payload.access_token!, pending.workspace, undefined, limit);
     // Which app made it, and at what scopes: Reconnect needs both.

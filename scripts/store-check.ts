@@ -20,6 +20,7 @@
 
 import { fileURLToPath } from "node:url";
 import { loadManifest, BlobMissing, type Deps } from "../../foldrun-core/src/publish.ts";
+import { verifyProjectMoveRestore } from "../src/project-move-restore.ts";
 import { blobObjectKey, EMPTY_MANIFEST_ID, type Manifest } from "../../foldrun-core/src/manifest.ts";
 import type { Revision } from "../../foldrun-core/src/revision-store.ts";
 
@@ -306,6 +307,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.error("no database pool");
     process.exit(64);
   }
+  await verifyProjectMoveRestore(blobStore());
   const rows = (await pool.query<{ tenant: string; workspace: string; run_id: string; agent: string; manifest: string }>("SELECT tenant, workspace, run_id, agent, manifest FROM run_outputs")).rows;
   // A run step's blobs named straight from its rows (captured calls, test-mode writes), chosen by kind.
   const steps = (await pool.query<StepRow>(

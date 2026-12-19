@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
+import { sql as drizzleSql } from "drizzle-orm";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { skillPublicationCounts } from "../../foldrun-core/src/api-skills.ts";
 import { SKILL_HISTORY_PREFIX, type RevisionSummary } from "../../foldrun-core/src/history.ts";
 import { parseA2aPublish, isA2aPublished } from "../../foldrun-core/src/a2a-publish.ts";
 import { moveDeclaration, moveDefinitions, moveFileKind, moveFileStorage, moveJson, moveProjectTree, moveStat, type MoveBlocker, type MoveDisposition, type MoveInventory, type MoveItem } from "../../foldrun-core/src/project-move-inventory.ts";
-import { vaultStoreServing } from "../../foldrun-core/src/secrets.ts";
+import { isStoredProjectOAuth, vaultStoreServing, type StoredSecret } from "../../foldrun-core/src/secrets.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { headsOf, loadManifest, manifestsAt } from "../../foldrun-core/src/publish.ts";
 import { revisionBackend } from "../../foldrun-core/src/workspace-revisions.ts";
@@ -13,7 +15,7 @@ import { AUTHORED_ROOT_FILES, blobObjectKey, EMPTY_MANIFEST_ID } from "../../fol
 import { mirrorBaseFile } from "../../foldrun-core/src/mirror-base.ts";
 import { configMatter } from "../../foldrun-core/src/matter.ts";
 import { parseNotifyConfig } from "../../foldrun-core/src/notify.ts";
-import { db } from "./db.ts";
+import { db, type Db } from "./db.ts";
 import { readTriggerFile } from "./flow-state.ts";
 import { readSubscriptionsFile } from "./webhook-subscriptions.ts";
 import { readLedgerFile } from "./ledger.ts";
@@ -91,7 +93,7 @@ async function readInventoryRows(pool: Pool, tenant: string, project: string, fi
   const client = await pool.connect();
   try {
     await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    const result = await databaseInventory(client, tenant, project, fileRunIds, add, block);
+    const result = await inventorySnapshot(client, tenant, project, fileRunIds, add, block);
     await client.query("COMMIT");
     return result;
   } catch (err) {
@@ -102,9 +104,37 @@ async function readInventoryRows(pool: Pool, tenant: string, project: string, fi
   }
 }
 
+async function inventorySnapshot(query: Query, tenant: string, project: string, fileRunIds: string[], add: Add, block: Block) {
+  const observations: string[][] = [];
+  const result = await databaseInventory({
+    async query(statement: string, args?: unknown[]) {
+      const response = await query.query(statement, args);
+      observations.push(response.rows.map((row) => JSON.stringify(row)).sort());
+      return response;
+    },
+  } as Query, tenant, project, fileRunIds, add, block);
+  return { ...result, databaseBasis: createHash("sha256").update(JSON.stringify(observations)).digest("hex") };
+}
+
+export async function lockedMoveInventory(tx: Db, tenant: string, project: string) {
+  // Inventory statements are static SQL with positional parameters. Bind the
+  // same parameters through Drizzle on the transaction already holding the fence.
+  const query = {
+    async query(statement: string, args: unknown[] = []) {
+      return tx.execute(drizzleSql.join(statement.split(/(\$\d+)/).map((part) =>
+        /^\$\d+$/.test(part) ? drizzleSql.param(args[Number(part.slice(1)) - 1]) : drizzleSql.raw(part)
+      )));
+    },
+  } as Query;
+  const { databaseBasis } = await inventorySnapshot(query, tenant, project, [], () => {}, () => {});
+  const { rows } = await tx.execute<{ revision_id: string }>(drizzleSql`
+    SELECT revision_id FROM workspace_heads WHERE tenant=${tenant} AND workspace=${project} AND scope='workspace'
+  `);
+  return { databaseBasis, head: rows[0]?.revision_id };
+}
+
 const terminal = new Set(["completed", "failed"]);
 const active = new Set(["queued", "running", "awaiting-approval"]);
-const oauth = (rec: unknown) => (rec as { kind?: string } | null)?.kind === "oauth2";
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const optionalDir = async (dir: string) => {
@@ -253,8 +283,9 @@ async function databaseInventory(sql: Query, tenant: string, project: string, fi
        OR (holder_kind='run' AND EXISTS (SELECT 1 FROM run_records r WHERE r.tenant=$1 AND r.workspace=$2
           AND (p.holder_id=r.run_id OR split_part(p.holder_id,':',2)=r.run_id))))
   `);
-  const { rows: vault } = await query<{ name: string | null; project: boolean; oauth: boolean; granted: boolean }>(`
-    SELECT v.key AS name, s.workspace=$2 AS project, v.value->>'kind'='oauth2' AS oauth,
+  const { rows: vault } = await query<{ name: string | null; project: boolean; stored: StoredSecret | null; connected: boolean; granted: boolean }>(`
+    SELECT v.key AS name, s.workspace=$2 AS project, CASE WHEN s.workspace=$2 THEN v.value END AS stored,
+      EXISTS (SELECT 1 FROM oauth_connections c WHERE c.tenant=$1 AND c.key=$2 || '/' || v.key) AS connected,
       v.value->'workspaces' ? $2 AS granted
     FROM vault_scopes s LEFT JOIN LATERAL jsonb_each(s.records) v
       ON s.workspace=$2 OR v.value->'workspaces' IS NULL
@@ -269,7 +300,7 @@ async function databaseInventory(sql: Query, tenant: string, project: string, fi
   return { vault, runSecrets: runSecrets.map(({ name }) => name), artifactBytes: details.filter(({ name }) => name === "run_artifacts" || name === "captured_calls").reduce((n, row) => n + row.bytes, 0), manifests: manifests.map(({ ref }) => ref), storage: storage.rows[0]!, routing };
 }
 
-export async function inventoryProjectMove(tenant: string, project: string): Promise<(MoveInventory & { storageBytes: number | null; meteredBytes: number | null }) | null> {
+export async function inventoryProjectMove(tenant: string, project: string): Promise<(MoveInventory & { storageBytes: number | null; meteredBytes: number | null; databaseBasis?: string }) | null> {
   const items = new Map<string, MoveItem>();
   const blockers = new Map<MoveBlocker, number>();
   const add: Add = (kind, disposition, count, details) => {
@@ -478,12 +509,15 @@ export async function inventoryProjectMove(tenant: string, project: string): Pro
   const accountRows = pg && vaultStoreServing(tenant) ? pg.vault.filter((row) => !row.project) : [];
   const projectVault = !projectRows.length && !tree.unsupported && tree.dir && tree.files.has("secrets.json") ? object(await moveJson(path.join(tree.dir, "secrets.json"))) : {};
   const accountVault = accountRows.length || tree.unsupported ? {} : object(await moveJson(path.join(tree.root, "secrets.json")));
-  for (const [name, record] of Object.entries(projectVault)) own.set(name, oauth(record));
+  for (const [name, record] of Object.entries(projectVault)) {
+    if (!record || typeof record !== "object") continue;
+    own.set(name, isStoredProjectOAuth(tenant, project, name, record as StoredSecret));
+  }
   for (const [name, record] of Object.entries(accountVault)) {
     const scope = object(record).workspaces;
     if (scope === undefined || (Array.isArray(scope) && scope.includes(project))) inherited.set(name, Array.isArray(scope));
   }
-  for (const row of projectRows) if (row.name !== null) own.set(row.name, row.oauth);
+  for (const row of projectRows) if (row.name !== null && row.stored) own.set(row.name, row.connected || isStoredProjectOAuth(tenant, project, row.name, row.stored));
   for (const row of accountRows) if (row.name !== null) inherited.set(row.name, row.granted);
   for (const [name, reconnect] of own) add("vault_secrets", reconnect ? "reconnect" : "moves", 1, { names: [name] });
   for (const [name, granted] of inherited) {
@@ -513,6 +547,7 @@ export async function inventoryProjectMove(tenant: string, project: string): Pro
 
   const complete = !blockers.has("unsupported_layout") && !blockers.has("unclassified_records") && !blockers.has("inventory_unavailable");
   return {
+    databaseBasis: pg?.databaseBasis,
     impact: [...items.values()].sort((a, b) => a.kind.localeCompare(b.kind)),
     blockers: [...blockers].map(([code, count]) => ({ code, count })),
     meteredBytes: complete ? bytes : null,

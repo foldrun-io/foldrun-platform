@@ -18,6 +18,7 @@
 // reported; rates and credits are null/0.
 
 import { creditsRate } from "../../foldrun-core/src/run-budget.ts";
+import { historicalMoveUsage } from "./project-move-usage.ts";
 import { listRuns, listWorkspaces, billedTokenCost, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { readLedger, entryReason, micro } from "./ledger.ts";
 import { billing, type AccountCredits, type MeterRates } from "./billing.ts";
@@ -158,8 +159,12 @@ export async function usageBreakdowns(
     if (!scopeAllows(opts.workspaces ?? null, ws.name)) continue;
     for (const run of listRuns(tenant, ws.name)) {
       const day = (run.startedAt ?? "").slice(0, 10);
-      if (day >= period.from && day <= period.to) runs.push(run);
+      if ((!run.billingOrigin || run.billingOrigin === tenant) && day >= period.from && day <= period.to) runs.push(run);
     }
+  }
+  if (accountWide) {
+    const seen = new Set(runs.map(({ id }) => id));
+    runs.push(...(await historicalMoveUsage(tenant, period)).filter(({ id }) => !seen.has(id)));
   }
   const runIds = new Set(runs.map((r) => r.id));
 

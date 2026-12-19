@@ -28,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { lockFileExclusive, mutateVaultFile, readVaultFile, vaultFilePath, type SecretsFile, type VaultStore } from "../../foldrun-core/src/secrets.ts";
+import { moveSetup } from "./project-move-setup.ts";
 import { pgSyncOne } from "./pg-sync.ts";
 
 const BUSY_MS = 10_000;
@@ -116,7 +117,7 @@ export function pgVaultStore(serving: () => boolean, mirrored: () => boolean = (
     }
   };
   return {
-    on: () => {
+    on: (tenant, workspace) => {
       let wanted = false;
       try {
         wanted = serving();
@@ -124,6 +125,9 @@ export function pgVaultStore(serving: () => boolean, mirrored: () => boolean = (
         wanted = false;
       }
       if (wanted) return true;
+      // A moved scope is inserted by the ownership transaction, outside the
+      // usual file mirror. Its database row remains authoritative.
+      if (workspace && moveSetup(tenant, workspace)) return true;
       // Off, but the files are not being kept current: the rows are the only
       // copy that is, so they keep serving until `export` brings the files up.
       if (mirrorOn() || !anyRow(rows)) return false;

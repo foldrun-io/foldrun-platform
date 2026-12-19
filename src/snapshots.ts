@@ -392,6 +392,7 @@ export async function sweepSnapshots(
   let n = 0;
   for (const tenant of tenants) {
     n += await withTenantLock(tenant, async (t) => {
+      if (t && await snapshotsStaging(t, tenant)) return 0;
       const all = t
         ? (
             await t.select().from(snapshots).where(eq(snapshots.tenant, tenant))
@@ -471,6 +472,12 @@ export async function sweepSnapshots(
 const ORPHAN_AFTER_MS = 24 * 60 * 60 * 1000;
 const ARCHIVE_KEY = /^snapshots\/([^/]+)\/([0-9a-f]{64})\.tar\.gz$/;
 
+async function snapshotsStaging(tx: Db, tenant: string) {
+  const { rows } = await tx.execute(sql`SELECT 1 FROM project_moves
+    WHERE status='moving' AND (source=${tenant} OR target=${tenant}) LIMIT 1`);
+  return rows.length > 0;
+}
+
 /** Archives no record names (a save that died between the two writes):
  *  found by listing the store, checked again under the account's lock. */
 async function sweepOrphanArchives(now: Date): Promise<number> {
@@ -486,6 +493,7 @@ async function sweepOrphanArchives(now: Date): Promise<number> {
   let n = 0;
   for (const [tenant, shas] of byTenant) {
     n += await withTenantLock(tenant, async (t) => {
+      if (t && await snapshotsStaging(t, tenant)) return 0;
       const named = new Set(
         t
           ? (

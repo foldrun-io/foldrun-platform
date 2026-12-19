@@ -1701,7 +1701,7 @@ export const blobPins = pgTable(
     index("blob_pins_holder_idx").on(t.tenant, t.holderKind, t.holderId),
     index("blob_pins_expiry_idx").on(t.expiresAt).where(sql`${t.expiresAt} IS NOT NULL`),
     check("blob_pins_kind_chk", sql`${t.kind} IN ('blob', 'manifest')`),
-    check("blob_pins_holder_chk", sql`${t.holderKind} IN ('publish', 'revision', 'run')`),
+    check("blob_pins_holder_chk", sql`${t.holderKind} IN ('publish', 'revision', 'run', 'move')`),
   ],
 );
 
@@ -2224,6 +2224,7 @@ export const codeSessions = pgTable(
     owner: text("owner").notNull(),
     /** The client that registered it (a laptop client id, or `cloud`). */
     client: text("client"),
+    archived: boolean("archived").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().default(now()),
   },
@@ -2832,10 +2833,15 @@ export const projectMoves = pgTable("project_moves", {
   revision: integer("revision").notNull(),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   pending: boolean("pending").notNull(),
+  reservedName: text("reserved_name"),
   detail: jsonb("detail").notNull(),
 }, (t) => [
+  uniqueIndex("project_moves_reservation").on(t.target, t.reservedName).where(sql`${t.status} = 'moving'`),
   uniqueIndex("project_moves_active").on(t.source, t.project)
     .where(sql`${t.status} IN ('requested', 'awaiting_name_confirmation', 'accepted')`),
+  uniqueIndex("project_moves_active_execution").on(t.source, t.project)
+    .where(sql`${t.status} IN ('requested', 'awaiting_name_confirmation', 'accepted', 'moving')`),
+  index("project_moves_tombstone").on(t.source, t.project).where(sql`${t.status} = 'moved'`),
   index("project_moves_outgoing").on(t.source, t.id),
   index("project_moves_incoming").on(t.target, t.id),
   index("project_moves_pending").on(t.id).where(sql`${t.pending}`),

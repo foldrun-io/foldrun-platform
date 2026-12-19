@@ -16,6 +16,7 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { normalizeZone } from "../../foldrun-core/src/clock.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
+import { schedulerMoveFences } from "./project-move-fence.ts";
 import { loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
 import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
@@ -1053,13 +1054,16 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // The tenant list is a directory read; the flows come from the catalogue,
   // rebuilt in full every RESCAN_MS and patched per dirty workspace between.
   const allTenants = await refreshCatalogue(now.getTime(), listTenants());
+  // The same gate controls run discovery, sockets and watch network reads.
+  const moveFences = await schedulerMoveFences();
+  const available: FlowSource = (tenant) => catalogueSource(tenant).filter(({ workspace }) => !moveFences.has(tenant + "/" + workspace));
   // trigger: websocket (FOL-686): the held connections follow the catalogue
   // — opened, replaced when a flow or a secret changed, closed when a flow
   // went — off the tick's path, one pass at a time. Only from the running
   // loop: a test calling tick() opens nothing.
   if (!scoped && started && !reconcilingSockets) {
     reconcilingSockets = true;
-    void reconcileSocketTriggers(wantedSockets(allTenants))
+    void reconcileSocketTriggers(wantedSockets(allTenants, available))
       .catch((err) => opsError("scheduler.socket_reconcile_failed", err))
       .finally(() => { reconcilingSockets = false; });
   }
@@ -1093,13 +1097,13 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // schedule; one that cannot be read waits alone (FOL-713 step 6).
   const plans = new Map<string, SchedulePlan | "unreadable" | null>();
   for (const t of tenants) {
-    if (!catalogueSource(t).some((w) => w.flows.some((f) => f.trigger === "schedule"))) continue;
+    if (!available(t).some((w) => w.flows.some((f) => f.trigger === "schedule"))) continue;
     plans.set(t, await schedulePlanOf(t).catch((err) => {
       opsError("scheduler.plan_unreadable", err, { tenant: t }, "warn");
       return "unreadable" as const;
     }));
   }
-  const due = findDueFlows(now, state, tenants, live, catalogueSource, (t, ws, at) =>
+  const due = findDueFlows(now, state, tenants, live, available, (t, ws, at) =>
     pauseWindows(pauses.get(t) ?? {}, ws).some((w) => at >= w.from && (w.to === null || at <= w.to)),
     !scoped,
     mayResume,
@@ -1107,7 +1111,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   );
   // Saved before anything is queued, as before: a tick that dies between
   // the two loses a fire rather than repeating one.
-  await saveScheduleState(before, state);
+  const fenced = await saveScheduleState(before, state);
   // FOL-796: what this tick has spent in its schedules' and watches'
   // run.before hooks (bounded: past it the rest are busy, asked next tick).
   let autoHookMs = 0;
@@ -1115,6 +1119,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // Fires whose hooks were busy: put back below, so the next tick finds them due again.
   const busyFires: DueFlow[] = [];
   for (const d of due) {
+    if (d.key && fenced.has(d.key)) continue;
     try {
       // One read of the flow as deployed: its steps and its hooks (Codex).
       const deployed = deployedStart(d.tenant, d.workspace, d.flow);
@@ -1218,12 +1223,12 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // tick of unreachable sites held the 8:00 desks back.)
   let changed: Awaited<ReturnType<typeof checkWatches>> = [];
   try {
-    changed = await checkWatches(now, state, tenants, watchReadForTests ?? fetchText, catalogueSource);
+    changed = await checkWatches(now, state, tenants, watchReadForTests ?? fetchText, available);
   } catch (err) {
     opsError("scheduler.watch_check_failed", err);
   }
   // Only what moved: a tick that fired two flows writes two rows.
-  await saveScheduleState(before, state);
+  const fencedWatches = await saveScheduleState(before, state);
   // A watch's busy retry belongs to the reading it was busy for (Codex): a
   // page read this tick as anything else (a newer change, or back to what
   // it was) clears it, so a new change is a new start in its history and
@@ -1237,6 +1242,7 @@ export async function tick(now = new Date(), opts: { tenant?: string } = {}): Pr
   // never lost to a page that has not moved since (Codex).
   const restore: { key: string; ours: { checkedAt: string; hash: string }; prev: { checkedAt: string; hash: string } }[] = [];
   for (const w of changed) {
+    if (w.key && fencedWatches.has(w.key)) continue;
     try {
       // One read of the flow as deployed: its steps and its hooks (Codex).
       const deployed = deployedStart(w.tenant, w.workspace, w.flow);

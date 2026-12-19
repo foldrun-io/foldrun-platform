@@ -1,16 +1,36 @@
 import fs from "node:fs";
 import path from "node:path";
-import { and, desc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, lte, ne, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { withDataLock, writeFileWhole } from "./data-lock.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { projectMoves } from "./schema.ts";
 
-export type MoveStatus = "requested" | "awaiting_name_confirmation" | "accepted" | "declined" | "cancelled" | "expired";
+export type MoveStatus = "requested" | "awaiting_name_confirmation" | "accepted" | "declined" | "cancelled" | "expired" | "moving" | "moved" | "failed";
 export type MoveDirection = "incoming" | "outgoing";
 export type MoveDestination = { organizationId: string } | { ownerEmail: string };
 export type MoveAction = "accept" | "decline" | "cancel" | "propose_name" | "confirm_name";
-export type MoveNotice = { action: "requested" | "offer" | "ambiguous" | MoveAction; email?: string; actor: string; event: number; at: number; retryAt?: number };
+export type MoveNotice = { action: "requested" | "offer" | "ambiguous" | "moved" | "failed" | MoveAction; email?: string; actor: string; event: number; at: number; retryAt?: number };
+export type MoveChecklistItem = "secrets" | "schedules" | "notifications" | "connections";
+export interface MoveExecution {
+  phase: "reserved" | "copying" | "verified" | "cleanup" | "done";
+  startedAt: number;
+  reviewBasis?: string;
+  roster?: string[][];
+  retryAt?: number;
+  manifest?: {
+    rows: Record<string, string>;
+    objects: { kind: "manifest" | "blob" | "storage" | "snapshot"; ref: string; sha: string; size: number }[];
+    copied: number;
+    createdStorage?: string[];
+    skills?: { ids: Record<string, string>; links: { from: string; to: string }[] };
+    avatar?: { ext: string; b64: string; at: number };
+  };
+  checklist?: MoveChecklistItem[];
+  skillMapping?: { from: string; to: string }[];
+  failure?: "source_changed" | "target_changed" | "checksum" | "unsupported" | "unavailable";
+  committedAt?: number;
+}
 export interface MoveOffer {
   id: string;
   source: string;
@@ -36,13 +56,14 @@ export interface MoveOffer {
   acceptedAt?: string;
   acceptedStay?: string | null;
   acceptedReview?: string;
+  execution?: MoveExecution;
   notices: MoveNotice[];
   sendFingerprint: string;
   decisions: Record<string, { fingerprint: string; status: MoveStatus }>;
 }
 
 const undecided = ["requested", "awaiting_name_confirmation"];
-const active = [...undecided, "accepted"];
+const active = [...undecided, "accepted", "moving"];
 export const moveStatus = (move: MoveOffer, now = Date.now()): MoveStatus =>
   undecided.includes(move.status) && Date.parse(move.expiresAt) <= now ? "expired" : move.status;
 
@@ -58,6 +79,7 @@ function readFile(): MoveOffer[] {
 const write = (offers: MoveOffer[]) => writeFileWhole(file(), JSON.stringify(offers));
 const record = (move: MoveOffer) => ({
   id: move.id, source: move.source, project: move.project, target: move.target ?? null, status: move.status,
+  reservedName: move.execution ? move.targetProject ?? move.project : null,
   revision: move.revision, expiresAt: new Date(move.expiresAt), pending: !!move.to || move.notices.length > 0, detail: move,
 });
 const unpack = (row: typeof projectMoves.$inferSelect): MoveOffer => ({ ...(row.detail as MoveOffer), status: row.status as MoveStatus, revision: row.revision });
@@ -125,21 +147,21 @@ export async function saveMove(move: MoveOffer, patch: Partial<MoveOffer>, on?: 
   return row && unpack(row);
 }
 
-export async function pendingMoves(limit = 30): Promise<MoveOffer[]> {
+export async function pendingMoves(limit = 30, executionOnly = false): Promise<MoveOffer[]> {
   const now = Date.now();
-  if (!databaseEnabled()) return readFile().filter((m) => m.to || (m.notices.length && (m.notices[0].retryAt ?? 0) <= now)).slice(0, limit);
-  return (await ormRequired().select().from(projectMoves).where(and(eq(projectMoves.pending, true), sql`(
+  if (!databaseEnabled()) return readFile().filter((m) => (!executionOnly || m.execution) && (m.to || (m.notices.length && (m.notices[0].retryAt ?? 0) <= now))).slice(0, limit);
+  return (await ormRequired().select().from(projectMoves).where(and(eq(projectMoves.pending, true), executionOnly ? sql`${projectMoves.detail} ? 'execution'` : undefined, sql`(
     ${projectMoves.detail} ? 'to' OR COALESCE((${projectMoves.detail}->'notices'->0->>'retryAt')::bigint, 0) <= ${now}
   )`)).orderBy(projectMoves.expiresAt).limit(limit)).map(unpack);
 }
 
 export async function projectMoveForSettings(tenant: string, project: string) {
   if (!databaseEnabled()) {
-    return readFile().filter((m) => m.source === tenant && m.project === project)
+    return readFile().filter((m) => m.source === tenant && m.project === project && m.status !== "moved")
       .sort((a, b) => Date.parse(b.expiresAt) - Date.parse(a.expiresAt))[0];
   }
   const [row] = await ormRequired().select().from(projectMoves)
-    .where(and(eq(projectMoves.source, tenant), eq(projectMoves.project, project)))
+    .where(and(eq(projectMoves.source, tenant), eq(projectMoves.project, project), ne(projectMoves.status, "moved")))
     .orderBy(desc(projectMoves.expiresAt)).limit(1);
   return row && unpack(row);
 }

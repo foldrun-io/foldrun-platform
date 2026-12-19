@@ -89,10 +89,11 @@ export async function loadScheduleState(): Promise<ScheduleState> {
 /** Write back what changed since `before`. Only the touched rows are
  *  upserted, so a tick that fired two flows writes two rows, not the
  *  history of every flow on the install. */
-export async function saveScheduleState(before: ScheduleState, after: ScheduleState): Promise<void> {
+export async function saveScheduleState(before: ScheduleState, after: ScheduleState): Promise<Set<string>> {
+  const fenced = new Set<string>();
   if (!databaseEnabled()) {
     if (JSON.stringify(before) !== JSON.stringify(after)) writeScheduleFile(after);
-    return;
+    return fenced;
   }
   const patches = new Map<string, { lastFiredAt?: Date | null; watchCheckedAt?: Date; watchHash?: string }>();
   for (const [key, at] of Object.entries(after.lastFired)) {
@@ -112,8 +113,15 @@ export async function saveScheduleState(before: ScheduleState, after: ScheduleSt
   for (const [key, patch] of patches) {
     const k = splitKey(key);
     if (!k) continue;
-    await upsertFlowRow(k, patch);
+    try {
+      await upsertFlowRow(k, patch);
+    } catch (err) {
+      const cause = (err as { code?: string; cause?: { code?: string } });
+      if (cause.code !== "FR409" && cause.cause?.code !== "FR409") throw err;
+      fenced.add(key);
+    }
   }
+  return fenced;
 }
 
 // -------------------------------------------------------- the trigger side

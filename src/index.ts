@@ -36,7 +36,14 @@ import { pgBlobPins } from "./blob-pins.ts";
 import { blobStore } from "../../foldrun-core/src/blob-store.ts";
 import { pgJournalStore } from "./journal-pg.ts";
 import { pgSweepMarks } from "./sweep-marks-pg.ts";
-import { setRevisionBackend, flushRevisions } from "../../foldrun-core/src/workspace-revisions.ts";
+import { setOutboundNotificationGuard } from "../../foldrun-core/src/notify.ts";
+import { setSecretInheritanceGuard } from "../../foldrun-core/src/secrets.ts";
+import { setMovedSkillIds } from "../../foldrun-core/src/api-skills.ts";
+import { moveSetup, moveSetupAllowsNotifications, moveSetupAllowsOutbound } from "./project-move-setup.ts";
+import { setInboundGeneration } from "../../foldrun-core/src/inbound.ts";
+import { assertProjectMoveAccess, projectMoveGeneration } from "./project-move-fence.ts";
+import { setSourceWriteGuard } from "../../foldrun-core/src/source-lock.ts";
+import { syncFromHeads, setRevisionBackend, flushRevisions } from "../../foldrun-core/src/workspace-revisions.ts";
 import { setRunOutputsBackend } from "../../foldrun-core/src/run-outputs.ts";
 import { pgRunOutputStore } from "./run-outputs-pg.ts";
 import { secretHealthDbStore } from "./secret-health-db.ts";
@@ -58,7 +65,7 @@ import { mailAllowed } from "./email-preferences.ts";
 import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
 import { modelSupplyFor, ownModelKeysOn } from "./model-choice.ts";
 import { confinesBrowsing, holdsRunHosts, wallsRestrictedSteps } from "./browse-confine.ts";
-import { setMirrorGate, setLocalDiskGate } from "../../foldrun-core/src/mirror-base.ts";
+import { setMirrorGate, setLocalDiskGate, setMirrorIncarnation } from "../../foldrun-core/src/mirror-base.ts";
 import { setCallsBackend } from "../../foldrun-core/src/captured-calls.ts";
 
 let installed = false;
@@ -120,6 +127,14 @@ export function installPlatform(): void {
     // folder missing or stale there says nothing, so the reconcile, the
     // orphan sweep and the journal recovery do not act on one (Kousha's
     // review, 14 Nov 2026).
+    setInboundGeneration(projectMoveGeneration);
+    setMirrorIncarnation(projectMoveGeneration);
+    setMovedSkillIds((tenant, scope) => moveSetup(tenant, scope)?.skillIds);
+    setOutboundNotificationGuard(moveSetupAllowsNotifications);
+    setSecretInheritanceGuard(moveSetupAllowsOutbound);
+    setSourceWriteGuard(async (tenant, scope) => {
+      if (scope !== "@library" && await assertProjectMoveAccess(tenant, scope, true) === "moved_target") await syncFromHeads(tenant, scope);
+    });
     setLocalDiskGate(() => process.env.FOLDRUN_DATA_LOCAL === "1");
     setMirrorGate(() => process.env.FOLDRUN_DATA_LOCAL === "1" && ["web", "worker", "assistant", "all"].includes(process.env.FOLDRUN_ROLE ?? "all") && setting("revisions.journal") === true && setting("revisions.read") === true && setting("revisions.mirror") === true);
     setRevisionBackend(

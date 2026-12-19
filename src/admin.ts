@@ -29,7 +29,7 @@ import { ownedLike } from "./data-lock.ts";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
-import { databaseEnabled, ormRequired, tx } from "./db.ts";
+import { databaseEnabled, ormRequired, tx, type Db } from "./db.ts";
 import { announceSettings, forgetAccountDoor, haltedAccount } from "./settings.ts";
 import { auditLog, operatorAccounts } from "./schema.ts";
 import type { OperatorPlan, OperatorWaive } from "./billing.ts";
@@ -215,7 +215,8 @@ const GRANT_KEYS = ["platformKey", "modelSupply", "modelSupplyDailyUsd", "suspen
 export async function setPaused(
   tenant: string,
   workspace: string | null,
-  change: { pause: { by: string; reason?: string } } | { resume: { by: string } },
+  change: { pause: { by: string; reason?: string; since?: string } } | { resume: { by: string } },
+  on?: Db,
 ): Promise<AdminState> {
   if (!SAFE.test(tenant)) throw new Error(`invalid organization name: ${tenant}`);
   const at = new Date().toISOString();
@@ -233,7 +234,7 @@ export async function setPaused(
           ...(current?.earlier ?? []),
           ...(current?.resumedAt ? [{ from: current.at, to: current.resumedAt }] : []),
         ].filter((w) => Date.parse(w.to) >= keep);
-        mark = { at, by: change.pause.by, ...(change.pause.reason ? { reason: change.pause.reason } : {}), ...(earlier.length ? { earlier } : {}) };
+        mark = { at: change.pause.since ?? at, by: change.pause.by, ...(change.pause.reason ? { reason: change.pause.reason } : {}), ...(earlier.length ? { earlier } : {}) };
       }
     } else {
       mark = current && !current.resumedAt ? { ...current, resumedAt: at } : current;
@@ -251,7 +252,7 @@ export async function setPaused(
     fs.writeFileSync(file, JSON.stringify(next, null, 2) + "\n");
     return next;
   }
-  const stored = await tx(async (t) => {
+  const store = async (t: Db) => {
     await t.insert(operatorAccounts).values({ tenant, state: {} }).onConflictDoNothing({ target: operatorAccounts.tenant });
     const [row] = await t.select({ state: operatorAccounts.state }).from(operatorAccounts).where(eq(operatorAccounts.tenant, tenant)).for("update");
     const stored = JSON.parse(JSON.stringify(apply((row?.state as AdminState) ?? {}))) as AdminState;
@@ -260,7 +261,9 @@ export async function setPaused(
     // leases: every pod learns it on commit, not at its next poll (FOL-237).
     await announceSettings(t, "grants");
     return stored;
-  });
+  };
+  if (on) return store(on);
+  const stored = await tx(store);
   // Resumed: shared-agent turns refused while paused wait with no run to start them; try them now (Codex r3).
   if ("resume" in change) {
     const { kickWaitingShared } = await import("./shared-agent.ts");
