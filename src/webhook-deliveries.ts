@@ -46,6 +46,7 @@
 // <data>/.webhook-deliveries/ (and .webhook-subscriptions/), written whole
 // through a tmp-then-rename.
 
+import { memberFileContents } from "./data-lock.ts";
 import { teamBrand, brandedMail, brandFacts, cloudagentPublicUrl, mailFaceOf, BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import crypto from "node:crypto";
@@ -573,7 +574,7 @@ export async function ownerLoginEmail(tenant: string): Promise<string | null> {
       const { allUsersDb } = await import("./users-db.ts");
       people = await allUsersDb();
     } else {
-      people = JSON.parse(fs.readFileSync(path.join(dataRoot(), "users.json"), "utf8"));
+      people = JSON.parse(memberFileContents("users"));
     }
     // One record per account each person is in: an owner whose first account
     // is another one is found here too (FOL-464).

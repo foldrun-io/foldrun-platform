@@ -17,13 +17,15 @@ import { callbackIdentity } from "../../foldrun-core/src/flow-identity.ts";
 // Without a database the two files remain, exactly as they were: a laptop
 // has one process and the file is a fine record store for it.
 
+import { opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { and, eq, isNotNull, or, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { withDataLock, writeFileWhole } from "./data-lock.ts";
+import { commitDataFiles, withDataLock, writeFileWhole } from "./data-lock.ts";
+import type { IssueRun } from "../../foldrun-core/src/issues.ts";
 import type { DueFlow, checkWatches } from "./scheduler.ts";
 import { platformMarks, flowState } from "./schema.ts";
 
@@ -46,47 +48,82 @@ export interface ScheduleState {
   /** key → ISO timestamp of the last fire (or first sighting). */
   lastFired: Record<string, string>;
   occurrences?: Record<string, Occurrence>;
+  missed?: Record<string, IssueRun & { tenant: string }>;
   /** `trigger: watch` — when each URL was last read and what it hashed to. */
   watches?: Record<string, { checkedAt: string; hash: string }>;
 }
 
 type WatchChange = Awaited<ReturnType<typeof checkWatches>>[number];
-export type Occurrence = { id: string; kind: "schedule"; item: DueFlow } | { id: string; kind: "watch"; item: WatchChange };
+export type Occurrence = { createdAt?: number } & ({ id: string; kind: "schedule"; item: DueFlow } | { id: string; kind: "watch"; item: WatchChange });
 const occurrenceKind = "schedule-occurrence";
 
 export async function pendingOccurrences(tenant?: string): Promise<Occurrence[]> {
-  if (!databaseEnabled()) return Object.values(readScheduleFile().occurrences ?? {}).filter(o => !tenant || o.item.tenant === tenant);
+  if (!databaseEnabled()) return withDataLock(() => Object.values(readScheduleFile().occurrences ?? {}).filter(o => !tenant || o.item.tenant === tenant));
   const rows = await ormRequired().select({ data: platformMarks.data }).from(platformMarks)
     .where(and(eq(platformMarks.kind, occurrenceKind), tenant ? eq(platformMarks.tenant, tenant) : undefined));
   return rows.map(row => row.data as Occurrence);
 }
 
-export async function finishOccurrence(occurrence: Occurrence) {
+const missedKind = "expired-schedule-start";
+export async function missedStarts(tenant: string): Promise<IssueRun[]> {
+  if (!databaseEnabled()) return withDataLock(() => Object.values(readScheduleFile().missed ?? {}).filter(issue => issue.tenant === tenant));
+  const rows = await ormRequired().select({ data: platformMarks.data }).from(platformMarks)
+    .where(and(eq(platformMarks.tenant, tenant), eq(platformMarks.kind, missedKind)));
+  return rows.map(r => r.data as IssueRun);
+}
+
+export async function finishOccurrence(occurrence: Occurrence, issue?: IssueRun): Promise<boolean> {
   if (!databaseEnabled()) return withDataLock(() => {
     const state = readScheduleFile();
-    if (!state.occurrences?.[occurrence.id]) return;
+    if (!state.occurrences?.[occurrence.id]) return false;
+    if (issue) (state.missed ??= {})[occurrence.id] = { ...issue, tenant: occurrence.item.tenant };
     delete state.occurrences[occurrence.id];
     writeScheduleFile(state);
+    return true;
   });
-  await ormRequired().delete(platformMarks).where(and(eq(platformMarks.kind, occurrenceKind), eq(platformMarks.key, occurrence.id), eq(platformMarks.tenant, occurrence.item.tenant)));
+  const mine = and(eq(platformMarks.kind, occurrenceKind), eq(platformMarks.key, occurrence.id), eq(platformMarks.tenant, occurrence.item.tenant));
+  const db = ormRequired();
+  const changed = issue
+    ? await db.update(platformMarks).set({ kind: missedKind, data: issue }).where(mine).returning({ key: platformMarks.key })
+    : await db.delete(platformMarks).where(mine).returning({ key: platformMarks.key });
+  return changed.length > 0;
 }
 
 const scheduleFile = () => path.join(dataRoot(), "schedule.json");
 
+const recoveryFile = () => path.join(dataRoot(), ".schedule-recovery.json");
+
 function readScheduleFile(): ScheduleState {
-  if (!fs.existsSync(scheduleFile())) return { lastFired: {} };
-  return JSON.parse(fs.readFileSync(scheduleFile(), "utf8"));
+  for (const file of [scheduleFile(), recoveryFile()]) {
+    let raw: string;
+    try { raw = fs.readFileSync(file, "utf8"); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    let state: ScheduleState;
+    try { state = JSON.parse(raw); }
+    catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      fs.renameSync(file, file + ".corrupt-" + Date.now() + "-" + crypto.randomUUID());
+      opsError("scheduler.schedule_corrupt", err);
+      continue;
+    }
+    if (file !== scheduleFile()) writeFileWhole(scheduleFile(), raw);
+    return state;
+  }
+  return { lastFired: {} };
 }
 
 function writeScheduleFile(state: ScheduleState) {
-  fs.mkdirSync(path.dirname(scheduleFile()), { recursive: true });
-  writeFileWhole(scheduleFile(), JSON.stringify(state, null, 2));
+  const data = JSON.stringify(state, null, 2);
+  commitDataFiles(new Map([["schedule.json", data], [".schedule-recovery.json", data]]));
 }
 
 /** The whole schedule state. On the database this is every row's fire and
  *  watch columns — one query a tick, which is what the file cost too. */
 export async function loadScheduleState(): Promise<ScheduleState> {
-  if (!databaseEnabled()) return readScheduleFile();
+  if (!databaseEnabled()) return withDataLock(readScheduleFile);
   const rows = await ormRequired()
     .select({
       tenant: flowState.tenant,
@@ -172,7 +209,7 @@ export async function saveScheduleState(before: ScheduleState, after: ScheduleSt
       });
     } catch (err) {
       const cause = (err as { code?: string; cause?: { code?: string } });
-      if (cause.code !== "FR409" && cause.cause?.code !== "FR409") throw err;
+      if (![cause.code, cause.cause?.code].some(code => code === "FR409" || code === "FR410")) throw err;
       fenced.add(key);
     }
   }
@@ -318,6 +355,7 @@ export async function resetFlowState(): Promise<void> {
   try {
     fs.rmSync(triggerFile(), { force: true });
     fs.rmSync(scheduleFile(), { force: true });
+    fs.rmSync(recoveryFile(), { force: true });
   } catch {
     /* nothing to clear */
   }
@@ -441,8 +479,8 @@ export async function importFlowStateFiles(): Promise<number> {
   if (!databaseEnabled()) return 0;
   let n = 0;
   const day = new Date().toISOString().slice(0, 10);
-  if (fs.existsSync(scheduleFile())) {
-    const s = readScheduleFile();
+  if (fs.existsSync(scheduleFile()) || fs.existsSync(recoveryFile())) {
+    const s = await withDataLock(readScheduleFile);
     for (const key of new Set([...Object.keys(s.lastFired), ...Object.keys(s.watches ?? {})])) {
       const k = splitKey(key);
       if (!k) continue;
@@ -457,7 +495,12 @@ export async function importFlowStateFiles(): Promise<number> {
     for (const o of Object.values(s.occurrences ?? {})) {
       await ormRequired().insert(platformMarks).values({ tenant: o.item.tenant, kind: occurrenceKind, key: o.id, data: o }).onConflictDoNothing();
     }
-    fs.renameSync(scheduleFile(), `${scheduleFile()}.imported-${day}`);
+    for (const [key, issue] of Object.entries(s.missed ?? {})) {
+      await ormRequired().insert(platformMarks).values({ tenant: issue.tenant, kind: missedKind, key, data: issue }).onConflictDoNothing();
+      n++;
+    }
+    fs.rmSync(recoveryFile(), { force: true });
+    if (fs.existsSync(scheduleFile())) fs.renameSync(scheduleFile(), `${scheduleFile()}.imported-${day}`);
   }
   if (fs.existsSync(triggerFile())) {
     const t = readTriggerFile();
@@ -500,6 +543,9 @@ export async function deleteFlowState(tenant: string): Promise<number> {
     const prefix = tenant + "/";
     for (const [id, occurrence] of Object.entries(state.occurrences ?? {})) {
       if (occurrence.item.tenant === tenant) { delete state.occurrences![id]; removed++; }
+    }
+    for (const [id, issue] of Object.entries(state.missed ?? {})) {
+      if (issue.tenant === tenant) { delete state.missed![id]; removed++; }
     }
     for (const cursors of [state.lastFired, state.watches ?? {}]) {
       for (const key of Object.keys(cursors)) if (key.startsWith(prefix)) { delete cursors[key]; removed++; }

@@ -32,7 +32,7 @@ import { deleteTeamBrand } from "./team-brand.ts";
 import { deleteFlowState } from "./flow-state.ts";
 import { deleteNotices } from "./notices.ts";
 import { deleteShares } from "./shares.ts";
-import { appendAudit, deleteAdminState } from "./admin.ts";
+import { platformAccount, appendAudit, deleteAdminState } from "./admin.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { destroyTenantKey } from "./tenant-keys.ts";
 import { deleteTenantPeopleDb, PEOPLE_LOCK } from "./users-db.ts";
@@ -62,7 +62,7 @@ import { deleteTenantRecords } from "./records-pg.ts";
 import { deleteTenantMarks } from "./marks.ts";
 import { deleteTenantRuntimeArchives } from "./runtime-archives.ts";
 import { deleteTenantExtracts } from "./extract.ts";
-import { ownedLike, withDataLock, writeFileWhole } from "./data-lock.ts";
+import { cleanupRecordOwner, ownedLike, withDataLock, writeFileWhole } from "./data-lock.ts";
 import { accountNameRetired, INSTALL_DIRS, retireAccountName } from "./retired-names.ts";
 import { collapsePeople, expandPeople, snapshotPeople, type PersonLike, type Stored } from "./people.ts";
 
@@ -117,6 +117,24 @@ export async function deleteTenant(
   try { return await run(); } finally { unlock(); }
 }
 
+async function retryCleanup(tenant: string, operation: string, work: () => Promise<unknown>) {
+  for (let attempt = 0; ; attempt++) {
+    try { await work(); return; }
+    catch (err) {
+      if (attempt === 3) {
+        opsError("tenant_delete.cleanup_failed", err, { tenant, operation });
+        const { addFeedback } = await import("./feedback.ts");
+        await addFeedback({ tenant: platformAccount(), actor: "tenant-delete", userId: null, person: null }, {
+          kind: "bug", text: `Deletion of ${tenant} stopped at ${operation} after four attempts. Resume the deletion after correcting the failure.`,
+          client: { name: "platform", version: "internal" }, context: null, requestId: null,
+        });
+        throw err;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+    }
+  }
+}
+
 type CleanupReport = DeletionReport & { completed?: string[] };
 interface DeletionJob { startedAt?: string; phase: string; actor: string; report: CleanupReport | null }
 
@@ -152,16 +170,14 @@ async function resumeDeletion(tenant: string, opts: { confirm: string; by: strin
   };
   if (job.phase === "prepare") {
     if (!db) await (await import("./code-containers.ts")).endTenantContainers(tenant);
-    // The account's search and browser pods, if it has them right now. Best
-    // effort and first: they hold nothing of theirs, but they are running
-    // processes with their name on them, and the reaper would otherwise bill
-    // a deleted account.
-    if (perAccountSearchEnabled()) await deleteSearchPod(tenant);
-    if (perAccountBrowserEnabled()) await deleteBrowserPod(tenant);
-    if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await deleteAccountBrowsePods(tenant);
+    // Remove live pods before cleanup. An exhausted retry leaves the prepare
+    // checkpoint in place and creates a report for the operator.
+    if (perAccountSearchEnabled()) await retryCleanup(tenant, "search pods", () => deleteSearchPod(tenant));
+    if (perAccountBrowserEnabled()) await retryCleanup(tenant, "browser pods", () => deleteBrowserPod(tenant));
+    if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") await retryCleanup(tenant, "browse pods", () => deleteAccountBrowsePods(tenant));
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
       const seg = accountSegment(tenant);
-      if (seg) await deleteAccountCodePods(seg);
+      if (seg) await retryCleanup(tenant, "code pods", () => deleteAccountCodePods(seg));
     }
 
     // Its plan ends before anything else goes (FOL-582): no renewal, no card
@@ -290,7 +306,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
       // Its code_execution containers end with it (their pods go with the account's code pods).
       await (await import("./code-containers.ts")).endTenantContainers(tenant, t);
 
-      await t.execute(sql`delete from cli_logins where grant->>'tenant' = ${tenant}`);
+      await t.execute(sql`delete from cli_logins where "grant"->>'tenant' = ${tenant}`);
       const people = await deleteTenantPeopleDb(tenant, t);
       // Its end customers' lifetime ends in the same transaction as its
       // people (plan limits slice 1b): a rollback leaves the account as it
@@ -307,7 +323,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
 
     if (process.env.FOLDRUN_RUN_ISOLATION === "k8s") {
       const seg = accountSegment(tenant);
-      if (seg) await deleteAccountCodePods(seg);
+      if (seg) await retryCleanup(tenant, "code pods", () => deleteAccountCodePods(seg));
     }
 
     // The platform's records about the account: its flows' cursors, the
@@ -337,7 +353,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
       if (fs.existsSync(dir)) for (const name of fs.readdirSync(dir)) {
         if (!/^[a-f0-9]{40}\.json$/.test(name)) continue;
         const file = path.join(dir, name);
-        if (JSON.parse(fs.readFileSync(file, "utf8")).tenant === tenant) fs.unlinkSync(file);
+        if (cleanupRecordOwner(file) === tenant) fs.unlinkSync(file);
       }
       const notices = readRoot<Array<{ tenant: string }>>(".restore-mail.json", []);
       const kept = notices.filter(n => n.tenant !== tenant);
@@ -394,7 +410,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
   // not outlive the account it would join.
   await step("invites", async () => { report.invitesRemoved = await deleteTenantInvites(tenant); });
   // What billing keeps that names a person (kept Stripe events, hosted).
-  await billing().accountDeleted(tenant);
+  await step("billing-deleted", () => retryCleanup(tenant, "billing", () => billing().accountDeleted(tenant)));
 
   // Its revision journal (queued changes and the files they were written to:
   // workspace text, outside the folder removed below), its history (heads,

@@ -41,6 +41,7 @@
 //
 // It needs the database: without one every call throws SharedAgentUnavailable.
 
+import { memberFileContents } from "./data-lock.ts";
 import crypto from "node:crypto";
 import type { PoolClient } from "pg";
 import fs from "node:fs";
@@ -50,7 +51,6 @@ import { db, databaseEnabled, type Db } from "./db.ts";
 import { projectLockName } from "./session-messages.ts";
 import { SHARED_CHANNEL, sharedNotifyKey } from "./shared-notify.ts";
 import { opsError } from "../../foldrun-core/src/ops-log.ts";
-import { dataRoot } from "../../foldrun-core/src/paths.ts";
 
 /** The longest prompt one turn takes. */
 export const SHARED_PROMPT_MAX = 20_000;
@@ -1225,8 +1225,7 @@ export async function sharedMember(tenant: string, workspace: string, userId: st
     // after its locks).
     stored = await tenantPeopleDb(tenant, on);
   } else {
-    const file = path.join(dataRoot(), "users.json");
-    stored = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as unknown[]) : [];
+    stored = JSON.parse(memberFileContents("users")) as unknown[];
   }
   const people = expandPeople(stored as Parameters<typeof expandPeople<Person>>[0]);
   const me = people.find((u) => u.tenant === tenant && u.id === userId);

@@ -12,10 +12,8 @@
 // changes nothing about what is admitted or refused, so a lookup that fails
 // answers null rather than refusing the call.
 
-import fs from "node:fs";
-import path from "node:path";
+import { memberFileContents } from "./data-lock.ts";
 import { sql } from "drizzle-orm";
-import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { expandPeople, type PersonLike, type Stored } from "./people.ts";
 
@@ -122,8 +120,7 @@ export async function memberIdOf(tenant: string, email: string, notAfter?: strin
     const r = res.rows[0] as { id: string; since: Date | string } | undefined;
     if (r) found = { id: r.id, since: new Date(r.since).toISOString() };
   } else {
-    const file = path.join(dataRoot(), "users.json");
-    const people = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as Stored<PersonLike & { email: string }>[]) : [];
+    const people = JSON.parse(memberFileContents("users")) as Stored<PersonLike & { email: string }>[];
     const u = expandPeople(people).find((p) => p.tenant === tenant && p.email.trim().toLowerCase() === address);
     if (u) found = { id: u.id, since: u.createdAt };
   }

@@ -179,20 +179,22 @@ export function writeFileWhole(file: string, text: string, _durable = false): vo
 type MemberFiles = { users: string; invites: string };
 const membershipJournal = () => path.join(dataRoot(), ".membership-change.json");
 
-function membershipIntent(): MemberFiles | undefined {
+const readText = (file: string) => fs.readFileSync(file, "utf8");
+
+function membershipIntent(read = readText): MemberFiles | undefined {
   try {
-    return JSON.parse(fs.readFileSync(membershipJournal(), "utf8"));
+    return JSON.parse(read(membershipJournal()));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
 }
 
 /** Readers see the committed pair even while its files are being installed. */
-export function memberFileContents(kind: keyof MemberFiles): string {
-  const intent = membershipIntent();
+export function memberFileContents(kind: keyof MemberFiles, read = readText): string {
+  const intent = membershipIntent(read);
   if (intent) return intent[kind];
   try {
-    return fs.readFileSync(path.join(dataRoot(), kind + ".json"), "utf8");
+    return read(path.join(dataRoot(), kind + ".json"));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return "[]";
     throw err;
@@ -222,7 +224,7 @@ export type FileWrites = Map<string, string>;
 const changeJournal = () => path.join(dataRoot(), ".pending-data-change.json");
 function applyDataFiles(entries: [string, string][]) {
   for (const [name, contents] of entries) {
-    if (!/^(?:keys\.json|cli-logins\.json|restore-requests\.jsonl|\.restore-mail\.json|\.http-receipts\/[a-f0-9]{40}\.json)$/.test(name)) throw new Error("Unknown data journal destination");
+    if (!/^(?:schedule\.json|\.schedule-recovery\.json|keys\.json|cli-logins\.json|restore-requests\.jsonl|\.restore-mail\.json|\.http-receipts\/[a-f0-9]{40}\.json)$/.test(name)) throw new Error("Unknown data journal destination");
     writeFileWhole(path.join(dataRoot(), name), contents);
   }
   fs.unlinkSync(changeJournal());
@@ -243,4 +245,22 @@ export function commitDataFiles(writes: FileWrites) {
   const entries = [...writes];
   writeFileWhole(changeJournal(), JSON.stringify(entries));
   applyDataFiles(entries);
+}
+
+/** Shared queue and receipt filenames contain no owner. Keep an unreadable record
+ * outside the active store rather than deleting another organization's bytes. */
+export function cleanupRecordOwner(file: string): string | undefined {
+  const raw = fs.readFileSync(file, "utf8");
+  try {
+    const row = JSON.parse(raw);
+    if (typeof row?.tenant === "string") return row.tenant;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+  }
+  const dir = path.join(dataRoot(), ".corrupt-records", path.relative(dataRoot(), path.dirname(file)));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.renameSync(file, path.join(dir, path.basename(file) + "." + crypto.randomUUID()));
+  syncDirectory(dir);
+  syncDirectory(path.dirname(file));
+  return undefined;
 }

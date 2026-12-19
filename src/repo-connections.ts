@@ -376,8 +376,15 @@ export async function gitlabAccessToken(tenant: string, id: string, refresh: (re
     if (pair.expiresAt - Date.now() > REFRESH_MARGIN_MS) return pair.access;
     const attempt = "refresh:" + crypto.randomUUID();
     if (!await replacePair(tenant, id, row.sealed, attempt)) continue;
+    let next: GitlabTokens;
     try {
-      const next = await refresh(pair.refresh);
+      next = await refresh(pair.refresh);
+    } catch (err) {
+      const rejected = (err as { code?: string } | null)?.code === "invalid_grant";
+      await replacePair(tenant, id, attempt, rejected ? "reconnect" : row.sealed);
+      throw err;
+    }
+    try {
       if (await replacePair(tenant, id, attempt, sealFor(tenant, id, next))) return next.access;
       throw status("GitLab connection changed during refresh", 409);
     } catch (err) {

@@ -317,7 +317,17 @@ test("deleting a file-backed account removes its pending and claimed jobs", () =
         fs.writeFileSync(path.join(dir, "000-run-" + tenant + ".json"), JSON.stringify({ tenant, runId: "run-" + tenant, workspace: "w" }));
       }
     }
+    const receipts = path.join(root, ".http-receipts");
+    fs.mkdirSync(receipts, { recursive: true });
+    const receipt = path.join(receipts, "a".repeat(40) + ".json");
+    fs.writeFileSync(receipt, "{");
+    fs.writeFileSync(path.join(root, "queue/pending/truncated.json"), "{");
     const report = await deleteTenant("acme", { confirm: "acme", by: "test" });
+    assert.ok(!fs.existsSync(receipt));
+    for (const name of [".http-receipts", "queue/pending"]) {
+      const quarantined = path.join(root, ".corrupt-records", name);
+      assert.deepEqual(fs.readdirSync(quarantined).map(n => fs.readFileSync(path.join(quarantined, n), "utf8")), ["{"]);
+    }
     assert.equal(report.queueJobsRemoved, 2);
     for (const state of ["pending", "claimed"]) assert.deepEqual(fs.readdirSync(path.join(root, "queue", state)), ["000-run-other.json"]);
   }));

@@ -17,3 +17,21 @@ export async function organizationDeleting(tenant: string, on?: Db): Promise<boo
 export async function assertOrganizationWritable(tenant: string, on?: Db) {
   if (await organizationDeleting(tenant, on)) throw Object.assign(new Error("Organization deletion is in progress"), { status: 409 });
 }
+
+export async function deletingOrganizations(): Promise<Set<string>> {
+  if (databaseEnabled()) {
+    const rows = await ormRequired().select({ tenant: organizationDeletions.tenant }).from(organizationDeletions);
+    return new Set(rows.map(r => r.tenant));
+  }
+  const dir = path.join(dataRoot(), ".organization-deletions");
+  try { return new Set(fs.readdirSync(dir).filter(n => n.endsWith(".json")).map(n => decodeURIComponent(n.slice(0, -5)))); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+    throw err;
+  }
+}
+
+export function isDeletionFence(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string } };
+  return e?.code === "FR410" || e?.cause?.code === "FR410";
+}

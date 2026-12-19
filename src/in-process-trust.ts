@@ -23,6 +23,7 @@
 // write that would make it (peopleChangeRefusal, called from web's
 // mutateUsers). Local `foldrun run` never comes here.
 
+import { memberFileContents } from "./data-lock.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
@@ -183,9 +184,7 @@ export async function everyoneNow(): Promise<RoleMembership[]> {
     const { allUsersDb } = await import("./users-db.ts");
     return expandPeople((await allUsersDb()) as unknown as Stored<PersonLike>[]) as RoleMembership[];
   }
-  const file = path.join(dataRoot(), "users.json");
-  if (!fs.existsSync(file)) return [];
-  return expandPeople(JSON.parse(fs.readFileSync(file, "utf8")) as Stored<PersonLike>[]) as RoleMembership[];
+  return expandPeople(JSON.parse(memberFileContents("users")) as Stored<PersonLike>[]) as RoleMembership[];
 }
 
 export interface TrustInputs {

@@ -45,6 +45,11 @@ test("an account's tick fires only its due flows and pins queued effort, includi
     const all = await tick(new Date(t0.getTime() + 120_000));
     assert.deepEqual(all.filter(d => d.tenant === "acme").map(d => d.flow.name), ["morning"]);
     assert.deepEqual(listRuns("acme","desk").map(r => r.flow).sort(), ["morning","nightly"]);
+    const marker = (await import("../src/organization-deletion.ts")).deletionFile("acme");
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, "{}");
+    const afterDeletion = await tick(new Date(t0.getTime() + 180_000), { tenant: "acme" });
+    assert.deepEqual(afterDeletion, [], "a deleting organization fires nothing");
     assert.ok(all.some((d) => d.tenant === "other"), "the full tick still fires the other account");
     assert.deepEqual(listRuns("other", "desk").map(run => run.effortOverride), [null]);
   } finally {
@@ -123,6 +128,19 @@ test("a scheduler interrupted just after saving its cursor still dispatches the 
   await tick(fire, { tenant: "acme" });
   await tick(fire, { tenant: "acme" });
   assert.equal(listRuns("acme", "desk").length, 1);
+  const file = path.join(root, "schedule.json");
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { parseFlow } = await import("../../foldrun-core/src/store.ts");
+  const flowKey = ["acme", "desk", "nightly"].join("/");
+  const item = { key: flowKey, tenant: "acme", workspace: "desk", flow: parseFlow("nightly.md", flow("nightly")), fire: start.toISOString() };
+  saved.occurrences = { stale: { id: "stale", kind: "schedule", item } };
+  saved.occurrences.watch = { id: "watch", createdAt: start.getTime(), kind: "watch", item: { ...item, body: "content" } };
+  saved.lastFired[item.key] = new Date(fire.getTime() + 600_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(saved));
+  await tick(new Date(fire.getTime() + 600_000), { tenant: "acme" });
+  assert.equal(listRuns("acme", "desk").length, 1, "an expired pending start is retired before dispatch");
+  assert.ok(!JSON.parse(fs.readFileSync(file, "utf8")).occurrences.stale);
+  assert.deepEqual((await (await import("../src/flow-state.ts")).missedStarts("acme")).map(issue => issue.id).sort(), ["stale", "watch"]);
 });
 
 test("Postgres atomically records a schedule cursor and one pending occurrence under contention", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL && "set FOLDRUN_TEST_DATABASE_URL" }, async () => {
@@ -153,4 +171,22 @@ test("Postgres atomically records a schedule cursor and one pending occurrence u
     delete process.env.FOLDRUN_DATABASE_URL;
     release();
   }
+});
+
+test("quarantine an unreadable JSON schedule before the next tick", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "schedule-corrupt-"));
+  const old = process.env.FOLDRUN_DATA;
+  process.env.FOLDRUN_DATA = root;
+  t.after(() => { if (old === undefined) delete process.env.FOLDRUN_DATA; else process.env.FOLDRUN_DATA = old; fs.rmSync(root, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(root, "schedule.json"), "{");
+  const { loadScheduleState } = await import("../src/flow-state.ts");
+  assert.deepEqual(await loadScheduleState(), { lastFired: {} });
+  const saved = fs.readdirSync(root).filter(n => n.startsWith("schedule.json.corrupt-"));
+  assert.equal(saved.length, 1);
+  assert.equal(fs.readFileSync(path.join(root, saved[0]), "utf8"), "{");
+  const at = new Date().toISOString();
+  const state = { lastFired: { "other/desk/flow": at } };
+  await (await import("../src/flow-state.ts")).saveScheduleState({ lastFired: {} }, state);
+  fs.writeFileSync(path.join(root, "schedule.json"), "{");
+  assert.equal((await loadScheduleState()).lastFired["other/desk/flow"], at, "a malformed shared file preserves other organizations' committed cursors");
 });

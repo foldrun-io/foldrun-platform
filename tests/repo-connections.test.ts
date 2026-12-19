@@ -74,11 +74,13 @@ async function behaves(tag: string) {
   spent = [];
   assert.equal(await rc.gitlabAccessToken(a, gl.connection.id, refresh), "access-after-r1");
   assert.deepEqual(spent, [], "a fresh token is not refreshed");
-  // A lost response must never spend the old pair again.
+  // A transient provider failure can retry. A rejected grant requires reconnect.
   const again2 = await rc.saveGitlabConnection({ tenant: a, brand: "foldrun", host: "gitlab.com", userId: "77", account: "tanuki", tokens: { access: "x", refresh: "r9", expiresAt: 0 }, createdBy: "u1" });
   assert.equal(again2.connection.id, gl.connection.id, "the same person connecting again replaces the pair");
   assert.equal(again2.replaced?.refresh, "r1+", "and answers the pair it replaced, to give back");
-  await assert.rejects(rc.gitlabAccessToken(a, gl.connection.id, async () => { throw new Error("lost response"); }));
+  await assert.rejects(rc.gitlabAccessToken(a, gl.connection.id, async () => { throw new Error("service unavailable"); }));
+  assert.ok(!(await rc.getRepoConnection(a, gl.connection.id))?.reconnectNeeded);
+  await assert.rejects(rc.gitlabAccessToken(a, gl.connection.id, async (r) => { assert.equal(r, "r9"); throw Object.assign(Error("invalid grant"), { code: "invalid_grant" }); }));
   await assert.rejects(rc.gitlabAccessToken(a, gl.connection.id, refresh), /reconnect/i);
   assert.deepEqual(spent, []);
   assert.equal((await rc.getRepoConnection(a, gl.connection.id))?.reconnectNeeded, true);

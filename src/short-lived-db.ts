@@ -57,6 +57,8 @@ export async function sweepCliLoginsUncollectedDb(on?: Db): Promise<{ waiting: n
   });
 }
 
+export const CLI_ACK_GRACE_MS = 60_000;
+
 /**
  * Approved sign-ins no app collected, held while `revoke` runs on each, and deleted when it says so (16 Dec 2026).
  * One transaction: the rows stay locked until the revokes are done, so two sign-ins starting at once never both
@@ -67,7 +69,7 @@ export async function revokeUncollectedCliLoginsDb(revoke: (grant: Record<string
     const rows = await q
       .select({ code: cliLogins.code, grant: cliLogins.grant })
       .from(cliLogins)
-      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp()`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
+      .where(and(eq(cliLogins.status, "approved"), isNotNull(cliLogins.grant), lte(cliLogins.expiresAt, sql`clock_timestamp() - case when ${cliLogins.grant}->>'received' = 'true' then ${CLI_ACK_GRACE_MS}::int * interval '1 millisecond' else interval '0' end`), ...(opts.id ? [eq(cliLogins.id, opts.id)] : [])))
       .for("update", { skipLocked: true });
     let done = 0;
     for (const r of rows) {
@@ -155,17 +157,25 @@ export async function pollCliLoginDb(
   id: string,
   on?: Db,
   replay = false,
+  accepts?: (grant: Record<string, unknown>) => boolean,
 ): Promise<{ state: "pending" } | { state: "expired" } | { state: "decided"; row: CliLoginRow }> {
   const q = on ?? ormRequired();
   const now = sql`clock_timestamp()`;
-  if (replay) {
-    const [held] = await q.select().from(cliLogins).where(and(eq(cliLogins.id, id), eq(cliLogins.status, "approved"), gt(cliLogins.expiresAt, now)));
-    if (held) return { state: "decided", row: asRow(held) };
-  }
+  if (replay || accepts) return q.transaction(async t => {
+    const [row] = await t.select().from(cliLogins).where(and(eq(cliLogins.id, id), gt(cliLogins.expiresAt, now))).for("update");
+    if (!row) return { state: "expired" as const };
+    if (row.status !== "approved" && row.status !== "denied") return { state: "pending" as const };
+    const grant = row.grant as Record<string, unknown> | null;
+    if (row.status === "approved" && accepts && (!grant || !accepts(grant))) return { state: "expired" as const };
+    if (replay && row.status === "approved" && grant) {
+      if (!grant.received) await t.update(cliLogins).set({ grant: { ...grant, received: true } }).where(eq(cliLogins.id, id));
+    } else await t.delete(cliLogins).where(eq(cliLogins.id, id));
+    return { state: "decided" as const, row: asRow(row) };
+  });
   const [taken] = await q
     .delete(cliLogins)
     // Only a finished decision: a claimed request has no key yet.
-    .where(and(eq(cliLogins.id, id), inArray(cliLogins.status, replay ? ["denied"] : ["approved", "denied"]), gt(cliLogins.expiresAt, now)))
+    .where(and(eq(cliLogins.id, id), inArray(cliLogins.status, ["approved", "denied"]), gt(cliLogins.expiresAt, now)))
     .returning();
   if (taken) return { state: "decided", row: asRow(taken) };
   const [r] = await q.select({ id: cliLogins.id }).from(cliLogins).where(and(eq(cliLogins.id, id), gt(cliLogins.expiresAt, now)));

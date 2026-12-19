@@ -1,7 +1,7 @@
 import { recordedFlowName, runFlowIdentities } from "../../foldrun-core/src/flow-identity.ts";
 import { syncDirectory } from "../../foldrun-core/src/sync-directory.ts";
 import { accountNameRetired, retiredNameError } from "./retired-names.ts";
-import { writeFileWhole } from "./data-lock.ts";
+import { cleanupRecordOwner, writeFileWhole } from "./data-lock.ts";
 import { readCompute } from "../../foldrun-core/src/resources.ts";
 import { capRefusal, resolveCaps } from "../../foldrun-core/src/caps.ts";
 import { launchBudgetOf, runBudgetOverride } from "../../foldrun-core/src/run-budget.ts";
@@ -434,8 +434,7 @@ export function deleteTenantQueueFiles(tenant: string): number {
       for (const name of fs.readdirSync(dir)) {
         if (!name.endsWith(".json")) continue;
         const file = path.join(dir, name);
-        const record: QueueJob = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (record.tenant === tenant) { fs.unlinkSync(file); removed++; }
+        if (cleanupRecordOwner(file) === tenant) { fs.unlinkSync(file); removed++; }
       }
       syncDirectory(dir);
     }

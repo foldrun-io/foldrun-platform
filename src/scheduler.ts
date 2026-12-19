@@ -19,6 +19,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { normalizeZone } from "../../foldrun-core/src/clock.ts";
 import { DOW_NAMES, cronCanFire, parseCron, type Cron } from "../../foldrun-core/src/cron.ts";
 import { schedulerMoveFences } from "./project-move-fence.ts";
+import { deletingOrganizations } from "./organization-deletion.ts";
 import { finishOccurrence, pendingOccurrences, type Occurrence, loadScheduleState, saveScheduleState, type ScheduleState } from "./flow-state.ts";
 import { listWorkspaces, listFlows, listTenants, debouncesKeyedDeliveries, KEYED_DEBOUNCE_PROBLEM, type FlowInfo } from "../../foldrun-core/src/store.ts";
 import { reconcileAllRuns } from "../../foldrun-core/src/runner.ts";
@@ -76,7 +77,7 @@ import { withTask } from "../../foldrun-core/src/triggers.ts";
 import { auditStartRefused, startError, startVerdict } from "./start-check.ts";
 import { flowStartHooks, startHooksBusy, START_LIMITS, UnreadableHooks } from "../../foldrun-core/src/start-hooks.ts";
 import type { TriggerWindow } from "../../foldrun-core/src/platform.ts";
-import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow, unwrittenFailure } from "./trigger-gate.ts";
+import { admitTrigger, rollbackTrigger, dueDebounced, fireBurst, dropBurst, startDelivery, TriggerRefused, doorRevisionNow } from "./trigger-gate.ts";
 import { selectorRevision } from "../../foldrun-core/src/delivery-revision.ts";
 import { arrivalNow } from "../../foldrun-core/src/arrival.ts";
 import { admitFlowRun } from "./flow-admission.ts";
@@ -1044,6 +1045,23 @@ function deployedFlow(tenant: string, workspace: string, name: string, file?: st
 }
 
 let seenFlowChange = "";
+
+async function occurrenceExpired(occurrence: Occurrence, now: Date): Promise<boolean> {
+  const { tenant, workspace, flow } = occurrence.item;
+  const legacyAt = occurrence.kind === "schedule" ? occurrence.item.fire : occurrence.item.prev?.checkedAt;
+  const since = occurrence.createdAt ?? Date.parse(legacyAt ?? "");
+  if (now.getTime() - since < START_BUSY_RETRY_MS) return false;
+  const reason = "The scheduler could not dispatch this occurrence within its retry window.";
+  const finished = await finishOccurrence(occurrence, {
+    workspace, id: occurrence.id, what: flow.name, outcome: "failed", missed: true,
+    startedAt: occurrence.kind === "schedule" && occurrence.item.fire
+      ? occurrence.item.fire : new Date(Number.isFinite(since) ? since : now.getTime()).toISOString(),
+    headline: reason,
+  });
+  if (finished) opsLog("error", "scheduler.occurrence_expired", { tenant, workspace, flow: flow.name, kind: occurrence.kind });
+  return true;
+}
+
 export async function tick(now = new Date(), opts: { tenant?: string } = {}): Promise<DueFlow[]> {
   return withSchedulerFence(async () => {
     const generation = await recoverSchedulerChange();
@@ -1067,7 +1085,8 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
   const before = structuredClone(state);
   // The tenant list is a directory read; the flows come from the catalogue,
   // rebuilt in full every RESCAN_MS and patched per dirty workspace between.
-  const allTenants = await refreshCatalogue(now.getTime(), listTenants());
+  const deleting = await deletingOrganizations();
+  const allTenants = (await refreshCatalogue(now.getTime(), listTenants().filter(t => !deleting.has(t)))).filter(t => !deleting.has(t));
   // The same gate controls run discovery, sockets and watch network reads.
   const moveFences = await schedulerMoveFences();
   const available: FlowSource = (tenant) => catalogueSource(tenant).filter(({ workspace }) => !moveFences.has(tenant + "/" + workspace));
@@ -1125,7 +1144,7 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
   );
   const requestFor = (key: string | undefined, at: string | undefined) =>
     "sched." + crypto.createHash("sha256").update(JSON.stringify([key, at])).digest("hex").slice(0, 32);
-  const scheduled: Occurrence[] = due.map(item => ({ kind: "schedule", item, id: requestFor(item.key, item.fire) }));
+  const scheduled: Occurrence[] = due.map(item => ({ kind: "schedule", createdAt: now.getTime(), item, id: requestFor(item.key, item.fire) }));
   const fenced = await saveScheduleState(before, state, scheduled);
   // FOL-796: what this tick has spent in its schedules' and watches'
   // run.before hooks (bounded: past it the rest are busy, asked next tick).
@@ -1137,10 +1156,11 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
   for (const occurrence of await pendingOccurrences(opts.tenant)) {
     if (occurrence.kind !== "schedule") continue;
     const d = occurrence.item;
-    if (moveFences.has(d.tenant + "/" + d.workspace) || (d.key && fenced.has(d.key))) continue;
+    if (deleting.has(d.tenant) || moveFences.has(d.tenant + "/" + d.workspace) || (d.key && fenced.has(d.key))) continue;
     let handled = true;
     try {
       // One read of the flow as deployed: its steps and its hooks (Codex).
+      if (await occurrenceExpired(occurrence, now)) { handled = false; continue; }
       const deployed = deployedStart(d.tenant, d.workspace, d.flow);
       if (!deployed) {
         if (d.key) startBusySince.delete(d.key);
@@ -1255,7 +1275,7 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
   }
   // Only what moved: a tick that fired two flows writes two rows.
   const watches: Occurrence[] = changed.map(item => ({
-    kind: "watch", item: { ...item, body: item.body.slice(0, 20_000) },
+    kind: "watch", createdAt: now.getTime(), item: { ...item, body: item.body.slice(0, 20_000) },
     id: requestFor(item.key, item.key && state.watches?.[item.key]?.checkedAt),
   }));
   const fencedWatches = await saveScheduleState(beforeWatches, state, watches);
@@ -1267,18 +1287,18 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
     const read = busy.hash === undefined ? undefined : state.watches?.[key];
     if (read && read.checkedAt === now.toISOString() && read.hash !== busy.hash) startBusySince.delete(key);
   }
-  // A change the gate refused before writing anything (its flow could not
-  // be read just then) is seen again next time: its last hash is put back,
-  // never lost to a page that has not moved since (Codex).
+  // Busy hooks restore their previous reading. Other dispatch failures keep
+  // the original occurrence and its retry deadline.
   const putBackWatches: Occurrence[] = [];
   const restore: { key: string; ours: { checkedAt: string; hash: string }; prev: { checkedAt: string; hash: string } }[] = [];
   for (const occurrence of await pendingOccurrences(opts.tenant)) {
     if (occurrence.kind !== "watch") continue;
     const w = occurrence.item;
-    if (moveFences.has(w.tenant + "/" + w.workspace) || (w.key && fencedWatches.has(w.key))) continue;
+    if (deleting.has(w.tenant) || moveFences.has(w.tenant + "/" + w.workspace) || (w.key && fencedWatches.has(w.key))) continue;
     let handled = true;
     try {
       // One read of the flow as deployed: its steps and its hooks (Codex).
+      if (await occurrenceExpired(occurrence, now)) { handled = false; continue; }
       const deployed = deployedStart(w.tenant, w.workspace, w.flow);
       if (!deployed) {
         if (w.key) startBusySince.delete(w.key);
@@ -1353,10 +1373,6 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
       // Never the watched URL: its query can be a credential.
       opsLog("info", "scheduler.queued", { tenant: w.tenant, workspace: w.workspace, flow: flow.name, kind: "watch" });
     } catch (err) {
-      if (unwrittenFailure(err) && w.key && w.prev && state.watches?.[w.key]) {
-        putBackWatches.push(occurrence);
-        restore.push({ key: w.key, ours: state.watches[w.key]!, prev: w.prev });
-      }
       handled = false;
       opsError("scheduler.watch_failed", err, { tenant: w.tenant, workspace: w.workspace, flow: w.flow.name });
     } finally {
@@ -1382,6 +1398,7 @@ async function tickUnderFence(now = new Date(), opts: { tenant?: string } = {}):
   // In/Out S3: what this tick has spent in debounced bursts' run.before hooks (bounded below).
   let burstHookMs = 0;
   for (const b of await dueDebounced(now.getTime())) {
+    if (deleting.has(b.tenant)) continue;
     const listed = catalogueSource(b.tenant).find((w) => w.workspace === b.workspace)?.flows.find((f) => f.name === b.flow);
     // In/Out S3: a webhook burst is fired from the flow as it is on disk, the
     // one whose run.before hooks are asked and whose steps run — never the
