@@ -216,6 +216,13 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
           `INSERT INTO workspace_ops (tenant, workspace, scope, op_id, digest, outcome, revision_id) VALUES ($1,$2,$3,$4,$5,'committed',$6)`,
           [tenant, workspace, scope, input.opId, input.digest, id],
         );
+        if (scope === "workspace") {
+          await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
+          await c.query(
+            "INSERT INTO organization_repo_outbox (tenant, project, revision, author) VALUES ($1,$2,$3,$4)",
+            [tenant, workspace, id, input.by],
+          );
+        }
         // The revision pins the manifests it names, in this transaction: a
         // sweeper that can see the revision can see the pin (core blob-pins.ts).
         const named = [...new Set([input.authored, input.state])].filter((m) => m !== EMPTY_MANIFEST_ID);

@@ -19,7 +19,8 @@ import { eq } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { platform, type MailFace } from "../../foldrun-core/src/platform.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
-import { teamBrands } from "./schema.ts";
+import { randomUUID } from "node:crypto";
+import { organizationRepos, teamBrands } from "./schema.ts";
 import { writeFileWhole } from "./data-lock.ts";
 import { BRAND_URL } from "./settings.ts";
 
@@ -259,6 +260,7 @@ export async function setNewTeamBrand(tenant: string, brand: Brand, db?: Db): Pr
     return;
   }
   const q = db ?? ormRequired();
+  await q.insert(organizationRepos).values({ id: randomUUID(), tenant }).onConflictDoNothing();
   if (brand === "foldrun") {
     await q.delete(teamBrands).where(eq(teamBrands.tenant, tenant));
     return;

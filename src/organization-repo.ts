@@ -1,0 +1,99 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { s3Config, s3Request } from "../../foldrun-core/src/storage.ts";
+import { ormRequired, tx } from "./db.ts";
+import { auditLog, organizationRepos as repos, organizationRepoOutbox as outbox, repoPushJobs } from "./schema.ts";
+
+export type RepoHead = typeof repos.$inferSelect;
+export async function organizationRepo(tenant: string): Promise<RepoHead> {
+  const db = ormRequired();
+  await db.insert(repos).values({ tenant, id: randomUUID() }).onConflictDoNothing();
+  const [row] = await db.select().from(repos).where(eq(repos.tenant, tenant));
+  if (!row) throw new Error("Organization repository unavailable");
+  return row;
+}
+
+function storage() {
+  if (process.env.FOLDRUN_STORAGE_DRIVER !== "s3") return null;
+  const cfg = s3Config();
+  if (!cfg) throw new Error("Repository object storage unavailable");
+  return cfg;
+}
+
+const bundleKey = (repo: RepoHead) => `organization-repos/${repo.id}/main.bundle`;
+
+export async function writeBundle(repo: RepoHead, bytes: Buffer, signal?: AbortSignal) {
+  const cfg = storage();
+  if (cfg) {
+    const result = await s3Request(cfg, "PUT", bundleKey(repo), bytes, "application/octet-stream", {}, signal);
+    const version = result.headers.get("x-amz-version-id");
+    if (!result.ok || !version || version === "null") throw new Error("Repository bundle needs versioned object storage");
+    return version;
+  }
+  const dir = path.join(dataRoot(), ".organization-repos", repo.id);
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  const version = randomUUID();
+  const file = await fs.open(path.join(dir, version), "wx", 0o600);
+  try {
+    await file.writeFile(bytes);
+    await file.sync();
+  } finally { await file.close(); }
+  const parent = await fs.open(dir, "r");
+  try { await parent.sync(); } finally { await parent.close(); }
+  return version;
+}
+
+export async function readBundle(repo: RepoHead, signal?: AbortSignal) {
+  if (!repo.bundleVersion || !repo.mainSha) throw new Error("Repository has no pinned bundle");
+  const cfg = storage();
+  if (!cfg) return fs.readFile(path.join(dataRoot(), ".organization-repos", repo.id, repo.bundleVersion));
+  const res = await s3Request(cfg, "GET", bundleKey(repo), undefined, undefined, {}, signal, { query: { versionId: repo.bundleVersion } });
+  if (!res.ok || res.headers.get("x-amz-version-id") !== repo.bundleVersion) throw new Error("Pinned repository bundle unavailable");
+  return Buffer.from(await res.arrayBuffer());
+}
+
+export class RepoRace extends Error {
+  constructor() { super("Organization main changed. Pull first, then retry."); }
+}
+
+export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, change: {
+  actor: string; projects: string[]; outboxId?: number; push?: boolean;
+}, signal?: AbortSignal) {
+  const version = await writeBundle(base, bytes, signal);
+  const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length, bundleVersion: version };
+  try {
+    await tx(async db => {
+      await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
+      if (change.push) {
+        const [pending] = await db.select({ id: outbox.id }).from(outbox).where(eq(outbox.tenant, base.tenant)).limit(1);
+        if (pending) throw new RepoRace();
+      }
+      const updated = await db.update(repos).set(next).where(and(eq(repos.id, base.id),
+        eq(repos.generation, base.generation), base.mainSha ? eq(repos.mainSha, base.mainSha) : isNull(repos.mainSha),
+        base.bundleVersion ? eq(repos.bundleVersion, base.bundleVersion) : isNull(repos.bundleVersion))).returning({ id: repos.id });
+      if (!updated.length) throw new RepoRace();
+      if (change.outboxId !== undefined) {
+        const taken = await db.delete(outbox).where(and(eq(outbox.tenant, base.tenant), eq(outbox.id, change.outboxId))).returning({ id: outbox.id });
+        if (!taken.length) throw new RepoRace();
+      }
+      if (change.push) {
+        const delivery = "foldrun:" + base.id + ":" + next.generation;
+        if (change.projects.length) await db.insert(repoPushJobs).values(change.projects.map(project => ({
+          tenant: base.tenant, project, connectionId: base.id, provider: "foldrun", repoId: base.id,
+          repo: base.tenant, branch: "main", folder: project === "@library" ? "" : "projects/" + project,
+          linkedAt: base.id, sha, pusher: change.actor, delivery,
+        })));
+        await db.insert(auditLog).values({ tenant: base.tenant, actor: change.actor, action: "repo.pushed",
+          subject: base.tenant, detail: { source: "git", provider: "foldrun", sha, version, projects: change.projects } });
+      }
+    });
+  } catch (err) {
+    if (err instanceof RepoRace) throw err;
+    const [current] = await ormRequired().select().from(repos).where(eq(repos.id, base.id));
+    if (current?.bundleVersion !== version) throw err;
+  }
+  return { ...base, ...next };
+}

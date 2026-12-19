@@ -1,0 +1,102 @@
+import fs from "node:fs";
+import path from "node:path";
+import { asc, eq } from "drizzle-orm";
+import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, listWorkspaceNames, listWorkspaceFiles, workspaceDir } from "../../foldrun-core/src/store.ts";
+import { fileBytes, isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
+import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
+import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
+import { snapshotFiles } from "../../foldrun-core/src/workspace-revisions.ts";
+import { readPlain } from "../../foldrun-core/src/safe-open.ts";
+import { ormRequired } from "./db.ts";
+import { organizationRepoOutbox as outbox } from "./schema.ts";
+import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
+import { organizationRepo, publishBundle, readBundle, type RepoHead } from "./organization-repo.ts";
+
+function projectSource(rel: string) {
+  return !isPlatformPath(rel) && !isRuntimeDataPath(rel);
+}
+
+type Entry = { path: string; bytes: Buffer; executable?: boolean };
+function* seedEntries(tenant: string): Generator<Entry> {
+  ensureAccountFiles(tenant);
+  const account = accountDir(tenant);
+  const agents = fs.existsSync(path.join(account, "AGENTS.md")) ? "AGENTS.md" : "project.md";
+  const read = (root: string, rel: string) => readPlain(path.join(root, rel), { root, noParentLinks: true, maxBytes: gitLimit("repo_bytes") });
+  yield { path: "AGENTS.md", bytes: read(account, agents) };
+  for (const kind of LIBRARY_KINDS) {
+    const prefix = "library/" + kind;
+    yield { path: prefix + "/.gitkeep", bytes: Buffer.alloc(0) };
+    for (const rel of entriesNoFollow(path.join(account, prefix))) {
+      const file = path.join(prefix, rel);
+      if (!fs.lstatSync(path.join(account, file)).isFile() || (!LIBRARY_TEXT_EXT.test(rel) && !isSkillAsset(kind + "/" + rel))) continue;
+      yield { path: file, bytes: read(account, file) };
+    }
+  }
+  for (const project of listWorkspaceNames(tenant)) {
+    const dir = workspaceDir(tenant, project);
+    const files = listWorkspaceFiles(tenant, project, { skillAssets: true, retiredScripts: "readable" }).filter(projectSource);
+    if (!files.length) yield { path: "projects/" + project + "/.gitkeep", bytes: Buffer.alloc(0) };
+    for (const rel of files) yield { path: "projects/" + project + "/" + rel, bytes: read(dir, rel), executable: !!(fs.statSync(path.join(dir, rel)).mode & 0o111) };
+  }
+}
+
+async function stage(git: PrivateGit, entries: Iterable<Entry>) {
+  const records: string[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    bytes += entry.bytes.length;
+    if (bytes > gitLimit("repo_bytes") || records.length >= 100000) throw new Error("Source exceeds repository limits");
+    const oid = (await git.command(["hash-object", "-w", "--stdin"], entry.bytes)).toString().trim();
+    records.push((entry.executable ? "100755 " : "100644 ") + oid + "\t" + entry.path + "\0");
+  }
+  await git.command(["update-index", "-z", "--index-info"], Buffer.from(records.join("")));
+}
+
+async function commitIndex(git: PrivateGit, base: RepoHead, author: string, message: string) {
+  const tree = (await git.command(["write-tree"])).toString().trim();
+  const name = author.replace(/[<>\x00-\x1f\x7f]/g, " ").trim() || "Foldrun";
+  const email = /^[^\s<>@]+@[^\s<>@]+$/.test(name) ? name : "git@localhost";
+  const sha = (await git.command(["-c", "user.name=" + name, "-c", "user.email=" + email, "commit-tree", tree,
+    ...(base.mainSha ? ["-p", base.mainSha] : []), "-m", message])).toString().trim();
+  await git.command(["update-ref", "refs/heads/main", sha]);
+  return sha;
+}
+
+export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
+  let base = await organizationRepo(tenant);
+  if (base.mainSha) await git.restore(await readBundle(base, git.signal), base.mainSha);
+  else {
+    await stage(git, seedEntries(tenant));
+    const sha = await commitIndex(git, base, "Foldrun", "Initialize Organization repository");
+    base = await publishBundle(base, sha, await git.bundle(), { actor: "Foldrun", projects: [] }, git.signal);
+  }
+  return base;
+}
+
+export async function commitNextSource() {
+  const [entry] = await ormRequired().select().from(outbox).orderBy(asc(outbox.id)).limit(1);
+  if (!entry) return;
+  await withGit(null, new AbortController().signal, async git => {
+    const base = await loadOrganizationMain(git, entry.tenant);
+    const movedAway = entry.revision.startsWith("move-away:");
+    const files = movedAway ? [] : await snapshotFiles(entry.tenant, entry.project, entry.revision);
+    if (!files) throw new Error("Source revision unavailable");
+    const prefix = entry.project === "@library" ? "library/" : "projects/" + entry.project + "/";
+    await git.command(["read-tree", "refs/heads/main"]);
+    const old = await git.command(["ls-files", "-z", "--", prefix, ...(entry.project === "@library" ? ["AGENTS.md"] : [])]);
+    const removals = old.toString().split("\0").filter(Boolean).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
+    await git.command(["update-index", "-z", "--index-info"], Buffer.from(removals.join("")));
+    const entries = files.filter(f => entry.project === "@library" || projectSource(f.path)).map(f => ({
+      path: entry.project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (entry.project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f),
+    }));
+    if (!entries.length && !movedAway) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0) });
+    await stage(git, entries);
+    const sha = await commitIndex(git, base, entry.author, "Update " + entry.project + " from revision " + entry.revision);
+    await publishBundle(base, sha, await git.bundle(), { actor: entry.author, projects: [], outboxId: entry.id }, git.signal);
+  });
+}
+
+export async function pendingSource(tenant: string) {
+  const [pending] = await ormRequired().select({ id: outbox.id }).from(outbox).where(eq(outbox.tenant, tenant)).limit(1);
+  return !!pending;
+}

@@ -54,14 +54,14 @@ export async function receivePush(conn: RepoConnection, push: Push) {
 export async function projectPushes(tenant: string, project: string) {
   requirePushDatabase();
   const link = readRepoLink(tenant, project);
-  if (!link) return [];
+  if (!link) return ormRequired().select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project), eq(jobs.provider, "foldrun"))).orderBy(desc(jobs.id)).limit(30);
   return ormRequired().select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project), eq(jobs.linkedAt, link.linkedAt))).orderBy(desc(jobs.id)).limit(30);
 }
 export async function retryPush(tenant: string, project: string, id: number, confirmDeletes: boolean) {
   requirePushDatabase();
   const db = ormRequired();
   const [prior] = await db.select().from(jobs).where(and(eq(jobs.tenant, tenant), eq(jobs.project, project), eq(jobs.id, id)));
-  if (!prior || prior.status === "ignored" || !samePushLink({ ...prior, manual: true }, readRepoLink(tenant, project))) throw Object.assign(new Error("No such commit on the current repository link"), { status: 404 });
+  if (!prior || prior.status === "ignored" || !(prior.provider === "foldrun" ? !readRepoLink(tenant, project) : samePushLink({ ...prior, manual: true }, readRepoLink(tenant, project)))) throw Object.assign(new Error("No such commit on the current repository link"), { status: 404 });
   let confirmedRemoved: string[] | null = null;
   if (confirmDeletes) {
     let removed: unknown;
