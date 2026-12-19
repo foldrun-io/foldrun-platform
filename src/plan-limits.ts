@@ -269,10 +269,15 @@ export function upgradeFor(a: PlanLimitsAnswer, name: PlanLimitName, needed?: nu
  *  fix leads it. `needed`: what the refused thing needs (a count with it
  *  added, a cron's shortest gap in minutes). */
 export class PlanLimitRefused extends Error {
-  readonly status = 402;
-  readonly code = "plan_limit";
-  readonly planLimit: { limit: PlanLimitName; plan: PlanTier; allowed: PlanLimitValue; current: number | null; upgrade: PlanUpgrade | null };
-  constructor(a: PlanLimitsAnswer, name: PlanLimitName, current: number | null, opts: { what?: string; needed?: number; allowed?: PlanLimitValue } = {}) {
+  get status() { return 402 as const; }
+  get code() { return "plan_limit" as const; }
+  readonly planLimit: { limit: PlanLimitName; plan: PlanTier | null; trustLevel?: import("./billing.ts").TrustLevel; allowed: PlanLimitValue; current: number | null; upgrade: PlanUpgrade | null };
+  constructor(a: PlanLimitsAnswer | import("./billing.ts").TrustLimits, name: PlanLimitName, current: number | null, opts: { what?: string; needed?: number; allowed?: PlanLimitValue } = {}) {
+    if ("level" in a) {
+      super(`Your organization can track ${a.end_customers} end customers. Forget an unused ID or request a higher limit.`);
+      this.planLimit = { limit: name, plan: null, trustLevel: a.level, allowed: a.end_customers, current: null, upgrade: null };
+      return;
+    }
     const def = PLAN_LIMITS.find((d) => d.name === name)!;
     const allowed = opts.allowed !== undefined ? opts.allowed : allowedOf(a, name);
     const up = upgradeFor(a, name, opts.needed ?? (typeof current === "number" && def.kind === "count" ? current + 1 : undefined));
