@@ -32,6 +32,7 @@ import { runInsertOn, workspaceOnFiles } from "./records-pg.ts";
 import { records } from "../../foldrun-core/src/records.ts";
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import { inProcessClaimRefusal } from "./in-process-trust.ts";
+import { assertProjectMoveAccess } from "./project-move-fence.ts";
 import { assertAccountActive, assertNotPaused, adminState, pauseOf } from "./admin.ts";
 import { noteNewHosts } from "./host-watch.ts";
 import { exportRunTrace } from "./otel-export.ts";
@@ -312,7 +313,7 @@ async function handBackUntilDone(job: QueueJob, token: string | undefined, waitM
 }
 
 /** For tests: a fault before a refused dispatch's hand-back (FOL-713 B3b-4c). */
-export const dispatchFaults: { beforeHandBack?: () => Promise<void> } = {};
+export const dispatchFaults: { beforeHandBack?: () => Promise<void>; beforeMoveLookup?: (job: QueueJob) => Promise<void> } = {};
 
 /** Take back a run admitted but not queued: its money first, then its record
  *  (deleteRun {undone}: a request id that named it is free again). */
@@ -689,6 +690,7 @@ export async function enqueueFlowRun(
   // resuming a parked run skips this on purpose. No-op unless the install
   // enforces billing (FOLDRUN_BILLING=1).
   await assertAccountActive(tenant);
+  await assertProjectMoveAccess(tenant, workspace, true);
   await assertNotPaused(tenant, workspace);
   assertHeldRunsOn(opts.allowedHosts);
   if (opts.caps !== undefined) {
@@ -873,6 +875,7 @@ export async function enqueueSharedRun(
   const pricing = billing().priceSnapshot?.(tenant) ?? null;
   try {
     await assertAccountActive(tenant);
+    await assertProjectMoveAccess(tenant, workspace, true);
     await assertNotPaused(tenant, workspace);
     await assertWaitingRoom(tenant, () => jobCountDb(tenant));
     hold = await reserveAdmission(tenant, workspace, flowName, opts.payer, billing().claudeOnlyAt?.(pricing));
@@ -1210,6 +1213,7 @@ export async function startFlowFromStep(
     throw new Error(`flow ${flowName} has no step ${fromStep} (it has ${maxGroup})`);
   }
   await assertAccountActive(tenant);
+  await assertProjectMoveAccess(tenant, workspace, true);
   await assertNotPaused(tenant, workspace);
   if (opts.caps !== undefined) await checkLaunchCaps(tenant, workspace, rewindReachableSteps(flow.steps, step => step.group >= fromStep), flow, opts.caps);
   // Who asked, same as a plain start: a person who starts a gated flow from
@@ -1334,6 +1338,7 @@ export async function rerunFrom(
   }
 
   await assertAccountActive(tenant);
+  await assertProjectMoveAccess(tenant, workspace, true);
   await assertNotPaused(tenant, workspace);
   // A blocked end customer's run is not re-run either (FOL-168).
   if (source.customer) await admitCustomerStart(tenant, source.customer, opts.authorizedAt !== undefined ? { authorizedAt: opts.authorizedAt } : {});
@@ -2808,6 +2813,15 @@ export function startWorker() {
           // "Not begun" is queued and never parked: a run parked on a `wait:`
           // carries parkedAt, and a rerun's copied step times say nothing
           // about whether the new run itself ever ran.
+          try {
+            await dispatchFaults.beforeMoveLookup?.(claim.job);
+            await assertProjectMoveAccess(tenant, workspace, true);
+          } catch (err) {
+            if ((err as { code?: string }).code === "project_not_found") return;
+            opsError("worker.move_lookup_failed", err, { runId });
+            await defer({ ...claim.job, notBefore: new Date(Date.now() + 5_000).toISOString() });
+            return;
+          }
           if (run && run.status === "queued" && !run.parkedAt && pauseOf(await adminState(tenant), workspace)) {
             await defer({ ...claim.job, notBefore: new Date(Date.now() + 60_000).toISOString() });
             return;

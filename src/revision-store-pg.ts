@@ -369,6 +369,9 @@ async function inTx<T>(pool: Pool, fn: (c: PoolClient) => Promise<T>): Promise<T
 async function dropRows(c: PoolClient, tenant: string, workspace: string | undefined, opts: { keepFiles?: boolean } = {}): Promise<number> {
   const w = workspace ?? null;
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
+  await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
+    AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions
+      WHERE tenant=$1 AND workspace=$2 AND scope='workspace' ORDER BY seq LIMIT 1))`, [tenant, w]);
   await c.query(`DELETE FROM workspace_heads WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM workspace_ops WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);

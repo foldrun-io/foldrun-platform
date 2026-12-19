@@ -56,6 +56,7 @@ import { holdingProjectsForSubscriptions } from "./webhook-subscriptions.ts";
 import path from "node:path";
 import { and, count, desc, eq, inArray, lt, lte, notInArray, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
+import { moveSetupAllowsOutbound } from "./project-move-setup.ts";
 import { attemptSubscriptionWebhook, attemptWebhook, newDeliveryId, nextAttemptAt, notifyConfig, platformMail, webhookTarget, type WebhookAttempt } from "../../foldrun-core/src/notify.ts";
 import { webhookEventMatches } from "../../foldrun-core/src/webhook-events.ts";
 import type { WebhookDeliveryOutcome } from "../../foldrun-core/src/platform.ts";
@@ -804,6 +805,7 @@ export async function publishSubscriptionEvent(
   workspace: string,
   e: { event: string; body: string; asking?: boolean },
 ): Promise<number> {
+  if (workspace && !moveSetupAllowsOutbound(tenant, workspace)) return 0;
   let subs: Subscription[];
   try {
     subs = (await enabledSubscriptions(tenant)).filter((s) => coversWorkspace(s, workspace) && webhookEventMatches(s.events, e.event, { asking: e.asking }));
@@ -1013,7 +1015,7 @@ export async function pruneDeliveries(now = Date.now()): Promise<number> {
  */
 export async function redeliver(tenant: string, workspace: string, id: string): Promise<DeliveryRow | null> {
   const r = await getDelivery(tenant, workspace, id);
-  if (!r) return null;
+  if (!r || r.destination === null || !moveSetupAllowsOutbound(tenant, workspace)) return null;
   return (await redeliverRow(r, () => getDelivery(tenant, workspace, id))).delivery;
 }
 

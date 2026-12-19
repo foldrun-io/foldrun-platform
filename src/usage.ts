@@ -23,6 +23,7 @@ import { readLedger, micro, isRunStepLine } from "./ledger.ts";
 import { billing } from "./billing.ts";
 import { scopeAllows, type Scope } from "./scope.ts";
 import { settingText } from "./settings.ts";
+import { historicalMoveUsage } from "./project-move-usage.ts";
 import { usageBreakdowns, type UsageBreakdowns } from "./usage-breakdown.ts";
 import { measureStorage, type StorageBasis } from "./storage-measure.ts";
 import { runOutputBytes } from "../../foldrun-core/src/run-outputs.ts";
@@ -211,6 +212,7 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   const totals = bucket();
   let storageBytes = 0;
   const workspaces: WorkspaceUsage[] = [];
+  const current = new Set<string>();
 
   for (const ws of listWorkspaces(tenant)) {
     if (!scopeAllows(opts.workspaces ?? null, ws.name)) continue;
@@ -219,6 +221,8 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
     const byAgent: Record<string, UsageBucket> = {};
 
     for (const run of listRuns(tenant, ws.name)) {
+      if (run.billingOrigin && run.billingOrigin !== tenant) continue;
+      current.add(run.id);
       addRun(wsBucket, run, limits);
       addRun((byFlow[run.flow] ??= bucket()), run, limits);
       // Steps attribute to their agent; the run count on an agent bucket
@@ -276,6 +280,11 @@ export async function accountUsage(tenant: string, opts: { workspaces?: Scope; f
   }
 
   const accountWide = (opts.workspaces ?? null) === null;
+  if (accountWide) {
+    for (const run of await historicalMoveUsage(tenant)) {
+      if (!current.has(run.id)) addRun(totals, run, limits);
+    }
+  }
   // The storage meter has one measure (storage-measure.ts): the directory
   // walk above today, the account's live revisions after FOL-126. It applies
   // to the whole account only; a scoped caller sees the bytes of their own

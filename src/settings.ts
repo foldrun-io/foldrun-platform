@@ -183,6 +183,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // Billing needs a provable cost for pooled login tokens before a discount can take effect.
   // Sign-up and access
   { key: "projects.move_offers", env: "FOLDRUN_PROJECT_MOVE_OFFERS", type: "boolean", default: false, group: "access", label: "Project move offers", help: "Allow organization admins to send and decide project move offers.", confirm: "on", owner: true },
+  { key: "projects.move_execution", env: "FOLDRUN_PROJECT_MOVE_EXECUTION", type: "boolean", default: false, group: "access", label: "Project move execution", help: "Allow approved project moves on the hosted Postgres and object-store path.", confirm: "on", owner: true },
   { key: "signup.open", env: "FOLDRUN_OPEN_SIGNUP", type: "boolean", default: false, group: "access", label: "Open sign-up", help: "Strangers may create profiles. Off: invite-only once the first organization exists.", confirm: "on", owner: true },
   // Own model keys (BYOK), 22 Nov 2026 (owner): off unless a platform admin
   // turns them on. Off: an account cannot store or run on a key of its own,

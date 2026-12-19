@@ -30,7 +30,7 @@ export async function registerSession(m: { tenant: string; workspace: string; co
   const r = await pool().query<{ owner: string; inserted: boolean }>(
     `INSERT INTO code_sessions (tenant, workspace, context_key, context_id, owner, client)
      VALUES ($1,$2,$3,$4,$5,$6)
-     ON CONFLICT (tenant, workspace, context_key) DO UPDATE SET last_seen_at = now() WHERE code_sessions.owner = EXCLUDED.owner
+     ON CONFLICT (tenant, workspace, context_key) DO UPDATE SET last_seen_at = now(), client = coalesce(EXCLUDED.client, code_sessions.client) WHERE code_sessions.owner = EXCLUDED.owner AND NOT code_sessions.archived
      RETURNING owner, (xmax = 0) AS inserted`,
     [m.tenant, m.workspace, contextKey(m.context), m.context, m.owner, m.client ?? null],
   );
@@ -39,7 +39,7 @@ export async function registerSession(m: { tenant: string; workspace: string; co
 }
 
 export async function sessionOwner(tenant: string, workspace: string, context: string): Promise<string | null> {
-  const r = await pool().query<{ owner: string }>(`SELECT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [tenant, workspace, contextKey(context)]);
+  const r = await pool().query<{ owner: string }>(`SELECT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND NOT archived`, [tenant, workspace, contextKey(context)]);
   return r.rows[0]?.owner ?? null;
 }
 
@@ -60,7 +60,7 @@ export async function grantTrust(m: { tenant: string; workspace: string; directi
     await c.query("BEGIN");
     try {
       await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, [projectLockName(m.tenant, m.workspace)]);
-      const owner = (await c.query<{ owner: string }>(`SELECT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3`, [m.tenant, m.workspace, contextKey(m.holder)])).rows[0]?.owner;
+      const owner = (await c.query<{ owner: string }>(`SELECT owner FROM code_sessions WHERE tenant=$1 AND workspace=$2 AND context_key=$3 AND NOT archived`, [m.tenant, m.workspace, contextKey(m.holder)])).rows[0]?.owner;
       if (owner !== m.by) throw new NotOwner(`only the owner of ${m.holder} may grant for it`);
       const open = await c.query<{ id: string }>(
         `SELECT id FROM session_trust WHERE tenant=$1 AND workspace=$2 AND direction=$3 AND receiver_key=$4 AND sender_key=$5 AND revoked_at IS NULL`,

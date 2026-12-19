@@ -834,6 +834,20 @@
       "when": 1797629559794,
       "tag": "0118_project_moves",
       "breakpoints": true
+    },
+    {
+      "idx": 119,
+      "version": "7",
+      "when": 1797633574079,
+      "tag": "0119_project_move_execution",
+      "breakpoints": true
+    },
+    {
+      "idx": 120,
+      "version": "7",
+      "when": 1797636399958,
+      "tag": "0120_project_move_history",
+      "breakpoints": true
     }
   ]
 }

@@ -16,6 +16,8 @@
 import { opsLog, opsError } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
 import path from "node:path";
+import { blobStore } from "../../foldrun-core/src/blob-store.ts";
+import { verifyProjectMoveRestore } from "./project-move-restore.ts";
 import { installPlatform } from "./index.ts";
 import { startModelChoices } from "./model-choice.ts";
 import { startModelKeys } from "./model-keys.ts";
@@ -473,6 +475,7 @@ async function prepareOnce(): Promise<void> {
       else opsError("db.migration_failed", err);
       throw err;
     }
+    await verifyProjectMoveRestore(blobStore());
     // Where each workspace's records live, followed and acknowledged every
     // second for as long as this process runs, in either FOLDRUN_RECORDS
     // mode: an import (here or on another pod) waits for that acknowledgement
