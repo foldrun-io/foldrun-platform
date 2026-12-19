@@ -69,3 +69,34 @@ test("receive-pack accepts a real client pack and publishes its fast-forward in 
     });
   });
 });
+
+test("receive refuses a small pack whose objects inflate past the repository limit", async () => {
+  const signal = new AbortController().signal;
+  const prior = process.env.FOLDRUN_GIT_REPO_BYTES;
+  process.env.FOLDRUN_GIT_REPO_BYTES = String(1 << 20);
+  try {
+    await withGit(null, signal, async server => {
+      const tree = (await server.command(["mktree"], Buffer.alloc(0))).toString().trim();
+      const base = (await server.command(["commit-tree", tree, "-m", "First"])).toString().trim();
+      await server.command(["update-ref", "refs/heads/main", base]);
+      await withGit(null, signal, async client => {
+        await client.restore(await server.bundle(), base);
+        // 3 MiB of zeros packs to a few KiB: under push_bytes, past repo_bytes once inflated.
+        const blob = (await client.command(["hash-object", "-w", "--stdin"], Buffer.alloc(3 << 20))).toString().trim();
+        const nextTree = (await client.command(["mktree"], Buffer.from("100644 blob " + blob + "\tbig.bin\n"))).toString().trim();
+        const sha = (await client.command(["commit-tree", nextTree, "-p", base, "-m", "Big"])).toString().trim();
+        const pack = await client.command(["pack-objects", "--stdout", "--revs"], Buffer.from(sha + "\n^" + base + "\n"));
+        assert.ok(pack.length < 64 << 10);
+        for (const [old, ref] of [[base, "refs/heads/main"], ["0".repeat(40), "refs/agents/bomb"]]) {
+          const cmd = old + " " + sha + " " + ref + "\0report-status\n";
+          const request = Buffer.concat([Buffer.from((4 + cmd.length).toString(16).padStart(4, "0") + cmd + "0000"), pack]);
+          await assert.rejects(server.receive(request, base), (err: Error & { status?: number }) => err.status === 413 && /size limit/.test(err.message), ref);
+          // A refused request's private repository is thrown away; this one is reused.
+          await server.command(["update-ref", "refs/heads/main", base]);
+        }
+      });
+    });
+  } finally {
+    if (prior === undefined) delete process.env.FOLDRUN_GIT_REPO_BYTES; else process.env.FOLDRUN_GIT_REPO_BYTES = prior;
+  }
+});

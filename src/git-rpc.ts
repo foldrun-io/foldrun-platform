@@ -145,6 +145,22 @@ export class PrivateGit {
     if ((await fs.stat(file)).size > gitLimit("repo_bytes")) throw new GitRefusal("Organization repository exceeds size limit", 413);
     return fs.readFile(file);
   }
+  // receive.maxInputSize bounds the pack as sent, not what its objects inflate
+  // to: a few KiB of zeros can be a blob of gigabytes, which a later land's
+  // merge-tree or a deploy reads whole. Nothing is published before this passes.
+  private async inflatedWithin(sha: string, old: string, ref: string) {
+    const limit = gitLimit("repo_bytes");
+    const objects = await this.command(["rev-list", "--objects", "--no-object-names", sha, "--not",
+      ...(/^0+$/.test(old) ? [] : [old]), ...(ref === "refs/heads/main" ? [] : ["--branches"]), "--exclude=" + ref, "--glob=refs/agents/*"]);
+    if (!objects.length) return;
+    const sizes = (await this.command(["cat-file", "--batch-check=%(objectsize)"], objects)).toString().trim().split("\n");
+    let total = 0;
+    for (const line of sizes) {
+      const size = Number(line);
+      total += size;
+      if (!Number.isFinite(size) || size > limit || total > limit * 2) throw new GitRefusal("Push exceeds the repository size limit once unpacked", 413);
+    }
+  }
   async receive(body: Buffer, base: string) {
     const update = parseReceive(body, base);
     const { sha, ref } = update;
@@ -155,6 +171,7 @@ export class PrivateGit {
     const report = await this.command(["receive-pack", "--stateless-rpc", "."], body, 1 << 20);
     const actual = (await this.command(["for-each-ref", "--format=%(objecttype) %(objectname)", ref])).toString().trim();
     if (actual !== "commit " + sha) throw new GitRefusal("Push refused. Pull first and check the files in the commit.", 409);
+    await this.inflatedWithin(sha, update.old, ref);
     if (!/^0+$/.test(update.old)) {
       let divergent = false;
       await this.command(["merge-base", "--is-ancestor", update.old, sha], undefined, undefined, () => { divergent = true; });
