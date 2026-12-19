@@ -1,5 +1,5 @@
 // FOLDRUN_TEST_DATABASE_URL selects the disposable Postgres used by the queue suites.
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
@@ -18,6 +18,26 @@ process.env.FOLDRUN_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "message-batche
 const batches = await import("../src/message-batches.ts");
 const params = (text = "hi") => ({ model: "claude-x", messages: [{ role: "user", content: text }], max_tokens: 12 });
 const item = (custom_id: string, p: unknown = params()) => ({ custom_id, params: p });
+
+// Fail the final usage write only for the specified holds. The surrounding
+// close transaction must roll back, including its batch metadata changes.
+function rejectHoldCloses(t: TestContext, ids: Set<string>) {
+  const query = pg.Client.prototype.query;
+  const failed: string[] = [];
+  const fault = new Error("hold close failed");
+  const mock = t.mock.method(pg.Client.prototype, "query", function (this: pg.Client, ...args: [string | { text: string }, unknown[]?]) {
+    const statement = typeof args[0] === "string" ? args[0] : args[0].text;
+    if (statement.startsWith('update "model_usage" set ') && statement.includes('"status" =')) {
+      const id = args[1]?.find((v): v is string => typeof v === "string" && ids.has(v));
+      if (id) {
+        failed.push(id);
+        return Promise.reject(fault);
+      }
+    }
+    return Reflect.apply(query, this, args);
+  });
+  return { failed, fault, restore: () => mock.mock.restore() };
+}
 
 test("custom IDs belong to the envelope and Messages validation belongs to each result", () => {
   for (const id of ["", "spaces here", "x".repeat(65), "🦊"]) assert.throws(() => batches.validateBatch({ requests: [item(id)] }), /custom_id/);
@@ -872,26 +892,31 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.deepEqual(settled, [100, 200]);
   });
 
-  await t.test("the executor and its batched advisor wait for each other's receipts", async t => {
+  await t.test("a batched advisor waits for the executor receipt and charges credits once", async t => {
     const original = billing.loginPool;
-    const planClaudeOnly = billing.planClaudeOnly;
+    t.mock.method(billing, "enabled", () => true);
+    const { setEntitlementForTests } = await import("../src/entitlement.ts");
+    setEntitlementForTests(() => ({ kind: "active", source: "subscription", plan: "pro", paidThrough: "2100-01-01T00:00:00Z", renews: true }));
+    t.after(() => setEntitlementForTests(null));
     t.after(() => {
       billing.loginPool = original;
-      billing.planClaudeOnly = planClaudeOnly;
       door.setGatewayLoginAllowedForTests(null);
       configureDoor(door);
     });
-    billing.planClaudeOnly = () => true;
     door.setGatewayAccountRouteForTests(() => ({ kind: "login" }));
     door.setGatewayLoginAllowedForTests(() => true);
-    const offline = new Set(["claude-x", "claude-opus-5-5"]);
+    let offline = true;
     let settled = 0;
     billing.loginPool = () => ({
       pick: async () => ({ login: "pool-a", token: "test-login" }),
       shareOf: async () => null,
       record: async () => assert.fail("each login round should have a receipt"),
       batchUsage: {
-        record: async (_, call) => { if (offline.has(call.model!)) throw new Error("login counter unavailable"); return {}; },
+        record: async (_, call) => {
+          assert.equal(call.model, "claude-x");
+          if (offline) throw new Error("login counter unavailable");
+          return {};
+        },
         finish: async (_, billable) => { assert.equal(billable, true); settled++; },
       },
     });
@@ -901,22 +926,14 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
       { type: "web_search_20250305", name: "web_search" },
       { type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" },
     ] })], 3);
-    const pending = (attempt: number) => until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
-      AND attempts = ${attempt} AND state = 'pending' AND busy_retries = 0`), r => !!r.rowCount);
-    const retry = async () => {
-      await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
-      await tick();
-    };
     await tick();
-    await pending(1);
+    await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id}
+      AND attempts = 1 AND state = 'pending' AND busy_retries = 0`), r => !!r.rowCount);
     assert.deepEqual(seen.slice(before), [prompt]);
     assert.equal(searches - priorSearches, 1);
-    offline.delete("claude-x");
-    await retry();
-    await pending(2);
-    assert.equal(seen.length - before, 2);
-    offline.clear();
-    await retry();
+    offline = false;
+    await orm.execute(sql`UPDATE message_batch_requests SET retry_at = now() WHERE batch_id = ${b.id}`);
+    await tick();
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
     const msg = (await results(b.id)).consult.message;
     assert.equal(msg.content.find(block => block.type === "advisor_tool_result").content.text, "done");
@@ -925,7 +942,10 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal(seen.length - before, 3);
     assert.equal(seen.at(-1), prompt);
     await tick();
-    assert.equal(settled, 3);
+    assert.equal(settled, 2);
+    const charges = await orm.execute(sql`SELECT payer_reason, cost_usd::float AS cost FROM model_usage
+      WHERE tenant = ${tenant} AND model = 'claude-opus-5-5' AND status = 'closed'`);
+    assert.deepEqual(charges.rows, [{ payer_reason: gw.WALLET_TOPUP_REASON, cost: 0.00045 }]);
   });
 
   await t.test("follow-up picks see earlier plan usage, including while the conversation is suspended", async () => {
@@ -958,7 +978,9 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     try {
       const b = await create([item("tools", { ...params(), tools: [{ type: "web_search_20250305", name: "web_search" }] })], 3);
       await tick();
-      await until(() => orm.execute(sql`SELECT 1 FROM message_batch_requests WHERE batch_id = ${b.id} AND continuation IS NOT NULL AND state = 'pending'`), r => !!r.rowCount);
+      const pending = await until(() => orm.execute<{ login_usage: import("../src/message-batches.ts").BatchLoginUse[] }>(sql`SELECT login_usage FROM message_batch_requests WHERE batch_id = ${b.id}
+        AND continuation IS NOT NULL AND state = 'pending'`), r => !!r.rowCount);
+      assert.deepEqual(pending.rows[0].login_usage.map(use => use.receipt), [{ input: 100 }]);
       assert.deepEqual(picks, [0, 100]);
       assert.equal(used, 100);
       assert.deepEqual(decisions, []);
@@ -1153,41 +1175,31 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     assert.equal((await ended(b.id)).request_counts.succeeded, 1);
   });
 
-  await t.test("a cheap pot-funded round resizes its open hold until the item's final decision", async () => {
+  await t.test("a cheap round resizes its open hold until the item's final decision", async () => {
     const { reserveCall, closeCall } = await import("../src/model-usage.ts");
-    const { resizeHold, meterCloseFacts, meterClose } = billing;
-    const funding = new Map<string, number>();
-    const resized: number[] = [], settled: number[] = [];
-    billing.meterCloseFacts = async () => ({ tenant, waived: null });
-    billing.resizeHold = async (_t, _tenant, hold, amount) => {
-      assert.ok(funding.has(hold));
-      funding.set(hold, amount);
-      resized.push(amount);
-      return { hold, gen: 1, planPart: amount, boughtPart: 0, boughtOnly: false, state: "open", billableUsd: null };
-    };
-    billing.meterClose = async (_t, _tenant, id, o) => {
-      assert.equal(funding.get("meter:" + id), 0.15);
-      funding.delete("meter:" + id);
-      settled.push(o.costUsd);
-    };
-    try {
-      for (const status of [200, 400]) {
-        const b = await create([item("funded")]);
-        await batches.tickMessageBatches(60000, async () => {
-          const h = await reserveCall({ tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 2, priceVersion: 1, payerReason: "pot", margin: 1.5,
-            fund: async (_t, id) => { funding.set("meter:" + id, 3); return null; } }, 0);
-          assert.ok(h.ok);
-          await closeCall(h.id, { estimated: true, costUsd: 0.1 });
-          assert.equal(funding.get("meter:" + h.id), 0.15);
-          return { status, body: { type: status === 200 ? "message" : "error" } };
-        });
-        assert.equal((await ended(b.id)).request_counts[status === 200 ? "succeeded" : "errored"], 1);
-        await tick();
-      }
-      assert.deepEqual(resized, [0.15, 0.15]);
-      assert.deepEqual(settled, [0.1, 0]);
-      assert.equal(funding.size, 0);
-    } finally { Object.assign(billing, { resizeHold, meterCloseFacts, meterClose }); }
+    for (const status of [200, 400]) {
+      const snapshots: unknown[] = [];
+      const customer = "resize-" + status;
+      const b = await create([item("cheap")]);
+      let id: string;
+      const held = async () => (await orm.execute(sql`SELECT u.status, u.cost_usd::float AS cost, s.usd::float AS charged
+        FROM model_usage u JOIN model_spend s ON s.tenant = u.tenant AND s.scope = 'custday:' || u.customer || ':' || u.day
+        WHERE u.id = ${id}`)).rows;
+      await batches.tickMessageBatches(60000, async () => {
+        const h = await reserveCall({ tenant, kind: "assistant", provider: "test", model: "test",
+          estimateUsd: 2, priceVersion: 1, customer, margin: 1.5 }, 0);
+        assert.ok(h.ok);
+        id = h.id;
+        snapshots.push(await held());
+        await closeCall(id, { estimated: true, costUsd: 0.1 });
+        snapshots.push(await held());
+        return { status, body: { type: status === 200 ? "message" : "error" } };
+      });
+      assert.equal((await ended(b.id)).request_counts[status === 200 ? "succeeded" : "errored"], 1);
+      await tick();
+      assert.deepEqual(snapshots, [[{ status: "open", cost: 2, charged: 3 }], [{ status: "open", cost: 0.1, charged: 0.15 }]]);
+      assert.deepEqual(await held(), status === 200 ? [{ status: "estimated", cost: 0.1, charged: 0.15 }] : [{ status: "closed", cost: 0, charged: 0 }]);
+    }
   });
 
   await t.test("a locked hold and stalled maintenance leave other holds and dispatch moving", async t => {
@@ -1212,28 +1224,30 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
   });
 
   await t.test("a full page of failing holds leaves later settlement work eligible", async t => {
-    const { meterClose, meterCloseFacts } = billing;
     const attempt = crypto.randomUUID();
     const pageTenant = "settle-" + attempt;
     t.after(async () => {
-      Object.assign(billing, { meterClose, meterCloseFacts });
       await orm.execute(sql`DELETE FROM model_usage WHERE tenant = ${pageTenant}`);
     });
-    let failures = 0;
-    billing.meterClose = async () => assert.fail("funding facts are unavailable");
-    billing.meterCloseFacts = async () => { failures++; throw new Error("funding offline"); };
+    const ids = new Set(Array.from({ length: 100 }, (_, i) => attempt + ":" + (i + 1)));
+    const { failed } = rejectHoldCloses(t, ids);
     // The first hundred are unclosable. Historical settled rows cannot take
     // page slots, even if they still carry metadata from an earlier worker.
     await orm.execute(sql`INSERT INTO model_usage
-      (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt, batch_billable, payer_reason, settled_key, created_at)
+      (id, tenant, day, kind, provider, model, cost_usd, status, price_version, batch_attempt, batch_billable, settled_key, created_at)
       SELECT ${attempt} || ':' || n, ${pageTenant}, '2026-12-01', 'assistant', 'test', 'test', 1,
         CASE WHEN n < 0 THEN 'closed' ELSE 'open' END, 1, ${attempt}, false,
-        CASE WHEN n BETWEEN 1 AND 100 THEN 'pot' END, CASE WHEN n = 0 THEN 'already-settled' END,
+        CASE WHEN n = 0 THEN 'already-settled' END,
         now() - interval '1 day' + n * interval '1 second' FROM generate_series(-100, 101) n`);
     await tick();
-    assert.equal(failures, 100);
-    await tick();
-    assert.equal(failures, 100);
+    await until(() => orm.execute(sql`SELECT count(*)::int AS n FROM model_usage WHERE tenant = ${pageTenant}
+      AND status = 'open' AND batch_settle_after > now()`), r => r.rows[0].n === 100);
+    assert.deepEqual(failed, [...ids]);
+    await until(async () => {
+      await tick();
+      return (await orm.execute(sql`SELECT status FROM model_usage WHERE id = ${attempt + ":101"}`)).rows[0].status;
+    }, status => status === "closed");
+    assert.deepEqual(failed, [...ids]);
     assert.deepEqual((await orm.execute(sql`SELECT status, cost_usd::float AS cost FROM model_usage WHERE id = ${attempt + ":101"}`)).rows,
       [{ status: "closed", cost: 0 }]);
   });
@@ -1341,7 +1355,7 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await submission;
   });
 
-  await t.test("tenant deletion cancels queued work, releases running and suspended holds, and erases its batches", async () => {
+  await t.test("tenant deletion cancels queued work, releases running and suspended holds, and erases its batches", async t => {
     const { deleteTenant } = await import("../src/tenant-delete.ts");
     const { batchMeterAttempt, reserveCall, closeCall } = await import("../src/model-usage.ts");
     busyFollowup = 0;
@@ -1354,36 +1368,26 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     const attempt = crypto.randomUUID();
     await orm.execute(sql`UPDATE message_batch_requests SET state = 'running', attempt = ${attempt}, attempts = 1,
       started_at = now(), heartbeat = now() WHERE batch_id = ${b.id} AND custom_id = 'running'`);
-    const reserve = (fund?: import("../src/model-usage.ts").OpenCall["fund"]) => batchMeterAttempt.run(attempt, () => reserveCall({
-      tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 1, priceVersion: 1, customer: "delete-test", payerReason: "pot", fund,
+    const reserve = () => batchMeterAttempt.run(attempt, () => reserveCall({
+      tenant, kind: "assistant", provider: "test", model: "test", estimateUsd: 1, priceVersion: 1, customer: "delete-test",
     }, 0));
     const hold = await reserve();
     assert.ok(hold.ok);
     const kept = await create([item("pending")], 1);
     const { rows: before } = await orm.execute(sql`SELECT id FROM message_batches WHERE tenant = ${tenant}`);
     const remove = () => deleteTenant(tenant, { confirm: tenant, by: "batch-test" });
-    const { meterClose, meterCloseFacts } = billing;
-    try {
-      billing.meterCloseFacts = async () => ({ tenant, waived: null });
-      billing.meterClose = async () => { throw new Error("funded hold close failed"); };
-      await assert.rejects(remove(), /funded hold close failed/);
-      assert.equal((await batches.getBatch(tenant, b.id)).counts.canceled, 2);
-      assert.equal((await batches.getBatch(tenant, tool.id)).counts.canceled, 1);
-      await assert.rejects(reserve(async () => assert.fail("a canceled attempt reached funding")), /batch attempt has ended/);
-
-      const refunds: number[] = [];
-      billing.meterClose = async (_t, _tenant, id, o) => {
-        assert.equal(id, hold.id);
-        refunds.push(o.costUsd);
-      };
-      await remove();
-      // A late provider reply cannot charge the released hold again.
-      await closeCall(hold.id, { estimated: true, costUsd: 1 });
-      assert.deepEqual(refunds, [0]);
-    } finally {
-      billing.meterCloseFacts = meterCloseFacts;
-      billing.meterClose = meterClose;
-    }
+    const failure = rejectHoldCloses(t, new Set([hold.id]));
+    await assert.rejects(remove(), (e: Error) => e === failure.fault || e.cause === failure.fault);
+    assert.deepEqual(failure.failed, [hold.id]);
+    assert.equal((await batches.getBatch(tenant, b.id)).counts.canceled, 2);
+    assert.equal((await batches.getBatch(tenant, tool.id)).counts.canceled, 1);
+    await assert.rejects(reserve(), /batch attempt has ended/);
+    assert.deepEqual((await orm.execute(sql`SELECT status, batch_attempt, batch_billable FROM model_usage WHERE id = ${hold.id}`)).rows,
+      [{ status: "open", batch_attempt: attempt, batch_billable: false }]);
+    failure.restore();
+    await remove();
+    // A late provider reply cannot charge the released hold again.
+    await closeCall(hold.id, { estimated: true, costUsd: 1 });
 
     const ids = [hold.id, ...suspended.rows.map(r => r.id)];
     const closed = await orm.execute(sql`SELECT status, cost_usd::float AS cost, batch_attempt FROM model_usage WHERE id IN (${sql.join(ids.map(id => sql`${id}`), sql`,`)})`);

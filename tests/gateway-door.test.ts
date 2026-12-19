@@ -4012,6 +4012,12 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   // The password goes in FOLDRUN_DATABASE_PASSWORD, as db.ts reads it: a URL
   // with the password in it (CI's) otherwise left the driver none.
   const u = new URL(process.env.FOLDRUN_TEST_DATABASE_URL!);
+  const previousPassword = process.env.FOLDRUN_DATABASE_PASSWORD;
+  t.after(() => {
+    delete process.env.FOLDRUN_DATABASE_URL;
+    if (previousPassword === undefined) delete process.env.FOLDRUN_DATABASE_PASSWORD;
+    else process.env.FOLDRUN_DATABASE_PASSWORD = previousPassword;
+  });
   if (u.password) process.env.FOLDRUN_DATABASE_PASSWORD = decodeURIComponent(u.password);
   u.password = "";
   process.env.FOLDRUN_DATABASE_URL = u.href;

@@ -110,7 +110,7 @@ test("old workspace state and marks are copied once and read back through core's
   const c = (k: string) => first.kinds[k]?.copied;
   assert.deepEqual([c("docs:hook"), c("docs:deployed"), c("docs:eval-result"), c("docs:grader"), c("logs:hook-delivery"), c("logs:eval-history"), c("logs:grades")], [1, 1, 1, 1, 3, 2, 2]);
   assert.deepEqual([c("steps:handed-in"), c("steps:base"), c("steps:storage"), c("marks:unsettled"), c("marks:accrued"), c("marks:pause-notice"), c("marks:runtime-status")], [1, 1, 1, 1, 1, 1, 1]);
-  assert.ok(first.notes.some((n) => n.includes("run-other") && n.includes("another account")), "a marker naming another account is left, named");
+  assert.ok(first.notes.some((n) => n.includes("run-other") && n.includes("names another organization or run")), "a marker naming another organization is left, named");
   assert.ok(first.notes.some((n) => n.includes("run-done") || n.includes("finished")), "a finished run's step state is left, named");
 
   const again = await backfillState({ write: true, tenants: [T] });
