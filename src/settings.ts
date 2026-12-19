@@ -11,16 +11,15 @@
 // What the operator decided lives in platform_settings, one row per key it
 // ever set. `value` NULL is a reset (a tombstone): the key falls back as if
 // it had never been set. Rows are never deleted, and every write takes a
-// fresh `version` from a sequence, so the sum of the versions only ever
-// grows — that sum is what the poll compares (a single max() could miss a
-// write that committed after a later-numbered one).
+// fresh `version` from a sequence. The heartbeat advances in the same
+// transaction as a settings or operator-account change.
 //
 // Precedence, per key: the row → the legacy environment variable → the
 // code's own default. With no rows an install behaves exactly as it did on
 // its environment, which is what makes the move safe in both directions.
 //
 // Read synchronously on request paths: a process snapshot, loaded at boot
-// (boot.ts prepare), re-read when the poll sees the fingerprint move
+// (boot.ts prepare), re-read when the poll sees the joint revision change
 // (SETTINGS_POLL_MS) and at once after a write in this process. A database
 // that will not answer keeps the last snapshot. Before the first load the
 // environment answers, as it always did.
@@ -40,7 +39,7 @@ import { sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { listen, listening } from "./pg-listen.ts";
-import { platformSettings } from "./schema.ts";
+import { platformSettings, settingsHeartbeat } from "./schema.ts";
 import { rangeListError } from "./ip-ranges.ts";
 
 export type SettingType = "number" | "integer" | "boolean" | "string";
@@ -578,7 +577,7 @@ interface Registry {
   warned: boolean;
   /** Read generations, on the process like the snapshot they guard: module
    *  copies in other bundles publish into the same snapshot (Codex, 28 Nov). */
-  gen?: { started: number; applied: number; grantsStarted: number; grantsApplied: number; pending?: { gen: number; keys: Grants } };
+  gen?: { started: number; applied: number };
 }
 const RKEY = Symbol.for("foldrun.settings");
 const gs = globalThis as unknown as Record<symbol, Registry | undefined>;
@@ -599,7 +598,7 @@ export function registerSettings(defs: SettingDef[], rules: SettingRule[] = []):
 registerSettings(OPEN_SETTINGS, OPEN_SETTING_RULES);
 bindSettingsReader(
   (key) => setting(key),
-  () => settingsUnavailable() || (databaseEnabled() && reg.snap !== null && Date.now() - reg.snap.at > PLATFORM_KEY_MAX_AGE_MS),
+  () => settingsUnavailable() || (databaseEnabled() && reg.snap !== null && settingsLeaseNow() - reg.snap.at > PLATFORM_KEY_MAX_AGE_MS),
 );
 
 export function settingDefs(): SettingDef[] {
@@ -672,8 +671,8 @@ export interface SettingRow {
 
 interface Snapshot {
   rows: Map<string, SettingRow>;
-  /** sum(version) and the row count when this was read: what the poll compares. */
-  fingerprint: string;
+  /** Committed revision of settings and grants. The file store has no revision. */
+  revision: bigint | null;
   /** The largest version, for the price snapshot's version. */
   version: number;
   /** Accounts the operator let use the platform's model credential
@@ -752,9 +751,9 @@ export function writeSettingsFile(rows: SettingRow[]): void {
 }
 
 /** Every row, tombstones included, straight from the store. */
-export async function readSettingRows(): Promise<SettingRow[]> {
+export async function readSettingRows(on?: Db): Promise<SettingRow[]> {
   if (!databaseEnabled()) return readSettingsFile();
-  const rows = await ormRequired().select().from(platformSettings);
+  const rows = await (on ?? ormRequired()).select().from(platformSettings);
   return rows.map((r) => ({
     key: r.key,
     value: (r.value ?? null) as SettingValue | null,
@@ -764,14 +763,10 @@ export async function readSettingRows(): Promise<SettingRow[]> {
   }));
 }
 
-function fingerprintOf(rows: { version: number }[]): string {
-  return `${rows.length}:${rows.reduce((n, r) => n + r.version, 0)}`;
-}
-
-async function readFingerprint(): Promise<string> {
-  if (!databaseEnabled()) return fingerprintOf(readSettingsFile());
-  const [r] = (await ormRequired().execute(sql`SELECT count(*)::text AS n, coalesce(sum(version), 0)::text AS s FROM platform_settings`)).rows as { n: string; s: string }[];
-  return `${r?.n ?? 0}:${r?.s ?? 0}`;
+async function readRevision(on: Db): Promise<bigint> {
+  const [row] = await on.select({ revision: settingsHeartbeat.revision }).from(settingsHeartbeat).where(sql`${settingsHeartbeat.singleton}`);
+  if (!row) throw new Error("the settings heartbeat is missing");
+  return row.revision;
 }
 
 /** Without a database, the accounts' doors from their state files
@@ -801,9 +796,9 @@ async function readDoorFiles(): Promise<Map<string, AccountDoor>> {
 
 /** The accounts whose operator record grants (or refuses) the platform's
  *  model key. Without a database there is no operator console to set it. */
-async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; doors: Map<string, AccountDoor> }> {
+async function readPlatformKeyAccounts(on?: Db): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; doors: Map<string, AccountDoor> }> {
   if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: await readDoorFiles() };
-  const res = await ormRequired().execute(
+  const res = await (on ?? ormRequired()).execute(
     sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused, state->'plan'->'door' AS door FROM operator_accounts
         WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused' OR state->'plan' ? 'door'`,
   );
@@ -833,80 +828,48 @@ async function readPlatformKeyAccounts(): Promise<{ allow: Set<string>; deny: Se
   return { allow, deny, supplyDenied, supplyDailyUsd, halted, doors };
 }
 
-// Loads can overlap (the poll, a notice, a write's reload). Settings rows and
-// grants are published apart, each by its own generation: a read that STARTED
-// before the one already applied must not replace it, and a grants read must
-// never discard a settings reload that overlapped it (or the other way round).
-const G = (reg.gen ??= { started: 0, applied: 0, grantsStarted: 0, grantsApplied: 0 });
+const G = (reg.gen ??= { started: 0, applied: 0 });
 
-type Grants = Awaited<ReturnType<typeof readPlatformKeyAccounts>>;
-
-/** Read the grants, taking the generation right before the query (Codex):
- *  one taken earlier could discard a newer result read meanwhile. */
-async function readGrants(): Promise<{ gen: number; keys: Grants }> {
-  const gen = ++G.grantsStarted;
-  return { gen, keys: await readPlatformKeyAccounts() };
+/** Epoch milliseconds for the console, advancing only with the process clock. */
+export function settingsLeaseNow(): number {
+  return performance.timeOrigin + performance.now();
 }
 
-/** Publish a grants read unless a newer one is already published. Before the
- *  first snapshot exists it is held, so a revocation heard during recovery is
- *  not lost to the older read the recovering load then installs. */
-function applyGrants(gen: number, keys: Grants): void {
-  if (gen < G.grantsApplied) return;
-  if (!reg.snap) {
-    if (!G.pending || gen > G.pending.gen) G.pending = { gen, keys };
-    return;
-  }
-  G.grantsApplied = gen;
-  reg.snap.platformKey = keys.allow;
-  reg.snap.platformKeyDenied = keys.deny;
-  reg.snap.supplyDenied = keys.supplyDenied;
-  reg.snap.supplyDailyUsd = keys.supplyDailyUsd;
-  reg.snap.halted = keys.halted;
-  reg.snap.doors = keys.doors;
+async function readSnapshot(on?: Db) {
+  const revision = on ? await readRevision(on) : null;
+  const rows = await readSettingRows(on);
+  const keys = await readPlatformKeyAccounts(on);
+  return {
+    revision,
+    rows: new Map(rows.map((r) => [r.key, r])),
+    version: rows.reduce((n, r) => Math.max(n, r.version), 0),
+    platformKey: keys.allow,
+    platformKeyDenied: keys.deny,
+    supplyDenied: keys.supplyDenied,
+    supplyDailyUsd: keys.supplyDailyUsd,
+    halted: keys.halted,
+    doors: keys.doors,
+  };
 }
 
-/** The lease (reg.snap.at): renewed only by a check that read BOTH the
- *  settings and the grants successfully, and dated from when that check
- *  STARTED, so a slow read never buys more than PLATFORM_KEY_MAX_AGE_MS. It
- *  only moves forward. A grants notice alone never renews it (Codex, 28 Nov
- *  2026): it could keep a missed switch-off of foldrun's models alive. */
-function renewLease(checkStartedAt: number): void {
-  if (reg.snap && checkStartedAt > reg.snap.at) reg.snap.at = checkStartedAt;
-}
-
-/** Read every row (and the platform-key accounts) into this process. Keeps
- *  the last snapshot, and says so once, when the store will not answer. */
+/** Read settings, grants and their revision from the same database snapshot.
+ *  Overlapping reads can finish out of order. The newest revision wins;
+ *  for the file store and ties, prefer the newer load. */
 export async function loadSettings(): Promise<boolean> {
-  const at = Date.now();
+  const at = settingsLeaseNow();
   const gen = ++G.started;
   try {
-    const rows = await readSettingRows();
-    const { gen: ggen, keys } = await readGrants();
-    if (gen >= G.applied) {
-      G.applied = gen;
-      const prev = reg.snap;
-      reg.snap = {
-        rows: new Map(rows.map((r) => [r.key, r])),
-        fingerprint: fingerprintOf(rows),
-        version: rows.reduce((n, r) => Math.max(n, r.version), 0),
-        // Kept until applyGrants below decides: a newer grants read wins.
-        platformKey: prev?.platformKey ?? new Set(),
-        platformKeyDenied: prev?.platformKeyDenied ?? new Set(),
-        supplyDenied: prev?.supplyDenied ?? new Set(),
-        supplyDailyUsd: prev?.supplyDailyUsd ?? new Map(),
-        halted: prev?.halted ?? new Map(),
-        doors: prev?.doors ?? new Map(),
-        at: prev?.at ?? 0,
-      };
+    const next = databaseEnabled()
+      ? await ormRequired().transaction((tx) => readSnapshot(tx), { isolationLevel: "repeatable read", accessMode: "read only" })
+      : await readSnapshot();
+    const current = reg.snap?.revision;
+    const newer = next.revision != null && current != null && next.revision !== current
+      ? next.revision > current
+      : gen >= G.applied;
+    if (newer) {
+      reg.snap = { ...next, at: Math.max(at, reg.snap?.at ?? 0) };
+      G.applied = Math.max(gen, G.applied);
     }
-    applyGrants(ggen, keys);
-    if (G.pending && reg.snap) {
-      const held = G.pending;
-      G.pending = undefined;
-      applyGrants(held.gen, held.keys);
-    }
-    renewLease(at);
     reg.warned = false;
     return true;
   } catch (err) {
@@ -927,29 +890,17 @@ export async function announceSettings(on: Db, what: "settings" | "grants"): Pro
   await on.execute(sql`SELECT pg_notify(${SETTINGS_CHANNEL}, ${what})`);
 }
 
-/** The platform-key accounts, re-read now (a grants notice): they are
- *  operator records, not rows here, and a revoked grant must land at once.
- *  It applies what it read but renews no lease: it did not look at the
- *  settings. */
-async function refreshGrants(): Promise<void> {
-  const { gen, keys } = await readGrants();
-  applyGrants(gen, keys);
-}
-
-/** One poll: re-read when another pod changed something, else re-read the
- *  grants. Either way both were read, so the lease is renewed from the
- *  poll's start, unless the settings changed under it (that load renews). */
+/** A notice or periodic heartbeat confirms both sets of rows. Only a
+ *  matching database revision can renew the lease without reading them. */
 export async function pollSettings(): Promise<void> {
-  const at = Date.now();
+  const at = settingsLeaseNow();
   try {
-    const fp = await readFingerprint();
-    if (!reg.snap || fp !== reg.snap.fingerprint) {
+    const revision = databaseEnabled() ? await readRevision(ormRequired()) : null;
+    if (revision === null || !reg.snap || reg.snap.revision !== revision) {
       await loadSettings();
       return;
     }
-    const { gen, keys } = await readGrants();
-    applyGrants(gen, keys);
-    if (reg.snap && reg.snap.fingerprint === fp) renewLease(at);
+    reg.snap.at = Math.max(reg.snap.at, at);
     reg.warned = false;
   } catch (err) {
     if (!reg.warned) opsError("settings.poll_failed", err, { outcome: "kept_last" });
@@ -964,8 +915,7 @@ export async function startSettings(): Promise<void> {
   reg.unlisten = listen(
     SETTINGS_CHANNEL,
     (what) => {
-      if (what === "settings") void loadSettings();
-      else if (what === "grants") void refreshGrants().catch((err) => opsError("settings.poll_failed", err, { outcome: "kept_last" }));
+      if (what === "settings" || what === "grants") void pollSettings();
     },
     // Whatever changed before LISTEN took effect went unheard.
     { up: () => void pollSettings() },
@@ -1007,7 +957,7 @@ export function stopSettings(): void {
 /** Forget the snapshot (tests; a write reloads instead). */
 export function resetSettingsSnapshot(): void {
   reg.snap = null;
-  Object.assign(G, { started: 0, applied: 0, grantsStarted: 0, grantsApplied: 0, pending: undefined });
+  Object.assign(G, { started: 0, applied: 0 });
 }
 
 /**
@@ -1196,7 +1146,7 @@ export function platformKeyAllowedFor(tenant: string, hosted: boolean, env: Node
   // A refusal holds until the store says otherwise — an outage must never
   // undo a revocation. A grant holds only while the store keeps answering.
   if (reg.snap?.platformKeyDenied.has(tenant)) return false;
-  const fresh = reg.snap && Date.now() - reg.snap.at <= PLATFORM_KEY_MAX_AGE_MS;
+  const fresh = reg.snap && settingsLeaseNow() - reg.snap.at <= PLATFORM_KEY_MAX_AGE_MS;
   if (fresh && reg.snap!.platformKey.has(tenant)) return true;
   return raw !== "*" && named.includes(tenant);
 }
@@ -1208,7 +1158,7 @@ export function platformKeyAllowedFor(tenant: string, hosted: boolean, env: Node
  *  nothing is granted — a refusal or a switch-off must land within a poll
  *  even through an outage. Without a database (a test, a self-host) the
  *  snapshot is the settings file's and the levers are empty. */
-export function supplyStanding(tenant: string, now = Date.now()): { ok: true; dailyUsd: number } | { ok: false; reason: string } {
+export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: true; dailyUsd: number } | { ok: false; reason: string } {
   if (setting("models.supply.enabled") !== true) return { ok: false, reason: "foldrun's models are switched off on this platform" };
   const snap = reg.snap;
   if (!snap || (databaseEnabled() && now - snap.at > PLATFORM_KEY_MAX_AGE_MS)) {
@@ -1222,10 +1172,10 @@ export function supplyStanding(tenant: string, now = Date.now()): { ok: true; da
 
 /** For tests: the supply levers on the snapshot. */
 export function setSupplyLeversForTest(denied: string[], daily: Record<string, number> = {}): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.supplyDenied = new Set(denied);
   reg.snap.supplyDailyUsd = new Map(Object.entries(daily));
-  reg.snap.at = Date.now();
+  reg.snap.at = settingsLeaseNow();
 }
 
 /** The accounts the snapshot holds as granted (the console's view). */
@@ -1235,15 +1185,15 @@ export function platformKeyAccounts(): string[] {
 
 /** For tests: set the snapshot's platform-key accounts. */
 export function setPlatformKeyAccountsForTest(granted: string[], refused: string[] = []): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.platformKey = new Set(granted);
   reg.snap.platformKeyDenied = new Set(refused);
-  reg.snap.at = Date.now();
+  reg.snap.at = settingsLeaseNow();
 }
 
 /** For tests: make the snapshot look `ms` old. */
 export function ageSnapshotForTest(ms: number): void {
-  if (reg.snap) reg.snap.at = Date.now() - ms;
+  if (reg.snap) reg.snap.at = settingsLeaseNow() - ms;
 }
 
 /** This account's own door at admission (its operator plan's `door`), or
@@ -1253,7 +1203,7 @@ export function ageSnapshotForTest(ms: number): void {
  *  platform key: with no snapshot, or one the store has not confirmed for
  *  PLATFORM_KEY_MAX_AGE_MS, there is no override — a door is lifted only
  *  while the store keeps saying so, never by an outage. */
-export function accountDoor(tenant: string, now = Date.now()): AccountDoor | null {
+export function accountDoor(tenant: string, now = settingsLeaseNow()): AccountDoor | null {
   const snap = reg.snap;
   if (!snap || now - snap.at > PLATFORM_KEY_MAX_AGE_MS) return null;
   return snap.doors.get(tenant) ?? null;
@@ -1267,9 +1217,9 @@ export function forgetAccountDoor(tenant: string): void {
 
 /** For tests: the snapshot's per-account doors. */
 export function setAccountDoorsForTest(doors: Record<string, AccountDoor>): void {
-  reg.snap ??= { rows: new Map(), fingerprint: "0:0", version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: Date.now() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.doors = new Map(Object.entries(doors));
-  reg.snap.at = Date.now();
+  reg.snap.at = settingsLeaseNow();
 }
 
 /** What holds this account's gateway keys and run leases now, from the

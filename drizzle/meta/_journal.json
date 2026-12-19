@@ -883,6 +883,13 @@
       "when": 1797667815546,
       "tag": "0125_organization_deletions",
       "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "7",
+      "when": 1797681870766,
+      "tag": "0126_settings_heartbeat",
+      "breakpoints": true
     }
   ]
 }

@@ -1149,6 +1149,11 @@ const jsonbOnce = customType<{ data: unknown; driverData: unknown }>({
   fromDriver: (v) => v,
 });
 
+export const settingsHeartbeat = pgTable("settings_heartbeat", {
+  singleton: boolean("singleton").primaryKey(),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+});
+
 export const platformSettings = pgTable("platform_settings", {
   key: text("key").primaryKey(),
   value: jsonbOnce("value"),

@@ -229,13 +229,13 @@ export async function trustFactsNow(i: TrustInputs = {}): Promise<TrustFacts> {
 /** signup.open, or a paid door a billing build makes effective. Throws when
  *  either cannot be read (the caller treats that as open). */
 export async function openSignupNow(): Promise<boolean> {
-  const { setting, settingsUnavailable, settingsLoadedAt, PLATFORM_KEY_MAX_AGE_MS } = await import("./settings.ts");
+  const { setting, settingsUnavailable, settingsLoadedAt, settingsLeaseNow, PLATFORM_KEY_MAX_AGE_MS } = await import("./settings.ts");
   if (settingsUnavailable()) throw new Error("the operator settings could not be read");
   // A snapshot the store has stopped confirming may hold a revoked
   // acknowledgment or a closed door that has since opened (Codex r2).
   const at = settingsLoadedAt();
   // As the platform key's lease reads it: a database's poll renews it.
-  if (at !== null && databaseEnabled() && Date.now() - at > PLATFORM_KEY_MAX_AGE_MS) throw new Error("the operator settings are stale");
+  if (at !== null && databaseEnabled() && settingsLeaseNow() - at > PLATFORM_KEY_MAX_AGE_MS) throw new Error("the operator settings are stale");
   if (setting("signup.open") === true) return true;
   // The paid door admits anyone only on the hosted edition (web's signup.ts).
   const { edition } = await import("./ledger.ts");

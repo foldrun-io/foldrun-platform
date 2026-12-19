@@ -93,7 +93,7 @@ test("the poll notices a write another pod made, even one numbered lower than th
   s.writeSettingsFile([row("plan.workspaces", 5, 11)]);
   await s.loadSettings();
   // A write that took version 10 but committed after 11: max() would miss
-  // it; the sum does not.
+  // it. The file-store poll must pick it up.
   s.writeSettingsFile([row("plan.workspaces", 5, 11), row("plan.concurrency", 2, 10)]);
   await s.pollSettings();
   assert.equal(s.settingText("FOLDRUN_PLAN_CONCURRENCY"), "2");
@@ -342,4 +342,11 @@ test("a provider's tier map takes a Claude family's own id; foldrun code's tiers
   assert.equal(s.validateSettingChanges({ "models.supply.anthropic.tiers": "fast=claude-haiku-5-5,default=claude-sonnet-5-5,max=claude-opus-5-5,fable=claude-fable-5-2" }).ok, true);
   assert.equal(s.validateSettingChanges({ "models.supply.anthropic.tiers": "max=claude-opus-5-5,huge=x" }).ok, false, "only tier words and family names");
   assert.equal(s.validateSettingChanges({ "models.code.tiers": "fable=claude-fable-5-2" }).ok, false, "code tiers stay fast/default/max");
+});
+
+test("a wall-clock correction cannot revive an expired grant", (t) => {
+  s.setPlatformKeyAccountsForTest(["acme"]);
+  s.ageSnapshotForTest(s.PLATFORM_KEY_MAX_AGE_MS + 1000);
+  t.mock.method(Date, "now", () => 0);
+  assert.equal(s.platformKeyAllowedFor("acme", true, {}), false);
 });
