@@ -78,8 +78,34 @@ export function withOrganizationMain<T>(base: RepoHead, apply: (db: Db) => Promi
   });
 }
 
+export type ConflictPath = { path: string; base: string | null; ours: string | null; theirs: string | null };
+export type LandAnswer = { sha: string; main: string; conflicts?: ConflictPath[] };
+export interface LandRecord { ref: string; owner: string; answer: LandAnswer }
+
+function mark(base: RepoHead, kind: string, ...parts: string[]) {
+  return { tenant: base.tenant, kind, key: JSON.stringify([base.id, ...parts]) };
+}
+
+async function readMark(key: ReturnType<typeof mark>) {
+  const [row] = await ormRequired().select({ data: platformMarks.data }).from(platformMarks).where(and(
+    eq(platformMarks.tenant, key.tenant), eq(platformMarks.kind, key.kind), eq(platformMarks.key, key.key)));
+  return row?.data;
+}
+
+export async function agentOwner(base: RepoHead, ref: string) {
+  return await readMark(mark(base, "git-agent-owner", ref)) as string | undefined;
+}
+
+export async function submittedRef(base: RepoHead, owner: string, sha: string) {
+  return await readMark(mark(base, "git-agent-sha", owner, sha)) as string | undefined;
+}
+
+export async function landReceipt(base: RepoHead, owner: string, sha: string) {
+  return await readMark(mark(base, "git-land", owner, sha)) as LandAnswer | undefined;
+}
+
 export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, change: {
-  actor: string; projects: string[]; outboxId?: number; localReceipt?: string; push?: boolean;
+  actor: string; projects: string[]; outboxId?: number; localReceipt?: string; push?: boolean; proposal?: { ref: string; owner: string; sha: string }; land?: LandRecord;
 }, signal?: AbortSignal) {
   const version = await writeBundle(base, bytes, signal);
   const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length, bundleVersion: version };
@@ -89,7 +115,7 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
       // Take the publication lock first so a publisher cannot block that journal.
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-main:" + base.tenant}, 0))`);
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + base.tenant}, 0))`);
-      if (change.push && await pendingSource(base.tenant, db)) throw new RepoRace();
+      if ((change.push || change.proposal || change.land) && await pendingSource(base.tenant, db)) throw new RepoRace();
       const updated = await db.update(repos).set(next).where(and(eq(repos.id, base.id),
         eq(repos.generation, base.generation), base.mainSha ? eq(repos.mainSha, base.mainSha) : isNull(repos.mainSha),
         base.bundleVersion ? eq(repos.bundleVersion, base.bundleVersion) : isNull(repos.bundleVersion))).returning({ id: repos.id });
@@ -99,14 +125,25 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
         if (!taken.length) throw new RepoRace();
         if (change.localReceipt) await db.update(platformMarks).set({ data: true }).where(and(eq(platformMarks.tenant, base.tenant), eq(platformMarks.kind, "organization-git-local"), eq(platformMarks.key, change.localReceipt)));
       }
+      if (change.proposal) {
+        const { ref, owner, sha: proposed } = change.proposal;
+        await db.insert(platformMarks).values([
+          { ...mark(base, "git-agent-owner", ref), data: owner },
+          { ...mark(base, "git-agent-sha", owner, proposed), data: ref },
+        ]).onConflictDoNothing();
+      }
+      if (change.land) {
+        const { owner, answer } = change.land;
+        await db.insert(platformMarks).values({ ...mark(base, "git-land", owner, answer.sha), data: answer });
+      }
       if (change.push) {
-        const delivery = "foldrun:" + base.id + ":" + next.generation;
+        const delivery = (change.land ? "foldrun-land:" : "foldrun:") + base.id + ":" + next.generation;
         if (change.projects.length) await db.insert(repoPushJobs).values(change.projects.map(project => ({
           tenant: base.tenant, project, connectionId: base.id, provider: "foldrun", repoId: base.id,
           repo: base.tenant, branch: "main", folder: project === "@library" ? "" : "projects/" + project,
           linkedAt: base.id, sha, pusher: change.actor, delivery,
         })));
-        await db.insert(auditLog).values({ tenant: base.tenant, actor: change.actor, action: "repo.pushed",
+        await db.insert(auditLog).values({ tenant: base.tenant, actor: change.actor, action: change.land ? "repo.landed" : "repo.pushed",
           subject: base.tenant, detail: { source: "git", provider: "foldrun", sha, version, projects: change.projects } });
       }
     });

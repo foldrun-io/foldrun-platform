@@ -12,9 +12,11 @@ export class GitRefusal extends Error {
   constructor(message: string, status = 422) { super(message); this.status = status; }
 }
 
-export function receiveCommand(body: Buffer, expected: string | null) {
+export const agentRef = /^refs\/agents\/[a-zA-Z0-9_-]{1,128}$/;
+
+function parseReceive(body: Buffer, expected: string | null) {
   let cursor = 0;
-  let next: string | undefined;
+  let next: { old: string; sha: string; ref: string } | undefined;
   while (cursor + 4 <= body.length) {
     const header = body.toString("ascii", cursor, cursor + 4);
     if (!/^[0-9a-f]{4}$/.test(header)) break;
@@ -22,14 +24,16 @@ export function receiveCommand(body: Buffer, expected: string | null) {
     if (length === 0 && next) return next;
     if (length < 5 || cursor + length > body.length) break;
     const line = body.subarray(cursor + 4, cursor + length).toString("utf8").split("\0")[0].trimEnd();
-    const command = /^([a-f0-9]{40}) ([a-f0-9]{40}) refs\/heads\/main$/.exec(line);
-    if (next || !command || /^0+$/.test(command[2])) throw new GitRefusal("Only a fast-forward of refs/heads/main is accepted");
-    if (command[1] !== (expected ?? "0".repeat(40))) throw new GitRefusal("Pull first, then retry", 409);
-    next = command[2];
+    const command = /^([a-f0-9]{40}) ([a-f0-9]{40}) (\S+)$/.exec(line);
+    if (next || !command || (command[3] !== "refs/heads/main" && !agentRef.test(command[3])) || /^0+$/.test(command[2])) throw new GitRefusal("Push one fast-forward of main or an agent ref");
+    if (command[3] === "refs/heads/main" && command[1] !== (expected ?? "0".repeat(40))) throw new GitRefusal("Pull first, then retry", 409);
+    next = { old: command[1], sha: command[2], ref: command[3] };
     cursor += length;
   }
   throw new GitRefusal("Invalid Git receive request");
 }
+
+export function receiveCommand(body: Buffer, expected: string | null) { return parseReceive(body, expected).sha; }
 
 async function scratchRoot() {
   const temp = os.tmpdir();
@@ -87,7 +91,7 @@ export class PrivateGit {
       "gc.auto": "0", "maintenance.auto": "false", "user.name": "Foldrun", "user.email": "git@localhost",
     })) await this.command(["config", "--local", key, value]);
   }
-  command(args: string[], input?: Buffer, maxOutput = gitLimit("repo_bytes") * 2): Promise<Buffer> {
+  command(args: string[], input?: Buffer, maxOutput = gitLimit("repo_bytes") * 2, onConflict?: () => void): Promise<Buffer> {
     this.signal.throwIfAborted();
     const child = spawn("git", args, {
       cwd: this.repo, detached: process.platform !== "win32",
@@ -116,7 +120,8 @@ export class PrivateGit {
       child.on("error", err => { error = err; });
       child.once("close", code => {
         this.signal.removeEventListener("abort", kill);
-        if (error || this.signal.aborted || code !== 0) reject(error ?? new Error("Git operation failed"));
+        if (code === 1) onConflict?.();
+        if (error || this.signal.aborted || (code !== 0 && !(onConflict && code === 1))) reject(error ?? new Error("Git " + args[0] + " failed"));
         else resolve(Buffer.concat(chunks));
       });
       child.stdin.end(input);
@@ -127,21 +132,34 @@ export class PrivateGit {
     await fs.writeFile(file, bytes);
     await this.command(["bundle", "unbundle", file]);
     const refs = (await this.command(["bundle", "list-heads", file])).toString().trim();
-    if (refs !== sha + " refs/heads/main") throw new Error("Pinned bundle does not match main");
-    await this.command(["update-ref", "refs/heads/main", sha]);
+    const commands = (await this.command(["for-each-ref", "--format=delete %(refname)", "refs/agents/"])).toString().trim();
+    if (commands) await this.command(["update-ref", "--stdin"], Buffer.from(commands + "\n"));
+    const entries = refs.split("\n").map(line => line.split(" "));
+    if (!entries.some(([oid, ref]) => ref === "refs/heads/main" && oid === sha) ||
+        entries.some(([oid, ref]) => !/^[a-f0-9]{40}$/.test(oid) || (ref !== "refs/heads/main" && !agentRef.test(ref)))) throw new Error("Invalid pinned bundle");
+    await this.command(["update-ref", "--stdin"], Buffer.from(entries.map(([oid, ref]) => "update " + ref + " " + oid + "\n").join("")));
   }
   async bundle() {
     const file = path.join(this.home, "publish.bundle");
-    await this.command(["bundle", "create", file, "refs/heads/main"]);
+    await this.command(["bundle", "create", file, "refs/heads/main", "--glob=refs/agents/*"]);
     if ((await fs.stat(file)).size > gitLimit("repo_bytes")) throw new GitRefusal("Organization repository exceeds size limit", 413);
     return fs.readFile(file);
   }
   async receive(body: Buffer, base: string) {
-    const sha = receiveCommand(body, base);
+    const update = parseReceive(body, base);
+    const { sha, ref } = update;
+    if (ref !== "refs/heads/main") {
+      const existing = (await this.command(["for-each-ref", "--format=%(objectname)", ref])).toString().trim();
+      if ((existing || "0".repeat(40)) !== update.old) throw new GitRefusal("Agent ref changed. Refresh the ref and retry.", 409);
+    }
     const report = await this.command(["receive-pack", "--stateless-rpc", "."], body, 1 << 20);
-    const actual = (await this.command(["rev-parse", "refs/heads/main"])).toString().trim();
-    if (actual !== sha) throw new GitRefusal("Push refused. Pull first and check the files in the commit.", 409);
-    await this.command(["merge-base", "--is-ancestor", base, sha]);
-    return { sha, report };
+    const actual = (await this.command(["for-each-ref", "--format=%(objecttype) %(objectname)", ref])).toString().trim();
+    if (actual !== "commit " + sha) throw new GitRefusal("Push refused. Pull first and check the files in the commit.", 409);
+    if (!/^0+$/.test(update.old)) {
+      let divergent = false;
+      await this.command(["merge-base", "--is-ancestor", update.old, sha], undefined, undefined, () => { divergent = true; });
+      if (divergent) throw new GitRefusal("Push must extend the previous commit on this ref", 409);
+    }
+    return { ...update, report };
   }
 }
