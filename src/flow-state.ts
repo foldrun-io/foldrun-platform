@@ -1,3 +1,4 @@
+import { callbackIdentity } from "../../foldrun-core/src/flow-identity.ts";
 // The platform's cursor on each customer flow.
 //
 // A flow is a file in the workspace and stays one — this is the folder
@@ -167,7 +168,7 @@ export const newBurstId = () => crypto.randomBytes(12).toString("hex");
 function takenId(tenant: string, workspace: string, flow: string, p: Pending): string {
   // The flow is in it: two flows' bursts may hold the same events at the
   // same deadline, and a request id is the project's (Codex r2).
-  const what = JSON.stringify(["taken", tenant, workspace, flow, p.id ?? null, p.firesAt, p.body, p.tag, p.count]);
+  const what = JSON.stringify(["taken", tenant, workspace, callbackIdentity(tenant, workspace, flow), p.id ?? null, p.firesAt, p.body, p.tag, p.count]);
   return crypto.createHash("sha256").update(what).digest("hex").slice(0, 24);
 }
 

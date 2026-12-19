@@ -1280,3 +1280,29 @@ test("one account holds at most MAX_HELD_PER_ACCOUNT connections across its proj
     await srv.close();
   }
 });
+
+test("renamed SSE flow resumes from the file cursor issued under its previous name", async () => {
+  const { renameWorkspaceFile, workspaceDir, readFlow } = await import("../../foldrun-core/src/store.ts");
+  const tenant = "socket-rename-" + crypto.randomUUID();
+  const workspace = "desk";
+  const root = workspaceDir(tenant,workspace);
+  fs.mkdirSync(path.join(root,"flows"), {recursive:true});
+  const url = "https://example.test/messages";
+  fs.writeFileSync(path.join(root,"flows/feed.md"), `---\ntrigger: websocket\nprotocol: sse\nurl: ${url}\n---\n1. [[watcher]]\n`);
+  const hash = (value: string) => crypto.createHash("sha256").update(value).digest("hex").slice(0,32);
+  const dir = path.join(process.env.FOLDRUN_DATA!, "socket-triggers/cursors", tenant, hash(workspace+"\tfeed"));
+  fs.mkdirSync(dir, {recursive:true});
+  fs.writeFileSync(path.join(dir,"0000000000000001.json"), JSON.stringify({id:"msg-42",stream:hash(JSON.stringify([url,{}]))}));
+  renameWorkspaceFile(tenant,workspace,"flows/feed.md","flows/updates.md");
+  let resumeHeader: string | null = null;
+  setSocketDepsForTest({
+    halted: async () => null, price: () => undefined, takeLease: async () => true, renewLease: async () => true, releaseLease: async () => {},
+    writeState: async () => {},
+    fetch: async (_url,init) => {
+      resumeHeader = new Headers(init.headers).get("last-event-id");
+      return new Response(new ReadableStream(), {headers: {"content-type":"text/event-stream"}});
+    }
+  });
+  await reconcileSocketTriggers([want(readFlow(tenant,workspace,"updates")!,tenant,workspace)]);
+  assert.equal(resumeHeader,"msg-42");
+});

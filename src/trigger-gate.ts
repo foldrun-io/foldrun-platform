@@ -1,3 +1,5 @@
+import { withDeliveryFence } from "../../foldrun-core/src/flow-rename-state.ts";
+import { callbackIdentity, recordedFlowName } from "../../foldrun-core/src/flow-identity.ts";
 // Between a thing happening and a run existing.
 //
 // Every trigger in the format answers "what starts this flow". None of them
@@ -385,7 +387,7 @@ export async function admitTrigger(
   // the request's fenced lock (run-requests.ts, FOL-482). Here only a quick
   // look, so a redelivery is told so before it counts toward any window;
   // the lock is what decides.
-  const keyed = flow.idempotency && opts.deliveryKey ? deliveryRequest(flow.name, opts.deliveryKey) : undefined;
+  const keyed = flow.idempotency && opts.deliveryKey ? deliveryRequest(callbackIdentity(tenant, workspace, flow.name), opts.deliveryKey) : undefined;
   // A throttled flow whose caller starts it through startDelivery gets a
   // request of its own: its window is started under the flow's throttle
   // lock with the run, never at admission before the run exists (FOL-729).
@@ -568,7 +570,7 @@ export function deliveryRequest(flow: string, deliveryKey: string): string {
  *  and the delivery fails rather than starting a second run. */
 async function deliveryHandled(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | true | null> {
   // Claimed by the gate as it was before FOL-686 (or by markLegacy), inside its 24 hours.
-  const legacy = await claimOf(hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`), Date.now());
+  const legacy = await claimOf(hash(`${keyOf(tenant, workspace, callbackIdentity(tenant, workspace, flow))}/${deliveryKey}`), Date.now());
   // This delivery's own start in progress (holdLegacy) is decided under its lock.
   if (legacy !== null && legacy !== makingMark(request)) return legacy || true;
   const { requestRowsKept, requestRow } = await import("./run-requests.ts");
@@ -652,7 +654,7 @@ const makingMark = (request: string) => `making:${request}`;
  *  before FOL-686 kept its claims in its own memory or this box's file, and
  *  neither is shared with a rolling deploy's other pods. */
 async function holdLegacy(tenant: string, workspace: string, flow: string, deliveryKey: string, request: string): Promise<string | null> {
-  const h = hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`);
+  const h = hash(`${keyOf(tenant, workspace, callbackIdentity(tenant, workspace, flow))}/${deliveryKey}`);
   const mark = makingMark(request);
   const c = await cacheClient();
   if (c) {
@@ -683,7 +685,7 @@ async function holdLegacy(tenant: string, workspace: string, flow: string, deliv
  *  keeps a deleted run's delivery handled for its window, as it did (Codex
  *  r12). Best effort: the run or the burst is the claim. */
 async function markLegacy(tenant: string, workspace: string, flow: string, deliveryKey: string, runId: string): Promise<void> {
-  const h = hash(`${keyOf(tenant, workspace, flow)}/${deliveryKey}`);
+  const h = hash(`${keyOf(tenant, workspace, callbackIdentity(tenant, workspace, flow))}/${deliveryKey}`);
   try {
     const c = await cacheClient();
     if (c) {
@@ -1095,7 +1097,8 @@ const FLOW_OF = new Map<string, Map<string, string>>();
 function recentRuns(tenant: string, workspace: string, flow: string): RunRecord[] {
   try {
     const port = records(tenant, workspace);
-    if (port) return port.runRecent(tenant, workspace, flow, RECENT_FILES);
+    const identity = callbackIdentity(tenant, workspace, flow);
+    if (port) return port.runRecent(tenant, workspace, identity, RECENT_FILES, true);
     const dir = path.join(workspaceDir(tenant, workspace), "runs");
     const names = fs
       .readdirSync(dir)
@@ -1108,15 +1111,16 @@ function recentRuns(tenant: string, workspace: string, flow: string): RunRecord[
     for (const name of names) {
       const cached = known.get(name);
       if (cached !== undefined) seen.set(name, cached);
-      if (out.length >= RECENT_FILES || (cached !== undefined && cached !== flow)) continue;
+      if (out.length >= RECENT_FILES || (cached !== undefined && cached !== identity)) continue;
       let run: RunRecord;
       try {
         run = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) as RunRecord;
       } catch {
         continue; // mid-write or torn: not remembered, read again next time
       }
-      seen.set(name, run.flow);
-      if (run.flow === flow) out.push(run);
+      const id = run.flowIdentity ?? run.flow;
+      seen.set(name, id);
+      if (id === identity) out.push(run);
     }
     FLOW_OF.set(dir, seen);
     return out.sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
@@ -1129,8 +1133,11 @@ function recentRuns(tenant: string, workspace: string, flow: string): RunRecord[
  *  measure from. Called for admitted triggers and for manual runs alike —
  *  a person's run still resets the window, because the window is about how
  *  often the work happens, not about who asked. */
-export async function noteRunStarted(tenant: string, workspace: string, flow: string, now = Date.now()): Promise<void> {
-  await patchCursor(tenant, workspace, flow, { lastRunAt: now });
+export async function noteRunStarted(tenant: string, workspace: string, run: string | RunRecord, now = Date.now()): Promise<void> {
+  await withDeliveryFence(tenant, workspace, async () => {
+    const flow = typeof run === "string" ? run : recordedFlowName(tenant, workspace, run);
+    if (flow !== null) await patchCursor(tenant, workspace, flow, { lastRunAt: now });
+  });
 }
 
 /** For tests: nothing remembered about any flow. */

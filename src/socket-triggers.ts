@@ -1,3 +1,5 @@
+import { withDeliveryFence } from "../../foldrun-core/src/flow-rename-state.ts";
+import { callbackIdentity } from "../../foldrun-core/src/flow-identity.ts";
 // `trigger: websocket` (FOL-686): the connections the platform holds open,
 // one per deployed flow, and the runs their messages start.
 //
@@ -149,7 +151,7 @@ const CURSOR_KEY = (tenant: string) => `socket-trigger:cursor:${tenant}`;
  *  older file, so it can never put back an earlier cursor over its
  *  successor's (FOL-686, Codex r8). */
 const cursorDir = (tenant: string, workspace: string, flow: string) =>
-  path.join(dataRoot(), "socket-triggers", "cursors", encodeURIComponent(tenant), crypto.createHash("sha256").update(stateField(workspace, flow)).digest("hex").slice(0, 32));
+  path.join(dataRoot(), "socket-triggers", "cursors", encodeURIComponent(tenant), crypto.createHash("sha256").update(stateField(workspace, callbackIdentity(tenant, workspace, flow))).digest("hex").slice(0, 32));
 const EPOCH_FILE = /^(\d{16})\.json$/;
 const epochName = (epoch: number) => `${String(Math.max(0, Math.floor(epoch))).padStart(16, "0")}.json`;
 
@@ -174,7 +176,7 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
     const c = cacheEnabled() ? cache() : null;
     let v: unknown;
     if (c) {
-      const raw = await c.hget(CURSOR_KEY(tenant), stateField(workspace, flow));
+      const raw = await c.hget(CURSOR_KEY(tenant), stateField(workspace, callbackIdentity(tenant, workspace, flow)));
       v = typeof raw === "string" && raw !== "" ? JSON.parse(raw) : null;
     } else {
       const dir = cursorDir(tenant, workspace, flow);
@@ -198,7 +200,7 @@ async function readCursor(tenant: string, workspace: string, flow: string): Prom
 
 /** Only the flow's holder moves its cursor: fenced on the lease in the store. */
 async function writeCursor(tenant: string, workspace: string, flow: string, cur: StreamCursor | null): Promise<void> {
-  const field = stateField(workspace, flow);
+  const field = stateField(workspace, callbackIdentity(tenant, workspace, flow));
   try {
     const c = cacheEnabled() ? cache() : null;
     if (c) {
@@ -1036,6 +1038,7 @@ class Held {
   readonly spec: SocketTriggerSpec;
   readonly print: string;
   readonly key: string;
+  readonly identity: string;
   private values: Record<string, string>;
   private mask: (t: string) => string;
   private opened: Opened | null = null;
@@ -1098,6 +1101,7 @@ class Held {
   state: SocketState;
 
   constructor(tenant: string, workspace: string, flow: FlowInfo, values: Record<string, string>, print: string, perHour: number | undefined, cursor: string | undefined, delivery = "", who = "") {
+    this.identity = callbackIdentity(tenant, workspace, flow.name);
     this.openWho = who;
     this.tenant = tenant;
     this.workspace = workspace;
@@ -1113,6 +1117,10 @@ class Held {
     this.key = keyOfFlow(tenant, workspace, flow.name);
     this.leaseUntil = Date.now() + deps.leaseMs;
     this.state = { flow: flow.name, protocol: this.spec.protocol, url: shownSocketUrl(this.spec), state: "connecting", since: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  }
+
+  currentIdentity(): boolean {
+    return callbackIdentity(this.tenant, this.workspace, this.flow.name) === this.identity;
   }
 
   private leaseOk(): boolean {
@@ -1389,14 +1397,23 @@ class Held {
         this.giveUp();
         break;
       }
-      if (!next.msg) {
+      const message = next.msg;
+      if (!message) {
         if (next.cursor !== undefined) this.checkpoint(next.cursor);
         continue;
       }
       this.active = next;
       let handled = true;
       try {
-        const r = await deps.deliver(this.tenant, this.workspace, this.flow, next.msg, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.openDelivery, next.at);
+        const r = await withDeliveryFence(this.tenant, this.workspace, async () => {
+          if (!this.currentIdentity()) return "lost";
+          const result = await deps.deliver(this.tenant, this.workspace, this.flow, message, this.connId, () => !this.stopped && this.leaseOk(), next.print ?? this.openDelivery, next.at);
+          if (result !== "lost" && next.cursor !== undefined) {
+            this.checkpoint(next.cursor);
+            await this.cursorFlush;
+          }
+          return result;
+        });
         if (r === "started") this.state.started = (this.state.started ?? 0) + 1;
         else next.window!.starts--;
         if (r === "lost") handled = false;
@@ -1404,6 +1421,7 @@ class Held {
         // Final for this message (a gate's own failure): written down, not replayed.
         next.window!.starts--;
         opsError("socket_trigger.deliver_failed", err, { tenant: this.tenant, workspace: this.workspace, flow: this.flow.name });
+        if (next.cursor !== undefined) this.checkpoint(next.cursor);
       } finally {
         this.active = null;
       }
@@ -1424,7 +1442,6 @@ class Held {
         this.giveUp();
         break;
       }
-      if (next.cursor !== undefined) this.checkpoint(next.cursor);
     }
   }
 
@@ -1462,7 +1479,7 @@ class Held {
           // writes over its successor's progress. A stopping one still
           // holds the lease and writes what it handled, or its successor
           // runs that event again (FOL-729).
-          if (this.released || !this.leaseOk()) break;
+          if (this.released || !this.leaseOk() || !this.currentIdentity()) break;
           try {
             await deps.writeCursor(this.tenant, this.workspace, this.flow.name, { stream: streamOf(this.spec), id: want, v: 2, who: this.openWho });
           } catch {
@@ -1855,8 +1872,11 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
   const gen = generation;
   const moved = () => gen !== generation;
   void settleOrphans();
-  const want = new Map<string, WantedSocket>();
-  for (const w of wanted) if (w.flow.trigger === "websocket" && w.flow.steps.length > 0 && w.flow.socket) want.set(keyOfFlow(w.tenant, w.workspace, w.flow.name), w);
+  const want = new Map<string, WantedSocket & {identity: string}>();
+  for (const w of wanted) {
+    if (w.flow.trigger === "websocket" && w.flow.steps.length > 0 && w.flow.socket)
+      want.set(keyOfFlow(w.tenant, w.workspace, w.flow.name), {...w, identity: callbackIdentity(w.tenant, w.workspace, w.flow.name)});
+  }
 
   // Gone from the catalogue (undeployed, deleted, trigger changed): closed,
   // and its state removed so the page stops showing it.
@@ -1870,7 +1890,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     // is still this holder's, so a successor's cursor is never removed.
     gone.push(track((async () => {
       await h.stop("the flow no longer asks for a connection", null);
-      if (Date.now() < h.leaseUntil) await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
+      if (Date.now() < h.leaseUntil && h.currentIdentity()) await deps.writeCursor(h.tenant, h.workspace, h.flow.name, null).catch(() => {});
       if (Date.now() < h.leaseUntil) await deps.writeState(h.tenant, h.workspace, h.flow.name, null, true).catch(() => {});
       await deps.releaseLease(LEASE_PREFIX + k);
     })()));
@@ -1943,7 +1963,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
       // own key: what it has used and not settled (each slice at its own
       // price), and one slice ahead at the price in force. A new one is
       // checked here and held below, once the lease is this copy's.
-      const renewing = !!current && held.get(k) === current && current.print === print && current.who === secrets.who;
+      const renewing = !!current && held.get(k) === current && current.identity === w.identity && current.print === print && current.who === secrets.who;
       const no = renewing ? await current!.fund(price) : await deps.funds(w.tenant);
       if (moved()) return;
       if (no) {
@@ -1955,7 +1975,7 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
     else if (current && held.get(k) === current) await current.unfundIfSettled();
     // The renewal may have stopped it while the checks above waited.
     if (current && held.get(k) !== current) continue;
-    if (current && current.print === print && current.who === secrets.who) {
+    if (current && current.identity === w.identity && current.print === print && current.who === secrets.who) {
       // Still ours? Renewed, never taken back: a copy that lost the lease lets go at once.
       const asked = Date.now();
       const until = leaseDeadline(await deps.renewLease(LEASE_PREFIX + k), asked);
@@ -2024,6 +2044,10 @@ export async function reconcileSocketTriggers(wanted: WantedSocket[]): Promise<v
         continue;
       }
       if (until === null) continue;
+      if (callbackIdentity(w.tenant, w.workspace, w.flow.name) !== w.identity) {
+        await deps.releaseLease(LEASE_PREFIX + k);
+        continue;
+      }
       h = new Held(w.tenant, w.workspace, w.flow, secrets.values, print, price, cursor, secrets.delivery, secrets.who);
       if (price !== undefined && price > 0) {
         // Its first interval, held now the lease is ours and before it opens

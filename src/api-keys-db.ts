@@ -182,6 +182,8 @@ export async function setGatewayGrantDb(tenant: string, id: string, gateway: Gat
 export interface A2aGrant {
   workspace: string;
   flows: string[];
+  /** Stable inbound identities when minted after a flow rename. */
+  flowIdentities?: string[];
   principal: string;
   maxTasks: number;
   /** In/Out S2 (FOL-787): the service account that owns this key, when a

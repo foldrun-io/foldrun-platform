@@ -1,3 +1,4 @@
+import { recordedFlowName, runFlowIdentities } from "../../foldrun-core/src/flow-identity.ts";
 import { readCompute } from "../../foldrun-core/src/resources.ts";
 import { capRefusal, resolveCaps } from "../../foldrun-core/src/caps.ts";
 import { launchBudgetOf, runBudgetOverride } from "../../foldrun-core/src/run-budget.ts";
@@ -754,7 +755,7 @@ export async function enqueueFlowRun(
   // A person's run resets the window too: the window is about how often the
   // work happens, not about who asked for it. Best effort: the run is queued,
   // and a lost note only lets the next trigger come sooner.
-  await noteRunStarted(tenant, workspace, flowName).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
+  await noteRunStarted(tenant, workspace, run).catch((err) => opsLog("warn", "queue.throttle_note_failed", { tenant, workspace, flow: flowName, error: err instanceof Error ? err.message : String(err) }));
   return run;
 }
 
@@ -905,7 +906,7 @@ export async function enqueueSharedRun(
     });
     await sharedStartFault?.("acknowledged");
     // The run is real from here: what follows is bookkeeping, never a reason to undo it.
-    await noteRunStarted(tenant, workspace, flowName).catch((err) => opsError("queue.note_started_failed", err, { tenant, workspace, runId: run.id }));
+    await noteRunStarted(tenant, workspace, run).catch((err) => opsError("queue.note_started_failed", err, { tenant, workspace, runId: run.id }));
     return run;
   } catch (err) {
     if (sent) throw new SharedStartUnknown(err);
@@ -1363,7 +1364,9 @@ export async function rerunFrom(
   // recorded step, because guessing at alignment would rewrite the wrong
   // step's orders. Carried steps keep their history either way — they ran.
   const flows = listWorkspaceFlows(tenant, workspace);
-  const policyFlow = flows.find(f => f.name === (source.policyFlow ?? source.flow));
+  const flowName = recordedFlowName(tenant, workspace, source) ?? source.flow;
+  const policyName = recordedFlowName(tenant, workspace, source, true);
+  const policyFlow = flows.find(f => f.name === policyName);
   let expandedPolicy = policyFlow ?? null;
   if (policyFlow?.steps.some(step => step.subflow)) {
     try {
@@ -1415,7 +1418,7 @@ export async function rerunFrom(
   // One instance of a fan-out re-expands from its template: the task that runs is the template's (Codex S3 r2).
   const runsAt = source.steps[idx].item ? Math.max(0, source.steps.findIndex((st) => st.group === source.steps[idx]!.group && !st.item && !isSplicedRecord(st))) : idx;
   const rerunStart: RerunStart = {
-    target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: source.policyFlow ?? source.flow },
+    target: adhoc ? { kind: "agent", name: adhoc } : { kind: "flow", name: policyName ?? flowName },
     // A flow deleted since: its hooks are gone with it; the account's and the project's still apply.
     flowHooks: !adhoc && policyFlow ? flowStartHooks(policyFlow) : undefined,
     rerunOf: source.id,
@@ -1681,10 +1684,11 @@ export async function rerunFrom(
     { source: "run", values: { ...readCompute(runCaps?.compute).value } },
   ]).values;
 
-  const run = await admit(tenant, workspace, source.flow, () => {
+  const run = await admit(tenant, workspace, flowName, () => {
     const r: RunRecord = {
       id: `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      flow: source.flow,
+      flow: flowName,
+      ...runFlowIdentities(tenant, workspace, flowName, source.policyFlow ? policyName ?? source.policyFlow : undefined),
       ...(currentFlow ? { modelOverride: currentFlow.model, effortOverride: currentFlow.effort }
         : { modelOverride: source.modelOverride, effortOverride: source.effortOverride }),
       // An edited compaction turn is an ordinary turn: it drops the compaction tag with the flag.
@@ -1718,7 +1722,7 @@ export async function rerunFrom(
       // FOL-168: for the same end customer.
       ...(source.customer ? { customer: source.customer } : {}),
       // FOL-695: held to the same hosts — a re-run never runs wider.
-      ...(source.policyFlow ? { policyFlow: source.policyFlow } : {}),
+      ...(source.policyFlow ? { policyFlow: policyName ?? source.policyFlow } : {}),
       ...(runCaps ? { runCaps } : {}),
       ...(Object.keys(compute).length ? { compute } : {}),
       ...(capPolicy.caps ? { flowCaps: capPolicy.caps } : {}),
