@@ -27,6 +27,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
+import { withStoreLock } from "./data-lock.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { backups, restoreRequests } from "./schema.ts";
@@ -123,6 +124,35 @@ function readJsonl<T>(file: string): T[] {
 function appendJsonl(file: string, row: unknown) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+}
+
+type Notification = { notificationFor: string; notified: boolean };
+
+async function appendRestoreEvent(event: RestoreRequest | Notification) {
+  const file = requestsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  await withStoreLock(file + ".sqlite", async () => {
+    // A leading newline also isolates a partial tail left by an interrupted append.
+    const first = !fs.existsSync(file);
+    fs.appendFileSync(file, `\n${JSON.stringify(event)}\n`, { mode: 0o600, flush: true });
+    if (first) {
+      const parent = fs.openSync(path.dirname(file), "r");
+      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+    }
+  });
+}
+
+function restoreRows(): RestoreRequest[] {
+  const rows = new Map<string, RestoreRequest>();
+  for (const event of readJsonl<RestoreRequest | Notification>(requestsFile())) {
+    if ("notificationFor" in event) {
+      const row = rows.get(event.notificationFor);
+      if (row) row.notified = event.notified;
+    } else {
+      rows.set(event.id, event);
+    }
+  }
+  return [...rows.values()];
 }
 
 function normalise(r: Partial<BackupRecord> & { at: string; archive: string }): BackupRecord {
@@ -222,7 +252,7 @@ export async function createRestoreRequest(input: {
     notified: false,
   };
   if (!databaseEnabled()) {
-    appendJsonl(requestsFile(), row);
+    await appendRestoreEvent(row);
     return row;
   }
   await ormRequired().insert(restoreRequests).values({ ...row, at: new Date(row.at) });
@@ -232,11 +262,7 @@ export async function createRestoreRequest(input: {
 /** Say whether the operator was mailed, once the mail has been tried. */
 export async function markRestoreRequestNotified(id: string, notified: boolean): Promise<void> {
   if (!databaseEnabled()) {
-    const rows = readJsonl<RestoreRequest>(requestsFile());
-    const r = rows.find((x) => x.id === id);
-    if (!r) return;
-    r.notified = notified;
-    fs.writeFileSync(requestsFile(), rows.map((x) => JSON.stringify(x)).join("\n") + "\n", { mode: 0o600 });
+    await appendRestoreEvent({ notificationFor: id, notified });
     return;
   }
   await ormRequired().update(restoreRequests).set({ notified }).where(eq(restoreRequests.id, id));
@@ -244,7 +270,7 @@ export async function markRestoreRequestNotified(id: string, notified: boolean):
 
 export async function listRestoreRequests(tenant: string, limit = 20): Promise<RestoreRequest[]> {
   if (!databaseEnabled()) {
-    return readJsonl<RestoreRequest>(requestsFile())
+    return restoreRows()
       .filter((r) => r.tenant === tenant)
       .sort((a, b) => b.at.localeCompare(a.at))
       .slice(0, limit);

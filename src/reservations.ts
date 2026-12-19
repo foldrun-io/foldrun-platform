@@ -25,6 +25,8 @@
 // gate runs under a per-tenant in-process lock over a small file, which
 // closes the race between concurrent enqueues in that process.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { withStoreLock, writeFileWhole } from "./data-lock.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -106,29 +108,20 @@ const fileOf = (tenant: string) => path.join(accountDir(tenant), "reservations.j
 function readFile(tenant: string): Reservation[] {
   try {
     return JSON.parse(fs.readFileSync(fileOf(tenant), "utf8")) as Reservation[];
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
   }
 }
 
 function writeFile(tenant: string, rows: Reservation[]): void {
-  fs.mkdirSync(accountDir(tenant), { recursive: true });
-  const tmp = `${fileOf(tenant)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(rows, null, 2));
-  fs.renameSync(tmp, fileOf(tenant));
+  writeFileWhole(fileOf(tenant), JSON.stringify(rows, null, 2), true);
 }
 
-/** One admission at a time per tenant in this process: a promise chain. */
-const locks = new Map<string, Promise<unknown>>();
-async function withTenantLock<T>(tenant: string, fn: () => Promise<T>): Promise<T> {
-  const prev = locks.get(tenant) ?? Promise.resolve();
-  const run = prev.then(fn, fn);
-  locks.set(tenant, run.catch(() => {}));
-  try {
-    return await run;
-  } finally {
-    if (locks.get(tenant) === run) locks.delete(tenant);
-  }
+const admissionView = new AsyncLocalStorage<{ tenant: string; rows: Reservation[] }>();
+
+function withTenantLock<T>(tenant: string, fn: () => Promise<T>): Promise<T> {
+  return withStoreLock(fileOf(tenant) + ".sqlite", fn);
 }
 
 // -------------------------------------------------------------- the gate
@@ -312,7 +305,8 @@ export async function releaseReservation(tenant: string, runId: string): Promise
 export async function heldUsd(tenant: string): Promise<{ usd: number; count: number }> {
   const q = orm();
   if (q) return heldDb(tenant, null, q);
-  const rows = readFile(tenant);
+  const view = admissionView.getStore();
+  const rows = view?.tenant === tenant ? view.rows : readFile(tenant);
   return { usd: Number(rows.reduce((n, r) => n + r.usd, 0).toFixed(6)), count: rows.length };
 }
 
@@ -443,13 +437,11 @@ export async function holdInterval(
     const before = readFile(tenant);
     if (opts.ifAbsent && before.some((r) => r.id === id)) return null;
     const rows = before.filter((r) => r.id !== id);
-    writeFile(tenant, rows);
     const heldUsd = rows.reduce((n, r) => n + r.usd, 0);
     try {
-      await billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true });
+      await admissionView.run({ tenant, rows }, async () => billing().assertFunds(tenant, { heldUsd, inFlight: rows.length, expectedUsd: amount, balance: await billing().balanceUsd(tenant), compute: true, claudeOnly: true }));
     } catch (err) {
       // Refused or not, the old hold stays until releaseInterval.
-      writeFile(tenant, before);
       return refusalOf(err);
     }
     writeFile(tenant, [...rows, { id, tenant, workspace, flow: null, runId: null, usd: amount, createdAt: new Date().toISOString() }]);

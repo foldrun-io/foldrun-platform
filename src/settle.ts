@@ -15,8 +15,9 @@
 
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import fs from "node:fs";
+import { writeFileWhole } from "./data-lock.ts";
 import path from "node:path";
-import { accountDir, listTenants, readRun, writeRunAsync, runListMeter, meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
+import { accountDir, listTenants, listWorkspaces, readRun, writeRunAsync, runListMeter, meteredSteps, type RunRecord } from "../../foldrun-core/src/store.ts";
 import { recordRunCost, type LedgerEntry } from "./ledger.ts";
 import { releaseReservation } from "./reservations.ts";
 import { billing } from "./billing.ts";
@@ -89,6 +90,7 @@ export async function settleRun(
   const log = opts.log;
   const run = readRun(tenant, workspace, runId);
   if (!run) return null;
+  beginSettlement(tenant, workspace, runId);
   const charge = opts.charge ?? chargeRun;
   let lastError = "";
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
@@ -104,6 +106,7 @@ export async function settleRun(
       // step lines a boundary booked: the guard hears the whole run.
       const heard = entry && entry.runTotalUsd !== undefined && entry.runTotalUsd > -entry.usd ? { ...entry, usd: -entry.runTotalUsd } : entry;
       void (opts.afterCharge ?? ((t: string, e: LedgerEntry | null) => billing().afterCharge(t, e)))(tenant, heard);
+      dropUnsettled(tenant, runId);
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -119,6 +122,19 @@ export async function settleRun(
     error: lastError,
     attempts: (previous?.attempts ?? 0) + backoff.length + 1,
   };
+  keepObligation(mark);
+  // On the record as it is now: never an older copy written back.
+  const current = readRun(tenant, workspace, runId);
+  if (!previous?.attempts && current) {
+    await trail(tenant, workspace, current, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
+  }
+  if (log) log(`[foldrun] billing: run ${tenant}/${workspace}/${runId} unsettled after ${mark.attempts} attempt(s): ${lastError}`);
+  else opsLog("error", "billing.run_unsettled", { tenant, workspace, runId, attempt: mark.attempts });
+  return false;
+}
+
+function keepObligation(mark: Unsettled): void {
+  const { tenant, workspace, runId } = mark;
   // A row; and when the database is what failed the charge, the file — the
   // marker is the only thing that makes the hourly reconcile try again, so
   // it is never lost to the same outage (Codex review). listUnsettled reads both.
@@ -132,17 +148,15 @@ export async function settleRun(
     }
   }
   if (!kept) {
-    fs.mkdirSync(dir(tenant), { recursive: true });
-    fs.writeFileSync(file(tenant, runId), JSON.stringify(mark, null, 2));
+    writeFileWhole(file(tenant, runId), JSON.stringify(mark, null, 2), true);
   }
-  // On the record as it is now: never an older copy written back.
-  const current = readRun(tenant, workspace, runId);
-  if (!previous && current) {
-    await trail(tenant, workspace, current, "error", `billing: the charge could not be recorded after ${backoff.length + 1} attempts (${lastError}) — marked unsettled; the hourly reconcile re-drives it`);
-  }
-  if (log) log(`[foldrun] billing: run ${tenant}/${workspace}/${runId} unsettled after ${mark.attempts} attempt(s): ${lastError}`);
-  else opsLog("error", "billing.run_unsettled", { tenant, workspace, runId, attempt: mark.attempts });
-  return false;
+}
+
+/** Record before a worker can publish completion, so recovery owns its bill. */
+export function beginSettlement(tenant: string, workspace: string, runId: string): void {
+  if (!readUnsettled(tenant, runId)?.workspace) keepObligation({
+    tenant, workspace, runId, at: new Date().toISOString(), attempts: 0, error: "",
+  });
 }
 
 function readUnsettled(tenant: string, runId: string): Unsettled | null {
@@ -216,19 +230,27 @@ export async function redriveUnsettled(
   const settled: string[] = [];
   const still: string[] = [];
   for (const u of listUnsettled(tenant)) {
-    const run = u.workspace ? readRun(tenant, u.workspace, u.runId) : null;
+    if (!u.workspace) {
+      const matches = listWorkspaces(tenant).filter(w => readRun(tenant, w.name, u.runId));
+      if (matches.length !== 1) {
+        still.push(u.runId);
+        continue;
+      }
+      u.workspace = matches[0].name;
+    }
+    const run = readRun(tenant, u.workspace, u.runId);
     if (!run) {
       dropUnsettled(tenant, u.runId);
       if (log) log(`[foldrun] billing: unsettled run ${tenant}/${u.workspace}/${u.runId} has no record any more — marker dropped`);
       else opsLog("info", "billing.unsettled_marker_dropped", { tenant, workspace: u.workspace, runId: u.runId });
       continue;
     }
+    if (run.status !== "completed" && run.status !== "failed") { still.push(u.runId); continue; }
     const result = await settleRun(tenant, u.workspace, u.runId, { charge: opts.charge, backoffMs: [], log });
     if (result === false) {
       still.push(u.runId);
       continue;
     }
-    dropUnsettled(tenant, u.runId);
     // The record as it is now: never an older copy written over a newer one.
     const now = readRun(tenant, u.workspace, u.runId);
     if (now) await trail(tenant, u.workspace, now, "info", `billing: settled by the hourly reconcile${result ? ` — $${(-result.usd).toFixed(4)}` : " — nothing to charge"}`);
@@ -247,5 +269,5 @@ function dropUnsettled(tenant: string, runId: string): void {
 
 /** For /v1/metrics: how many runs are owed a charge right now. */
 export function unsettledCount(): number {
-  return listUnsettled().length;
+  return listUnsettled().filter(m => m.attempts > 0 || !m.workspace || ["completed", "failed"].includes(readRun(m.tenant, m.workspace, m.runId)?.status ?? "")).length;
 }

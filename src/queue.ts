@@ -78,7 +78,7 @@ import {
 } from "../../foldrun-core/src/runner.ts";
 import { killRunSandboxes } from "../../foldrun-core/src/run-container.ts";
 import { detachFromRunPods, killRunPods } from "./run-k8s.ts";
-import { redriveUnsettled, settleRun } from "./settle.ts";
+import { beginSettlement, redriveUnsettled, settleRun } from "./settle.ts";
 import { pruneAuditLog, pruneRunHistory, runRetentionCutoff } from "./retention.ts";
 import { withHousekeeping } from "./housekeeping.ts";
 import { billingMetrics } from "./billing-metrics.ts";
@@ -1099,6 +1099,7 @@ export function stopRun(
     type: "info",
     text: killed ? `${said} — ${killed} sandbox(es) destroyed` : said,
   });
+  beginSettlement(tenant, workspace, runId);
   writeRun(tenant, workspace, run);
   // The record says stopped from here on; the rest does not have to finish
   // before the person hears so, and settleRun never throws.
@@ -2913,6 +2914,7 @@ export function startWorker() {
           // the next driver owns the run now; driving it here would race it.
           if (detached) return;
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
+            beginSettlement(tenant, workspace, runId);
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
               parkOnApproval: true,
             });

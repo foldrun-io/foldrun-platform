@@ -79,3 +79,27 @@ test("a blip that clears on the second try settles normally and marks nothing", 
   });
 });
 
+
+test("settlement already has a recoverable obligation at the first charge attempt", async () => {
+  await withRun(async () => {
+    let pending: string[] = [];
+    await settleRun("acme", "desk", "run-1", { charge: async () => {
+      pending = listUnsettled("acme").map(m => m.workspace + "/" + m.runId);
+      return null;
+    } });
+    assert.deepEqual(pending, ["desk/run-1"]);
+    assert.deepEqual(listUnsettled("acme"), []);
+  });
+});
+
+test("a torn legacy obligation is recovered from its run id", async () => {
+  await withRun(async () => {
+    const dir = path.join(process.env.FOLDRUN_DATA!, "acme/unsettled");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "run-1.json"), '{"workspace":');
+    let charges = 0;
+    const result = await redriveUnsettled("acme", { charge: async () => { charges++; return null; } });
+    assert.deepEqual(result, { settled: ["run-1"], still: [] });
+    assert.equal(charges, 1);
+  });
+});

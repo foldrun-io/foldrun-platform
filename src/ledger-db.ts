@@ -24,7 +24,7 @@ import { orm, tx, type Db } from "./db.ts";
 import { ledger, type LedgerRow } from "./schema.ts";
 import { stampBucket, type LedgerEntry } from "./ledger.ts";
 
-type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots" | "runTotalUsd" | "executions">;
+type Cols = { id?: number; landedAt?: Date } & Pick<LedgerRow, "at" | "kind" | "usd" | "cost" | "workspace" | "runId" | "note" | "meter" | "key" | "split" | "flow" | "agents" | "waived" | "carriedUsd" | "reason" | "pricingVersion" | "bucket" | "payer" | "draw" | "pots" | "runTotalUsd" | "executions" | "receipt">;
 
 /** A row as the rest of the code already expects to see it. */
 function toEntry(r: Cols): LedgerEntry {
@@ -44,6 +44,7 @@ function toEntry(r: Cols): LedgerEntry {
     ...(r.flow ? { flow: r.flow } : {}),
     ...(r.agents ? { agents: r.agents as LedgerEntry["agents"] } : {}),
     ...(r.note ? { note: r.note } : {}),
+    ...(r.receipt ? { receipt: r.receipt } : {}),
     ...(r.key ? { key: r.key } : {}),
     ...(r.reason ? { reason: r.reason as LedgerEntry["reason"] } : {}),
     ...(r.pricingVersion === null || r.pricingVersion === undefined ? {} : { pricingVersion: Number(r.pricingVersion) }),
@@ -127,6 +128,7 @@ export async function appendDb(tenant: string, entry: LedgerEntry, on?: Db, asWr
       note: entry.note ?? null,
       meter: entry.meter ?? null,
       key: entryKey(entry),
+      receipt: entry.receipt ?? null,
       split: entry.split ?? null,
       flow: entry.flow ?? null,
       agents: entry.agents ?? null,
@@ -154,7 +156,7 @@ export async function readLedgerDb(tenant: string, on?: Db): Promise<LedgerEntry
   const rows = await q
     .select({
       at: ledger.at, kind: ledger.kind, usd: ledger.usd, cost: ledger.cost, workspace: ledger.workspace, runId: ledger.runId, note: ledger.note, meter: ledger.meter,
-      key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
+      receipt: ledger.receipt, key: ledger.key, split: ledger.split, flow: ledger.flow, agents: ledger.agents, waived: ledger.waived, carriedUsd: ledger.carriedUsd, reason: ledger.reason, pricingVersion: ledger.pricingVersion, bucket: ledger.bucket, payer: ledger.payer,
       draw: ledger.draw, pots: ledger.pots, id: ledger.id, landedAt: ledger.landedAt, runTotalUsd: ledger.runTotalUsd, executions: ledger.executions,
     })
     .from(ledger)
