@@ -812,6 +812,15 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       if (doc) statements.push({ text: DOC_UPSERT, values: [tenant, workspace, doc.kind, doc.key, JSON.stringify(doc.data)] });
       pgSync(statements, { fence: held.getStore() });
     },
+    hasFlowCursor(tenant, workspace, name) {
+      return pgSyncOne("SELECT 1 FROM flow_state WHERE tenant = $1 AND workspace = $2 AND (flow = $3 OR starts_with(flow, $3 || '@')) LIMIT 1", [tenant, workspace, name]).rows.length > 0;
+    },
+    fileRename(tenant, workspace, moves) {
+      pgSync([{
+        text: 'UPDATE workspace_files f SET path = m.new_path FROM unnest($3::text[], $4::text[]) AS m(old_path, new_path) WHERE f.tenant = $1 AND f.workspace = $2 AND f.path = m.old_path',
+        values: [tenant, workspace, moves.map(m => m.from), moves.map(m => m.to)],
+      }], { fence: held.getStore() });
+    },
     fileDelete(tenant, workspace, path) {
       return one("DELETE FROM workspace_files WHERE tenant = $1 AND workspace = $2 AND path = $3", [tenant, workspace, path]).rowCount > 0;
     },
