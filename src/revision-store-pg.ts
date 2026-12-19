@@ -312,6 +312,11 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         await c.query(`UPDATE workspace_heads SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
         await c.query(`UPDATE workspace_revisions SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
         await c.query(`UPDATE workspace_ops SET workspace=$3 WHERE tenant=$1 AND workspace=$2`, [tenant, from, to]);
+        await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
+        await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND project=$2", [tenant, from]);
+        await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
+          SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'
+          UNION ALL SELECT $1,$3,revision_id,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'`, [tenant, from, to]);
       });
     },
     async manifestIds(tenant, opts = {}) {
@@ -342,7 +347,8 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         const h = await c.query<{ revision_id: string }>(`SELECT revision_id FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope=$3 FOR UPDATE`, [tenant, workspace, scope]);
         const head = h.rows[0]?.revision_id ?? null;
         const gone = await c.query<{ id: string }>(
-          `DELETE FROM workspace_revisions WHERE tenant=$1 AND workspace=$2 AND scope=$3 AND id = ANY($4::text[]) AND ($5::text IS NULL OR id <> $5) RETURNING id`,
+          `DELETE FROM workspace_revisions WHERE tenant=$1 AND workspace=$2 AND scope=$3 AND id = ANY($4::text[]) AND ($5::text IS NULL OR id <> $5)
+             AND NOT EXISTS (SELECT 1 FROM organization_repo_outbox pending WHERE pending.revision=workspace_revisions.id) RETURNING id`,
           [tenant, workspace, scope, ids, head],
         );
         if (gone.rows.length) {
@@ -375,6 +381,10 @@ async function inTx<T>(pool: Pool, fn: (c: PoolClient) => Promise<T>): Promise<T
  *  revisions held, in the caller's transaction. Returns the revisions removed. */
 async function dropRows(c: PoolClient, tenant: string, workspace: string | undefined, opts: { keepFiles?: boolean } = {}): Promise<number> {
   const w = workspace ?? null;
+  await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
+  await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
+  if (w && !opts.keepFiles) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
+    SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
     AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions

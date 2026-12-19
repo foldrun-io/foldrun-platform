@@ -5,7 +5,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { s3Config, s3Request } from "../../foldrun-core/src/storage.ts";
 import { ormRequired, tx } from "./db.ts";
-import { auditLog, organizationRepos as repos, organizationRepoOutbox as outbox, repoPushJobs } from "./schema.ts";
+import { platformMarks, auditLog, organizationRepos as repos, organizationRepoOutbox as outbox, repoPushJobs } from "./schema.ts";
 
 export type RepoHead = typeof repos.$inferSelect;
 export async function organizationRepo(tenant: string): Promise<RepoHead> {
@@ -60,7 +60,7 @@ export class RepoRace extends Error {
 }
 
 export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, change: {
-  actor: string; projects: string[]; outboxId?: number; push?: boolean;
+  actor: string; projects: string[]; outboxId?: number; localReceipt?: string; push?: boolean;
 }, signal?: AbortSignal) {
   const version = await writeBundle(base, bytes, signal);
   const next = { generation: base.generation + 1, mainSha: sha, bytes: bytes.length, bundleVersion: version };
@@ -78,6 +78,7 @@ export async function publishBundle(base: RepoHead, sha: string, bytes: Buffer, 
       if (change.outboxId !== undefined) {
         const taken = await db.delete(outbox).where(and(eq(outbox.tenant, base.tenant), eq(outbox.id, change.outboxId))).returning({ id: outbox.id });
         if (!taken.length) throw new RepoRace();
+        if (change.localReceipt) await db.update(platformMarks).set({ data: true }).where(and(eq(platformMarks.tenant, base.tenant), eq(platformMarks.kind, "organization-git-local"), eq(platformMarks.key, change.localReceipt)));
       }
       if (change.push) {
         const delivery = "foldrun:" + base.id + ":" + next.generation;

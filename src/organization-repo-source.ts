@@ -1,23 +1,28 @@
 import fs from "node:fs";
 import path from "node:path";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, notInArray } from "drizzle-orm";
 import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, listWorkspaceNames, listWorkspaceFiles, workspaceDir } from "../../foldrun-core/src/store.ts";
-import { fileBytes, isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
+import { snapshotAtLocal } from "../../foldrun-core/src/history.ts";
+import { pgSync } from "./pg-sync.ts";
+import { isSourcePath } from "../../foldrun-core/src/deploy.ts";
+import { deployGeneration } from "../../foldrun-core/src/deploy-journal.ts";
+import { deployFile, type DeployFile, fileBytes, isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
 import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
 import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
 import { snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { readPlain } from "../../foldrun-core/src/safe-open.ts";
 import { ormRequired } from "./db.ts";
-import { organizationRepos, organizationRepoOutbox as outbox } from "./schema.ts";
+import { platformMarks, organizationRepos, organizationRepoOutbox as outbox } from "./schema.ts";
 import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
 import { organizationRepo, publishBundle, readBundle, type RepoHead } from "./organization-repo.ts";
 
 function projectSource(rel: string) {
-  return !isPlatformPath(rel) && !isRuntimeDataPath(rel);
+  return isSourcePath(rel) && !isPlatformPath(rel) && !isRuntimeDataPath(rel);
 }
 
 type Entry = { path: string; bytes: Buffer; executable?: boolean };
 function* seedEntries(tenant: string): Generator<Entry> {
+  const generation = deployGeneration(accountDir(tenant));
   ensureAccountFiles(tenant);
   const account = accountDir(tenant);
   const agents = fs.existsSync(path.join(account, "AGENTS.md")) ? "AGENTS.md" : "project.md";
@@ -34,10 +39,14 @@ function* seedEntries(tenant: string): Generator<Entry> {
   }
   for (const project of listWorkspaceNames(tenant)) {
     const dir = workspaceDir(tenant, project);
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid Project directory");
+    const projectGeneration = deployGeneration(dir);
     const files = listWorkspaceFiles(tenant, project, { skillAssets: true, retiredScripts: "readable" }).filter(projectSource);
     if (!files.length) yield { path: "projects/" + project + "/.gitkeep", bytes: Buffer.alloc(0) };
     for (const rel of files) yield { path: "projects/" + project + "/" + rel, bytes: read(dir, rel), executable: !!(fs.statSync(path.join(dir, rel)).mode & 0o111) };
+    if (projectGeneration !== deployGeneration(dir)) throw new Error("Project source changed while seeding");
   }
+  if (generation !== deployGeneration(account)) throw new Error("Organization source changed while seeding");
 }
 
 async function stage(git: PrivateGit, entries: Iterable<Entry>) {
@@ -74,8 +83,42 @@ export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
   return base;
 }
 
+/** On a database install serving history from disk, save the exact source
+ * with the outbox entry while the revision writer still holds its lock.
+ * The receipt survives acknowledgment so replay of an intent stays idempotent. */
+export function enqueueLocalRevision(tenant: string, project: string, id: string, by: string) {
+  const revision = "local:" + JSON.stringify([tenant, project, id]);
+  const snapshot = snapshotAtLocal(tenant, project, id);
+  if (!snapshot) throw new Error("Local source revision unavailable");
+  const files = project === "@library" ? snapshot.map(f => ({ ...f, path: "library/" + f.path })) : snapshot.filter(f => projectSource(f.path));
+  if (project === "@library") {
+    const dir = accountDir(tenant);
+    const file = path.join(dir, "AGENTS.md");
+    if (fs.existsSync(file)) files.push(deployFile("AGENTS.md", readPlain(file, { root: dir, noParentLinks: true })));
+  }
+  pgSync([
+    { text: "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", values: ["organization-source:" + tenant] },
+    { text: `WITH receipt AS (
+        INSERT INTO platform_marks (tenant, kind, key, data) VALUES ($1,'organization-git-local',$3,$5::jsonb)
+        ON CONFLICT DO NOTHING RETURNING key)
+      INSERT INTO organization_repo_outbox (tenant,project,revision,author) SELECT $1,$2,key,$4 FROM receipt`,
+      values: [tenant, project, revision, by, JSON.stringify(files)] },
+  ]);
+}
+
+async function sourceFiles(tenant: string, project: string, revision: string) {
+  if (!revision.startsWith("local:")) return snapshotFiles(tenant, project, revision);
+  const [receipt] = await ormRequired().select({ data: platformMarks.data }).from(platformMarks).where(and(
+    eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-local"), eq(platformMarks.key, revision)));
+  return Array.isArray(receipt?.data) ? receipt.data as DeployFile[] : null;
+}
+
+// Keep a temporarily unavailable Organization in order without stalling other Organizations.
+const retryAfter = new Map<string, number>();
 export async function commitNextSource() {
-  const [entry] = await ormRequired().select().from(outbox).orderBy(asc(outbox.id)).limit(1);
+  for (const [tenant, at] of retryAfter) if (at <= Date.now()) retryAfter.delete(tenant);
+  const waiting = [...retryAfter.keys()];
+  const [entry] = await ormRequired().select().from(outbox).where(waiting.length ? notInArray(outbox.tenant, waiting) : undefined).orderBy(asc(outbox.id)).limit(1);
   if (!entry) {
     const [empty] = await ormRequired().select({ tenant: organizationRepos.tenant }).from(organizationRepos).where(eq(organizationRepos.generation, 0)).limit(1);
     if (empty) await withGit(null, new AbortController().signal, git => loadOrganizationMain(git, empty.tenant));
@@ -84,21 +127,21 @@ export async function commitNextSource() {
   await withGit(null, new AbortController().signal, async git => {
     const base = await loadOrganizationMain(git, entry.tenant);
     const movedAway = entry.revision.startsWith("move-away:");
-    const files = movedAway ? [] : await snapshotFiles(entry.tenant, entry.project, entry.revision);
+    const files = movedAway ? [] : await sourceFiles(entry.tenant, entry.project, entry.revision);
     if (!files) throw new Error("Source revision unavailable");
     const prefix = entry.project === "@library" ? "library/" : "projects/" + entry.project + "/";
     await git.command(["read-tree", "refs/heads/main"]);
     const old = await git.command(["ls-files", "-z", "--", prefix, ...(entry.project === "@library" ? ["AGENTS.md"] : [])]);
-    const removals = old.toString().split("\0").filter(Boolean).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
+    const removals = old.toString().split("\0").filter(p => p && (movedAway || entry.project === "@library" || p === prefix + ".gitkeep" || projectSource(p.slice(prefix.length)))).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
     await git.command(["update-index", "-z", "--index-info"], Buffer.from(removals.join("")));
     const entries = files.filter(f => entry.project === "@library" ? f.path === "AGENTS.md" || f.path.startsWith("library/") : projectSource(f.path)).map(f => ({
-      path: entry.project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (entry.project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f),
+      path: entry.project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (entry.project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f), executable: /(?:^|\/)scripts\//.test(f.path) || /^(?:library\/)?tools\//.test(f.path) && !f.path.endsWith(".md"),
     }));
-    if (!entries.length && !movedAway) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0) });
+    if (!entries.length && !movedAway) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0), executable: false });
     await stage(git, entries);
     const sha = await commitIndex(git, base, entry.author, "Update " + entry.project + " from revision " + entry.revision);
-    await publishBundle(base, sha, await git.bundle(), { actor: entry.author, projects: [], outboxId: entry.id }, git.signal);
-  });
+    await publishBundle(base, sha, await git.bundle(), { actor: entry.author, projects: [], outboxId: entry.id, localReceipt: entry.revision.startsWith("local:") ? entry.revision : undefined }, git.signal);
+  }).catch(error => { retryAfter.set(entry.tenant, Date.now() + 5000); throw error; });
 }
 
 export async function pendingSource(tenant: string) {

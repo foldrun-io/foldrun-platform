@@ -422,6 +422,7 @@ export async function switchMove(tx: Db, move: MoveOffer) {
   await setPaused(source, project, { resume: { by: "Project move" } }, tx);
   const actor = live.acceptedBy!;
   // Revision ownership and the Git work naming that revision switch together.
+  for (const tenant of [source, target].sort()) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + tenant}, 0))`);
   await tx.execute(sql`DELETE FROM organization_repo_outbox WHERE tenant=${source} AND project=${project}`);
   await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
     SELECT ${target}, ${name}, revision_id, ${actor} FROM workspace_heads
