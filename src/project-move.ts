@@ -27,7 +27,7 @@ import { readPlainAsync } from "../../foldrun-core/src/safe-open.ts";
 import { LIBRARY_KINDS, listLibrary } from "../../foldrun-core/src/library.ts";
 import type { Pool } from "pg";
 
-// Tables scoped directly by tenant + workspace (project on repo_push_jobs). The metadata query below
+// Tables scoped directly by tenant + workspace (project on the repository queues). The metadata query below
 // detects additions to this list, even when the server is ahead of this code.
 const projectTables = {
   a2a_tasks: ["a2a_tasks", "moves", "active_work", "state = 'admitting'"],
@@ -39,6 +39,7 @@ const projectTables = {
   ledger: ["billing_history", "stays"],
   queue: ["queue", "revoked", "live_runs"],
   records_routing: ["record_routing", "stays", "unsupported_layout", "state NOT IN ('files', 'database')"],
+  organization_repo_outbox: ["organization_repo_outbox", "stays", "active_work"],
   repo_push_jobs: ["repo_push_jobs", "stays", "active_work", "status IN ('queued', 'in_progress')"],
   reservations: ["billing_holds", "stays", "unsettled_charges"],
   restore_requests: ["restore_requests", "stays"],
@@ -169,7 +170,7 @@ async function databaseInventory(sql: Query, tenant: string, project: string, fi
     const [, , blocker, condition = "true"] = rule as readonly [string, MoveDisposition, MoveBlocker?, string?];
     return `SELECT '${table}' AS name, count(*)::int AS count,
       ${blocker ? `(count(*) FILTER (WHERE ${condition}))::int` : "0"} AS blocked
-      FROM ${table} WHERE tenant = $1 AND ${table === "repo_push_jobs" ? "project" : "workspace"} = $2`;
+      FROM ${table} WHERE tenant = $1 AND ${(table === "repo_push_jobs" || table === "organization_repo_outbox") ? "project" : "workspace"} = $2`;
   });
   const { rows } = await query<{ name: keyof typeof projectTables; count: number; blocked: number }>(counts.join(" UNION ALL "));
   for (const { name, count, blocked } of rows) {
@@ -218,6 +219,7 @@ async function databaseInventory(sql: Query, tenant: string, project: string, fi
     UNION ALL SELECT 'organization_keys', count(*)::int, 0 FROM api_keys WHERE tenant=$1 AND workspaces IS NULL AND a2a IS NULL AND scope IS NULL
       AND revoked_at IS NULL AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at>now()) AND $2<>''
     UNION ALL SELECT 'organization_connections', count(*)::int, 0 FROM oauth_connections WHERE tenant=$1 AND split_part(key,'/',1)='@account' AND $2<>''
+    UNION ALL SELECT 'organization_repos', count(*)::int, 0 FROM organization_repos WHERE tenant=$1 AND $2<>''
     UNION ALL SELECT 'org_repo_connections', count(*)::int, 0 FROM repo_connections WHERE tenant=$1 AND $2<>''
     UNION ALL SELECT 'gitlab_repo_hooks', count(*)::int, 0 FROM gitlab_repo_hooks WHERE tenant=$1 AND $2<>''
     UNION ALL SELECT 'org_repo_deliveries', count(*)::int, 0 FROM repo_deliveries WHERE tenant=$1 AND $2<>''
@@ -242,7 +244,7 @@ async function databaseInventory(sql: Query, tenant: string, project: string, fi
     else if (name.startsWith("unsettled_")) block("unsettled_charges", count);
     else if (name === "oauth_connections") add(name, "reconnect", count);
     else if (["upload_tickets", "member_grants", "scoped_invites", "subscription_filters", "session_bindings", "message_claims"].includes(name)) add(name, "revoked", count);
-    else if (["audit_history", "login_sessions", "organization_backups", "organization_keys", "organization_connections", "org_repo_connections", "org_repo_deliveries", "gitlab_repo_hooks"].includes(name)) add(name, "stays", count);
+    else if (["audit_history", "login_sessions", "organization_backups", "organization_keys", "organization_connections", "organization_repos", "org_repo_connections", "org_repo_deliveries", "gitlab_repo_hooks"].includes(name)) add(name, "stays", count);
     else add(name, "moves", count, bytes ? { bytes } : undefined);
   }
 

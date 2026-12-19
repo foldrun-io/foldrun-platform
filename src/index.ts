@@ -31,6 +31,7 @@ import { setVaultStore } from "../../foldrun-core/src/secrets.ts";
 import { pgVaultStore } from "./vault-pg.ts";
 import { databaseEnabled, db } from "./db.ts";
 import { pgRecords, recordsInDatabase } from "./records-pg.ts";
+import { enqueueLocalRevision } from "./organization-repo-source.ts";
 import { pgRevisionStore } from "./revision-store-pg.ts";
 import { pgBlobPins } from "./blob-pins.ts";
 import { blobStore } from "../../foldrun-core/src/blob-store.ts";
@@ -140,6 +141,7 @@ export function installPlatform(): void {
     setRevisionBackend(
       { blobs: blobStore(), revisions: pgRevisionStore(), pins: pgBlobPins() },
       {
+        localRevision: enqueueLocalRevision,
         journal: () => setting("revisions.journal") === true,
         read: () => setting("revisions.read") === true,
         // How many state/ checkpoints stay (state-retention.ts); read per call.

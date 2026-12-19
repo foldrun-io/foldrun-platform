@@ -2885,3 +2885,21 @@ export const gitlabRepoHooks = pgTable("gitlab_repo_hooks", {
   hookId: text("hook_id").notNull(),
   sealed: text("sealed").notNull(),
 }, t => [uniqueIndex("gitlab_repo_hooks_repo").on(t.connectionId, t.repoId)]);
+
+/** The tenant is the routing name. Only the generated repository id appears in object keys. */
+export const organizationRepos = pgTable("organization_repos", {
+  id: text("id").primaryKey(),
+  tenant: text("tenant").notNull().unique(),
+  generation: bigint("generation", { mode: "number" }).notNull().default(0),
+  mainSha: text("main_sha"),
+  bundleVersion: text("bundle_version"),
+  bytes: integer("bytes").notNull().default(0),
+});
+
+export const organizationRepoOutbox = pgTable("organization_repo_outbox", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  tenant: text("tenant").notNull(),
+  project: text("project").notNull(),
+  revision: text("revision").notNull().unique(),
+  author: text("author").notNull(),
+}, t => [index("organization_repo_outbox_tenant").on(t.tenant, t.id)]);

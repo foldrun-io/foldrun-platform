@@ -22,7 +22,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { orm, databaseEnabled } from "./db.ts";
-import { auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
+import { organizationRepos, organizationRepoOutbox, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
@@ -292,6 +292,10 @@ async function deleteTenantRest(tenant: string, opts: { confirm: string; by: str
   // What it chose to run its models on (foldrun's models or its own key).
   await deleteModelChoice(tenant).catch(() => {});
   // Its GitHub / GitLab connections (repo-connections.ts): a name given again connects afresh.
+  if (databaseEnabled()) await orm()!.transaction(async db => {
+    await db.delete(organizationRepoOutbox).where(eq(organizationRepoOutbox.tenant, tenant));
+    await db.delete(organizationRepos).where(eq(organizationRepos.tenant, tenant));
+  });
   await deleteTenantRepoConnections(tenant).catch((err) => opsError("tenant_delete.repo_connections_failed", err, { tenant }));
   // Its home brand (foldrun or CloudAgent): a name given again starts afresh.
   await deleteTeamBrand(tenant).catch(() => {});

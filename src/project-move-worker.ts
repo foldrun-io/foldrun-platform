@@ -52,7 +52,7 @@ const allowedImpact = new Set([
   "message_claims", "shared_grants", "session_trust", "start_claims", "run_executions", "model_usage",
   "secret_grants", "dynamic_secret_references", "inherited_library", "oauth_connections", "repo_link",
   "a2a_publications", "a2a_tasks", "inbound_endpoints", "email_callbacks", "trigger_definitions",
-  "trigger_history", "inbound_ids", "notify_config", "notify_history", "org_repo_connections", "org_repo_deliveries", "repo_push_jobs", "gitlab_repo_hooks",
+  "trigger_history", "inbound_ids", "notify_config", "notify_history", "org_repo_connections", "org_repo_deliveries", "repo_push_jobs", "organization_repo_outbox", "organization_repos", "gitlab_repo_hooks",
   "audit_history", "upload_tickets", "avatar", "assistant_history", "extract_jobs", "eval_history", "socket_clients",
   "notification_preferences", "restore_requests",
 ]);
@@ -421,6 +421,14 @@ export async function switchMove(tx: Db, move: MoveOffer) {
   `);
   await setPaused(source, project, { resume: { by: "Project move" } }, tx);
   const actor = live.acceptedBy!;
+  // Revision ownership and the Git work naming that revision switch together.
+  for (const tenant of [source, target].sort()) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + tenant}, 0))`);
+  await tx.execute(sql`DELETE FROM organization_repo_outbox WHERE tenant=${source} AND project=${project}`);
+  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+    SELECT ${target}, ${name}, revision_id, ${actor} FROM workspace_heads
+    WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
+  await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+    VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
   await setPaused(target, name, { pause: {
     by: actor, reason: "Project move setup", since: new Date(live.execution.startedAt).toISOString(),
   } }, tx);

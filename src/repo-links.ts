@@ -8,6 +8,10 @@
 // secret is in it: the connection's id, the repository's name and id, the
 // branch, source folder, deployment preference, who linked it and when.
 
+import { randomBytes } from "node:crypto";
+import { replaceSource } from "../../foldrun-core/src/deploy-journal.ts";
+import { newRevisionId } from "../../foldrun-core/src/history.ts";
+import { withSourceLock } from "../../foldrun-core/src/source-lock.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { workspaceDir, listWorkspaces } from "../../foldrun-core/src/store.ts";
@@ -56,11 +60,14 @@ export function isRepoLink(v: unknown): v is RepoLink {
 }
 
 /** The project's link, or null (none, or a file that does not read as one). */
-export function readRepoLink(tenant: string, workspace: string): RepoLink | null {
+export function readRepoLink(tenant: string, workspace: string, strict = false): RepoLink | null {
   try {
     const v = JSON.parse(fs.readFileSync(file(tenant, workspace), "utf8")) as unknown;
-    return isRepoLink(v) ? v : null;
-  } catch {
+    if (isRepoLink(v)) return v;
+    if (strict) throw new Error("Project repository link is unreadable");
+    return null;
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return null;
   }
 }
@@ -74,22 +81,25 @@ export function writeRepoLink(tenant: string, workspace: string, link: RepoLink)
 }
 
 /** Unlink the project. Answers whether it had a link. */
-export function clearRepoLink(tenant: string, workspace: string): boolean {
-  try {
-    fs.unlinkSync(file(tenant, workspace));
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw err;
-  }
+export function clearRepoLink(tenant: string, workspace: string, by = "system"): boolean {
+  if (!fs.existsSync(file(tenant, workspace))) return false;
+  replaceSource(workspaceDir(tenant, workspace), [REPO_LINK_FILE], [], new Map(), {
+    tenant, scope: workspace, files: [], meta: {
+      id: newRevisionId(), operationId: randomBytes(12).toString("hex"), commit: null,
+      by, message: "Return Project source to the Organization repository", forceRevision: true,
+    },
+  });
+  return true;
 }
 
 /** A connection went: every project of the team linked through it is unlinked. Answers which. */
-export function clearLinksOfConnection(tenant: string, connectionId: string): string[] {
+export async function clearLinksOfConnection(tenant: string, connectionId: string, by = "system"): Promise<string[]> {
   const gone: string[] = [];
   for (const w of listWorkspaces(tenant)) {
-    const l = readRepoLink(tenant, w.name);
-    if (l?.connectionId === connectionId && clearRepoLink(tenant, w.name)) gone.push(w.name);
+    await withSourceLock(tenant, w.name, async () => {
+      const link = readRepoLink(tenant, w.name, true);
+      if (link?.connectionId === connectionId && clearRepoLink(tenant, w.name, by)) gone.push(w.name);
+    });
   }
   return gone;
 }

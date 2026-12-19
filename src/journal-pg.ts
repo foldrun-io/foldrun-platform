@@ -13,17 +13,17 @@
 // pod, which is what "left by a process that died" is measured against.
 
 import type { JournalRecord, JournalStore } from "../../foldrun-core/src/journal-store.ts";
-import { pgSyncOne } from "./pg-sync.ts";
+import { pgSync, pgSyncOne } from "./pg-sync.ts";
 
 export function pgJournalStore(): JournalStore {
   return {
     kind: "database",
     put(rec) {
-      pgSyncOne(
-        `INSERT INTO revision_journal (tenant, workspace, entry_id, entry) VALUES ($1, $2, $3, $4::jsonb)
-         ON CONFLICT (tenant, workspace, entry_id) DO NOTHING`,
-        [rec.tenant, rec.workspace, rec.id, JSON.stringify(rec)],
-      );
+      pgSync([
+        { text: "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", values: ["organization-source:" + rec.tenant] },
+        { text: `INSERT INTO revision_journal (tenant, workspace, entry_id, entry) VALUES ($1, $2, $3, $4::jsonb)
+          ON CONFLICT (tenant, workspace, entry_id) DO NOTHING`, values: [rec.tenant, rec.workspace, rec.id, JSON.stringify(rec)] },
+      ]);
       return rec.id;
     },
     remove(tenant, workspace, handle) {
