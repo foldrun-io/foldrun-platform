@@ -558,13 +558,14 @@ test("Messages batches through the HTTP door and competing Postgres workers", { 
     await tick();
     assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
     balance = 0;
-    const no = await create([item("wallet")]);
-    await tick();
-    await ended(no.id);
-    assert.equal((await results(no.id)).wallet.error.error.type, "billing_error");
-    await tick();
-    assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
-    balance = 100;
+    try {
+      const no = await request("POST", "", { requests: [item("wallet")] });
+      assert.equal(no.status, 402, "an empty wallet is refused at create, as a direct call is");
+      await tick();
+      assert.equal(Number(((await spend()) - before).toFixed(6)), 0.0109);
+    } finally {
+      balance = 100;
+    }
   });
 
   await t.test("a slow busy follow-up preserves Retry-After and resumes the tool conversation once", async t => {
