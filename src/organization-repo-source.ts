@@ -1,18 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, notInArray } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
 import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, listWorkspaceNames, listWorkspaceFiles, workspaceDir } from "../../foldrun-core/src/store.ts";
-import { snapshotAtLocal } from "../../foldrun-core/src/history.ts";
+import { readRevisionLocal, snapshotAtLocal } from "../../foldrun-core/src/history.ts";
 import { pgSync } from "./pg-sync.ts";
 import { isSourcePath } from "../../foldrun-core/src/deploy.ts";
 import { deployGeneration } from "../../foldrun-core/src/deploy-journal.ts";
 import { deployFile, type DeployFile, fileBytes, isSkillAsset } from "../../foldrun-core/src/deploy-file.ts";
 import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
 import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
-import { snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
+import { readRevisionDetail, snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { readPlain } from "../../foldrun-core/src/safe-open.ts";
 import { ormRequired } from "./db.ts";
-import { platformMarks, organizationRepos, organizationRepoOutbox as outbox } from "./schema.ts";
+import { platformMarks, organizationRepos, repoPushJobs, organizationRepoOutbox as outbox } from "./schema.ts";
 import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
 import { organizationRepo, publishBundle, readBundle, type RepoHead } from "./organization-repo.ts";
 
@@ -96,21 +96,65 @@ export function enqueueLocalRevision(tenant: string, project: string, id: string
     const file = path.join(dir, "AGENTS.md");
     if (fs.existsSync(file)) files.push(deployFile("AGENTS.md", readPlain(file, { root: dir, noParentLinks: true })));
   }
+  const detail = readRevisionLocal(tenant, project, id);
+  if (!detail) throw new Error("Local source revision unavailable");
+  const changed = localChangedPaths(project, detail);
   pgSync([
     { text: "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", values: ["organization-source:" + tenant] },
     { text: `WITH receipt AS (
         INSERT INTO platform_marks (tenant, kind, key, data) VALUES ($1,'organization-git-local',$3,$5::jsonb)
         ON CONFLICT DO NOTHING RETURNING key)
       INSERT INTO organization_repo_outbox (tenant,project,revision,author) SELECT $1,$2,key,$4 FROM receipt`,
-      values: [tenant, project, revision, by, JSON.stringify(files)] },
+      values: [tenant, project, revision, by, JSON.stringify({ files, changed })] },
   ]);
 }
 
-async function sourceFiles(tenant: string, project: string, revision: string) {
-  if (!revision.startsWith("local:")) return snapshotFiles(tenant, project, revision);
+function localChangedPaths(project: string, detail: { files: { path: string }[] }) {
+  return detail.files.map(f => project === "@library" && f.path !== "AGENTS.md" ? "library/" + f.path : f.path);
+}
+
+type SourceRevision = { files: DeployFile[]; changed?: string[] };
+async function sourceFiles(tenant: string, project: string, revision: string, pendingPush: boolean): Promise<SourceRevision | null> {
+  if (!revision.startsWith("local:")) {
+    const files = await snapshotFiles(tenant, project, revision);
+    if (!files) return null;
+    if (!pendingPush) return { files };
+    const detail = await readRevisionDetail(tenant, project, revision);
+    if (!detail) throw new Error("Source revision unavailable");
+    return { files, changed: detail.files.map(f => f.path) };
+  }
   const [receipt] = await ormRequired().select({ data: platformMarks.data }).from(platformMarks).where(and(
     eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-local"), eq(platformMarks.key, revision)));
-  return Array.isArray(receipt?.data) ? receipt.data as DeployFile[] : null;
+  const data = receipt?.data;
+  // Older queued receipts carry only the snapshot. Recover the change list
+  // from the recorded revision when an unapplied push needs it.
+  if (Array.isArray(data)) {
+    if (!pendingPush) return { files: data as DeployFile[] };
+    const localId = JSON.parse(revision.slice("local:".length))[2];
+    const detail = readRevisionLocal(tenant, project, localId);
+    if (!detail) throw new Error("Local source revision unavailable");
+    return { files: data as DeployFile[], changed: localChangedPaths(project, detail) };
+  }
+  if (!data || typeof data !== "object" || !("files" in data) || !Array.isArray(data.files)) return null;
+  return data as SourceRevision;
+}
+
+// A queued push is already on main but absent from the live snapshot. Apply
+// only the revision's edits to that tree, preserving unrelated pushed paths.
+export async function stageSourceRevision(git: PrivateGit, project: string, files: DeployFile[], movedAway: boolean, changed?: string[]) {
+  const prefix = project === "@library" ? "library/" : "projects/" + project + "/";
+  await git.command(["read-tree", "refs/heads/main"]);
+  const old = await git.command(["ls-files", "-z", "--", prefix, ...(project === "@library" ? ["AGENTS.md"] : [])]);
+  const tracked = old.toString().split("\0").filter(Boolean);
+  const edits = changed ? new Set(changed) : null;
+  const relevant = (p: string) => !edits || edits.has(project === "@library" ? p : p.slice(prefix.length));
+  const removals = tracked.filter(p => relevant(p) && (movedAway || project === "@library" || p === prefix + ".gitkeep" || projectSource(p.slice(prefix.length)))).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
+  await git.command(["update-index", "-z", "--index-info"], Buffer.from(removals.join("")));
+  const entries = files.filter(f => !edits || edits.has(f.path)).filter(f => project === "@library" ? f.path === "AGENTS.md" || f.path.startsWith("library/") : projectSource(f.path)).map(f => ({
+    path: project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f), executable: /(?:^|\/)scripts\//.test(f.path) || /^(?:library\/)?tools\//.test(f.path) && !f.path.endsWith(".md"),
+  }));
+  if (!entries.length && !movedAway && !tracked.some(p => !relevant(p))) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0), executable: false });
+  await stage(git, entries);
 }
 
 // Keep a temporarily unavailable Organization in order without stalling other Organizations.
@@ -127,18 +171,12 @@ export async function commitNextSource() {
   await withGit(null, new AbortController().signal, async git => {
     const base = await loadOrganizationMain(git, entry.tenant);
     const movedAway = entry.revision.startsWith("move-away:");
-    const files = movedAway ? [] : await sourceFiles(entry.tenant, entry.project, entry.revision);
-    if (!files) throw new Error("Source revision unavailable");
-    const prefix = entry.project === "@library" ? "library/" : "projects/" + entry.project + "/";
-    await git.command(["read-tree", "refs/heads/main"]);
-    const old = await git.command(["ls-files", "-z", "--", prefix, ...(entry.project === "@library" ? ["AGENTS.md"] : [])]);
-    const removals = old.toString().split("\0").filter(p => p && (movedAway || entry.project === "@library" || p === prefix + ".gitkeep" || projectSource(p.slice(prefix.length)))).map(p => "0 " + "0".repeat(40) + "\t" + p + "\0");
-    await git.command(["update-index", "-z", "--index-info"], Buffer.from(removals.join("")));
-    const entries = files.filter(f => entry.project === "@library" ? f.path === "AGENTS.md" || f.path.startsWith("library/") : projectSource(f.path)).map(f => ({
-      path: entry.project === "@library" && f.path === "AGENTS.md" ? f.path : prefix + (entry.project === "@library" ? f.path.replace(/^library\//, "") : f.path), bytes: fileBytes(f), executable: /(?:^|\/)scripts\//.test(f.path) || /^(?:library\/)?tools\//.test(f.path) && !f.path.endsWith(".md"),
-    }));
-    if (!entries.length && !movedAway) entries.push({ path: prefix + ".gitkeep", bytes: Buffer.alloc(0), executable: false });
-    await stage(git, entries);
+    const [waiting] = await ormRequired().select({ id: repoPushJobs.id }).from(repoPushJobs).where(and(
+      eq(repoPushJobs.tenant, entry.tenant), eq(repoPushJobs.project, entry.project), eq(repoPushJobs.repoId, base.id),
+      eq(repoPushJobs.provider, "foldrun"), inArray(repoPushJobs.status, ["queued", "in_progress"]))).limit(1);
+    const source: SourceRevision | null = movedAway ? { files: [] } : await sourceFiles(entry.tenant, entry.project, entry.revision, !!waiting);
+    if (!source) throw new Error("Source revision unavailable");
+    await stageSourceRevision(git, entry.project, source.files, movedAway, waiting ? source.changed : undefined);
     const sha = await commitIndex(git, base, entry.author, "Update " + entry.project + " from revision " + entry.revision);
     await publishBundle(base, sha, await git.bundle(), { actor: entry.author, projects: [], outboxId: entry.id, localReceipt: entry.revision.startsWith("local:") ? entry.revision : undefined }, git.signal);
   }).catch(error => { retryAfter.set(entry.tenant, Date.now() + 5000); throw error; });
