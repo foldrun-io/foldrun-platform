@@ -100,3 +100,18 @@ test("receive refuses a small pack whose objects inflate past the repository lim
     if (prior === undefined) delete process.env.FOLDRUN_GIT_REPO_BYTES; else process.env.FOLDRUN_GIT_REPO_BYTES = prior;
   }
 });
+
+test("organization Git is off unless git.enabled says on", async () => {
+  const { gitEnabled, assertGitEnabled } = await import("../src/git-rpc.ts");
+  const prior = process.env.FOLDRUN_GIT_ENABLED;
+  try {
+    delete process.env.FOLDRUN_GIT_ENABLED;
+    assert.equal(gitEnabled(), false);
+    assert.throws(() => assertGitEnabled(), (err: Error & { status?: number }) => err.status === 404 && /turned off/.test(err.message));
+    process.env.FOLDRUN_GIT_ENABLED = "1";
+    assert.equal(gitEnabled(), true);
+    assert.doesNotThrow(() => assertGitEnabled());
+  } finally {
+    if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior;
+  }
+});
