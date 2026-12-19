@@ -48,7 +48,7 @@ import { libraryDir, LIBRARY_KINDS as SHELVES } from "../../../foldrun-core/src/
 import { runToolLoop, type LoopTool } from "../../../foldrun-core/src/tool-loop.ts";
 import { recordRunCost } from "../ledger.ts";
 import { billing } from "../billing.ts";
-import { requireSubscription } from "../entitlement.ts";
+import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
 import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
@@ -810,7 +810,7 @@ export const mockRunner: AssistantRunner = async ({ prompt, tools, onText }) => 
 export function paidByPlatform(tenant: string, workspace: string): boolean {
   if (runner() !== modelRunner) return false;
   try {
-    return draftModelEnv(tenant, workspace).supply === "platform";
+    return draftModelEnv(tenant, workspace).supply !== "provider";
   } catch {
     return false; // askAssistant refuses it with the reason
   }
@@ -879,12 +879,10 @@ export async function askAssistant(
   const run = runner();
   // The platform pays on its own credential, so the balance is asked first,
   // as a run's start asks. A provider of the account's own is its own bill.
-  // A subscription first (23 Nov 2026): a balance alone does not pay.
   const brand: Brand = req.brand ?? (await teamBrand(tenant));
   if (paidByPlatform(tenant, workspace)) {
     try {
-      await requireSubscription(tenant);
-      await billing().assertFunds(tenant);
+      await requireCloudCredits(tenant, "assistant");
     } catch (err) {
       // The refusal a person reads, in the page's words (status and code kept).
       if (err instanceof Error && brand !== "foldrun") err.message = brandText(err.message, brand);

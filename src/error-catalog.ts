@@ -66,7 +66,7 @@ export const ERROR_CATALOG: Readonly<Record<string, CatalogEntry>> = {
   // Plan-neutral: a brand that sells no plan gets it too (owner, 15 Dec 2026); the message says whether a plan is offered.
   login_share: { fix: "Wait for the plan's window to reset, or take the way on the message names (a bigger plan, or a wallet top-up)", command: "koder billing plans", command_kind: "diagnose", docs: DOCS },
   payment_required: { fix: "Check your plan and wallet", command: "koder billing", command_kind: "diagnose", docs: DOCS },
-  plan_limit: { fix: "Move up to a larger plan, or remove one you no longer use", command: "foldrun organization limits", command_kind: "diagnose", docs: DOCS },
+  plan_limit: { fix: "Check the organization limit and free a place or request more room", command: "foldrun organization limits", command_kind: "diagnose", docs: DOCS },
   // How fast
   rate_limited: { fix: "Slow down and retry after the Retry-After seconds", docs: DOCS },
   too_many_open: { fix: "Wait for a call to finish, then retry", docs: DOCS },

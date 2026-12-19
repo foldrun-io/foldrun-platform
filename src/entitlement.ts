@@ -132,6 +132,17 @@ export async function requireSubscription(tenant: string, opts: { fresh?: boolea
   return e;
 }
 
+/** An assistant reply or flow draft runs in the cloud, including replies
+ * routed through the model gateway. Admission precedes queueing or inference. */
+export async function requireCloudCredits(tenant: string, purpose: string): Promise<void> {
+  try {
+    await requireSubscription(tenant, { fresh: true, door: "run" });
+    await billing().assertFunds(tenant);
+  } catch (err) {
+    await creditFailure(tenant, err, purpose);
+  }
+}
+
 /**
  * A queued run, again, as a worker is about to take compute for it: the
  * subscription may have ended, the allowance filled or extra usage reached

@@ -26,7 +26,7 @@ import path from "node:path";
 import { sql } from "drizzle-orm";
 import { databaseEnabled, ormRequired, tx, withNamedLock, type Db } from "./db.ts";
 import { rateLimit } from "./cache.ts";
-import { PlanLimitRefused, type PlanLimitsAnswer } from "./plan-limits.ts";
+import { PlanLimitRefused } from "./plan-limits.ts";
 import { opsError, opsLog } from "../../foldrun-core/src/ops-log.ts";
 import { listRunSummaries, listTenants, listWorkspaces, runFilePath } from "../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
@@ -157,14 +157,6 @@ async function liveCount(t: Db, tenant: string): Promise<number> {
   return Number((r.rows[0] as { n: number }).n);
 }
 
-/** The refusal: no count in it (a key scoped to some projects must not learn
- *  the account's number of customers), but the plan offered is the one that
- *  fits the real count (Codex s1b d2 #11). */
-function fullRefusal(a: PlanLimitsAnswer, allowed: number, count: number): PlanLimitRefused {
-  const who = a.tier === "wallet" ? "an organization with no plan" : `the ${a.tier[0]!.toUpperCase()}${a.tier.slice(1)} plan`;
-  return new PlanLimitRefused(a, "end_customers", null, { allowed, needed: count + 1, what: `${who} includes ${allowed} end customers, and this one is new` });
-}
-
 /** An account deleted is fenced by the time of its delete
  *  (customer_tracking 'deleted:<tenant>'): nothing it left before then is
  *  imported again, and a name given again starts afresh (Codex s1b d3 #1). */
@@ -200,32 +192,9 @@ async function accountThere(t: Db, tenant: string): Promise<boolean> {
   }
 }
 
-async function switchRowOn(t: Db): Promise<boolean> {
-  const r = await t.execute(sql`SELECT value FROM platform_settings WHERE key = 'plans.limits_on'`);
-  return (r.rows[0] as { value?: unknown } | undefined)?.value === true;
-}
-
-/** The account's column and standing, fresh, whatever this process reads
- *  of the switch; null where nothing can hold it (no plans sold, an exempt
- *  account). */
-async function planView(tenant: string): Promise<PlanLimitsAnswer | null> {
-  const read = (await import("./billing.ts")).billing().planLimits;
-  if (!read) return null;
-  const a = await read(tenant, { fresh: true });
-  return a && !a.exempt ? a : null;
-}
-
-/** The plan's figure for end customers, read from its settings rows on the
- *  admission's own transaction under share locks (Codex s1b d4 #7): the
- *  switch and the column's figure as the console last wrote them, never a
- *  process's copy. Null: nothing to hold this column to (the switch off, or
- *  the figure unset, malformed or unlimited). */
-async function figureOn(t: Db, tier: string): Promise<number | null> {
-  const r = await t.execute(sql`SELECT key, value FROM platform_settings WHERE key IN ('plans.limits_on', ${`plans.limit.end_customers.${tier}`}) ORDER BY key FOR SHARE`);
-  const rows = new Map((r.rows as { key: string; value: unknown }[]).map((x) => [x.key, x.value]));
-  if (rows.get("plans.limits_on") !== true) return null;
-  const v = rows.get(`plans.limit.end_customers.${tier}`);
-  return typeof v === "string" && /^(0|[1-9][0-9]{0,6})$/.test(v) ? Number(v) : null;
+async function trustView(tenant: string, db: Db) {
+  const read = (await import("./billing.ts")).billing().trustLimits;
+  return read ? read(tenant, db) : null;
 }
 
 /**
@@ -245,13 +214,10 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
   // The fast path, and whether a refusal could apply at all: the marker and
   // the settings rows, read on the pool. Billing is read only then (Codex s1b
   // d3 #8: a record-only request never depends on it).
-  let couldEnforce: boolean;
   try {
     const db = ormRequired();
     const r = await db.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer}`);
     if ((r.rows[0] as { live?: boolean } | undefined)?.live) return "tracked";
-    // The switch's own row too: off there, no plan is read (Codex s1b d6 #7).
-    couldEnforce = enforcingUnder(await markerOn(db, false), await recordingOn(db)) && (await switchRowOn(db));
   } catch (err) {
     throw new TrackingUnavailable(customer, err);
   }
@@ -259,64 +225,51 @@ export async function trackCustomer(tenant: string, customer: string, via: Track
     const rate = await rateLimit(`cust-new:${tenant}`, NEW_PER_MINUTE, 60);
     if (!rate.allowed) throw new TooManyNewCustomers(rate.retryAfter);
   }
-  // The plan, before the lock (lesson FOL-320); its read failing is billing's
-  // own 503. Read whatever this process thinks of the switch: the switch and
-  // the figure are decided from their rows under the lock (Codex s1b d5 #5).
-  let limits: PlanLimitsAnswer | null | undefined = couldEnforce ? await planView(tenant) : undefined;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let answer: "tracked" | "inserted" | "need-plan";
-    try {
-      answer = await tx(async (t) => {
-        await lockAccount(t, tenant);
-        // The marker and the settings rows under share locks: readiness is
-        // published, and a settings write committed, only by statements that
-        // wait for this one, so the phase is decided with the insert.
-        const marker = await markerOn(t, true);
-        const rec = await recordingOn(t, true);
-        const row = await t.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer} FOR UPDATE`);
-        if ((row.rows[0] as { live?: boolean } | undefined)?.live) return "tracked" as const;
-        // Not there: nothing is recorded for it. (A request let in before the
-        // name's last delete is not told from one after it here: the delete's
-        // time is the database's and the request's the pod's, and a skew
-        // between them would leave the next account's own customers
-        // unrecorded. That in-flight class is cut, §8i d9.) Never a refusal: a refusal keyed on a lifetime
-        // could refuse a live account (Codex s1b d9 P1 #2); a run an old
-        // request makes after a delete and a recreation is the platform's
-        // older class of in-flight requests across a name given again, not
-        // this limit's (§8i, d9).
-        if (!(await accountThere(t, tenant))) return "tracked" as const;
-        // The switch's row first: off, nothing needs the plan (Codex s1b d7 P1 #1).
-        if (enforcingUnder(marker, rec) && (await switchRowOn(t))) {
-          if (limits === undefined) return "need-plan" as const;
-          const figure = limits ? await figureOn(t, limits.tier) : null;
-          if (figure !== null) {
-            const n = await liveCount(t, tenant);
-            // A test's gate between the count and the write (the race test
-            // holds every admission here until all have counted).
-            await (globalThis as Record<symbol, (() => Promise<void>) | undefined>)[Symbol.for("foldrun.tracked.afterCount")]?.();
-            if (n >= figure) throw fullRefusal(limits!, figure, n);
-          }
+  try {
+    return await tx(async (t) => {
+      await lockAccount(t, tenant);
+      // The marker and the settings rows under share locks: readiness is
+      // published, and a settings write committed, only by statements that
+      // wait for this one, so the phase is decided with the insert.
+      const marker = await markerOn(t, true);
+      const rec = await recordingOn(t, true);
+      const row = await t.execute(sql`SELECT forgotten_at IS NULL AND first_seen_at > ${fenceSql(tenant)} AS live FROM tracked_customers WHERE tenant = ${tenant} AND customer = ${customer} FOR UPDATE`);
+      if ((row.rows[0] as { live?: boolean } | undefined)?.live) return "tracked" as const;
+      // Not there: nothing is recorded for it. (A request let in before the
+      // name's last delete is not told from one after it here: the delete's
+      // time is the database's and the request's the pod's, and a skew
+      // between them would leave the next account's own customers
+      // unrecorded. That in-flight class is cut, §8i d9.) Never a refusal: a refusal keyed on a lifetime
+      // could refuse a live account (Codex s1b d9 P1 #2); a run an old
+      // request makes after a delete and a recreation is the platform's
+      // older class of in-flight requests across a name given again, not
+      // this limit's (§8i, d9).
+      if (!(await accountThere(t, tenant))) return "tracked" as const;
+      if (enforcingUnder(marker, rec)) {
+        const limits = await trustView(tenant, t);
+        if (limits && typeof limits.end_customers === "number") {
+          const n = await liveCount(t, tenant);
+          // A test's gate between the count and the write (the race test
+          // holds every admission here until all have counted).
+          await (globalThis as Record<symbol, (() => Promise<void>) | undefined>)[Symbol.for("foldrun.tracked.afterCount")]?.();
+          if (n >= limits.end_customers) throw new PlanLimitRefused(limits, "end_customers", null);
         }
-        await t.execute(sql`
-          INSERT INTO tracked_customers (tenant, customer, via, added_by)
-          VALUES (${tenant}, ${customer}, ${via}, ${via === "admin" ? (opts.by ?? null) : null})
-          ON CONFLICT (tenant, customer) DO UPDATE SET
-            forgotten_at = NULL, forgotten_by = NULL, revived_at = now(), first_seen_at = now(),
-            via = EXCLUDED.via, added_by = EXCLUDED.added_by
-          WHERE tracked_customers.forgotten_at IS NOT NULL OR tracked_customers.first_seen_at <= ${fenceSql(tenant)}`);
-        // An admin's add is audited in the same transaction (Codex s1b d4 #8).
-        if (via === "admin") await t.execute(sql`INSERT INTO audit_log (tenant, actor, action, subject) VALUES (${tenant}, ${opts.by ?? "admin"}, 'customer.tracked_added', ${customer})`);
-        return "inserted" as const;
-      });
-    } catch (err) {
-      if (err instanceof PlanLimitRefused || err instanceof AccountGone) throw err;
-      throw new TrackingUnavailable(customer, err);
-    }
-    if (answer !== "need-plan") return answer;
-    // Readiness landed while this request waited: read the plan, try again.
-    limits = await planView(tenant);
+      }
+      await t.execute(sql`
+        INSERT INTO tracked_customers (tenant, customer, via, added_by)
+        VALUES (${tenant}, ${customer}, ${via}, ${via === "admin" ? (opts.by ?? null) : null})
+        ON CONFLICT (tenant, customer) DO UPDATE SET
+          forgotten_at = NULL, forgotten_by = NULL, revived_at = now(), first_seen_at = now(),
+          via = EXCLUDED.via, added_by = EXCLUDED.added_by
+        WHERE tracked_customers.forgotten_at IS NOT NULL OR tracked_customers.first_seen_at <= ${fenceSql(tenant)}`);
+      // An admin's add is audited in the same transaction (Codex s1b d4 #8).
+      if (via === "admin") await t.execute(sql`INSERT INTO audit_log (tenant, actor, action, subject) VALUES (${tenant}, ${opts.by ?? "admin"}, 'customer.tracked_added', ${customer})`);
+      return "inserted" as const;
+    });
+  } catch (err) {
+    if (err instanceof PlanLimitRefused || err instanceof AccountGone) throw err;
+    throw new TrackingUnavailable(customer, err);
   }
-  throw new TrackingUnavailable(customer);
 }
 
 /** A trace about to be deleted by its own prune (a browse job, a review
@@ -522,8 +475,8 @@ export async function customerTrackingStatus(tenant?: string): Promise<{ phase: 
   const [m, rec] = [await markerOn(db, false), await recordingOn(db)];
   let on = enforcingUnder(m, rec);
   if (on && tenant !== undefined) {
-    const limits = await planView(tenant).catch(() => null);
-    on = limits !== null && (await figureOn(db, limits.tier)) !== null;
+    const limits = await trustView(tenant, db);
+    on = typeof limits?.end_customers === "number";
   }
   return {
     phase: on ? "enforced" : "record-only",
