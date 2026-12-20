@@ -555,8 +555,18 @@ test("a batch at 0 credits is refused at create with the same credits_empty as a
   assert.equal(batch.body.error.top_up_url, direct.body.error.top_up_url);
 });
 
-test("a subscription's Claude batch is not refused at create for an empty wallet", async (t) => {
+test("a subscription's Claude batch on an empty wallet is decided like a direct call", async (t) => {
   setup(t, { balance: async () => 0 });
-  // Past the credit check the batch is stored, which needs the database this test has not.
-  await assert.rejects(request("/v1/messages/batches", { requests: [{ custom_id: "a", params: message }] }), /no database configured/);
+  // Whether a subscription covers Claude here is billing's call (public and
+  // hosted differ); the batch only has to agree with the direct call.
+  const direct = await request("/v1/messages", message);
+  const batch = request("/v1/messages/batches", { requests: [{ custom_id: "a", params: message }] });
+  if (direct.status === 402) {
+    const refused = await batch;
+    assert.equal(refused.status, 402);
+    assert.deepEqual(refused.body.error, direct.body.error);
+  } else {
+    // Past the credit check the batch is stored, which needs the database this test has not.
+    await assert.rejects(batch, /no database configured/);
+  }
 });
