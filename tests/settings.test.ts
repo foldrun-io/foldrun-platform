@@ -122,6 +122,15 @@ test("values are checked against their key", () => {
   assert.deepEqual(s.parseSettingValue(def("mail.from"), "foldrun <hello@foldrun.io>"), { value: "foldrun <hello@foldrun.io>" });
 });
 
+test("the old API paths' sunset is a day on the calendar, or empty", () => {
+  const def = s.settingDef("api.legacy_sunset")!;
+  assert.deepEqual(s.parseSettingValue(def, "2027-01-19"), { value: "2027-01-19" });
+  assert.deepEqual(s.parseSettingValue(def, "2028-02-29"), { value: "2028-02-29" });
+  assert.deepEqual(s.parseSettingValue(def, ""), { value: "" });
+  for (const bad of ["2027-02-30", "2026-13-01", "19/01/2027", "2027-01-19T00:00:00Z", "soon"]) assert.ok("error" in s.parseSettingValue(def, bad), bad);
+  assert.equal(def.default, null, "unset: the aliases answer with no Sunset header");
+});
+
 test("the environment is read the way the code reads it", () => {
   const def = (k: string) => s.settingDef(k)!;
   assert.equal(s.parseEnvValue(def("signup.open"), "1"), true);
