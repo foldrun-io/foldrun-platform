@@ -69,6 +69,7 @@ import { POD_EVENTS_ENV, POD_EVENTS_FILE, POD_ONLY_ENV, slimBrowseBlocker } from
 import { BROWSER_CONFINED_ENV } from "../../foldrun-core/src/browse-egress.ts";
 import { ACCOUNT_LABEL, accountSegment, ensureSearchPod, perAccountSearchEnabled, searchUrl } from "./search-k8s.ts";
 import { SEARCH_DOOR_ENV, SEARCH_HELD_ENV } from "../../foldrun-core/src/search-egress.ts";
+import { hostedBrowserDefault } from "./browser-default.ts";
 import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
 import { issueBootstrap } from "./live-control-door.ts";
 import { takeoverEnabled } from "./live-control.ts";
@@ -81,6 +82,7 @@ import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAl
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
 import { RunGrower, growsFrom, resumeGrower, watchMemory, withGrow } from "./run-grow.ts";
+import { isGalleryWeb } from "../../foldrun-core/src/browser-events.ts";
 import { grantsBrowsing, webActionAllowed } from "../../foldrun-core/src/step-limits.ts";
 export { grantsBrowsing, webActionAllowed };
 import { diskQuantityMi } from "../../foldrun-core/src/resources.ts";
@@ -1050,15 +1052,19 @@ export function kc(args: string[], input?: string, timeoutMs?: number, opts: { s
       : null;
     child.stdout.on("data", (c: Buffer) => (out += c.toString()));
     // A log read counts lines as the stream does, stdout alone: a kubectl warning on stderr would shift them (Codex r1).
-    if (!opts.stdoutOnly) child.stderr.on("data", (c: Buffer) => (out += c.toString()));
-    else child.stderr.resume(); // drained, never read: a full pipe must not block kubectl (Codex r2)
+    // On failure the diagnostic (including NotFound) is on stderr.
+    let diagnostic = "";
+    child.stderr.on("data", (c: Buffer) => {
+      if (opts.stdoutOnly) diagnostic += c.toString();
+      else out += c.toString();
+    });
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       resolve({ status: null, out: String(err) });
     });
     child.on("close", (status) => {
       if (timer) clearTimeout(timer);
-      resolve({ status, out });
+      resolve({ status, out: status === 0 ? out : out + diagnostic });
     });
     // kubectl gone before it read its input (killed at the deadline, or it
     // refused the call) is EPIPE here: the call fails through "close" above,
@@ -1617,6 +1623,7 @@ export async function accountServiceEnv(opts: {
   // its pod is walled to the egress proxy and DNS, so no account pod is
   // reachable from it — neither is started or addressed, and the trace says
   // so instead of a call timing out. Its browser runs inside the step.
+  if (grantsBrowsing(opts.scripts, env)) env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
   const confined = env[BROWSER_CONFINED_ENV] === "1";
   if (confined) {
     delete env.FOLDRUN_BROWSER_WS;
@@ -1948,6 +1955,15 @@ async function runStepInK8sOnce(
   // Only Kubernetes can confirm the runner died of OOM. A browser crash,
   // a driver error string or exit 128 alone cannot establish that.
   let oom: string | undefined, oomLimit: string | undefined;
+  let reportedOom = false;
+  const reportRunnerOom = () => {
+    if (!oom || reportedOom) return;
+    reportedOom = true;
+    const gib = memGiB(oomLimit ?? (resuming ? "" : k8sMemory((args.limits ?? resolveResources(args.size)).memory)));
+    const browser = args.input.command === undefined && args.input.scripts.some(isGalleryWeb) && grantsBrowsing(args.input.scripts, args.env);
+    args.emit("error", `sandbox ended: ${oom} — the sandbox ran out of memory`,
+      browser ? { browser: { kind: "browser.oom", ...(gib > 0 ? { limitBytes: Math.round(gib * 2 ** 30) } : {}) } } : undefined);
+  };
   const endReason = () => podEndReason(ns, name, (reason, limit) => {
     if (oom) return;
     oom = reason;
@@ -2952,15 +2968,10 @@ async function runStepInK8sOnce(
     }
     // A done line can precede termination of the runner holding the files.
     // Apply the override after replay, keeping the driver's accounting.
-    let reportedOom = false;
     const checkRunnerOom = async () => {
       if (!oom) await endReason();
-      if (!oom || reportedOom) return;
-      reportedOom = true;
-      const gib = memGiB(oomLimit ?? (resuming ? "" : k8sMemory((args.limits ?? resolveResources(args.size)).memory)));
-      const browser = grantsBrowsing(args.input.scripts, args.env) && args.input.command === undefined;
-      args.emit("error", `sandbox ended: ${oom} — the sandbox ran out of memory`,
-        browser ? { browser: { kind: "browser.oom", ...(gib > 0 ? { limitBytes: Math.round(gib * 2 ** 30) } : {}) } } : undefined);
+      if (!oom) return;
+      reportRunnerOom();
       Object.assign(outcome, { status: "failed", reason: oom, result: null, conclusion: null });
       delete outcome.data;
     };
@@ -3093,6 +3104,7 @@ async function runStepInK8sOnce(
     const settledOutcome: ContainerStepOutcome = outputsLost && outcome.status === "completed" ? { ...outcome, status: "failed", reason: outputsLost } : outcome;
     return { ...settledOutcome, timing, applied, ...(pinnedChanged !== undefined ? { pinnedChanged } : {}), ...(refused.length ? { refused } : {}), ...(outputsRefused.length ? { outputsRefused } : {}), ...(ran ? { image: ran } : {}) };
   } finally {
+    reportRunnerOom(); // also on an early return after Kubernetes confirmed the OOM
     placement?.stop();
     ended = true;
     unwatch?.();

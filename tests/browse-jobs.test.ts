@@ -72,6 +72,9 @@ test("the pod's answer: the page, a screenshot within its cap, a refusal, never 
   assert.equal((bj.readCallStream([line({ t: "refused" })], input) as { error: string }).error, "unavailable", "refused by the pod: never started");
   assert.equal((bj.readCallStream([], input) as { error: string }).error, "outcome_unknown", "answer lost after it was sent");
   const stepped = { url: "https://example.com/", mode: "markdown" as const, steps: [{ click: "a" }] };
+  const timeout = [line({ t: "start" }), line({ t: "browser", event: { kind: "browse.timeout", phase: "actions" } }), line({ t: "exit", code: 1 })];
+  assert.equal((bj.readCallStream(timeout, input) as { error: string }).error, "timeout");
+  assert.equal((bj.readCallStream(timeout, stepped) as { error: string }).error, "outcome_unknown");
   assert.equal((bj.readCallStream([line({ t: "start" }), line({ t: "exit", code: 1 })], stepped) as { error: string }).error, "outcome_unknown", "a step failed after others may have acted");
   assert.equal((bj.readCallStream([line({ t: "start" }), line({ t: "out", d: b64("half") })], input) as { error: string }).error, "outcome_unknown", "cut off after it started");
 });
@@ -518,4 +521,19 @@ test("wantsKeepAlive: only Foldrun-Keepalive: json asks for a kept-alive JSON re
   assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": ["x", "json"] })), true);
   assert.equal(wantsKeepAlive(req({ "foldrun-keepalive": "1" })), false);
   assert.equal(wantsKeepAlive(req({})), false);
+});
+
+test("direct jobs keep their engine choice and return a validated launch beside unchanged output", () => {
+  const url = "https://example.com/";
+  const checked = bj.checkBrowseInput({ url, browser: "chrome", version: "stable" });
+  assert.ok("input" in checked);
+  const call = bj.programCall(checked.input);
+  assert.deepEqual(call.argv.slice(-2), ["--engine", "chrome"]);
+  assert.equal(call.env.FOLDRUN_BROWSER_VERSION, "stable");
+  assert.ok("error" in bj.checkBrowseInput({ url, engine: "chrome", browser: "chromium" }));
+  const browser = { kind: "browser.launch", requestedEngine: "chrome", engine: "chromium", version: "153.0", fallbackReason: "architecture" };
+  const record = line({ t: "browser", event: { ...browser, private: "discard" } });
+  assert.deepEqual(bj.readCallStream([record, ...OK_LINES], { url }), { result: { url, text: "# Example\n\nHello.", browser } });
+  const screenshot = { media_type: "image/png", data: b64("PNG") };
+  assert.deepEqual(bj.readCallStream([record, line({ t: "file", path: "outputs/page.png", d: screenshot.data }), ...OK_LINES], { url, mode: "screenshot" }), { result: { url, screenshot, browser } });
 });

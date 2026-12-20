@@ -54,7 +54,7 @@ test("a pinned user agent's Chrome major, against the browser's own", () => {
   // The note: on a Chrome engine, a pinned UA, no device; the default UA
   // (desktopUa) already follows the installed Chrome and is not compared.
   assert.match(src, /if \(values\.user_agent && isChromium && !values\.device\) \{/);
-  assert.match(src, /user_agent says Chrome \$\{pinned\}, and this browser is Chrome \$\{actual\}/);
+  assert.match(src, /user_agent says Chrome \$\{pinned\}, and this browser is .*Chromium.* \$\{actual\}/);
   assert.match(src, /contextOptions\.userAgent = desktopUa\(chromiumVersion\(\)\)/, "the default follows the installed Chrome");
 });
 
@@ -71,7 +71,7 @@ test("the vendor session arrives as FOLDRUN_BROWSER_VENDOR_SESSION; the old name
 test("engine chrome's default user agent is Google Chrome's version, not Playwright's Chromium's", () => {
   // chromium.executablePath() takes no channel; asked for "chrome" it gave
   // Chromium's path, and the default UA claimed 153 while Chrome 154 sent it.
-  const body = slice("const CHROME_PATHS = {", "\nfunction chromiumVersion(");
+  const body = slice("const CHROME_PATHS = {", "\nlet launch;");
   const pick = (launchOptions: Record<string, unknown>, present: string[]) =>
     new Function("launchOptions", "fs", "chromium", `${body}\nreturn launchedBinary();`)(
       launchOptions,

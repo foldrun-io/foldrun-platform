@@ -108,6 +108,7 @@ export function callEnv(sent, token, opts = {}) {
     FOLDRUN_EGRESS: `${egress.replace(/\/+$/, "")}/e/${token}`,
     FOLDRUN_BROWSER_CONFINED: "1",
     FOLDRUN_BROWSE_SERVICE_SIDE: "1",
+    FOLDRUN_BROWSER_DEFAULT: process.env.FOLDRUN_BROWSER_DEFAULT === "chromium" ? "chromium" : "chrome",
     ...(opts.ca ? { FOLDRUN_EGRESS_CA: opts.ca } : {}),
   });
   return { env, dropped };
@@ -183,7 +184,7 @@ function refuse(res, status, message) {
   res.end(JSON.stringify({ error: { type: "browse", message } }));
 }
 
-async function call(req, res) {
+export async function call(req, res) {
   const received = performance.now();
   const token = String(req.headers["x-foldrun-lease"] ?? "");
   if (!leaseMatches(token)) return refuse(res, 403, "browse service: this pod serves another step's lease");
@@ -210,6 +211,10 @@ async function call(req, res) {
   // The step's copy of the tool is not the platform's (an account edited it,
   // or a deploy is half way): the step runs its own, as before the service.
   if (body.sha !== sha256(program)) return refuse(res, 409, "browse service: this step's browse program differs from the platform's");
+  if (!SINGLE_USE && program.includes("./engine.mjs")) {
+    const helper = path.join(path.dirname(PROGRAM), "engine.mjs");
+    if (body.engineSha !== sha256(fs.readFileSync(helper))) return refuse(res, 409, "browse service: the engine program differs");
+  }
   if (waiting >= QUEUE_MAX) return refuse(res, 429, "browse service: too many calls waiting");
   waiting++;
   // A caller that left while its call waited: the call never starts.
@@ -270,7 +275,10 @@ async function run(req, res, { argv, cwdRel, body, token, gone, until }) {
     if (gone.yes || res.destroyed) return;
     const left = Math.floor(until - performance.now());
     if (!(left > 0)) return refuse(res, 408, "browse service: timed out before dispatch");
-    env.FOLDRUN_WEB_BUDGET_MS = String(left);
+    // Leave time for Node startup and the child's timeout record to reach
+    // the caller before the service kills the process group.
+    const margin = Math.min(1000, Math.floor(left / 5));
+    env.FOLDRUN_WEB_BUDGET_MS = String(left - margin);
     env.FOLDRUN_BROWSE_EVENTS = "1";
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };

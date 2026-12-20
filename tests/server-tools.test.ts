@@ -1108,10 +1108,11 @@ test("web_browse: a screenshot reaches the model as an image block in its tool_r
     reply([{ type: "text", text: "A grid of shoes." }], "end_turn"),
   ];
   const body = { model: "m", max_tokens: 100, tools: [BROWSE], messages: [{ role: "user", content: "look at https://shop.example/list" }] };
-  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), answers.shift()!), browseRunners([], (i) => ({ result: { url: i.url, screenshot: { media_type: "image/png", data: png } }, via: "fake" })));
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), answers.shift()!), browseRunners([], (i) => ({ result: { url: i.url, browser: { kind: "browser.launch", requestedEngine: "chrome", engine: "chromium", version: "153.0", fallbackReason: "missing" }, screenshot: { media_type: "image/png", data: png } }, via: "fake" })));
   const toolResult = ((sent[1]!.messages as Json[]).at(-1)!.content as Json[])[0]!;
   assert.equal(toolResult.type, "tool_result");
   assert.deepEqual((toolResult.content as Json[])[0], { type: "image", source: { type: "base64", media_type: "image/png", data: png } });
+  assert.match(JSON.stringify(toolResult.content), /chromium 153.0 .*Chrome fallback: missing/);
   // Replayed: the caller sends the turn back; the provider sees the image again.
   const m = r.body as Json;
   const replay = st.lowerRequest({ ...body, messages: [...body.messages, { role: "assistant", content: m.content }, { role: "user", content: "and?" }] }, st.serverToolsOf(body)!);

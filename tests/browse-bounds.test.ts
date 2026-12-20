@@ -4,12 +4,24 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { GALLERY } from "../src/gallery.ts";
-import { runScript } from "../../foldrun-core/src/script-tools.ts";
+import { GALLERY, materialiseGallery } from "../src/gallery.ts";
+import { readToolDir } from "../../foldrun-core/src/store.ts";
+import { parseScripts, runScript } from "../../foldrun-core/src/script-tools.ts";
 import type { BrowserEvent } from "../../foldrun-core/src/browser-events.ts";
 
 const web = GALLERY.find(t => t.name === "web")!;
 const program = (name: string) => [web.wrapper!, ...web.extra!].find(f => f.file === "web/" + name)!.content;
+
+test("the web dispatcher on the gallery shelf and in a project opts into the browser protocol", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gallery-web-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  materialiseGallery(root);
+  for (const scope of ["account", "workspace"] as const) {
+    const def = readToolDir(path.join(root, "tools"), scope).web;
+    assert.equal(def.kind, "script");
+    assert.equal(parseScripts([def.spec])[0].galleryWeb, true);
+  }
+});
 
 test("an explicitly empty allowlist refuses browse before dispatch", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-permissions-"));
@@ -28,6 +40,7 @@ test("an operation timeout is catchable, but the whole-call deadline still exits
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import fs from "node:fs";
     ${helper}
+    startClock(false);
     enter("output");
     await bound(new Promise(() => {}), 5).catch(e => console.log(e.name));
     await bound(new Promise(() => {}), 10_000).catch(() => console.log("swallowed"));
@@ -37,9 +50,67 @@ test("an operation timeout is catchable, but the whole-call deadline still exits
   assert.match(result.stderr, /during output: the call timed out/);
 });
 
+test("map and crawl run without the fatal clock, even when the service supplies a budget", () => {
+  const src = program("browse.mjs");
+  const setup = src.slice(src.indexOf("const budget ="), src.indexOf("// Secrets this call put into the page"));
+  for (const mode of ["map", "crawl", "text"]) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { parseArgs } from "node:util";
+      const loadPlaywright = () => ({});
+      ${setup}
+      enter("cleanup");
+      console.log(deadline);
+    `, "--", "browse.mjs", "--mode", mode], {
+      env: mode === "text" ? {} : { FOLDRUN_WEB_BUDGET_MS: "0" }, encoding: "utf8", timeout: 3000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "Infinity");
+  }
+});
+
+test("a stalled crawl read marks just that page and saves the other workers' progress for resume", t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "browse-crawl-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const src = program("browse.mjs");
+  const helper = src.slice(src.indexOf("const budget ="), src.indexOf("const playwright = loadPlaywright()"));
+  const crawl = src.slice(src.indexOf('if (values.mode === "crawl") {'), src.indexOf("// ---------------------------------------------------------------- captcha"));
+  const run = (limit: number) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs";
+      import path from "node:path";
+      const setTimeout = fn => globalThis.setTimeout(fn, 5);
+      ${helper}
+      const cwd = process.cwd(), values = { mode: "crawl" }, pageLimit = ${limit}, MAX_CHARS = 10000;
+      const startUrl = new URL("https://example.org/"), referer = null, browser = null;
+      const robotsRules = () => ({}), allowedBy = () => true, linksOn = () => [], emitPage = s => s;
+      const sitemapUrls = () => ({ urls: ["a", "b", "c"].map(p => new URL(p, startUrl).href) });
+      function tab() {
+        let url;
+        return {
+          goto: async u => { url = u; return { status: () => 200 }; }, url: () => url,
+          waitForLoadState: async () => {}, evaluate: async () => "ok",
+          title: async () => url === startUrl.href ? new Promise(() => {}) : "title",
+        };
+      }
+      const page = tab(), context = { newPage: tab, close: async () => {} };
+      ${crawl}
+    `], { cwd, encoding: "utf8", timeout: 3000 });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(fs.readFileSync(path.join(cwd, "outputs/crawl/state.json"), "utf8"));
+  };
+  const first = run(3);
+  assert.deepEqual(first.index.map((r: { status: unknown }) => r.status), ["error: operation timeout", 200, 200]);
+  assert.deepEqual(first.queue, ["https://example.org/c"]);
+  const resumed = run(4);
+  assert.deepEqual(resumed.index.slice(0, 3), first.index);
+  assert.equal(resumed.index[3].url, first.queue[0]);
+  assert.deepEqual(resumed.queue, []);
+});
+
 test("a covered button and a hidden checkbox fall back to Enter and Space, then vitals survive a stalled load", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-actions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "engine.mjs"), program("engine.mjs"));
   fs.writeFileSync(path.join(dir, "browse.mjs"), program("browse.mjs"));
   const mod = path.join(dir, "node_modules/playwright");
   fs.mkdirSync(mod, { recursive: true });
@@ -172,7 +243,7 @@ test("a vendor download falls back only after the page has aborted, never on a l
 for (const signal of ["disconnected", "crash"]) test(`a mid-action ${signal} ends one call immediately without replay`, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-drop-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const file of ["run.mjs", "browse.mjs", "browse-remote.mjs"]) {
+  for (const file of ["run.mjs", "browse.mjs", "engine.mjs", "browse-remote.mjs"]) {
     const target = path.join(dir, file);
     fs.writeFileSync(target, program(file));
     const checked = spawnSync(process.execPath, ["--check", target], { encoding: "utf8" });
@@ -200,7 +271,7 @@ for (const signal of ["disconnected", "crash"]) test(`a mid-action ${signal} end
   `);
   const events: BrowserEvent[] = [];
   const started = performance.now();
-  const result = await runScript(dir, { name: "web", run: "run.mjs", args: { action: "", url: "", actions: "" }, description: "", timeout: 8 },
+  const result = await runScript(dir, { name: "web", galleryWeb: true, run: "run.mjs", args: { action: "", url: "", actions: "" }, description: "", timeout: 8 },
     { action: "browse", url: "https://example.org/", actions: '[{"press":"","key":"Enter"}]' },
     { FOLDRUN_BROWSER_MODULES: dir, FOLDRUN_STEP_MEMORY_BYTES: String(2 ** 30) }, "", {}, null, undefined, e => events.push(e));
   assert.equal(result.code, 1, result.out);
@@ -247,7 +318,7 @@ test("an idle Chromium screencast checks the page before refreshing its frame", 
   const frames: string[] = [];
   let tick!: () => Promise<void>;
   const start = new Function("liveView", "context", "setInterval", "queueLiveFrame", `
-    const isChromium = true, bound = p => p, Date = { now: () => 100_000 };
+    const isChromium = true, managed = false, bound = p => p, Date = { now: () => 100_000 };
     ${watch}
     return watchPage;
   `)(liveView, { newCDPSession: async () => ({ on() {}, send: async () => {} }) },

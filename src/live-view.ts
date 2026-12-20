@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import type { LiveFrame } from "./live-control-contract.ts";
 import { validFrame } from "./live-control.ts";
+import type { BrowserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { cache } from "./cache.ts";
 
 export const LIVE_TTL_MS = 5 * 60_000;
@@ -30,6 +31,7 @@ export interface LiveMeta extends Partial<LiveScope & LiveFrame> {
   /** The page's address when the frame was taken. */
   url: string;
   engine: string;
+  browser?: BrowserLaunch;
   at: string;
   /** true once the call that streamed it has finished. */
   ended: boolean;
@@ -130,7 +132,7 @@ export async function liveSources(tenant: string, runId: string, filter: LiveFil
 
 /** Compare and publish the state, picture and stream cursor together. A
  * heartbeat proves the lease still answers, never that the page answered. */
-export async function updateLiveSession(tenant: string, run: string, input: LiveScope & Partial<LiveFrame> & Pick<LiveMeta, "agent" | "engine" | "url">, kind: string, jpeg: Buffer) {
+export async function updateLiveSession(tenant: string, run: string, input: LiveScope & Partial<LiveFrame> & Pick<LiveMeta, "agent" | "engine" | "browser" | "url">, kind: string, jpeg: Buffer) {
   const { project, session, generation, step, attempt, agent } = input;
   const key = liveRunKey(project, run);
   const m = metaKey(tenant, key, session), f = frameKey(tenant, key, session), i = indexKey(tenant, key);

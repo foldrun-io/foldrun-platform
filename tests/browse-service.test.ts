@@ -15,6 +15,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { PassThrough, Readable } from "node:stream";
+import { text } from "node:stream/consumers";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -82,6 +84,7 @@ test("a step that is not held gets its door, a pod of its own, no account browse
       ensureBrowser: async () => assert.fail("the account's browser pod is not used beside the service"),
       ensureBrowse: async (o) => { asked.push(o); return true; },
     });
+    assert.equal(r.env.FOLDRUN_BROWSER_DEFAULT, "chrome");
     assert.equal(r.env[BROWSE_SERVICE_ENV], `http://egress:8090/browse/${TOKEN}`);
     assert.equal(r.env.FOLDRUN_BROWSER_WS, undefined);
     assert.deepEqual(await r.browserReady!.then((x) => x.url), r.env[BROWSE_SERVICE_ENV]);
@@ -137,6 +140,7 @@ test("the pod: the lease's hash not its token, no service account token, walled 
     assert.equal(c.image, "runner:full", "the runner image: no image of its own");
     assert.equal(c.securityContext.readOnlyRootFilesystem, true);
     const env = Object.fromEntries(c.env.map((e: any) => [e.name, e.value]));
+    assert.equal(env.FOLDRUN_BROWSER_DEFAULT, "chrome");
     assert.equal(env.FOLDRUN_BROWSE_LEASE_ID, leaseHash(TOKEN));
     assert.ok(c.volumeMounts.some((m: any) => m.name === "program" && m.readOnly));
     const pol = browsePolicyManifest() as any;
@@ -153,6 +157,7 @@ test("the pod: the lease's hash not its token, no service account token, walled 
 
 test("the program is the gallery's, in a ConfigMap named by its content", () => {
   const cm = programConfigMap() as any;
+  assert.equal(cm.data["engine.mjs"], program("web/engine.mjs"));
   assert.equal(cm.data["browse.mjs"], galleryBrowseProgram());
   assert.equal(cm.data["browse.mjs"], program("web/browse.mjs"));
   assert.match(cm.data["service.mjs"], /FOLDRUN_BROWSE_LEASE_ID/);
@@ -255,6 +260,30 @@ try { fs.symlinkSync("/etc/passwd", "outputs/link"); } catch {}
 console.error("stub done");
 process.exit(3);
 `;
+
+test("the child can report browse.timeout before the service kills it", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-timeout-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stub = path.join(dir, "browse.mjs");
+  const src = program("web/browse.mjs");
+  const clock = src.slice(src.indexOf("const budget ="), src.indexOf("const playwright = loadPlaywright()"));
+  fs.writeFileSync(stub, `import fs from "node:fs";
+${clock}
+startClock(false); enter("actions");`);
+  const sha = crypto.createHash("sha256").update(fs.readFileSync(stub)).digest("hex");
+  // Exercise the service and real child pipes without a network round trip.
+  const { call } = await withEnv({
+    FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "http://egress.example:8090",
+    FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "scratch"), FOLDRUN_BROWSE_SINGLE_USE: "1",
+  }, () => import("../src/browse-service.mjs?timeout"));
+  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 1500, env: {}, files: [] };
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "x-foldrun-lease": TOKEN } });
+  const res = Object.assign(new PassThrough(), { writeHead: (status: number) => assert.equal(status, 200) });
+  await call(req, res);
+  const lines = (await text(res)).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(lines.at(-1), { t: "exit", code: 1 });
+  assert.ok(lines.some(l => l.t === "browser" && l.event.kind === "browse.timeout" && l.event.phase === "actions"));
+});
 
 test("the service: its lease only, the platform's program only, a filtered env, files in and out", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-svc-"));
@@ -556,6 +585,7 @@ test("real Playwright: the browse action suite through shim → door → service
   fs.writeFileSync(path.join(tools, "run.mjs"), program("web/run.mjs"));
   fs.writeFileSync(path.join(tools, "browse.mjs"), program("web/browse.mjs"));
   fs.writeFileSync(path.join(tools, "browse-remote.mjs"), program("web/browse-remote.mjs"));
+  for (const root of [tools, dir]) fs.writeFileSync(path.join(root, "engine.mjs"), program("web/engine.mjs"));
   const svcProgram = path.join(dir, "svc-browse.mjs");
   fs.writeFileSync(svcProgram, program("web/browse.mjs"));
   const ws = path.join(dir, "ws");

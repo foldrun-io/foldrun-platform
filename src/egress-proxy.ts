@@ -108,6 +108,7 @@ import {
 } from "../../foldrun-core/src/egress.ts";
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
+import { browserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { LIVE_MAX_FRAME, liveGeometry, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
 import { liveId, storeUnavailable } from "./live-control.ts";
 import { controlDoor } from "./live-control-door.ts";
@@ -2366,6 +2367,12 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
   if ((!session || kind === "frame") && (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8)) return deny(415, "live: a frame is a JPEG");
   let page = header("x-foldrun-page");
   try { page = decodeURIComponent(page); } catch { /* as sent */ }
+  let browser;
+  try { browser = browserLaunch(JSON.parse(header("x-foldrun-browser"))); } catch { /* older gallery */ }
+  const launch = {
+    ...(browser ? { browser } : {}),
+    engine: browser?.engine ?? header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+  };
   if (session) {
     const generation = Number(header("x-foldrun-generation"));
     if (!/^[0-9a-f-]{36}$/.test(session) || !Number.isSafeInteger(generation) || generation < 1) return deny(400, "invalid live session");
@@ -2376,7 +2383,7 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     const frame = liveGeometry(header("x-foldrun-frame"), session, generation, jpeg);
     const ok = await updateLiveSession(current.tenant, current.runId, {
       project: who.workspace, step: current.step, attempt: who.attempt, agent: who.agent, session, generation, ...frame,
-      url: page.slice(0, 500), engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+      url: page.slice(0, 500), ...launch,
     }, kind, jpeg);
     if (!ok) return deny(409, "live session changed");
     res.writeHead(204).end();
@@ -2386,7 +2393,7 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     ...(sessionId && { sessionId, generation: Number(generation) }),
     agent,
     url: page.slice(0, 500),
-    engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+    ...launch,
     at: new Date().toISOString(),
     ended: false,
   }, jpeg);
