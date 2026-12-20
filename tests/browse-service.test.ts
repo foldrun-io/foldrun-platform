@@ -15,6 +15,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
+import { PassThrough, Readable } from "node:stream";
+import { text } from "node:stream/consumers";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -258,6 +260,30 @@ try { fs.symlinkSync("/etc/passwd", "outputs/link"); } catch {}
 console.error("stub done");
 process.exit(3);
 `;
+
+test("the child can report browse.timeout before the service kills it", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-timeout-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stub = path.join(dir, "browse.mjs");
+  const src = program("web/browse.mjs");
+  const clock = src.slice(src.indexOf("const budget ="), src.indexOf("const playwright = loadPlaywright()"));
+  fs.writeFileSync(stub, `import fs from "node:fs";
+${clock}
+startClock(false); enter("actions");`);
+  const sha = crypto.createHash("sha256").update(fs.readFileSync(stub)).digest("hex");
+  // Exercise the service and real child pipes without a network round trip.
+  const { call } = await withEnv({
+    FOLDRUN_BROWSE_LEASE_ID: leaseHash(TOKEN), FOLDRUN_BROWSE_EGRESS: "http://egress.example:8090",
+    FOLDRUN_BROWSE_PROGRAM: stub, FOLDRUN_BROWSE_SCRATCH: path.join(dir, "scratch"), FOLDRUN_BROWSE_SINGLE_USE: "1",
+  }, () => import("../src/browse-service.mjs?timeout"));
+  const body = { argv: [], cwd: "agents/a", sha, budgetMs: 1500, env: {}, files: [] };
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "x-foldrun-lease": TOKEN } });
+  const res = Object.assign(new PassThrough(), { writeHead: (status: number) => assert.equal(status, 200) });
+  await call(req, res);
+  const lines = (await text(res)).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(lines.at(-1), { t: "exit", code: 1 });
+  assert.ok(lines.some(l => l.t === "browser" && l.event.kind === "browse.timeout" && l.event.phase === "actions"));
+});
 
 test("the service: its lease only, the platform's program only, a filtered env, files in and out", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-svc-"));

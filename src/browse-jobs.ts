@@ -198,6 +198,7 @@ export function programCall(input: BrowseInput): { argv: string[]; env: Record<s
 export function readCallStream(lines: string[], input: BrowseInput): { result: BrowseResult } | { error: BrowseErrorCode; message: string } {
   let started = false;
   let refused = false;
+  let timedOut = false;
   let exit: number | null = null;
   const out: Buffer[] = [];
   const err: Buffer[] = [];
@@ -205,15 +206,16 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let png: Buffer | null = null;
   for (const line of lines) {
     if (!line.trim()) continue;
-    let o: { event?: unknown; t?: string; d?: string; path?: string; code?: number };
+    let o: { t?: string; d?: string; path?: string; code?: number; event?: { kind?: string } };
     try {
       o = JSON.parse(line);
     } catch {
       continue;
     }
     if (o.t === "start") started = true;
-    else if (o.t === "browser") browser ??= browserLaunch(o.event);
+    else if (o.t === "browser" && o.event?.kind === "browser.launch") browser ??= browserLaunch(o.event);
     else if (o.t === "refused") refused = true;
+    else if (o.t === "browser" && o.event?.kind === "browse.timeout") timedOut = true;
     else if (o.t === "out" && o.d) out.push(Buffer.from(o.d, "base64"));
     else if (o.t === "err" && o.d) err.push(Buffer.from(o.d, "base64"));
     else if (o.t === "file" && o.d && typeof o.path === "string" && o.path.endsWith("outputs/page.png")) png = Buffer.from(o.d, "base64");
@@ -229,6 +231,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   // A failure after steps ran may follow one that acted (a click that sent a
   // form): never an ordinary failure a caller would retry (Codex).
   if (exit !== 0 && input.steps?.length) return { error: "outcome_unknown", message: `${lastErr.slice(0, 300) || "a step failed"} — earlier steps may have acted` };
+  if (exit !== 0 && timedOut) return { error: "timeout", message: lastErr.slice(0, 300) || "the browser call timed out" };
   if (exit !== 0) return { error: "url_not_accessible", message: lastErr.slice(0, 300) || "the page could not be read" };
   // After steps ran, any failure may follow an action: unknown, the detail kept.
   const after = (e: BrowseErrorCode, message: string) => (input.steps?.length ? { error: "outcome_unknown" as const, message: `${message} — the steps before it may have acted` } : { error: e, message });

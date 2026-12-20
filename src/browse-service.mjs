@@ -184,7 +184,7 @@ function refuse(res, status, message) {
   res.end(JSON.stringify({ error: { type: "browse", message } }));
 }
 
-async function call(req, res) {
+export async function call(req, res) {
   const received = performance.now();
   const token = String(req.headers["x-foldrun-lease"] ?? "");
   if (!leaseMatches(token)) return refuse(res, 403, "browse service: this pod serves another step's lease");
@@ -275,7 +275,10 @@ async function run(req, res, { argv, cwdRel, body, token, gone, until }) {
     if (gone.yes || res.destroyed) return;
     const left = Math.floor(until - performance.now());
     if (!(left > 0)) return refuse(res, 408, "browse service: timed out before dispatch");
-    env.FOLDRUN_WEB_BUDGET_MS = String(left);
+    // Leave time for Node startup and the child's timeout record to reach
+    // the caller before the service kills the process group.
+    const margin = Math.min(1000, Math.floor(left / 5));
+    env.FOLDRUN_WEB_BUDGET_MS = String(left - margin);
     env.FOLDRUN_BROWSE_EVENTS = "1";
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };

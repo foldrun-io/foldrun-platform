@@ -72,6 +72,9 @@ test("the pod's answer: the page, a screenshot within its cap, a refusal, never 
   assert.equal((bj.readCallStream([line({ t: "refused" })], input) as { error: string }).error, "unavailable", "refused by the pod: never started");
   assert.equal((bj.readCallStream([], input) as { error: string }).error, "outcome_unknown", "answer lost after it was sent");
   const stepped = { url: "https://example.com/", mode: "markdown" as const, steps: [{ click: "a" }] };
+  const timeout = [line({ t: "start" }), line({ t: "browser", event: { kind: "browse.timeout", phase: "actions" } }), line({ t: "exit", code: 1 })];
+  assert.equal((bj.readCallStream(timeout, input) as { error: string }).error, "timeout");
+  assert.equal((bj.readCallStream(timeout, stepped) as { error: string }).error, "outcome_unknown");
   assert.equal((bj.readCallStream([line({ t: "start" }), line({ t: "exit", code: 1 })], stepped) as { error: string }).error, "outcome_unknown", "a step failed after others may have acted");
   assert.equal((bj.readCallStream([line({ t: "start" }), line({ t: "out", d: b64("half") })], input) as { error: string }).error, "outcome_unknown", "cut off after it started");
 });

@@ -811,7 +811,7 @@ esac
     const out = await runStepInK8s({
       workspaceRoot: dir,
       libraryRoot: path.join(dir, "library"),
-      input: (opts.command ? { command: "make test" } : opts.oom ? { scripts: [{ name: "web" }] } : {}) as never,
+      input: (opts.command ? { command: "make test" } : opts.oom ? { scripts: [{ name: "web", galleryWeb: true }] } : {}) as never,
       env: {},
       emit: (type, text, extra) => {
         events.push({ type, text, extra: extra as Record<string, unknown> | undefined });
@@ -2129,7 +2129,7 @@ const webStep = (ws: string, tmp: string) => ({
   tenant: "acme",
   input: {
     agentRel: "agents/writer", prompt: "x", model: "haiku", systemPrompt: "s", allowed: [], mcpNames: [], mcpServers: {}, apis: [],
-    scripts: [{ name: "web", run: "", description: "web", args: {} }],
+    scripts: [{ name: "web", galleryWeb: true as const, run: "account/tools/web/run.mjs", description: "web", args: {} }],
     runtime: null, consults: [], timeoutSec: 180,
   },
   env: {},
@@ -2354,6 +2354,22 @@ test("FOL-743: a resume whose pod did get go, or that already consumed output, i
       stub.done();
     }
   }
+});
+
+test("a NotFound on stderr ends resume immediately, even for a stdout-only pod read", async () => {
+  const stub = browserStub();
+  try {
+    fs.writeFileSync(path.join(stub.tmp, "kubectl"), `#!/bin/sh
+echo "$*" >> "$FAKE_KC_DIR/kc-calls.log"
+echo "Error from server (NotFound)" >&2
+exit 1
+`);
+    const result = await runStepInK8s({
+      ...webStep(stub.ws, stub.tmp), resume: { ref: "held", consumed: 1 }, emit: () => {},
+    });
+    assert.match(result.reason!, /sandbox gone/);
+    assert.equal(stub.calls().match(/^get pod held /gm)?.length, 1, stub.calls());
+  } finally { stub.done(); }
 });
 
 test("runner OOM is recorded before copy-out, even with a sidecar first and exit 128", async () => {
