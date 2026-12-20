@@ -1221,7 +1221,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly">): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1246,7 +1246,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   }
   // A free Claude route needs standing, regardless of which credential
   // will serve it. There is no charge to reserve against either balance.
-  if (ent.kind === "active" && ent.source === "subscription" && who?.kind === "coding" && provider === "anthropic") return null;
+  // `metered`: served on foldrun's key, not a login, so it is paid for.
+  if (ent.kind === "active" && ent.source === "subscription" && who?.kind === "coding" && provider === "anthropic" && who.metered !== true) return null;
   // No plan, a wallet it paid into (FOL-385): check the money.
   if (ent.kind === "active" && ent.source === "wallet") {
     return s.funded ? null : { status: 402, message: OUT_OF_CREDITS, code: "extra_usage_unfunded" };
