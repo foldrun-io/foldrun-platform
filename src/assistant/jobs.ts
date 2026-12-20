@@ -375,7 +375,12 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     if ((running.get(job.tenant) ?? 0) >= accountCap()) continue;
     try {
       // The rename is the claim: two workers cannot both win it.
-      fs.renameSync(path.join(pending, name), path.join(claimed, `${job.id}.json`));
+      const claim = path.join(claimed, `${job.id}.json`);
+      fs.renameSync(path.join(pending, name), claim);
+      // A rename keeps the queued file's time: a job that waited past
+      // STALE_SECONDS would be reaped as dead before its first heartbeat.
+      const now = new Date();
+      fs.utimesSync(claim, now, now);
       return job;
     } catch {
       continue;

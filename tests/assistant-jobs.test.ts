@@ -110,6 +110,19 @@ test("a job whose worker went away ends with an error and is never run again", a
   assert.equal(await jobs.claimAssistantJob(), null, "not put back in line");
 });
 
+test("a job that waited long in line is not reaped once claimed", async () => {
+  const j = job({ tenant: "queued-long" });
+  await jobs.enqueueAssistantJob(j);
+  // Queued past the file store's limit while every worker was busy.
+  const queued = path.join(DATA, ".assistant-queue", "pending");
+  const old = new Date(Date.now() - 3_600_000);
+  for (const n of fs.readdirSync(queued)) fs.utimesSync(path.join(queued, n), old, old);
+  assert.equal((await jobs.claimAssistantJob())?.id, j.id);
+  assert.equal(await jobs.reapStaleAssistantJobs(), 0, "claimed now, so alive now");
+  const { events } = await jobs.readJobEvents("queued-long", j.id);
+  assert.ok(!events.some((e) => e.type === "error"));
+});
+
 test("a follower that times out gets an error, and a stop ends it quietly", async () => {
   const j = job({ tenant: "slow" });
   await jobs.enqueueAssistantJob(j);
