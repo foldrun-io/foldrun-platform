@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { runPodManifest, accountCachePvcManifest, envFileShell, accountServiceEnv, runnerImageFor, grantsBrowsing, stagedScriptSource, policyFloorMs, gateGoOnSearch, SEARCH_UNAVAILABLE, runStepInK8s, billedTotalMs, cpuMillis, cappedCpuRequest } from "../src/run-k8s.ts";
+import { runPodManifest, accountCachePvcManifest, envFileShell, accountServiceEnv, runnerImageFor, grantsBrowsing, stagedScriptSource, policyFloorMs, gateGoOnSearch, SEARCH_UNAVAILABLE, runStepInK8s, billedTotalMs, cpuMillis, cappedCpuRequest, takeoverEligible } from "../src/run-k8s.ts";
 import { accountSegment, policyManifests } from "../src/account-pod.ts";
 import { SEARCH, searchPodManifest } from "../src/search-k8s.ts";
 import { k8sMemory } from "../../foldrun-core/src/run-container.ts";
@@ -2408,4 +2408,22 @@ esac
     assert.ok(trail.includes("the sandbox ran out of memory before its file changes could be copied back"));
     assert.doesNotMatch(trail.join(" "), /private_tar_error|copy-out failed/);
   } finally { stub.done(); }
+});
+
+test("a live browser may be offered to a person under the default capture: full (FOL-822)", () => {
+  const web = [{ name: "web" }];
+  const base = { waitSec: 300, variant: "full", test: false, env: {} as Record<string, string | undefined> };
+  for (const capture of [undefined, "full", "metadata"]) {
+    assert.equal(takeoverEligible({ ...base, input: { scripts: web, capture } as { scripts: { name: string }[] } }), true, `capture: ${capture}`);
+  }
+  assert.equal(takeoverEligible({ ...base, input: { scripts: [] } }), false, "no web tool");
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { FOLDRUN_WEB_ACTIONS: "search,fetch" } }), false, "browse not allowed");
+  assert.equal(takeoverEligible({ ...base, waitSec: 0, input: { scripts: web } }), false, "no paid wait left");
+  assert.equal(takeoverEligible({ ...base, variant: "slim", input: { scripts: web } }), false, "slim image");
+  assert.equal(takeoverEligible({ ...base, test: true, input: { scripts: web } }), false, "test run");
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web, command: "npm test" } }), false, "command step");
+  for (const k of ["FOLDRUN_BROWSER_VIDEO", "FOLDRUN_BROWSER_VENDOR", "FOLDRUN_BROWSER_DENY", "FOLDRUN_BROWSER_EXTENSIONS"]) {
+    assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { [k]: "1" } }), false, k);
+  }
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { FOLDRUN_BROWSER_LIVE_VIEW: "0" } }), false, "live view off");
 });
