@@ -108,7 +108,7 @@ import {
 } from "../../foldrun-core/src/egress.ts";
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
-import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
+import { LIVE_MAX_FRAME, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
 import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
@@ -1468,6 +1468,20 @@ export const egressHooks: EgressHooks = {
       // The memory store shares the grant by reference, so a commit there
       // is a no-op; Redis needs the additions written.
       commit: () => store().put(lease),
+      liveAttempt: async (id) => {
+        if (!lease.who || releasedHere) return;
+        const { workspace: project, attempt } = lease.who;
+        lease.who = { ...lease.who, attempt: id ?? undefined };
+        if (await store().get(token)) await store().put(lease);
+        if (!id && attempt) {
+          const sources = await liveSources(tenant, runId, { project, attempt });
+          for (const { key, session } of Object.values(sources)) if (session) {
+            const meta = await liveMeta(tenant, key, session);
+            if (meta && !meta.ended && meta.step !== undefined && meta.generation)
+              await updateLiveSession(tenant, runId, { ...meta, project, session, attempt, step: meta.step, generation: meta.generation }, "end", Buffer.alloc(0));
+          }
+        }
+      },
       drainLog: async () => formatDrain(await store().drain(key)),
       // What the step's relays moved through the proxy, every lease of the
       // step together (traffic-receipts.ts). Kept after release.
@@ -2327,7 +2341,9 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     return (Array.isArray(v) ? v[0] : v ?? "").toString();
   };
   const agent = header("x-foldrun-agent").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) || "agent";
-  if (header("x-foldrun-live") === "end") {
+  const session = header("x-foldrun-session");
+  const kind = header("x-foldrun-live") || "frame";
+  if (!session && kind === "end") {
     await endLiveFrame(lease.tenant, lease.runId, agent);
     res.writeHead(204).end();
     return;
@@ -2341,9 +2357,24 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
   }
   const jpeg = Buffer.concat(chunks);
   // A JPEG starts FF D8; anything else is not a frame and is not kept.
-  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return deny(415, "live: a frame is a JPEG");
+  if ((!session || kind === "frame") && (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8)) return deny(415, "live: a frame is a JPEG");
   let page = header("x-foldrun-page");
   try { page = decodeURIComponent(page); } catch { /* as sent */ }
+  if (session) {
+    const generation = Number(header("x-foldrun-generation"));
+    if (!/^[0-9a-f-]{36}$/.test(session) || !Number.isSafeInteger(generation) || generation < 1) return deny(400, "invalid live session");
+    // A slow upload may have crossed the end of an attempt.
+    const current = await openLease(token, "live");
+    const who = current?.who;
+    if (!who?.attempt || who.attempt !== header("x-foldrun-attempt") || current?.step === undefined) return deny(401, "live attempt ended");
+    const ok = await updateLiveSession(current.tenant, current.runId, {
+      project: who.workspace, step: current.step, attempt: who.attempt, agent: who.agent, session, generation,
+      url: page.slice(0, 500), engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+    }, kind, jpeg);
+    if (!ok) return deny(409, "live session changed");
+    res.writeHead(204).end();
+    return;
+  }
   await putLiveFrame(lease.tenant, lease.runId, {
     agent,
     url: page.slice(0, 500),

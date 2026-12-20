@@ -64,7 +64,7 @@ test("a live session's root and idle limit can be set; unset they are what they 
 });
 
 test("live=end asks Chrome to close before killing it", () => {
-  const end = slice('if (liveArg === "end") {', "\nif (plan.remote) {");
+  const end = slice("async function closeLive() {", "\nif (plan.remote) {");
   assert.ok(end.indexOf('send("Browser.close")') >= 0 && end.indexOf('send("Browser.close")') < end.indexOf("await killLive(info, liveDir)"));
 });
 
@@ -73,14 +73,14 @@ test("live=end asks Chrome to close before killing it", () => {
 // each reattach took context.pages()[0], and Chrome lists the tabs in a new
 // order on every reattach, so a tab number meant another tab a call later.
 const liveTabs = (pages: { url: string; id: string }[], saved: Record<string, unknown>, front: string | null) => {
-  const reorder = slice("const liveSaved = live ? readLive(liveMeta) : null;", "\n// And it goes back to the tab in front");
+  const reorder = slice("liveSaved = live ? readLive(liveMeta) : null;", "\n// And it goes back to the tab in front");
   const pick = slice("async function liveTab(ctx) {", "\nlet page = (live ? await liveTab(context)");
   const ps = pages.map((p) => ({ ...p, url: () => p.url }));
   const context: { pages: () => typeof ps } = { pages: () => ps };
   const targetIdOf = async (p: { id: string }) => p.id;
   const fetchFake = async () => ({ json: async () => (front ? [{ type: "page", id: front }, ...ps.filter((p) => p.id !== front).map((p) => ({ type: "page", id: p.id }))] : []) });
   return new Function("context", "live", "readLive", "liveMeta", "targetIdOf", "fetch", "AbortSignal",
-    `const bound = p => p; return (async () => { ${reorder}\n${pick}\n const page = await liveTab(context); return { order: context.pages().map((p) => p.id), page: page && page.id }; })();`,
+    `const bound = p => p; return (async () => { let liveSaved; ${reorder}\n${pick}\n const page = await liveTab(context); return { order: context.pages().map((p) => p.id), page: page && page.id }; })();`,
   )(context, true, () => ({ endpoint: "http://127.0.0.1:1", ...saved }), "/x/live.json", targetIdOf, front === "down" ? async () => { throw new Error("down"); } : fetchFake, { timeout: () => undefined }) as Promise<{ order: string[]; page: string | null }>;
 };
 
@@ -152,4 +152,20 @@ test("a live session's browser is asked to quit before it is killed, so the next
   for (const call of ["await killLive(info, path.join(liveRoot, d))", "if (info) await killLive(info, liveDir)", "await killLive({ pid: c.pid, xvfbPid }, liveDir)", "await killLive(info, liveDir);\n    fs.rmSync(liveMeta"]) {
     assert.ok(src.includes(call), call);
   }
+});
+
+test("the legacy idle sweep skips controller-owned profiles even past the idle limit", async () => {
+  const body = slice("async function reapIdleLive() {", "\nfunction liveExecutable()");
+  const killed: string[] = [];
+  const fs = {
+    readdirSync: () => ["live-busy", "live-old"],
+    existsSync: (file: string) => file === "/root/live-busy/controller",
+    rmSync: (file: string) => assert.equal(file, "/root/live-old/live.json"),
+  };
+  const reap = new Function("fs", "path", "liveRoot", "LIVE_IDLE_MS", "readLive", "killLive", "console", `${body}\nreturn reapIdleLive;`)(
+    fs, { join: (...parts: string[]) => parts.join("/") }, "/root", 1, () => ({ lastUsed: 1 }),
+    async (_info: unknown, dir: string) => killed.push(dir), { error() {} },
+  );
+  await reap();
+  assert.deepEqual(killed, ["/root/live-old"]);
 });
