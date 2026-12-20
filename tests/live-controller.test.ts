@@ -215,3 +215,23 @@ test("delivery outages and refused uploads leave the worker usable until explici
     assert.deepEqual(closed, ["close"]);
   }
 });
+
+test("the web wrapper passes the live control token on to browse, and only when the driver sends one (FOL-822)", async () => {
+  const { GALLERY } = await import("../src/gallery.ts");
+  const { spawnSync } = await import("node:child_process");
+  const fsm = await import("node:fs"), pathm = await import("node:path"), osm = await import("node:os");
+  const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "web-wrapper-"));
+  try {
+    fsm.writeFileSync(pathm.join(dir, "run.mjs"), GALLERY.find(t => t.name === "web")!.wrapper!.content);
+    // A stand-in for browse.mjs: what it reads on fd 0 is what the owner would get.
+    fsm.writeFileSync(pathm.join(dir, "browse.mjs"), `import fs from "node:fs"; let s = ""; try { s = fs.readFileSync(0, "utf8"); } catch {} process.stdout.write("got:" + s.trim());`);
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [pathm.join(dir, "run.mjs"), "--action", "browse", "--url", "https://example.com"],
+      { input: "tok-123\n", env: { PATH: process.env.PATH!, ...env }, encoding: "utf8", timeout: 20_000 });
+    const withToken = run({ FOLDRUN_LIVE_TOKEN_STDIN: "1" });
+    assert.match(withToken.stdout, /got:tok-123/, withToken.stderr);
+    const without = run({});
+    assert.match(without.stdout, /got:$/, "an ordinary call keeps stdin closed");
+  } finally {
+    fsm.rmSync(dir, { recursive: true, force: true });
+  }
+});
