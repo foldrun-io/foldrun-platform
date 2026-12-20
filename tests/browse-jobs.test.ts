@@ -112,7 +112,7 @@ test("a job end to end: claimed, one lease ending at its deadline, one pod, one 
   assert.deepEqual(answer, { ok: true, result: { url: "https://example.com/", text: "# Example\n\nHello." } });
   assert.equal(seen.leases.length, 1);
   assert.equal(seen.leases[0]!.expiresAt, job.deadline, "the lease ends at the job's deadline");
-  assert.deepEqual(seen.calls, [{ argv: ["--url", "https://example.com/", "--mode", "markdown"], env: { FOLDRUN_BROWSER_HEADLESS: "true" }, cwd: "agents/browse", sha: "sha-of-browse", files: [] }]);
+  assert.deepEqual(seen.calls, [{ budgetMs: bj.LIMITS.deadlineMs, argv: ["--url", "https://example.com/", "--mode", "markdown"], env: { FOLDRUN_BROWSER_HEADLESS: "true" }, cwd: "agents/browse", sha: "sha-of-browse", files: [] }]);
   // The answer is written first; the pod and the lease go right after.
   for (let i = 0; i < 20 && seen.released === 0; i++) await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(seen.deleted, [`pod-${job.id}`]);

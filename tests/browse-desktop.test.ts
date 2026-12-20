@@ -80,7 +80,7 @@ const liveTabs = (pages: { url: string; id: string }[], saved: Record<string, un
   const targetIdOf = async (p: { id: string }) => p.id;
   const fetchFake = async () => ({ json: async () => (front ? [{ type: "page", id: front }, ...ps.filter((p) => p.id !== front).map((p) => ({ type: "page", id: p.id }))] : []) });
   return new Function("context", "live", "readLive", "liveMeta", "targetIdOf", "fetch", "AbortSignal",
-    `return (async () => { ${reorder}\n${pick}\n const page = await liveTab(context); return { order: context.pages().map((p) => p.id), page: page && page.id }; })();`,
+    `const bound = p => p; return (async () => { ${reorder}\n${pick}\n const page = await liveTab(context); return { order: context.pages().map((p) => p.id), page: page && page.id }; })();`,
   )(context, true, () => ({ endpoint: "http://127.0.0.1:1", ...saved }), "/x/live.json", targetIdOf, front === "down" ? async () => { throw new Error("down"); } : fetchFake, { timeout: () => undefined }) as Promise<{ order: string[]; page: string | null }>;
 };
 

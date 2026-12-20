@@ -36,7 +36,7 @@ function vendors(session: Record<string, unknown>, env: Record<string, string> =
     return { ok: true, status: 200, json: async () => reply, text: async () => JSON.stringify(reply) };
   };
   const proc = { env: { FOLDRUN_BROWSER_VENDOR_SESSION: JSON.stringify(session), ...env } };
-  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", `${block}\nreturn VENDORS;`);
+  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", `const bound = p => p;\n${block}\nreturn VENDORS;`);
   const V = lifted(fetch, fs, path, cwd, proc, AbortSignal) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
   const SESSION = session;
   return { V, SESSION, calls, root, cwd, done: () => fs.rmSync(root, { recursive: true, force: true }) };

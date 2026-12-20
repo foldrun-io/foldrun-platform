@@ -78,6 +78,8 @@ import { DNS_LABEL, DNS_OPEN_LINE, DNS_WALLED_LINE, dnsWallEnabled, egressHostAl
 import { admitPod, anyRoomLimit, memGiB, roomFor, roomLimits, stopWaitingFor, tooBig, WORKSPACE_LABEL, type PodLike, type RoomLimits, type RoomWaiter } from "./pod-room.ts";
 import { accountCompute, roomWaiting, runCompute, workspaceCompute, type ComputePool } from "./limits.ts";
 import { RunGrower, growsFrom, resumeGrower, watchMemory, withGrow } from "./run-grow.ts";
+import { grantsBrowsing, webActionAllowed } from "../../foldrun-core/src/step-limits.ts";
+export { grantsBrowsing, webActionAllowed };
 import { diskQuantityMi } from "../../foldrun-core/src/resources.ts";
 
 /** A deadline outside the step (the pod's activeDeadlineSeconds, the
@@ -323,17 +325,25 @@ const streams = new Set<ReturnType<typeof spawn>>();
 /** Why a pod that is no longer running ended, in the cluster's words —
  *  OOMKilled, Evicted, the deadline — or null when it is still running or
  *  cannot be asked. What the retry policy reads. */
-async function podEndReason(ns: string, name: string): Promise<string | null> {
-  const got = await kc(["get", "pod", name, "-n", ns, "-o", "json"]);
+async function podEndReason(ns: string, name: string, onOom: (reason: string, limit?: string) => void): Promise<string | null> {
+  const got = await kc(["get", "pod", name, "-n", ns, "-o", "json"], undefined, 10_000, { stdoutOnly: true });
   if (got.status !== 0) return /NotFound/i.test(got.out) ? "pod gone" : null;
   try {
     const pod = JSON.parse(got.out) as {
-      status?: { phase?: string; reason?: string; message?: string; containerStatuses?: { state?: Record<string, { reason?: string; exitCode?: number }>; lastState?: Record<string, { reason?: string; exitCode?: number }> }[] };
+      spec?: { containers?: { name: string; resources?: { limits?: { memory?: string } } }[] };
+      status?: { phase?: string; reason?: string; message?: string; containerStatuses?: { name?: string; state?: Record<string, { reason?: string; exitCode?: number }>; lastState?: Record<string, { reason?: string; exitCode?: number }> }[] };
     };
     const st = pod.status ?? {};
+    const runner = st.containerStatuses?.find(c => c.name === "runner");
+    const end = runner?.state?.terminated;
+    if (end?.reason === "OOMKilled") {
+      const reason = end.exitCode === undefined ? "OOMKilled" : `OOMKilled (exit ${end.exitCode})`;
+      onOom(reason, pod.spec?.containers?.find(c => c.name === "runner")?.resources?.limits?.memory);
+      return reason;
+    }
     if (st.phase === "Running" || st.phase === "Pending") return null;
     if (st.reason) return `${st.reason}${st.message ? `: ${st.message.slice(0, 160)}` : ""}`; // Evicted, DeadlineExceeded
-    const c = st.containerStatuses?.[0];
+    const c = runner ?? st.containerStatuses?.find(c => !c.name);
     const term = c?.state?.terminated ?? c?.lastState?.terminated;
     if (term?.reason) return `${term.reason}${term.exitCode !== undefined ? ` (exit ${term.exitCode})` : ""}`; // OOMKilled, Error
     return st.phase ?? "ended";
@@ -1388,23 +1398,6 @@ export const SEARCH_UNAVAILABLE =
   "search: the organization's search pod is unavailable and there is no shared engine — " +
   "the step cannot search (FOLDRUN_SEARCH_PER_ACCOUNT=1; the cluster gave no pod, see the lines above)";
 
-/**
- * May this step use one of these `web` actions? `web` is all eight actions in
- * one tool; which of them an agent may use is FOLDRUN_WEB_ACTIONS (empty:
- * all). Search, answer and monitor ask the account's engine when no provider
- * answers them; browse drives its browser.
- */
-export function webActionAllowed(scripts: { name: string }[], env: Record<string, string>, ...actions: string[]): boolean {
-  if (!scripts.some((s) => s.name === "web")) return false;
-  const allowed = (env.FOLDRUN_WEB_ACTIONS ?? "").split(",").map((a) => a.trim()).filter(Boolean);
-  return actions.some((a) => !allowed.length || allowed.includes(a));
-}
-
-/** Does this step grant a browser? `web` with its browse action allowed. */
-export function grantsBrowsing(scripts: { name: string }[], env: Record<string, string>): boolean {
-  return webActionAllowed(scripts, env, "browse");
-}
-
 /** Words a program that drives a browser of its own carries. */
 /** Also the engines the full image bundles by path (lightpanda, obscura, firefox, webkit under /opt/browser):
  *  a script that starts one directly needs the full image too (Codex, FOL-405, when prod turned slim on). */
@@ -1895,6 +1888,17 @@ async function runStepInK8sOnce(
     ...args,
     emit: (type, text, extra) => {
       if (type === "info" && text.includes(": shared")) noteSharedUse(text);
+      const b = extra?.browser;
+      if (b) {
+        const kind = b.kind.replace(".", "_");
+        opsLog(type === "error" ? "warn" : "info", "run.browser", {
+          runId: args.runId, pod: name, kind,
+          ...("phase" in b ? { phase: b.phase, ms: b.ms, requestId: b.callId } : {}),
+          ...(b.kind === "browse.phase" ? { outcome: b.edge } : {}),
+          ...(b.kind === "browser.memory" ? { percent: b.percent, bytes: b.usedBytes } : {}),
+          ...(b.kind === "browser.oom" ? { bytes: b.limitBytes } : {}),
+        });
+      }
       emitThrough(type, text, extra);
     },
   };
@@ -1938,10 +1942,18 @@ async function runStepInK8sOnce(
   /** The image this step's pod runs, for the record (StepRecord.image).
    *  Unknown on a resumed step — the first driver recorded it. */
   let ran: ContainerStepOutcome["image"] = null;
+  // Only Kubernetes can confirm the runner died of OOM. A browser crash,
+  // a driver error string or exit 128 alone cannot establish that.
+  let oom: string | undefined, oomLimit: string | undefined;
+  const endReason = () => podEndReason(ns, name, (reason, limit) => {
+    if (oom) return;
+    oom = reason;
+    oomLimit = limit;
+  });
 
   try {
     if (resuming) {
-      const reason = await podEndReason(ns, name);
+      const reason = await endReason();
       if (reason === "pod gone" || reason === null && (await kc(["get", "pod", name, "-n", ns])).status !== 0) {
         args.emit("error", `sandbox ${name} is gone — the step cannot be resumed`);
         return { status: "failed", result: null, costUsd: null, reason: "sandbox gone before the driver could re-attach" };
@@ -2738,7 +2750,7 @@ async function runStepInK8sOnce(
       const recover = async (consumed: number) => {
         if (settled || detaching) return;
         let seen = consumed;
-        const full = await kc(["logs", name, "-n", ns], undefined, undefined, { stdoutOnly: true });
+        const full = await kc(["logs", name, "-n", ns], undefined, oom ? 120_000 : undefined, { stdoutOnly: true });
         if (settled) return;
         if (full.status === 0) {
           const lines = full.out.split("\n");
@@ -2757,7 +2769,8 @@ async function runStepInK8sOnce(
         }
         // A gap's search started by this re-read (or another) settles the step: wait for it (FOL-717, Codex).
         while (filling) await filling;
-        if (settled) return;
+        if (settled || detaching) return;
+        if (oom) return finish({ status: "failed", result: null, costUsd: null, reason: oom });
         const phase = await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.status.phase}"]);
         if (settled) return;
         const alive = phase.status === 0 && (phase.out === "Running" || phase.out === "Pending");
@@ -2789,7 +2802,7 @@ async function runStepInK8sOnce(
         // Evicted retry one size up; anything else retries as it was).
         while (filling) await filling;
         if (settled) return;
-        const reason = (await podEndReason(ns, name)) ?? "pod ended without a done line";
+        const reason = (await endReason()) ?? "pod ended without a done line";
         // A re-read in flight meanwhile may have found a numbered done line past a gap (Codex r2).
         while (filling) await filling;
         if (settled) return;
@@ -2832,7 +2845,18 @@ async function runStepInK8sOnce(
         // Every probe has a deadline, so a hung kubectl cannot hold the one
         // check slot (Codex).
         const code = await kc(["exec", "-n", ns, name, "--", "cat", "/opt/runner/job/exit"], undefined, 30_000);
-        if (settled || code.status !== 0 || !/^\d+/.test(code.out.trim())) return;
+        if (settled) return;
+        if (code.status !== 0) {
+          // A dead runner cannot answer exec, even if logs -f is still open.
+          if (/terminated|not running|completed pod|container not found/i.test(code.out)) {
+            await endReason();
+            // Replay even with an open stream. A missed done line carries
+            // accounting that the OOM override below must preserve.
+            if (oom) await recover(0);
+          }
+          return;
+        }
+        if (!/^\d+/.test(code.out.trim())) return;
         exitSeenAt ??= Date.now();
         if (!now && Date.now() - exitSeenAt < exitGraceMs()) return;
         const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
@@ -2912,10 +2936,25 @@ async function runStepInK8sOnce(
       // Someone else's run now. The pod stays; the record says where we got to.
       return { status: "failed", result: null, costUsd: null, reason: "driver detached — resumed by the next driver" };
     }
+    // A done line can precede termination of the runner holding the files.
+    // Apply the override after replay, keeping the driver's accounting.
+    let reportedOom = false;
+    const checkRunnerOom = async () => {
+      if (!oom) await endReason();
+      if (!oom || reportedOom) return;
+      reportedOom = true;
+      const gib = memGiB(oomLimit ?? (resuming ? "" : k8sMemory((args.limits ?? resolveResources(args.size)).memory)));
+      const browser = grantsBrowsing(args.input.scripts, args.env) && args.input.command === undefined;
+      args.emit("error", `sandbox ended: ${oom} — the sandbox ran out of memory`,
+        browser ? { browser: { kind: "browser.oom", ...(gib > 0 ? { limitBytes: Math.round(gib * 2 ** 30) } : {}) } } : undefined);
+      Object.assign(outcome, { status: "failed", reason: oom, result: null, conclusion: null });
+      delete outcome.data;
+    };
+    await checkRunnerOom();
     // No done line (the backstop, a driver that exited without one): the
     // still-held pod's own counters, so a step cut off mid-download is not
     // read as moving nothing (Codex, 3 Dec 2026).
-    if (!outcome.res) {
+    if (!oom && !outcome.res) {
       const dev = await kc(["exec", "-n", ns, name, "--", "cat", "/proc/net/dev"], undefined, 30_000).catch(() => null);
       if (dev && dev.status === 0) {
         const io = parseNetDev(dev.out);
@@ -2929,7 +2968,7 @@ async function runStepInK8sOnce(
     // A turn of the project's shared coding agent (FOL-550) also keeps the whole tree it left: the next
     // revision of the shared code, once the turn is finished (shared-agent.ts).
     const sharedTurn = Boolean(args.snapshot && args.tenant && args.runId && readRun(args.tenant, path.basename(args.workspaceRoot), args.runId)?.context?.shared === true);
-    const patch = args.snapshot && args.tenant && !args.stopRequested?.()
+    const patch = !oom && args.snapshot && args.tenant && !args.stopRequested?.()
       ? await makeSnapshotPatch(kc, ns, name, staging, args.tenant, path.basename(args.workspaceRoot), args.snapshot.id, args.input.agentRel, sharedTurn)
       : null;
     if (sharedTurn) {
@@ -2939,6 +2978,8 @@ async function runStepInK8sOnce(
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
     const back = await copyOutOfPod(packArgs(ns, name), wsOut, undefined, copyBackCap(copyBackDisk));
+    if (back.status !== 0) await checkRunnerOom();
+    if (oom && back.status !== 0) args.emit("error", "the sandbox ran out of memory before its file changes could be copied back");
     if (args.snapshot && back.status === 0) {
       const result = patch ?? { ok: false as const, reason: "the step was stopped before its patch was made" };
       const line = placeSnapshotPatch(wsOut, args.input.agentRel, result);
@@ -2965,7 +3006,7 @@ async function runStepInK8sOnce(
       } catch (err) {
         outputsLost = `the step's outputs (its patch) could not be kept: ${err instanceof Error ? err.message : String(err)}`;
       }
-    } else if (ownKey) {
+    } else if (ownKey && !oom) {
       outputsLost = args.stopRequested?.() ? null : "the step's outputs (its patch) could not be copied out of the sandbox";
     }
     let applied: string[] = [];
@@ -3005,15 +3046,15 @@ async function runStepInK8sOnce(
     } else {
       // A pod a person's stop destroyed has nothing to copy: say what happened,
       // not a copy-out fault (live check 21 Oct — the stop read as a failure).
-      if (args.stopRequested?.()) args.emit("error", "stopped by a person mid-step — its sandbox was destroyed, so the step's file changes were not kept");
-      else args.emit("error", `copy-out failed — the step's file changes were lost:\n${back.out.slice(0, 500)}`);
+      if (!oom && args.stopRequested?.()) args.emit("error", "stopped by a person mid-step — its sandbox was destroyed, so the step's file changes were not kept");
+      else if (!oom) args.emit("error", `copy-out failed — the step's file changes were lost:\n${back.out.slice(0, 500)}`);
     }
     // What the step built of its runtime, kept for the next sandbox — out of
     // the still-held pod, like the files above.
-    if (runtimeState && args.tenant && !args.stopRequested?.()) {
+    if (!oom && runtimeState && args.tenant && !args.stopRequested?.()) {
       for (const line of await saveRuntime({ tenant: args.tenant, spec: args.input.runtime, state: runtimeState, place: { ns, pod: name } })) args.emit("info", line);
     }
-    const acked = (await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"])).status === 0;
+    const acked = !oom && (await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"])).status === 0;
     // Not let go: a driver may still re-attach, and needs the record.
     if (ownKey && back.status === 0 && acked) await dropHandedIn(args.workspaceRoot, args.runId!, name, args.tenant);
 

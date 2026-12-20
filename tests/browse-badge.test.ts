@@ -117,11 +117,11 @@ test("a step that reads the page runs with the badge off", async () => {
     assert.equal(badgeStep({ [k]: "x" }), null, k);
   }
   // Each loop draws what badgeStep says, so null takes it off; and it comes off before the result is read.
-  assert.match(src, /const doing = badgeStep\(step\);\n\s+const line = doing === null \? null : `step \$\{stepNo\} of \$\{actions\.length\}: \$\{doing\}`;\n\s+await badge\(line\);\n\s+const done = await runAction\(step\);/);
+  assert.match(src, /const doing = badgeStep\(step\);\n\s+const line = doing === null \? null : `step \$\{stepNo\} of \$\{actions\.length\}: \$\{doing\}`;\n\s+await badge\(line\);\n\s+mayHaveActed = true;\n\s+const done = await runAction\(step\);/);
   assert.match(src, /await badge\(badgeStep\(step\)\);\n\s+const done = await runAction\(step, indent\);/);
   assert.ok(src.indexOf("await badge(null).catch(badgeStuck);\n  let out;") > 0, "taken off before the output is read");
   assert.ok(src.indexOf("await badge(null).catch(badgeStuck);\n\n  // --expect: the claims") > 0, "and before --expect checks the page");
-  assert.ok(src.indexOf("await badge(null).catch(badgeStuck);   // a wait reads the page (FOL-451)\n    await page.locator(values.wait_for)") > 0, "and before wait_for");
+  assert.ok(src.indexOf("await badge(null).catch(badgeStuck);   // a wait reads the page (FOL-451)\n    await bound(page.locator(values.wait_for)") > 0, "and before wait_for");
   assert.match(src, /const done = await runAction\(step\);\n\s+await badgeFollow\(line\);/, "a tab switch takes it along at once");
 });
 

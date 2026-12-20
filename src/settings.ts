@@ -317,6 +317,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "runner.cpus", env: "FOLDRUN_RUNNER_CPUS", type: "number", min: 0.25, max: 64, default: 2, group: "runner", label: "Cores, default size", help: "A default-size step's cores: its limit and its billing weight.", unit: "cores", owner: true },
   { key: "runner.memory", env: "FOLDRUN_RUNNER_MEMORY", type: "string", pattern: MEMORY, maxLength: 12, default: "2g", group: "runner", label: "Memory, default size", help: "A default-size step's memory, e.g. 6Gi: a hard ceiling and a billing weight.", owner: true },
   { key: "runner.cpus_small", env: "FOLDRUN_RUNNER_CPUS_SMALL", type: "number", min: 0.25, max: 64, default: 1, group: "runner", label: "Cores, small", help: "size: small — cores.", unit: "cores", owner: true },
+  { key: "runner.memory_browse", env: "FOLDRUN_RUNNER_MEMORY_BROWSE", type: "string", pattern: MEMORY, maxLength: 12, default: "2Gi", group: "runner", label: "Memory for browsing", help: "Minimum default for a step granted web browse, before ceilings. Explicit compute memory wins.", owner: true },
   { key: "runner.memory_small", env: "FOLDRUN_RUNNER_MEMORY_SMALL", type: "string", pattern: MEMORY, maxLength: 12, default: "1Gi", group: "runner", label: "Memory, small", help: "size: small — memory, e.g. 1Gi.", owner: true },
   { key: "runner.cpus_heavy", env: "FOLDRUN_RUNNER_CPUS_HEAVY", type: "number", min: 0.25, max: 64, default: 4, group: "runner", label: "Cores, heavy", help: "size: heavy — cores.", unit: "cores", owner: true },
   { key: "runner.memory_heavy", env: "FOLDRUN_RUNNER_MEMORY_HEAVY", type: "string", pattern: MEMORY, maxLength: 12, default: "8Gi", group: "runner", label: "Memory, heavy", help: "size: heavy — memory, e.g. 8Gi.", owner: true },
@@ -529,13 +530,13 @@ export const OPEN_SETTING_RULES: SettingRule[] = [
   },
   {
     id: "runner.fits-node",
-    keys: ["runner.memory", "runner.memory_heavy", "runner.memory_small"],
+    keys: ["runner.memory", "runner.memory_heavy", "runner.memory_small", "runner.memory_browse"],
     // FOLDRUN_NODE_MAX_MEMORY_GIB is infrastructure (the biggest node), not
     // a setting: a class bigger than it could never be placed.
     check: (v) => {
       const node = Number(process.env.FOLDRUN_NODE_MAX_MEMORY_GIB);
       if (!(node > 0)) return null;
-      for (const k of ["runner.memory_small", "runner.memory", "runner.memory_heavy"]) {
+      for (const k of ["runner.memory_small", "runner.memory", "runner.memory_heavy", "runner.memory_browse"]) {
         const g = memoryGiB(String(v(k) ?? ""));
         if (g !== null && g > node) return `${k} (${v(k)}) is bigger than the largest node (FOLDRUN_NODE_MAX_MEMORY_GIB=${node}): its steps could never start`;
       }
@@ -544,9 +545,11 @@ export const OPEN_SETTING_RULES: SettingRule[] = [
   },
   {
     id: "room.fits-heavy",
-    keys: ["room.run_memory_gib", "runner.memory_heavy"],
+    keys: ["room.run_memory_gib", "runner.memory_heavy", "runner.memory_browse"],
     check: (v) => {
       const room = Number(v("room.run_memory_gib"));
+      const browse = memoryGiB(String(v("runner.memory_browse") ?? ""));
+      if (room > 0 && browse !== null && browse > room) return "the run namespace is smaller than one browsing step";
       const heavy = memoryGiB(String(v("runner.memory_heavy") ?? ""));
       return room > 0 && heavy !== null && heavy > room ? `the run namespace (${room} GiB) is smaller than one heavy step (${v("runner.memory_heavy")}): heavy steps would never start` : null;
     },

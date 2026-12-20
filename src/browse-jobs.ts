@@ -755,7 +755,7 @@ async function runBrowseJobInner(job: BrowseJob, deps: BrowseJobDeps): Promise<v
     const { argv, env } = programCall(job.input);
     let lines: string[];
     try {
-      lines = await deps.call({ token: lease.token, body: { argv, env, cwd: "agents/browse", sha: deps.programSha(), files: [] }, signal: abort.signal, ...(made.ip ? { ip: made.ip } : {}) });
+      lines = await deps.call({ token: lease.token, body: { argv, env, budgetMs: Math.min(left(), LIMITS.deadlineMs), cwd: "agents/browse", sha: deps.programSha(), files: [] }, signal: abort.signal, ...(made.ip ? { ip: made.ip } : {}) });
     } catch {
       // Thrown after the request went out: what it did is not known.
       lines = [];

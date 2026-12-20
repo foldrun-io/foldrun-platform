@@ -768,7 +768,7 @@ esac
 // /opt/runner/job/done.json as well; the host reads it when the line is cut.
 // FOL-717: `follow` is what the live stream prints before it goes quiet; `reads` are what each re-read of the log
 // returns in turn (the last one repeats) — a log the cluster rotated between them. `command` makes it a run: step.
-async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean; follow?: string; reads?: string[]; command?: boolean; cursor?: "line" | "seq"; disk?: { pod?: string; recordedGiB?: number } }) {
+async function exitWatchRun(opts: { log: string; doneFile: string | null; readFails?: number; notRegular?: boolean; streamDrops?: boolean; graceMs?: number; consumed?: number; ended?: boolean; oom?: boolean | "copy"; follow?: string; reads?: string[]; command?: boolean; cursor?: "line" | "seq"; disk?: { pod?: string; recordedGiB?: number } }) {
   const { runStepInK8s } = await import("../src/run-k8s.ts");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-donefile-"));
   fs.writeFileSync(path.join(dir, "log"), opts.log);
@@ -786,10 +786,10 @@ async function exitWatchRun(opts: { log: string; doneFile: string | null; readFa
   const fake = path.join(dir, "kubectl");
   fs.writeFileSync(fake, `#!/bin/sh
 case "$1" in
-  get) case "$*" in *ephemeral-storage*) printf '%s' '${opts.disk?.pod ?? ""}' ;; *jsonpath*) printf ${opts.ended ? "Succeeded" : "Running"} ;; *) echo '{"status":{"phase":"${opts.ended ? "Succeeded" : "Running"}"}}' ;; esac ;;
-  exec) ${opts.ended && !opts.disk ? 'echo "error: container not found" >&2; exit 1;' : ""} case "$*" in
+  get) ${opts.oom ? `if [ "${opts.oom}" = true ] || [ -f "${dir}/copy" ]; then echo '{"status":{"phase":"Failed","containerStatuses":[{"name":"runner","state":{"terminated":{"reason":"OOMKilled"}}}]}}'; exit 0; fi;` : ""} case "$*" in *ephemeral-storage*) printf '%s' '${opts.disk?.pod ?? ""}' ;; *jsonpath*) printf ${opts.ended ? "Succeeded" : "Running"} ;; *) echo '{"status":{"phase":"${opts.ended ? "Succeeded" : "Running"}"}}' ;; esac ;;
+  exec) ${(opts.oom === true || opts.ended) && !opts.disk ? 'echo "error: container not found" >&2; exit 1;' : ""} case "$*" in
     *"cat /opt/runner/job/exit"*) echo 0 ;;
-    *"tar -cf -"*) ${opts.disk ? `exec tar -cf - -C "${dir}/pod" .` : 'echo "error: unable to upgrade connection" >&2; exit 1'} ;;
+    *"tar -cf -"*) touch "${dir}/copy"; ${opts.disk ? `exec tar -cf - -C "${dir}/pod" .` : 'echo "error: unable to upgrade connection" >&2; exit 1'} ;;
     *"runuser -u agent -- node -e"*"/opt/runner/job/done.json"*)
       f=$(cat "${dir}/fails"); if [ "$f" -gt 0 ]; then echo $((f-1)) > "${dir}/fails"; echo "error: unable to upgrade connection" >&2; exit 1; fi
       ${opts.notRegular ? "exit 4" : `[ -f "${dir}/done.json" ] || exit 3; cat "${dir}/done.json"`} ;;
@@ -811,7 +811,7 @@ esac
     const out = await runStepInK8s({
       workspaceRoot: dir,
       libraryRoot: path.join(dir, "library"),
-      input: (opts.command ? { command: "make test" } : {}) as never,
+      input: (opts.command ? { command: "make test" } : opts.oom ? { scripts: [{ name: "web" }] } : {}) as never,
       env: {},
       emit: (type, text, extra) => {
         events.push({ type, text, extra: extra as Record<string, unknown> | undefined });
@@ -863,6 +863,37 @@ test("FOL-708: a cut done line still replays the lines the stream missed first �
 const ev = (n: number, text: string, extra: Record<string, unknown> = {}) => JSON.stringify({ e: "event", type: "info", text, ...extra, n });
 const doneN = (n: number, status = "completed") => JSON.stringify({ e: "done", status, result: "ok", costUsd: 0.5, n });
 const MARK = '{"e":"mark","name":"model","at":1795667729275}';
+
+test("a runner OOM during copy-out overrides success and keeps the done line's accounting", async () => {
+  const done = { e: "done", status: "completed", result: "ok", costUsd: 0.5,
+    conclusion: "success", data: { answer: 42 },
+    res: { busyCpuSecs: 2, peakMemBytes: 1000, throttledSecs: 0.5, rxBytes: 321, txBytes: 123 } };
+  const { out, errors, events } = await exitWatchRun({
+    oom: "copy", log: "", doneFile: null, follow: JSON.stringify(done) + "\n",
+  });
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "OOMKilled");
+  assert.equal(out.result, null);
+  assert.equal(out.conclusion, null);
+  assert.equal(out.data, undefined);
+  assert.equal(out.costUsd, done.costUsd);
+  assert.deepEqual(out.res, done.res);
+  assert.equal(events.filter(e => e.extra?.browser).length, 1);
+  assert.doesNotMatch(errors.join(" "), /copy-out failed|unable to upgrade/);
+});
+
+test("an OOM with logs -f still open recovers a gap and preserves the driver's accounting", async () => {
+  const phase = ev(1, "browsing", { browser: { kind: "browse.phase", edge: "start", phase: "actions", ms: 0, callId: "00000000-0000-4000-8000-000000000000" } });
+  const { out, events } = await exitWatchRun({
+    oom: true, log: "", doneFile: null, follow: "",
+    reads: [doneN(2) + "\n", phase + "\n" + doneN(2) + "\n"],
+  });
+  assert.equal(out.status, "failed");
+  assert.equal(out.reason, "OOMKilled");
+  assert.equal(out.result, null);
+  assert.equal(out.costUsd, 0.5);
+  assert.deepEqual(events.flatMap(e => e.extra?.browser ? [(e.extra.browser as { kind: string }).kind] : []), ["browse.phase", "browser.oom"]);
+});
 
 test("FOL-717: a rotated log re-read after the stream applies the missed lines by number, once each, in order", async () => {
   // The stream saw lines 1–2 (with a mark and stderr between); the re-read is a new file that starts at 3: by
@@ -2323,4 +2354,39 @@ test("FOL-743: a resume whose pod did get go, or that already consumed output, i
       stub.done();
     }
   }
+});
+
+test("runner OOM is recorded before copy-out, even with a sidecar first and exit 128", async () => {
+  const stub = browserStub();
+  try {
+    const pod = {
+      spec: { containers: [{ name: "runner", resources: { limits: { memory: "1Gi" } } }] },
+      status: { phase: "Failed", containerStatuses: [
+        { name: "other", state: { terminated: { reason: "Completed" } } },
+        { name: "runner", state: { terminated: { reason: "OOMKilled", exitCode: 128 } } },
+      ] },
+    };
+    fs.writeFileSync(path.join(stub.tmp, "kubectl"), `#!/bin/sh
+case "$*" in
+  "get pod "*" -o json") echo '${JSON.stringify(pod)}' ;;
+  "get pod "*"status.phase"*) echo Failed ;;
+  *"tar -cf"*) echo copy >> "$FAKE_KC_DIR/kc-calls.log"; echo private_tar_error >&2; exit 1 ;;
+esac
+`);
+    const trail: string[] = [];
+    const result = await runStepInK8s({
+      ...webStep(stub.ws, stub.tmp), resume: { ref: "held", consumed: 1 },
+      emit: (_, text, extra) => {
+        trail.push(text);
+        if (extra?.browser?.kind === "browser.oom") {
+          assert.equal(extra.browser.limitBytes, 2 ** 30);
+          fs.appendFileSync(path.join(stub.tmp, "kc-calls.log"), "oom\n");
+        }
+      },
+    });
+    assert.equal(result.reason, "OOMKilled (exit 128)");
+    assert.equal(stub.calls(), "oom\ncopy\n");
+    assert.ok(trail.includes("the sandbox ran out of memory before its file changes could be copied back"));
+    assert.doesNotMatch(trail.join(" "), /private_tar_error|copy-out failed/);
+  } finally { stub.done(); }
 });

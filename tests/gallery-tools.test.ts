@@ -137,7 +137,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   assert.match(src, /const t = \{ timeout: step\.timeout \?\? STEP_TIMEOUT \};/, "a step's timeout bounds any action");
   assert.match(src, /not on the page within \$\{t\.timeout\}ms/, "a missing element says how long it was waited for");
   assert.match(src, /fs\.mkdirSync\(path\.dirname\(seededMarker\)/, "a live session's marker directory is made before it is written (the first live G2 call crashed on it)");
-  assert.match(src, /if \(browser && !live\) await browser\.close\(\);/, "a live browser is never closed at the end of a call");
+  assert.match(src, /if \(browser && !live\) await bound\(browser\.close\(\)\);/, "a live browser is never closed at the end of a call");
   assert.match(src, /version: process\.env\.FOLDRUN_BROWSER_VERSION/, "the block's version reaches the tool");
   assert.match(src, /\{ stable: "chrome", beta: "chrome-beta", dev: "chrome-dev" \}/, "Chrome release channels by version");
   assert.match(src, /\/opt\/browser\/\$\{values\.browser\}\/\$\{values\.version\}/, "an installed binary at a known path wins");
