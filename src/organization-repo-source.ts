@@ -1,7 +1,8 @@
 import { setting } from "./settings.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { accountDir, ensureAccountFiles, isPlatformPath, isRuntimeDataPath, listWorkspaceNames, listWorkspaceFiles, workspaceDir } from "../../foldrun-core/src/store.ts";
 import { readRevisionLocal, snapshotAtLocal } from "../../foldrun-core/src/history.ts";
 import { pgSync } from "./pg-sync.ts";
@@ -12,7 +13,7 @@ import { entriesNoFollow } from "../../foldrun-core/src/paths.ts";
 import { LIBRARY_KINDS, LIBRARY_TEXT_EXT } from "../../foldrun-core/src/library.ts";
 import { readRevisionDetail, snapshotFiles, syncTenantFromHeads } from "../../foldrun-core/src/workspace-revisions.ts";
 import { readPlain } from "../../foldrun-core/src/safe-open.ts";
-import { ormRequired } from "./db.ts";
+import { ormRequired, tx } from "./db.ts";
 import { platformMarks, organizationRepos, repoPushJobs, organizationRepoOutbox as outbox } from "./schema.ts";
 import { gitLimit, PrivateGit, withGit } from "./git-rpc.ts";
 import { organizationRepo, publishBundle, readBundle, type RepoHead } from "./organization-repo.ts";
@@ -72,10 +73,35 @@ async function commitIndex(git: PrivateGit, base: RepoHead, author: string, mess
   return sha;
 }
 
+// Built-in Git was off while Projects changed (organization-git-behind): queue
+// each Project's head, and the removal of a folder whose Project is gone,
+// behind anything already waiting, so the outbox worker brings main up to date.
+async function catchUpMain(git: PrivateGit, base: RepoHead) {
+  const tenant = base.tenant;
+  const [behind] = await ormRequired().select({ tenant: platformMarks.tenant }).from(platformMarks)
+    .where(and(eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-behind")));
+  if (!behind) return;
+  if ((await syncTenantFromHeads(tenant)).failed) throw new Error("Organization source unavailable");
+  const live = new Set(listWorkspaceNames(tenant));
+  const gone = (await git.command(["ls-tree", "-z", "--name-only", base.mainSha!, "projects/"])).toString().split("\0")
+    .filter(Boolean).map(entry => entry.slice("projects/".length)).filter(project => !live.has(project));
+  await tx(async db => {
+    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + tenant}, 0))`);
+    const claimed = await db.delete(platformMarks).where(and(eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-behind"))).returning();
+    if (!claimed.length) return;
+    if (gone.length) await db.insert(outbox).values(gone.map(project => ({ tenant, project, revision: "move-away:" + randomUUID(), author: "system" })));
+    await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+      SELECT tenant, workspace, revision_id, 'system' FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace'
+      ON CONFLICT (revision) DO NOTHING`);
+  });
+}
+
 export async function loadOrganizationMain(git: PrivateGit, tenant: string) {
   let base = await organizationRepo(tenant);
-  if (base.mainSha) await git.restore(await readBundle(base, git.signal), base.mainSha);
-  else {
+  if (base.mainSha) {
+    await git.restore(await readBundle(base, git.signal), base.mainSha);
+    if (setting("git.enabled")) await catchUpMain(git, base);
+  } else {
     if ((await syncTenantFromHeads(tenant)).failed) throw new Error("Organization source unavailable");
     await stage(git, seedEntries(tenant));
     const sha = await commitIndex(git, base, "Foldrun", "Initialize Organization repository");

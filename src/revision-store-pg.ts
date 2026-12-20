@@ -51,6 +51,10 @@ interface RevRow {
   created_at: Date;
 }
 
+// Built-in Git off (git.enabled) skips the outbox; this mark has main caught
+// up once it is on again (organization-repo-source.ts catchUpMain).
+export const GIT_BEHIND_SQL = "INSERT INTO platform_marks (tenant, kind, key, data) VALUES ($1, 'organization-git-behind', '', 'true') ON CONFLICT DO NOTHING";
+
 const COLS = "id, scope, seq, parent_id, authored, state, by, message, op_id, restored_from, conflicts, created_at";
 
 const toRevision = (r: RevRow): Revision => ({
@@ -223,7 +227,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
             "INSERT INTO organization_repo_outbox (tenant, project, revision, author) VALUES ($1,$2,$3,$4)",
             [tenant, workspace, id, input.by],
           );
-        }
+        } else if (scope === "workspace" && !input.fromOrganizationGit) await c.query(GIT_BEHIND_SQL, [tenant]);
         // The revision pins the manifests it names, in this transaction: a
         // sweeper that can see the revision can see the pin (core blob-pins.ts).
         const named = [...new Set([input.authored, input.state])].filter((m) => m !== EMPTY_MANIFEST_ID);
@@ -324,6 +328,7 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         if (setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
           SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'
           UNION ALL SELECT $1,$3,revision_id,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'`, [tenant, from, to]);
+        else await c.query(GIT_BEHIND_SQL, [tenant]);
       });
     },
     async manifestIds(tenant, opts = {}) {
@@ -392,6 +397,7 @@ async function dropRows(c: PoolClient, tenant: string, workspace: string | undef
   await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
   if (w && !opts.keepFiles && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
     SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
+  else if (w && !opts.keepFiles) await c.query(GIT_BEHIND_SQL, [tenant]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
     AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions
