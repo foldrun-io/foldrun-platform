@@ -82,3 +82,46 @@ test("two late decisions at once both read expired, and a question with no deadl
   const ok = await s.decideApprovalQuestion(tenant, "run-4", none.id, { decision: "approve", by: "ada" });
   assert.equal(ok.ok, true, "an older sandbox sends no timeoutSec: no deadline");
 });
+
+test("a browser opening fences take, handback, cancellation and late answers", opts, async t => {
+  process.env.FOLDRUN_RUNNER_BROWSER_TAKEOVER = "1";
+  const s = await store(), redis = (await (await import("../src/cache.ts")).cacheClient())!;
+  const { browserOpening, HANDBACK } = await import("../src/browser-ask.ts");
+  const { liveControls: api, digest } = await import("../src/live-control.ts" as string);
+  t.mock.method(api, "audit", async () => {});
+  const tenant = crypto.randomUUID(), scope = { tenant, project: "desk", runId: "r", session: "one" };
+  const frame = { session: "one", generation: 1, frameId: "old", pageEpoch: 1, viewport: { width: 400, height: 200 }, contentRect: { width: 400, height: 200, x: 0, y: 0 } };
+  const index = "live-sessions:" + digest(JSON.stringify([tenant, "desk", "r"]));
+  await redis.sadd(index, "one");
+  await redis.expire(index, 60);
+  await api.open(scope, { ...frame, at: Date.now(), validUntil: Date.now()+15000, hardEnd: Date.now()+60000, busy: false,
+    credential: digest("controller"), lease: digest("lease"), attempt: "try", step: 0, waitSec: 30 });
+  const open = async (ms = 5000) => s.postQuestion(tenant, "r", { question: "Help?", step: 0, attempt: "try",
+    opening: await browserOpening(scope, 0, "try", "lease", Date.now()+ms) });
+  const q = await open(), clientId = "client-1234567890";
+  const take = { ...frame, action: "take", epoch: 1, acknowledged: true, clientId };
+  const held = await api.write(scope, "me", take, 300);
+  assert.equal(held.holder.deadline, Date.parse(q.browser!.deadlineAt));
+  const ack = (ack: string, epoch: number) => api.controller(scope, "controller", digest("lease"), { generation: 1, epoch, busy: false, ack }, { ...frame, frameId: "new" });
+  await ack("idle", 2);
+  const reply = { actor: "me", clientId, controlId: held.holder.id, epoch: 2, handback: true };
+  assert.ok((await s.answerQuestion(tenant, "r", q.id, "x", "other", [], { actor: "other" }))?.conflict);
+  const pending = s.answerQuestion(tenant, "r", q.id, HANDBACK, "me", [], reply);
+  for (let i = 0; i < 100 && (await api.read(scope)).state !== "releasing"; i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal((await s.getQuestion(tenant, "r", q.id))?.answer, undefined);
+  await ack("released", 3);
+  assert.equal((await pending)?.question.answer, HANDBACK);
+  const first = await open();
+  const answer = (id: string) => s.answerQuestion(tenant, "r", id, "guide", "me", [], { actor: "me" });
+  assert.equal((await answer(first.id))?.question.answer, "guide");
+  await assert.rejects(api.write(scope, "me", { ...take, epoch: 5 }, 300), /stale/);
+  const next = await open();
+  const clock = t.mock.method(Date, "now", () => Date.parse(next.browser!.deadlineAt));
+  assert.ok((await answer(next.id))?.conflict, "no answer at or after the deadline");
+  clock.mock.restore();
+  await Promise.all([s.closeQuestion(tenant, "r", next.id), answer(next.id)]);
+  const final = (await s.getQuestion(tenant, "r", next.id))!;
+  assert.notEqual(!!final.closed, !!final.answer);
+  assert.ok((await answer(next.id))?.closed || final.answer);
+  assert.deepEqual(await s.openQuestions(tenant), []);
+});
