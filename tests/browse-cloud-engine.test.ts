@@ -37,6 +37,7 @@ function fixture(t: import("node:test").TestContext) {
     cp.execFileSync = p => p === chrome ? (mode === "bad" ? "Chromium 153.0" : mode === "old" ? "Google Chrome 145.0" : "Google Chrome 154.0") : "Chromium 153.0";
     global.fetch = async url => {
       if (url.href !== "http://pod/json") throw Error("wrong host");
+      if (process.env.PROBE_ERROR) throw Error(process.env.PROBE_ERROR);
       return Response.json({ wsEndpointPath: "/" }, { headers: { "x-foldrun-chrome": process.env.POD } });
     };
     require("node:module").syncBuiltinESMExports();
@@ -112,6 +113,28 @@ test("full, service and remote launches use the host's binary and UA, before one
   }
 });
 
+test("a slim step can retry failed discovery but never an ambiguous launch", t => {
+  const run = fixture(t);
+  const env = { FOLDRUN_BROWSER_WS: "ws://pod/", FOLDRUN_BROWSER_POD_ONLY: "1", POD: "stable" };
+  for (const PROBE_ERROR of ["Timeout", "ECONNRESET"]) {
+    const r = run({ ...env, PROBE_ERROR, FOLDRUN_BROWSER_POD_CALL: "probe" });
+    assert.equal(r.status, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r.dir, "probe"), "utf8")), { state: "unreachable", error: PROBE_ERROR });
+    assert.doesNotMatch(r.stderr, /^launch |^navigation$/m);
+  }
+  const r = run({ ...env, ERROR: "ECONNRESET", FOLDRUN_BROWSER_POD_CALL: "connect" });
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.stderr.match(/^launch .+$/gm), ["launch chrome"]);
+  assert.equal(fs.existsSync(path.join(r.dir, "connect")), false);
+});
+
+test("a call-level build pin requests the full image before looking for a binary", t => {
+  const r = fixture(t)({ FOLDRUN_BROWSER_WS: "ws://pod/", FOLDRUN_BROWSER_POD_ONLY: "1", FOLDRUN_BROWSER_POD_CALL: "pin" }, ["--version", "153"]);
+  assert.equal(r.status, 1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, "pin"), "utf8")).state, "needs-full");
+  assert.doesNotMatch(r.stderr, /unavailable|^launch |^navigation$/m);
+});
+
 test("missing pins and launch failures never dispatch a second browser", t => {
   const run = fixture(t);
   for (const version of ["stable", "not-installed"]) {
@@ -127,7 +150,7 @@ test("missing pins and launch failures never dispatch a second browser", t => {
 });
 
 test("live sessions preserve the real executable, version and fallback across reattachment", t => {
-  for (const IMAGE of ["stable", "missing", "bad", "arm"]) {
+  for (const IMAGE of ["stable", "missing", "bad", "arm", "old"]) {
     const run = fixture(t);
     const { dir } = run();
     const env = { FOLDRUN_BROWSER_LIVE_ROOT: dir };
@@ -139,6 +162,7 @@ test("live sessions preserve the real executable, version and fallback across re
     assert.equal(info.exe, chrome ? "/opt/google/chrome/chrome" : "/chromium");
     assert.equal(info.browser, chrome ? "chrome" : "chromium");
     assert.equal(info.launch.version, chrome ? "154.0" : "153.0");
+    if (IMAGE === "old") assert.equal(info.launch.fallbackReason, "webmcp");
     assert.deepEqual(first.launches, [info.launch]);
     assert.match(first.stderr, new RegExp("spawn " + info.exe + " .*Chrome/" + (chrome ? 154 : 153)));
     assert.equal(first.stderr.match(/^navigation$/gm)?.length, 1);
