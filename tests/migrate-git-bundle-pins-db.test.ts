@@ -64,20 +64,28 @@ test("legacy bundle pins are copied to immutable objects, once, and only with --
   const legacy = { id: randomUUID(), tenant: `pins-a-${n}` };
   const raced = { id: randomUUID(), tenant: `pins-b-${n}` };
   const current = { id: randomUUID(), tenant: `pins-c-${n}` };
+  const lost = { id: randomUUID(), tenant: `pins-d-${n}` };
   objects.set(`organization-repos/${legacy.id}/main.bundle`, new Map([["old-a", "history a"], ["newer-a", "stale write"]]));
   objects.set(`organization-repos/${raced.id}/main.bundle`, new Map([["old-b", "history b"]]));
   await ormRequired().insert(organizationRepos).values([
     { ...legacy, generation: 3, mainSha: "a".repeat(40), bundleVersion: "old-a", bytes: 9 },
     { ...raced, generation: 1, mainSha: "b".repeat(40), bundleVersion: "old-b", bytes: 9 },
     { ...current, generation: 1, mainSha: "c".repeat(40), bundleVersion: `object:${randomUUID()}:v0`, bytes: 1 },
+    { ...lost, generation: 1, mainSha: "d".repeat(40), bundleVersion: "missing", bytes: 1 },
   ]);
+  t.after(async () => {
+    const { inArray } = await import("drizzle-orm");
+    const tenants = [legacy.tenant, raced.tenant, current.tenant, lost.tenant];
+    await ormRequired().delete(platformMarks).where(inArray(platformMarks.tenant, tenants));
+    await ormRequired().delete(organizationRepos).where(inArray(organizationRepos.tenant, tenants));
+  });
   const row = async (id: string) => (await ormRequired().select().from(organizationRepos).where(eq(organizationRepos.id, id)))[0];
   const retiring = async (tenant: string) => (await ormRequired().select().from(platformMarks)
     .where(and(eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-retire")))).map(r => r.key).sort();
   const ours = (report: { tenant: string }[]) => report.filter(r => r.tenant.endsWith(String(n))).map(r => r.tenant).sort();
 
   const dry = await migrateGitBundlePins(false);
-  assert.deepEqual(ours(dry), [legacy.tenant, raced.tenant], "dry run lists only legacy pins");
+  assert.deepEqual(ours(dry), [legacy.tenant, raced.tenant, lost.tenant], "dry run lists only legacy pins");
   assert.deepEqual(writes, [], "dry run writes nothing");
   assert.equal((await row(legacy.id)).bundleVersion, "old-a");
 
@@ -89,7 +97,8 @@ test("legacy bundle pins are copied to immutable objects, once, and only with --
   };
   const applied = await migrateGitBundlePins(true);
   const outcome = Object.fromEntries(applied.filter(r => r.tenant.endsWith(String(n))).map(r => [r.tenant, r.outcome]));
-  assert.deepEqual(outcome, { [legacy.tenant]: "repinned", [raced.tenant]: "moved" });
+  assert.deepEqual(outcome, { [legacy.tenant]: "repinned", [raced.tenant]: "moved", [lost.tenant]: "failed" }, "an unreadable bundle fails alone");
+  assert.equal((await row(lost.id)).bundleVersion, "missing");
 
   const pinned = await row(legacy.id);
   const split = /^object:([a-f0-9-]{36}):(v\d+)$/.exec(pinned.bundleVersion!);
@@ -106,6 +115,6 @@ test("legacy bundle pins are copied to immutable objects, once, and only with --
   writes.length = 0;
   beforeRepin = async () => {};
   const again = await migrateGitBundlePins(true);
-  assert.deepEqual(ours(again), [], "a second run has nothing left to do");
+  assert.deepEqual(ours(again), [lost.tenant], "a second run retries only what failed");
   assert.deepEqual(writes.filter(key => key.includes(legacy.id)), [], "a repinned row is never copied again");
 });
