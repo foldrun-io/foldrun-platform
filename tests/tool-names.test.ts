@@ -62,8 +62,11 @@ for (const stream of [false, true]) {
     for (const tool of legacy) assert.ok(!offered.includes(tool.type));
     // Raw responses captured at origin/main (5d0c0140), with the model
     // calling the extractor by its then-advertised name, foldrun_extract.
+    // The JSON one was re-captured on 20 Dec 2026: the door now asks the
+    // provider for a stream and rebuilds the reply, so `content` comes before
+    // `stop_reason` (message_start's order); every value is the same.
     const digest = stream ? "389da422b8ced87df2293c96385302e8f0a2cd9b3dc34306927d12d68bb2af00"
-                          : "4d748fb7ef66918eef3c68c5cb027888e7f2f7f47548b2e8ce1a6ff0519a5dfd";
+                          : "db72639f3f491fc1feac5430f39581df9c7e5a9ed7fabb539d1130e1d1b6c0da";
     assert.equal(createHash("sha256").update(raw).digest("hex"), digest, raw);
     assert.deepEqual((rounds[0].tools as Json[]).map((t) => t.name), ["file_extract", "web_browse"]);
     assert.equal(rounds.length, 4);

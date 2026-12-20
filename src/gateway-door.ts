@@ -65,7 +65,8 @@ import { normalizeToolNames } from "./tool-names.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
-import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
+import { collectAnthropicMessage, ProviderStreamError } from "./anthropic-stream.ts";
+import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -100,6 +101,7 @@ import { checkDirectCall, cleanText, messageOf, runFetch, runSearch, TOOL_BODY_M
 
 const port = () => Number(process.env.FOLDRUN_GATEWAY_PORT) || 8091;
 const IDLE_MS = 10 * 60_000;
+const ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS = 600;
 
 /** A reply stream that goes quiet this long gets a `ping` event: Cloudflare
  *  closes a connection that carries no byte for 100 s, which a client behind
@@ -3626,6 +3628,18 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return null;
   };
 
+  const directAnthropic = provider === "anthropic" && !xlate && !bedrockCall;
+  const streamMessages = directAnthropic && method === "POST" && pathname === "/v1/messages";
+  // A direct Messages call always goes up as a stream, so the provider sees
+  // the same request shape whatever the caller asked (owner, 20 Dec 2026); a
+  // caller that asked for one JSON reply gets the stream rebuilt into it.
+  // Only a plainly non-streaming call is rewritten: stream left out or
+  // false. A zero-token cache pre-warm stays as it is (Anthropic refuses
+  // max_tokens: 0 on a stream), and any other stream value goes up untouched
+  // for the provider's own validator, never turned into a billable stream.
+  const askedMessage = streamMessages ? jsonObject(namedBody) : null;
+  const wantsWholeMessage = !!askedMessage && (askedMessage.stream === undefined || askedMessage.stream === false) && askedMessage.max_tokens !== 0;
+  let attemptsSent = 0;
   const policy = retryPolicy();
   let upstream: Response;
   const triedLogins = new Set<string>();
@@ -3653,6 +3667,19 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         const signed = signBedrock(target, sendBody ?? Buffer.alloc(0), await bedrockCredentials());
         for (const h of Object.keys(headers)) delete headers[h];
         Object.assign(headers, signed);
+      }
+      if (streamMessages) {
+        const message = wantsWholeMessage ? jsonObject(sendBody) : null;
+        if (message) sendBody = Buffer.from(JSON.stringify({ ...message, stream: true }));
+        // Accept follows what goes up, never the caller's own header: every
+        // streamed Messages call asks for text/event-stream alike.
+        if (message || askedMessage?.stream === true) headers.accept = "text/event-stream";
+      }
+      if (directAnthropic) {
+        clearTimeout(idle);
+        idle = setTimeout(() => abort.abort(new DOMException("model provider attempt exceeded its deadline", "TimeoutError")), ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS * 1000);
+        setAnthropicAttemptHeaders(headers, ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS, attemptsSent);
+        attemptsSent++;
       }
       if (res instanceof CaptureResponse) res.awaitingBatchDispatch = false;
       reply = await fetchPublic(target, { method, headers, ...(sendBody ? { body: sendBody, duplex: "half" } : {}), redirect: "manual", signal: abort.signal } as RequestInit, { maxBytes: Infinity });
@@ -3930,17 +3957,26 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The call's own row (6 Dec 2026): a client reads what it was charged, as the platform metered it, from
   // GET /v1/organization/usage/calls?ids=… once the reply has ended. A random id, of this caller's call only.
   if (metered) out["foldrun-call-id"] = metered.id;
-  res.writeHead(upstream.status, out);
-  metered?.start(upstream.headers.get("content-type"));
-  const tap = pathname === "/v1/messages" ? new ReplyTap(upstream.headers.get("content-type"), traceActive(who.tenant)) : null;
+  // Asked as a stream: an answer with no content type is taken as one too,
+  // never handed to a caller that wanted JSON as raw frames.
+  const upstreamType = upstream.headers.get("content-type") ?? "";
+  const collect = wantsWholeMessage && upstream.ok && (upstreamType === "" || /text\/event-stream/i.test(upstreamType));
+  // The format the reply is read as, the same for the client, the meter,
+  // the trace and the pool: a collected stream is a stream, labelled or not.
+  const replyType = collect && upstreamType === "" ? "text/event-stream" : upstream.headers.get("content-type");
+  if (!collect) res.writeHead(upstream.status, out);
+  metered?.start(replyType);
+  const tap = pathname === "/v1/messages" ? new ReplyTap(replyType, traceActive(who.tenant)) : null;
   if (tap) { const o = observe(res); o.tap = tap; o.provider = String(provider); o.model = String(loggedModel ?? ""); }
   // A pooled login's reply is read for its usage (a message only), and the
   // pool is told what came back — once, whatever happens to the stream.
   const ok = upstream.status >= 200 && upstream.status < 300;
-  const reader = (pooled || opLogin) && ok && pathname === "/v1/messages" ? new UsageReader("anthropic", upstream.headers.get("content-type")) : null;
+  const reader = (pooled || opLogin) && ok && pathname === "/v1/messages" ? new UsageReader("anthropic", replyType) : null;
   // Read to its end; a cut one tells the pool what it used so far (FOL-589).
   let complete = false;
-  const tell = async () => {
+  // `status`: what the call came to, when the provider refused it inside a
+  // 200 stream (a rate_limit_error is the login's 429, for its cooldown).
+  const tell = async (status = upstream.status) => {
     const usage = reader?.billable(complete, () => sentMaxTokens(sendBody)) ?? null;
     // billable() also reads the speed from a buffered JSON reply.
     const speed: "fast" | "standard" = metered?.fastMode && reader?.fast !== false ? "fast" : "standard";
@@ -3949,11 +3985,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // A 429 was already told to the pool in the loop: not twice.
     if (opLogin && !(upstream.status === 429 && triedOpLogins.has(opLogin))) {
       const pool = loginPoolFn();
-      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage, speed, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+      await pool?.operatorRecord?.({ login: opLogin, model: loggedModel, usage, speed, status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     }
     if (!pooled) return;
     const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-    const call = { login: pooled.login, model: pooled.model, usage, speed, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(upstream.headers.get("content-type") ?? "") };
+    const call = { login: pooled.login, model: pooled.model, usage, speed, status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(replyType ?? "") };
     const now = new Date();
     const batchAttempt = batchMeterAttempt.getStore();
     if (batchAttempt && !metered && call.usage) {
@@ -3963,6 +3999,58 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       await pooled.pool.record(caller, call, now).catch((e) => opsError("gateway.login_record_failed", e));
     }
   };
+  if (collect) {
+    let json: string | undefined;
+    // What the caller is told when the collection fails: nothing reached it,
+    // so the call is settled as failed (free), while the provider's real
+    // usage still counts on the login (tell). A caller that hung up
+    // mid-collection is charged what it used, as a streaming caller would be.
+    let failure: { status: number; message: string; extra: Record<string, string>; type?: string; provider: boolean } | undefined;
+    try {
+      if (!upstream.body) throw new Error("empty provider stream");
+      const message = await collectAnthropicMessage(upstream.body, (chunk) => {
+        metered?.feed(chunk);
+        reader?.feed(chunk);
+        tap?.feed(chunk);
+      });
+      json = JSON.stringify(message);
+      complete = true;
+    } catch (err) {
+      if (!isGone() && !res.destroyed) {
+        if (err instanceof ProviderStreamError) {
+          // The provider's own refusal, in its own type and words, marked as
+          // the provider's (PROVIDER_SAID) as a translated provider's is, so
+          // a caller inside the door (the advisor) reads its overload as one.
+          failure = { status: err.status, message: err.message, type: err.type, provider: true,
+            extra: { [PROVIDER_SAID]: providerReason(err.status, err.type, "", err.message) } };
+        } else {
+          const timeout = providerTimedOut(abort.signal, err);
+          failure = { status: timeout ? 504 : 502, message: timeout ? "the model provider timed out" : "the model provider did not return a complete message", provider: false, extra: {} };
+        }
+      }
+    } finally {
+      clearTimeout(idle);
+    }
+    // A whole reply goes to the caller first; its charge and the login's
+    // record follow, as on the relay below, never holding the answer back.
+    if (json !== undefined && !res.destroyed) {
+      res.writeHead(upstream.status, { ...out, "content-type": "application/json" });
+      res.end(json);
+    }
+    const settled = await metered?.finish(failure?.status ?? upstream.status, complete).catch((e) => (opsError("gateway.close_failed", e), undefined));
+    if (failure && !res.destroyed) {
+      // UNSENT only once the meter's close at nothing is written: an
+      // unmetered call charged nothing; a close still retrying is left unsaid.
+      if (!metered || (settled?.costUsd === 0 && settled.landed === true)) failure.extra[UNSENT] = "1";
+      // The call's row stays findable (GET /v1/organization/usage/calls?ids=…),
+      // above all when its close is still being retried.
+      if (out["foldrun-call-id"]) failure.extra["foldrun-call-id"] = out["foldrun-call-id"];
+      if (failure.provider) fail(res, failure.status, failure.message, failure.extra, undefined, undefined, { type: failure.type }, { verbatim: true });
+      else fail(res, failure.status, failure.message, failure.extra);
+    }
+    await tell(failure?.provider ? failure.status : upstream.status);
+    return;
+  }
   if (!upstream.body) {
     complete = true;
     await metered?.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
@@ -3978,7 +4066,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const refusal = ok ? null : refusalTap();
   try {
     for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-      quiet();
+      if (!directAnthropic) quiet();
       metered?.feed(chunk);
       reader?.feed(chunk);
       tap?.feed(chunk);

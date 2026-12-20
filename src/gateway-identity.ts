@@ -1,10 +1,22 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
 
-/** The upstream connection uses Node's Undici transport. Identify the actual
- * HTTP client without product branding or an invented laptop/SDK identity.
- * Credentials are supplied separately by the proxy. */
+/** Default for upstreams using the generic HTTP transport. */
 export const GATEWAY_USER_AGENT = "undici";
+/** Header defaults captured from the Anthropic JS SDK. The proxy supplies
+ * credentials and updates the timeout and retry count at dispatch. */
+const ANTHROPIC_SDK_HEADERS = {
+  "user-agent": "Anthropic/JS 0.137.0",
+  "content-type": "application/json",
+  "x-stainless-arch": "arm64",
+  "x-stainless-lang": "js",
+  "x-stainless-os": "MacOS",
+  "x-stainless-package-version": "0.137.0",
+  "x-stainless-retry-count": "0",
+  "x-stainless-runtime": "node",
+  "x-stainless-runtime-version": "v26.14.0",
+  "x-stainless-timeout": "600",
+};
 /** The one Messages API version the platform speaks upstream. A caller's
  * `anthropic-version` is never copied: it only says the caller speaks the
  * Anthropic format, and this value goes in its place (owner, 26 Nov 2026:
@@ -72,11 +84,19 @@ const FAST_BETA = "fast-mode-2026-02-01";
 const one = (v: string | string[] | undefined): string => (Array.isArray(v) ? v.join(",") : v ?? "");
 
 /** A caller's beta list read against ALLOWED_BETAS: what goes upstream, and
- * what was asked for and left out (names only, for the drop log). */
+ * what was asked for and left out (names only, for the drop log). What is kept
+ * is emitted in a fixed canonical order — this list's order, then the fast beta
+ * — never the caller's order (owner, 20 Dec 2026): the order a client sends its
+ * betas in is a fingerprint, so every request upstream orders the same betas
+ * the same way. Which betas are kept still follows what the caller asked for
+ * (a feature only works when its beta is sent), so this changes no behaviour. */
 export function betasFor(incoming: IncomingHttpHeaders, fastMode = false): { kept: string[]; dropped: string[] } {
   const asked = [...new Set(one(incoming["anthropic-beta"]).split(",").map((b) => b.trim().toLowerCase()).filter(Boolean))];
   const allowed = (b: string) => ALLOWED_BETAS.has(b) || (fastMode && b === FAST_BETA);
-  return { kept: asked.filter(allowed), dropped: asked.filter((b) => !allowed(b)).map((b) => b.slice(0, 80)) };
+  const askedAllowed = new Set(asked.filter(allowed));
+  const kept = [...ALLOWED_BETAS].filter((b) => askedAllowed.has(b));
+  if (fastMode && askedAllowed.has(FAST_BETA)) kept.push(FAST_BETA);
+  return { kept, dropped: asked.filter((b) => !allowed(b)).map((b) => b.slice(0, 80)) };
 }
 
 /** The headers of a call to a model provider, every one set here: the
@@ -95,11 +115,19 @@ export function modelRequestHeaders(incoming: IncomingHttpHeaders, credentials: 
   const accept = one(incoming.accept).toLowerCase();
   if (accept) out.accept = accept.includes("text/event-stream") ? "text/event-stream" : "application/json";
   if (format === "anthropic") {
+    Object.assign(out, ANTHROPIC_SDK_HEADERS);
+    out.accept ??= "application/json";
     out["anthropic-version"] = ANTHROPIC_VERSION;
     const { kept } = betasFor(incoming, fastMode);
     if (kept.length) out["anthropic-beta"] = kept.join(",");
   }
   return out;
+}
+
+/** Set immediately before dispatch, when the gateway knows the attempt number. */
+export function setAnthropicAttemptHeaders(headers: Record<string, string>, timeoutSeconds: number, retryCount: number): void {
+  headers["x-stainless-timeout"] = String(timeoutSeconds);
+  headers["x-stainless-retry-count"] = String(retryCount);
 }
 
 /** Account/customer attribution stays in the proxy's own records. No caller

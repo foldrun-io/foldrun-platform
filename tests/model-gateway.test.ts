@@ -1712,9 +1712,9 @@ test("a fast call uses its fast estimate or token rate until usage explicitly re
       }
       const result = await admitted.call.finish(200, true);
       if (reply && "usage" in reply && "output_tokens" in reply.usage) {
-        assert.deepEqual(result, { estimated: false, costUsd: 50 * rate.outputPerMTok / 1e6 });
+        assert.deepEqual(result, { estimated: false, costUsd: 50 * rate.outputPerMTok / 1e6, landed: true });
       } else {
-        assert.deepEqual(result, { estimated: true, costUsd: gw.estimateOf(admitted.body.byteLength, 100, rate) });
+        assert.deepEqual(result, { estimated: true, costUsd: gw.estimateOf(admitted.body.byteLength, 100, rate), landed: true });
       }
     }
   });
