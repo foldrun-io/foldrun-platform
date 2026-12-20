@@ -10,6 +10,8 @@
 // question, answer and delivered message, and the runner writes them onto
 // the run record. These live for OPERATOR_TTL_SEC and are the live line.
 
+import { browserAnswer, type browserOpening, type BrowserReply } from "./browser-ask.ts";
+import type { BrowserAsk } from "../../foldrun-core/src/store.ts";
 import crypto from "node:crypto";
 import { cacheClient } from "./cache.ts";
 
@@ -20,6 +22,9 @@ export const MESSAGE_MAX = 4_000;
 export const INBOX_MAX = 50;
 
 export interface OpenQuestion {
+  browser?: BrowserAsk;
+  project?: string;
+  controlKey?: string;
   id: string;
   tenant: string;
   runId: string;
@@ -134,9 +139,11 @@ export function resetOperatorMemory(): void {
 export async function postQuestion(
   tenant: string,
   runId: string,
-  q: { question: string; options?: string[]; step?: number; attempt?: string; approval?: { tool: string; hooks: string[] }; deadlineAt?: string },
+  q: { opening?: Awaited<ReturnType<typeof browserOpening>>; question: string; options?: string[]; step?: number; attempt?: string; approval?: { tool: string; hooks: string[] }; deadlineAt?: string },
 ): Promise<OpenQuestion> {
+  const b = q.opening;
   const rec: OpenQuestion = {
+    ...(b ? { browser: b.browser, deadlineAt: b.browser.deadlineAt, project: b.project, controlKey: b.key } : {}),
     id: `q_${crypto.randomBytes(6).toString("hex")}`,
     tenant,
     runId,
@@ -148,7 +155,27 @@ export async function postQuestion(
     askedAt: new Date().toISOString(),
   };
   const r = await cacheClient();
-  if (r) {
+  if (b) {
+    if (!r || !q.attempt || q.step === undefined || q.approval) throw new Error("Invalid live browser question");
+    const opened = await r.eval(`
+      local t = redis.call('TIME')
+      if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[2]) == 1
+         or tonumber(ARGV[3]) <= t[1]*1000 + t[2]/1000 then return 0 end
+      if tonumber(redis.call('GET',KEYS[6]) or '0') >= tonumber(ARGV[9]) then return -1 end
+      redis.call('INCR',KEYS[6])
+      redis.call('EXPIRE',KEYS[6],ARGV[5])
+      redis.call('SET',KEYS[1],ARGV[2],'KEEPTTL')
+      redis.call('SET',KEYS[3],ARGV[4],'EX',ARGV[5])
+      redis.call('HSET',KEYS[4],ARGV[6],ARGV[7])
+      redis.call('SADD',KEYS[5],ARGV[8])
+      redis.call('EXPIRE',KEYS[4],ARGV[5])
+      redis.call('EXPIRE',KEYS[5],ARGV[5])
+      return 1`, 6, b.key, attemptClosedKey(tenant, runId, q.attempt), qKey(tenant, runId, rec.id),
+      openKey(tenant), attemptKey(tenant, runId, q.attempt), slotKey(tenant, runId, q.step), b.old, b.next(rec.id), Date.parse(b.browser.deadlineAt),
+      JSON.stringify(rec), OPERATOR_TTL_SEC, `${runId}|${rec.id}`, rec.askedAt, rec.id, QUESTIONS_PER_STEP);
+    if (opened === -1) throw new QuestionLimitError();
+    if (!opened) throw new Error("Live browser changed while asking");
+  } else if (r) {
     const m = r
       .multi()
       .set(qKey(tenant, runId, rec.id), JSON.stringify(rec), "EX", OPERATOR_TTL_SEC)
@@ -188,6 +215,7 @@ const slotKey = (t: string, r: string, step: number | string) => `op:qslot:${saf
 /** Takes one of the step's QUESTIONS_PER_STEP, atomically (one INCR, so two
  *  posts at the limit on two proxy copies cannot both pass). False: none left. */
 /** `step`: the lease's step; a lease with none counts on its own (a lease-<hash> name), so unrelated ad-hoc executions never share one count. */
+export class QuestionLimitError extends Error {}
 export async function claimQuestionSlot(tenant: string, runId: string, step: number | string): Promise<boolean> {
   const key = slotKey(tenant, runId, step);
   const r = await cacheClient();
@@ -262,7 +290,8 @@ export async function answerQuestion(
   answer: string,
   by: string | null,
   hookLines?: QuestionHookLine[],
-): Promise<{ question: OpenQuestion; already: boolean; closed?: boolean; approval?: boolean } | null> {
+  reply?: BrowserReply,
+): Promise<{ question: OpenQuestion; already: boolean; conflict?: boolean; closed?: boolean; approval?: boolean } | null> {
   const q = await getQuestion(tenant, runId, id);
   if (!q) return null;
   // An approval (FOL-167) is never settled by text: whatever was typed, it is
@@ -270,6 +299,8 @@ export async function answerQuestion(
   if (q.kind === "approval") return { question: q, already: false, approval: true };
   if (q.answer !== undefined) return { question: q, already: true };
   if (q.closed) return { question: q, already: false, closed: true };
+  const fence = q.browser && reply ? await browserAnswer(q, reply) : undefined;
+  if (q.browser && !fence) return { question: q, already: false, conflict: true };
   const done: OpenQuestion = { ...q, answer: answer.slice(0, ANSWER_MAX), answeredAt: new Date().toISOString(), by, ...cutLines(hookLines) };
   const r = await cacheClient();
   if (r) {
@@ -281,16 +312,21 @@ export async function answerQuestion(
        if not cur then return 'GONE' end
        local rec = cjson.decode(cur)
        if rec.answer ~= nil or rec.closed or rec.kind == 'approval' then return cur end
+       if rec.browser then
+         local t = redis.call('TIME')
+         if rec.id ~= ARGV[4] or redis.call('EXISTS',KEYS[3]) == 1 or redis.call('GET',KEYS[4]) ~= ARGV[5]
+            or tonumber(ARGV[7]) <= t[1]*1000 + t[2]/1000 then return 'CONFLICT' end
+         redis.call('SET',KEYS[4],ARGV[6],'KEEPTTL')
+       end
        redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
        redis.call('HDEL', KEYS[2], ARGV[3])
        return 'OK'`,
-      2,
-      qKey(tenant, runId, id),
-      openKey(tenant),
-      JSON.stringify(done),
-      String(OPERATOR_TTL_SEC),
-      `${runId}|${id}`,
+      4, qKey(tenant, runId, id), openKey(tenant),
+      q.attempt ? attemptClosedKey(tenant, runId, q.attempt) : "", fence?.key ?? "",
+      JSON.stringify(done), String(OPERATOR_TTL_SEC), `${runId}|${id}`, id, fence?.old ?? "", fence?.next ?? "",
+      q.browser ? Date.parse(q.browser.deadlineAt) : 0,
     )) as string;
+    if (res === "CONFLICT") return { question: q, already: false, conflict: true };
     if (res === "GONE") return null;
     if (res !== "OK") {
       const cur = JSON.parse(res) as OpenQuestion;
@@ -298,6 +334,7 @@ export async function answerQuestion(
       return cur.answer === undefined && cur.closed ? { question: cur, already: false, closed: true } : { question: cur, already: true };
     }
   } else {
+    if (q.browser) return { question: q, already: false, conflict: true };
     memSet(qKey(tenant, runId, id), done);
     const open = memGet<Record<string, string>>(openKey(tenant)) ?? {};
     delete open[`${runId}|${id}`];
@@ -430,6 +467,18 @@ export async function closeQuestion(tenant: string, runId: string, id: string): 
        if cur then
          local rec = cjson.decode(cur)
          if rec.answer == nil and not rec.closed then
+           if rec.controlKey then
+             local raw = redis.call('GET', rec.controlKey)
+             local page = raw and cjson.decode(raw)
+             if page and page.ask and page.ask.id == rec.id then
+               -- Keep the binding fenced against a retry of the bootstrap exchange.
+               page.state = 'closed'
+               page.epoch = page.epoch + 1
+               page.ask, page.holder, page.batch = nil, nil, nil
+               redis.call('SET', rec.controlKey, cjson.encode(page), 'KEEPTTL')
+               redis.call('DEL', rec.controlKey .. ':batch')
+             end
+           end
            rec.closed = true
            redis.call('SET', KEYS[1], cjson.encode(rec), 'KEEPTTL')
          end
@@ -468,7 +517,8 @@ export async function openQuestions(tenant: string): Promise<OpenQuestion[]> {
   for (const field of Object.keys(entries)) {
     const [runId, id] = field.split("|");
     const q = await getQuestion(tenant, runId, id);
-    if (q && q.answer === undefined && !q.closed) out.push(q);
+    if (q?.browser && Date.parse(q.browser.deadlineAt) <= Date.now()) await closeQuestion(tenant, runId, id);
+    else if (q && q.answer === undefined && !q.closed) out.push(q);
     else await dropOpen(tenant, runId, id);
   }
   return out.sort((a, b) => a.askedAt.localeCompare(b.askedAt));

@@ -349,7 +349,7 @@ export function installPlatform(): void {
     },
     // Operator settings core reads (mail sender and caps, step sizes): the
     // operator's row over the environment variable (settings.ts).
-    setting: (env) => settingText(env),
+    setting: (env) => env === "FOLDRUN_RUNNER_BROWSER_TAKEOVER" ? (setting("runner.browser_takeover") ? "1" : "0") : settingText(env),
     // OAuth health: a dead grant is emailed once with a one-click reconnect,
     // and the step that hit it quotes the same link.
     noteOAuthRefresh,

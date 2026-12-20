@@ -109,7 +109,9 @@ import {
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
 import { browserLaunch } from "../../foldrun-core/src/browser-events.ts";
-import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
+import { LIVE_MAX_FRAME, liveGeometry, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
+import { liveId, storeUnavailable } from "./live-control.ts";
+import { controlDoor } from "./live-control-door.ts";
 import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
@@ -126,7 +128,7 @@ import {
   cancelDelegation,
   claimDelegation,
   attemptClosed,
-  claimQuestionSlot,
+  claimQuestionSlot, QuestionLimitError,
   hookLineStore,
   QUESTIONS_PER_STEP,
   closeAttempt,
@@ -144,6 +146,7 @@ import {
   runningDelegations,
   settleDelegation,
 } from "./operator-store.ts";
+import { browserOpening, BrowserAskError } from "./browser-ask.ts";
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
@@ -334,7 +337,7 @@ export function rotationAdvances(cur: Rotation | null, r: Rotation, used: string
  * the token for a v1 lease, its SHA-256 for a v2 one.
  */
 interface LeaseStore {
-  put(lease: Lease): Promise<void>;
+  put(lease: Lease, existingOnly?: boolean): Promise<void>;
   get(token: string): Promise<Lease | null>;
   /** `keepRotations`: the lease goes, its rotation record stays (the worker
    *  has not saved it to the vault yet). */
@@ -404,8 +407,8 @@ function pruneMemoryRotated(now: number): void {
   }
 }
 const memoryStore: LeaseStore = {
-  async put(l) {
-    memoryLeases.set(l.key, l);
+  async put(l, existingOnly = false) {
+    if (!existingOnly || memoryLeases.has(l.key)) memoryLeases.set(l.key, l);
   },
   async get(token) {
     // Held under its store key; the token must be the one it was issued
@@ -731,7 +734,7 @@ const sealRotationField = (l: Lease, what: "rot" | "saved", name: string, plain:
 const SAVED = "@saved";
 
 const redisStore: LeaseStore = {
-  async put(l) {
+  async put(l, existingOnly = false) {
     const r = cache()!;
     let stored: string;
     if (l.v2) {
@@ -743,6 +746,12 @@ const redisStore: LeaseStore = {
       stored = JSON.stringify({ v: 2, rec, sig: signLeaseRecord(rec) });
     } else {
       stored = JSON.stringify({ ...recordOf(l), grant: encryptValue(l.tenant, JSON.stringify(l.grant)) });
+    }
+    if (existingOnly) {
+      // Binding an attempt must never reissue a cancelled lease or extend
+      // its lifetime. Membership and credential indexes are unchanged.
+      await r.set(rkey(l.key), stored, "KEEPTTL", "XX");
+      return;
     }
     // Which credentials this lease's grant carries (hashes only): its
     // heartbeat keeps their rotation history alive as long as it lives.
@@ -975,15 +984,15 @@ const localLeasesAllowed = () => process.env.FOLDRUN_EGRESS_LOCAL_LEASES === "1"
 const inMemory = new Set<string>();
 const heldHere = (token: string) => inMemory.size > 0 && (inMemory.has(token) || inMemory.has(leaseId(token)));
 const guardedStore: LeaseStore = {
-  async put(l) {
-    if (inMemory.has(l.key)) return memoryStore.put(l);
+  async put(l, existingOnly = false) {
+    if (inMemory.has(l.key)) return memoryStore.put(l, existingOnly);
     if (await redisReady()) {
       try {
-        return await redisStore.put(l);
+        return await redisStore.put(l, existingOnly);
       } catch (err) {
-        if (!localLeasesAllowed()) throw new LeaseStoreUnavailable(`could not write the lease: ${err instanceof Error ? err.message : err}`);
+        if (existingOnly || !localLeasesAllowed()) throw new LeaseStoreUnavailable(`could not write the lease: ${err instanceof Error ? err.message : err}`);
       }
-    } else if (!localLeasesAllowed()) {
+    } else if (existingOnly || !localLeasesAllowed()) {
       throw new LeaseStoreUnavailable("Redis is not answering, and FOLDRUN_EGRESS_LOCAL_LEASES is not set — a lease held in one worker's memory would be a 401 on every other worker behind the Service");
     }
     opsLog("error", "egress.lease_held_locally", { runId: l.runId, reason: "redis_down" });
@@ -1469,6 +1478,20 @@ export const egressHooks: EgressHooks = {
       // The memory store shares the grant by reference, so a commit there
       // is a no-op; Redis needs the additions written.
       commit: () => store().put(lease),
+      liveAttempt: async (id) => {
+        if (!lease.who || releasedHere) return;
+        const { workspace: project, attempt } = lease.who;
+        lease.who = { ...lease.who, attempt: id ?? undefined };
+        await store().put(lease, true);
+        if (!id && attempt) {
+          const sources = await liveSources(tenant, runId, { project, attempt });
+          for (const { key, session } of Object.values(sources)) if (session) {
+            const meta = await liveMeta(tenant, key, session);
+            if (meta && !meta.ended && meta.step !== undefined && meta.generation)
+              await updateLiveSession(tenant, runId, { ...meta, project, session, attempt, step: meta.step, generation: meta.generation }, "end", Buffer.alloc(0));
+          }
+        }
+      },
       drainLog: async () => formatDrain(await store().drain(key)),
       // What the step's relays moved through the proxy, every lease of the
       // step together (traffic-receipts.ts). Kept after release.
@@ -2328,7 +2351,12 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     return (Array.isArray(v) ? v[0] : v ?? "").toString();
   };
   const agent = header("x-foldrun-agent").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) || "agent";
-  if (header("x-foldrun-live") === "end") {
+  const sessionId = header("x-foldrun-session-id"), generation = header("x-foldrun-generation");
+  if ((sessionId || generation) && (!liveId(sessionId) || !/^\d+$/.test(generation) || !Number.isSafeInteger(Number(generation))))
+    return deny(400, "live: supply a sessionId and nonnegative generation together");
+  const session = header("x-foldrun-session") || (header("x-foldrun-attempt") && sessionId);
+  const kind = header("x-foldrun-live") || "frame";
+  if (!session && kind === "end") {
     await endLiveFrame(lease.tenant, lease.runId, agent);
     res.writeHead(204).end();
     return;
@@ -2342,16 +2370,36 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
   }
   const jpeg = Buffer.concat(chunks);
   // A JPEG starts FF D8; anything else is not a frame and is not kept.
-  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return deny(415, "live: a frame is a JPEG");
+  if ((!session || kind === "frame") && (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8)) return deny(415, "live: a frame is a JPEG");
   let page = header("x-foldrun-page");
   try { page = decodeURIComponent(page); } catch { /* as sent */ }
   let browser;
   try { browser = browserLaunch(JSON.parse(header("x-foldrun-browser"))); } catch { /* older gallery */ }
-  await putLiveFrame(lease.tenant, lease.runId, {
-    agent,
-    url: page.slice(0, 500),
+  const launch = {
     ...(browser ? { browser } : {}),
     engine: browser?.engine ?? header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+  };
+  if (session) {
+    const generation = Number(header("x-foldrun-generation"));
+    if (!/^[0-9a-f-]{36}$/.test(session) || !Number.isSafeInteger(generation) || generation < 1) return deny(400, "invalid live session");
+    // A slow upload may have crossed the end of an attempt.
+    const current = await openLease(token, "live");
+    const who = current?.who;
+    if (!who?.attempt || who.attempt !== header("x-foldrun-attempt") || current?.step === undefined) return deny(401, "live attempt ended");
+    const frame = liveGeometry(header("x-foldrun-frame"), session, generation, jpeg);
+    const ok = await updateLiveSession(current.tenant, current.runId, {
+      project: who.workspace, step: current.step, attempt: who.attempt, agent: who.agent, session, generation, ...frame,
+      url: page.slice(0, 500), ...launch,
+    }, kind, jpeg);
+    if (!ok) return deny(409, "live session changed");
+    res.writeHead(204).end();
+    return;
+  }
+  await putLiveFrame(lease.tenant, lease.runId, {
+    ...(sessionId && { sessionId, generation: Number(generation) }),
+    agent,
+    url: page.slice(0, 500),
+    ...launch,
     at: new Date().toISOString(),
     ended: false,
   }, jpeg);
@@ -2483,7 +2531,7 @@ async function handleOperator(
       raw += c;
       if (raw.length > 16_000) return deny(413, "operator: a question is at most 16 KB");
     }
-    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown; timeoutSec?: unknown };
+    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown; timeoutSec?: unknown; deadlineAt?: unknown };
     try {
       body = JSON.parse(raw || "{}");
     } catch {
@@ -2498,7 +2546,7 @@ async function handleOperator(
     // approve it. Decided only on the approve route, by its id. What it says
     // about the call (tool, hooks) is the sandbox's word, kept as written.
     let approval: { tool: string; hooks: string[] } | undefined;
-    if (body.kind !== undefined) {
+    if (body.kind !== undefined && body.kind !== "browser") {
       const a = body.approval as { tool?: unknown; hooks?: unknown } | undefined;
       const tool = typeof a?.tool === "string" ? a.tool.trim() : "";
       // Every name valid, or the post is refused: never a quietly shorter list.
@@ -2524,10 +2572,25 @@ async function handleOperator(
     if (approval && !attempt) return deny(400, "operator: an approval names the attempt asking (x-foldrun-attempt)");
     // Only a step can be waited on: the approve route decides by the step.
     if (approval && typeof lease.step !== "number") return deny(400, "operator: an approval comes from a step's own lease");
-    if (!(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
+    let opening: Awaited<ReturnType<typeof browserOpening>> | undefined;
+    if (body.kind === "browser") {
+      if (body.approval || !attempt || !lease.who || lease.step === undefined || lease.test || !lease.grant.browserAskSec)
+        return deny(403, "Browser help requires ask and web browse on a live step.");
+      if (lease.who.attempt !== attempt) return deny(409, "The live browser attempt has ended.");
+      const deadline = Math.min(typeof body.deadlineAt === "string" ? Date.parse(body.deadlineAt) : NaN,
+        Date.now() + lease.grant.browserAskSec * 1000, lease.renewedAt + LEASE_MAX_AGE_MS);
+      if (!(deadline > Date.now())) return deny(409, "The paid browser wait has expired.");
+      try {
+        opening = await browserOpening({ tenant: lease.tenant, runId: lease.runId, project: lease.who.workspace }, lease.step, attempt, op.token, deadline);
+      } catch (err) { return deny(409, err instanceof BrowserAskError ? err.message : "Live browser control is unavailable."); }
+    }
+    if (!opening && !(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
       return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
     }
-    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}), ...(deadlineAt ? { deadlineAt } : {}) });
+    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, attempt, approval, deadlineAt, opening })
+      .catch(err => { if (!opening) throw err; return err instanceof QuestionLimitError ? false : null; });
+    if (q === false) return deny(429, "This step has used its question allowance.");
+    if (!q) return deny(409, "The live browser changed while asking. Check the session and try again.");
     // The attempt, or the whole step, may have ended while the body was read:
     // the worker marks the attempt closed (and releases the lease) before it
     // sweeps, so either mark seen now means the sweep may have missed this
@@ -2545,13 +2608,13 @@ async function handleOperator(
       ended = await over().catch(() => null);
       if (ended === null && i < 2) await new Promise((r) => setTimeout(r, 250 * (i + 1)));
     }
-    if (ended === true) {
+    if (ended === true || (opening && ended === null)) {
       await closeQuestion(lease.tenant, lease.runId, q.id).catch(() => undefined);
       return deny(409, "operator: the attempt that asked is over");
     }
     // The kind said back: a sandbox's approver runs a call only when the
     // platform took it as an approval, never on an older proxy's plain question.
-    return send({ id: q.id, ...(q.kind === "approval" ? { kind: "approval" } : {}) });
+    return send({ id: q.id, ...(q.browser ? { browser: q.browser } : {}), ...(q.kind === "approval" ? { kind: "approval" } : {}) });
   }
   // A question is its own step's: another step of the run (a sibling lease)
   // neither waits on it nor closes it, even knowing its id (FOL-167, Codex).
@@ -3401,6 +3464,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // The forward door's plain-HTTP half: an absolute-form request line,
   // `GET http://host/path`, from a client that HTTP_PROXY points here.
   if (/^http:\/\//i.test(req.url ?? "")) return handleForwardHttp(req, res, started);
+  // Internal egress only, alongside /live/<lease>. /live-control/* also
+  // requires a one-shot bootstrap or the controller bearer (live-control-door.ts).
+  if (["/live-control/exchange", "/live-control/next", "/live-control/ack"].includes(req.url ?? "")) {
+    await controlDoor(req, res, async token => {
+      const l = await openLease(token, "live").catch(err => {
+        if (err instanceof LeaseStoreUnavailable) storeUnavailable();
+        throw err;
+      });
+      if (!l?.who || l.step === undefined) return l;
+      // The lease predates the sandbox go. Bind it to the worker's current
+      // attempt and pod, never an attempt supplied by the controller.
+      const step = readRun(l.tenant, l.who.workspace, l.runId)?.steps[l.step];
+      if (!l.who.attempt || l.who.attempt !== step?.attemptId) return null;
+      return { ...l, who: { ...l.who, pod: step.sandbox?.ref } };
+    });
+    return;
+  }
   const liveFrame = parseLivePath(req.url ?? "");
   if (liveFrame) return handleLive(req, res, liveFrame.token, deny);
   const operator = parseOperatorPath(req.url ?? "");

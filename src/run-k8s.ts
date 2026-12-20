@@ -24,7 +24,7 @@ import { watchPlacement, type PlacementWatch } from "./placement-watch.ts";
 import { stageFromHead } from "./stage-from-head.ts";
 import { pinRunBase, repinRunBase } from "../../foldrun-core/src/workspace-revisions.ts";
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
-import { askAllowanceSec } from "../../foldrun-core/src/operator.ts";
+import { stepWaitAllowanceSec } from "../../foldrun-core/src/operator.ts";
 import { setLongTimeout } from "../../foldrun-core/src/long-timeout.ts";
 import { noteSharedUse } from "./runtime-warm.ts";
 import { refusedLine, keptLine, type RefusedPath } from "../../foldrun-core/src/copy-back.ts";
@@ -71,6 +71,9 @@ import { ACCOUNT_LABEL, accountSegment, ensureSearchPod, perAccountSearchEnabled
 import { SEARCH_DOOR_ENV, SEARCH_HELD_ENV } from "../../foldrun-core/src/search-egress.ts";
 import { hostedBrowserDefault } from "./browser-default.ts";
 import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
+import { issueBootstrap } from "./live-control-door.ts";
+import { takeoverEnabled } from "./live-control.ts";
+import { setting } from "./settings.ts";
 import { BROWSE_SERVICE_ENV, browseDoorUrl, browseServiceOn, leaseTokenOf } from "./browse-door.ts";
 import { deleteBrowsePod, ensureBrowsePod } from "./browse-service.ts";
 import { egressCaConfigMapName, egressCaPemOf, ensureEgressCaConfigMap, SYSTEM_CA_LINE, withSystemCaTrust } from "./egress-ca-trust.ts";
@@ -91,8 +94,8 @@ import { diskQuantityMi } from "../../foldrun-core/src/resources.ts";
  *  and `marginSec`. Whole seconds, rounded up: activeDeadlineSeconds takes an
  *  integer, and `ask: {timeout: 30.5}` is a valid duration. No `timeout:`,
  *  no deadline. */
-export function stepDeadlineSec(input: { timeoutSec?: number; ask?: { timeoutSec: number; waitLeftSec?: number } | null; hookAsk?: { timeoutSec: number; waitLeftSec?: number } | null }, marginSec: number): number | undefined {
-  return input.timeoutSec ? Math.ceil(input.timeoutSec + askAllowanceSec(input.ask ?? input.hookAsk) + marginSec) : undefined;
+export function stepDeadlineSec(input: { browserWaitSec?: number; timeoutSec?: number; ask?: { timeoutSec: number; waitLeftSec?: number } | null; hookAsk?: { timeoutSec: number; waitLeftSec?: number } | null }, marginSec: number): number | undefined {
+  return input.timeoutSec ? Math.ceil(input.timeoutSec + stepWaitAllowanceSec(input) + marginSec) : undefined;
 }
 
 /** On a test run's pod; the label the run namespace's deny-world policy selects on. */
@@ -2168,6 +2171,17 @@ async function runStepInK8sOnce(
     if (chosen.pod) {
       services.env[POD_ONLY_ENV] = "1";
       services.env[POD_EVENTS_ENV] = POD_EVENTS_FILE;
+    }
+    const lease = leaseTokenOf(services.env.FOLDRUN_EGRESS), attempt = args.env.FOLDRUN_STEP_ATTEMPT_ID;
+    const waitSec = Math.min(Number(setting("runner.browser_wait_sec")), args.input.browserWaitSec ?? 0);
+    if (takeoverEnabled() && waitSec > 0 && lease && attempt && chosen.variant === "full" && !args.test &&
+        !args.input.command && args.input.capture !== "full" && grantsBrowsing(args.input.scripts, services.env) &&
+        services.env.FOLDRUN_BROWSER_LIVE_VIEW !== "0" && !services.env.FOLDRUN_BROWSER_VIDEO && !services.env.FOLDRUN_BROWSER_VENDOR &&
+        !services.env.FOLDRUN_BROWSER_DENY && !services.env.FOLDRUN_BROWSER_EXTENSIONS) {
+      // Driver-only, unlinked before tools start. A failed exchange leaves viewing available.
+      const hardEnd = Date.now() + (stepDeadlineSec(args.input, 0) ?? 21600) * 1000;
+      const bootstrap = await issueBootstrap(lease, name, attempt, waitSec, hardEnd).catch(() => null);
+      if (bootstrap) fs.writeFileSync(path.join(jobIn, "live-control.json"), JSON.stringify({ bootstrap, pod: name, waitSec }), { mode: 0o600 });
     }
     ran = { variant: chosen.variant, ...(chosen.why ? { why: chosen.why } : {}), ...(chosen.pod ? { pod: true } : {}) };
     fs.writeFileSync(path.join(jobIn, "env.sh"), envFileShell(services.env), { mode: 0o600 });

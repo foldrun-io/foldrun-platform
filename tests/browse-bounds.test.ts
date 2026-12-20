@@ -318,7 +318,7 @@ test("an idle Chromium screencast checks the page before refreshing its frame", 
   const frames: string[] = [];
   let tick!: () => Promise<void>;
   const start = new Function("liveView", "context", "setInterval", "queueLiveFrame", `
-    const isChromium = true, bound = p => p, Date = { now: () => 100_000 };
+    const isChromium = true, managed = false, bound = p => p, Date = { now: () => 100_000 };
     ${watch}
     return watchPage;
   `)(liveView, { newCDPSession: async () => ({ on() {}, send: async () => {} }) },
