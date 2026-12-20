@@ -68,6 +68,45 @@ test("map and crawl run without the fatal clock, even when the service supplies 
   }
 });
 
+test("a stalled crawl read marks just that page and saves the other workers' progress for resume", t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "browse-crawl-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const src = program("browse.mjs");
+  const helper = src.slice(src.indexOf("const budget ="), src.indexOf("const playwright = loadPlaywright()"));
+  const crawl = src.slice(src.indexOf('if (values.mode === "crawl") {'), src.indexOf("// ---------------------------------------------------------------- captcha"));
+  const run = (limit: number) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import fs from "node:fs";
+      import path from "node:path";
+      const setTimeout = fn => globalThis.setTimeout(fn, 5);
+      ${helper}
+      const cwd = process.cwd(), values = { mode: "crawl" }, pageLimit = ${limit}, MAX_CHARS = 10000;
+      const startUrl = new URL("https://example.org/"), referer = null, browser = null;
+      const robotsRules = () => ({}), allowedBy = () => true, linksOn = () => [], emitPage = s => s;
+      const sitemapUrls = () => ({ urls: ["a", "b", "c"].map(p => new URL(p, startUrl).href) });
+      function tab() {
+        let url;
+        return {
+          goto: async u => { url = u; return { status: () => 200 }; }, url: () => url,
+          waitForLoadState: async () => {}, evaluate: async () => "ok",
+          title: async () => url === startUrl.href ? new Promise(() => {}) : "title",
+        };
+      }
+      const page = tab(), context = { newPage: tab, close: async () => {} };
+      ${crawl}
+    `], { cwd, encoding: "utf8", timeout: 3000 });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(fs.readFileSync(path.join(cwd, "outputs/crawl/state.json"), "utf8"));
+  };
+  const first = run(3);
+  assert.deepEqual(first.index.map((r: { status: unknown }) => r.status), ["error: operation timeout", 200, 200]);
+  assert.deepEqual(first.queue, ["https://example.org/c"]);
+  const resumed = run(4);
+  assert.deepEqual(resumed.index.slice(0, 3), first.index);
+  assert.equal(resumed.index[3].url, first.queue[0]);
+  assert.deepEqual(resumed.queue, []);
+});
+
 test("a covered button and a hidden checkbox fall back to Enter and Space, then vitals survive a stalled load", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-actions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
