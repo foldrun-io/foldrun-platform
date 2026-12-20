@@ -122,6 +122,55 @@ test("a follower that times out gets an error, and a stop ends it quietly", asyn
   assert.equal((await jobs.readJobEvents("slow", "../../etc/passwd")).events.length, 0, "an id is a shape, not a path");
 });
 
+test("a reply no worker took in time is ended unrun, charged nothing, and never claimed after", async () => {
+  engine.setAssistantRunner(async () => assert.fail("an expired reply must not run"));
+  const j = job({ tenant: "late" });
+  await jobs.enqueueAssistantJob(j);
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 0, "fresh: it waits");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(await jobs.expireWaitingAssistantJobs(1) >= 1, "this one (and any other test's left in line)");
+  const { events } = await jobs.readJobEvents("late", j.id);
+  const last = events[events.length - 1] as { type: string; error: string; status: number };
+  assert.equal(last.type, "error");
+  assert.match(last.error, /nothing was charged/);
+  assert.equal(last.status, 503);
+  assert.equal(await jobs.claimAssistantJob(), null, "no worker runs it later");
+  engine.setAssistantRunner(null);
+});
+
+test("a worker that comes back ends a reply left waiting too long before it could run it", async () => {
+  let ran = false;
+  engine.setAssistantRunner(async () => {
+    ran = true;
+    return { text: "late", costUsd: 0.5, supply: "mock" };
+  });
+  const j = job({ tenant: "down" });
+  // Put in line 11 minutes ago, while no worker was up.
+  const pending = path.join(DATA, ".assistant-queue", "pending");
+  fs.mkdirSync(pending, { recursive: true });
+  fs.writeFileSync(path.join(pending, `${(Date.now() - 11 * 60_000).toString().padStart(15, "0")}-${j.id}.json`), JSON.stringify(j));
+  await jobs.appendJobEvent("down", j.id, { type: "queued" });
+  const worker = jobs.startAssistantWorker({ pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 150));
+  await worker.stop();
+  assert.equal(ran, false, "never run, so never charged");
+  const last = (await jobs.readJobEvents("down", j.id)).events.at(-1) as { type: string; error: string };
+  assert.equal(last.type, "error");
+  assert.match(last.error, /nothing was charged/);
+  engine.setAssistantRunner(null);
+});
+
+test("a follower waits out a reply that has started, past its own deadline", async () => {
+  const id = jobs.newJobId();
+  await jobs.appendJobEvent("long", id, { type: "queued" });
+  await jobs.appendJobEvent("long", id, { type: "started" });
+  // The reply ends well after the follower's 30 ms: no 504 while it runs.
+  setTimeout(() => void jobs.appendJobEvent("long", id, { type: "error", error: "x", status: 500 }), 120);
+  const end = await jobs.followJob("long", id, () => undefined, { pollMs: 5, timeoutMs: 30 });
+  assert.equal(end?.type, "error");
+  assert.equal((end as { status: number }).status, 500, "the reply's own end, not the follower's timeout");
+});
+
 test("the end is found from the end file even when the log never got it", async () => {
   const id = jobs.newJobId();
   await jobs.appendJobEvent("lossy", id, { type: "queued" });

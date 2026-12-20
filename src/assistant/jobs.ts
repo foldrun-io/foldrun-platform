@@ -32,7 +32,7 @@ import { accountDir } from "../../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../../foldrun-core/src/paths.ts";
 import { databaseEnabled, orm, tx, poolStats, resetPool } from "../db.ts";
 import { cache, cacheConnected } from "../cache.ts";
-import { askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
+import { ASSISTANT_LIMITS, askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
 import { saveConversation, type StoredMessage } from "./conversations.ts";
 import { settingText } from "../settings.ts";
 import { markGet, markPut, marksInDatabase } from "../marks.ts";
@@ -70,6 +70,15 @@ export const WORKER_CONCURRENCY = Number(process.env.FOLDRUN_ASSISTANT_CONCURREN
  *  the job's) and its conversation is kept; its follower has already been
  *  told the reply stopped. */
 const STALE_SECONDS = 150;
+/** How long a reply may wait for a free worker. Past it, it is ended unrun
+ *  and charged nothing: its follower gives up at FOLLOW_MS, and a reply run
+ *  after that was charged to a person told to ask again. */
+export const QUEUE_WAIT_MS = 10 * 60_000;
+/** How long a follower waits for a reply that has not started. */
+const FOLLOW_MS = 15 * 60_000;
+/** How long a follower waits once the reply has started: its wall clock and
+ *  a minute to write its charge and conversation. */
+const STARTED_FOLLOW_MS = (ASSISTANT_LIMITS.wallSeconds + 60) * 1000;
 /** Event files are kept this long — enough to reconnect and read the end. */
 const EVENTS_KEEP_MS = 6 * 3600_000;
 
@@ -412,6 +421,45 @@ async function release(job: AssistantJob) {
 }
 
 /**
+ * Replies no worker took within `maxWaitMs`: ended with an error, never run,
+ * charged nothing. A worker does this before it claims, so a tier that was
+ * down never comes back to run (and charge) replies nobody is waiting for.
+ */
+export async function expireWaitingAssistantJobs(maxWaitMs = QUEUE_WAIT_MS): Promise<number> {
+  const q = databaseEnabled() ? orm() : null;
+  const gone: { id: string; tenant: string }[] = [];
+  if (q) {
+    const { rows } = await q.execute<{ id: string; tenant: string }>(sql`
+      DELETE FROM assistant_jobs WHERE claimed_at IS NULL AND enqueued_at < now() - make_interval(secs => ${maxWaitMs / 1000})
+      RETURNING id, tenant`);
+    gone.push(...rows);
+  } else {
+    const pending = fileQueue("pending");
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(pending).filter((n) => n.endsWith(".json"));
+    } catch {
+      names = [];
+    }
+    for (const n of names) {
+      // The name starts with the time it was put in line.
+      if (Date.now() - Number(n.split("-")[0]) <= maxWaitMs) continue;
+      const file = path.join(pending, n);
+      try {
+        const job = JSON.parse(fs.readFileSync(file, "utf8")) as AssistantJob;
+        // The removal is the claim: a worker that renamed it first runs it.
+        fs.rmSync(file);
+        gone.push({ id: job.id, tenant: job.tenant });
+      } catch {
+        // taken meanwhile
+      }
+    }
+  }
+  for (const g of gone) await appendJobEvent(g.tenant, g.id, { type: "error", error: "no assistant was free in time — nothing was charged. Ask again.", status: 503 });
+  return gone.length;
+}
+
+/**
  * Replies whose worker stopped: ended with an error, never run again (at
  * most once — the first run may have spent). On a database, a claim with no
  * heartbeat for STALE_SECONDS; on files, a claim file not touched for as long.
@@ -562,6 +610,7 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
+  let lastExpire = 0;
   const body = async (abandoned: () => boolean): Promise<boolean> => {
     let answered = false;
     if (Date.now() - lastReap > 30_000) {
@@ -574,6 +623,11 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
     if (Date.now() - lastSweep > 600_000) {
       lastSweep = Date.now();
       sweepAssistantEvents();
+    }
+    if (Date.now() - lastExpire > 5_000) {
+      const n = await expireWaitingAssistantJobs();
+      if (n) opsLog("warn", "assistant.waited_too_long", { count: n });
+      lastExpire = Date.now();
     }
     while (!stopping && !abandoned() && held.size < concurrency) {
       const job = await claimAssistantJob();
@@ -728,7 +782,9 @@ export async function followJob(
   onEvent: (e: JobEvent) => void,
   opts: { signal?: AbortSignal; timeoutMs?: number; pollMs?: number } = {},
 ): Promise<JobEvent | null> {
-  const deadline = Date.now() + (opts.timeoutMs ?? 15 * 60_000);
+  // A started reply is watched to its end: a 504 while it runs would tell
+  // the person to ask again for a reply that is then charged.
+  let deadline = Date.now() + (opts.timeoutMs ?? FOLLOW_MS);
   const pollMs = opts.pollMs ?? 150;
   if (!isJobId(id)) return null;
 
@@ -747,6 +803,7 @@ export async function followJob(
     const deliver = (events: JobEvent[]) => {
       for (const e of events) {
         if (finished) return;
+        if (e.type === "started") deadline = Math.max(deadline, Date.now() + STARTED_FOLLOW_MS);
         onEvent(e);
         if (isEnd(e)) return finish(e);
       }
