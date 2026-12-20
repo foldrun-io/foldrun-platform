@@ -48,6 +48,22 @@ export async function retireGitBundles() {
   });
 }
 
+// An organization deleted takes its Git history with it: its live pin is
+// retired like a superseded one (its pending retirements are kept by
+// deleteTenantMarks), and a disk install's folder goes once the rows are gone.
+export async function deleteOrganizationRepos(tenant: string) {
+  const cfg = storage();
+  const gone = await tx(async db => {
+    await db.delete(outbox).where(eq(outbox.tenant, tenant));
+    const rows = await db.delete(repos).where(eq(repos.tenant, tenant)).returning();
+    for (const repo of rows) {
+      if (cfg && repo.bundleVersion) await db.insert(platformMarks).values({ ...retirement(tenant, pinnedObject(repo).key), data: true }).onConflictDoNothing();
+    }
+    return rows;
+  });
+  if (!cfg) for (const repo of gone) await fs.rm(path.join(dataRoot(), ".organization-repos", repo.id), { recursive: true, force: true });
+}
+
 export async function writeBundle(repo: RepoHead, bytes: Buffer, signal?: AbortSignal, objectId = randomUUID()) {
   const cfg = storage();
   if (cfg) {
