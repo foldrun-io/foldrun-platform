@@ -395,7 +395,8 @@ test("a step that grants neither tool starts nothing, whoever the tenant is", ()
       ensureBrowser: async () => assert.fail("no tenant"),
       ensureSearch: async () => assert.fail("no tenant"),
     });
-    assert.deepEqual(none, { env: {} });
+    // A browsing step is told the hosted default (FOL-821); nothing else is added.
+    assert.deepEqual(none, { env: { FOLDRUN_BROWSER_DEFAULT: "chrome" } });
   }));
 
 test("a TEST run is handed no browser pod: the in-pod browser stays under the deny-world policy", () =>
@@ -479,7 +480,7 @@ test("with the switches off the env is handed through as it came, and no pod is 
       ensureBrowser: async () => assert.fail("off"),
       ensureSearch: async () => assert.fail("off"),
     });
-    assert.deepEqual(r, { env: { FOLDRUN_SEARCH_URL: "http://x" } });
+    assert.deepEqual(r, { env: { FOLDRUN_SEARCH_URL: "http://x", FOLDRUN_BROWSER_DEFAULT: "chrome" } });
   } finally {
     keys.forEach((k, i) => {
       if (prev[i] === undefined) delete process.env[k];
