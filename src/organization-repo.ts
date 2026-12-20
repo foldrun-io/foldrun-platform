@@ -48,6 +48,28 @@ export async function retireGitBundles() {
   });
 }
 
+// A pin written before immutable objects names a version of main.bundle; a
+// later write made it noncurrent, and the retention rule would expire it.
+// Copy that version to its own object and repin, or retire the copy when a
+// writer moved the row meanwhile. main.bundle itself is retired.
+export async function repinLegacyBundle(repo: RepoHead, signal?: AbortSignal): Promise<"repinned" | "moved"> {
+  if (!storage() || !repo.bundleVersion || repo.bundleVersion.startsWith("object:")) throw new Error("Not a legacy object storage pin");
+  const bytes = await readBundle(repo, signal);
+  const file = randomUUID();
+  const copy = retirement(repo.tenant, bundleKey(repo, file));
+  await ormRequired().insert(platformMarks).values({ ...copy, data: true });
+  const version = await writeBundle(repo, bytes, signal, file);
+  return tx(async db => {
+    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-main:" + repo.tenant}, 0))`);
+    const updated = await db.update(repos).set({ bundleVersion: version }).where(and(eq(repos.id, repo.id),
+      eq(repos.generation, repo.generation), eq(repos.bundleVersion, repo.bundleVersion!))).returning({ id: repos.id });
+    if (!updated.length) return "moved";
+    await db.delete(platformMarks).where(and(eq(platformMarks.tenant, copy.tenant), eq(platformMarks.kind, copy.kind), eq(platformMarks.key, copy.key)));
+    await db.insert(platformMarks).values({ ...retirement(repo.tenant, pinnedObject(repo).key), data: true }).onConflictDoNothing();
+    return "repinned";
+  });
+}
+
 export async function writeBundle(repo: RepoHead, bytes: Buffer, signal?: AbortSignal, objectId = randomUUID()) {
   const cfg = storage();
   if (cfg) {
