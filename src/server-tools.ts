@@ -31,6 +31,7 @@ import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts"
 import { StringDecoder } from "node:string_decoder";
 import { ToolCallExtras } from "../../foldrun-core/src/translator.ts";
 import { hkdfExpand, supplySealKey } from "./egress-keys.ts";
+import { browserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { checkBrowseInput, type BrowseErrorCode, type BrowseInput, type BrowseResult } from "./browse-jobs.ts";
 import { checkCodeInput, checkFileOp, CODE_LIMITS, type CodeCall, type CodeErrorCode, type CodeInput, type CodeResult } from "./code-jobs.ts";
 import { checkDocsInput, type DocsRefusal, type DocsToolError, type DocsToolInput, type DocsToolResult } from "./docs-read.ts";
@@ -578,6 +579,8 @@ function clientToolFor(c: ServerToolConfig): Json {
         type: "object",
         properties: {
           url: { type: "string", description: "The page to open" },
+          engine: { type: "string", enum: ["chrome", "chromium"], description: "Prefer Chrome stable by default" },
+          version: { type: "string", description: "Require this installed build or Chrome channel" },
           steps: { type: "array", maxItems: 5, description: 'Steps in order, each one object, e.g. {"click": "text=Next"}, {"fill": "#q", "text": "shoes"}, {"press": "", "key": "Enter"}, {"wait": 1500}', items: { type: "object" } },
           mode: { type: "string", enum: ["markdown", "text", "screenshot"], description: "What comes back (default markdown)" },
         },
@@ -832,9 +835,11 @@ function resultText(b: Block, exec?: CodeResult): { text: string; isError: boole
   if (b.type === "web_browse_tool_result") {
     const cj = (c ?? {}) as Json;
     if (cj.type !== "web_browse_result") return { text: errLine("browse", cj), isError: true };
+    const launch = browserLaunch(cj.browser);
+    const page = String(cj.url ?? "") + (launch ? `\nBrowser: ${launch.engine} ${launch.version}${launch.fallbackReason ? ` (Chrome fallback: ${launch.fallbackReason})` : ""}` : "");
     const shot = cj.screenshot as { media_type?: unknown; data?: unknown } | undefined;
-    if (shot && typeof shot.data === "string") return { text: `${String(cj.url ?? "")}\n(screenshot attached)`, isError: false, image: { media_type: String(shot.media_type ?? "image/png"), data: shot.data } };
-    return { text: `${String(cj.url ?? "")}\n\n${typeof cj.text === "string" ? cj.text : ""}`, isError: false };
+    if (shot && typeof shot.data === "string") return { text: `${page}\n(screenshot attached)`, isError: false, image: { media_type: String(shot.media_type ?? "image/png"), data: shot.data } };
+    return { text: `${page}\n\n${typeof cj.text === "string" ? cj.text : ""}`, isError: false };
   }
   if (b.type === "web_search_tool_result") {
     if (!Array.isArray(c)) return { text: errLine("search", c as Json | undefined), isError: true };
@@ -1633,7 +1638,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       st.vias.add(got.via);
       const r = got.result;
       const maxChars = Math.min(RESULT_TEXT_MAX, c.max_content_tokens ? c.max_content_tokens * 4 : RESULT_TEXT_MAX);
-      const block: Block = { type: RESULT_TYPE.browse, content: { type: "web_browse_result", url: r.url, ...(r.text !== undefined ? { text: r.text.slice(0, maxChars) } : {}), ...(r.screenshot ? { screenshot: r.screenshot } : {}) } };
+      const block: Block = { type: RESULT_TYPE.browse, content: { type: "web_browse_result", url: r.url, ...(r.browser ? { browser: r.browser } : {}), ...(r.text !== undefined ? { text: r.text.slice(0, maxChars) } : {}), ...(r.screenshot ? { screenshot: r.screenshot } : {}) } };
       const shown = resultText(block);
       if (r.text) allowShown(st, shown, r.text.length > maxChars);
       return { block, ...shown };

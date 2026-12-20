@@ -40,6 +40,7 @@ test("an operation timeout is catchable, but the whole-call deadline still exits
 test("a covered button and a hidden checkbox fall back to Enter and Space, then vitals survive a stalled load", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-actions-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "engine.mjs"), program("engine.mjs"));
   fs.writeFileSync(path.join(dir, "browse.mjs"), program("browse.mjs"));
   const mod = path.join(dir, "node_modules/playwright");
   fs.mkdirSync(mod, { recursive: true });
@@ -172,7 +173,7 @@ test("a vendor download falls back only after the page has aborted, never on a l
 for (const signal of ["disconnected", "crash"]) test(`a mid-action ${signal} ends one call immediately without replay`, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browse-drop-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const file of ["run.mjs", "browse.mjs", "browse-remote.mjs"]) {
+  for (const file of ["run.mjs", "browse.mjs", "engine.mjs", "browse-remote.mjs"]) {
     const target = path.join(dir, file);
     fs.writeFileSync(target, program(file));
     const checked = spawnSync(process.execPath, ["--check", target], { encoding: "utf8" });

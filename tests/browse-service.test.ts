@@ -82,6 +82,7 @@ test("a step that is not held gets its door, a pod of its own, no account browse
       ensureBrowser: async () => assert.fail("the account's browser pod is not used beside the service"),
       ensureBrowse: async (o) => { asked.push(o); return true; },
     });
+    assert.equal(r.env.FOLDRUN_BROWSER_DEFAULT, "chrome");
     assert.equal(r.env[BROWSE_SERVICE_ENV], `http://egress:8090/browse/${TOKEN}`);
     assert.equal(r.env.FOLDRUN_BROWSER_WS, undefined);
     assert.deepEqual(await r.browserReady!.then((x) => x.url), r.env[BROWSE_SERVICE_ENV]);
@@ -137,6 +138,7 @@ test("the pod: the lease's hash not its token, no service account token, walled 
     assert.equal(c.image, "runner:full", "the runner image: no image of its own");
     assert.equal(c.securityContext.readOnlyRootFilesystem, true);
     const env = Object.fromEntries(c.env.map((e: any) => [e.name, e.value]));
+    assert.equal(env.FOLDRUN_BROWSER_DEFAULT, "chrome");
     assert.equal(env.FOLDRUN_BROWSE_LEASE_ID, leaseHash(TOKEN));
     assert.ok(c.volumeMounts.some((m: any) => m.name === "program" && m.readOnly));
     const pol = browsePolicyManifest() as any;
@@ -153,6 +155,7 @@ test("the pod: the lease's hash not its token, no service account token, walled 
 
 test("the program is the gallery's, in a ConfigMap named by its content", () => {
   const cm = programConfigMap() as any;
+  assert.equal(cm.data["engine.mjs"], program("web/engine.mjs"));
   assert.equal(cm.data["browse.mjs"], galleryBrowseProgram());
   assert.equal(cm.data["browse.mjs"], program("web/browse.mjs"));
   assert.match(cm.data["service.mjs"], /FOLDRUN_BROWSE_LEASE_ID/);
@@ -556,6 +559,7 @@ test("real Playwright: the browse action suite through shim → door → service
   fs.writeFileSync(path.join(tools, "run.mjs"), program("web/run.mjs"));
   fs.writeFileSync(path.join(tools, "browse.mjs"), program("web/browse.mjs"));
   fs.writeFileSync(path.join(tools, "browse-remote.mjs"), program("web/browse-remote.mjs"));
+  for (const root of [tools, dir]) fs.writeFileSync(path.join(root, "engine.mjs"), program("web/engine.mjs"));
   const svcProgram = path.join(dir, "svc-browse.mjs");
   fs.writeFileSync(svcProgram, program("web/browse.mjs"));
   const ws = path.join(dir, "ws");

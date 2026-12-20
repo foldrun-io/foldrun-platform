@@ -12,6 +12,7 @@
 // Redis when the install has one, so a frame posted to one worker is read by
 // the web process; in-process otherwise, which is enough for a single
 // process (a laptop, a compose install).
+import type { BrowserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { cache } from "./cache.ts";
 
 export const LIVE_TTL_MS = 5 * 60_000;
@@ -24,6 +25,7 @@ export interface LiveMeta {
   /** The page's address when the frame was taken. */
   url: string;
   engine: string;
+  browser?: BrowserLaunch;
   at: string;
   /** true once the call that streamed it has finished. */
   ended: boolean;

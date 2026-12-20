@@ -108,6 +108,7 @@ import {
 } from "../../foldrun-core/src/egress.ts";
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
+import { browserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { LIVE_MAX_FRAME, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
 import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
@@ -2344,10 +2345,13 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
   if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return deny(415, "live: a frame is a JPEG");
   let page = header("x-foldrun-page");
   try { page = decodeURIComponent(page); } catch { /* as sent */ }
+  let browser;
+  try { browser = browserLaunch(JSON.parse(header("x-foldrun-browser"))); } catch { /* older gallery */ }
   await putLiveFrame(lease.tenant, lease.runId, {
     agent,
     url: page.slice(0, 500),
-    engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
+    ...(browser ? { browser } : {}),
+    engine: browser?.engine ?? header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
     at: new Date().toISOString(),
     ended: false,
   }, jpeg);

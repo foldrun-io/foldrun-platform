@@ -69,6 +69,7 @@ import { POD_EVENTS_ENV, POD_EVENTS_FILE, POD_ONLY_ENV, slimBrowseBlocker } from
 import { BROWSER_CONFINED_ENV } from "../../foldrun-core/src/browse-egress.ts";
 import { ACCOUNT_LABEL, accountSegment, ensureSearchPod, perAccountSearchEnabled, searchUrl } from "./search-k8s.ts";
 import { SEARCH_DOOR_ENV, SEARCH_HELD_ENV } from "../../foldrun-core/src/search-egress.ts";
+import { hostedBrowserDefault } from "./browser-default.ts";
 import { browserWs, ensureBrowserPod, perAccountBrowserEnabled } from "./browser-k8s.ts";
 import { BROWSE_SERVICE_ENV, browseDoorUrl, browseServiceOn, leaseTokenOf } from "./browse-door.ts";
 import { deleteBrowsePod, ensureBrowsePod } from "./browse-service.ts";
@@ -1614,6 +1615,7 @@ export async function accountServiceEnv(opts: {
   // its pod is walled to the egress proxy and DNS, so no account pod is
   // reachable from it — neither is started or addressed, and the trace says
   // so instead of a call timing out. Its browser runs inside the step.
+  if (grantsBrowsing(opts.scripts, env)) env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
   const confined = env[BROWSER_CONFINED_ENV] === "1";
   if (confined) {
     delete env.FOLDRUN_BROWSER_WS;
