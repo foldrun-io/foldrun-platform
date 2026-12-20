@@ -24,6 +24,7 @@ export interface LiveScope { project: string; step: number; attempt: string; ses
 export interface LiveMeta extends Partial<LiveScope> {
   suspended?: boolean;
   heartbeatAt?: string;
+  sessionId?: string;
   agent: string;
   /** The page's address when the frame was taken. */
   url: string;

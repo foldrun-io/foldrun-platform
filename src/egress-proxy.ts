@@ -109,6 +109,8 @@ import {
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
 import { LIVE_MAX_FRAME, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
+import { liveId, storeUnavailable } from "./live-control.ts";
+import { controlDoor } from "./live-control-door.ts";
 import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
 import { answerSearchDoor, parseSearchDoorPath } from "./search-door.ts";
 import { ExtractError, extractFile, extractMaxBytes, withExtractSlot } from "./extract.ts";
@@ -2341,7 +2343,10 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     return (Array.isArray(v) ? v[0] : v ?? "").toString();
   };
   const agent = header("x-foldrun-agent").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) || "agent";
-  const session = header("x-foldrun-session");
+  const sessionId = header("x-foldrun-session-id"), generation = header("x-foldrun-generation");
+  if ((sessionId || generation) && (!liveId(sessionId) || !/^\d+$/.test(generation) || !Number.isSafeInteger(Number(generation))))
+    return deny(400, "live: supply a sessionId and nonnegative generation together");
+  const session = header("x-foldrun-session") || (header("x-foldrun-attempt") && sessionId);
   const kind = header("x-foldrun-live") || "frame";
   if (!session && kind === "end") {
     await endLiveFrame(lease.tenant, lease.runId, agent);
@@ -2376,6 +2381,7 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     return;
   }
   await putLiveFrame(lease.tenant, lease.runId, {
+    ...(sessionId && { sessionId, generation: Number(generation) }),
     agent,
     url: page.slice(0, 500),
     engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
@@ -3428,6 +3434,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // The forward door's plain-HTTP half: an absolute-form request line,
   // `GET http://host/path`, from a client that HTTP_PROXY points here.
   if (/^http:\/\//i.test(req.url ?? "")) return handleForwardHttp(req, res, started);
+  // Internal egress only, alongside /live/<lease>. /live-control/* also
+  // requires a one-shot bootstrap or the controller bearer (live-control-door.ts).
+  if (["/live-control/exchange", "/live-control/next", "/live-control/ack"].includes(req.url ?? "")) {
+    await controlDoor(req, res, async token => {
+      const l = await openLease(token, "live").catch(err => {
+        if (err instanceof LeaseStoreUnavailable) storeUnavailable();
+        throw err;
+      });
+      if (!l?.who || l.step === undefined) return l;
+      // The lease predates the sandbox go. Bind it to the worker's current
+      // attempt and pod, never an attempt supplied by the controller.
+      const step = readRun(l.tenant, l.who.workspace, l.runId)?.steps[l.step];
+      return { ...l, who: { ...l.who, attempt: step?.attemptId ?? undefined, pod: step?.sandbox?.ref } };
+    });
+    return;
+  }
   const liveFrame = parseLivePath(req.url ?? "");
   if (liveFrame) return handleLive(req, res, liveFrame.token, deny);
   const operator = parseOperatorPath(req.url ?? "");

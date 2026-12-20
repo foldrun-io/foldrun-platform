@@ -21,11 +21,11 @@ const file = (name: string) => web.extra!.find((f) => f.file === `web/${name}.mj
 
 test("web ships a dispatcher and one program per action, and is the gallery's only web tool", () => {
   assert.ok(web, "a web entry");
-  assert.deepEqual(web.extra!.map((f) => f.file).sort(), ["answer", "browse-remote", "browse", "crawl", "extract", "fetch", "live-controller", "map", "monitor", "search"].map((a) => `web/${a}.mjs`));
+  assert.deepEqual(web.extra!.map((f) => f.file).sort(), ["answer", "browse-remote", "browse", "crawl", "extract", "fetch", "live-controller", "live-input", "map", "monitor", "search"].map((a) => `web/${a}.mjs`));
   for (const old of ["web_search", "web_fetch", "web_browse"]) {
     assert.equal(GALLERY.find((t) => t.name === old), undefined, `${old} is gone`);
   }
-  assert.equal(galleryFiles(web).length, 12, "definition, dispatcher, eight programs, the browse service's shim and the live controller");
+  assert.equal(galleryFiles(web).length, 13, "definition, dispatcher, eight programs, the browse service's shim and the live controller and input");
 });
 
 test("the definition's args are the dispatcher's, action by action", () => {
