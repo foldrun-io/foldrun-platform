@@ -50,6 +50,23 @@ test("two replicas fence a racing tab, credential activity, stale input and late
   await assert.rejects(a.write(s, "user", { ...take, epoch: r.epoch }, 300), /busy/);
   assert.ok(map.size); assert.match(history.join(), /refusal/);
 });
+test("sign-in fences claims until the authenticated owner publishes a new generation", async () => {
+  const { a, poll } = await fixture();
+  await poll({ busy: true });
+  await assert.rejects(a.write(s, "user", take, 300), /busy/);
+  const next = await poll({ generation: 3 }, { ...frame, generation: 3, frameId: "safe" });
+  assert.equal(next.state, "idle");
+  assert.equal(next.generation, 3);
+  await assert.rejects(a.write(s, "user", take, 300), /generation/);
+  assert.equal((await a.write(s, "user", { ...take, generation: 3, epoch: next.epoch }, 300)).state, "claiming");
+});
+test("a frame delivery outage blocks stale input without closing a responsive held browser", async () => {
+  const { a, poll, claim, advance } = await fixture(), input = await claim();
+  advance(11000);
+  assert.equal((await poll()).state, "held");
+  await assert.rejects(a.write(s, "user", input, 300, true), /fresh frame/);
+  assert.equal((await poll({}, { ...frame, frameId: "recovered" })).state, "held");
+});
 test("one encrypted delivery, holder-only ack, no replay on lost ack, release barrier", async () => {
   const { a, b, claim, poll, map, history, advance } = await fixture(), input = await claim();
   for (const change of [{ firstSeq: 2 }, { generation: 2 }, { frameId: "old" }, { pageEpoch: 1 }, { events: [{ type: "navigate", url: "file:///tmp" }] }, { events: [{ type: "pointer", action: "down", x: 9, y: 20 }] }])
@@ -236,4 +253,94 @@ test("gallery stops expired delivery, refreshes the picture and hands back witho
     gate: { busy: () => false, take: () => true, release: () => { handbacks++; } } });
   assert.deepEqual(transitions, ["exchange", "next", "idle", "next", "check", "input", "next", "released", "next"]);
   assert.deepEqual({ fresh, sent, closes, handbacks }, { fresh: 2, sent: 0, closes: 0, handbacks: 1 });
+});
+
+test("live session through the control door: take, click, type, see a fresh frame, hand back and resume", async t => {
+  const { Readable } = await import("node:stream");
+  const { browserGate } = await import("../../foldrun-core/src/script-tools.ts");
+  const { updateLiveSession, getLiveFrame, liveRunKey } = await import("../src/live-view.ts");
+  const { createHash } = await import("node:crypto");
+  const code = GALLERY.find(t => t.name === "web")!.extra!.find(f => f.file === "web/live-input.mjs")!.content;
+  const { pollControl } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+  const before = process.env.FOLDRUN_RUNNER_BROWSER_TAKEOVER;
+  process.env.FOLDRUN_RUNNER_BROWSER_TAKEOVER = "1";
+  t.after(() => {
+    if (before === undefined) delete process.env.FOLDRUN_RUNNER_BROWSER_TAKEOVER;
+    else process.env.FOLDRUN_RUNNER_BROWSER_TAKEOVER = before;
+  });
+  const { store, history, a } = await fixture();
+  const api = new LiveControls(store, a.audit);
+  const scope = { ...s, sessionId: crypto.randomUUID() };
+  const source = { project: s.project, step: 0, agent: "scout", attempt: "go", session: scope.sessionId,
+    generation: 1, url: "https://example.org/", engine: "chrome" };
+  const writes: string[] = [], waits: boolean[] = [];
+  const gate = browserGate(held => { waits.push(held); });
+  const page = { isClosed: () => false, viewportSize: () => frame.viewport, context: () => ({
+    newCDPSession: async () => ({ send: async (cmd: string, data: { type?: string; text?: string }) => {
+      writes.push(data.type ?? cmd + ":" + data.text);
+    }, detach: async () => {} }),
+  }) };
+  let current = { ...frame, sessionId: scope.sessionId }, captures = 0;
+  const freshFrame = async () => {
+    const bytes = Buffer.from([255, 216, writes.length, 255, 217]);
+    current = { ...current, frameId: createHash("sha256").update(bytes).digest("hex").slice(0, 16) + "." + ++captures };
+    assert.ok(await updateLiveSession(s.tenant, s.runId, { ...source, ...current }, "frame", bytes));
+  };
+  assert.ok(await updateLiveSession(s.tenant, s.runId, source, "start", Buffer.alloc(0)));
+  await freshFrame();
+  const lease = { tenant: s.tenant, runId: s.runId, step: 0, who: { workspace: s.project, agent: "scout", attempt: "go", pod: "pod" } };
+  const redis = { async eval() { return JSON.stringify({ at: Date.now(), hardEnd: Date.now() + 60000, waitSec: 30 }); },
+    multi() { return this; }, sadd() { return this; }, expire() { return this; }, async exec() { return [[null, 1]]; } };
+  let released = false, polls = 0, checked = false, lostPoll = false;
+  const errors: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    try {
+      assert.ok(++polls < 16);
+      const req = Object.assign(Readable.from([Buffer.from(String(init!.body))]), {
+        method: "POST", url: new URL(String(url)).pathname, headers: init!.headers,
+      });
+      const b = JSON.parse(String(init!.body));
+      if (req.url.endsWith("next") && !lostPoll) {
+        lostPoll = true;
+        return new Response(null, { status: 503 });
+      }
+      if (req.url.endsWith("next") && writes.length && !checked) {
+        const got = await getLiveFrame(s.tenant, liveRunKey(s.project, s.runId), scope.sessionId);
+        assert.equal(got?.jpeg[2], 3);
+        assert.equal(got?.meta.frameId, current.frameId);
+        const r = await api.read(scope);
+        const status = api.status(r, "me", take.clientId, 30, 0);
+        assert.equal(status.lastAck, 3);
+        assert.equal(status.outcome, "applied");
+        checked = true;
+        await api.write(scope, "me", { sessionId: scope.sessionId, generation: 1, epoch: status.epoch, controlId: status.controlId,
+          clientId: take.clientId, action: "release", mode: "handback" }, 0);
+      }
+      let status = 0, body = "";
+      const res = { writeHead(n: number) { status = n; return this; }, end(text: string) { body = text; } };
+      await controlDoor(req as never, res as never, async () => lease, async () => redis as never, api, async () => ({ editor: true }) as never);
+      assert.equal(status, 200, body);
+      if (req.url.endsWith("exchange")) await api.write(scope, "me", { ...take, sessionId: scope.sessionId }, 30);
+      if (b.action === "idle") {
+        assert.match(gate.enter()!, /driving/);
+        const r = await api.read(scope);
+        await api.write(scope, "me", { sessionId: scope.sessionId, generation: 1, epoch: r.epoch, clientId: take.clientId,
+          controlId: r.holder!.id, frameId: current.frameId, pageEpoch: current.pageEpoch, firstSeq: 1,
+          events: [{ type: "pointer", action: "down", x: 40, y: 50 }, { type: "pointer", action: "up", x: 40, y: 50 },
+            { type: "text", text: "hello" }] }, 30, true);
+      }
+      if (b.action === "released") released = true;
+      return new Response(body, { status });
+    } catch (err) { errors.push(err); throw err; }
+  });
+  await pollControl({ safe: true, bootstrap: "a".repeat(43), base: "http://door", lease: "lease", pod: "pod", engine: "chrome",
+    navigate() {}, gate, current: () => current, freshFrame, page: () => page, ended: () => released });
+  assert.deepEqual(errors, []);
+  assert.ok(checked && released);
+  assert.equal((await api.read(scope)).state, "idle");
+  assert.deepEqual(writes, ["mousePressed", "mouseReleased", "Input.insertText:hello"]);
+  assert.deepEqual(waits, [true, false]);
+  assert.doesNotMatch(history.join(), /hello/);
+  assert.equal(gate.enter(true), undefined, "the next agent inspection proceeds immediately");
+  gate.leave();
 });

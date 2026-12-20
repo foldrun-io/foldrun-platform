@@ -17,7 +17,7 @@ export class LiveError extends Error {
     super(message); this.status = status; this.reason = reason;
   }
 }
-const keyOf = (s: LiveScope) => "live-control:{" + digest(JSON.stringify([s.tenant, s.project, s.runId, s.sessionId])) + "}";
+export const liveControlKey = (s: LiveScope) => "live-control:{" + digest(JSON.stringify([s.tenant, s.project, s.runId, s.sessionId])) + "}";
 type Batch = { batchId: string; firstSeq: number; end: number; until: number; delivered: boolean; frameId: string; pageEpoch: number };
 export type Controller = LiveFrame & {
   agent: string; lease: string; pod: string; attempt: string; step: number; credential: string; validUntil: number;
@@ -25,6 +25,7 @@ export type Controller = LiveFrame & {
 };
 type Holder = { actor: string; client: string; id: string; since: number; until: number; deadline: number };
 export type LiveRecord = Controller & {
+  ask?: { id: string; epoch: number; hardEnd: number; since: number; spentMs: number; releasedBy?: string };
   epoch: number; state: LiveStatus["state"]; holder?: Holder; batch?: Batch; times: number[];
   lastAck: number; nextSeq: number; unknown?: string; spentMs: number;
 };
@@ -147,14 +148,14 @@ export class LiveControls {
   async open(s: LiveScope, c: Controller) {
     const record: LiveRecord = { ...c, epoch: 0, state: c.busy ? "busy" : "idle", times: [], lastAck: 0, nextSeq: 1, spentMs: 0 };
     if (!validFrame(c) || s.sessionId !== c.sessionId) throw new LiveError("Supply a matching frame.", 400);
-    if (await this.store.cas(keyOf(s), null, JSON.stringify(record), "drop") === false) {
+    if (await this.store.cas(liveControlKey(s), null, JSON.stringify(record), "drop") === false) {
       const prior = await this.read(s);
       if (prior.credential !== c.credential || prior.generation !== c.generation || prior.lease !== c.lease)
         throw new LiveError("Session unavailable. Read status and start a new session.", 409, "stale");
     }
   }
   async change(s: LiveScope, fn: (r: LiveRecord, now: number) => Queue, enabled = true, revokeEpoch?: number) {
-    const key = keyOf(s);
+    const key = liveControlKey(s);
     for (let i = 0; i < 12; i++) {
       const old = await this.store.get(key);
       if (!old) throw new LiveError("There is no live session. Refresh the session list.", 404, "stale");
@@ -162,7 +163,7 @@ export class LiveControls {
       let end: Change | undefined;
       if (r.state !== "closed") {
         if (!enabled && (revokeEpoch === undefined || r.epoch === revokeEpoch)) end = "revocation";
-        else if (r.validUntil <= now || r.hardEnd <= now || now - r.at > 10000) end = "loss";
+        else if (r.validUntil <= now || r.hardEnd <= now || (!h && !r.busy && now - r.at > 10000)) end = "loss";
         else if (h && h.until <= now) end = "expiry";
       }
       if (end) { r.state = "closed"; r.epoch++; delete r.batch; delete r.holder; }
@@ -190,6 +191,7 @@ export class LiveControls {
       if (!liveId(b.clientId) || b.clientId.length < 16 || b.sessionId !== s.sessionId || b.generation !== r.generation || b.epoch !== r.epoch || r.state === "closed") throw new LiveError("Read current control status and use its generation and epoch.", 409, "stale");
       const client = digest(b.clientId);
       if (!input && b.action === "take") {
+        if (r.ask?.releasedBy && r.ask.releasedBy !== actor) throw new LiveError("The holder must answer the browser question first.", 409, "busy");
         if (r.state !== "idle" || r.busy || now - r.at > 3000) throw new LiveError("The browser is busy. Wait for idle status before taking control.", 409, "busy");
         const deadline = Math.floor(Math.min(r.hardEnd, now + Math.min(seconds * 1000, r.waitSec * 1000 - r.spentMs)));
         if (!(deadline > now)) throw new LiveError("Paid waiting time has expired. Return to live viewing.", 409, "expired");
@@ -236,6 +238,9 @@ export class LiveControls {
     const initial = await this.read(s, enabled);
     const check = (r: LiveRecord) => {
       if (r.lease !== lease || r.credential !== digest(credential)) throw new LiveError("Controller refused. Use the credential for this lease.", 403, "not_holder");
+      // The authenticated owner fences sign-in and resumes on a new safe generation.
+      if (!b.action && frame && frame.generation === b.generation && frame.generation > r.generation &&
+          !r.holder && !r.ask && r.state !== "closed") return;
       if (r.generation !== b.generation) throw new LiveError("Poll the current browser generation.", 409, "stale");
     };
     check(initial);
@@ -257,6 +262,7 @@ export class LiveControls {
         r.state = "held"; h.until = Math.min(now + 15000, h.deadline);
       } else if (b.action === "released" || b.action === "busy") {
         if (!h || r.state !== (b.action === "busy" ? "claiming" : "releasing")) throw new LiveError("Poll again before acknowledging this transition.", 409, "stale");
+        if (r.ask && b.action === "released") r.ask.releasedBy = h.actor;
         r.spentMs += now - h.since; delete r.holder; r.state = "idle";
       } else if (b.action === "input") {
         const batch = r.batch;
@@ -265,6 +271,7 @@ export class LiveControls {
         if (r.lastAck < batch.end) r.unknown = batch.frameId;
         delete r.batch;
       }
+      if (frame && frame.generation > r.generation) r.epoch++;
       if (frame && frame.frameId !== r.frameId && !r.batch) Object.assign(r, frame, { at: now });
       if (!r.holder) { r.busy = b.busy !== false; r.state = r.busy ? "busy" : "idle"; }
       if (b.action === "check" && (r.state !== "held" || !r.batch?.delivered || r.batch.firstSeq !== b.firstSeq)) throw new LiveError("Poll again and wait for a pending delivery.", 409, "gap");

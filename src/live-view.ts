@@ -13,6 +13,8 @@
 // the web process; in-process otherwise, which is enough for a single
 // process (a laptop, a compose install).
 import { createHash } from "node:crypto";
+import type { LiveFrame } from "./live-control-contract.ts";
+import { validFrame } from "./live-control.ts";
 import { cache } from "./cache.ts";
 
 export const LIVE_TTL_MS = 5 * 60_000;
@@ -21,10 +23,9 @@ export const LIVE_TTL_MS = 5 * 60_000;
 export const LIVE_MAX_FRAME = 1_500_000;
 
 export interface LiveScope { project: string; step: number; attempt: string; session: string; generation: number }
-export interface LiveMeta extends Partial<LiveScope> {
+export interface LiveMeta extends Partial<LiveScope & LiveFrame> {
   suspended?: boolean;
   heartbeatAt?: string;
-  sessionId?: string;
   agent: string;
   /** The page's address when the frame was taken. */
   url: string;
@@ -129,7 +130,7 @@ export async function liveSources(tenant: string, runId: string, filter: LiveFil
 
 /** Compare and publish the state, picture and stream cursor together. A
  * heartbeat proves the lease still answers, never that the page answered. */
-export async function updateLiveSession(tenant: string, run: string, input: LiveScope & Pick<LiveMeta, "agent" | "engine" | "url">, kind: string, jpeg: Buffer) {
+export async function updateLiveSession(tenant: string, run: string, input: LiveScope & Partial<LiveFrame> & Pick<LiveMeta, "agent" | "engine" | "url">, kind: string, jpeg: Buffer) {
   const { project, session, generation, step, attempt, agent } = input;
   const key = liveRunKey(project, run);
   const m = metaKey(tenant, key, session), f = frameKey(tenant, key, session), i = indexKey(tenant, key);
@@ -146,7 +147,7 @@ export async function updateLiveSession(tenant: string, run: string, input: Live
     const heartbeatAt = new Date().toISOString();
     const at = new Date(Math.max(Date.now(), old ? Date.parse(old.at) + 1 : 0)).toISOString();
     const meta: LiveMeta = kind === "heartbeat" ? { ...old!, heartbeatAt }
-      : { ...input, at, heartbeatAt, ended: kind === "end", suspended: kind === "suspend" || (kind === "end" && old?.suspended), url: kind === "frame" ? input.url : "" };
+      : { ...input, sessionId: session, at, heartbeatAt, ended: kind === "end", suspended: kind === "suspend" || (kind === "end" && old?.suspended), url: kind === "frame" ? input.url : "" };
     const next = JSON.stringify(meta), cursor = JSON.stringify({ agent, attempt, step, generation, at: meta.at });
     if (r) {
       if (await r.eval(`
@@ -166,4 +167,17 @@ export async function updateLiveSession(tenant: string, run: string, input: Live
     return true;
   }
   return false;
+}
+
+/** Geometry travels with its JPEG. A malformed hint never suppresses viewing. */
+export function liveGeometry(raw: string, sessionId: string, generation: number, jpeg: Buffer): LiveFrame | undefined {
+  if (!raw || raw.length > 1024) return;
+  try {
+    const f: LiveFrame = JSON.parse(raw);
+    if (!validFrame(f) || f.sessionId !== sessionId || f.generation !== generation ||
+        !f.frameId.startsWith(createHash("sha256").update(jpeg).digest("hex").slice(0, 16) + ".")) return;
+    const { x, y, width, height } = f.contentRect;
+    return { sessionId, generation, frameId: f.frameId, pageEpoch: f.pageEpoch, contentRect: { x, y, width, height },
+      viewport: { width: f.viewport.width, height: f.viewport.height } };
+  } catch { return; }
 }

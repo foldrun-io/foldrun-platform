@@ -108,7 +108,7 @@ import {
 } from "../../foldrun-core/src/egress.ts";
 import { TEST_SINK_EMAIL, bodySummary, isReadSafeHost, refusalBody, rewriteResendEmail, testPolicy, type TestEffect } from "../../foldrun-core/src/test-mode.ts";
 import { captureRefusalHeaders, isRefusalStatus, refusalLine } from "../../foldrun-core/src/refusal.ts";
-import { LIVE_MAX_FRAME, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
+import { LIVE_MAX_FRAME, liveGeometry, updateLiveSession, liveSources, liveMeta, endLiveFrame, parseLivePath, putLiveFrame } from "./live-view.ts";
 import { liveId, storeUnavailable } from "./live-control.ts";
 import { controlDoor } from "./live-control-door.ts";
 import { closeAllTunnels, closeEndedTunnels, closeTunnelsOf, connectOpening, trackTunnel, tunnelSweepMs } from "./egress-tunnels.ts";
@@ -127,7 +127,7 @@ import {
   cancelDelegation,
   claimDelegation,
   attemptClosed,
-  claimQuestionSlot,
+  claimQuestionSlot, QuestionLimitError,
   hookLineStore,
   QUESTIONS_PER_STEP,
   closeAttempt,
@@ -2373,8 +2373,9 @@ async function handleLive(req: http.IncomingMessage, res: http.ServerResponse, t
     const current = await openLease(token, "live");
     const who = current?.who;
     if (!who?.attempt || who.attempt !== header("x-foldrun-attempt") || current?.step === undefined) return deny(401, "live attempt ended");
+    const frame = liveGeometry(header("x-foldrun-frame"), session, generation, jpeg);
     const ok = await updateLiveSession(current.tenant, current.runId, {
-      project: who.workspace, step: current.step, attempt: who.attempt, agent: who.agent, session, generation,
+      project: who.workspace, step: current.step, attempt: who.attempt, agent: who.agent, session, generation, ...frame,
       url: page.slice(0, 500), engine: header("x-foldrun-engine").replace(/[^a-z]/g, "").slice(0, 16),
     }, kind, jpeg);
     if (!ok) return deny(409, "live session changed");
@@ -2558,14 +2559,11 @@ async function handleOperator(
     if (approval && !attempt) return deny(400, "operator: an approval names the attempt asking (x-foldrun-attempt)");
     // Only a step can be waited on: the approve route decides by the step.
     if (approval && typeof lease.step !== "number") return deny(400, "operator: an approval comes from a step's own lease");
-    if (!(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
-      return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
-    }
     let opening: Awaited<ReturnType<typeof browserOpening>> | undefined;
     if (body.kind === "browser") {
       if (body.approval || !attempt || !lease.who || lease.step === undefined || lease.test || !lease.grant.browserAskSec)
         return deny(403, "Browser help requires ask and web browse on a live step.");
-      if (!("attempt" in lease.who) || lease.who.attempt !== attempt) return deny(409, "The live browser attempt has ended.");
+      if (lease.who.attempt !== attempt) return deny(409, "The live browser attempt has ended.");
       const deadline = Math.min(typeof body.deadlineAt === "string" ? Date.parse(body.deadlineAt) : NaN,
         Date.now() + lease.grant.browserAskSec * 1000, lease.renewedAt + LEASE_MAX_AGE_MS);
       if (!(deadline > Date.now())) return deny(409, "The paid browser wait has expired.");
@@ -2573,8 +2571,12 @@ async function handleOperator(
         opening = await browserOpening({ tenant: lease.tenant, runId: lease.runId, project: lease.who.workspace }, lease.step, attempt, op.token, deadline);
       } catch (err) { return deny(409, err instanceof BrowserAskError ? err.message : "Live browser control is unavailable."); }
     }
+    if (!opening && !(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
+      return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
+    }
     const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, attempt, approval, deadlineAt, opening })
-      .catch(err => { if (!opening) throw err; return null; });
+      .catch(err => { if (!opening) throw err; return err instanceof QuestionLimitError ? false : null; });
+    if (q === false) return deny(429, "This step has used its question allowance.");
     if (!q) return deny(409, "The live browser changed while asking. Check the session and try again.");
     // The attempt, or the whole step, may have ended while the body was read:
     // the worker marks the attempt closed (and releases the lease) before it
@@ -3461,7 +3463,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // The lease predates the sandbox go. Bind it to the worker's current
       // attempt and pod, never an attempt supplied by the controller.
       const step = readRun(l.tenant, l.who.workspace, l.runId)?.steps[l.step];
-      return { ...l, who: { ...l.who, attempt: step?.attemptId ?? undefined, pod: step?.sandbox?.ref } };
+      if (!l.who.attempt || l.who.attempt !== step?.attemptId) return null;
+      return { ...l, who: { ...l.who, pod: step.sandbox?.ref } };
     });
     return;
   }

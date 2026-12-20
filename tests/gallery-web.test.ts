@@ -60,7 +60,7 @@ test("laid down, copied as a template, the folder travels whole", () => {
     const written = materialiseGallery(root);
     for (const f of galleryFiles(web)) assert.ok(written.includes(path.join(f.kind, f.file)), f.file);
     const copy = galleryTemplate("tools", "web", "my-web")!;
-    assert.equal(copy.length, 12);
+    assert.equal(copy.length, 13);
     assert.ok(copy.every((f) => f.file.startsWith("my-web/")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

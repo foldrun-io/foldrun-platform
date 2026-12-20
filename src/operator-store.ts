@@ -156,20 +156,24 @@ export async function postQuestion(
   };
   const r = await cacheClient();
   if (b) {
-    if (!r || !q.attempt || q.approval) throw new Error("Invalid live browser question");
+    if (!r || !q.attempt || q.step === undefined || q.approval) throw new Error("Invalid live browser question");
     const opened = await r.eval(`
       local t = redis.call('TIME')
       if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[2]) == 1
          or tonumber(ARGV[3]) <= t[1]*1000 + t[2]/1000 then return 0 end
+      if tonumber(redis.call('GET',KEYS[6]) or '0') >= tonumber(ARGV[9]) then return -1 end
+      redis.call('INCR',KEYS[6])
+      redis.call('EXPIRE',KEYS[6],ARGV[5])
       redis.call('SET',KEYS[1],ARGV[2],'KEEPTTL')
       redis.call('SET',KEYS[3],ARGV[4],'EX',ARGV[5])
       redis.call('HSET',KEYS[4],ARGV[6],ARGV[7])
       redis.call('SADD',KEYS[5],ARGV[8])
       redis.call('EXPIRE',KEYS[4],ARGV[5])
       redis.call('EXPIRE',KEYS[5],ARGV[5])
-      return 1`, 5, b.key, attemptClosedKey(tenant, runId, q.attempt), qKey(tenant, runId, rec.id),
-      openKey(tenant), attemptKey(tenant, runId, q.attempt), b.old, b.next(rec.id), Date.parse(b.browser.deadlineAt),
-      JSON.stringify(rec), OPERATOR_TTL_SEC, `${runId}|${rec.id}`, rec.askedAt, rec.id);
+      return 1`, 6, b.key, attemptClosedKey(tenant, runId, q.attempt), qKey(tenant, runId, rec.id),
+      openKey(tenant), attemptKey(tenant, runId, q.attempt), slotKey(tenant, runId, q.step), b.old, b.next(rec.id), Date.parse(b.browser.deadlineAt),
+      JSON.stringify(rec), OPERATOR_TTL_SEC, `${runId}|${rec.id}`, rec.askedAt, rec.id, QUESTIONS_PER_STEP);
+    if (opened === -1) throw new QuestionLimitError();
     if (!opened) throw new Error("Live browser changed while asking");
   } else if (r) {
     const m = r
@@ -211,6 +215,7 @@ const slotKey = (t: string, r: string, step: number | string) => `op:qslot:${saf
 /** Takes one of the step's QUESTIONS_PER_STEP, atomically (one INCR, so two
  *  posts at the limit on two proxy copies cannot both pass). False: none left. */
 /** `step`: the lease's step; a lease with none counts on its own (a lease-<hash> name), so unrelated ad-hoc executions never share one count. */
+export class QuestionLimitError extends Error {}
 export async function claimQuestionSlot(tenant: string, runId: string, step: number | string): Promise<boolean> {
   const key = slotKey(tenant, runId, step);
   const r = await cacheClient();

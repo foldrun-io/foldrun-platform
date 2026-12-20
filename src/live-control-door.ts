@@ -69,7 +69,7 @@ function reply(res: ServerResponse, status: number, data: object) {
 }
 function refuseWith(res: ServerResponse, err: LiveError) {
   const type = ({ 401: "authentication_error", 403: "permission_error", 404: "not_found_error", 413: "request_too_large",
-    500: "api_error", 503: "overloaded_error" } as Record<number, string>)[err.status] ?? "invalid_request_error";
+    409: "conflict", 500: "api_error", 503: "overloaded_error" } as Record<number, string>)[err.status] ?? "invalid_request_error";
   reply(res, err.status, { type: "error", error: { type, message: err.message, reason: err.reason } });
 }
 
@@ -94,7 +94,7 @@ async function body(req: IncomingMessage) {
 }
 
 export async function controlDoor(req: IncomingMessage, res: ServerResponse, open: (token: string) => Promise<Lease | null>,
-  redisForExchange = liveRedis, controls = liveControls) {
+  redisForExchange = liveRedis, controls = liveControls, member = sharedMember) {
   try {
     if (req.method !== "POST") throw new LiveError("POST a JSON controller request.", 405);
     const lease = req.headers["x-foldrun-lease"], credential = req.headers.authorization?.match(/^Bearer ([\w-]{43})$/)?.[1];
@@ -156,11 +156,11 @@ export async function controlDoor(req: IncomingMessage, res: ServerResponse, ope
     let r = await controls.read(s, takeoverEnabled());
     if (r.credential !== digest(credential) || r.lease !== digest(lease) || r.attempt !== l.who.attempt || r.pod !== l.who.pod)
       throw new LiveError("Use this browser's controller credential and lease.", 403, "not_holder");
-    while (next && !res.destroyed && Date.now() < stop && !r.batch && r.state === b.state && r.epoch === b.epoch && r.frameId === frame?.frameId) {
+    while (next && !res.destroyed && Date.now() < stop && !r.batch && r.busy === b.busy && r.state === b.state && r.epoch === b.epoch && r.frameId === frame?.frameId) {
       await sleep(75);
       r = await controls.read(s, takeoverEnabled());
     }
-    if (r.holder && !(await sharedMember(s.tenant, s.project, r.holder.actor))?.editor) await controls.revoke(s, r.epoch);
+    if (r.holder && !(await member(s.tenant, s.project, r.holder.actor))?.editor) await controls.revoke(s, r.epoch);
     const current = await open(lease);
     if (res.destroyed) return;
     if (current?.who?.attempt !== r.attempt || current?.step !== r.step || current.who.pod !== r.pod)

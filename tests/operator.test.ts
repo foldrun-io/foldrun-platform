@@ -240,11 +240,11 @@ test("browser ask checks the lease before taking a slot on a live browser", asyn
 test("browser ask selects only a fresh controller of this step, lease and attempt", async () => {
   const { selectBrowser } = await import("../src/browser-ask.ts");
   const { createHash } = await import("node:crypto");
-  const page = { step: 0, session: "one", attempt: "try", generation: 1, lease: createHash("sha256").update(T).digest("hex"),
-    at: 1000, validUntil: 16000, state: "idle", hardEnd: 20000, epoch: 1, spentMs: 0, waitSec: 5 };
+  const page = { step: 0, sessionId: "one", attempt: "try", generation: 1, lease: createHash("sha256").update(T).digest("hex"),
+    at: 1000, validUntil: 16000, state: "idle" as const, hardEnd: 20000, epoch: 1, spentMs: 0, waitSec: 5 };
   const pick = (...pages: typeof page[]) => selectBrowser(pages, 0, "try", T, 2000);
   assert.throws(() => pick({ ...page, attempt: "old" }, { ...page, step: 1 }, { ...page, validUntil: 1999 }, { ...page, lease: "other" }), /No eligible/);
-  assert.equal(pick(page).session, "one");
-  assert.throws(() => pick(page, { ...page, session: "two" }), /Multiple/);
+  assert.equal(pick(page).sessionId, "one");
+  assert.throws(() => pick(page, { ...page, sessionId: "two" }), /Multiple/);
   assert.throws(() => pick({ ...page, state: "held" }), /busy/);
 });

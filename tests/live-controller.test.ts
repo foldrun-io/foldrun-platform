@@ -64,19 +64,19 @@ test("hosted live page keeps casting after return, refreshes a static tab and re
 
 // Drive the shipped owner with a fake clock, worker and socket. No browser
 // installation or 20-second wait is needed to exercise a delivery outage.
-test("delivery outages leave the worker usable, only revocation or explicit end closes it", async () => {
+test("delivery outages and refused uploads leave the worker usable until explicit end", async () => {
   const source = GALLERY.find(t => t.name === "web")!.extra!.find(f => f.file.endsWith("/live-controller.mjs"))!.content;
   const tick = () => new Promise(resolve => setImmediate(resolve));
   for (const start of [503, 204]) {
     let now = 0, revoked = false, calls = 0;
     const closed: string[] = [], posts: string[] = [];
     const timers = new Map<number, () => void>();
-    const page = Object.assign(new EventEmitter(), { isClosed: () => false, url: () => "about:blank" });
+    const page = Object.assign(new EventEmitter(), { viewportSize: () => ({ width: 800, height: 600 }), isClosed: () => false, url: () => "about:blank" });
     const context = Object.assign(new EventEmitter(), { pages: () => [page] });
     let connect!: (c: EventEmitter) => void;
     const body = source.slice(source.indexOf("export async function serve")).replace("export ", "");
     const serve = runInNewContext(`let controller; ${body}\nserve`, {
-      script: "browse.mjs", attempt: "test", randomUUID: () => "session", socketOf: () => "test", AbortSignal, once,
+      jpegSize: () => undefined, script: "browse.mjs", attempt: "test", randomUUID: () => "session", socketOf: () => "test", AbortSignal, once,
       process: { env: { FOLDRUN_EGRESS: "/e/test" }, once() {}, send() {}, disconnect() {}, exit() {} },
       fs: { chmodSync() {}, rmSync() {} }, performance: { now: () => now }, lines: (conn: EventEmitter) => conn,
       net: { createServer: (accept: typeof connect) => {
@@ -121,8 +121,11 @@ test("delivery outages leave the worker usable, only revocation or explicit end 
     assert.equal(calls, 3);
     assert.ok(posts.includes("suspend") && posts.includes("resume"));
     assert.deepEqual(closed, []);
-    if (start === 503) await call(false, true);
-    else { revoked = true; timers.get(5000)!(); await tick(); }
-    assert.deepEqual(closed, [revoked ? "invalidate" : "close"]);
+    revoked = true; timers.get(5000)!(); await tick();
+    await call();
+    assert.equal(calls, 4);
+    assert.deepEqual(closed, []);
+    await call(false, true);
+    assert.deepEqual(closed, ["close"]);
   }
 });
