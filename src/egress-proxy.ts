@@ -143,6 +143,7 @@ import {
   runningDelegations,
   settleDelegation,
 } from "./operator-store.ts";
+import { browserOpening, BrowserAskError } from "./browser-ask.ts";
 import { PEER_BY_PREFIX, PEER_TEXT_MAX, peerAddress, peerMatches, type PeerInfo } from "../../foldrun-core/src/operator.ts";
 import { logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "./gateway-identity.ts";
 import { isBlocked } from "./customers.ts";
@@ -2479,7 +2480,7 @@ async function handleOperator(
       raw += c;
       if (raw.length > 16_000) return deny(413, "operator: a question is at most 16 KB");
     }
-    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown; timeoutSec?: unknown };
+    let body: { question?: unknown; options?: unknown; kind?: unknown; approval?: unknown; timeoutSec?: unknown; deadlineAt?: unknown };
     try {
       body = JSON.parse(raw || "{}");
     } catch {
@@ -2494,7 +2495,7 @@ async function handleOperator(
     // approve it. Decided only on the approve route, by its id. What it says
     // about the call (tool, hooks) is the sandbox's word, kept as written.
     let approval: { tool: string; hooks: string[] } | undefined;
-    if (body.kind !== undefined) {
+    if (body.kind !== undefined && body.kind !== "browser") {
       const a = body.approval as { tool?: unknown; hooks?: unknown } | undefined;
       const tool = typeof a?.tool === "string" ? a.tool.trim() : "";
       // Every name valid, or the post is refused: never a quietly shorter list.
@@ -2523,7 +2524,21 @@ async function handleOperator(
     if (!(await claimQuestionSlot(lease.tenant, lease.runId, typeof lease.step === "number" ? lease.step : `lease-${crypto.createHash("sha256").update(op.token).digest("hex").slice(0, 16)}`))) {
       return deny(429, `operator: this step has put ${QUESTIONS_PER_STEP} questions to people, the most one step may`);
     }
-    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}), ...(deadlineAt ? { deadlineAt } : {}) });
+    let opening: Awaited<ReturnType<typeof browserOpening>> | undefined;
+    if (body.kind === "browser") {
+      if (body.approval || !attempt || !lease.who || lease.step === undefined || lease.test || !lease.grant.browserAskSec)
+        return deny(403, "Browser help requires ask and web browse on a live step.");
+      if (!("attempt" in lease.who) || lease.who.attempt !== attempt) return deny(409, "The live browser attempt has ended.");
+      const deadline = Math.min(typeof body.deadlineAt === "string" ? Date.parse(body.deadlineAt) : NaN,
+        Date.now() + lease.grant.browserAskSec * 1000, lease.renewedAt + LEASE_MAX_AGE_MS);
+      if (!(deadline > Date.now())) return deny(409, "The paid browser wait has expired.");
+      try {
+        opening = await browserOpening({ tenant: lease.tenant, runId: lease.runId, project: lease.who.workspace }, lease.step, attempt, op.token, deadline);
+      } catch (err) { return deny(409, err instanceof BrowserAskError ? err.message : "Live browser control is unavailable."); }
+    }
+    const q = await postQuestion(lease.tenant, lease.runId, { question, options, step: lease.step, attempt, approval, deadlineAt, opening })
+      .catch(err => { if (!opening) throw err; return null; });
+    if (!q) return deny(409, "The live browser changed while asking. Check the session and try again.");
     // The attempt, or the whole step, may have ended while the body was read:
     // the worker marks the attempt closed (and releases the lease) before it
     // sweeps, so either mark seen now means the sweep may have missed this
@@ -2541,13 +2556,13 @@ async function handleOperator(
       ended = await over().catch(() => null);
       if (ended === null && i < 2) await new Promise((r) => setTimeout(r, 250 * (i + 1)));
     }
-    if (ended === true) {
+    if (ended === true || (opening && ended === null)) {
       await closeQuestion(lease.tenant, lease.runId, q.id).catch(() => undefined);
       return deny(409, "operator: the attempt that asked is over");
     }
     // The kind said back: a sandbox's approver runs a call only when the
     // platform took it as an approval, never on an older proxy's plain question.
-    return send({ id: q.id, ...(q.kind === "approval" ? { kind: "approval" } : {}) });
+    return send({ id: q.id, ...(q.browser ? { browser: q.browser } : {}), ...(q.kind === "approval" ? { kind: "approval" } : {}) });
   }
   // A question is its own step's: another step of the run (a sibling lease)
   // neither waits on it nor closes it, even knowing its id (FOL-167, Codex).
