@@ -168,6 +168,13 @@ const RANGE_LIST = /^$|^[0-9A-Fa-f.:]+(\/\d{1,3})?(\s*,\s*[0-9A-Fa-f.:]+(\/\d{1,
 /** A notice: printable text, no markup, no direction overrides or
  *  zero-width marks (it reaches terminals and headers). */
 const NOTICE_TEXT = /^[^<>\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]*$/;
+/** A day, YYYY-MM-DD; empty clears it. */
+const DAY = /^$|^\d{4}-\d{2}-\d{2}$/;
+/** A day that is on the calendar (2027-02-30 is not). */
+export function dayError(v: string): string | null {
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return !v || (Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v) ? null : `${v} is not a day on the calendar`;
+}
 
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
@@ -183,6 +190,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   // Sign-up and access
   { key: "projects.move_offers", env: "FOLDRUN_PROJECT_MOVE_OFFERS", type: "boolean", default: false, group: "access", label: "Project move offers", help: "Allow organization admins to send and decide project move offers.", confirm: "on", owner: true },
   { key: "projects.move_execution", env: "FOLDRUN_PROJECT_MOVE_EXECUTION", type: "boolean", default: false, group: "access", label: "Project move execution", help: "Allow approved project moves on the hosted Postgres and object-store path.", confirm: "on", owner: true },
+  { key: "api.legacy_sunset", env: "FOLDRUN_API_LEGACY_SUNSET", type: "string", pattern: DAY, check: dayError, maxLength: 10, default: null, group: "access", label: "Old API paths: sunset", help: "The day (UTC, YYYY-MM-DD) the pre-rename /v1 paths (/v1/workspaces, /v1/account, /v1/team, /v1/library, …) stop answering as aliases of their new routes; set on the deploy day, 30 days ahead. Empty: they answer, with Deprecation but no Sunset header.", confirm: "always", owner: true },
   { key: "signup.open", env: "FOLDRUN_OPEN_SIGNUP", type: "boolean", default: false, group: "access", label: "Open sign-up", help: "Strangers may create profiles. Off: invite-only once the first organization exists.", confirm: "on", owner: true },
   // Own model keys (BYOK), 22 Nov 2026 (owner): off unless a platform admin
   // turns them on. Off: an account cannot store or run on a key of its own,
