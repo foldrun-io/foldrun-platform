@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { deleteAccountResource, ACCOUNT_LABEL, accountSegment, kc, kc as kcRaw, namespace, netOf, platformNamespace, podNetIO, runnerPriority, runnerRuntime, pricingOf, stampPricing, fundOneOffPod, releaseOneOffPod } from "./account-pod.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests, sizeOf } from "./pod-sizes.ts";
+import { engineProgram, hostedBrowserDefault } from "./browser-default.ts";
 import { browserImage } from "./browser-k8s.ts";
 import { recordAccountPodSession } from "./ledger.ts";
 import { billing } from "./billing.ts";
@@ -53,8 +54,8 @@ export function galleryBrowseProgram(): string {
 /** The ConfigMap the pods mount, named by its content: a pod keeps the
  *  program it was made with while a deploy rolls a new one out. */
 export function programConfigMap(): object {
-  const data = { "service.mjs": serviceProgram(), "browse.mjs": galleryBrowseProgram() };
-  const hash = crypto.createHash("sha256").update(data["service.mjs"]).update("\0").update(data["browse.mjs"]).digest("hex").slice(0, 10);
+  const data = { "service.mjs": serviceProgram(), "browse.mjs": galleryBrowseProgram(), "engine.mjs": engineProgram() };
+  const hash = crypto.createHash("sha256").update(data["service.mjs"]).update("\0").update(data["browse.mjs"]).update("\0").update(data["engine.mjs"]).digest("hex").slice(0, 10);
   return {
     apiVersion: "v1",
     kind: "ConfigMap",
@@ -157,6 +158,7 @@ export function browsePodManifest(o: BrowsePodSpec, now = new Date()): object {
           env: [
             { name: "HOME", value: "/tmp/home" },
             { name: "DISPLAY", value: DISPLAY },
+            { name: "FOLDRUN_BROWSER_DEFAULT", value: hostedBrowserDefault() },
             { name: "FOLDRUN_BROWSE_LEASE_ID", value: leaseHash(o.token) },
             // A browse job's pod answers one call, ever (Codex: a retry must
             // never reach the same browser twice).

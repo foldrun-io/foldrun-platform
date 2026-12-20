@@ -72,6 +72,7 @@ import {
   serviceManifest,
   type AccountPodKind,
 } from "./account-pod.ts";
+import { engineProgram } from "./browser-default.ts";
 import { settingText } from "./settings.ts";
 import { SIZE, memQuantity, servicePodSize, serviceRequests } from "./pod-sizes.ts";
 
@@ -111,6 +112,15 @@ export const BROWSER_GRACE_SECONDS = 2;
  */
 export function browserPodManifest(seg: string, now = new Date(), name = browserName(seg)): object {
   const size = servicePodSize("browser");
+  // Add the pod's probe to Playwright's discovery response. Keep its socket
+  // at / so existing copies of the gallery can still use this pod.
+  const probe = engineProgram() + `
+    import { subscribe } from "node:diagnostics_channel";
+    const chrome = stableCapability();
+    subscribe("http.server.request.start", ({ request, response }) => {
+      if (request.url === "/json") response.setHeader("x-foldrun-chrome", chrome);
+    });
+  `;
   return {
     apiVersion: "v1",
     kind: "Pod",
@@ -165,7 +175,8 @@ export function browserPodManifest(seg: string, now = new Date(), name = browser
           // only the windowed calls, which then fail and say why.
           command: [
             "sh", "-c", `Xvfb ${BROWSER_DISPLAY} -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & exec "$@"`, "browser",
-            "node", "/usr/local/lib/node_modules/playwright/cli.js", "run-server", "--unsafe",
+            "node", "--import", "data:text/javascript;base64," + Buffer.from(probe).toString("base64"),
+            "/usr/local/lib/node_modules/playwright/cli.js", "run-server", "--unsafe",
             "--host", "0.0.0.0", "--port", String(BROWSER_PORT),
           ],
           env: [{ name: "HOME", value: "/tmp/home" }, { name: "DISPLAY", value: BROWSER_DISPLAY }],

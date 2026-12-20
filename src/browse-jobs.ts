@@ -21,6 +21,7 @@
 // no `if`, no `eval`, no uploads, downloads, cookies, mocks or captchas.
 // Without a database (tests, one process) the rows live in this process.
 
+import { browserLaunch, type BrowserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { captureBeforePrune } from "./tracked-customers.ts";
 import crypto from "node:crypto";
 import http from "node:http";
@@ -40,6 +41,8 @@ export interface BrowseInput {
   url: string;
   steps?: BrowseStep[];
   mode?: BrowseMode;
+  engine?: "chrome" | "chromium";
+  version?: string;
   /** The tool's domain rule, held by the job's egress lease on every
    *  connection the browser makes (redirects and subresources too). */
   allowedDomains?: string[];
@@ -47,6 +50,7 @@ export interface BrowseInput {
 }
 
 export interface BrowseResult {
+  browser?: BrowserLaunch;
   url: string;
   /** The page as markdown or text (mode markdown | text). */
   text?: string;
@@ -123,6 +127,11 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   const r = raw as Record<string, unknown>;
   const url = httpUrl(r.url);
   if (!url) return bad("url is an http(s) address on port 80 or 443, without a login in it");
+  const engine = r.engine ?? r.browser;
+  if (r.browser !== undefined && r.browser !== engine) return bad("browser and engine disagree");
+  if (engine !== undefined && engine !== "chrome" && engine !== "chromium") return bad("engine is chrome or chromium");
+  const version = r.version;
+  if (version !== undefined && (typeof version !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(version) || version.includes(".."))) return bad("version is a build label");
   const mode = r.mode ?? "markdown";
   if (mode !== "markdown" && mode !== "text" && mode !== "screenshot") return bad("mode is markdown, text or screenshot");
   let steps: BrowseStep[] | undefined;
@@ -149,7 +158,7 @@ export function checkBrowseInput(raw: unknown): { input: BrowseInput } | { error
   const allowed = domains(r.allowed_domains ?? r.allowedDomains);
   const blocked = domains(r.blocked_domains ?? r.blockedDomains);
   if (allowed === null || blocked === null) return bad("allowed_domains and blocked_domains are lists of host names");
-  return { input: { url, mode, ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
+  return { input: { url, mode, ...(engine ? { engine } : {}), ...(version ? { version } : {}), ...(steps?.length ? { steps } : {}), ...(allowed ? { allowedDomains: allowed } : {}), ...(blocked ? { blockedDomains: blocked } : {}) } };
 }
 
 /** The browse job's egress grant: the open web, or only the allowed
@@ -178,9 +187,10 @@ export function leaseGrantOf(input: BrowseInput, expiresAt: number) {
  *  browse job ever sends. */
 export function programCall(input: BrowseInput): { argv: string[]; env: Record<string, string> } {
   const argv = ["--url", input.url, "--mode", input.mode ?? "markdown"];
+  if (input.engine) argv.push("--engine", input.engine);
   if (input.steps?.length) argv.push("--actions", JSON.stringify(input.steps));
   // The domain rules are the lease's (leaseGrantOf), never a browser setting.
-  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: "true" } };
+  return { argv, env: { FOLDRUN_BROWSER_HEADLESS: "true", ...(input.version ? { FOLDRUN_BROWSER_VERSION: input.version } : {}) } };
 }
 
 /** The pod's NDJSON answer read into a result: stdout is the page; a
@@ -192,6 +202,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   let exit: number | null = null;
   const out: Buffer[] = [];
   const err: Buffer[] = [];
+  let browser: BrowserLaunch | undefined;
   let png: Buffer | null = null;
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -202,6 +213,7 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
       continue;
     }
     if (o.t === "start") started = true;
+    else if (o.t === "browser" && o.event?.kind === "browser.launch") browser ??= browserLaunch(o.event);
     else if (o.t === "refused") refused = true;
     else if (o.t === "browser" && o.event?.kind === "browse.timeout") timedOut = true;
     else if (o.t === "out" && o.d) out.push(Buffer.from(o.d, "base64"));
@@ -226,11 +238,11 @@ export function readCallStream(lines: string[], input: BrowseInput): { result: B
   if (input.mode === "screenshot") {
     if (!png) return after("url_not_accessible", "no screenshot came back");
     if (png.length > LIMITS.screenshotBytes) return after("screenshot_too_large", `the page's screenshot is ${png.length} bytes, over ${LIMITS.screenshotBytes}`);
-    return { result: { url: input.url, screenshot: { media_type: "image/png", data: png.toString("base64") } } };
+    return { result: { url: input.url, ...(browser ? { browser } : {}), screenshot: { media_type: "image/png", data: png.toString("base64") } } };
   }
   let text = Buffer.concat(out).toString("utf8");
   if (text.length > LIMITS.textChars) text = text.slice(0, LIMITS.textChars);
-  return { result: { url: input.url, text } };
+  return { result: { url: input.url, ...(browser ? { browser } : {}), text } };
 }
 
 // ---------------------------------------------------------------- the rows

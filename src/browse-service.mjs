@@ -108,6 +108,7 @@ export function callEnv(sent, token, opts = {}) {
     FOLDRUN_EGRESS: `${egress.replace(/\/+$/, "")}/e/${token}`,
     FOLDRUN_BROWSER_CONFINED: "1",
     FOLDRUN_BROWSE_SERVICE_SIDE: "1",
+    FOLDRUN_BROWSER_DEFAULT: process.env.FOLDRUN_BROWSER_DEFAULT === "chromium" ? "chromium" : "chrome",
     ...(opts.ca ? { FOLDRUN_EGRESS_CA: opts.ca } : {}),
   });
   return { env, dropped };
@@ -210,6 +211,10 @@ export async function call(req, res) {
   // The step's copy of the tool is not the platform's (an account edited it,
   // or a deploy is half way): the step runs its own, as before the service.
   if (body.sha !== sha256(program)) return refuse(res, 409, "browse service: this step's browse program differs from the platform's");
+  if (!SINGLE_USE && program.includes("./engine.mjs")) {
+    const helper = path.join(path.dirname(PROGRAM), "engine.mjs");
+    if (body.engineSha !== sha256(fs.readFileSync(helper))) return refuse(res, 409, "browse service: the engine program differs");
+  }
   if (waiting >= QUEUE_MAX) return refuse(res, 429, "browse service: too many calls waiting");
   waiting++;
   // A caller that left while its call waited: the call never starts.

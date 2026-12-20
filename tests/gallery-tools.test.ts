@@ -85,15 +85,15 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   }
   const src = browser.wrapper!.content;
   // One program, three engines: the launch goes through whichever engine
-  // --browser named, and chromium stays the default.
+  // --browser named, and chromium stays the local default.
   assert.match(src, /engine\.launch\(/, "the plain launch stays for session-less calls");
   assert.match(src, /engine\.launchPersistentContext\(/, "a session is a persistent profile");
   assert.match(src, /ENGINES = \["chromium", "chrome", "firefox", "safari", "lightpanda", "obscura"\]/, "the names a person writes, chromium the default");
   assert.match(src, /ENGINE_ALIASES = \{ chrome: "chrome", chromium: "chromium"/, "chrome is real Google Chrome now, distinct from the open-source chromium");
-  // chromium is still the default — applied after the `web.browse` block,
+  // The hosted preference is a default — applied after the `web.browse` block,
   // so a file's engine is not overwritten by an argument nobody passed.
   assert.match(src, /browser: \{ type: "string" \}/);
-  assert.match(src, /if \(values\.browser === undefined\) values\.browser = "chromium";/);
+  assert.match(src, /if \(!explicitEngine\) values.browser = hosted .*FOLDRUN_BROWSER_DEFAULT : "chromium";/);
   assert.match(src, /FOLDRUN_BROWSER_ENGINE/, "the block's engine reaches the tool");
   assert.match(src, /FOLDRUN_BROWSER_USER_AGENT/, "and its user agent");
   // headless: false is the same browser with a window, on a virtual screen
@@ -123,7 +123,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   assert.match(src, /process\.env\[name\]/, "cookies are read from the secret's environment variable");
   assert.match(src, /cookies must be the NAME of a secret/, "a cookie value passed as the argument is refused");
   assert.match(src, /channel: values\.browser === "chrome" \? "chrome" : "chromium"/, "engine: chrome launches real Chrome, engine: chromium the open-source build");
-  assert.match(src, /that Chrome build is not installed here — using Chromium/, "falls back where Chrome (or a named version) is absent");
+  assert.match(src, /resolveLaunch\(probe \? stableCapability/, "the launch host checks Chrome before use");
   // version: a specific build — Chrome release channel or an installed binary.
   assert.match(src, /live: process\.env\.FOLDRUN_BROWSER_LIVE/, "the block's live reaches the tool");
   assert.match(src, /remote-debugging-port=0/, "a live browser is reattached over DevTools");
@@ -139,7 +139,7 @@ test("the browser program parses as an ES module and keeps its guards", () => {
   assert.match(src, /fs\.mkdirSync\(path\.dirname\(seededMarker\)/, "a live session's marker directory is made before it is written (the first live G2 call crashed on it)");
   assert.match(src, /if \(browser && !live\) await bound\(browser\.close\(\)\);/, "a live browser is never closed at the end of a call");
   assert.match(src, /version: process\.env\.FOLDRUN_BROWSER_VERSION/, "the block's version reaches the tool");
-  assert.match(src, /\{ stable: "chrome", beta: "chrome-beta", dev: "chrome-dev" \}/, "Chrome release channels by version");
+  assert.match(src, /\{ __proto__: null, stable: "chrome", beta: "chrome-beta", dev: "chrome-dev" \}/, "Chrome release channels by version");
   assert.match(src, /\/opt\/browser\/\$\{values\.browser\}\/\$\{values\.version\}/, "an installed binary at a known path wins");
   // The captcha seam: a key named by secret, never pasted; three vendors on
   // one protocol; a widget solved once per page; the platform pays nothing.
@@ -336,7 +336,7 @@ test("web's definition carries every browse argument", () => {
   assert.match(spec.args.actions, /"selector":\s*"<el>"/, "an element screenshot is documented");
   assert.match(spec.args.mode, /screenshot/);
   assert.match(spec.args.mode, /pdf/);
-  assert.match(spec.args.browser, /chromium \(default, the open-source build\), chrome \(Google Chrome where the image has it, else chromium\), firefox, safari \(WebKit, Safari's\s+engine\), lightpanda or obscura/);
+  assert.match(spec.args.browser, /chromium \(local default\), chrome \(Google Chrome stable, cloud default, else chromium\), firefox, safari \(WebKit, Safari's\s+engine\), lightpanda or obscura/);
   assert.match(spec.args.js, /Refused together with cookies/);
   assert.match(spec.args.cookies, /NAME of a secret/);
   for (const action of ACTIONS) {
@@ -556,7 +556,7 @@ test("a call takes engine= as well as browser=, the block's word for the same se
   const { data, content } = matter(browser.content);
   const spec = parseToolDef(data as Record<string, unknown>, "web", content)!.spec as { args: Record<string, string> };
   assert.match(spec.args.engine, /the same as browser/);
-  assert.match(spec.args.browser, /chromium \(default, the open-source build\), chrome \(Google Chrome where the image has it, else chromium\), firefox, safari \(WebKit, Safari's\s+engine\), lightpanda or obscura/, "the names a person writes, not the engines underneath");
+  assert.match(spec.args.browser, /chromium \(local default\), chrome \(Google Chrome stable, cloud default, else chromium\), firefox, safari \(WebKit, Safari's\s+engine\), lightpanda or obscura/, "the names a person writes, not the engines underneath");
   assert.match(src, /if \(values\.engine !== undefined\) \{/);
   assert.match(src, /are one setting and disagree/, "both, naming different engines, is refused rather than guessed");
   // Applied before the block's defaults, so a call's engine= still wins over the file.

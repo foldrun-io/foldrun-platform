@@ -71,7 +71,8 @@ test("the pod is the runner image started as a Playwright server, as the agent u
     assert.match(c.command[2], /^Xvfb :99 .* & exec "\$@"$/, "the screen for headless: false, and the server takes over the process");
     assert.ok(c.env.some((e: { name: string; value: string }) => e.name === "DISPLAY" && e.value === ":99"), "a windowed browser finds the screen");
     const node = c.command.indexOf("node");
-    assert.deepEqual(c.command.slice(node, node + 3), ["node", "/usr/local/lib/node_modules/playwright/cli.js", "run-server"]);
+    assert.equal(c.command[node + 1], "--import");
+    assert.deepEqual(c.command.slice(node + 3, node + 5), ["/usr/local/lib/node_modules/playwright/cli.js", "run-server"]);
     assert.ok(c.command.includes("--unsafe"), "without it the server drops the tool's Chromium args");
     assert.ok(c.command.includes("--host") && c.command[c.command.indexOf("--host") + 1] === "0.0.0.0", "binds every interface; the policy decides who may connect");
     assert.equal(c.command[c.command.indexOf("--port") + 1], String(BROWSER_PORT));
@@ -256,4 +257,21 @@ test("the program connects with the launch options in the header, falls back in-
   // And the in-pod path is intact for the CLI, compose and the fallback.
   assert.match(src, /engine\.launch\(launchOptions\)/);
   assert.match(src, /engine\.launchPersistentContext\(/);
+});
+
+test("the pod's Chrome probe adds a header to Playwright discovery and keeps its socket at /", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const pod = browserPodManifest("acme") as Any;
+  const cmd = pod.spec.containers[0].command;
+  const r = spawnSync(process.execPath, ["--import", cmd[cmd.indexOf("--import") + 1], "--input-type=module", "-e", `
+    import http from "node:http";
+    import { Duplex } from "node:stream";
+    const s = http.createServer((req, res) => res.end('{"wsEndpointPath":"/"}'));
+    const sock = new Duplex({ read() {}, write(b, _, next) { process.stdout.write(b); next(); } });
+    s.emit("connection", sock);
+    sock.push("GET /json HTTP/1.1\\r\\nHost: pod\\r\\nConnection: close\\r\\n\\r\\n");
+  `], { encoding: "utf8", timeout: 6000 });
+  assert.equal(r.status, 0, r.stderr.slice(-500));
+  assert.match(r.stdout, /x-foldrun-chrome: (stable|architecture|missing|incompatible|webmcp)/);
+  assert.match(r.stdout, /"wsEndpointPath":"\/"/);
 });
