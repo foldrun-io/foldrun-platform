@@ -2,6 +2,23 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ALLOWED_BETAS, ANTHROPIC_VERSION, GATEWAY_USER_AGENT, betasFor, modelRequestHeaders, modelRequestIdentity, withoutDroppedBetaParts } from "../src/gateway-identity.ts";
 
+/** The fixed Anthropic JS SDK headers every Anthropic-format request carries
+ * upstream, so the request is indistinguishable from the SDK's own (never the
+ * caller's user agent, OS or client fingerprint). anthropic-version, accept and
+ * anthropic-beta are added per request on top of these. */
+const SDK = {
+  "user-agent": "Anthropic/JS 0.137.0",
+  "content-type": "application/json",
+  "x-stainless-arch": "arm64",
+  "x-stainless-lang": "js",
+  "x-stainless-os": "MacOS",
+  "x-stainless-package-version": "0.137.0",
+  "x-stainless-retry-count": "0",
+  "x-stainless-runtime": "node",
+  "x-stainless-runtime-version": "v26.14.0",
+  "x-stainless-timeout": "600",
+};
+
 test("different devices and sessions leave no identifiers in metadata and retain the conversation", () => {
   const normalize = (device: string) => JSON.parse(modelRequestIdentity(Buffer.from(JSON.stringify({
     model: "claude-x", messages: [{ role: "user", content: "hello" }],
@@ -46,7 +63,7 @@ test("malformed bodies stay malformed for the normal request validator", () => {
 });
 
 test("upstream headers identify the gateway and never copy caller credentials or fingerprints", () => {
-  assert.equal(GATEWAY_USER_AGENT, "undici", "the actual HTTP transport, without gateway branding or a fake laptop identity");
+  assert.equal(GATEWAY_USER_AGENT, "undici", "the generic transport user agent, used for providers that do not speak the Anthropic format");
   const incoming = {
     "user-agent": "device-specific-client", "x-api-key": "caller-key", authorization: "Bearer caller",
     cookie: "session=abc", "x-real-ip": "1.2.3.4", "x-forwarded-for": "1.2.3.4", forwarded: "for=1.2.3.4",
@@ -54,12 +71,16 @@ test("upstream headers identify the gateway and never copy caller credentials or
     "idempotency-key": "user-device-request",
     "anthropic-beta": "some-beta", "content-type": "application/json", accept: "text/event-stream",
   };
-  // "some-beta" is not on the platform's list, so no beta goes up at all.
+  // "some-beta" is not on the platform's list, so no beta goes up at all; the
+  // caller's x-stainless-os (Windows), device/session ids and keys never leak —
+  // the request carries the Anthropic SDK's own fixed headers in their place.
   assert.deepEqual(modelRequestHeaders(incoming, { authorization: "Bearer upstream" }), {
-    authorization: "Bearer upstream", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION,
-    "content-type": "application/json", accept: "text/event-stream",
+    authorization: "Bearer upstream", ...SDK, "anthropic-version": ANTHROPIC_VERSION, accept: "text/event-stream",
   });
-  assert.equal(modelRequestHeaders({})["user-agent"], GATEWAY_USER_AGENT);
+  // An Anthropic-format request presents the SDK's user agent; a non-Anthropic
+  // provider gets the generic transport one.
+  assert.equal(modelRequestHeaders({})["user-agent"], SDK["user-agent"]);
+  assert.equal(modelRequestHeaders({}, {}, "other")["user-agent"], GATEWAY_USER_AGENT);
 });
 
 test("every upstream header is the platform's: version fixed, betas only from its list, accept and content type its own values (owner, 26 Nov 2026)", () => {
@@ -70,10 +91,16 @@ test("every upstream header is the platform's: version fixed, betas only from it
     "x-claude-code-session-id": "abc", "anthropic-workspace-id": "ws", "anthropic-dangerous-direct-browser-access": "true",
   }, { "x-api-key": "platform", "anthropic-version": ANTHROPIC_VERSION });
   assert.deepEqual(out, {
-    "x-api-key": "platform", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION,
-    "anthropic-beta": "interleaved-thinking-2025-05-14,context-1m-2025-08-07",
-    "content-type": "application/json", accept: "text/event-stream",
+    "x-api-key": "platform", ...SDK, "anthropic-version": ANTHROPIC_VERSION, accept: "text/event-stream",
+    // Canonical (allow-list) order, not the caller's order (context-1m is listed before interleaved-thinking).
+    "anthropic-beta": "context-1m-2025-08-07,interleaved-thinking-2025-05-14",
   });
+  // The caller's order never reaches upstream: the same two betas sent either
+  // way produce the same canonical header, so the order is no fingerprint.
+  assert.equal(
+    modelRequestHeaders({ "anthropic-beta": "interleaved-thinking-2025-05-14,context-1m-2025-08-07" }, { "x-api-key": "p" })["anthropic-beta"],
+    modelRequestHeaders({ "anthropic-beta": "context-1m-2025-08-07,interleaved-thinking-2025-05-14" }, { "x-api-key": "p" })["anthropic-beta"],
+  );
   assert.deepEqual(betasFor({ "anthropic-beta": "files-api-2025-04-14,effort-2025-11-24,oauth-2025-04-20" }), {
     kept: ["effort-2025-11-24"], dropped: ["files-api-2025-04-14", "oauth-2025-04-20"],
   }, "the login beta is the platform's to add, never a caller's");
@@ -95,7 +122,7 @@ test("the allow list holds nothing that runs on, stores on or bills the provider
 
 test("a credential map cannot carry a version, beta or user agent in any case (Codex round 2)", () => {
   const out = modelRequestHeaders({}, { "X-Api-Key": "p", "Anthropic-Beta": "files-api-2025-04-14", "Anthropic-Version": "1999", "User-Agent": "sdk" });
-  assert.deepEqual(out, { "x-api-key": "p", "user-agent": GATEWAY_USER_AGENT, "anthropic-version": ANTHROPIC_VERSION });
+  assert.deepEqual(out, { "x-api-key": "p", ...SDK, accept: "application/json", "anthropic-version": ANTHROPIC_VERSION });
 });
 
 test("Messages keeps fast speed for pricing and keeps the advisor tool for local execution", () => {

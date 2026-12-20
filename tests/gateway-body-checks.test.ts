@@ -178,8 +178,11 @@ function fakeAnthropic() {
       const at = (req.url ?? "").split("?")[0];
       if (at === "/v1/messages") {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
-        return void res.end(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 5 } })}\n\n`);
+        // A whole stream: a caller that asked for one JSON reply gets it
+        // rebuilt from this, which needs message_stop.
+        res.write(`data: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-x", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } })}\n\n`);
+        return void res.end(`data: ${JSON.stringify({ type: "message_stop" })}\n\n`);
       }
       if (at === "/v1/messages/count_tokens") {
         res.writeHead(200, { "content-type": "application/json" });

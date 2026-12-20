@@ -1110,8 +1110,10 @@ export interface MeteredCall {
   /** `complete`: the reply was read to its end. A reply that was not, or
    *  that reported no usage, is charged what it used so far where its format
    *  says (Anthropic's stream), else at its estimate. A refusal from the
-   *  provider (not 2xx), and status 0 (no reply came), cost nothing. */
-  finish(status: number, complete: boolean): Promise<{ costUsd: number; estimated: boolean }>;
+   *  provider (not 2xx), and status 0 (no reply came), cost nothing.
+   *  `landed`: the close was written now (false: still being retried, so
+   *  the cost is what it means to charge, not yet what the record says). */
+  finish(status: number, complete: boolean): Promise<{ costUsd: number; estimated: boolean; landed?: boolean }>;
 }
 
 export interface CallWho {
@@ -1734,7 +1736,7 @@ async function admit(
   // later one until it lands — a failed write must never leave the row open
   // at its estimate for a call the provider refused (Codex review).
   let decided: { tokens: UsageTokens; costUsd: number } | { estimated: true; costUsd?: number } | null = null;
-  let result: { costUsd: number; estimated: boolean } = { costUsd: 0, estimated: false };
+  let result: { costUsd: number; estimated: boolean; landed?: boolean } = { costUsd: 0, estimated: false };
   let saved = false;
   // A sign of life at most once a minute while the reply comes in: the
   // sweep leaves a call that shows one alone, however long it streams
@@ -1798,8 +1800,9 @@ async function admit(
       }
       // A failed write is retried until it lands (closeUntilLanded): the row
       // left open would be charged at its estimate, a refused call included.
-      await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
+      const closed = await closeUntilLanded(held.id, fast && reader?.fast === false ? { ...decided, speed: "standard" } : decided);
       saved = true;
+      result = { ...result, landed: closed.landed };
       return result;
     },
   };

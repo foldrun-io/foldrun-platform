@@ -170,6 +170,23 @@ function fakeAnthropic() {
         if (named === "err-x") res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`);
         return void res.end();
       }
+      if (req.url === "/v1/messages" && (named === "errw-x" || named === "ratew-x" || named === "notype-x")) {
+        // A well-formed stream the provider ends on an error event (errw-x
+        // overloaded, ratew-x rate limited), or a whole one sent with no
+        // content type at all (notype-x).
+        res.writeHead(200, named === "notype-x" ? {} : { "content-type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_e", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } })}\n\n`);
+        if (named === "notype-x") {
+          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+          res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } })}\n\n`);
+          return void res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        }
+        const error = named === "ratew-x" ? { type: "rate_limit_error", message: "Rate limited" } : { type: "overloaded_error", message: "Overloaded" };
+        res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error })}\n\n`);
+        return void res.end();
+      }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "half-x") {
         // Starts its answer, then goes quiet: the caller cuts it (FOL-589).
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -261,14 +278,19 @@ function fakeAnthropic() {
           res.writeHead(Number(speed), { "content-type": "application/json", "retry-after": "60" });
           return void res.end('{"type":"error","error":{"message":"fast capacity exhausted"}}');
         }
+        if (j.stream && j.max_tokens === 0) {
+          // As Anthropic does: no zero-token request on a stream.
+          res.writeHead(400, { "content-type": "application/json" });
+          return void res.end('{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 0 is not supported when streaming"}}');
+        }
         const usage = { input_tokens: 1000, output_tokens: Math.min(2000, j.max_tokens), cache_read_input_tokens: 500, cache_creation_input_tokens: 100, ...(speed === "omit" ? {} : { speed }) };
         if (!j.stream) {
           res.writeHead(200, { "content-type": "application/json" });
           return void res.end(JSON.stringify({ type: "message", usage }));
         }
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { ...usage, output_tokens: 1 } } })}\n\n`);
-        res.write(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: usage.output_tokens } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_start", message: { id: "msg_fast", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { ...usage, output_tokens: 1 } } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: usage.output_tokens } })}\n\n`);
         return void res.end('data: {"type":"message_stop"}\n\n');
       }
       if (req.url === "/v1/messages" && body.includes("slow-reply")) {
@@ -279,8 +301,16 @@ function fakeAnthropic() {
       }
       if (req.url === "/v1/messages" || req.url === "/anthropic/v1/messages") {
         res.writeHead(200, { "content-type": "text/event-stream", "anthropic-organization-id": "org-secret", "anthropic-workspace-id": "wrkspc-secret", "anthropic-ratelimit-requests-remaining": "9", "request-id": "req_1" });
-        res.write(`data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
-        res.end(`data: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 2000 } })}\n\n`);
+        // A complete, well-formed Anthropic SSE sequence: the door now always
+        // asks upstream for a stream and, for a non-streaming client, rebuilds
+        // it into one JSON message through the real SDK, which needs the whole
+        // sequence (message_stop included). Usage numbers are unchanged.
+        res.write(`data: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: named || "claude-x", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "pong" } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2000 } })}\n\n`);
+        res.end(`data: ${JSON.stringify({ type: "message_stop" })}\n\n`);
         return;
       }
       if (req.url?.startsWith("/v1/models")) {
@@ -303,7 +333,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -341,9 +371,9 @@ test("Claude Code's call is metered, sent with the platform's key, and the calle
     assert.match(await res.text(), /message_delta/, "the reply streamed through");
     assert.equal(up.seen[0].headers["x-api-key"], "real-anthropic-key-0000", "the provider saw the platform's key");
     assert.equal(up.seen[0].headers.cookie, undefined, "nothing of the caller's but the allowed headers");
-    assert.equal(up.seen[0].headers["user-agent"], GATEWAY_USER_AGENT);
+    assert.equal(up.seen[0].headers["user-agent"], "Anthropic/JS 0.137.0", "the Anthropic SDK's own user agent, never the caller's");
     assert.equal(up.seen[0].headers["x-real-ip"], undefined);
-    assert.equal(up.seen[0].headers["x-stainless-os"], undefined);
+    assert.equal(up.seen[0].headers["x-stainless-os"], "MacOS", "the SDK's fixed value, never the caller's Windows");
     assert.equal(JSON.parse(up.seen[0].body).metadata, undefined);
     assert.equal(res.headers.get("anthropic-organization-id"), null, "the platform's organisation is not handed back");
     assert.equal(res.headers.get("anthropic-workspace-id"), null, "nor its workspace (seen on dev, 10 Nov 2026)");
@@ -1096,6 +1126,9 @@ test("fast mode uses the console rate and wallet top-ups on API keys and pooled 
     assert.equal(sent.headers.authorization, "Bearer sk-ant-oat01-pool-a");
     assert.equal(JSON.parse(sent.body).max_tokens, 0);
     assert.equal(reply.usage.output_tokens, 0);
+    // A zero-token cache pre-warm goes up as it came, not as a stream:
+    // Anthropic refuses max_tokens: 0 on a stream.
+    assert.equal(JSON.parse(sent.body).stream, false, "a pre-warm is not turned into a stream");
     const inputBound = gw.estimateOf(Buffer.byteLength(sent.body) * 3, 0, fastRate, gw.WALLET_BOUND_EXTRA_TOKENS, false);
     assert.equal(bound, inputBound * margin);
     const [warmCost] = await usage.callCosts("acme", [warm.headers.get("foldrun-call-id")!]);
@@ -2366,6 +2399,106 @@ test("a stream the provider ends with no message_stop, or on an error event, is 
   });
 });
 
+test("a caller that asked for one JSON reply gets the stream rebuilt; a cut stream or a provider error event is the provider's refusal, charged nothing (Codex, 20 Dec 2026)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  await withDoor({}, table, async ({ url, up }) => {
+    const ask = (model: string, extra: Record<string, unknown> = {}) => fetch(`${url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good" },
+      body: JSON.stringify({ model, max_tokens: 4000, messages: [{ role: "user", content: "hi" }], ...extra }),
+    });
+    const whole = await ask("claude-x");
+    assert.equal(whole.status, 200);
+    assert.match(whole.headers.get("content-type") ?? "", /application\/json/);
+    const message = await whole.json();
+    assert.deepEqual(message.content, [{ type: "text", text: "pong" }]);
+    assert.deepEqual([message.usage.input_tokens, message.usage.output_tokens], [1000, 2000]);
+    assert.equal(JSON.parse(up.seen.at(-1)!.body).stream, true, "upstream always streams");
+    assert.equal(up.seen.at(-1)!.headers.accept, "text/event-stream");
+
+    const overloaded = await ask("errw-x");
+    assert.equal(overloaded.status, 529, "the provider's own status for its error type");
+    assert.equal(overloaded.headers.get("x-foldrun-unsent"), "1");
+    const body = await overloaded.json();
+    assert.equal(body.error.type, "overloaded_error");
+    assert.equal(body.error.message, "Overloaded");
+    assert.equal(overloaded.headers.get("x-foldrun-provider-said"), "overloaded", "the provider's overload, not the door's own refusal");
+
+    const cut = await ask("eof-x");
+    assert.equal(cut.status, 502);
+    assert.equal(cut.headers.get("x-foldrun-unsent"), "1");
+    assert.ok(cut.headers.get("foldrun-call-id"), "its row can still be looked up");
+    await cut.text();
+
+    const day = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < 100 && (await usage.callsInDays("acme", day, day)).some((r) => r.status === "open"); i++) await new Promise((r) => setTimeout(r, 20));
+    const rows = await usage.callsInDays("acme", day, day);
+    assert.equal(rows.length, 3);
+    assert.equal(rows.filter((r) => r.costUsd === 0).length, 2, "nothing reached the caller: nothing charged");
+    assert.equal(rows.filter((r) => r.costUsd > 0).length, 1, "the rebuilt reply is charged");
+
+    // Any stream value but left-out or false goes up untouched, for the
+    // provider's own validator: never made into a billable stream.
+    const seen = up.seen.length;
+    const odd = await ask("claude-x", { stream: "false" });
+    await odd.text();
+    assert.equal(up.seen.length, seen + 1);
+    assert.equal(JSON.parse(up.seen.at(-1)!.body).stream, "false");
+    assert.notEqual(up.seen.at(-1)!.headers.accept, "text/event-stream", "not a stream: not asked as one");
+
+    // A caller's own stream: true with no Accept (or */*) goes up exactly as a
+    // rewritten one does: the provider cannot tell the two callers apart.
+    for (const accept of [undefined, "*/*"]) {
+      const r = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good", ...(accept ? { accept } : {}) },
+        body: JSON.stringify({ model: "claude-x", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      await r.text();
+      assert.equal(up.seen.at(-1)!.headers.accept, "text/event-stream", `accept ${accept ?? "left out"}`);
+    }
+  });
+});
+
+test("a rebuilt reply on a pooled login: a stream with no content type is still one JSON reply, and an in-stream rate limit is the login's 429 (Codex, 20 Dec 2026)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_login", { gateway: { capUsd: null, dailyUsd: null, credential: "login" } });
+  door.setGatewayLoginAllowedForTests(() => true);
+  const records: { status: number; usage: unknown }[] = [];
+  door.setGatewayLoginPoolForTests(() => ({
+    async pick() { return { login: "b", token: "sk-ant-oat01-pool-b" }; },
+    async record(_who, c) { records.push(c); },
+    async shareOf() { return { windows: [] }; },
+  }));
+  try {
+    await withDoor({ balance: 0 }, table, async ({ url }) => {
+      const ask = (model: string) => fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_login", "user-agent": "claude-cli/2.1.3 (external, cli)" },
+        body: JSON.stringify({ model, max_tokens: 4000, messages: [{ role: "user", content: "hi" }] }),
+      });
+      const plain = await ask("notype-x");
+      assert.equal(plain.status, 200);
+      assert.match(plain.headers.get("content-type") ?? "", /application\/json/);
+      assert.deepEqual((await plain.json()).content, [{ type: "text", text: "partial" }]);
+      for (let i = 0; i < 50 && !records.length; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(records[0].usage, { input: 1000, output: 3, cacheRead: 0, cacheWrite: 0 }, "read as the stream it is, not as JSON");
+      assert.equal((records[0] as { streamed?: boolean }).streamed, true);
+
+      const limited = await ask("ratew-x");
+      assert.equal(limited.status, 429);
+      assert.equal((await limited.json()).error.type, "rate_limit_error");
+      for (let i = 0; i < 50 && records.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(records.map((r) => r.status), [200, 429], "the login hears the refusal, not the stream's 200");
+      assert.ok(records[1].usage, "with the usage the stream had already reported");
+    });
+  } finally {
+    door.setGatewayLoginPoolForTests(null);
+    door.setGatewayLoginAllowedForTests(null);
+  }
+});
+
 test("a provider that drops the line before any reply: a 502 the door marks as charged nothing, and nothing is (FOL-589)", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_good", {});
@@ -2968,6 +3101,8 @@ test("a busy provider is asked again and the call is charged once; one that stay
       assert.equal(busy.status, 529, "the provider's own answer after the last try");
       assert.match(await busy.text(), /overloaded_error/);
       assert.equal(up.seen.length, 5, "three tries: the first and two more");
+      assert.deepEqual(up.seen.map(r => r.headers["x-stainless-retry-count"]), ["0", "1", "0", "1", "2"]);
+      assert.ok(up.seen.every(r => r.headers["x-stainless-timeout"] === "600"));
       assert.equal(await usage.spentByJob("acme", "gateway:kretry"), Number(((1000 * 3 + 2000 * 15) / 1e6).toFixed(6)), "the busy call cost nothing");
     });
   });
