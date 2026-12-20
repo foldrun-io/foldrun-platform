@@ -20,6 +20,8 @@ export const LIVE_TTL_MS = 5 * 60_000;
 export const LIVE_MAX_FRAME = 1_500_000;
 
 export interface LiveMeta {
+  sessionId?: string;
+  generation?: number;
   agent: string;
   /** The page's address when the frame was taken. */
   url: string;
