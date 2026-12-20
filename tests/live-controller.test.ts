@@ -119,7 +119,8 @@ test("delivery outages and refused uploads leave the worker usable until explici
           throw Error("offline");
         }
         const first = posts.indexOf(kind) === posts.length - 1;
-        const status = revoked ? 401 : kind === "heartbeat" ? 409 : first ? (kind === "start" ? start : 503) : 204;
+        if (revoked) return { status: kind === "resume" ? 409 : 401, ok: false };
+        const status = kind === "heartbeat" ? 409 : first ? (kind === "start" ? start : 503) : 204;
         return { status, ok: status === 204 };
       },
     });
@@ -158,8 +159,11 @@ test("delivery outages and refused uploads leave the worker usable until explici
     assert.deepEqual(posts.slice(posts.indexOf("suspend")), ["suspend", "suspend", "resume", "resume", "frame"]);
     assert.deepEqual(closed, []);
     revoked = true; timers.get(5000)!(); await tick();
+    await call(true);
     await call();
-    assert.equal(calls, 4);
+    assert.equal(calls, 5);
+    assert.deepEqual(posts.slice(-2), ["suspend", "resume"], "401 must not block the queued resume");
+    assert.equal(retries.length, 0, "neither 401 nor 409 schedules another transition");
     assert.deepEqual(closed, []);
     await owner().onControl();
     hold(true);
