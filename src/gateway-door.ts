@@ -2094,7 +2094,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
 // A batch the account cannot pay for is refused at create, as a direct call
 // is (B, 19 Dec 2026): the same account check per provider (and fast mode)
 // its requests name. An unroutable request is left to the item's own error.
-async function batchCreditRefusal(who: GatewayWho, body: unknown): Promise<(NonNullable<Awaited<ReturnType<typeof accountStands>>> & { name?: string }) | null> {
+async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: string | null): Promise<(NonNullable<Awaited<ReturnType<typeof accountStands>>> & { name?: string }) | null> {
   const requests = (body as { requests?: unknown } | null)?.requests;
   if (!Array.isArray(requests)) return null;
   const seen = new Set<string>();
@@ -2103,11 +2103,16 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown): Promise<(NonN
     if (!params || typeof params !== "object") continue;
     const route = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify(params)), who.grant.models));
     if ("error" in route) continue;
-    const seat = `${route.provider}:${route.fastMode ? "fast" : ""}`;
+    // Claude rides a subscription for free only where the direct call is
+    // served on a login (the account's route); on foldrun's key it is paid.
+    const asked = namedModel(route.body);
+    const metered = route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
+      && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
+    const seat = `${route.provider}:${route.fastMode ? "fast" : ""}:${metered ? "metered" : ""}`;
     if (seen.has(seat)) continue;
     seen.add(seat);
     const mark = route.fastMode ? { topUpsOnly: true as const } : cloudPayerMark(who.tenant);
-    const refused = await accountStands(who.tenant, route.provider, { kind: "coding", ...mark });
+    const refused = await accountStands(who.tenant, route.provider, { kind: "coding", ...mark, ...(metered ? { metered } : {}) });
     if (refused) return { ...refused, name: namedModel(route.body) ?? undefined };
   }
   return null;
@@ -2132,7 +2137,7 @@ async function batchRoute(req: http.IncomingMessage, res: http.ServerResponse, w
         if (typeof v === "string") kept[name] = v;
       }
       const parsed = jsonObject(body);
-      const refused = await batchCreditRefusal(who, parsed);
+      const refused = await batchCreditRefusal(who, parsed, customer);
       if (refused) return refused.status === 402 && needsCredits(refused.code) ? paymentFail(res, who.tenant, refused.name, refused) : fail(res, refused.status, refused.message, {}, refused.code);
       const version = req.headers["anthropic-version"];
       const search = allowedQuery("/v1/messages", new URL(req.url!, "http://localhost").search, "anthropic");
