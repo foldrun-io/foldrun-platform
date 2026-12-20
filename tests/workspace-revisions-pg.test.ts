@@ -89,6 +89,46 @@ if (!url) {
     assert.equal(queued.rowCount, 0);
   });
 
+  test("built-in Git switched off and on again catches main up with what changed meanwhile", async t => {
+    const prior = process.env.FOLDRUN_GIT_ENABLED;
+    t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
+    const { writeWorkspaceFile, workspaceDir, deleteWorkspace } = await import("../../foldrun-core/src/store.ts");
+    const { flushRevisions } = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { withGit } = await import("../src/git-rpc.ts");
+    const { loadOrganizationMain, commitNextSource } = await import("../src/organization-repo-source.ts");
+    const { db } = await import("../src/db.ts");
+    const tenant = T + "git" + W;
+    const gone = W + "gone";
+    t.after(() => db()!.query("DELETE FROM organization_repo_outbox WHERE tenant=$1", [tenant]));
+    for (const project of [W, gone]) fs.mkdirSync(workspaceDir(tenant, project), { recursive: true });
+    const main = async () => {
+      for (let i = 0; i < 20; i++) {
+        const left = await db()!.query("SELECT 1 FROM organization_repo_outbox WHERE tenant=$1", [tenant]);
+        if (!left.rowCount) break;
+        // The worker takes the oldest entry of any tenant; another's may fail here.
+        await commitNextSource().catch(() => {});
+      }
+      return withGit(null, new AbortController().signal, async git => {
+        const base = await loadOrganizationMain(git, tenant);
+        const at = (file: string) => git.command(["show", base.mainSha + ":projects/" + file]).then(b => b.toString(), () => null);
+        return { agents: await at(W + "/AGENTS.md"), gone: await at(gone + "/AGENTS.md") };
+      });
+    };
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    writeWorkspaceFile(tenant, W, "AGENTS.md", "Before");
+    writeWorkspaceFile(tenant, gone, "AGENTS.md", "Soon deleted");
+    assert.equal((await flushRevisions()).pending, 0);
+    assert.deepEqual(await main(), { agents: "Before\n", gone: "Soon deleted\n" });
+    process.env.FOLDRUN_GIT_ENABLED = "false";
+    writeWorkspaceFile(tenant, W, "AGENTS.md", "Edited while off");
+    assert.equal((await flushRevisions()).pending, 0);
+    await deleteWorkspace(tenant, gone);
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    // The first load after switching on queues the catch-up; the next drains it.
+    await main();
+    assert.deepEqual(await main(), { agents: "Edited while off\n", gone: null });
+  });
+
   test("a fresh pod recovers a push receipt after later revisions land", async () => {
     const store = await import("../../foldrun-core/src/store.ts");
     const wr = await import("../../foldrun-core/src/workspace-revisions.ts");
