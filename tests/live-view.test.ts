@@ -65,3 +65,27 @@ test("end to end: a step's frame lands on its own run; junk and dead leases are 
     await stopEgressProxy();
   }
 });
+
+test("lost lifecycle responses can be retried without moving a cursor or deleting newer frames", async () => {
+  const { updateLiveSession } = await import("../src/live-view.ts");
+  const session = randomUUID(), run = "retry";
+  const send = (kind: string, generation: number) => updateLiveSession("org", run,
+    { project: "desk", step: 0, session, attempt: "try", agent: "scout", engine: "chrome", url: "", generation }, kind, JPEG);
+  const read = () => getLiveFrame("org", liveRunKey("desk", run), session);
+  assert.ok(await send("start", 1));
+  assert.ok(await send("frame", 1));
+  const first = await read();
+  assert.ok(await send("start", 1));
+  assert.deepEqual(await read(), first);
+  assert.ok(await send("suspend", 2));
+  assert.ok(await send("suspend", 2));
+  assert.equal(await read(), null);
+  assert.ok(await send("resume", 3));
+  assert.ok(await send("frame", 3));
+  assert.ok(await send("resume", 3));
+  assert.equal(await send("suspend", 2), false);
+  assert.deepEqual((await read())?.jpeg, JPEG);
+  assert.ok(await send("end", 3));
+  assert.ok(await send("end", 3));
+  assert.equal(await send("resume", 3), false);
+});

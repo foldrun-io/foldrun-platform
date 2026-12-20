@@ -85,6 +85,7 @@ test("delivery outages and refused uploads leave the worker usable until explici
   for (const start of [503, 204]) {
     let now = 0, revoked = false, calls = 0;
     const closed: string[] = [], posts: string[] = [];
+    const retries: (() => void)[] = [];
     const launch = { kind: "browser.launch", requestedEngine: "chrome", engine: "chromium", version: "153", fallbackReason: "webmcp" };
     let postedLaunch: string | undefined;
     const timers = new Map<number, () => void>();
@@ -103,7 +104,7 @@ test("delivery outages and refused uploads leave the worker usable until explici
         connect = accept;
         return server;
       } },
-      setInterval: (fn: () => void, ms: number) => timers.set(ms, fn), setTimeout: () => ({ unref() {} }), clearTimeout() {},
+      setInterval: (fn: () => void, ms: number) => timers.set(ms, fn), setTimeout: (fn: () => void, ms: number) => { if (ms === 250) retries.push(fn); return { unref() {} }; }, clearTimeout() {},
       spawn: () => {
         calls++;
         const worker = Object.assign(new EventEmitter(), { stdio: [null, ...Array.from({ length: 3 }, () => new EventEmitter())] });
@@ -117,11 +118,12 @@ test("delivery outages and refused uploads leave the worker usable until explici
           postedLaunch = headers["x-foldrun-browser"];
           throw Error("offline");
         }
-        const status = revoked ? 401 : kind === "start" ? start : kind === "heartbeat" ? 409 : 503;
+        const first = posts.indexOf(kind) === posts.length - 1;
+        const status = revoked ? 401 : kind === "heartbeat" ? 409 : first ? (kind === "start" ? start : 503) : 204;
         return { status, ok: status === 204 };
       },
     });
-    void serve({ dir: "/test", engine: launch.engine, launch, context, idle: 60_000, select: async () => page,
+    void serve({ dir: "/test", engine: launch.engine, launch, context, idle: start === 204 ? Infinity : 1_200_000, select: async () => page,
       watch: async (p: unknown, view: object, send: (b: Buffer) => void) => { if (p) { Object.assign(view, { page }); send(Buffer.of(1)); } },
       queue: (b: Buffer, _view: object, post: (b: Buffer) => void) => post(b),
       closeLive: () => closed.push("close"), invalidate: () => closed.push("invalidate") });
@@ -138,11 +140,22 @@ test("delivery outages and refused uploads leave the worker usable until explici
     timers.get(500)!();
     await tick();
     assert.equal(posts.includes("frame"), start === 204);
-    if (start === 204) assert.deepEqual(JSON.parse(postedLaunch!), launch);
+    if (start === 503) {
+      retries.shift()!();
+      await tick();
+      timers.get(500)!();
+      await tick();
+      assert.ok(posts.includes("frame"));
+    }
+    assert.deepEqual(JSON.parse(postedLaunch!), launch);
     await call(true);
     await call();
     assert.equal(calls, 3);
-    assert.ok(posts.includes("suspend") && posts.includes("resume"));
+    assert.ok(posts.includes("suspend") && !posts.includes("resume"));
+    retries.shift()!(); await tick();
+    retries.shift()!(); await tick();
+    timers.get(500)!(); await tick();
+    assert.deepEqual(posts.slice(posts.indexOf("suspend")), ["suspend", "suspend", "resume", "resume", "frame"]);
     assert.deepEqual(closed, []);
     revoked = true; timers.get(5000)!(); await tick();
     await call();
@@ -155,7 +168,7 @@ test("delivery outages and refused uploads leave the worker usable until explici
     await tick();
     assert.deepEqual(closed, [], "the idle timer excludes a held browser");
     hold(false);
-    now += 59_000;
+    now += 950_000;
     timers.get(500)!();
     await tick();
     assert.deepEqual(closed, [], "idle time restarts at handback");

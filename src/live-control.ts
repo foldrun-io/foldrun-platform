@@ -5,7 +5,7 @@ import { cacheClient } from "./cache.ts";
 import { ormRequired } from "./db.ts";
 import { auditLog } from "./schema.ts";
 import { setting } from "./settings.ts";
-import { LIVE_RENEW_MS, LIVE_WARNING, type ControllerReply, type LiveReason, type LiveFrame, type LiveScope, type LiveStatus } from "./live-control-contract.ts";
+import { LIVE_KEY, LIVE_RENEW_MS, LIVE_WARNING, type ControllerReply, type LiveReason, type LiveFrame, type LiveScope, type LiveStatus } from "./live-control-contract.ts";
 
 export const takeoverEnabled = () => setting("runner.browser_takeover") === true;
 export const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -96,7 +96,7 @@ function validEvent(e: Body, r?: LiveFrame["contentRect"]) {
   }
   const edge = e.action === "down" || e.action === "up";
   if (e.type === "key") return edge && only("action", "key", "code", "modifiers") && typeof e.key === "string"
-    && /^(?:[^\p{C}]|Enter|Backspace|Tab|Escape|Arrow(?:Up|Down|Left|Right)|Delete|Home|End|PageUp|PageDown|Shift|Control|Alt|Meta)$/u.test(e.key)
+    && LIVE_KEY.test(e.key)
     && (e.code === undefined || liveId(e.code)) && (e.modifiers === undefined || (Number.isInteger(e.modifiers) && Number(e.modifiers) >= 0 && Number(e.modifiers) < 16));
   if (typeof e.x !== "number" || typeof e.y !== "number" || !Number.isFinite(e.x) || !Number.isFinite(e.y) || e.x < 0 || e.y < 0 || (r && !(e.x >= r.x && e.x < r.x + r.width && e.y >= r.y && e.y < r.y + r.height))) return false;
   if (e.type === "wheel") return only("x", "y", "deltaX", "deltaY") && [e.deltaX, e.deltaY].every(n => typeof n === "number" && Math.abs(n) <= 10000);
@@ -154,7 +154,7 @@ export class LiveControls {
         throw new LiveError("Session unavailable. Read status and start a new session.", 409, "stale");
     }
   }
-  async change(s: LiveScope, fn: (r: LiveRecord, now: number) => Queue, enabled = true, revokeEpoch?: number) {
+  async change(s: LiveScope, fn: (r: LiveRecord, now: number) => Queue, enabled = true, matches?: (record: LiveRecord) => boolean) {
     const key = liveControlKey(s);
     for (let i = 0; i < 12; i++) {
       const old = await this.store.get(key);
@@ -162,7 +162,7 @@ export class LiveControls {
       const r: LiveRecord = JSON.parse(old), now = this.now(), h = r.holder;
       let end: Change | undefined;
       if (r.state !== "closed") {
-        if (!enabled && (revokeEpoch === undefined || r.epoch === revokeEpoch)) end = "revocation";
+        if (!enabled && (!matches || matches(r))) end = "revocation";
         else if (r.validUntil <= now || r.hardEnd <= now || (!h && !r.busy && now - r.at > 10000)) end = "loss";
         else if (h && h.until <= now) end = "expiry";
       }
@@ -181,7 +181,16 @@ export class LiveControls {
   }
   async read(s: LiveScope, enabled = true) { return (await this.change(s, () => undefined, enabled)).r; }
   async revoke(s: LiveScope, epoch: number) {
-    await this.change(s, () => undefined, false, epoch);
+    await this.change(s, () => undefined, false, r => r.epoch === epoch);
+  }
+  async retire(s: LiveScope, attempt: string, step: number, generation: number) {
+    try {
+      // Control can lag behind viewing while a credential page is hidden.
+      await this.change(s, () => undefined, false, r =>
+        r.attempt === attempt && r.step === step && r.generation <= generation);
+    } catch (err) {
+      if (!(err instanceof LiveError && err.status === 404)) throw err;
+    }
   }
   async write(s: LiveScope, actor: string, b: Body, seconds: number, input = false) {
     validateLiveBody(b, input);

@@ -373,3 +373,62 @@ test("live session through the control door: take, click, type, see a fresh fram
   assert.equal(gate.enter(true), undefined, "the next agent inspection proceeds immediately");
   gate.leave();
 });
+
+test("end fences the matching controller even when sign-in advanced the viewing generation", async () => {
+  const { a, b, claim, map } = await fixture();
+  const input = await claim();
+  await a.write(s, "user", input, 300, true);
+  await b.retire(s, "another", 0, 2);
+  await b.retire(s, "try", 1, 2);
+  assert.equal((await a.read(s)).state, "held");
+  await b.retire(s, "try", 0, 2);
+  const record = await a.read(s);
+  assert.equal(record.state, "closed");
+  assert.equal(record.holder, undefined);
+  assert.ok(![...map.keys()].some(k => k.endsWith(":batch")));
+  await b.retire(s, "try", 0, 2);
+  assert.equal((await a.read(s)).epoch, record.epoch);
+});
+
+test("a driver deadline interrupts an outstanding poll and releases the named browser before finish", { timeout: 5000 }, async t => {
+  const { default: net } = await import("node:net");
+  const { default: fs } = await import("node:fs");
+  const { duplexPair } = await import("node:stream");
+  const { browserGate, serveBrowserGate } = await import("../../foldrun-core/src/script-tools.ts");
+  const files = GALLERY.find(t => t.name === "web")!.extra!;
+  const source = (name: string) => files.find(f => f.file === "web/" + name + ".mjs")!.content;
+  const url = (js: string) => "data:text/javascript;base64," + Buffer.from(js).toString("base64");
+  const { drive } = await import(url(source("live-controller").replace("async function drive(", "export async function drive(")
+    .replace("./live-input.mjs", url(source("live-input")))));
+  const [owner, driver] = duplexPair();
+  Object.assign(driver, { setTimeout() {} });
+  t.mock.method(net.Server.prototype, "listen", function (this: import("node:net").Server) {
+    queueMicrotask(() => this.emit("listening"));
+    return this;
+  });
+  t.mock.method(fs, "chmodSync", () => {});
+  const order: string[] = [];
+  const gate = browserGate(held => { order.push(held ? "take" : "release"); });
+  const server = await serveBrowserGate(gate, { bootstrap: "grant", pod: "pod" });
+  t.mock.method(net, "createConnection", () => {
+    queueMicrotask(() => { owner.emit("connect"); server.emit("connection", driver); });
+    return owner;
+  });
+  let claimed = false;
+  t.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+    if (path.endsWith("exchange")) return Response.json({ credential: "a".repeat(43) });
+    if (path.endsWith("ack")) claimed = true;
+    else if (claimed) {
+      gate.expire();
+      assert.match(gate.enter()!, /driving/);
+      void gate.finish().then(() => order.push("finished"));
+      return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(Error())));
+    }
+    return Response.json({ ...s, generation: 1, epoch: 1, state: claimed ? "held" : "claiming",
+      expiresAt: new Date(Date.now()+10000), deadlineAt: new Date(Date.now()+20000) });
+  });
+  const page = { context: () => ({ newCDPSession: async () => ({ detach: async () => { order.push("detach"); } }) }) };
+  await drive({ safe: true, liveName: "checkout", current: () => frame, page: () => page, busy: () => false,
+    hold: (v: boolean) => order.push(v ? "held" : "idle"), freshFrame: async () => {}, navigate() {} });
+  assert.deepEqual(order, ["take", "held", "detach", "idle", "release", "finished"]);
+});

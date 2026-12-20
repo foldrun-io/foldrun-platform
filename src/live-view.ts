@@ -14,7 +14,7 @@
 // process (a laptop, a compose install).
 import { createHash } from "node:crypto";
 import type { LiveFrame } from "./live-control-contract.ts";
-import { validFrame } from "./live-control.ts";
+import { liveControls, validFrame } from "./live-control.ts";
 import type { BrowserLaunch } from "../../foldrun-core/src/browser-events.ts";
 import { cache } from "./cache.ts";
 
@@ -115,7 +115,7 @@ export function parseLivePath(rawUrl: string): { token: string } | null {
 // comes from the authenticated route, and only the lease supplies the scope.
 export const liveRunKey = (project: string, runId: string) =>
   "session-" + createHash("sha256").update(JSON.stringify([project, runId])).digest("hex");
-export type LiveFilter = { project: string; agent?: string | null; attempt?: string | null; session?: string | null };
+export type LiveFilter = { project: string; legacy?: boolean; agent?: string | null; attempt?: string | null; session?: string | null };
 export async function liveSources(tenant: string, runId: string, filter: LiveFilter) {
   const key = liveRunKey(filter.project, runId);
   const sources: Record<string, { agent: string; at: string; key: string; session?: string; attempt?: string; step?: number; generation?: number }> = Object.create(null);
@@ -124,7 +124,9 @@ export async function liveSources(tenant: string, runId: string, filter: LiveFil
     if ((!filter.agent || agent === filter.agent) && (!filter.session || session === filter.session) && (!filter.attempt || attempt === filter.attempt))
       sources[session] = { key, session, agent, at, attempt, step, generation };
   }
-  if (!filter.session && !filter.attempt) for (const [agent, at] of Object.entries(await liveAgents(tenant, runId))) {
+  // Legacy agents have no attempt or control binding. Keep them viewable
+  // on an agent's dashboard, never in a session-specific lookup.
+  if (!filter.session && (!filter.attempt || (filter.legacy && filter.agent))) for (const [agent, at] of Object.entries(await liveAgents(tenant, runId))) {
     if (!filter.agent || agent === filter.agent) sources[agent] = { agent, at, key: runId };
   }
   return sources;
@@ -137,14 +139,26 @@ export async function updateLiveSession(tenant: string, run: string, input: Live
   const key = liveRunKey(project, run);
   const m = metaKey(tenant, key, session), f = frameKey(tenant, key, session), i = indexKey(tenant, key);
   const r = cache();
+  const accepted = async () => {
+    if (r && kind === "end") await liveControls.retire({ tenant, project, runId: run, sessionId: session }, attempt, step, generation);
+    return true;
+  };
   for (let retry = 0; retry < 4; retry++) {
     const raw = r ? await r.get(m) : localGet(m) as string | null;
     const old: LiveMeta | null = raw && typeof raw === "string" ? JSON.parse(raw) : null;
     const fence = kind === "suspend" || kind === "resume";
+    const same = old && old.attempt === attempt && old.step === step && old.project === project && old.agent === agent;
+    // A lost response can cause an exact lifecycle retry. Never overwrite
+    // a later frame (or restore pixels that a suspend cleared).
+    if (same && generation === old.generation) {
+      if (kind === "end" && old.ended) return accepted();
+      if (!old.ended && ((kind === "start" && generation === 1) ||
+          (kind === "suspend" && old.suspended) || (kind === "resume" && generation > 1 && !old.suspended))) return true;
+    }
     if (kind === "start") {
       if (old || generation !== 1) return false;
-    } else if (!old || old.ended || old.attempt !== attempt || old.step !== step || old.project !== project ||
-      generation !== old.generation! + Number(fence) || !["suspend", "resume", "heartbeat", "frame", "end"].includes(kind) ||
+    } else if (!same || old.ended ||
+      (kind === "end" ? generation < old.generation! : generation !== old.generation! + Number(fence)) || !["suspend", "resume", "heartbeat", "frame", "end"].includes(kind) ||
       (old.suspended && kind === "frame") || (kind === "resume" && !old.suspended)) return false;
     const heartbeatAt = new Date().toISOString();
     const at = new Date(Math.max(Date.now(), old ? Date.parse(old.at) + 1 : 0)).toISOString();
@@ -159,7 +173,7 @@ export async function updateLiveSession(tenant: string, run: string, input: Live
         elseif ARGV[4] ~= 'heartbeat' then redis.call('del',KEYS[2]) end
         redis.call('hset',KEYS[3],ARGV[6],ARGV[7])
         redis.call('pexpire',KEYS[3],ARGV[3])
-        return 1`, 3, m, f, i, raw ?? "", next, LIVE_TTL_MS, kind, jpeg, session, cursor)) return true;
+        return 1`, 3, m, f, i, raw ?? "", next, LIVE_TTL_MS, kind, jpeg, session, cursor)) return accepted();
       continue;
     }
     localSet(m, next);

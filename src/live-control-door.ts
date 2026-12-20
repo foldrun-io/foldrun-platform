@@ -25,6 +25,7 @@ import { createHmac, createPublicKey, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { LiveScope, LiveFrame } from "./live-control-contract.ts";
+import { liveMeta, liveRunKey } from "./live-view.ts";
 import { sharedMember } from "./shared-agent.ts";
 import { counter, LiveError, storeUnavailable, digest, liveControls, liveId, liveRedis, takeoverEnabled, validFrame } from "./live-control.ts";
 
@@ -147,6 +148,13 @@ export async function controlDoor(req: IncomingMessage, res: ServerResponse, ope
       if (Date.now() < at + 15000) {
         await controls.open(s, { ...frame, lease: digest(lease), attempt: l.who.attempt, pod: b.pod, agent: l.who.agent,
           waitSec, hardEnd, publicKey: b.publicKey, at, busy: b.busy !== false, credential: digest(secret), validUntil: at + 15000, step: l.step });
+        // The final upload can race a slow exchange. Once open, either
+        // this check or the end transition will fence the control record.
+        const view = await liveMeta(s.tenant, liveRunKey(s.project, s.runId), s.sessionId);
+        if (view?.ended && view.attempt === l.who.attempt && view.step === l.step) {
+          await controls.retire(s, l.who.attempt, l.step, view.generation!);
+          throw new LiveError("The browser ended.", 409, "expired");
+        }
         const indexed = await redis.multi().sadd(index(s), s.sessionId).expire(index(s), 21600).exec().catch(storeUnavailable);
         if (!indexed || indexed.some(([err]) => err)) storeUnavailable();
       }

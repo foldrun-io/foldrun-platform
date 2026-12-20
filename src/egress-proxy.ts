@@ -337,7 +337,7 @@ export function rotationAdvances(cur: Rotation | null, r: Rotation, used: string
  * the token for a v1 lease, its SHA-256 for a v2 one.
  */
 interface LeaseStore {
-  put(lease: Lease): Promise<void>;
+  put(lease: Lease, existingOnly?: boolean): Promise<void>;
   get(token: string): Promise<Lease | null>;
   /** `keepRotations`: the lease goes, its rotation record stays (the worker
    *  has not saved it to the vault yet). */
@@ -407,8 +407,8 @@ function pruneMemoryRotated(now: number): void {
   }
 }
 const memoryStore: LeaseStore = {
-  async put(l) {
-    memoryLeases.set(l.key, l);
+  async put(l, existingOnly = false) {
+    if (!existingOnly || memoryLeases.has(l.key)) memoryLeases.set(l.key, l);
   },
   async get(token) {
     // Held under its store key; the token must be the one it was issued
@@ -734,7 +734,7 @@ const sealRotationField = (l: Lease, what: "rot" | "saved", name: string, plain:
 const SAVED = "@saved";
 
 const redisStore: LeaseStore = {
-  async put(l) {
+  async put(l, existingOnly = false) {
     const r = cache()!;
     let stored: string;
     if (l.v2) {
@@ -746,6 +746,12 @@ const redisStore: LeaseStore = {
       stored = JSON.stringify({ v: 2, rec, sig: signLeaseRecord(rec) });
     } else {
       stored = JSON.stringify({ ...recordOf(l), grant: encryptValue(l.tenant, JSON.stringify(l.grant)) });
+    }
+    if (existingOnly) {
+      // Binding an attempt must never reissue a cancelled lease or extend
+      // its lifetime. Membership and credential indexes are unchanged.
+      await r.set(rkey(l.key), stored, "KEEPTTL", "XX");
+      return;
     }
     // Which credentials this lease's grant carries (hashes only): its
     // heartbeat keeps their rotation history alive as long as it lives.
@@ -978,15 +984,15 @@ const localLeasesAllowed = () => process.env.FOLDRUN_EGRESS_LOCAL_LEASES === "1"
 const inMemory = new Set<string>();
 const heldHere = (token: string) => inMemory.size > 0 && (inMemory.has(token) || inMemory.has(leaseId(token)));
 const guardedStore: LeaseStore = {
-  async put(l) {
-    if (inMemory.has(l.key)) return memoryStore.put(l);
+  async put(l, existingOnly = false) {
+    if (inMemory.has(l.key)) return memoryStore.put(l, existingOnly);
     if (await redisReady()) {
       try {
-        return await redisStore.put(l);
+        return await redisStore.put(l, existingOnly);
       } catch (err) {
-        if (!localLeasesAllowed()) throw new LeaseStoreUnavailable(`could not write the lease: ${err instanceof Error ? err.message : err}`);
+        if (existingOnly || !localLeasesAllowed()) throw new LeaseStoreUnavailable(`could not write the lease: ${err instanceof Error ? err.message : err}`);
       }
-    } else if (!localLeasesAllowed()) {
+    } else if (existingOnly || !localLeasesAllowed()) {
       throw new LeaseStoreUnavailable("Redis is not answering, and FOLDRUN_EGRESS_LOCAL_LEASES is not set — a lease held in one worker's memory would be a 401 on every other worker behind the Service");
     }
     opsLog("error", "egress.lease_held_locally", { runId: l.runId, reason: "redis_down" });
@@ -1476,7 +1482,7 @@ export const egressHooks: EgressHooks = {
         if (!lease.who || releasedHere) return;
         const { workspace: project, attempt } = lease.who;
         lease.who = { ...lease.who, attempt: id ?? undefined };
-        if (await store().get(token)) await store().put(lease);
+        await store().put(lease, true);
         if (!id && attempt) {
           const sources = await liveSources(tenant, runId, { project, attempt });
           for (const { key, session } of Object.values(sources)) if (session) {

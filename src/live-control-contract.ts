@@ -1,6 +1,7 @@
 // Shared by the live controller, HTTP API, dashboard and report live --control.
 // Absolute times are ISO-8601 strings. Coordinates are pixels in the original JPEG, before CSS scaling.
 export const LIVE_WARNING = "The agent uses this same browser. It can see the page and use your signed-in session. Other Project members watching live can see what you type if it appears on screen. The sandbox keeps billing while you take control.";
+export const LIVE_KEY = /^(?:[^\p{C}]|Enter|Backspace|Tab|Escape|Arrow(?:Up|Down|Left|Right)|Delete|Home|End|PageUp|PageDown|Shift|Control|Alt|Meta)$/u;
 export const LIVE_RENEW_MS = 5000;
 export type LiveScope = { tenant: string; project: string; runId: string; sessionId: string };
 // frameId = first 16 hex digits of SHA-256(JPEG) + "." + capture sequence, including static stills.

@@ -63,3 +63,18 @@ test("with Redis configured and down, a lease is refused with a clear error — 
     delete process.env.FOLDRUN_EGRESS_LOCAL_LEASES;
   }
 });
+
+test("an in-flight live attempt binding cannot reissue a swept lease", async () => {
+  process.env.FOLDRUN_EGRESS_URL = "http://worker:8090";
+  try {
+    const lease = (await egressHooks.lease({ tenant: "acme", runId: "run-bind", step: 0,
+      who: { workspace: "desk", agent: "scout" }, grant: { secrets: {} } }))!;
+    const binding = lease.liveAttempt!("try");
+    assert.equal(sweepLeases(Date.now() + 7 * HOUR), 1);
+    await binding;
+    assert.equal(await liveLeases(), 0);
+    await lease.release();
+  } finally {
+    delete process.env.FOLDRUN_EGRESS_URL;
+  }
+});
