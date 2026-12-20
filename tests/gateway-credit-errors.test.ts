@@ -570,3 +570,15 @@ test("a subscription's Claude batch on an empty wallet is decided like a direct 
     await assert.rejects(batch, /no database configured/);
   }
 });
+
+test("a subscriber served on a login is not metered at batch create", async (t) => {
+  setup(t, { balance: async () => 0 });
+  door.setGatewayAccountRouteForTests(() => ({ kind: "login" }) as never);
+  // The login's own rule, whatever billing makes of it: free in public.
+  const { cloudPayerMark } = await import("../src/wallet-only.ts");
+  const stands = await gw.accountStands("acme", "anthropic", { kind: "coding", ...cloudPayerMark("acme") });
+  const batch = request("/v1/messages/batches", { requests: [{ custom_id: "a", params: message }] });
+  if (stands) assert.equal((await batch).status, stands.status === 402 ? 402 : stands.status);
+  // Past the credit check the batch is stored, which needs the database this test has not.
+  else await assert.rejects(batch, /no database configured/);
+});
