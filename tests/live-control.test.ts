@@ -72,6 +72,8 @@ test("one encrypted delivery, holder-only ack, no replay on lost ack, release ba
   for (const change of [{ firstSeq: 2 }, { generation: 2 }, { frameId: "old" }, { pageEpoch: 1 }, { events: [{ type: "navigate", url: "file:///tmp" }] }, { events: [{ type: "pointer", action: "down", x: 9, y: 20 }] }])
     await assert.rejects(a.write(s, "user", { ...input, ...change }, 300, true));
   const queued = await a.write(s, "user", input, 300, true);
+  await assert.rejects(b.write(s, "user", { sessionId: s.sessionId, generation: 1, epoch: 1, clientId: take.clientId,
+    controlId: input.controlId, action: "release", mode: "handback" }, 0), { status: 409, reason: "busy" });
   assert.equal(b.status(queued, "user", "other", 300, 1).lastAck, undefined);
   assert.doesNotMatch([...map.values(), ...history].join(), /PRIVATE_INPUT/);
   assert.ok((await poll()).batch?.ciphertext);
@@ -120,6 +122,11 @@ test("ordinary lease cannot poll or acknowledge, gallery maps coordinates and gu
     cdp: { send: (...args: unknown[]) => sent.push(args) }, navigate: () => { throw Error("redirect denied"); } };
   await applyInput(page, [{ type: "wheel", x: 110, y: 120, deltaX: 0, deltaY: 1 }], ctx);
   assert.deepEqual(sent, [["Input.dispatchMouseEvent", { type: "mouseWheel", x: 200, y: 200, deltaX: 0, deltaY: 1 }]]);
+  let current = frame;
+  const ack = await applyInput(page, [{ type: "text", text: "stale" }], { ...ctx, current: () => current,
+    check: async () => { current = { ...frame, frameId: "redrawn" }; return true; } });
+  assert.equal(ack, 1);
+  assert.equal(sent.length, 1);
   await assert.rejects(applyInput(page, [{ type: "navigate", url: "https://example.org" }], ctx), /redirect denied/);
 });
 
@@ -160,6 +167,25 @@ test("exchange failure leaves the viewer and browser running", async t => {
   await pollControl({ current: () => frame, safe: true, bootstrap: "test", gate: { busy: () => false }, navigate() {}, close });
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(close.mock.callCount(), 0);
+});
+
+test("an uncertain idle acknowledgement keeps the gate until control closes, leaving the agent page open", async t => {
+  const code = GALLERY.find(t => t.name === "web")!.extra!.find(f => f.file === "web/live-input.mjs")!.content;
+  const { pollControl } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+  const events: string[] = [];
+  const gate = { busy: () => false, take: () => { events.push("take"); return true; }, release: () => events.push("release") };
+  const page = { context: () => ({ newCDPSession: async () => ({ detach: async () => {} }) }) };
+  const states = ["claiming", "held", "closed"];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.endsWith("exchange")) return Response.json({ credential: "a".repeat(43) });
+    if (url.endsWith("ack")) throw Error("response lost");
+    const state = states.shift() ?? "closed";
+    events.push(state);
+    return Response.json({ ...s, generation: 1, epoch: 1, state, expiresAt: new Date(Date.now()+10000), deadlineAt: new Date(Date.now()+20000) });
+  });
+  await pollControl({ current: () => frame, page: () => page, safe: true, bootstrap: "test", gate,
+    freshFrame: async () => {}, navigate() {}, close: () => events.push("close") });
+  assert.deepEqual(events, ["claiming", "take", "held", "closed", "release"]);
 });
 
 test("internal door distinguishes malformed, oversized and stale requests and safely retries a one-shot exchange", async t => {
@@ -304,6 +330,8 @@ test("live session through the control door: take, click, type, see a fresh fram
         lostPoll = true;
         return new Response(null, { status: 503 });
       }
+      if (req.url.endsWith("next") && !released && (await api.read(scope)).state === "held")
+        assert.match(gate.enter()!, /driving/, "losing an ack must not release the gate");
       if (req.url.endsWith("next") && writes.length && !checked) {
         const got = await getLiveFrame(s.tenant, liveRunKey(s.project, s.runId), scope.sessionId);
         assert.equal(got?.jpeg[2], 3);
@@ -329,6 +357,7 @@ test("live session through the control door: take, click, type, see a fresh fram
           events: [{ type: "pointer", action: "down", x: 40, y: 50 }, { type: "pointer", action: "up", x: 40, y: 50 },
             { type: "text", text: "hello" }] }, 30, true);
       }
+      if (b.action === "idle" || b.action === "input") return new Response(null, { status: 503 });
       if (b.action === "released") released = true;
       return new Response(body, { status });
     } catch (err) { errors.push(err); throw err; }

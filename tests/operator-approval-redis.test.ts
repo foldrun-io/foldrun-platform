@@ -125,9 +125,17 @@ test("a browser opening fences take, handback, cancellation and late answers", o
   const clock = t.mock.method(Date, "now", () => Date.parse(next.browser!.deadlineAt));
   assert.ok((await answer(next.id))?.conflict, "no answer at or after the deadline");
   clock.mock.restore();
+  const registered = await api.read(scope);
   await Promise.all([s.closeQuestion(tenant, "r", next.id), answer(next.id)]);
   const final = (await s.getQuestion(tenant, "r", next.id))!;
   assert.notEqual(!!final.closed, !!final.answer);
+  if (final.closed) {
+    await api.open(scope, registered);
+    const closed = await api.read(scope);
+    assert.equal(closed.state, "closed");
+    assert.ok(closed.epoch > registered.epoch);
+    assert.equal(closed.ask, undefined);
+  }
   assert.ok((await answer(next.id))?.closed || final.answer);
   assert.deepEqual(await s.openQuestions(tenant), []);
 });

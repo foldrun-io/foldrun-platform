@@ -471,7 +471,12 @@ export async function closeQuestion(tenant: string, runId: string, id: string): 
              local raw = redis.call('GET', rec.controlKey)
              local page = raw and cjson.decode(raw)
              if page and page.ask and page.ask.id == rec.id then
-               redis.call('DEL', rec.controlKey, rec.controlKey .. ':batch')
+               -- Keep the binding fenced against a retry of the bootstrap exchange.
+               page.state = 'closed'
+               page.epoch = page.epoch + 1
+               page.ask, page.holder, page.batch = nil, nil, nil
+               redis.call('SET', rec.controlKey, cjson.encode(page), 'KEEPTTL')
+               redis.call('DEL', rec.controlKey .. ':batch')
              end
            end
            rec.closed = true

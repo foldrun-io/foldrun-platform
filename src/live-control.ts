@@ -202,6 +202,7 @@ export class LiveControls {
       const h = r.holder;
       if (!h || h.actor !== actor || h.client !== client || b.controlId !== h.id) throw new LiveError("Only the holder may do this. Read status with the original clientId.", 403, "not_holder");
       if (!input && b.action === "release" && r.state !== "releasing") {
+        if (r.batch && b.mode !== "discard") throw new LiveError("Wait for the pending input acknowledgement before handback.", 409, "busy");
         released = h; r.epoch++; delete r.batch;
         r.state = b.mode === "discard" ? "closed" : "releasing";
         h.until = Math.min(now + 3000, h.deadline);

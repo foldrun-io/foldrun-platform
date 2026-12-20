@@ -75,7 +75,9 @@ test("delivery outages and refused uploads leave the worker usable until explici
     const context = Object.assign(new EventEmitter(), { pages: () => [page] });
     let connect!: (c: EventEmitter) => void;
     const body = source.slice(source.indexOf("export async function serve")).replace("export ", "");
-    const serve = runInNewContext(`let controller; ${body}\nserve`, {
+    let hold!: (held: boolean) => void;
+    const { serve, owner } = runInNewContext(`let controller; ${body}\n({ serve, owner: () => controller })`, {
+      drive: (ctx: { hold: typeof hold }) => { hold = ctx.hold; },
       jpegSize: () => undefined, script: "browse.mjs", attempt: "test", randomUUID: () => "session", socketOf: () => "test", AbortSignal, once,
       process: { env: { FOLDRUN_EGRESS: "/e/test" }, once() {}, send() {}, disconnect() {}, exit() {} },
       fs: { chmodSync() {}, rmSync() {} }, performance: { now: () => now }, lines: (conn: EventEmitter) => conn,
@@ -125,6 +127,17 @@ test("delivery outages and refused uploads leave the worker usable until explici
     await call();
     assert.equal(calls, 4);
     assert.deepEqual(closed, []);
+    await owner().onControl();
+    hold(true);
+    now += 65_000;
+    timers.get(500)!();
+    await tick();
+    assert.deepEqual(closed, [], "the idle timer excludes a held browser");
+    hold(false);
+    now += 59_000;
+    timers.get(500)!();
+    await tick();
+    assert.deepEqual(closed, [], "idle time restarts at handback");
     await call(false, true);
     assert.deepEqual(closed, ["close"]);
   }
