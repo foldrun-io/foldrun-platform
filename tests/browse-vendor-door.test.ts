@@ -34,7 +34,7 @@ test("not in door mode (or no egress address): addresses untouched", () => {
 
 test("every vendor call site goes through the door helpers", () => {
   const s = src();
-  assert.match(s, /const r = await fetch\(viaDoor\(url\), \{ \.\.\.init, signal: AbortSignal\.timeout\(30_000\) \}\);/, "vendorJson");
+  assert.match(s, /const r = await bound\(fetch\(viaDoor\(url\), \{ \.\.\.init, signal: AbortSignal\.timeout\(30_000\) \}\), 30_000\);/, "vendorJson");
   assert.match(s, /fetch\(viaDoor\(`https:\/\/api\.browserbase\.com\/v1\/sessions\/\$\{encodeURIComponent\(j\.id\)\}\/debug`\)/, "Browserbase's debug read");
   assert.match(s, /RELEASE_CHILD, viaDoor\(release\.url\)/, "releases");
   assert.match(s, /connectOverCDP\(viaDoorWs\(plan\.ws\)/, "the vendor's remote-control socket");

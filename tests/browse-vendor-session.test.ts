@@ -18,7 +18,7 @@ const block = program.slice(program.indexOf("const SESSION = "), program.indexOf
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: unknown };
 
-function vendors(session: Record<string, unknown>, env: Record<string, string> = {}) {
+function vendors(session: Record<string, unknown>, env: Record<string, string> = {}, debugTimeout?: "headers" | "body") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vendor-session-"));
   const cwd = path.join(root, "ws", "agents", "a");
   fs.mkdirSync(cwd, { recursive: true });
@@ -36,8 +36,14 @@ function vendors(session: Record<string, unknown>, env: Record<string, string> =
     return { ok: true, status: 200, json: async () => reply, text: async () => JSON.stringify(reply) };
   };
   const proc = { env: { FOLDRUN_BROWSER_VENDOR_SESSION: JSON.stringify(session), ...env } };
-  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", `${block}\nreturn VENDORS;`);
-  const V = lifted(fetch, fs, path, cwd, proc, AbortSignal) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
+  const bound = async (p: Promise<unknown>, cap?: number) => {
+    if (calls.at(-1)?.url.endsWith("/debug") && debugTimeout === (cap ? "headers" : "body")) {
+      throw Object.assign(Error("operation timeout"), { boundTimeout: true });
+    }
+    return p;
+  };
+  const lifted = new Function("fetch", "fs", "path", "cwd", "process", "AbortSignal", "bound", `${block}\nreturn VENDORS;`);
+  const V = lifted(fetch, fs, path, cwd, proc, AbortSignal, bound) as Record<string, { endpoint: (k: string, s: unknown) => Promise<any>; lacks?: string[] }>;
   const SESSION = session;
   return { V, SESSION, calls, root, cwd, done: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
@@ -65,6 +71,17 @@ test("Browserbase: proxy location, captcha off, stealth, recording off, ads, reg
     await t.V.browserbase.endpoint("KEY", s);
     assert.ok(!t.calls.some((c) => c.url.endsWith("/v1/contexts")), "no second context");
   } finally { t.done(); }
+});
+
+test("Browserbase keeps the session when live-view discovery times out", async () => {
+  for (const stage of ["headers", "body"] as const) {
+    const t = vendors({}, {}, stage);
+    try {
+      const e = await t.V.browserbase.endpoint("KEY", {});
+      assert.equal(e.ws, "wss://connect.browserbase.com/bb-1");
+      assert.equal(e.liveUrl, null);
+    } finally { t.done(); }
+  }
 });
 
 test("Browserbase: proxy true, and your own proxy from a secret", async () => {

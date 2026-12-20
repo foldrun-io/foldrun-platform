@@ -183,7 +183,8 @@ function refuse(res, status, message) {
   res.end(JSON.stringify({ error: { type: "browse", message } }));
 }
 
-async function call(req, res) {
+export async function call(req, res) {
+  const received = performance.now();
   const token = String(req.headers["x-foldrun-lease"] ?? "");
   if (!leaseMatches(token)) return refuse(res, 403, "browse service: this pod serves another step's lease");
   if (SINGLE_USE) {
@@ -196,6 +197,8 @@ async function call(req, res) {
   } catch (err) {
     return refuse(res, err.status ?? 400, `browse service: ${err.status ? err.message : "the body is JSON {argv, env, cwd, sha, files}"}`);
   }
+  const budget = Number.isFinite(body?.budgetMs) ? Math.min(CALL_MS, body.budgetMs) : CALL_MS;
+  const until = received + budget;
   const argv = body?.argv;
   if (!Array.isArray(argv) || argv.length > 400 || !argv.every((a) => typeof a === "string") || argv.join("").length > 2 * 1024 * 1024) {
     return refuse(res, 400, "browse service: argv is a list of strings");
@@ -212,12 +215,12 @@ async function call(req, res) {
   // A caller that left while its call waited: the call never starts.
   const gone = { yes: false };
   res.on("close", () => { if (!res.writableEnded) gone.yes = true; });
-  const turn = queue.then(() => (gone.yes || res.destroyed ? undefined : run(req, res, { argv, cwdRel, body, token, gone })));
+  const turn = queue.then(() => (gone.yes || res.destroyed ? undefined : run(req, res, { argv, cwdRel, body, token, gone, until })));
   queue = turn.catch(() => undefined).finally(() => { waiting--; });
   await turn;
 }
 
-async function run(req, res, { argv, cwdRel, body, token, gone }) {
+async function run(req, res, { argv, cwdRel, body, token, gone, until }) {
   fs.mkdirSync(SCRATCH, { recursive: true, mode: 0o700 });
   const scratch = fs.mkdtempSync(path.join(SCRATCH, "call-"));
   const root = path.join(scratch, "w");
@@ -265,6 +268,13 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     }
     const { env, dropped } = callEnv(body.env, token, { tmp, ca, ...(relay ? { relay: relay.url } : {}) });
     if (gone.yes || res.destroyed) return;
+    const left = Math.floor(until - performance.now());
+    if (!(left > 0)) return refuse(res, 408, "browse service: timed out before dispatch");
+    // Leave time for Node startup and the child's timeout record to reach
+    // the caller before the service kills the process group.
+    const margin = Math.min(1000, Math.floor(left / 5));
+    env.FOLDRUN_WEB_BUDGET_MS = String(left - margin);
+    env.FOLDRUN_BROWSE_EVENTS = "1";
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
     send({ t: "start", ...(dropped.length ? { dropped } : {}) });
@@ -274,7 +284,7 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     const notStarted = (err) => send({ t: "err", d: Buffer.from(`browse service: the call could not start (${err && err.code ? err.code : "error"})\n`).toString("base64") });
     let child;
     try {
-      child = spawn(process.execPath, [PROGRAM, ...argv], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      child = spawn(process.execPath, [PROGRAM, ...argv], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe", "pipe"] });
     } catch (err) {
       notStarted(err);
       send({ t: "exit", code: 1 });
@@ -288,6 +298,17 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
     };
     child.stdout.on("data", pass("out"));
     child.stderr.on("data", pass("err"));
+    let events = "";
+    child.stdio[3].on("data", (chunk) => {
+      events += chunk;
+      const lines = events.split("\n");
+      events = lines.pop();
+      if (events.length > 256) events = "";
+      for (const line of lines) {
+        if (line.length > 256) continue;
+        try { send({ t: "browser", event: JSON.parse(line) }); } catch {}
+      }
+    });
     // The caller gone (the step stopped, the proxy dropped it) or out of
     // time: the call's whole process group goes — browse.mjs leaves through
     // its exit handlers on SIGTERM and Playwright closes what it launched.
@@ -295,7 +316,7 @@ async function run(req, res, { argv, cwdRel, body, token, gone }) {
       try { process.kill(-child.pid, "SIGTERM"); } catch {}
       setTimeout(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} }, 3_000);
     };
-    const timer = setTimeout(kill, CALL_MS);
+    const timer = setTimeout(kill, left);
     res.on("close", () => { if (child.exitCode === null && child.signalCode === null) kill(); });
     if (gone.yes) kill();
     // An "error" may come with no "close" after it.

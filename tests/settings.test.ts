@@ -359,3 +359,14 @@ test("a wall-clock correction cannot revive an expired grant", (t) => {
   t.mock.method(Date, "now", () => 0);
   assert.equal(s.platformKeyAllowedFor("acme", true, {}), false);
 });
+
+test("browse memory uses the runner quantity, node and namespace checks", () => {
+  const def = s.settingDef("runner.memory_browse")!;
+  assert.equal(def.default, "2Gi");
+  assert.equal(def.env, "FOLDRUN_RUNNER_MEMORY_BROWSE");
+  assert.deepEqual(s.parseSettingValue(def, "3072Mi"), { value: "3072Mi" });
+  for (const invalid of ["0Gi", "3", "lots"]) assert.ok("error" in s.parseSettingValue(def, invalid));
+  assert.equal(s.validateSettingChanges({ "room.run_memory_gib": 10, "runner.memory_browse": "12Gi" }).ok, false);
+  process.env.FOLDRUN_NODE_MAX_MEMORY_GIB = "10";
+  assert.ok(s.validateSettingChanges({ "runner.memory_browse": "12Gi" }).errors.some(e => e.rule === "runner.fits-node"));
+});

@@ -149,5 +149,5 @@ test("browse: a download by URL is a navigation — deny: goto covers it and all
   assert.match(browse, /if \(kind === "download" && \/\^https\?:\\\/\\\/\/i\.test\(String\(step\[kind\]\)\)\) denyAs\("goto", "download with a url"\);/);
   const download = between(browse, "    case \"download\": {", "arrivedDownloads.length = 0;");
   assert.match(download, /if \(byUrl\) checkAllowed\(v\);/);
-  assert.match(browse, /async function navigate\(p, url\) \{\n  checkAllowed\(url\);/, "navigate and download share one check");
+  assert.match(browse, /async function navigate\(p, url, ms = 45_000\) \{\n  checkAllowed\(url\);/, "navigate and download share one check");
 });
