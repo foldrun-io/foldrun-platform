@@ -210,6 +210,23 @@ function fakeAnthropic() {
         res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error })}\n\n`);
         return void res.end();
       }
+      if (req.url === "/v1/messages" && named === "drip-x") {
+        // A long, healthy answer: a delta every 60 ms for about half a second,
+        // then its last word on usage.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_d", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        let n = 0;
+        const drip = setInterval(() => {
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "word " } })}\n\n`);
+          if (++n < 8) return;
+          clearInterval(drip);
+          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+          res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 50 } })}\n\n`);
+          res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        }, 60);
+        return;
+      }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "half-x") {
         // Starts its answer, then goes quiet: the caller cuts it (FOL-589).
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -356,7 +373,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drip-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -3150,6 +3167,51 @@ test("advisor distinguishes missing models, provider timeouts and connection fai
     for (const model of ["claude-x", "openai/gpt-x"]) assert.equal(await ask(model), "execution_time_exceeded", model);
     t.mock.timers.reset();
   }));
+});
+
+test("a direct Anthropic answer still streaming at the attempt deadline is not cut: it ends whole and is charged its own usage", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_drip", { id: "kdrip" });
+  // The deadline (600 s in production) shrunk under the answer's ~0.5 s.
+  door.setAnthropicAttemptMsForTests(200);
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      const res = await call(url, { "x-api-key": "mda_drip" }, "drip-x");
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.equal(text.match(/text_delta/g)?.length, 8, "every delta reached the caller");
+      assert.match(text, /message_stop/, "the answer ended as its format ends, not cut");
+      assert.equal(await usage.spentByJob("acme", "gateway:kdrip"), Number(((1000 * 3 + 50 * 15) / 1e6).toFixed(6)), "charged the provider's own count, once");
+
+      const whole = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_drip" },
+        body: JSON.stringify({ model: "drip-x", max_tokens: 4000, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(whole.status, 200, "a caller that asked for one message gets it whole");
+      const message = await whole.json() as { content: { text: string }[]; usage: { output_tokens: number } };
+      assert.equal(message.content[0].text, "word ".repeat(8));
+      assert.equal(await usage.spentByJob("acme", "gateway:kdrip"), Number(((2 * (1000 * 3 + 50 * 15)) / 1e6).toFixed(6)));
+    });
+  } finally {
+    door.setAnthropicAttemptMsForTests(null);
+  }
+});
+
+test("the attempt deadline still bounds the wait for the provider's first answer: none in time is free", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_head", { id: "khead" });
+  door.setAnthropicAttemptMsForTests(100); // slowhead-x answers after 250 ms
+  try {
+    await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, () => withDoor({}, table, async ({ url }) => {
+      const res = await call(url, { "x-api-key": "mda_head" }, "slowhead-x");
+      assert.equal(res.status, 502);
+      assert.match(await res.text(), /provider_idle_timeout/);
+      assert.equal(await usage.spentByJob("acme", "gateway:khead"), 0, "nothing came: nothing charged");
+    }));
+  } finally {
+    door.setAnthropicAttemptMsForTests(null);
+  }
 });
 
 test("a busy provider is asked again and the call is charged once; one that stays busy comes back as it was, charged nothing", async () => {
