@@ -170,7 +170,7 @@ function keptErrorBody(status: number, body: string | Buffer): string | Buffer {
   return JSON.stringify({ type: "error", error: { type: ERR_TYPES[status] ?? "api_error", message: `the model provider answered ${status}` } });
 }
 
-export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number; captured?: boolean; canCommit?: () => boolean } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
+export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; everyMs?: number; captured?: boolean; canCommit?: () => boolean; headers?: Record<string, string> } = {}): { committed: () => boolean; reply: (status: number, headers: Record<string, string>, body: string | Buffer) => void; stop: () => void } {
   const afterMs = o.afterMs ?? (Number(process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS) || JSON_COMMIT_MS);
   const everyMs = o.everyMs ?? (Number(process.env.FOLDRUN_GATEWAY_KEEPALIVE_MS) || KEEPALIVE_MS);
   const start = Date.now();
@@ -178,7 +178,7 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
   let committed = false;
   function commit() {
     if (committed || res.destroyed || res.writableEnded || res.headersSent) return;
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.writeHead(200, { ...o.headers, "content-type": "application/json", "cache-control": "no-store" });
     committed = true;
     committedJson.add(res);
     last = Date.now();
@@ -187,6 +187,9 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
   // Media extraction can take 120 s. Commit within 15 s even if the counts
   // aren't ready. In that case foldrun-media-to-text is absent on the wire.
   const deadline = !o.captured && o.canCommit ? setTimeout(commit, 15_000).unref() : undefined;
+  // Already due (a request older than its commit time): commit now, and tick
+  // at the heartbeat's pace rather than every 10 ms for the rest of it.
+  if (!o.captured && afterMs <= 0 && o.canCommit?.() !== false) commit();
   const timer = o.captured ? undefined : setInterval(() => {
     const now = Date.now();
     if (!committed) {
@@ -196,7 +199,7 @@ export function jsonKeepAlive(res: http.ServerResponse, o: { afterMs?: number; e
     if (res.destroyed || res.writableEnded || res.writableNeedDrain || now - last < everyMs) return;
     last = now;
     res.write(" ");
-  }, Math.max(10, Math.floor(Math.min(afterMs, everyMs) / 3)));
+  }, Math.max(10, Math.floor(Math.min(afterMs > 0 ? afterMs : everyMs, everyMs) / 3)));
   timer?.unref();
   const stop = () => {
     clearTimeout(deadline);
@@ -2995,6 +2998,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
  * same windows as the account's Claude Code calls.
  */
 async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, mediaReady?: (header?: string) => void): Promise<void> {
+  // When the call came in: a kept-alive reply commits by the request's age, not by its last stage (FOL-719).
+  const callStarted = Date.now();
   // A refused follow-up lets the batch tool loop save the completed turns for replay.
   if (opts.batch?.loginRecordPending) return fail(res, 503, "waiting for login usage");
   const { method, pathname, customer } = opts;
@@ -4006,6 +4011,21 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // usage still counts on the login (tell). A caller that hung up
     // mid-collection is charged what it used, as a streaming caller would be.
     let failure: { status: number; message: string; extra: Record<string, string>; type?: string; provider: boolean } | undefined;
+    // Nothing reaches the caller until the whole message is in, so a long
+    // reply is kept alive as every other JSON reply of the door is (FOL-719):
+    // past JSON_COMMIT_MS it is answered 200 and fed whitespace, under
+    // Cloudflare's 100 s quiet cut; a failure after that is Anthropic's
+    // error object in the body. A caller inside the door (the advisor, a
+    // batch) is never committed: it reads the real status.
+    // Its first byte is due by the request's age (the provider's first
+    // answer and any retries count), and a committed reply still carries
+    // the call's own headers (foldrun-call-id, foldrun-paid-from).
+    const commitMs = Number(process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS) || JSON_COMMIT_MS;
+    const keep = jsonKeepAlive(res, {
+      captured: res instanceof CaptureResponse,
+      afterMs: Math.max(0, commitMs - (Date.now() - callStarted)),
+      headers: Object.fromEntries(Object.entries(out).filter(([k]) => k.startsWith("foldrun-") || k === "request-id")),
+    });
     try {
       if (!upstream.body) throw new Error("empty provider stream");
       const message = await collectAnthropicMessage(upstream.body, (chunk) => {
@@ -4033,10 +4053,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     // A whole reply goes to the caller first; its charge and the login's
     // record follow, as on the relay below, never holding the answer back.
-    if (json !== undefined && !res.destroyed) {
-      res.writeHead(upstream.status, { ...out, "content-type": "application/json" });
-      res.end(json);
-    }
+    if (json !== undefined) keep.reply(upstream.status, { ...out, "content-type": "application/json" }, json);
+    else if (!failure) keep.stop();
     const settled = await metered?.finish(failure?.status ?? upstream.status, complete).catch((e) => (opsError("gateway.close_failed", e), undefined));
     if (failure && !res.destroyed) {
       // UNSENT only once the meter's close at nothing is written: an
@@ -4045,9 +4063,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // The call's row stays findable (GET /v1/organization/usage/calls?ids=…),
       // above all when its close is still being retried.
       if (out["foldrun-call-id"]) failure.extra["foldrun-call-id"] = out["foldrun-call-id"];
+      keep.stop();
       if (failure.provider) fail(res, failure.status, failure.message, failure.extra, undefined, undefined, { type: failure.type }, { verbatim: true });
       else fail(res, failure.status, failure.message, failure.extra);
-    }
+    } else keep.stop();
     await tell(failure?.provider ? failure.status : upstream.status);
     return;
   }

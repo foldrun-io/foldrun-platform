@@ -170,6 +170,29 @@ function fakeAnthropic() {
         if (named === "err-x") res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`);
         return void res.end();
       }
+      if (req.url === "/v1/messages" && (named === "late-x" || named === "late-err-x" || named === "slowhead-x")) {
+        // A long answer: headers and message_start at once, then quiet while
+        // it generates, then the rest (late-x) or an overload (late-err-x).
+        // slowhead-x is slow to answer at all (250 ms), then the same as late-x.
+        const answer = () => {
+          res.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_late" });
+          res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_l", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+          setTimeout(() => {
+            if (named === "late-err-x") {
+              res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } })}\n\n`);
+              return void res.end();
+            }
+            res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+            res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "long" } })}\n\n`);
+            res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+            res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 4 } })}\n\n`);
+            res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+          }, named === "slowhead-x" ? 200 : 400);
+        };
+        if (named === "slowhead-x") setTimeout(answer, 250);
+        else answer();
+        return;
+      }
       if (req.url === "/v1/messages" && (named === "errw-x" || named === "ratew-x" || named === "notype-x")) {
         // A well-formed stream the provider ends on an error event (errw-x
         // overloaded, ratew-x rate limited), or a whole one sent with no
@@ -333,7 +356,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -2496,6 +2519,50 @@ test("a rebuilt reply on a pooled login: a stream with no content type is still 
   } finally {
     door.setGatewayLoginPoolForTests(null);
     door.setGatewayLoginAllowedForTests(null);
+  }
+});
+
+test("a long rebuilt reply is kept alive past the commit time: 200 and whitespace, then the message, or Anthropic's error object in the body (FOL-719)", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_good", {});
+  const names = ["FOLDRUN_GATEWAY_JSON_COMMIT_MS", "FOLDRUN_GATEWAY_KEEPALIVE_MS"];
+  const before = names.map((n) => process.env[n]);
+  Object.assign(process.env, { FOLDRUN_GATEWAY_JSON_COMMIT_MS: "60", FOLDRUN_GATEWAY_KEEPALIVE_MS: "60" });
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      const ask = (model: string) => fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_good" },
+        body: JSON.stringify({ model, max_tokens: 4000, messages: [{ role: "user", content: "hi" }] }),
+      });
+      const long = await ask("late-x");
+      assert.equal(long.status, 200);
+      const raw = await long.text();
+      assert.match(raw, /^ +\{/, "kept alive with whitespace before the value");
+      const message = JSON.parse(raw);
+      assert.deepEqual(message.content, [{ type: "text", text: "long" }]);
+      assert.equal(message.usage.output_tokens, 4);
+      assert.ok(long.headers.get("foldrun-call-id"), "a committed reply keeps the call's own headers");
+      assert.equal(long.headers.get("request-id"), "req_late", "and the provider's request id");
+
+      const late = await ask("late-err-x");
+      assert.equal(late.status, 200, "already committed");
+      const body = JSON.parse(await late.text());
+      assert.equal(body.type, "error");
+      assert.equal(body.error.type, "overloaded_error");
+
+      // The first byte is due by the request's age: a provider slow to answer
+      // at all (250 ms of a 300 ms commit time) leaves the collection 50 ms,
+      // not a fresh 300 (Codex).
+      process.env.FOLDRUN_GATEWAY_JSON_COMMIT_MS = "300";
+      const slow = await ask("slowhead-x");
+      assert.equal(slow.status, 200);
+      const slowRaw = await slow.text();
+      assert.match(slowRaw, /^ +\{/, "committed during the collection, counted from the request");
+      assert.deepEqual(JSON.parse(slowRaw).content, [{ type: "text", text: "long" }]);
+    });
+  } finally {
+    names.forEach((n, i) => (before[i] === undefined ? delete process.env[n] : (process.env[n] = before[i])));
   }
 });
 
