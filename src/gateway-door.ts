@@ -102,6 +102,11 @@ import { checkDirectCall, cleanText, messageOf, runFetch, runSearch, TOOL_BODY_M
 const port = () => Number(process.env.FOLDRUN_GATEWAY_PORT) || 8091;
 const IDLE_MS = 10 * 60_000;
 const ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS = 600;
+let anthropicAttemptMs = ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS * 1000;
+/** Tests shrink the attempt deadline; null puts it back. */
+export function setAnthropicAttemptMsForTests(ms: number | null): void {
+  anthropicAttemptMs = ms ?? ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS * 1000;
+}
 
 /** A reply stream that goes quiet this long gets a `ping` event: Cloudflare
  *  closes a connection that carries no byte for 100 s, which a client behind
@@ -3682,7 +3687,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       if (directAnthropic) {
         clearTimeout(idle);
-        idle = setTimeout(() => abort.abort(new DOMException("model provider attempt exceeded its deadline", "TimeoutError")), ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS * 1000);
+        idle = setTimeout(() => abort.abort(new DOMException("model provider attempt exceeded its deadline", "TimeoutError")), anthropicAttemptMs);
         setAnthropicAttemptHeaders(headers, ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS, attemptsSent);
         attemptsSent++;
       }
@@ -4029,6 +4034,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     try {
       if (!upstream.body) throw new Error("empty provider stream");
       const message = await collectAnthropicMessage(upstream.body, (chunk) => {
+        quiet();
         metered?.feed(chunk);
         reader?.feed(chunk);
         tap?.feed(chunk);
@@ -4085,7 +4091,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const refusal = ok ? null : refusalTap();
   try {
     for await (const chunk of upstream.body as unknown as AsyncIterable<Uint8Array>) {
-      if (!directAnthropic) quiet();
+      // Each chunk restarts the idle timer, a direct Anthropic call's too: its
+      // attempt deadline bounds the wait for the reply to start, as the SDK's
+      // own timeout does, never an answer still coming (it cut every one
+      // still streaming at 10 minutes, charged as delivered).
+      quiet();
       metered?.feed(chunk);
       reader?.feed(chunk);
       tap?.feed(chunk);
