@@ -692,6 +692,16 @@ test("the shim records the driver's exit code before it waits for the ack", asyn
   assert.ok(driver > 0 && exit > driver && ack > exit, "driver, then its exit code, then the wait for the ack");
 });
 
+test("the shim leaves the gallery web tool, which holds live control, unwritable by the agent", async () => {
+  const { SHIM } = await import("../src/run-k8s.ts");
+  const agent = SHIM.indexOf("chown -R agent:agent /workspace /library /opt/runner/job");
+  const root = SHIM.indexOf("chown root:root /library /library/tools");
+  const web = SHIM.indexOf("chown -R root:root /library/tools/web");
+  const drop = SHIM.lastIndexOf("runuser -u agent");
+  assert.ok(agent > 0 && root > agent && web > root && drop > web, "agent chown, then root owns the path to web and web itself, then the drop");
+  assert.match(SHIM, /chmod -R go-w \/library\/tools\/web/);
+});
+
 test("a done line found in a full re-read of the log settles the step", async () => {
   const { doneInLog } = await import("../src/run-k8s.ts");
   const log = [
