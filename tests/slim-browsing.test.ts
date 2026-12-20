@@ -478,7 +478,8 @@ test("real Playwright: a pod server told to stop mid-call is reported dropped, n
     assert.equal(r.code, 1);
     const call = JSON.parse(fs.readFileSync(env.FOLDRUN_BROWSER_POD_CALL, "utf8"));
     assert.equal(call.state, "dropped", r.err);
-    assert.match(call.error, /Target page, context or browser has been closed|Browser closed/);
+    // The browser's own disconnect is seen first now (FOL-820 watchBrowser), before Playwright's error.
+    assert.match(call.error, /the pod's connection closed mid-call|Target page, context or browser has been closed|Browser closed/);
   } finally {
     srv.kill("SIGKILL");
     pageServer.close();
