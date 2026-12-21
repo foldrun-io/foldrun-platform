@@ -11,10 +11,10 @@
 //                   never touch each other's row
 //   lock_fences     the fence a short lock hands out (fenced-lock.ts)
 //
-// Last write wins on a run, as the file did: one process drives one run.
+// The version in the record fences late writes from a previous driver.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { RecordsPort } from "../../foldrun-core/src/records.ts";
+import { runWrite, StaleRunWrite, type RecordsPort } from "../../foldrun-core/src/records.ts";
 import type { RunRecord, RunSummary } from "../../foldrun-core/src/store.ts";
 import type { TriggerEvent } from "../../foldrun-core/src/trigger-log.ts";
 import type { FileRecord } from "../../foldrun-core/src/storage.ts";
@@ -235,11 +235,10 @@ async function ask(text: string, values: unknown[]): Promise<{ rows: Record<stri
  *  caller gave up on cannot commit later. Under a lock (`held`) it runs in a
  *  transaction that first checks the lock's fence, exactly as the bridge does:
  *  a holder that was taken over while stalled is refused. */
-async function write(text: string, values: unknown[]): Promise<void> {
+async function write(text: string, values: unknown[]): Promise<{ rows: Record<string, unknown>[] }> {
   const fence = held.getStore();
   if (!fence) {
-    await ask(text, values);
-    return;
+    return ask(text, values);
   }
   if (!databaseEnabled()) throw new Error("no database");
   let c;
@@ -254,8 +253,9 @@ async function write(text: string, values: unknown[]): Promise<void> {
     try {
       const f = await c.query("SELECT token FROM lock_fences WHERE name = $1 FOR SHARE", [fence.name]);
       if (!f.rows[0] || Number(f.rows[0].token) !== fence.token) throw new StaleFence(fence.name);
-      await c.query(text, values);
+      const result = await c.query(text, values);
       await c.query("COMMIT");
+      return result;
     } catch (err) {
       await c.query("ROLLBACK").catch(() => {});
       throw err;
@@ -316,6 +316,12 @@ function moveRouting(tenant: string, from: string, to: string, checkOnly = false
 // The write also announces itself (run-notify.ts): every copy of the platform
 // watching this run (a live run page) is woken on commit instead of polling.
 // Same statement, so a rolled-back write announces nothing.
+const RUN_MATCH = `COALESCE((run_records.record->>'recordVersion')::bigint, 0) = $11::bigint
+         AND (run_records.status NOT IN ('completed', 'failed', 'stopped') OR $5 IN ('completed', 'failed', 'stopped'))`;
+const RUN_NOTIFY = `RETURNING tenant, workspace, run_id)
+       SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`;
+// Only a new publication can create a row. A legacy snapshot also has version zero.
+// A driver of a pruned run must not recreate it.
 const RUN_UPSERT = `WITH up AS (
          INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, finished_at, summary, record, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, clock_timestamp())
@@ -323,11 +329,21 @@ const RUN_UPSERT = `WITH up AS (
            flow = EXCLUDED.flow, status = EXCLUDED.status, live = EXCLUDED.live,
            started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,
            summary = EXCLUDED.summary, record = EXCLUDED.record, updated_at = clock_timestamp()
-         RETURNING tenant, workspace, run_id)
-       SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`;
-const runValues = (tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean) => [
-  tenant, workspace, run.id, run.flow ?? null, run.status, live, run.startedAt, run.finishedAt ?? null, JSON.stringify(summary), JSON.stringify(run),
-];
+         WHERE ${RUN_MATCH} ${RUN_NOTIFY}`;
+const RUN_UPDATE = `WITH up AS (
+         UPDATE run_records SET flow = $4, status = $5, live = $6, started_at = $7, finished_at = $8,
+           summary = $9::jsonb, record = $10::jsonb, updated_at = clock_timestamp()
+         WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND ${RUN_MATCH}`;
+function runStatement(tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean, stamp?: string) {
+  const { expected, next, finish } = runWrite(run);
+  const values: unknown[] = [tenant, workspace, run.id, run.flow ?? null, run.status, live, run.startedAt, run.finishedAt ?? null, JSON.stringify(summary), JSON.stringify(next), expected];
+  let text = expected === 0 && run.recordVersionId !== run.id ? RUN_UPSERT : RUN_UPDATE + " " + RUN_NOTIFY;
+  if (stamp !== undefined) {
+    text = RUN_UPDATE + ` AND (extract(epoch from updated_at) * 1000000)::bigint = $12::bigint ${RUN_NOTIFY}`;
+    values.push(stamp);
+  }
+  return { text, values, finish };
+}
 
 /**
  * A run's FIRST record, written in the caller's transaction (FOL-690): one
@@ -337,13 +353,14 @@ const runValues = (tenant: string, workspace: string, run: RunRecord, summary: R
  * run write is.
  */
 export async function runInsertOn(t: Db, tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean): Promise<void> {
+  const attempt = runWrite(run);
   const r = await t.execute(sql`WITH up AS (
          INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, finished_at, summary, record, updated_at)
-         VALUES (${tenant}, ${workspace}, ${run.id}, ${run.flow ?? null}, ${run.status}, ${live}, ${run.startedAt}, ${run.finishedAt ?? null}, ${JSON.stringify(summary)}::jsonb, ${JSON.stringify(run)}::jsonb, clock_timestamp())
+         VALUES (${tenant}, ${workspace}, ${run.id}, ${run.flow ?? null}, ${run.status}, ${live}, ${run.startedAt}, ${run.finishedAt ?? null}, ${JSON.stringify(summary)}::jsonb, ${JSON.stringify(attempt.next)}::jsonb, clock_timestamp())
          ON CONFLICT (tenant, workspace, run_id) DO NOTHING
          RETURNING tenant, workspace, run_id)
        SELECT pg_notify(${RUN_CHANNEL}, md5(up.tenant || '/' || up.workspace || '/' || up.run_id)) FROM up`);
-  if (r.rows.length !== 1) throw new Error(`a run ${run.id} is already recorded in ${workspace}`);
+  if (!attempt.finish(r.rows.length === 1)) throw new Error(`a run ${run.id} is already recorded in ${workspace}`);
 }
 
 /**
@@ -351,8 +368,9 @@ export async function runInsertOn(t: Db, tenant: string, workspace: string, run:
  * transaction (FOL-690: a shared run that never ran is failed with its turn,
  * its job and its hold under the agent row lock). Announced at commit.
  */
-export async function runRewriteOn(c: { query: (text: string, values: unknown[]) => Promise<unknown> }, tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean): Promise<void> {
-  await c.query(RUN_UPSERT, runValues(tenant, workspace, run, summary, live));
+export async function runRewriteOn(c: { query: (text: string, values: unknown[]) => Promise<{ rows: unknown[] }> }, tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean): Promise<void> {
+  const q = runStatement(tenant, workspace, run, summary, live);
+  if (!q.finish((await c.query(q.text, q.values)).rows.length === 1)) throw new StaleRunWrite(run.id);
 }
 
 const DOC_UPSERT = `INSERT INTO workspace_docs (tenant, workspace, kind, key, data) VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -452,6 +470,7 @@ const SESSIONS_KEYS = () => Number(process.env.FOLDRUN_SESSIONS_KEYS) || 20000;
 export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean; callsStoreOn?: () => boolean; docsOn?: () => boolean } = {}): RecordsPort {
   const routed = opts.routed !== false;
   return {
+    versionedRunPut: true,
     stepStateOn: opts.stepStateOn ?? (() => false),
     callsStoreOn: opts.callsStoreOn ?? (() => false),
     docsOn: opts.docsOn ?? (() => false),
@@ -459,6 +478,7 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
     onFiles: (tenant, workspace) => routed && routeOf(tenant, workspace) !== "database",
     // The hot reads, off the bridge: one run, the list, the live runs.
     async: {
+      versionedRunPutIf: true,
       async fileRecordsForIds(tenant, workspace, ids, signal) {
         if (routed && watchedReadRoute(tenant, workspace) === "files") return null;
         return readFileRecords(tenant, workspace, ids, signal);
@@ -476,7 +496,8 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
         return r.rows.map((x) => asRun(x.record));
       },
       async runPut(tenant, workspace, run, summary, live) {
-        await write(RUN_UPSERT, runValues(tenant, workspace, run, summary, live));
+        const q = runStatement(tenant, workspace, run, summary, live);
+        return q.finish((await write(q.text, q.values)).rows.length === 1);
       },
       async stepGet(tenant, workspace, runId, kind, ref) {
         const r = await ask("SELECT data FROM run_step_state WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND kind = $4 AND ref = $5", [tenant, workspace, runId, kind, ref]);
@@ -496,16 +517,8 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
         return r.rows[0] ? { run: asRun(r.rows[0].record), stamp: String(r.rows[0].us) } : null;
       },
       async runPutIf(tenant, workspace, run, summary, live, stamp) {
-        const r = await ask(
-          `WITH up AS (
-             UPDATE run_records SET flow = $4, status = $5, live = $6, started_at = $7, finished_at = $8,
-               summary = $9::jsonb, record = $10::jsonb, updated_at = clock_timestamp()
-             WHERE tenant = $1 AND workspace = $2 AND run_id = $3 AND (extract(epoch from updated_at) * 1000000)::bigint = $11::bigint
-             RETURNING tenant, workspace, run_id)
-           SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`,
-          [...runValues(tenant, workspace, run, summary, live), stamp],
-        );
-        return r.rows.length === 1;
+        const q = runStatement(tenant, workspace, run, summary, live, stamp);
+        return q.finish((await write(q.text, q.values)).rows.length === 1);
       },
       // FOL-669: one winner per key across every process — a budget gate's
       // one answer. Inserted only when absent; what is stored after is returned.
@@ -537,7 +550,8 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
       },
     },
     runPut(tenant, workspace, run, summary, live) {
-      one(RUN_UPSERT, runValues(tenant, workspace, run, summary, live));
+      const q = runStatement(tenant, workspace, run, summary, live);
+      return q.finish(one(q.text, q.values).rows.length === 1);
     },
     runGet(tenant, workspace, id) {
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);

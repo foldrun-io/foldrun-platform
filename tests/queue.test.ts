@@ -16,6 +16,7 @@ import {
   enqueueFlowRun,
   enqueueResume,
   claimNext,
+  driveClaimedRun,
   recoverQueue,
   rerunFrom,
   startFlowFromStep,
@@ -28,6 +29,7 @@ import {
 import { createFlowRun, driveRun, loadFlow } from "../../foldrun-core/src/runner.ts";
 import { platform, registerPlatform } from "../../foldrun-core/src/platform.ts";
 import { readLedger } from "../src/ledger.ts";
+import { exportRunTrace } from "../src/otel-export.ts";
 import { settleRun } from "../src/settle.ts";
 import { deleteRun, flowHasLiveRun, listFlows, readRun, writeRun, runDisplayStatus, runMeter, stoppedByText, type RunRecord } from "../../foldrun-core/src/store.ts";
 
@@ -632,6 +634,100 @@ test("stopping a parked run bills the steps it already finished", async () =>
     }
   }));
 
+test("a stop retry leaves billing to the driver that resumed during the stop", async (t) =>
+  withWorkspace(async () => {
+    const margin = process.env.FOLDRUN_MARGIN;
+    process.env.FOLDRUN_MARGIN = "1";
+    try {
+      const run = await enqueueFlowRun("acme", "desk", [STEP, { ...STEP, group: 2 }], "two");
+      await (await claimNext())!.release();
+      run.status = "awaiting-approval";
+      run.parkedAt = new Date().toISOString();
+      run.steps[0].status = "completed";
+      run.steps[0].costUsd = 0.4;
+      run.steps[1].approvedAt = run.parkedAt;
+      writeRun("acme", "desk", run);
+      // Reconcile starts driving without a claim after stopRun's initial read.
+      const exists = fs.existsSync;
+      const probe = t.mock.method(fs, "existsSync", (file: fs.PathLike) => {
+        if (file === pendingDir()) {
+          probe.mock.restore();
+          run.status = "running";
+          run.parkedAt = null;
+          run.steps[1].status = "running";
+          writeRun("acme", "desk", run, "driver");
+        }
+        return exists(file);
+      });
+      const stopped = stopRun("acme", "desk", run.id);
+      assert.equal(stopped.externalBase, run.recordVersion);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual((await readLedger("acme")).filter(e => e.kind === "run"), []);
+      stopped.steps[1].costUsd = 0.2;
+      stopped.steps[1].status = "failed";
+      writeRun("acme", "desk", stopped, "driver");
+      await settleRun("acme", "desk", run.id);
+      assert.equal((await readLedger("acme")).find(e => e.kind === "run")?.usd, -0.6);
+    } finally {
+      if (margin === undefined) delete process.env.FOLDRUN_MARGIN;
+      else process.env.FOLDRUN_MARGIN = margin;
+    }
+  }));
+
+for (const scenario of ["parked", "recovered"]) {
+  for (const takeover of [false, "before", "after"] as const) {
+    test(takeover ? `a superseded worker leaves the interrupted step's bill to its driver (${scenario}, ${takeover} pickup)`
+      : `a stop before ${scenario} pickup settles the claim and exports its trace`, async () => withWorkspace(async () => {
+      const margin = process.env.FOLDRUN_MARGIN;
+      process.env.FOLDRUN_MARGIN = "1";
+      try {
+        fs.writeFileSync(path.join(process.env.FOLDRUN_DATA!, "acme/AGENTS.md"),
+          "---\ntelemetry:\n  otlp: https://otel.example.com/v1/traces\n  headers:\n    authorization: ${OTEL_TOKEN}\n---\n");
+        const run = await enqueueFlowRun("acme", "desk", [STEP, { ...STEP, group: 2 }], "two");
+        let claim = (await claimNext())!;
+        run.steps[0].status = "completed";
+        run.steps[0].costUsd = 0.4;
+        run.parkedAt = new Date().toISOString();
+        run.status = "awaiting-approval";
+        writeRun("acme", "desk", run, "decision");
+        if (scenario === "recovered") {
+          run.status = "running";
+          run.parkedAt = null;
+          run.steps[1].status = "running";
+          writeRun("acme", "desk", run, "driver");
+          await recoverQueue();
+          claim = (await claimNext())!;
+        }
+        const early = readRun("acme", "desk", run.id)!;
+        if (takeover) {
+          run.status = "running";
+          run.parkedAt = null;
+          run.steps[1].status = "running";
+          writeRun("acme", "desk", run, "driver");
+        }
+        const pickup = takeover === "before" ? readRun("acme", "desk", run.id)! : early;
+        const stopped = stopRun("acme", "desk", run.id);
+        assert.equal(await driveClaimedRun(claim.job, pickup), "stale");
+        const charges = async () => (await readLedger("acme")).filter(e => e.kind === "run");
+        if (takeover) {
+          assert.deepEqual(await charges(), []);
+          stopped.steps[1].status = "failed";
+          stopped.steps[1].costUsd = 0.2;
+          writeRun("acme", "desk", stopped, "driver");
+          await settleRun("acme", "desk", run.id);
+          assert.equal((await charges())[0]?.usd, -0.6);
+        } else {
+          assert.equal((await charges())[0]?.usd, -0.4);
+          assert.equal(await exportRunTrace("acme", "desk", stopped), null, "worker already claimed the trace");
+        }
+      } finally {
+        if (margin === undefined) delete process.env.FOLDRUN_MARGIN;
+        else process.env.FOLDRUN_MARGIN = margin;
+      }
+    }));
+  }
+}
+
 // The flow loop holds the run in memory for as long as a group takes, while
 // stopRun writes the stop to the record from another process. The loop's save
 // used to overwrite `stopRequested`, and its between-groups check then read
@@ -650,16 +746,8 @@ test("a stop survives a save by the loop that is still running", async () =>
 
     stopRun("acme", "desk", run.id);
 
-    // The loop reaches the end of its group and saves its own copy. That copy
-    // knows nothing about the stop, so a plain write would erase it.
-    const save = () => {
-      if (!inMemory.stopRequested && readRun("acme", "desk", run.id)?.stopRequested) {
-        inMemory.stopRequested = true;
-      }
-      writeRun("acme", "desk", inMemory);
-    };
-    save();
-
+    assert.throws(() => writeRun("acme", "desk", inMemory), /changed before it could be saved/);
+    assert.equal(await driveRun("acme", "desk", inMemory), "stale");
     assert.equal(
       readRun("acme", "desk", run.id)!.stopRequested,
       true,

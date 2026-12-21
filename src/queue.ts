@@ -1,3 +1,4 @@
+import { StaleRunWrite } from "../../foldrun-core/src/records.ts";
 import { recordedFlowName, runFlowIdentities } from "../../foldrun-core/src/flow-identity.ts";
 import { syncDirectory } from "../../foldrun-core/src/sync-directory.ts";
 import { accountNameRetired, retiredNameError } from "./retired-names.ts";
@@ -135,6 +136,8 @@ import { markGet, markPut, markDelete, marksInDatabase } from "./marks.ts";
 import { bindSessionMessages } from "./session-messages.ts";
 
 export interface QueueJob {
+  /** Last driver version of a claim abandoned at single-worker file recovery. */
+  recoveredBase?: number;
   tenant: string;
   workspace: string;
   runId: string;
@@ -1125,36 +1128,55 @@ export function stopRun(
     // A sandbox we cannot reach must not stop us from stopping the run.
   }
 
-  const now = new Date().toISOString();
-  for (const step of run.steps) {
-    if (step.status === "pending" || step.status === "running" || step.status === "awaiting-approval") {
-      if (step.status === "running") {
-        step.events.push({ t: now, type: "error", text: by ? `cancelled by ${by} — sandbox destroyed` : "stopped by a person — sandbox destroyed" });
+  // A killed step can save as its sandbox exits. Retry only the stop
+  // against fresh live state, never a stale driver's step results.
+  const markStopped = (run: RunRecord) => {
+    const now = new Date().toISOString();
+    for (const step of run.steps) {
+      if (step.status === "pending" || step.status === "running" || step.status === "awaiting-approval") {
+        if (step.status === "running") {
+          step.events.push({ t: now, type: "error", text: by ? `cancelled by ${by} — sandbox destroyed` : "stopped by a person — sandbox destroyed" });
+        }
+        step.status = "skipped";
+        step.skipReason = "run stopped";
       }
-      step.status = "skipped";
-      step.skipReason = "run stopped";
+    }
+    run.status = "failed";
+    run.stopRequested = true;
+    // The runner's own lines ("run stopped by … between groups") read this.
+    if (by) run.stoppedBy = by;
+    run.parkedAt = null;
+    run.finishedAt = now;
+    const said = by ? `run cancelled by ${by}` : "run stopped";
+    run.steps[0]?.events.push({
+      t: now,
+      type: "info",
+      text: killed ? `${said} — ${killed} sandbox(es) destroyed` : said,
+    });
+    writeRun(tenant, workspace, run);
+  };
+  beginSettlement(tenant, workspace, runId);
+  let current = run;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      markStopped(current);
+      break;
+    } catch (err) {
+      if (!(err instanceof StaleRunWrite) || attempt >= 9) throw err;
+      const fresh = readRun(tenant, workspace, runId);
+      if (!fresh) throw refusal(`run ${runId} not found`, 404);
+      if (fresh.status === "completed" || fresh.status === "failed") throw refusal(`run ${runId} already ${fresh.status} — nothing to stop`, 409);
+      // Reconcile can start a driver without ever claiming a queue job.
+      driven ||= fresh.status === "running" || drivingRuns.has(runId);
+      current = fresh;
     }
   }
-  run.status = "failed";
-  run.stopRequested = true;
-  // The runner's own lines ("run stopped by … between groups") read this.
-  if (by) run.stoppedBy = by;
-  run.parkedAt = null;
-  run.finishedAt = now;
-  const said = by ? `run cancelled by ${by}` : "run stopped";
-  run.steps[0]?.events.push({
-    t: now,
-    type: "info",
-    text: killed ? `${said} — ${killed} sandbox(es) destroyed` : said,
-  });
-  beginSettlement(tenant, workspace, runId);
-  writeRun(tenant, workspace, run);
   // The record says stopped from here on; the rest does not have to finish
   // before the person hears so, and settleRun never throws.
   void settleStopped(tenant, workspace, runId, driven).catch((err) =>
     opsError("queue.stop_settle_failed", err, { runId }),
   );
-  return run;
+  return current;
 }
 
 /**
@@ -2154,7 +2176,14 @@ export async function recoverQueue(): Promise<QueueRecovery> {
           const source = path.join(claimed, name);
           const job: QueueJob = JSON.parse(fs.readFileSync(source, "utf8"));
           if (pendingFileFor(job.runId)) fs.unlinkSync(source);
-          else fs.renameSync(source, path.join(queueDir("pending"), name.slice(name.lastIndexOf("~") + 1)));
+          else {
+            const run = readRun(job.tenant, job.workspace, job.runId);
+            if (run?.status === "running") {
+              job.recoveredBase = run.externalBase ?? run.recordVersion ?? 0;
+              writeFileWhole(source, JSON.stringify(job));
+            }
+            fs.renameSync(source, path.join(queueDir("pending"), name.slice(name.lastIndexOf("~") + 1)));
+          }
           requeued.push(name);
         } catch {
           // a racing recovery already moved it
@@ -2799,6 +2828,26 @@ export function workerTickAge(now = Date.now()): number {
   return started && lastTickAt ? now - lastTickAt : 0;
 }
 
+/** A running snapshot may already belong to another worker. Only file
+ *  recovery knows which driver was abandoned. Otherwise leave its bill
+ *  to the driver or the unsettled-run sweep. */
+export async function driveClaimedRun(job: QueueJob, run: RunRecord) {
+  const { tenant, workspace, runId, modelOverride, tags } = job;
+  const pickupBase = run.externalBase ?? run.recordVersion ?? 0;
+  const ownsStop = !drivingRuns.has(runId) && (run.status !== "running" || job.recoveredBase === pickupBase);
+  beginSettlement(tenant, workspace, runId);
+  const outcome = await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
+    parkOnApproval: true,
+  });
+  if (outcome === "stale" && ownsStop) {
+    const stored = readRun(tenant, workspace, runId);
+    if (stored?.status === "failed" && stored.stopRequested && stored.externalBase === pickupBase) {
+      await afterReconciled(tenant, workspace, runId);
+    }
+  }
+  return outcome;
+}
+
 export function startWorker() {
   if (started || process.env.FOLDRUN_DISABLE_WORKER === "1") return;
   started = true;
@@ -2889,7 +2938,7 @@ export function startWorker() {
         }, CLAIM_RENEW_MS);
         heartbeat.unref?.();
         try {
-          const { tenant, workspace, runId, modelOverride, tags } = claim.job;
+          const { tenant, workspace, runId } = claim.job;
           const run = readRun(tenant, workspace, runId);
           if (run && (run.status === "completed" || run.status === "failed") && !drivingRuns.has(runId)) {
             return;
@@ -3018,10 +3067,7 @@ export function startWorker() {
           // the next driver owns the run now; driving it here would race it.
           if (detached) return;
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
-            beginSettlement(tenant, workspace, runId);
-            await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
-              parkOnApproval: true,
-            });
+            if (await driveClaimedRun(claim.job, run) === "stale") return;
             // Settle the bill once the run is genuinely over. Idempotent by
             // run id, so a parked run settling on its *final* drive is safe
             // even if an earlier drive raced it.
