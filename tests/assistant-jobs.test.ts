@@ -110,6 +110,36 @@ test("a job whose worker went away ends with an error and is never run again", a
   assert.equal(await jobs.claimAssistantJob(), null, "not put back in line");
 });
 
+test("a job that waited long in line is not reaped once claimed", async (t) => {
+  const j = job({ tenant: "queued-long" });
+  await jobs.enqueueAssistantJob(j);
+  // Queued past the file store's limit while every worker was busy.
+  const queued = path.join(DATA, ".assistant-queue", "pending");
+  const old = new Date(Date.now() - 3_600_000);
+  for (const n of fs.readdirSync(queued)) fs.utimesSync(path.join(queued, n), old, old);
+  // Run the reaper as soon as the rename makes the claim visible.
+  const rename = fs.renameSync;
+  let reaped: Promise<number> | undefined;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    reaped = jobs.reapStaleAssistantJobs();
+  }, { times: 1 });
+  assert.equal((await jobs.claimAssistantJob())?.id, j.id);
+  assert.equal(await reaped, 0, "claimed now, so alive now");
+  const { events } = await jobs.readJobEvents("queued-long", j.id);
+  assert.ok(!events.some((e) => e.type === "error"));
+});
+
+test("a failed heartbeat refresh leaves the pending job available for retry", async (t) => {
+  const j = job({ tenant: "retry-refresh" });
+  await jobs.enqueueAssistantJob(j);
+  t.mock.method(fs, "utimesSync", () => {
+    throw new Error("timestamp update failed");
+  }, { times: 1 });
+  assert.equal(await jobs.claimAssistantJob(), null);
+  assert.equal((await jobs.claimAssistantJob())?.id, j.id);
+});
+
 test("a follower that times out gets an error, and a stop ends it quietly", async () => {
   const j = job({ tenant: "slow" });
   await jobs.enqueueAssistantJob(j);
