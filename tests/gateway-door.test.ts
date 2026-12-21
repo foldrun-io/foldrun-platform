@@ -4719,3 +4719,35 @@ test("approved Converse models retain target cache restrictions under public nam
     }
   });
 });
+
+test("a run's call through the egress proxy is refused against its organization, not anonymously (21 Dec 2026, supply_busy alarm)", async () => {
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => void lines.push(String(a[0]));
+  try {
+    await withDoor({}, {}, async () => {
+      const srv = http.createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://x");
+        void door.serveModelCall(req, res, { tenant: "acme", keyId: "runs:acme", grant: { capUsd: null, dailyUsd: null, credential: "account" } }, {
+          method: "POST", pathname: url.pathname, search: url.search, customer: null, isGone: () => false,
+          meterAs: { tenant: "acme", kind: "run", runId: "run-1", step: 0 },
+          fromLease: { provider: "anthropic", test: false, secondModel: null },
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as { port: number }).port;
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: "{not json" });
+        assert.ok(r.status >= 400 && r.status < 500, String(r.status));
+        await r.text();
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    });
+  } finally {
+    console.warn = warn;
+  }
+  const refused = lines.filter((l) => l.startsWith("[ops] gateway.refused"));
+  assert.ok(refused.length > 0, lines.join("\n"));
+  assert.ok(refused.every((l) => /tenant=acme/.test(l) && /surface=egress/.test(l)), refused.join("\n"));
+});
