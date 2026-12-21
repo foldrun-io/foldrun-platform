@@ -39,6 +39,34 @@ test("what is taken: live pods' memory, the account's run pods — finished and 
   });
 });
 
+test("running pods still count alongside a retry until the cluster shows deletion or completion", () => {
+  const labels = { [RUN_LABEL]: "old", [ACCOUNT_LABEL]: "lowercase" };
+  const named = (name: string, memory: string) => ({ ...pod(memory, labels), metadata: { name, labels } });
+  const pods = [
+    named("notifier", "6Gi"), named("queue-picker", "1Gi"),
+    pod("6Gi", labels, "Failed"), pod("1Gi", labels, "Succeeded"), pod("1Gi", labels, "Running", true),
+  ];
+  assert.deepEqual(roomTaken(pods, "lowercase", null, "old"), roomTaken(pods.slice(0, 2), "lowercase", null, "old"));
+  assert.equal(roomTaken([...pods, named("retry", "2Gi")], "lowercase").accountGiB, 9);
+});
+
+test("starting reports the whole queue wait even when re-admission is immediate", async () => {
+  for (const blocked of [false, true]) {
+    let clock = 120_000;
+    const said: string[] = [];
+    const got = await admitPod({
+      account: "lowercase", needGiB: 2, limits: { budgetGiB: 8, accountPods: 0 },
+      since: 10_000, now: () => clock, sleep: async (ms) => { clock += ms; },
+      listPods: async () => blocked && clock === 120_000 ? [run("7Gi", "lowercase")] : [],
+      emit: (line) => said.push(line),
+    });
+    assert.ok("release" in got);
+    got.release();
+    assert.equal(got.waitedMs, blocked ? 2000 : 0);
+    assert.equal(said.at(-1), `room: starting after ${blocked ? 112 : 110}s waiting`);
+  }
+});
+
 test("a step waits for the account's turn and for memory; one bigger than the budget goes alone", () => {
   const limits = { budgetGiB: 22, accountPods: 3 };
   assert.equal(whyNoRoom({ usedGiB: 10, accountPods: 2 }, 6, limits), null);
@@ -181,6 +209,50 @@ test("fair order through admit: the younger step waits until the older one has s
   y.release();
   assert.deepEqual(order, ["old", "young"]);
   void oldGot;
+});
+
+test("only keyed local waiters lose priority after ten seconds without a record", () => {
+  const old = { account: "acme", key: "old#0", since: 1000, joinedAt: 60_000, needGiB: 8, needCpu: 1, limits: { budgetGiB: 8, accountPods: 0 } };
+  const next = { ...old, key: "next#0", since: 2000 };
+  assert.match(waitYourTurn(next, [old], [], [next], 61_000) ?? "", /older step/);
+  assert.equal(waitYourTurn(next, [old], [], [next], 70_000), null);
+  assert.equal(waitYourTurn(next, [old], [], [], 70_000), null);
+  assert.match(waitYourTurn(next, [old], [], undefined, 70_000) ?? "", /older step/);
+  assert.match(waitYourTurn(next, [{ ...old, key: undefined }], [], [next], 70_000) ?? "", /older step/);
+  const recorded = [{ ...old, since: 4000 }, { ...next, since: 3000 }];
+  assert.equal(waitYourTurn(next, [old], [], recorded, 61_000), null);
+  assert.match(waitYourTurn(old, [next], [], recorded, 61_000) ?? "", /older step/);
+});
+
+test("a waiter whose run is gone leaves on the next poll", async () => {
+  let sleeps = 0;
+  const result = await admitPod({
+    account: "acme", needGiB: 6, limits: { budgetGiB: 22, accountPods: 0 },
+    gone: () => sleeps > 0,
+    listPods: async () => [run("20Gi", "x")], emit: () => {},
+    sleep: async () => { assert.equal(++sleeps, 1); },
+  });
+  assert.deepEqual(result, { failed: "the run ended while this step waited for room", gone: true });
+  assert.equal(sleeps, 1);
+});
+
+// Review, 21 Dec 2026: emit and stopRequested save the driver's copy of the
+// run, so a run that ended elsewhere must be left without either: they would
+// write the stale running record back over the finished one.
+test("a run that ends during admission starts nothing and writes no line, and frees its reservation", async () => {
+  let ended = false, lines = 0, stopReads = 0, dropped: boolean | null = null;
+  const result = await admitPod({
+    account: "acme", needGiB: 1, since: 1000, limits: { budgetGiB: 22, accountPods: 0 },
+    gone: () => ended,
+    stopped: () => { stopReads++; return false; },
+    listPods: async () => { ended = true; return []; },
+    commit: async () => ({ release: async (created: boolean) => { dropped = created; } }),
+    emit: () => { lines++; },
+  });
+  assert.deepEqual(result, { failed: "the run ended while this step waited for room", gone: true });
+  assert.equal(lines, 0);
+  assert.equal(dropped, false);
+  assert.equal(stopReads, 1, "the stop is read before the pods, never after the run is found ended");
 });
 
 // 21 Oct 2026: the stop is written by the web tier and the waiters are the
