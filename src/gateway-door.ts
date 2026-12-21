@@ -3429,7 +3429,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     : payerFor(pooled ? "login-pool" : "paid");
   let admission: FundedRoute | undefined;
   // Snapshot the clean admitted body before adding the login-only identity.
-  let walletClaude: ReturnType<typeof claudeBedrockRequest> = null;
+  let walletClaude: ReturnType<typeof bedrockRequest> | null = null;
   const acquire = async (pool: LoginPool | null): Promise<Awaited<ReturnType<LoginPool["pick"]>> | null> => {
     if (!pool?.acquire || !admission || admission.supply === "bedrock") return null;
     return pool.acquire({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, admission, new Date())
@@ -3496,7 +3496,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       return fail(res, 503, "model admission is unavailable", { [UNSENT]: "1" }, "unavailable");
     }
     if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && bedrockReady()) {
-      walletClaude = claudeBedrockRequest(sendBody, admission.model, Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"));
+      const native = claudeBedrockRequest(sendBody, admission.model, Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"));
+      if (native === "invalid-stream") {
+        await metered?.finish(0, false);
+        return fail(res, 400, "stream must be a boolean", { [UNSENT]: "1", "x-should-retry": "false" });
+      }
+      walletClaude = native;
     }
     if (admission && provider === "anthropic") {
       const pool = admission.supply === "bedrock" ? null : loginPoolFn();
@@ -3758,6 +3763,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const triedLogins = new Set<string>();
   // A step that waits on others, on the operator's login: the hour (FOL-456).
   for (let tries = 0; ; tries++) {
+    // The physical supplier can change after a login refusal.
+    if (bedrockCall && (opts.fromLease?.test || opts.testRun) && !isReadSafeHost(new URL(target).hostname)) {
+      clearTimeout(idle);
+      await metered?.finish(0, false);
+      return fail(res, 403, `test mode: a call to bedrock (${new URL(target).hostname}) is refused — it is not a read-safe host`, { "x-should-retry": "false" });
+    }
     let reply: Response | null = null;
     let threw: unknown = null;
     // A call no meter priced (a Claude login, the operator's unmetered

@@ -919,10 +919,11 @@ async function switchGateway(t: TestContext) {
   assert.equal(settings.anthropicViaGateway("other"), false);
 }
 
-for (const scenario of ["off", "ok", "busy", "used", "overloaded", "late", "subscription", "subscription busy", "Bedrock refused"]) {
+for (const scenario of ["off", "prewarm", "invalid stream", "test direct", "test fallback", "ok", "busy", "used", "overloaded", "late", "subscription", "subscription busy", "Bedrock refused"]) {
   test(`funded route: organization wallet Claude — ${scenario}`, async t => {
     await enableWalletBedrock(t);
-    if (scenario !== "off") await switchGateway(t);
+    const directBedrock = ["off", "prewarm", "invalid stream", "test direct"].includes(scenario);
+    if (!directBedrock) await switchGateway(t);
     const covered = scenario.startsWith("subscription");
     const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
     const old = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
@@ -934,7 +935,7 @@ for (const scenario of ["off", "ok", "busy", "used", "overloaded", "late", "subs
       else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = old;
     });
     setup(t, {
-      host: p => p === "bedrock" ? "bedrock-runtime.us-east-2.amazonaws.com" : "api.example.com",
+      host: p => p === "bedrock" ? "bedrock-runtime.us-east-2.amazonaws.com" : "api.anthropic.com",
       planCover: async () => covered ? { kind: "covered" } : { kind: "wallet", creditUsed: true },
       extraUsage: async () => null, extraUsageRoom: async () => null,
     });
@@ -955,10 +956,17 @@ for (const scenario of ["off", "ok", "busy", "used", "overloaded", "late", "subs
       const headers = new Headers(init.headers);
       if (url.includes("bedrock-runtime")) {
         attempts.push("bedrock");
+        if (scenario === "prewarm") {
+          assert.match(url, /\/invoke$/);
+          assert.equal(headers.get("accept"), "application/json");
+          assert.equal(JSON.parse(String(init.body)).max_tokens, 0);
+          return Response.json({ type: "message", content: [], usage: { input_tokens: 10, output_tokens: 0 } });
+        }
         assert.match(url, /us\.anthropic\.claude-x-v1%3A0\/invoke-with-response-stream$/);
         assert.match(headers.get("authorization")!, /^AWS4-HMAC-SHA256/);
         assert.ok(!headers.has("anthropic-beta") && !headers.has("x-api-key"));
         const body = JSON.parse(String(init.body));
+        assert.ok(!("service_tier" in body));
         assert.equal(body.anthropic_version, "bedrock-2023-05-31");
         assert.ok(!body.model && !body.stream && !body.system);
         if (scenario === "Bedrock refused") return Response.json({ message: "denied" }, { status: 403 });
@@ -974,7 +982,7 @@ for (const scenario of ["off", "ok", "busy", "used", "overloaded", "late", "subs
       } else {
         attempts.push("pool");
         assert.equal(headers.get("authorization"), "Bearer pool-token");
-        if (scenario === "overloaded") return new Response("", { status: 529 });
+        if (scenario === "overloaded" || scenario === "test fallback") return new Response("", { status: 529 });
         if (scenario === "used") return new Response("", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
         if (scenario === "late") return new Response([
           { type: "message_start", message: { role: "assistant", usage: { input_tokens: 10, output_tokens: 0 } } },
@@ -984,12 +992,34 @@ for (const scenario of ["off", "ok", "busy", "used", "overloaded", "late", "subs
       }
       return Response.json({ type: "message", usage: { input_tokens: 10, output_tokens: 5 } });
     });
-    const r = await request("/v1/messages", { ...message, stream: scenario === "late" });
+    if (scenario.startsWith("test ")) {
+      const res = new door.GatewayResponseForTests();
+      const body = text(res.out);
+      await door.serveModelCall({ headers: {} } as http.IncomingMessage, res as unknown as http.ServerResponse,
+        { tenant: "acme", keyId: "k1", grant: { capUsd: 5, dailyUsd: null } },
+        { method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false,
+          fromLease: { provider: "anthropic", test: true }, body: Buffer.from(JSON.stringify(message)) });
+      assert.equal((await res.head).status, 403, await body);
+      assert.match(await body, /bedrock-runtime.*not a read-safe host/);
+      assert.deepEqual(attempts, directBedrock ? [] : ["pool"]);
+      assert.equal((await modelRows())[0].costUsd, 0);
+      return;
+    }
+    if (scenario === "invalid stream") {
+      const r = await request("/v1/messages", { ...message, stream: "false" });
+      assert.equal(r.status, 400);
+      assert.match(JSON.stringify(r.body), /stream must be a boolean/);
+      assert.deepEqual(attempts, []);
+      assert.equal((await modelRows())[0].costUsd, 0);
+      return;
+    }
+    const r = await request("/v1/messages", { ...message, max_tokens: scenario === "prewarm" ? 0 : message.max_tokens, stream: scenario === "late" });
     assert.equal(r.status, scenario === "subscription busy" ? 503 : scenario === "Bedrock refused" ? 403 : 200, JSON.stringify(r.body));
-    assert.deepEqual(picks, scenario === "off" ? [] : [covered ? "login-pool" : "login-pool-then-bedrock"]);
+    assert.deepEqual(picks, directBedrock ? [] : [covered ? "login-pool" : "login-pool-then-bedrock"]);
     assert.deepEqual(attempts, scenario === "subscription busy" ? [] : ["used", "overloaded"].includes(scenario) ? ["pool", "bedrock"] :
-      ["off", "busy", "Bedrock refused"].includes(scenario) ? ["bedrock"] : ["pool"]);
-    if (attempts.includes("bedrock") && r.status === 200) assert.equal(r.body.content[0].text, "answer");
+      ["off", "prewarm", "busy", "Bedrock refused"].includes(scenario) ? ["bedrock"] : ["pool"]);
+    if (scenario === "prewarm") assert.deepEqual(r.body.content, []);
+    else if (attempts.includes("bedrock") && r.status === 200) assert.equal(r.body.content[0].text, "answer");
     if (scenario === "late") assert.match(r.body, /partial/);
     if (scenario === "ok" || scenario === "used") assert.deepEqual(records, [[scenario === "ok" ? 200 : 429, true, undefined]]);
     const rows = await modelRows();

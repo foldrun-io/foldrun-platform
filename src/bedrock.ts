@@ -119,7 +119,7 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
   const day = amzDate.slice(0, 8);
   const payloadHash = sha256(body);
   const headers: Record<string, string> = {
-    accept: "application/vnd.amazon.eventstream",
+    accept: u.pathname.endsWith("/invoke") ? "application/json" : "application/vnd.amazon.eventstream",
     "content-type": "application/json",
     host: u.host,
     "x-amz-content-sha256": payloadHash,
@@ -166,9 +166,12 @@ export function claudeBedrockRequest(body: Buffer, model: string, targets: reado
   if (!target) return null;
   const json = JSON.parse(body.toString("utf8"));
   delete json.model;
+  if (json.stream !== undefined && typeof json.stream !== "boolean") return "invalid-stream" as const;
+  const operation = json.max_tokens === 0 && !json.stream ? "invoke" : "invoke-with-response-stream";
   delete json.stream;
+  delete json.service_tier;
   json.anthropic_version = "bedrock-2023-05-31";
-  return { url: `https://${host}/model/${rfc3986(target)}/invoke-with-response-stream`, model: target, body: Buffer.from(JSON.stringify(json)) };
+  return { url: `https://${host}/model/${rfc3986(target)}/${operation}`, model: target, body: Buffer.from(JSON.stringify(json)) };
 }
 
 function nativeEvent(ev: Record<string, unknown>) {
