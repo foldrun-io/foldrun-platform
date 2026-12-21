@@ -1,6 +1,6 @@
 // The public, streamed Messages opt-in. Resolve the caller's catalogue before
 // the ordinary server-tool loop decides what can be searched, run and charged.
-import { ServerToolRefusal, serverToolsOf, toolSet } from "./server-tools.ts";
+import { SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, toolSet } from "./server-tools.ts";
 import { loadedInConversation } from "./tool-search.ts";
 
 type Json = Record<string, unknown>;
@@ -92,8 +92,16 @@ export function addTools(body: Json, offered: string[], native: boolean) {
   }
   // The advisor needs the caller's choice of model and is never deferred: it is
   // not one foldrun can add on its own.
-  const addable = offered.filter((type) => !type.startsWith("advisor_"));
-  for (const { type, name } of serverToolsOf({ tools: addable.map((type) => ({ type })) }) ?? []) {
+  // The header lists all versions. Add only the newest per kind, leaving the
+  // caller's explicit versions alone. Search itself is selected above.
+  const latest = new Map<string, string>();
+  for (const type of offered) {
+    const kind = SERVER_TOOL_TYPES[type];
+    if (kind === "advisor" || kind === "tool_search") continue;
+    if (type > (latest.get(kind) ?? "")) latest.set(kind, type);
+  }
+  const addable = Array.from(latest.values(), (type) => ({ type }));
+  for (const { type, name } of serverToolsOf({ tools: addable }) ?? []) {
     if (!names.has(name)) tools.push({ type, name, defer_loading: true });
   }
   const configs = serverToolsOf({ tools })!;

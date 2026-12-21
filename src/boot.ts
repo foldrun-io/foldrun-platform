@@ -759,7 +759,7 @@ async function startLoopsOnce(): Promise<void> {
       if (!x.extractConfigured() && !toolsOnDemand()) return;
       const m = await import("./media-reads.ts");
       // In the account's extraction slot, held while the parser reads (its pod kept up while it does).
-      // The options and the parser's facts travel in the row for foldrun_extract (FOL-519); a gateway call's
+      // The options and the parser's facts travel in the row for file_extract (FOL-519); a gateway call's
       // attached files send none and read only the text.
       // A paid read (FOL-569) is held and charged here, on the payer its row names; a row with none is a gateway
       // call's attached files (media: text, not charged) or an install that does not charge.

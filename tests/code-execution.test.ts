@@ -52,7 +52,7 @@ test("code_execution: its three dated types are one tool named code_execution, r
   // The legacy Python-only one is not this tool: refused, never passed on.
   assert.throws(() => st.serverToolsOf({ tools: [{ type: "code_execution_20250522", name: "code_execution" }] }), /not offered/);
   assert.ok(st.advertisedServerToolTypes().includes("code_execution_20260521"));
-  assert.ok(!st.advertisedServerToolTypes().includes("code_execution_20250825"), "the newest of a kind is said, the older still run");
+  assert.ok(st.advertisedServerToolTypes().includes("code_execution_20250825"));
   // code_run keeps its own name beside it.
   assert.equal(st.serverToolsOf({ tools: [EXEC, { type: "code_run_20261201", name: "code_run" }] })?.length, 2);
 });

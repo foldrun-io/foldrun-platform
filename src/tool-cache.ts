@@ -403,7 +403,7 @@ export function withToolCache(
     ...(runners.code ? { code: runners.code.bind(runners) } : {}),
     ...(runners.liveContainer ? { liveContainer: runners.liveContainer.bind(runners) } : {}),
     ...(runners.exec ? { exec: runners.exec.bind(runners) } : {}),
-    // foldrun_extract is not cached by URL: extractFile keeps each account's
+    // file_extract is not cached by URL: extractFile keeps each account's
     // text by the file's hash, and the same URL may serve a new file.
     ...(runners.extract ? { extract: runners.extract.bind(runners) } : {}),
     // docs_read is not cached here: Context7 keeps its own index fresh, and

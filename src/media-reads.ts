@@ -12,7 +12,7 @@
 // one process) the rows live in this process. Switched on for a gateway by FOLDRUN_MEDIA_READ_VIA=worker, set only
 // where a worker reads (the cluster's tools-on-demand component): elsewhere nothing would ever claim a row.
 //
-// A paid read (foldrun_extract where extraction is charged, FOL-569) carries its payer in `charge` and waits as
+// A paid read (file_extract where extraction is charged, FOL-569) carries its payer in `charge` and waits as
 // `queued_paid`, a state a worker older than FOL-569 never claims: it is held and charged by the worker that reads
 // it (extract.ts extractFile), never read free by one that cannot charge it. Past its deadline it fails, free.
 
@@ -36,7 +36,7 @@ const PER_WORKER = 2;
  *  sees that the text was cut, and never megabytes in a row (Codex). */
 export const MEDIA_READ_TEXT_MAX = 200 * 1024 + 64;
 /** The most a row's bytes may weigh, base64 as they are kept (the door's own request limit, 32 MiB): a
- *  gateway call's attached files are under it already; foldrun_extract's downloads are held to it. */
+ *  gateway call's attached files are under it already; file_extract's downloads are held to it. */
 export const MEDIA_READ_DATA_MAX = 32 * 1024 * 1024;
 /** The raw bytes that fit MEDIA_READ_DATA_MAX once base64-encoded. */
 export const MEDIA_READ_RAW_MAX = Math.floor((MEDIA_READ_DATA_MAX * 3) / 4);
@@ -47,7 +47,7 @@ type State = "queued" | "queued_paid" | "queued_batch" | "running" | "done" | "f
 const LIVE: State[] = ["queued", "queued_paid", "queued_batch", "running"];
 /** Who pays for a read (FOL-569): the gateway round's payer, as the meter takes it. */
 export interface ReadCharge { who: CallWho; provider: SupplyProviderName; batchAttempt?: string }
-/** The parser's facts about a file, beside its text (foldrun_extract, FOL-519). */
+/** The parser's facts about a file, beside its text (file_extract, FOL-519). */
 export interface ReadFacts {
   kind?: string;
   format?: string;

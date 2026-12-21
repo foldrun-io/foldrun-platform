@@ -65,7 +65,7 @@ test("sayInBrand: CloudAgent's name and koder's commands; protocol names, other 
   } finally {
     process.env.FOLDRUN_CLOUDAGENT_SITE_URL = site;
   }
-  for (const kept of ["send x-foldrun-customer", "the foldrun_review tool", "set FOLDRUN_TOKEN", "foldrun-ignore", "see https://dash.example/foldrun/x", "a@foldrun.io"]) assert.equal(ca(kept), kept, kept);
+  for (const kept of ["send x-foldrun-customer", "the code_review tool", "set FOLDRUN_TOKEN", "foldrun-ignore", "see https://dash.example/foldrun/x", "a@foldrun.io"]) assert.equal(ca(kept), kept, kept);
   assert.equal(words.sayInBrand("foldrun's Claude models", "foldrun"), "foldrun's Claude models");
   // Codex r2: docs_read's library name stays a value; prose with a comma still speaks the brand.
   assert.equal(ca("each a name (foldrun, next.js) or a Context7 id"), "each a name (foldrun, next.js) or a Context7 id");

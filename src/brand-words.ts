@@ -9,7 +9,7 @@
 // This rewrites only text the platform wrote, and only for CloudAgent: the
 // brand's name for the word, koder for a command, CloudAgent's docs for a
 // link to foldrun's. Protocol names a program sends or reads keep their
-// spelling (x-foldrun-customer, FOLDRUN_TOKEN, foldrun_review, foldrun-ignore,
+// spelling (x-foldrun-customer, FOLDRUN_TOKEN, code_review, foldrun-ignore,
 // error.foldrun), as does anything inside an address or a path. foldrun's
 // text is returned as it is, byte for byte.
 
