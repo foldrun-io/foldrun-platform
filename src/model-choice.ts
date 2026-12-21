@@ -346,11 +346,14 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
   return out;
 }
 
-/** Whether the platform can carry a provider's calls now: its key (set in
- *  the console, model-keys.ts), or one of the operator's subscription logins
- *  for it (billing().providerLogins, FOL-549). Either is admitted, priced and
- *  metered the same way at the door. */
+/** Platform credentials only. The catalogue checks each tenant's wallet
+ *  route separately with walletSupplyFor. */
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
+  return nonPoolCredentialSet(provider) || (provider === "anthropic" && claudePoolReady());
+}
+
+/** The Claude pool has separate routing and fallback rules at the run door. */
+function nonPoolCredentialSet(provider: SupplyProviderName): boolean {
   // Bedrock: no key — the gateway and egress pods sign with their own AWS
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
   // inventory names approved models. The door checks its own invoke
@@ -367,14 +370,14 @@ export function supplyCredentialSet(provider: SupplyProviderName): boolean {
 }
 
 /** Why a provider cannot be offered now, or null when it can: listed, the
- *  platform can carry its calls (its key or a login, supplyCredentialSet), and (except Anthropic, whose tier words the
+ *  platform can carry its calls (its key or an eligible login), and (except Anthropic, whose tier words the
  *  runtime knows) its tiers are set. */
 export function providerUnavailable(provider: SupplyProviderName, door: SupplyDoor = "messages"): string | null {
   if (!offeredProviders().includes(provider)) return `${provider} is not offered on this platform`;
   // A cloud Claude request must reach the door for its credit decision
   // and availability response even when no login or Anthropic key exists.
   if (door === "run" && provider === "anthropic" && walletBedrockEnabled()) return null;
-  if (!supplyCredentialSet(provider) && !(door === "run" && provider === "anthropic" && claudePoolReady() && process.env.FOLDRUN_MODEL_DOOR === "1")) return `${provider} is not available on this platform right now`;
+  if (!nonPoolCredentialSet(provider) && !(door === "run" && provider === "anthropic" && claudePoolReady() && process.env.FOLDRUN_MODEL_DOOR === "1")) return `${provider} is not available on this platform right now`;
   if (provider !== "anthropic" && provider !== "bedrock" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
   // Bedrock is spoken only at foldrun's door: a step must go there (Codex review).
   if (provider === "bedrock" && process.env.FOLDRUN_MODEL_DOOR !== "1") return `${SUPPLY_TITLES.bedrock}'s models run only through foldrun's model door, which this platform has not turned on`;
@@ -387,7 +390,7 @@ export function providerUnavailable(provider: SupplyProviderName, door: SupplyDo
  *  not push out a provider that works (Codex). */
 export function availableProviders(door: SupplyDoor = "messages"): SupplyProviderName[] {
   const all = (Object.keys(SUPPLY_PROVIDERS) as SupplyProviderName[]).filter((p) => providerUnavailable(p, door) === null);
-  const poolOnly = (p: SupplyProviderName) => p === "anthropic" && !supplyCredentialSet(p);
+  const poolOnly = (p: SupplyProviderName) => p === "anthropic" && !nonPoolCredentialSet(p);
   return [...all.filter((p) => !poolOnly(p)), ...all.filter(poolOnly)];
 }
 
@@ -779,9 +782,6 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     spent = 0;
   }
   const prices = hosted ? (billing().modelPriceList?.() ?? []).filter((row) => !isFastPriceRow(row.provider, row.model)) : [];
-  // Through the API a model is named outright: offered and its key here is
-  // enough, no tier map (Codex review, round 5).
-  const apiReady = new Set(hosted ? offeredProviders().filter((p) => supplyCredentialSet(p)) : []);
   const ready = new Set(providers.filter((p) => p.available).map((p) => p.name));
   // The cloud pays from the wallet (owner, 16 Dec 2026): a run's model is
   // never on the plan, whatever the subscription; the step fields below say
@@ -789,6 +789,10 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // operator's credential (the console lever) keeps its old reading until
   // it moves to the waiver.
   const cloudRule = hosted && !platformKeyAllowedFor(tenant, true);
+  const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
+  // Only managed wallets check each model's pool eligibility below.
+  // The API names models directly, so it needs no tier map.
+  const apiReady = new Set(hosted ? offeredProviders().filter(managed ? supplyCredentialSet : nonPoolCredentialSet) : []);
   const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
   const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";
   if (hosted && !cloudRule && onSubscription(tenant)) ready.add("anthropic");
@@ -846,7 +850,6 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const offer = bedrockOffer(p.provider, p.model);
-    const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
     const { supply } = walletSupplyFor(tenant, p.provider, offer);
     const walletReady = !managed || supply === "login-pool" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);

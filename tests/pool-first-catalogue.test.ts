@@ -25,7 +25,7 @@ const model = "claude-x";
 Object.assign(billing(), freeBilling, {
   enabled: () => true,
   toppedUpUsd: async () => 10,
-  providerLogins: () => new Set(["anthropic"]),
+  loginPool: () => ({}),
   modelPriceList: () => [{ provider: "anthropic", model, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: null, cacheWritePerMTok: null }],
 });
 const { foldrunModelsView, apiCatalogueModels } = await import("../src/model-choice.ts");
