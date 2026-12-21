@@ -74,7 +74,7 @@ import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { assertFundedRoute, type FundedRoute } from "./funded-route.ts";
-import { walletBedrockEnabled, platformKeyAllowedFor, setting } from "./settings.ts";
+import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
@@ -2139,7 +2139,7 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
   const requests = (body as { requests?: unknown } | null)?.requests;
   if (!Array.isArray(requests)) return null;
   const seen = new Set<string>();
-  const funded = walletBedrockEnabled();
+  const bedrockEnabled = walletBedrockEnabled();
   for (const r of requests) {
     const params = (r as { params?: unknown } | null)?.params;
     if (!params || typeof params !== "object") continue;
@@ -2147,6 +2147,7 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
     if ("error" in route) continue;
     // Preflight only. Each queued item re-enters admission with the current grant.
     const asked = namedModel(route.body);
+    const funded = bedrockEnabled && usesBedrockSupply(route.provider);
     const metered = funded ? !!customer || !!who.requireCustomer : route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
       && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
     const seat = `${route.provider}:${route.fastMode ? "fast" : ""}:${metered ? "metered" : ""}`;
@@ -2693,7 +2694,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!walletBedrockEnabled() && !supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
+  if (!(usesBedrockSupply(target.provider) && walletBedrockEnabled()) && !supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -3118,7 +3119,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (res instanceof CaptureResponse) res.meterWho = { who: who.grant.credential === "login" ? loginTools(meterAs) : meterPaid, provider };
   // Free routes keep their existing standing checks. Only genuinely
   // operator-funded work may use the operator credential outside admission.
-  const enforce = pathname === "/v1/messages" && walletBedrockEnabled();
+  const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && walletBedrockEnabled();
   const funded = enforce && !(opts.operatorRun && !opts.operatorMetered);
   const cloudLease = billing().enabled() && opts.fromLease !== undefined && !opts.operatorRun;
   if (cloudLease || (billing().enabled() && opts.secondModel && !opts.operatorRun) || (funded && (opts.fromLease || opts.secondModel))) {

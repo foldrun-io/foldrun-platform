@@ -1045,6 +1045,11 @@ export function anthropicViaGateway(tenant: string, now = settingsLeaseNow()): b
   return !!snap && now - snap.at <= PLATFORM_KEY_MAX_AGE_MS && snap.gatewayAccounts.has(tenant);
 }
 
+/** Other catalogue providers keep their own credentials and transport. */
+export function usesBedrockSupply(provider: string): boolean {
+  return provider === "anthropic" || provider === "bedrock";
+}
+
 /** Registered only by the hosted build. Snapshot once for each inference. */
 export function walletBedrockEnabled(): boolean {
   return !!settingDef("models.wallet_bedrock") && setting("models.wallet_bedrock") === true;

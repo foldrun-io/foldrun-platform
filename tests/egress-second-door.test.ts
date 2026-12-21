@@ -21,6 +21,7 @@ const { egressHooks, parseSecondDoorPath, startEgressProxy, stopEgressProxy } = 
 const gw = await import("../src/model-gateway.ts");
 const usage = await import("../src/model-usage.ts");
 const { setSupplyLeversForTest } = await import("../src/settings.ts");
+await (await import("./legacy-wallet.ts")).useLegacyWalletRouting();
 
 type Json = Record<string, unknown>;
 const T = "t".repeat(24);

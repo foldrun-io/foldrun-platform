@@ -611,7 +611,7 @@ for (const [scenario, decision, status] of [
   ["weekly or Fable limit", "wallet", 503], ["wallet only", "only", 503],
   ["empty credits", "empty", 402], ["spending limit", "limit", 402],
   ["unreadable allowance", "unreadable", 503], ["disabled model", "disabled", 402],
-  ["unmapped provider", "unmapped", 503], ["unsupported field", "unsupported", 400],
+  ["unsupported field", "unsupported", 400],
 ] as const) test(`funded route: ${scenario}`, async t => {
   await enableWalletBedrock(t);
   let locked = false;
@@ -652,7 +652,6 @@ for (const [scenario, decision, status] of [
   });
   const result = await request("/v1/messages", {
     ...message,
-    ...(decision === "unmapped" ? { model: "openai/gpt-x" } : {}),
     ...(decision === "unsupported" ? { service_tier: "priority" } : {}),
   }, scenario === "local Claude" ? { "user-agent": "claude-cli/2.0.0 (external, cli)", "x-app": "cli" } : {});
   assert.equal(result.status, status, JSON.stringify(result.body));
@@ -670,8 +669,27 @@ for (const [scenario, decision, status] of [
   } else {
     assert.ok(rows.every(r => r.costUsd === 0 && r.status !== "open"));
     if (decision === "empty" || decision === "limit") assert.deepEqual(result.body.error, creditError(true));
-    if (["monthly", "wallet", "only", "unmapped"].includes(decision)) assert.match(result.body.error.message, /not available yet/);
+    if (["monthly", "wallet", "only"].includes(decision)) assert.match(result.body.error.message, /not available yet/);
   }
+});
+
+test("wallet routing leaves configured OpenAI calls on OpenAI", async t => {
+  await enableWalletBedrock(t);
+  await switchGateway(t);
+  setup(t, { key: p => p === "openai" ? "openai-key" : null, planCover: async () => null });
+  let sent = 0;
+  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+    sent++;
+    assert.equal(new Headers(init.headers).get("authorization"), "Bearer openai-key");
+    assert.match(String(url), /api.example.com\/v1\/responses/);
+    return Response.json({ id: "resp_1", output: [], usage: { input_tokens: 10, output_tokens: 5 } });
+  });
+  const result = await request("/v1/messages", { ...message, model: "openai/gpt-x" });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(sent, 1);
+  const rows = await modelRows();
+  assert.equal(rows.length, 1);
+  assert.ok(!rows[0].covered && rows[0].costUsd > 0);
 });
 
 test("funded route: simultaneous calls see pending cover and an upgrade inside the lock", async t => {
