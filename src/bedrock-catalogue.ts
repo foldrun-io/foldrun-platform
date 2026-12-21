@@ -1,5 +1,5 @@
 import { bedrockPages } from "./bedrock.ts";
-import { ormRequired } from "./db.ts";
+import { databaseEnabled, ormRequired } from "./db.ts";
 import { bedrockInventory } from "./schema.ts";
 import { announceSettings, bedrockSnapshot, loadSettings } from "./settings.ts";
 import type { ModelPrice } from "./model-gateway.ts";
@@ -107,6 +107,7 @@ export function providerFor(id: string) { return id.startsWith("anthropic.claude
 export function modelStatus(m: Discovery, a?: Approval) {
   if (m.missing) return "Unavailable";
   if (m.lifecycle === "LEGACY") return "Retiring";
+  if (a && !m.targets.some(t => t.id === a.target)) return "Unavailable";
   if (!m.streaming || !m.inputs.includes("TEXT") || !m.outputs.includes("TEXT") || !m.targets.length) return "Unsupported";
   if (!a) return "Discovered";
   const target = m.targets.find(t => t.id === a.target);
@@ -121,10 +122,11 @@ export function parseApprovals(text: string): Approvals {
   if (!rows || typeof rows !== "object" || Array.isArray(rows)) throw new Error("Expected Bedrock settings by foundation ID");
   const names = new Set<string>();
   for (const [id, a] of Object.entries(rows as Approvals)) {
-    if (!a || typeof a.enabled !== "boolean" || typeof a.verified !== "boolean" || typeof a.model !== "string" ||
+    if (!/^[a-zA-Z0-9][\w.:-]{0,199}$/.test(id) || !a || typeof a.enabled !== "boolean" || typeof a.verified !== "boolean" || typeof a.model !== "string" ||
         !/^[\w][\w.:-]{0,199}$/.test(a.model) || typeof a.target !== "string" || !/^[\w][\w.:-]{0,199}$/.test(a.target) ||
         (providerFor(id) === "anthropic" && publicModel({ id }) !== a.model)) throw new Error(`Invalid Bedrock mapping for ${id}`);
     strings(a.destinations);
+    if (a.over !== undefined && (!a.over || typeof a.over !== "object" || Array.isArray(a.over))) throw new Error("Invalid long prompt card");
     if (a.aliases !== undefined) strings(a.aliases);
     if (a.capabilities !== undefined) strings(a.capabilities);
     for (const v of [a.displayName, a.notes, a.family, a.restrictions]) if (v !== undefined && typeof v !== "string") throw new Error("Invalid model metadata");
@@ -141,7 +143,7 @@ export function parseApprovals(text: string): Approvals {
   return rows;
 }
 
-export function offers(snapshot = bedrockSnapshot()) {
+function buildOffers(snapshot: ReturnType<typeof bedrockSnapshot>) {
   const { inventory, config } = snapshot;
   if (!inventory || !config?.value) return [];
   let rows: Approvals;
@@ -155,6 +157,21 @@ export function offers(snapshot = bedrockSnapshot()) {
     return [{ provider: providerFor(m.id), model: a.model, target: a.target, price, approval: a }];
   });
 }
+// A settings refresh replaces both objects. No JSON parsing per token, call or picker row.
+let cached: { snapshot: ReturnType<typeof bedrockSnapshot>; rows: ReturnType<typeof buildOffers> } | undefined;
+export function offers(snapshot = bedrockSnapshot()) {
+  if (!cached || cached.snapshot.inventory !== snapshot.inventory || cached.snapshot.config !== snapshot.config) {
+    cached = { snapshot, rows: buildOffers(snapshot) };
+  }
+  return cached.rows;
+}
+
+/** File-only installs without discovery retain their existing tier mapping. */
+export function managedBedrock() {
+  const { inventory, config } = bedrockSnapshot();
+  return databaseEnabled() || !!inventory || !!config?.value;
+}
+
 export function bedrockOffer(provider: string, model: string) {
   return offers().find(o => o.provider === provider && o.model === model);
 }

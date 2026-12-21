@@ -36,9 +36,9 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer } from "./bedrock-catalogue.ts";
+import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, bedrockSnapshot, setting, supplyStanding } from "./settings.ts";
+import { anthropicViaGateway, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -244,7 +244,10 @@ let deps: GatewayDeps = realDeps;
 /** A model's price on foldrun's list, by the same lookup admitCall refuses
  *  with: the door's model list keeps only what this says yes to. */
 export function listedPrice(provider: SupplyProviderName, model: string): ModelPrice | null {
-  return isFastPriceRow(provider, model) ? null : bedrockOffer(provider, model)?.price ?? deps.price(provider, model);
+  if (isFastPriceRow(provider, model)) return null;
+  const approved = bedrockOffer(provider, model);
+  if (approved) return approved.price;
+  return provider === "bedrock" && managedBedrock() ? null : deps.price(provider, model);
 }
 
 /** In billing.model_prices, anthropic/fast:<model> has the same token,
@@ -1611,7 +1614,7 @@ async function admit(
   const planned = cover !== null || pooledClaude;
   // Price both possible outcomes before the allowance lock. Only the plan
   // quote may weigh subscription credit. Sell rates already include markup.
-  const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && (databaseEnabled() || !!bedrockSnapshot().inventory);
+  const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
   const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
   if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
@@ -1619,6 +1622,8 @@ async function admit(
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer.price)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
+  if (offer && offer.model !== quote.read.model) return { refuse: unavailable };
+  if (planQuote && "status" in planQuote && planQuote.code !== "model_unavailable") return { refuse: planQuote };
   const subscription = planQuote && !("status" in planQuote) ? planQuote : null;
   let { read, price, standardEstimate, requestedEstimate } = quote;
   const { estimate, trueBound, fastHold } = quote;
@@ -1711,7 +1716,11 @@ async function admit(
   };
   const outcome: Outcome = planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
-        if (!subscription) return onExtra(reasonOf(false, cover));
+        if (!subscription) {
+          // A wallet-only Claude version has no allowance valuation.
+          paidFromCredits = true;
+          return onExtra(PAYG_TOPUP_REASON);
+        }
         const again = await deps.planCover(who.tenant, provider, { model: read.model, estimateUsd: subscription.estimate, ...(pooledClaude ? { pooled: true } : {}) });
         if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
         if (again?.kind === "covered") return { held: await reserve(true, "plan") };

@@ -28,7 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
-import { offers, bedrockOffer } from "./bedrock-catalogue.ts";
+import { offers, bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -349,9 +349,9 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
   // Bedrock: no key — the gateway and egress pods sign with their own AWS
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
-  // tier map names the configured models. The door checks its own invoke
+  // inventory names approved models. The door checks its own invoke
   // capability and pod identity before listing or calling them.
-  if (provider === "bedrock") return bedrockInvokeEnabled() && (offers().some(o => o.provider === provider) || Object.keys(supplyTiers("bedrock")).length > 0);
+  if (provider === "bedrock") return bedrockInvokeEnabled() && (managedBedrock() ? offers().some(o => o.provider === provider) : Object.keys(supplyTiers("bedrock")).length > 0);
   if (provider === "anthropic" && walletBedrockEnabled() && bedrockInvokeEnabled() && offers().some(o => o.provider === provider)) return true;
   if (supplyKeySet(provider)) return true;
   try {
@@ -904,7 +904,7 @@ export async function apiCatalogueModels(tenant: string) {
   return availableCatalogueModels(view, "api")
     .filter((m) => m.provider !== "anthropic" || !!bedrockOffer(m.provider, m.model))
     .map((m) => ({
-      type: "model" as const, id: m.id, display_name: `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
+      type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
       provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),
       ...(m.aliases ? { aliases: m.aliases } : {}),
     }));
