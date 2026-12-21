@@ -92,6 +92,11 @@ test("legacy bundle pins are copied to immutable objects, once, and only with --
   // The second repo is published by a new writer between copy and repin.
   const moved = `object:${randomUUID()}:v9`;
   beforeRepin = async key => {
+    if (key.includes(legacy.id)) {
+      const available = await ormRequired().select().from(platformMarks).where(eq(platformMarks.key, key))
+        .for("update", { skipLocked: true });
+      assert.deepEqual(available, [], "the retirement worker cannot claim the copy during upload");
+    }
     if (!key.includes(raced.id)) return;
     await ormRequired().update(organizationRepos).set({ generation: 2, bundleVersion: moved }).where(eq(organizationRepos.id, raced.id));
   };

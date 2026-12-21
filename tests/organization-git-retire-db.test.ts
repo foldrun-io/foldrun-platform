@@ -128,17 +128,23 @@ test("deleting an organization retires its live, superseded and losing bundles",
   assert.deepEqual(await ormRequired().select().from(platformMarks).where(eq(platformMarks.tenant, tenant)), []);
 });
 
-test("deleting an organization removes its bundles on disk", opts, async () => {
+test("deleting an organization removes its bundles on disk", opts, async t => {
   delete process.env.FOLDRUN_STORAGE_DRIVER;
   const fs = await import("node:fs");
   const path = await import("node:path");
   const { dataRoot } = await import("../../foldrun-core/src/paths.ts");
-  const { organizationRepo, publishBundle } = await import("../src/organization-repo.ts");
+  const { organizationRepo, publishBundle, deleteOrganizationRepos, RepoRace } = await import("../src/organization-repo.ts");
   const { deleteTenant } = await import("../src/tenant-delete.ts");
   const tenant = `retiredisk${Date.now()}`;
   const repo = await publishBundle(await organizationRepo(tenant), "a".repeat(40), Buffer.from("one"), { actor: "test", projects: [] });
   const dir = path.join(dataRoot(), ".organization-repos", repo.id);
   assert.ok(fs.existsSync(dir));
+  const removal = t.mock.method(fs.promises, "rm", async () => { throw new Error("disk busy"); });
+  await assert.rejects(deleteOrganizationRepos(tenant), /disk busy/);
+  removal.mock.restore();
+  assert.ok(fs.existsSync(dir));
   await deleteTenant(tenant, { confirm: tenant, by: "test" });
-  assert.ok(!fs.existsSync(dir));
+  assert.ok(!fs.existsSync(dir), "retry still knows which directory to remove");
+  await assert.rejects(publishBundle(repo, "b".repeat(40), Buffer.from("late"), { actor: "test", projects: [] }), RepoRace);
+  assert.ok(!fs.existsSync(dir), "a stale publisher cannot recreate deleted history");
 });
