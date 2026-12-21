@@ -242,7 +242,7 @@ const ERR_TYPES: Record<number, string> = { 400: "invalid_request_error", 401: "
 interface Caller {
   tenant?: string;
   key?: string;
-  surface: "gateway" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code" | "search" | "fetch" | "debate";
+  surface: "gateway" | "egress" | "transcribe" | "usage" | "browse" | "review" | "docs" | "code" | "search" | "fetch" | "debate";
   /** The model the call names, once serveModelCall has read it (19 Nov
    *  2026): a `login_share` refusal said which key, not which model, and a
    *  plan's share is counted per model. An id, or the line drops it. */
@@ -2540,6 +2540,11 @@ function watchCall(req: http.IncomingMessage, res: http.ServerResponse, who: Gat
 }
 
 export async function serveModelCall(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
+  // A run's call through the egress proxy comes here without the door's own
+  // authentication, so nothing had named its caller: its refusals logged
+  // `gateway.refused` with no account (21 Dec 2026, supply_busy alarm, the
+  // runs could only be found by time). Name it here when the door has not.
+  if (!callers.has(res)) noteCaller(res, { tenant: who.tenant, key: who.keyId, surface: opts.fromLease ? "egress" : "gateway" });
   watchCall(req, res, who, opts);
   return serveModelCallRouted(req, res, who, opts);
 }
