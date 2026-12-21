@@ -2515,7 +2515,7 @@ export const mediaReads = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now()),
     startedAt: timestamp("started_at", { withTimezone: true }),
     finishedAt: timestamp("finished_at", { withTimezone: true }),
-    // foldrun_extract (FOL-519): the options the worker reads the file with
+    // file_extract (FOL-519): the options the worker reads the file with
     // (null: its defaults, as for a gateway call's attached files) …
     lang: text("lang"),
     ocr: text("ocr"),
@@ -2530,7 +2530,7 @@ export const mediaReads = pgTable(
     seconds: doublePrecision("seconds"),
     truncated: boolean("truncated"),
     warnings: jsonb("warnings"),
-    // FOL-569: who pays for a foldrun_extract read where extraction is charged ({who, provider}, the meter's
+    // FOL-569: who pays for a file_extract read where extraction is charged ({who, provider}, the meter's
     // CallWho); such a row waits as `queued_paid`, for a worker that holds and charges it. Null: read free.
     charge: jsonb("charge"),
   },

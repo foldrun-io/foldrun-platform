@@ -134,7 +134,7 @@ const SUPPLY_LIST = /^$|^(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|min
 /** A supply provider's tier map: `fast=<id>,default=<id>,max=<id>`, any of
  *  the three, each id a provider's model name (letters, digits, . _ - / :). */
 /** provider=provider/model pairs: for a first model of the provider on the
- *  left, the second model that answers foldrun_debate (FOL-416). */
+ *  left, the second model that answers model_debate (FOL-416). */
 const SECOND_MODELS = /^$|^(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|minimax|mimo|bedrock)=[a-z0-9-]{2,32}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(,(anthropic|openai|gemini|deepseek|moonshot|zai|qwen|minimax|mimo|bedrock)=[a-z0-9-]{2,32}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,79}){0,9}$/;
 const TIER_MAP = /^$|^(fast|default|max)=[A-Za-z0-9._\/:-]{1,80}(,(fast|default|max)=[A-Za-z0-9._\/:-]{1,80}){0,2}$/;
 /** A provider's map: the tier words, and a Claude family's own id (`fable=claude-fable-5-2`), which wins over its tier (FOL-753). */

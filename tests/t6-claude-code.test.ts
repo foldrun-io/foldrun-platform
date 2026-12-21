@@ -162,7 +162,7 @@ test("a search sees the account's advertised tools except removed and caller-own
     const { blocks } = await post({ ...base, tools: [own], messages });
     const found = (blocks[1].content as Json).tool_references as Json[];
     assert.deepEqual(found.map((t) => t.tool_name), [
-      "web_browse", "foldrun_debate", "foldrun_review", "file_extract", "docs_read", ...(enabled ? ["code_run"] : []),
+      "web_browse", "model_debate", "code_review", "file_extract", "docs_read", ...(enabled ? ["code_run"] : []),
     ]);
     assert.equal(blocks[2].type, "tool_use");
     assert.deepEqual(queries, []);

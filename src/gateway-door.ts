@@ -61,7 +61,6 @@ import { cache, rateLimit, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
-import { normalizeToolNames } from "./tool-names.ts";
 import { recordGatewayCallRow } from "./gateway-calls.ts";
 import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
@@ -1069,7 +1068,7 @@ const REVIEW_BODY_MAX = 1024 * 1024;
  *  of the change — `{model, summary, findings, dropped, usage}` out. The
  *  laptop's door for foldrun code's local review: koder gathers the diff
  *  itself, so its own model never has to write the patch out as tokens. The
- *  same reviewer, prompt, checks and meter as the foldrun_review server tool.
+ *  same reviewer, prompt, checks and meter as the code_review server tool.
  *  `model` names the reviewer; or `against` names the caller's own provider
  *  and the console's pair answers. An Idempotency-Key replays a finished
  *  review free. */
@@ -1686,7 +1685,7 @@ async function directCustomer(req: http.IncomingMessage, res: http.ServerRespons
   }
 }
 
-/** A debate, as foldrun_debate's: one call to a model of another provider, admitted, held and metered at that
+/** A debate, as model_debate's: one call to a model of another provider, admitted, held and metered at that
  *  model's own price for the key's payer (callSecondModel) — its one meter entry. An answer with no words was still
  *  paid for: failed, with its tokens. `unsent`: refused at the door before anything reached the model (no price or
  *  key here, the plan and wallet, the key's limits) — a refusal to answer as one, not a call that ran. */
@@ -2288,8 +2287,8 @@ export interface ModelCallOptions {
   /** The request body, already read (the server-tool loop reads it once and
    *  sends each round's own body). Absent: read from `req`. */
   body?: Buffer;
-  /** A call the door makes itself to a second model, for foldrun_debate and
-   *  foldrun_review (FOL-416, FOL-417): admitted and metered at the price
+  /** A call the door makes itself to a second model, for model_debate and
+   *  code_review (FOL-416, FOL-417): admitted and metered at the price
    *  list. A Claude second opinion can use the login pool, metered
    *  separately from the requesting round. */
   secondModel?: boolean;
@@ -2557,17 +2556,9 @@ export function fileReadFailure(res: http.ServerResponse, tenant: string, err: u
 
 async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions): Promise<void> {
   if (opts.method !== "POST" || (opts.pathname !== "/v1/messages" && opts.pathname !== "/v1/messages/count_tokens")) return serveModelCallOnce(req, res, who, opts);
-  let raw = opts.body ?? await readBody(req);
+  const raw = opts.body ?? await readBody(req);
   if (raw === "too-large" || raw.length > MAX_BODY) return fail(res, 413, `the request is over ${MAX_BODY / 1024 / 1024} MB`);
   const parsed = jsonObject(raw);
-  let names: ReturnType<typeof normalizeToolNames>;
-  try {
-    names = parsed ? normalizeToolNames(parsed) : undefined;
-  } catch (err) {
-    if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, "server_tool_not_offered");
-    throw err;
-  }
-  if (names) raw = Buffer.from(JSON.stringify(parsed));
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
   // Messages keeps fast speed for pricing and the advisor for local execution.
@@ -2617,7 +2608,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
       const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObject(ruled)! : json, offered,
         "provider" in route && route.provider === "anthropic");
       lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
-      return serveServerTools(req, res, who, opts, request, configs, null, names, { optIn, prepareRound });
+      return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
     }
     configs = serverToolsOf(json);
     const id = requestedContainer(json, configs);
@@ -2655,7 +2646,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
   if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
-  return serveServerTools(req, res, who, opts, json, configs, container, names);
+  return serveServerTools(req, res, who, opts, json, configs, container);
 }
 
 /** The request names Anthropic's code_execution among its tools. */
@@ -2664,7 +2655,7 @@ function namesCodeExecution(json: Record<string, unknown>): boolean {
 }
 
 /**
- * One call to a second model, for foldrun_debate and foldrun_review
+ * One call to a second model, for model_debate and code_review
  * (FOL-416, FOL-417): through serveModelCallOnce like any round — admitted,
  * held and metered at the model's list price for `payer` — with nothing of
  * the caller's request but `q` (no headers, no betas, no conversation), no
@@ -2831,7 +2822,7 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
 }
 
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
-  names: ReturnType<typeof normalizeToolNames>, added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
+  added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
@@ -2916,7 +2907,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
     ? { search: async () => ({ error: "unavailable" as const }), fetchPage: async () => ({ error: "unavailable" as const }) }
     : { search: base.search, fetchPage: base.fetchPage };
   const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer);
-  // foldrun_debate and foldrun_review (FOL-416, FOL-417): one call to a
+  // model_debate and code_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
   // and metered to the same key at the second model's own price, paid
   // from credits with no fee beside its tokens. A run's call through
@@ -2961,7 +2952,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
       },
       write(text) {
         if (res.destroyed || res.writableEnded) return;
-        const ok = res.write(names?.event(text) ?? text);
+        const ok = res.write(text);
         keep?.wrote(text);
         // The caller's socket is full: the loop waits, and so the round's
         // provider stream waits behind it, instead of piling up here.
@@ -3018,7 +3009,6 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   }
   log(done.ran, done.vias, false);
   if (res.destroyed || res.writableEnded) return;
-  if (!Buffer.isBuffer(done.body)) names?.message(done.body);
   // Once the keepalive has sent the headers, carry Retry-After verbatim in the error.
   const retryAfter = json.speed === "fast" && done.status === 429 && keep.committed() ? done.headers["retry-after"] : undefined;
   if (creditsInBody || retryAfter) {

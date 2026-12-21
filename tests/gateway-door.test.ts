@@ -4277,6 +4277,33 @@ test("Claude Code with /advisor on: foldrun runs the advisor (never sent on as a
   assert.match(refused, /kind=safeguards/);
 });
 
+test("Messages advertises all web versions and refuses unknown dates", async (t) => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_versions", { id: "versions" });
+  keys(table);
+  t.after(() => door.setGatewayKeyLookupForTests(null));
+  for (const stream of [false, true]) {
+    const type = "web_fetch_20990101";
+    const body = { model: "claude-x", stream, max_tokens: 100, tools: [{ type }], messages: [{ role: "user", content: "hi" }] };
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      url: "/v1/messages", method: "POST", complete: true, headers: { "x-api-key": "mda_versions" },
+    });
+    const res = new door.GatewayResponseForTests();
+    const output = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const raw = await output;
+    assert.equal(res.statusCode, 400, raw);
+    assert.match(raw, /not offered/);
+    const offered = res.getHeader("foldrun-server-tools")!.split(",");
+    for (const current of ["web_search_20250305", "web_search_20260209", "web_search_20260318", "web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318", "model_debate_20261127", "code_review_20261127"]) {
+      assert.ok(offered.includes(current), current);
+    }
+    assert.ok(!offered.includes(type));
+  }
+});
+
 // With a real Postgres (FOLDRUN_TEST_DATABASE_URL): the same call leaves a row and, while a trace is on, its tool input.
 test("a door call writes its row, and the trace keeps the tool input only while on (FOL-581)", { skip: !process.env.FOLDRUN_TEST_DATABASE_URL }, async (t) => {
   // postgres-live.test.ts drops every table of this database: take turns.

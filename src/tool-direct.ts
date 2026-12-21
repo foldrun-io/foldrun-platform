@@ -1,7 +1,7 @@
 // The direct tool routes' requests (FOL-520): POST /v1/search, /v1/fetch, /v1/debate, in the tool routes' one
 // envelope `{input, options}` (foldrun-infra docs/api-tool-endpoints-plan.md). Thin adapters over the server tools'
 // own engines, never a second implementation: search and fetch are the runners web_search and web_fetch use
-// (ToolRunners), debate is foldrun_debate's prompt and second model (callSecondModel, in gateway-door.ts).
+// (ToolRunners), debate is model_debate's prompt and second model (callSecondModel, in gateway-door.ts).
 //
 // What differs from the server tools is only what a conversation gave them: a direct fetch has no conversation to
 // take URLs from, so it takes any public http(s) URL the caller names, with the same domain lists and credential

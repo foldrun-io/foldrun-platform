@@ -430,15 +430,15 @@ export async function directFetch(
   return { page: { url: current, title, text: text.slice(0, opts.maxChars), mediaType: type || "text/plain", retrievedAt: (deps.now ?? (() => new Date()))().toISOString() }, via: "direct" };
 }
 
-// ------------------------------------------------------------ foldrun_extract (FOL-519)
+// ------------------------------------------------------------ file_extract (FOL-519)
 
-/** How long one foldrun_extract may take, download and reading together. */
+/** How long one file_extract may take, download and reading together. */
 export const EXTRACT_TOOL_MS = 180_000;
 /** The most a file the worker reads may weigh: its bytes travel base64 in a
  *  media_reads row, held to MEDIA_READ_DATA_MAX encoded (32 MiB), so 24 MiB raw. */
 export const EXTRACT_VIA_WORKER_MAX_BYTES = MEDIA_READ_RAW_MAX;
 
-/** Bytes this process may hold for foldrun_extract downloads at once
+/** Bytes this process may hold for file_extract downloads at once
  *  (FOLDRUN_EXTRACT_TOOL_INFLIGHT_MB, default 96): each call reserves its
  *  most before it downloads, so the caps on calls at once (16 an account,
  *  128 a process) never add up past the gateway's memory. */
@@ -531,7 +531,7 @@ export interface ExtractDeps {
 }
 
 /**
- * One foldrun_extract: the same limits as POST /v1/extract — its rate per
+ * One file_extract: the same limits as POST /v1/extract — its rate per
  * credential (`extract:<tenant>:<actor>`, ratePerMinute(); the actor is
  * `key:<id>`, the bucket /v1/extract counts that key in) and one of the
  * account's extraction places (withExtractSlot, accountCap()) — then the
