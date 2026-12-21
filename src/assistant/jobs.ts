@@ -74,11 +74,11 @@ const STALE_SECONDS = 150;
  *  and charged nothing: its follower gives up at FOLLOW_MS, and a reply run
  *  after that was charged to a person told to ask again. */
 export const QUEUE_WAIT_MS = 10 * 60_000;
-/** How long a follower waits for a reply that has not started. */
-const FOLLOW_MS = 15 * 60_000;
 /** How long a follower waits once the reply has started: its wall clock and
  *  a minute to write its charge and conversation. */
 const STARTED_FOLLOW_MS = (ASSISTANT_LIMITS.wallSeconds + 60) * 1000;
+// The started event can be lost, so budget for a last-minute claim up front.
+const FOLLOW_MS = QUEUE_WAIT_MS + STARTED_FOLLOW_MS;
 /** Event files are kept this long — enough to reconnect and read the end. */
 const EVENTS_KEEP_MS = 6 * 3600_000;
 
@@ -338,6 +338,7 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
       // job another worker took meanwhile is simply not ours.
       const { rows: candidates } = await t.execute<{ id: string; tenant: string }>(sql`
         SELECT id, tenant FROM assistant_jobs WHERE claimed_at IS NULL
+           AND enqueued_at >= now() - make_interval(secs => ${QUEUE_WAIT_MS / 1000})
          ORDER BY enqueued_at, id LIMIT 20`);
       const tried = new Set<string>();
       for (const c of candidates) {
@@ -347,9 +348,11 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
         if (!lock[0]?.ok) continue;
         const { rows: running } = await t.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM assistant_jobs WHERE tenant = ${c.tenant} AND claimed_at IS NOT NULL`);
         if ((running[0]?.n ?? 0) >= accountCap()) continue;
+        // The job may have aged out since the transaction began.
         const { rows } = await t.execute<JobRow>(sql`
           UPDATE assistant_jobs SET claimed_at = now(), heartbeat_at = now(), claimed_by = ${OWNER}
            WHERE id = ${c.id} AND claimed_at IS NULL
+             AND enqueued_at >= clock_timestamp() - make_interval(secs => ${QUEUE_WAIT_MS / 1000})
            RETURNING id, tenant, workspace, payload`);
         if (rows[0]) return toJob(rows[0]);
       }
@@ -375,6 +378,8 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     }
   }
   for (const name of names) {
+    const enqueuedAt = Number(name.split("-")[0]);
+    if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
     let job: AssistantJob;
     try {
       job = JSON.parse(fs.readFileSync(path.join(pending, name), "utf8")) as AssistantJob;
@@ -384,6 +389,7 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     if ((running.get(job.tenant) ?? 0) >= accountCap()) continue;
     try {
       // The rename is the claim: two workers cannot both win it.
+      if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
       fs.renameSync(path.join(pending, name), path.join(claimed, `${job.id}.json`));
       return job;
     } catch {
@@ -420,17 +426,17 @@ async function release(job: AssistantJob) {
   fs.rmSync(path.join(fileQueue("claimed"), `${job.id}.json`), { force: true });
 }
 
-/**
- * Replies no worker took within `maxWaitMs`: ended with an error, never run,
- * charged nothing. A worker does this before it claims, so a tier that was
- * down never comes back to run (and charge) replies nobody is waiting for.
- */
-export async function expireWaitingAssistantJobs(maxWaitMs = QUEUE_WAIT_MS): Promise<number> {
+// Leave excess jobs for the next sweep. Claims independently exclude them.
+const EXPIRY_BATCH = 8;
+async function takeExpiredJobs(maxWaitMs: number) {
   const q = databaseEnabled() ? orm() : null;
   const gone: { id: string; tenant: string }[] = [];
   if (q) {
     const { rows } = await q.execute<{ id: string; tenant: string }>(sql`
-      DELETE FROM assistant_jobs WHERE claimed_at IS NULL AND enqueued_at < now() - make_interval(secs => ${maxWaitMs / 1000})
+      DELETE FROM assistant_jobs WHERE id IN (
+        SELECT id FROM assistant_jobs WHERE claimed_at IS NULL AND enqueued_at < now() - make_interval(secs => ${maxWaitMs / 1000})
+        ORDER BY enqueued_at, id LIMIT ${EXPIRY_BATCH} FOR UPDATE SKIP LOCKED
+      )
       RETURNING id, tenant`);
     gone.push(...rows);
   } else {
@@ -450,12 +456,25 @@ export async function expireWaitingAssistantJobs(maxWaitMs = QUEUE_WAIT_MS): Pro
         // The removal is the claim: a worker that renamed it first runs it.
         fs.rmSync(file);
         gone.push({ id: job.id, tenant: job.tenant });
+        if (gone.length >= EXPIRY_BATCH) break;
       } catch {
         // taken meanwhile
       }
     }
   }
-  for (const g of gone) await appendJobEvent(g.tenant, g.id, { type: "error", error: "no assistant was free in time — nothing was charged. Ask again.", status: 503 });
+  return gone;
+}
+
+async function notifyExpiredJobs(gone: { id: string; tenant: string }[]) {
+  await Promise.all(gone.map((g) =>
+    appendJobEvent(g.tenant, g.id, { type: "error", error: "no assistant was free in time — nothing was charged. Ask again.", status: 503 })
+      .catch((err) => opsError("assistant.ended_unwritten", err, { jobId: g.id })),
+  ));
+}
+
+export async function expireWaitingAssistantJobs(maxWaitMs = QUEUE_WAIT_MS): Promise<number> {
+  const gone = await takeExpiredJobs(maxWaitMs);
+  await notifyExpiredJobs(gone);
   return gone.length;
 }
 
@@ -611,6 +630,7 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let lastReap = 0;
   let lastSweep = 0;
   let lastExpire = 0;
+  let notifying: Promise<void> | null = null;
   const body = async (abandoned: () => boolean): Promise<boolean> => {
     let answered = false;
     if (Date.now() - lastReap > 30_000) {
@@ -624,9 +644,13 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
       lastSweep = Date.now();
       sweepAssistantEvents();
     }
-    if (Date.now() - lastExpire > 5_000) {
-      const n = await expireWaitingAssistantJobs();
-      if (n) opsLog("warn", "assistant.waited_too_long", { count: n });
+    if (!notifying && Date.now() - lastExpire > 5_000) {
+      const gone = await takeExpiredJobs(QUEUE_WAIT_MS);
+      if (gone.length) {
+        opsLog("warn", "assistant.waited_too_long", { count: gone.length });
+        // Only one batch in flight, and Redis retries never hold up claims.
+        notifying = notifyExpiredJobs(gone).finally(() => { notifying = null; });
+      }
       lastExpire = Date.now();
     }
     while (!stopping && !abandoned() && held.size < concurrency) {
@@ -664,6 +688,12 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
       await settled();
       await Promise.allSettled([...held.values()]);
       clearInterval(beat);
+      if (notifying) {
+        // Give pending retries a chance to finish even if Redis is slow.
+        let timeout: NodeJS.Timeout | undefined;
+        await Promise.race([notifying, new Promise<void>((resolve) => (timeout = setTimeout(resolve, 5_000)))]);
+        clearTimeout(timeout);
+      }
       loop = null;
     },
   };

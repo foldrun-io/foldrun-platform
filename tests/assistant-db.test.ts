@@ -91,8 +91,10 @@ test("Postgres queue: oldest first, never twice, the account cap, and a dead cla
   assert.equal(left.rows[0].n, 0, "not put back in line");
 
   // A reply no worker took in time is ended unrun; a claimed one as old is not touched.
-  const waiting = one.find((j) => !ids.includes(j.id))!;
+  const waiting = job(`${T}waiting`);
+  await jobs.enqueueAssistantJob(waiting);
   await orm()!.execute(sql`UPDATE assistant_jobs SET enqueued_at = now() - interval '11 minutes' WHERE id IN (${waiting.id}, ${burst[1].id})`);
+  assert.equal(await jobs.claimAssistantJob(), null, "an overdue job cannot be claimed between sweeps");
   assert.equal(await jobs.expireWaitingAssistantJobs(), 1, "only the unclaimed one");
   const ended = (await jobs.readJobEvents(waiting.tenant, waiting.id)).events.at(-1) as { type: string; error: string };
   assert.equal(ended.type, "error");
