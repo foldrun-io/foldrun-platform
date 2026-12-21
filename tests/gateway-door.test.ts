@@ -4643,3 +4643,79 @@ test("organization RPM spans keys, excludes counts and falls back on plan errors
   await fallback.done;
   assert.equal(fallback.res.statusCode, 200, "an unreadable plan limit fails open on the platform default, never refuses");
 });
+
+async function approvedModel(t: import("node:test").TestContext, id: string, model: string, aliases: string[] = []) {
+  const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
+  const target = "us." + id;
+  const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+  const value = JSON.stringify({ [id]: { model, aliases, target, enabled: true, verified: true,
+    destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } });
+  setBedrockSnapshotForTest({ synced: "today", models: [{
+    id, arn: "arn", name: model, provider: "test", lifecycle: "ACTIVE", streaming: true,
+    inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+    targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+  }] }, { key: "models.bedrock", version: 1, value, updatedBy: "owner", updatedAt: "today" });
+  t.after(() => setBedrockSnapshotForTest());
+}
+
+test("approved aliases cannot redirect pinned subscription models", async t => {
+  await approvedModel(t, "anthropic.claude-new", "claude-new", ["claude-old", "latest"]);
+  const { billing } = await import("../src/billing.ts");
+  const b = billing(), prior = b.modelPriceList;
+  t.after(() => { b.modelPriceList = prior; });
+  b.modelPriceList = () => [{ provider: "anthropic", model: "claude-old", ...PRICE }];
+  for (const [name, expected] of [["claude-old", "claude-old"], ["latest", "claude-new"]]) {
+    const route = door.routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "anthropic/" + name })));
+    assert.ok("body" in route);
+    assert.equal(JSON.parse(route.body!.toString()).model, expected);
+  }
+});
+
+test("approved second opinions reserve and settle the sell price once", async t => {
+  await approvedModel(t, "amazon.example", "example");
+  const { billing } = await import("../src/billing.ts");
+  const b = billing(), prior = b.modelChargeOf;
+  b.modelChargeOf = usd => 1.2 * usd;
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "s", expiresAt: Date.now() + 600000 }));
+  t.after(() => { b.modelChargeOf = prior; setBedrockCredentialsForTests(undefined); });
+  const { DEBATE_SYSTEM, debatePrompt } = await import("../src/server-tools.ts");
+  const input = { topic: "Which?" };
+  const made = debatePrompt(input);
+  assert.ok("prompt" in made);
+  const budget = (Buffer.byteLength(DEBATE_SYSTEM + made.prompt) + 64 + 4096) * 2 / 1e6;
+  await withDoor({}, {}, async () => {
+    let settled: number | null = null;
+    const result = await door.secondOpinionOfRun({
+      req: {} as http.IncomingMessage, who: { keyId: "key", tenant: "acme", grant: { capUsd: null, dailyUsd: null } },
+      payer: { tenant: "acme", kind: "coding" }, customer: null, testRun: false, isGone: () => false,
+      firstProvider: "anthropic", model: "bedrock/example", tools: ["debate"],
+      reserve: async (_, worst) => {
+        assert.equal(worst, budget);
+        return { ok: true, settle: async usd => { settled = usd; } };
+      },
+    }, { tool: "debate", input, max_usd: budget });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(settled, (1000 + 500 + 100 + 2000) * 2 / 1e6);
+  });
+});
+
+test("approved Converse models retain target cache restrictions under public names", async t => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_br", { id: "kbr" });
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "s", expiresAt: Date.now() + 600000 }));
+  t.after(() => setBedrockCredentialsForTests(undefined));
+  await withDoor({ deps: { price: (_, m) => m.includes("grok") ? { ...PRICE, cacheWritePerMTok: null } : PRICE } }, table, async ({ url, up }) => {
+    for (const [id, keepText, keepTool] of [["moonshotai.kimi-k3", false, false], ["amazon.ergo-1.0", true, false],
+      ["xai.grok-4.7", false, false], ["amazon.nova", true, true]] as const) {
+      await approvedModel(t, id, "renamed");
+      const cache_control = { type: "ephemeral" };
+      const res = await fetch(url + "/v1/messages", { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_br" },
+        body: JSON.stringify({ model: "bedrock/renamed", max_tokens: 100, messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control }] }],
+          tools: [{ name: "A", input_schema: { type: "object" }, cache_control }] }) });
+      assert.equal(res.status, 200, await res.text());
+      const sent = JSON.parse(up.seen.at(-1)!.body);
+      assert.equal(JSON.stringify(sent.messages).includes("cachePoint"), keepText, id);
+      assert.equal(JSON.stringify(sent.toolConfig).includes("cachePoint"), keepTool, id);
+    }
+  });
+});

@@ -39,7 +39,7 @@ import { sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { listen, listening } from "./pg-listen.ts";
-import { platformSettings, settingsHeartbeat } from "./schema.ts";
+import { bedrockInventory, platformSettings, settingsHeartbeat } from "./schema.ts";
 import { rangeListError } from "./ip-ranges.ts";
 
 export type SettingType = "number" | "integer" | "boolean" | "string";
@@ -413,7 +413,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "models.supply.qwen.tiers", env: "FOLDRUN_MODEL_SUPPLY_QWEN_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Alibaba Qwen tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: Alibaba Qwen is not offered.", owner: true },
   { key: "models.supply.minimax.tiers", env: "FOLDRUN_MODEL_SUPPLY_MINIMAX_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "MiniMax tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: MiniMax is not offered.", owner: true },
   { key: "models.supply.mimo.tiers", env: "FOLDRUN_MODEL_SUPPLY_MIMO_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Xiaomi MiMo tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: Xiaomi MiMo is not offered.", owner: true },
-  { key: "models.supply.bedrock.tiers", env: "FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Amazon Bedrock tiers", help: "fast=<model id>,default=<model id>,max=<model id>, each a Bedrock inference profile id. Empty: Amazon Bedrock is not offered.", owner: true },
+  { key: "models.supply.bedrock.tiers", env: "FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Amazon Bedrock tiers", help: "fast=<model id>,default=<model id>,max=<model id>, for legacy clients. Manage hosted targets and prices in Models → Amazon Bedrock.", owner: true },
   // A second model for a second opinion (FOL-416, owner 27 Nov 2026): never the first model's own provider.
   { key: "models.second", env: "FOLDRUN_MODEL_SECOND", type: "string", pattern: SECOND_MODELS, maxLength: 900, default: null, group: "billing", label: "Second models", help: "Which model of another provider answers the debate tool when a request names none: <first model's provider>=<provider>/<model>, comma-separated, e.g. anthropic=openai/<model>,openai=anthropic/<model>. A pair that names the same provider on both sides is never used. Its calls are billed from the price list like any other. Empty: a request must name the model itself.", owner: true },
   { key: "models.supply.default_provider.plan", env: "FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN", type: "string", pattern: /^$|^[a-z]{2,20}$/, maxLength: 20, default: null, group: "billing", label: "Default provider for organizations with a plan", help: "A provider of foldrun's models (deepseek, moonshot, …). An organization with a live plan that holds no model key of its own and never chose a source runs its steps on this provider, metered from its bought credit. Where the provider cannot be had (no key, no tiers, foldrun's models off or refused to the organization, no bought credit) the organization runs as before. Empty: nothing changes.", owner: true },
@@ -689,6 +689,7 @@ export interface SettingRow {
 }
 
 interface Snapshot {
+  inventory?: import("./bedrock-catalogue.ts").Inventory;
   rows: Map<string, SettingRow>;
   /** Committed revision of settings and grants. The file store has no revision. */
   revision: bigint | null;
@@ -864,6 +865,7 @@ async function readSnapshot(on?: Db) {
   const rows = await readSettingRows(on);
   const keys = await readPlatformKeyAccounts(on);
   return {
+    inventory: on ? (await on.select().from(bedrockInventory))[0]?.snapshot : undefined,
     revision,
     rows: new Map(rows.map((r) => [r.key, r])),
     version: rows.reduce((n, r) => Math.max(n, r.version), 0),
@@ -1276,4 +1278,17 @@ export function haltedAccount(tenant: string, workspace?: string): { kind: "susp
   const w = workspace ? h.workspaces.get(workspace) : undefined;
   if (w) return { kind: "paused", message: `project ${workspace} is paused${w.by ? ` by ${w.by}` : ""}${w.reason ? `: ${w.reason}` : ""}` };
   return null;
+}
+
+
+export function bedrockSnapshot() {
+  return { inventory: reg.snap?.inventory, config: reg.snap?.rows.get("models.bedrock") };
+}
+
+/** Install a discovered snapshot without a live control plane in gateway tests. */
+export function setBedrockSnapshotForTest(inventory?: import("./bedrock-catalogue.ts").Inventory, config?: SettingRow) {
+  if (!reg.snap) throw new Error("Load settings before installing test inventory");
+  reg.snap.inventory = inventory;
+  if (config) reg.snap.rows.set("models.bedrock", config);
+  else reg.snap.rows.delete("models.bedrock");
 }

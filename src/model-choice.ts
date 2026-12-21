@@ -28,6 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
+import { offers, bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -303,6 +304,12 @@ export function resolveCatalogueFamily(
   prices?: readonly CustomerModelPrice[],
 ): string | undefined {
   const family = name.toLowerCase();
+  const approved = offers().find(o => o.provider === provider && (o.approval.aliases?.includes(name) || (o.approval.familyDefault && o.approval.family === name)));
+  if (approved && offeredProviders().includes(provider)) {
+    const catalog = prices ?? billing().modelPriceList?.() ?? [];
+    if (catalog.some(p => p.provider === provider && p.model === name)) return undefined;
+    return approved.model;
+  }
   if (MODEL_FAMILY_PROVIDERS.get(family) !== provider || !offeredProviders().includes(provider)) return undefined;
   let newest: { model: string; version: string } | undefined;
   for (const { provider: listedProvider, model } of prices ?? billing().modelPriceList?.() ?? []) {
@@ -346,9 +353,10 @@ export function supplyTiers(provider: SupplyProviderName): SupplyTiers {
 export function supplyCredentialSet(provider: SupplyProviderName): boolean {
   // Bedrock: no key — the gateway and egress pods sign with their own AWS
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
-  // tier map names the configured models. The door checks its own invoke
+  // inventory names approved models. The door checks its own invoke
   // capability and pod identity before listing or calling them.
-  if (provider === "bedrock") return bedrockInvokeEnabled() && Object.keys(supplyTiers("bedrock")).length > 0;
+  if (provider === "bedrock") return bedrockInvokeEnabled() && (managedBedrock() ? offers().some(o => o.provider === provider) : Object.keys(supplyTiers("bedrock")).length > 0);
+  if (provider === "anthropic" && walletBedrockEnabled() && bedrockInvokeEnabled() && offers().some(o => o.provider === provider)) return true;
   if (supplyKeySet(provider)) return true;
   try {
     return billing().providerLogins?.()?.has(provider) === true;
@@ -366,7 +374,7 @@ export function providerUnavailable(provider: SupplyProviderName, door: SupplyDo
   // and availability response even when no login or Anthropic key exists.
   if (door === "run" && provider === "anthropic" && walletBedrockEnabled()) return null;
   if (!supplyCredentialSet(provider) && !(door === "run" && provider === "anthropic" && claudePoolReady() && process.env.FOLDRUN_MODEL_DOOR === "1")) return `${provider} is not available on this platform right now`;
-  if (provider !== "anthropic" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
+  if (provider !== "anthropic" && provider !== "bedrock" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
   // Bedrock is spoken only at foldrun's door: a step must go there (Codex review).
   if (provider === "bedrock" && process.env.FOLDRUN_MODEL_DOOR !== "1") return `${SUPPLY_TITLES.bedrock}'s models run only through foldrun's model door, which this platform has not turned on`;
   return null;
@@ -675,7 +683,7 @@ function supplyAnswer(tenant: string, provider: SupplyProviderName, model: strin
   const ceilings: Record<string, number> = {};
   for (const id of [...Object.values(tiers), ...(model ? [model] : [])]) {
     const resolved = id ? resolveCatalogueFamily(provider, id) ?? id : undefined;
-    const max = resolved ? billing().modelPrice?.(provider, resolved)?.maxOutputTokens : undefined;
+    const max = resolved ? (bedrockOffer(provider, resolved)?.price ?? billing().modelPrice?.(provider, resolved))?.maxOutputTokens : undefined;
     if (id && max) ceilings[id] = max;
   }
   return { kind: "foldrun", provider: choice.provider, tiers, ...(Object.keys(ceilings).length ? { ceilings } : {}) };
@@ -823,6 +831,13 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     const id = `${provider}/${model}`;
     aliasesById.set(id, [...(aliasesById.get(id) ?? []), family]);
   }
+  for (const { provider, model, approval } of offers()) {
+    const id = provider + "/" + model;
+    const names = [...aliasesById.get(id) ?? [], ...approval.aliases ?? []];
+    if (approval.familyDefault && approval.family) names.push(approval.family);
+    const aliases = names.filter(name => !prices.some(p => p.provider === provider && p.model === name));
+    if (aliases.length) aliasesById.set(id, [...new Set(aliases)]);
+  }
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const wo = walletOnlyProvider(p.provider);
@@ -879,9 +894,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
  *  its own signing identity. An API call is signed by this process. */
 export function availableCatalogueModels(view: FoldrunModelsView, via: "steps" | "api"): CatalogModel[] {
   if (view.refused) return [];
-  return view.catalog.filter((m) => via === "steps"
-    ? m.available
-    : m.api.available && (m.provider !== "bedrock" || bedrockReady()));
+  return view.catalog.filter(m => {
+    if (via === "steps") return m.available;
+    if (!m.api.available) return false;
+    const walletClaude = m.provider === "anthropic" && !m.api.covered && walletBedrockEnabled() && bedrockOffer(m.provider, m.model);
+    return (m.provider !== "bedrock" && !walletClaude) || bedrockReady();
+  });
 }
 
 /** The catalogue's models other than Claude's that an account key can call
@@ -892,9 +910,9 @@ export async function apiCatalogueModels(tenant: string) {
   if (edition() !== "hosted") return [];
   const view = await foldrunModelsView(tenant);
   return availableCatalogueModels(view, "api")
-    .filter((m) => m.provider !== "anthropic")
+    .filter((m) => m.provider !== "anthropic" || !!bedrockOffer(m.provider, m.model))
     .map((m) => ({
-      type: "model" as const, id: m.id, display_name: `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
+      type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
       provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),
       ...(m.aliases ? { aliases: m.aliases } : {}),
     }));
