@@ -32,7 +32,7 @@ import { accountDir } from "../../../foldrun-core/src/store.ts";
 import { dataRoot } from "../../../foldrun-core/src/paths.ts";
 import { databaseEnabled, orm, tx, poolStats, resetPool } from "../db.ts";
 import { cache, cacheConnected } from "../cache.ts";
-import { askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
+import { ASSISTANT_LIMITS, askAssistant, type AssistantEvent, type AssistantRequest, type AssistantResult } from "./engine.ts";
 import { saveConversation, type StoredMessage } from "./conversations.ts";
 import { settingText } from "../settings.ts";
 import { markGet, markPut, marksInDatabase } from "../marks.ts";
@@ -70,6 +70,15 @@ export const WORKER_CONCURRENCY = Number(process.env.FOLDRUN_ASSISTANT_CONCURREN
  *  the job's) and its conversation is kept; its follower has already been
  *  told the reply stopped. */
 const STALE_SECONDS = 150;
+/** How long a reply may wait for a free worker. Past it, it is ended unrun
+ *  and charged nothing: its follower gives up at FOLLOW_MS, and a reply run
+ *  after that was charged to a person told to ask again. */
+export const QUEUE_WAIT_MS = 10 * 60_000;
+/** How long a follower waits once the reply has started: its wall clock and
+ *  a minute to write its charge and conversation. */
+const STARTED_FOLLOW_MS = (ASSISTANT_LIMITS.wallSeconds + 60) * 1000;
+// The started event can be lost, so budget for a last-minute claim up front.
+const FOLLOW_MS = QUEUE_WAIT_MS + STARTED_FOLLOW_MS;
 /** Event files are kept this long — enough to reconnect and read the end. */
 const EVENTS_KEEP_MS = 6 * 3600_000;
 
@@ -329,6 +338,7 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
       // job another worker took meanwhile is simply not ours.
       const { rows: candidates } = await t.execute<{ id: string; tenant: string }>(sql`
         SELECT id, tenant FROM assistant_jobs WHERE claimed_at IS NULL
+           AND enqueued_at >= now() - make_interval(secs => ${QUEUE_WAIT_MS / 1000})
          ORDER BY enqueued_at, id LIMIT 20`);
       const tried = new Set<string>();
       for (const c of candidates) {
@@ -338,9 +348,11 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
         if (!lock[0]?.ok) continue;
         const { rows: running } = await t.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM assistant_jobs WHERE tenant = ${c.tenant} AND claimed_at IS NOT NULL`);
         if ((running[0]?.n ?? 0) >= accountCap()) continue;
+        // The job may have aged out since the transaction began.
         const { rows } = await t.execute<JobRow>(sql`
           UPDATE assistant_jobs SET claimed_at = now(), heartbeat_at = now(), claimed_by = ${OWNER}
            WHERE id = ${c.id} AND claimed_at IS NULL
+             AND enqueued_at >= clock_timestamp() - make_interval(secs => ${QUEUE_WAIT_MS / 1000})
            RETURNING id, tenant, workspace, payload`);
         if (rows[0]) return toJob(rows[0]);
       }
@@ -366,6 +378,8 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     }
   }
   for (const name of names) {
+    const enqueuedAt = Number(name.split("-")[0]);
+    if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
     const pendingFile = path.join(pending, name);
     let job: AssistantJob;
     try {
@@ -375,8 +389,11 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     }
     if ((running.get(job.tenant) ?? 0) >= accountCap()) continue;
     try {
-      // Rename preserves mtime. Refresh it before the reaper can see the
-      // claim so a failed refresh also leaves the job pending.
+      // The rename is the claim: two workers cannot both win it. Rechecked
+      // here, after the payload read. Rename preserves mtime: refresh it
+      // before the reaper can see the claim, so a failed refresh also leaves
+      // the job pending.
+      if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
       const now = new Date();
       fs.utimesSync(pendingFile, now, now);
       fs.renameSync(pendingFile, path.join(claimed, `${job.id}.json`));
@@ -413,6 +430,58 @@ async function release(job: AssistantJob) {
     return;
   }
   fs.rmSync(path.join(fileQueue("claimed"), `${job.id}.json`), { force: true });
+}
+
+// Leave excess jobs for the next sweep. Claims independently exclude them.
+const EXPIRY_BATCH = 8;
+async function takeExpiredJobs(maxWaitMs: number) {
+  const q = databaseEnabled() ? orm() : null;
+  const gone: { id: string; tenant: string }[] = [];
+  if (q) {
+    const { rows } = await q.execute<{ id: string; tenant: string }>(sql`
+      DELETE FROM assistant_jobs WHERE id IN (
+        SELECT id FROM assistant_jobs WHERE claimed_at IS NULL AND enqueued_at < now() - make_interval(secs => ${maxWaitMs / 1000})
+        ORDER BY enqueued_at, id LIMIT ${EXPIRY_BATCH} FOR UPDATE SKIP LOCKED
+      )
+      RETURNING id, tenant`);
+    gone.push(...rows);
+  } else {
+    const pending = fileQueue("pending");
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(pending).filter((n) => n.endsWith(".json"));
+    } catch {
+      names = [];
+    }
+    for (const n of names) {
+      // The name starts with the time it was put in line.
+      if (Date.now() - Number(n.split("-")[0]) <= maxWaitMs) continue;
+      const file = path.join(pending, n);
+      try {
+        const job = JSON.parse(fs.readFileSync(file, "utf8")) as AssistantJob;
+        // The removal is the claim: a worker that renamed it first runs it.
+        fs.rmSync(file);
+        gone.push({ id: job.id, tenant: job.tenant });
+        if (gone.length >= EXPIRY_BATCH) break;
+      } catch {
+        // taken meanwhile
+      }
+    }
+  }
+  return gone;
+}
+
+async function notifyExpiredJobs(gone: { id: string; tenant: string }[]) {
+  await Promise.all(gone.map((g) =>
+    appendJobEvent(g.tenant, g.id, { type: "error", error: "no assistant was free in time — nothing was charged. Ask again.", status: 503 })
+      .catch((err) => opsError("assistant.ended_unwritten", err, { jobId: g.id })),
+  ));
+}
+
+export async function expireWaitingAssistantJobs(maxWaitMs = QUEUE_WAIT_MS): Promise<number> {
+  const gone = await takeExpiredJobs(maxWaitMs);
+  await notifyExpiredJobs(gone);
+  return gone.length;
 }
 
 /**
@@ -566,6 +635,8 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
   let stopping = false;
   let lastReap = 0;
   let lastSweep = 0;
+  let lastExpire = 0;
+  let notifying: Promise<void> | null = null;
   const body = async (abandoned: () => boolean): Promise<boolean> => {
     let answered = false;
     if (Date.now() - lastReap > 30_000) {
@@ -578,6 +649,15 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
     if (Date.now() - lastSweep > 600_000) {
       lastSweep = Date.now();
       sweepAssistantEvents();
+    }
+    if (!notifying && Date.now() - lastExpire > 5_000) {
+      const gone = await takeExpiredJobs(QUEUE_WAIT_MS);
+      if (gone.length) {
+        opsLog("warn", "assistant.waited_too_long", { count: gone.length });
+        // Only one batch in flight, and Redis retries never hold up claims.
+        notifying = notifyExpiredJobs(gone).finally(() => { notifying = null; });
+      }
+      lastExpire = Date.now();
     }
     while (!stopping && !abandoned() && held.size < concurrency) {
       const job = await claimAssistantJob();
@@ -614,6 +694,12 @@ export function startAssistantWorker(opts: { concurrency?: number; pollMs?: numb
       await settled();
       await Promise.allSettled([...held.values()]);
       clearInterval(beat);
+      if (notifying) {
+        // Give pending retries a chance to finish even if Redis is slow.
+        let timeout: NodeJS.Timeout | undefined;
+        await Promise.race([notifying, new Promise<void>((resolve) => (timeout = setTimeout(resolve, 5_000)))]);
+        clearTimeout(timeout);
+      }
       loop = null;
     },
   };
@@ -732,7 +818,9 @@ export async function followJob(
   onEvent: (e: JobEvent) => void,
   opts: { signal?: AbortSignal; timeoutMs?: number; pollMs?: number } = {},
 ): Promise<JobEvent | null> {
-  const deadline = Date.now() + (opts.timeoutMs ?? 15 * 60_000);
+  // A started reply is watched to its end: a 504 while it runs would tell
+  // the person to ask again for a reply that is then charged.
+  let deadline = Date.now() + (opts.timeoutMs ?? FOLLOW_MS);
   const pollMs = opts.pollMs ?? 150;
   if (!isJobId(id)) return null;
 
@@ -751,6 +839,7 @@ export async function followJob(
     const deliver = (events: JobEvent[]) => {
       for (const e of events) {
         if (finished) return;
+        if (e.type === "started") deadline = Math.max(deadline, Date.now() + STARTED_FOLLOW_MS);
         onEvent(e);
         if (isEnd(e)) return finish(e);
       }

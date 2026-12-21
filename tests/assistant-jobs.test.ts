@@ -29,6 +29,9 @@ fs.mkdirSync(path.join(ws, "agents/writer"), { recursive: true });
 fs.writeFileSync(path.join(ws, "AGENTS.md"), "---\nname: desk\n---\n");
 fs.writeFileSync(path.join(ws, "agents/writer/agent.md"), "---\nname: writer\n---\n\nWrite.\n");
 
+fs.mkdirSync(path.join(DATA, "solo", "workspaces", "desk"), { recursive: true });
+fs.writeFileSync(path.join(DATA, "solo", "workspaces", "desk", "AGENTS.md"), "---\nname: desk\n---\n");
+
 const job = (over: Partial<import("../src/assistant/jobs.ts").AssistantJob> = {}) => ({
   id: jobs.newJobId(),
   tenant: T,
@@ -74,8 +77,6 @@ test("a reply runs to done, writes its events and keeps the conversation", async
     return { text: "Use `when: rows of`.", costUsd: 0, supply: "mock" };
   });
   const j = job({ tenant: "solo" });
-  fs.mkdirSync(path.join(DATA, "solo", "workspaces", "desk"), { recursive: true });
-  fs.writeFileSync(path.join(DATA, "solo", "workspaces", "desk", "AGENTS.md"), "---\nname: desk\n---\n");
   await jobs.enqueueAssistantJob(j);
   const seen: string[] = [];
   const following = jobs.followJob("solo", j.id, (e) => seen.push(e.type), { pollMs: 10, timeoutMs: 10_000 });
@@ -150,6 +151,136 @@ test("a follower that times out gets an error, and a stop ends it quietly", asyn
   stop.abort();
   assert.equal(await following, null);
   assert.equal((await jobs.readJobEvents("slow", "../../etc/passwd")).events.length, 0, "an id is a shape, not a path");
+});
+
+test("a reply no worker took in time is ended unrun, charged nothing, and never claimed after", async () => {
+  engine.setAssistantRunner(async () => assert.fail("an expired reply must not run"));
+  const j = job({ tenant: "late" });
+  await jobs.enqueueAssistantJob(j);
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 0, "fresh: it waits");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(await jobs.expireWaitingAssistantJobs(1) >= 1, "this one (and any other test's left in line)");
+  const { events } = await jobs.readJobEvents("late", j.id);
+  const last = events[events.length - 1] as { type: string; error: string; status: number };
+  assert.equal(last.type, "error");
+  assert.match(last.error, /nothing was charged/);
+  assert.equal(last.status, 503);
+  assert.equal(await jobs.claimAssistantJob(), null, "no worker runs it later");
+  engine.setAssistantRunner(null);
+});
+
+test("a worker that comes back ends a reply left waiting too long before it could run it", async (t) => {
+  let ran = false;
+  engine.setAssistantRunner(async () => {
+    ran = true;
+    return { text: "late", costUsd: 0.5, supply: "mock" };
+  });
+  const j = job({ tenant: "down" });
+  // Put in line 11 minutes ago, while no worker was up.
+  const pending = path.join(DATA, ".assistant-queue", "pending");
+  fs.mkdirSync(pending, { recursive: true });
+  const file = path.join(pending, `${(Date.now() - 11 * 60_000).toString().padStart(15, "0")}-${j.id}.json`);
+  fs.writeFileSync(file, JSON.stringify(j));
+  await jobs.appendJobEvent("down", j.id, { type: "queued" });
+  const read = t.mock.method(fs, "readFileSync");
+  assert.equal(await jobs.claimAssistantJob(), null, "an overdue job cannot be claimed between sweeps");
+  assert.ok(!read.mock.calls.some((call) => call.arguments[0] === file), "claims skip expired payloads");
+  read.mock.restore();
+  const worker = jobs.startAssistantWorker({ pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 150));
+  await worker.stop();
+  assert.equal(ran, false, "never run, so never charged");
+  const last = (await jobs.readJobEvents("down", j.id)).events.at(-1) as { type: string; error: string };
+  assert.equal(last.type, "error");
+  assert.match(last.error, /nothing was charged/);
+  engine.setAssistantRunner(null);
+});
+
+test("a reply that expires while reading its payload stays pending for expiry", async (t) => {
+  const j = job({ tenant: "stalled" });
+  const now = Date.now();
+  const read = t.mock.method(fs, "readFileSync");
+  t.mock.method(Date, "now", () => read.mock.calls.some((call) => String(call.arguments[0]).endsWith(`-${j.id}.json`))
+    ? now + jobs.QUEUE_WAIT_MS + 1 : now);
+  await jobs.enqueueAssistantJob(j);
+  assert.equal(await jobs.claimAssistantJob(), null);
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 1);
+  assert.equal(jobs.readJobEnd(j.tenant, j.id)?.type, "error");
+});
+
+test("a failed expiration notice does not silence the rest of the batch", async () => {
+  const pending = path.join(DATA, ".assistant-queue", "pending");
+  fs.mkdirSync(pending, { recursive: true });
+  for (const j of [job(), job()]) {
+    fs.writeFileSync(path.join(pending, `000000000000000-${j.id}.json`), JSON.stringify(j));
+  }
+  // Block both writes for the first job in the directory's own order.
+  const [first, second] = fs.readdirSync(pending).map((name) => JSON.parse(fs.readFileSync(path.join(pending, name), "utf8")));
+  fs.mkdirSync(jobs.eventsFile(T, first.id), { recursive: true });
+  fs.mkdirSync(jobs.endFile(T, first.id), { recursive: true });
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 2);
+  const end = jobs.readJobEnd(T, second.id);
+  assert.ok(end?.type === "error");
+  assert.match(end.error, /nothing was charged/);
+});
+
+test("fresh work starts during expiry retries and stop drains the batch", async () => {
+  const pending = path.join(DATA, ".assistant-queue", "pending");
+  fs.mkdirSync(pending, { recursive: true });
+  const expired = Array.from({ length: 9 }, () => job());
+  for (const j of expired) {
+    fs.writeFileSync(path.join(pending, `000000000000000-${j.id}.json`), JSON.stringify(j));
+    fs.mkdirSync(jobs.eventsFile(T, j.id), { recursive: true });
+  }
+  const fresh = job({ tenant: "solo" });
+  await jobs.enqueueAssistantJob(fresh);
+  // Only the fresh reply can unblock the retries.
+  engine.setAssistantRunner(async () => {
+    for (const j of expired) fs.rmdirSync(jobs.eventsFile(T, j.id));
+    return { text: "fresh", costUsd: 0, supply: "mock" };
+  });
+  const worker = jobs.startAssistantWorker({ pollMs: 10 });
+  try {
+    const end = await jobs.followJob("solo", fresh.id, () => {}, { pollMs: 10, timeoutMs: 2000 });
+    assert.equal(end?.type, "done");
+  } finally {
+    await worker.stop();
+    engine.setAssistantRunner(null);
+  }
+  assert.equal(fs.readdirSync(pending).length, 1, "the next sweep takes the overflow");
+  const notified = expired.filter((j) => jobs.readJobEnd(T, j.id));
+  assert.equal(notified.length, 8);
+  for (const j of notified) {
+    assert.equal((await jobs.readJobEvents(T, j.id)).events[0]?.type, "error", "stop waited for the retry");
+  }
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 1);
+});
+
+test("a lost started event still leaves time for execution and settlement", async (t) => {
+  const id = jobs.newJobId();
+  await jobs.appendJobEvent(T, id, { type: "queued" });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const following = jobs.followJob(T, id, (e) => {
+    if (e.type === "queued") {
+      now += jobs.QUEUE_WAIT_MS + engine.ASSISTANT_LIMITS.wallSeconds * 1000 + 30_000;
+      setImmediate(() => void jobs.appendJobEvent(T, id, { type: "error", error: "reply ended", status: 500 }));
+    }
+  }, { pollMs: 5 });
+  const end = await following;
+  assert.ok(end?.type === "error");
+  assert.equal(end.status, 500);
+});
+
+test("a follower waits out a reply that has started, past its own deadline", async () => {
+  const id = jobs.newJobId();
+  await jobs.appendJobEvent("long", id, { type: "queued" });
+  await jobs.appendJobEvent("long", id, { type: "started" });
+  // The reply ends well after the follower's 30 ms: no 504 while it runs.
+  setTimeout(() => void jobs.appendJobEvent("long", id, { type: "error", error: "x", status: 500 }), 120);
+  const end = await jobs.followJob("long", id, () => undefined, { pollMs: 5, timeoutMs: 30 });
+  assert.equal(end?.type, "error");
+  assert.equal((end as { status: number }).status, 500, "the reply's own end, not the follower's timeout");
 });
 
 test("the end is found from the end file even when the log never got it", async () => {
