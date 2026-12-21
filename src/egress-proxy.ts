@@ -153,7 +153,7 @@ import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
-import { platformKeyAllowedFor } from "./settings.ts";
+import { walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
 
@@ -3722,6 +3722,7 @@ async function prepareRequest(
   lease: Lease,
   target: string,
   host: string,
+  doorOnly = walletBedrockEnabled(),
 ): Promise<
   | { raw: Record<string, string>; live: Record<string, string>; url: { text: string; used: string[] }; headers: Record<string, string>; used: Set<string> }
   | { status: number; message: string }
@@ -3732,7 +3733,7 @@ async function prepareRequest(
   // A supply grant (foldrun's models) carries no value: the platform's key
   // for its provider is read from this process's environment, here, per
   // request — never from the lease, so Redis never holds it.
-  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? supplyKeyOf(g.supply.provider) ?? "" : g.value;
+  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? (doorOnly ? "" : supplyKeyOf(g.supply.provider) ?? "") : g.value;
   // Each secret's grant value as this request found it: what a rotation
   // during its refresh belongs to, whatever the grant says by then.
   const bases: Record<string, string> = { ...raw };
@@ -3927,7 +3928,8 @@ async function forwardExchange(
     await store().append(lease.key, { kind: "line", text: earlyRunRefused });
     return deny(403, earlyRunRefused);
   }
-  const prepared = await prepareRequest(req, lease, target, host);
+  const doorOnly = walletBedrockEnabled();
+  const prepared = await prepareRequest(req, lease, target, host, doorOnly);
   if ("status" in prepared) return deny(prepared.status, prepared.message);
   const { raw, live, url, headers, used } = prepared;
   const held = boundSecretRefusal(target, [...used].filter((n) => lease.grant.secrets[n]?.https));
@@ -3994,10 +3996,10 @@ async function forwardExchange(
     // own login path (serveModelCall), counted in the plan's windows.
     // A lease from before the door (the provider's own host): served as it
     // was until such leases have drained.
-    if (via === "login") {
+    if (via === "login" || doorOnly) {
       const placedLogin = placementProblem(provider, name, req.headers);
       if (placedLogin) return refuse(403, placedLogin);
-      return forwardToDoor(req, res, lease, parsed.target, name, providerName, "login", started, refuse);
+      return forwardToDoor(req, res, lease, parsed.target, name, providerName, via, started, refuse);
     }
     if (!raw[name]) return refuse(503, `foldrun's models: ${providerName} is not available on this platform right now`);
     const placed = placementProblem(provider, name, req.headers);

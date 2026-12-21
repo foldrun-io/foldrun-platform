@@ -36,7 +36,8 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { setting, supplyStanding } from "./settings.ts";
+import { fundedRoute, type FundedRoute } from "./funded-route.ts";
+import { anthropicViaGateway, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1139,8 +1140,10 @@ export interface CallWho {
    *  whose extra usage the wallet pays; the plan must not stand behind it
    *  on the platform's API keys instead (Codex review, 20 Nov 2026). */
   planCover?: false;
-  /** The upstream selected for this attempt. Only a confirmed login-pool
-   *  credential can spend subscription credit. An unspecified source is paid. */
+  /** Hosted inference only. Eligibility is a door property, never a credential. */
+  funding?: "direct" | "wallet";
+  subscriptionLimits?: CallWho["jobLimits"];
+  /** Legacy admission, where the credential was already picked. */
   credentialSource?: "login-pool" | "paid";
   /** The pool saw monthly exhaustion alone. Recheck under the plan lock. */
   pooledCreditUsed?: true;
@@ -1492,7 +1495,7 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall };
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; route?: FundedRoute };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
@@ -1573,12 +1576,14 @@ async function admit(
   const walletOnly = ent.kind === "active" && ent.source === "wallet";
   const claudeMessage = subscribed && !fixed && !walletOnlyCall && provider === "anthropic" &&
     pathname === "/v1/messages" && who.kind === "coding" && !who.customer;
-  const directClaude = claudeMessage && who.credentialSource === "login-pool";
-  const pooledClaude = directClaude && who.pooledCreditUsed === true;
+  const routing = !fixed && rule === "metered" && who.funding !== undefined;
+  const directClaude = claudeMessage && (routing ? who.funding === "direct" : who.credentialSource === "login-pool");
+  const jobLimits = routing && subscribed && who.subscriptionLimits ? who.subscriptionLimits : who.jobLimits;
+  const pooledClaude = directClaude && (routing || who.pooledCreditUsed === true);
   // A just-completed top-up may still be absent from standingOf's cache.
   // A paid Claude key, like pooled overage, checks fresh funds under the lock.
-  let paidFromCredits = claudeMessage && who.credentialSource === "paid";
-  const cover = directClaude && who.planCover !== false ? await deps.planCover(who.tenant, provider) : null;
+  let paidFromCredits = !routing && claudeMessage && who.credentialSource === "paid";
+  const cover = !routing && directClaude && who.planCover !== false ? await deps.planCover(who.tenant, provider) : null;
   if (cover?.kind === "unreadable") return { refuse: { status: 503, message: "foldrun's models: this organization's plan could not be read just now — try again in a moment", code: BILLING_UNREADABLE } };
   const onPlan = cover?.kind === "covered";
   const extraOnly = !walletOnlyCall && ((subscribed && cover === null) || walletOnly);
@@ -1607,7 +1612,7 @@ async function admit(
   if ("status" in quote) return { refuse: quote };
   const { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold } = quote;
   const chargeOf = (usd: number) => (fixed ? usd : billing().modelChargeOf?.(usd) ?? usd);
-  const walletBound = who.jobLimits?.walletUsd !== undefined ? trueBound : estimate;
+  const walletBound = jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had
   // bought credit behind it. A login's extra usage is the wallet's alone:
@@ -1639,19 +1644,21 @@ async function admit(
   // it, so the key's usage line and its limits read what the plan counts.
   // Only what the wallet pays carries the console's margin (FOL-590).
   const walletMargin = () => fast?.margin ?? chargeMargin();
-  const reserve = (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound) =>
-    reserveCall(
+  const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound) => {
+    const result = await reserveCall(
       {
         tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(fast ? { speed: "fast" } : {}),
         ...(covered ? { covered: true } : {}),
-        ...(who.jobLimits ? { jobLimits: who.jobLimits } : {}),
+        ...(jobLimits ? { jobLimits } : {}),
         ...(who.customer ? { customer: who.customer, customerDailyUsd } : {}),
         ...(who.payer ? { payer: who.payer } : {}),
       },
       standing.dailyUsd,
     );
+    return { ...result, covered };
+  };
   // An account with a plan: who pays is decided here, under one lock per
   // account that the settlement sweep takes too, with this call's own
   // estimate counted in — so calls at once cannot all fit the same room,
@@ -1698,6 +1705,7 @@ async function admit(
           paidFromCredits = true;
           return onExtra(PAYG_TOPUP_REASON);
         }
+        if (routing && again?.kind === "refused" && again.final) return { refuse: { status: 503, code: "plan_share_unset", message: again.message } };
         if (again?.kind === "refused") {
           return { refuse: { status: 402, message: `foldrun's models: ${again.message}`, code: "allowance_used" } };
         }
@@ -1806,5 +1814,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call };
+  return { metered: true, body: read.body, call, ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, provider === "anthropic" && anthropicViaGateway(who.tenant)) } : {}) };
 }

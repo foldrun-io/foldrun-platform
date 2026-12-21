@@ -218,6 +218,7 @@ export interface TrustLimits {
 }
 
 export interface OperatorPlan {
+  anthropicViaGateway?: boolean;
   trustLevel?: TrustLevel;
   name?: string;
   priority?: "high" | "normal" | "low";
@@ -443,6 +444,8 @@ export interface LoginShare {
  * counted, as before.
  */
 export interface LoginPool {
+  /** Use the locked admission's decision, including on rotation. Never reprice or recheck the share here. */
+  acquire?(who: LoginCaller, route: import("./funded-route.ts").PoolRoute, now: Date): Promise<{ login: string; token: string } | { refuse: { status: number; message: string; supply: true; freeAt?: number } }>;
   /** The login to send this call on, or the refusal to answer with.
    *  Past its plan's share (owner, 16 Dec 2026), the
    *  call still goes on a login while one has room: `extra` on the pick,
@@ -468,7 +471,7 @@ export interface LoginPool {
    *  reply with no output answered nothing; a non-streamed one may be a cache
    *  pre-warm (max_tokens: 0, which Anthropic refuses on a stream). Optional:
    *  a pool that is not told counts as before. */
-  record(who: LoginCaller, call: { login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean }, now: Date): Promise<void>;
+  record(who: LoginCaller, call: { reservedShare?: true; login: string; model: string | null; speed?: "standard" | "fast"; usage: LoginUse | null; status: number; headers: Record<string, string>; extra?: boolean; streamed?: boolean }, now: Date): Promise<void>;
   /** Provisional batch rounds count toward subsequent picks immediately. The pool returns a
    *  JSON receipt for the original windows. Each operation commits atomically with its batch usage record or settlement receipt. */
   batchUsage?: {
