@@ -18,7 +18,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, offeredProviders } from "./model-gateway.ts";
@@ -362,6 +362,9 @@ export function supplyCredentialSet(provider: SupplyProviderName): boolean {
  *  runtime knows) its tiers are set. */
 export function providerUnavailable(provider: SupplyProviderName, door: SupplyDoor = "messages"): string | null {
   if (!offeredProviders().includes(provider)) return `${provider} is not offered on this platform`;
+  // A cloud Claude request must reach the door for its credit decision
+  // and availability response even when no login or Anthropic key exists.
+  if (door === "run" && provider === "anthropic" && walletBedrockEnabled()) return null;
   if (!supplyCredentialSet(provider) && !(door === "run" && provider === "anthropic" && claudePoolReady() && process.env.FOLDRUN_MODEL_DOOR === "1")) return `${provider} is not available on this platform right now`;
   if (provider !== "anthropic" && Object.keys(supplyTiers(provider)).length === 0) return `${provider} is not set up on this platform yet`;
   // Bedrock is spoken only at foldrun's door: a step must go there (Codex review).
@@ -612,14 +615,14 @@ function accountSupply(tenant: string, door: SupplyDoor): SupplyAnswer {
   // Without foldrun's model door the pool cannot carry a run's Claude
   // metered: a subscriber's run keeps the login route it had, so its live
   // sandboxes reattach (Codex). Dev and prod run the door.
-  if (door === "run" && onSubscription(tenant) && process.env.FOLDRUN_MODEL_DOOR !== "1") return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
+  if (door === "run" && !walletBedrockEnabled() && onSubscription(tenant) && process.env.FOLDRUN_MODEL_DOOR !== "1") return { kind: "foldrun", provider: "anthropic", tiers: {}, via: "login" };
   // Own keys off: an account that chose no provider runs on the default
   // one, unless it is one the operator runs on the platform's credential.
   if (!ownModelKeysOn() && (chosen.source !== "foldrun" || !chosen.provider)) {
     if (platformKeyAllowedFor(tenant, true)) return { kind: "none" };
     // A subscriber ran on Claude: it stays there (on the pool, the wallet's),
     // so its agents' bare Claude pins keep their meaning (Codex).
-    const forced = door === "run" && onSubscription(tenant) && providerUnavailable("anthropic", "run") === null ? "anthropic" : forcedProvider(door);
+    const forced = door === "run" && onSubscription(tenant) && providerUnavailable("anthropic", "run") === null ? "anthropic" : forcedProvider(runDoorOf(tenant, door));
     if (!forced) return { kind: "refused", reason: "no model provider is available on this platform right now — try again later" };
     return supplyAnswer(tenant, forced, undefined, door);
   }

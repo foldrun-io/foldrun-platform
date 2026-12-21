@@ -23,7 +23,7 @@ test("a login lease only grants Claude's model routes, with the placeholder in x
 });
 
 test("a full pool without an API key asks the run to retry", async (t) => {
-  const { call, upstream } = await subscriptionRunFixture(t, { busy: true });
+  const { call, upstream } = await subscriptionRunFixture(t, { busy: true, legacy: true });
   const res = await call();
   assert.equal(res.status, 503, res.text);
   assert.ok(Number(res.headers["retry-after"]) >= 60);

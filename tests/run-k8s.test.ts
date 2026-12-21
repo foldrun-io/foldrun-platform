@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { runPodManifest, accountCachePvcManifest, envFileShell, accountServiceEnv, runnerImageFor, grantsBrowsing, stagedScriptSource, policyFloorMs, gateGoOnSearch, SEARCH_UNAVAILABLE, runStepInK8s, billedTotalMs, cpuMillis, cappedCpuRequest } from "../src/run-k8s.ts";
+import { runPodManifest, accountCachePvcManifest, envFileShell, accountServiceEnv, runnerImageFor, grantsBrowsing, stagedScriptSource, policyFloorMs, gateGoOnSearch, SEARCH_UNAVAILABLE, runStepInK8s, billedTotalMs, cpuMillis, cappedCpuRequest, takeoverEligible } from "../src/run-k8s.ts";
 import { accountSegment, policyManifests } from "../src/account-pod.ts";
 import { SEARCH, searchPodManifest } from "../src/search-k8s.ts";
 import { k8sMemory } from "../../foldrun-core/src/run-container.ts";
@@ -690,6 +690,16 @@ test("the shim records the driver's exit code before it waits for the ack", asyn
   const exit = SHIM.indexOf("echo $? > /opt/runner/job/exit");
   const ack = SHIM.indexOf("/opt/runner/job/ack");
   assert.ok(driver > 0 && exit > driver && ack > exit, "driver, then its exit code, then the wait for the ack");
+});
+
+test("the shim leaves the gallery web tool, which holds live control, unwritable by the agent", async () => {
+  const { SHIM } = await import("../src/run-k8s.ts");
+  const agent = SHIM.indexOf("chown -R agent:agent /workspace /library /opt/runner/job");
+  const root = SHIM.indexOf("chown root:root /library /library/tools");
+  const web = SHIM.indexOf("chown -R root:root /library/tools/web");
+  const drop = SHIM.lastIndexOf("runuser -u agent");
+  assert.ok(agent > 0 && root > agent && web > root && drop > web, "agent chown, then root owns the path to web and web itself, then the drop");
+  assert.match(SHIM, /chmod -R go-w \/library\/tools\/web/);
 });
 
 test("a done line found in a full re-read of the log settles the step", async () => {
@@ -2408,4 +2418,22 @@ esac
     assert.ok(trail.includes("the sandbox ran out of memory before its file changes could be copied back"));
     assert.doesNotMatch(trail.join(" "), /private_tar_error|copy-out failed/);
   } finally { stub.done(); }
+});
+
+test("a live browser may be offered to a person under the default capture: full (FOL-822)", () => {
+  const web = [{ name: "web" }];
+  const base = { waitSec: 300, variant: "full", test: false, env: {} as Record<string, string | undefined> };
+  for (const capture of [undefined, "full", "metadata"]) {
+    assert.equal(takeoverEligible({ ...base, input: { scripts: web, capture } as { scripts: { name: string }[] } }), true, `capture: ${capture}`);
+  }
+  assert.equal(takeoverEligible({ ...base, input: { scripts: [] } }), false, "no web tool");
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { FOLDRUN_WEB_ACTIONS: "search,fetch" } }), false, "browse not allowed");
+  assert.equal(takeoverEligible({ ...base, waitSec: 0, input: { scripts: web } }), false, "no paid wait left");
+  assert.equal(takeoverEligible({ ...base, variant: "slim", input: { scripts: web } }), false, "slim image");
+  assert.equal(takeoverEligible({ ...base, test: true, input: { scripts: web } }), false, "test run");
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web, command: "npm test" } }), false, "command step");
+  for (const k of ["FOLDRUN_BROWSER_VIDEO", "FOLDRUN_BROWSER_VENDOR", "FOLDRUN_BROWSER_DENY", "FOLDRUN_BROWSER_EXTENSIONS"]) {
+    assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { [k]: "1" } }), false, k);
+  }
+  assert.equal(takeoverEligible({ ...base, input: { scripts: web }, env: { FOLDRUN_BROWSER_LIVE_VIEW: "0" } }), false, "live view off");
 });

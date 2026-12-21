@@ -4,7 +4,8 @@
 // role (EKS Pod Identity, foldrun-infra terraform), whose short-lived
 // credentials the pod's identity agent hands out at
 // AWS_CONTAINER_CREDENTIALS_FULL_URI. Each call is signed with them (SigV4,
-// service "bedrock") and sent to ConverseStream; the reply — AWS's binary
+// service "bedrock") and sent to ConverseStream or native Claude Messages.
+// The reply — AWS's binary
 // event stream — is turned into server-sent events of Converse events
 // (core converse.ts), which the meter (model-gateway.ts UsageReader) and the
 // door's translator read like any other provider's stream.
@@ -118,7 +119,7 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
   const day = amzDate.slice(0, 8);
   const payloadHash = sha256(body);
   const headers: Record<string, string> = {
-    accept: "application/vnd.amazon.eventstream",
+    accept: u.pathname.endsWith("/invoke") ? "application/json" : "application/vnd.amazon.eventstream",
     "content-type": "application/json",
     host: u.host,
     "x-amz-content-sha256": payloadHash,
@@ -158,18 +159,45 @@ function exceptionStatus(type: string): number {
   return 502;
 }
 
+/** Native Claude keeps the Messages wire format inside Bedrock chunk frames. */
+export function claudeBedrockRequest(body: Buffer, model: string, targets: readonly string[], host: string) {
+  const target = targets.find(id => /^(?:[a-z0-9-]+\.)?anthropic\.claude-[\w.:-]+$/.test(id) &&
+    id.replace(/^(?:[a-z0-9-]+\.)?anthropic\./, "").replace(/-v\d+(?::\d+)?$/, "") === model);
+  if (!target) return null;
+  const json = JSON.parse(body.toString("utf8"));
+  delete json.model;
+  if (json.stream !== undefined && typeof json.stream !== "boolean") return "invalid-stream" as const;
+  const operation = json.max_tokens === 0 && !json.stream ? "invoke" : "invoke-with-response-stream";
+  delete json.stream;
+  delete json.service_tier;
+  json.anthropic_version = "bedrock-2023-05-31";
+  return { url: `https://${host}/model/${rfc3986(target)}/${operation}`, model: target, body: Buffer.from(JSON.stringify(json)) };
+}
+
+function nativeEvent(ev: Record<string, unknown>) {
+  if (ev.error) return { type: "error", error: ev.error };
+  const chunk = ev.chunk as { bytes?: string };
+  if (!chunk?.bytes) throw new Error("Missing Bedrock Messages chunk");
+  return JSON.parse(Buffer.from(chunk.bytes, "base64").toString("utf8"));
+}
+
 /**
  * Bedrock's reply as one the door reads: a 2xx event stream becomes
- * server-sent events, one `data:` line per Converse event (an exception
+ * server-sent events, one `data:` line per Converse or Claude event (an exception
  * frame as `{ error }`). An exception before any event (throttled, the
  * model unavailable) is answered as the HTTP refusal it is — nothing was
  * produced, so the meter charges nothing and the door may retry (Codex
  * review). Any other reply is passed as it came (Bedrock's errors are JSON
  * with a `message`).
  */
-export async function fromEventStream(reply: Response): Promise<Response> {
+export async function fromEventStream(reply: Response, native = false): Promise<Response> {
   const ct = reply.headers.get("content-type") ?? "";
   if (reply.status < 200 || reply.status >= 300 || !/vnd\.amazon\.eventstream/i.test(ct) || !reply.body) return reply;
+  const line = (ev: Record<string, unknown>) => {
+    if (!native) return converseSseLine(ev);
+    const message = nativeEvent(ev);
+    return `event: ${message.type}\ndata: ${JSON.stringify(message)}\n\n`;
+  };
   const decoder = new EventStreamDecoder();
   const enc = new TextEncoder();
   const reader = reply.body.getReader();
@@ -187,7 +215,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
           const e = ev.error as { type?: string; message?: string };
           return new Response(JSON.stringify({ message: e.message ?? "the provider refused the call" }), { status: exceptionStatus(String(e.type ?? "")), headers: { "content-type": "application/json" } });
         }
-        first += converseSseLine(ev);
+        first += line(ev);
       }
     }
     // Ended before any event: nothing was produced, a failed call (Codex review).
@@ -219,7 +247,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
           let text = "";
           for (const f of decoder.feed(value)) {
             const ev = converseEventOf(f);
-            if (ev) text += converseSseLine(ev);
+            if (ev) text += line(ev);
           }
           if (text) {
             controller.enqueue(enc.encode(text));
@@ -229,7 +257,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
       } catch (err) {
         // A frame that cannot be trusted ends the stream as an error the
         // translator says (and the meter reads as no final usage).
-        controller.enqueue(enc.encode(converseSseLine({ error: { type: "streamError", message: err instanceof Error ? err.message : "the reply could not be read" } })));
+        controller.enqueue(enc.encode(line({ error: { type: "streamError", message: err instanceof Error ? err.message : "the reply could not be read" } })));
         controller.close();
         await reader.cancel().catch(() => {});
       }

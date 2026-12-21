@@ -370,3 +370,11 @@ test("browse memory uses the runner quantity, node and namespace checks", () => 
   process.env.FOLDRUN_NODE_MAX_MEMORY_GIB = "10";
   assert.ok(s.validateSettingChanges({ "runner.memory_browse": "12Gi" }).errors.some(e => e.rule === "runner.fits-node"));
 });
+
+test("organization RPM distinguishes blank and zero from reset", () => {
+  const key = "gateway.org_rpm";
+  assert.equal(s.setting(key), 120);
+  for (const value of ["", " ", 0]) assert.equal(s.validateSettingChanges({ [key]: value }).values[key], 0);
+  assert.equal(s.validateSettingChanges({ [key]: null }).values[key], 120);
+  for (const value of [-1, 1.5]) assert.equal(s.validateSettingChanges({ [key]: value }).ok, false);
+});

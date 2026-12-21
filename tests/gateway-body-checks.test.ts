@@ -36,6 +36,7 @@ door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", prov
 const gw = await import("../src/model-gateway.ts");
 const usage = await import("../src/model-usage.ts");
 const { setSupplyLeversForTest } = await import("../src/settings.ts");
+await (await import("./legacy-wallet.ts")).useLegacyWalletRouting();
 type ApiKeyRow = NonNullable<Awaited<ReturnType<typeof import("../src/api-keys-db.ts").findApiKeyByHashDb>>>;
 
 const sha = (k: string) => crypto.createHash("sha256").update(k).digest("hex");
