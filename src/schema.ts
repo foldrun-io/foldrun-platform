@@ -2917,3 +2917,9 @@ export const organizationDeletions = pgTable("organization_deletions", {
   phase: text("phase").notNull(),
   report: jsonb("report"),
 });
+
+// One atomic Ohio inventory. Approvals live separately in versioned settings.
+export const bedrockInventory = pgTable("bedrock_inventory", {
+  singleton: boolean("singleton").primaryKey(),
+  snapshot: jsonb("snapshot").$type<import("./bedrock-catalogue.ts").Inventory>().notNull(),
+});

@@ -39,7 +39,7 @@ import { sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { listen, listening } from "./pg-listen.ts";
-import { platformSettings, settingsHeartbeat } from "./schema.ts";
+import { bedrockInventory, platformSettings, settingsHeartbeat } from "./schema.ts";
 import { rangeListError } from "./ip-ranges.ts";
 
 export type SettingType = "number" | "integer" | "boolean" | "string";
@@ -689,6 +689,7 @@ export interface SettingRow {
 }
 
 interface Snapshot {
+  inventory?: import("./bedrock-catalogue.ts").Inventory;
   rows: Map<string, SettingRow>;
   /** Committed revision of settings and grants. The file store has no revision. */
   revision: bigint | null;
@@ -864,6 +865,7 @@ async function readSnapshot(on?: Db) {
   const rows = await readSettingRows(on);
   const keys = await readPlatformKeyAccounts(on);
   return {
+    inventory: on ? (await on.select().from(bedrockInventory))[0]?.snapshot : undefined,
     revision,
     rows: new Map(rows.map((r) => [r.key, r])),
     version: rows.reduce((n, r) => Math.max(n, r.version), 0),
@@ -1276,4 +1278,9 @@ export function haltedAccount(tenant: string, workspace?: string): { kind: "susp
   const w = workspace ? h.workspaces.get(workspace) : undefined;
   if (w) return { kind: "paused", message: `project ${workspace} is paused${w.by ? ` by ${w.by}` : ""}${w.reason ? `: ${w.reason}` : ""}` };
   return null;
+}
+
+
+export function bedrockSnapshot() {
+  return { inventory: reg.snap?.inventory, config: reg.snap?.rows.get("models.bedrock") };
 }

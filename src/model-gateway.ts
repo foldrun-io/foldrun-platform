@@ -36,8 +36,9 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
+import { bedrockOffer } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, setting, supplyStanding } from "./settings.ts";
+import { anthropicViaGateway, bedrockSnapshot, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -243,7 +244,7 @@ let deps: GatewayDeps = realDeps;
 /** A model's price on foldrun's list, by the same lookup admitCall refuses
  *  with: the door's model list keeps only what this says yes to. */
 export function listedPrice(provider: SupplyProviderName, model: string): ModelPrice | null {
-  return isFastPriceRow(provider, model) ? null : deps.price(provider, model);
+  return isFastPriceRow(provider, model) ? null : bedrockOffer(provider, model)?.price ?? deps.price(provider, model);
 }
 
 /** In billing.model_prices, anthropic/fast:<model> has the same token,
@@ -1188,7 +1189,7 @@ function readModelName(body: Buffer | null): string | undefined {
   if (!body) return undefined;
   try {
     const m = (JSON.parse(body.toString("utf8")) as { model?: unknown }).model;
-    return typeof m === "string" && m ? m.slice(0, 120) : undefined;
+    return typeof m === "string" && m ? m.slice(0, 200) : undefined;
   } catch {
     return undefined;
   }
@@ -1454,12 +1455,12 @@ type FixedCall = {
   standalone?: boolean;
 };
 
-function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: FastPrice, fixed?: FixedCall) {
+function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: FastPrice, fixed?: FixedCall, override?: ModelPrice) {
   const p = SUPPLY_PROVIDERS[provider];
-  const ceiling = (model: string) => fast ? Math.min(fast.standard.maxOutputTokens, fast.rate.maxOutputTokens) : deps.price(provider, model)?.maxOutputTokens ?? null;
-  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), ceiling, (model) => deps.price(provider, model)?.cacheWritePerMTok != null);
+  const ceiling = (model: string) => fast ? Math.min(fast.standard.maxOutputTokens, fast.rate.maxOutputTokens) : (override ?? deps.price(provider, model))?.maxOutputTokens ?? null;
+  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), ceiling, (model) => (override ?? deps.price(provider, model))?.cacheWritePerMTok != null);
   if ("status" in read) return read;
-  const modelPrice = fixed ? null : fast?.standard ?? deps.price(provider, read.model);
+  const modelPrice = fixed ? null : override ?? fast?.standard ?? deps.price(provider, read.model);
   // A model the console's price list does not name is not for sale. Its
   // code says so, so the answer leads with "pick a model foldrun offers",
   // not "check your plan and wallet" (FOL-591: Claude Code's Sonnet 5 calls
@@ -1495,7 +1496,7 @@ function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: Fas
   return { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold };
 }
 
-type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; route?: FundedRoute };
+type Admission = { refuse: Refusal } | { free: true } | { metered: true; body: Buffer; call: MeteredCall; target?: string; route?: FundedRoute };
 
 // Keep legacy reasons inside the meter. Attach the public answer after
 // leaving the plan lock, including refusals of the final hold (owner, 16 Dec 2026).
@@ -1608,10 +1609,20 @@ async function admit(
   // a read the sweep cannot move half-way (Codex review, 20 Nov 2026); the
   // read above only says whether there is a plan.
   const planned = cover !== null || pooledClaude;
-  const quote = fastQuote ?? quoteCall(provider, body, undefined, fixed);
+  // Price both possible outcomes before the allowance lock. Only the plan
+  // quote may weigh subscription credit. Sell rates already include markup.
+  const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && (databaseEnabled() || !!bedrockSnapshot().inventory);
+  const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
+  const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
+  if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
+  const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
+  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer.price)
+    : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
-  const { read, price, standardEstimate, requestedEstimate, estimate, trueBound, fastHold } = quote;
-  const chargeOf = (usd: number) => (fixed ? usd : billing().modelChargeOf?.(usd) ?? usd);
+  const subscription = planQuote && !("status" in planQuote) ? planQuote : null;
+  let { read, price, standardEstimate, requestedEstimate } = quote;
+  const { estimate, trueBound, fastHold } = quote;
+  const chargeOf = (usd: number) => (fixed || offer ? usd : billing().modelChargeOf?.(usd) ?? usd);
   const walletBound = jobLimits?.walletUsd !== undefined ? trueBound : estimate;
   // The wallet's rule: bought credit, or, at zero, a run already on the
   // platform's keys finishing inside its allowance — its first call had
@@ -1643,11 +1654,12 @@ async function admit(
   // allowance weighs list prices (FOL-578) and the wallet pays nothing for
   // it, so the key's usage line and its limits read what the plan counts.
   // Only what the wallet pays carries the console's margin (FOL-590).
-  const walletMargin = () => fast?.margin ?? chargeMargin();
+  const walletMargin = () => offer ? 1 : fast?.margin ?? chargeMargin();
   const reserve = async (covered: boolean, reason = reasonOf(covered, cover), bound = walletBound) => {
+    if (covered && subscription) ({ read, price, standardEstimate, requestedEstimate } = subscription);
     const result = await reserveCall(
       {
-        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
+        tenant: who.tenant, kind: who.kind, runId: who.runId, step: who.step, ...(who.meter ? { meter: who.meter } : {}), job: who.job, provider: fixed ? "foldrun" : provider, model: read.model, estimateUsd: covered ? subscription?.estimate ?? estimate : bound, billingEstimateUsd: requestedEstimate, priceVersion: fixed ? (fixed.priceVersion ?? 0) : price.version, margin: fixed || covered ? 1 : walletMargin(), legacyMargin: walletMargin(),
         payerReason: reason,
         ...(fast ? { speed: "fast" } : {}),
         ...(covered ? { covered: true } : {}),
@@ -1669,6 +1681,7 @@ async function admit(
   // monthly limit with this call's charge in — read under the plan lock, so
   // calls at once at the last dollar cannot all fit (23 Nov 2026).
   const onExtra = async (reason: string): Promise<Outcome> => {
+    if (managed && (!offer || fast)) return { refuse: unavailable };
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
     // The balance is a prepaid limit even without a monthly cap. Check and
@@ -1698,7 +1711,8 @@ async function admit(
   };
   const outcome: Outcome = planned
     ? await deps.planLock(who.tenant, async (): Promise<Outcome> => {
-        const again = await deps.planCover(who.tenant, provider, { model: read.model, estimateUsd: estimate, ...(pooledClaude ? { pooled: true } : {}) });
+        if (!subscription) return onExtra(reasonOf(false, cover));
+        const again = await deps.planCover(who.tenant, provider, { model: read.model, estimateUsd: subscription.estimate, ...(pooledClaude ? { pooled: true } : {}) });
         if (pooledClaude && !again) return { refuse: { status: 503, code: BILLING_UNREADABLE, message: BILLING_UNREADABLE_MESSAGE } };
         if (again?.kind === "covered") return { held: await reserve(true, "plan") };
         if (directClaude && (again?.kind === "refused" || again?.kind === "wallet") && again.creditUsed) {
@@ -1814,5 +1828,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, provider === "anthropic" && anthropicViaGateway(who.tenant)) } : {}) };
+  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, provider === "anthropic" && anthropicViaGateway(who.tenant)) } : {}) };
 }

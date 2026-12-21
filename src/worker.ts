@@ -15,6 +15,8 @@
 
 // First: the log boundary (FOL-121), before anything that might print.
 import "./ops-boot.ts";
+import { refreshBedrock } from "./bedrock-catalogue.ts";
+import { settingDef } from "./settings.ts";
 import { opsLog, opsError, withOpsReason } from "../../foldrun-core/src/ops-log.ts";
 import { boot, databaseWaitAt } from "./boot.ts";
 import { databaseEnabled, databaseReady, databaseAnswersOutsidePool } from "./db.ts";
@@ -69,6 +71,11 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   health.setReady();
+  if (databaseEnabled() && settingDef("models.bedrock")) {
+    const sync = () => refreshBedrock().catch(err => opsError("bedrock.refresh_failed", err));
+    void sync();
+    setInterval(sync, 6 * 60 * 60_000).unref();
+  }
   opsLog("info", "worker.ready", { port: PORT });
 }
 

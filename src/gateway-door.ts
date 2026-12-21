@@ -3491,12 +3491,13 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     sendBody = "metered" in admitted ? admitted.body : outBody;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterHere, provider };
     admission = "metered" in admitted ? admitted.route : undefined;
+    const approvedTarget = "metered" in admitted ? admitted.target : undefined;
     if (funded && !admission) {
       await metered?.finish(0, false);
       return fail(res, 503, "model admission is unavailable", { [UNSENT]: "1" }, "unavailable");
     }
     if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && bedrockReady()) {
-      const native = claudeBedrockRequest(sendBody, admission.model, Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"));
+      const native = claudeBedrockRequest(sendBody, admission.model, approvedTarget ? [approvedTarget] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"));
       if (native === "invalid-stream") {
         await metered?.finish(0, false);
         return fail(res, 400, "stream must be a boolean", { [UNSENT]: "1", "x-should-retry": "false" });
@@ -3524,7 +3525,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(when)), [UNSENT]: "1" }, "supply_busy");
       }
     } else if (admission && (provider !== "bedrock" || /(?:^|[.])(?:anthropic[.])?claude[-.]/i.test(admission.model) ||
-        !Object.values(supplyTiers("bedrock")).includes(admission.model))) {
+        (!approvedTarget && !Object.values(supplyTiers("bedrock")).includes(admission.model)))) {
       // No guessed mapping, pinned-version substitution or Claude via Converse.
       await metered?.finish(0, false);
       return fail(res, 503, `foldrun's models: ${provider === "anthropic" ? "Claude" : admission.model} on Amazon Bedrock is not available yet`, { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
@@ -3548,7 +3549,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         }
         try {
           const bh = supplyHostOf(provider);
-          bedrockCall = bedrockRequest(sendBody, `${supplySchemeOk(`http://${bh}`) ? "http" : "https"}://${bh}`);
+          bedrockCall = bedrockRequest(sendBody, `${supplySchemeOk(`http://${bh}`) ? "http" : "https"}://${bh}`, approvedTarget);
         } catch {
           await metered?.finish(0, false).catch((e) => opsError("gateway.close_failed", e));
           return fail(res, 400, `foldrun's models: ${xlate.model} is not a model id this provider takes`, { [UNSENT]: "1" }, "model_unavailable");

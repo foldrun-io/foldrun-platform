@@ -109,17 +109,17 @@ export function converseStreamUrl(model: string, base = `https://${SUPPLY_PROVID
 }
 
 /**
- * The headers of one signed POST (AWS Signature Version 4). The canonical
+ * The headers of one signed request (AWS Signature Version 4). The canonical
  * path encodes each segment of the request's (already encoded) path once
  * more, as every service but S3 requires.
  */
-export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, now = new Date()): Record<string, string> {
+export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, now = new Date(), method: "POST" | "GET" = "POST"): Record<string, string> {
   const u = new URL(url);
   const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
   const day = amzDate.slice(0, 8);
   const payloadHash = sha256(body);
   const headers: Record<string, string> = {
-    accept: u.pathname.endsWith("/invoke") ? "application/json" : "application/vnd.amazon.eventstream",
+    accept: method === "GET" || u.pathname.endsWith("/invoke") ? "application/json" : "application/vnd.amazon.eventstream",
     "content-type": "application/json",
     host: u.host,
     "x-amz-content-sha256": payloadHash,
@@ -128,7 +128,8 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
   };
   const names = Object.keys(headers).sort();
   const canonicalPath = u.pathname.split("/").map((seg) => rfc3986(seg)).join("/");
-  const canonical = ["POST", canonicalPath, "", names.map((n) => `${n}:${headers[n].trim()}\n`).join(""), names.join(";"), payloadHash].join("\n");
+  const query = [...u.searchParams].map(([k, v]) => rfc3986(k) + "=" + rfc3986(v)).sort().join("&");
+  const canonical = [method, canonicalPath, query, names.map((n) => `${n}:${headers[n].trim()}\n`).join(""), names.join(";"), payloadHash].join("\n");
   const scope = `${day}/${REGION}/${SERVICE}/aws4_request`;
   const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256(canonical)].join("\n");
   const key = hmac(hmac(hmac(hmac(`AWS4${creds.secretAccessKey}`, day), REGION), SERVICE), "aws4_request");
@@ -142,9 +143,9 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
  * A translated Converse request (core toConverse: `model` in the body) as
  * what is sent: the model moved to the address, the body without it.
  */
-export function bedrockRequest(body: Buffer, base?: string): { url: string; body: Buffer; model: string } {
+export function bedrockRequest(body: Buffer, base?: string, approvedTarget?: string): { url: string; body: Buffer; model: string } {
   const json = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
-  const model = String(json.model ?? "");
+  const model = approvedTarget ?? String(json.model ?? "");
   if (!/^[A-Za-z0-9][\w.:-]{0,199}$/.test(model)) throw new Error("not a Bedrock model id");
   delete json.model;
   return { url: converseStreamUrl(model, base), body: Buffer.from(JSON.stringify(json)), model };
@@ -267,4 +268,24 @@ export async function fromEventStream(reply: Response, native = false): Promise<
     },
   });
   return new Response(body, { status: reply.status, headers: { "content-type": "text/event-stream" } });
+}
+
+/** Only the two inventory endpoints. Tokens are opaque, including +, / and =. */
+export async function bedrockPages(path: "foundation-models" | "inference-profiles", field: string) {
+  const records: unknown[] = [];
+  const seen = new Set<string>();
+  const url = new URL(`https://bedrock.${REGION}.amazonaws.com/${path}`);
+  for (;;) {
+    const headers = signBedrock(url.href, Buffer.alloc(0), await bedrockCredentials(), new Date(), "GET");
+    const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error(`Bedrock ${path}: HTTP ${response.status}`);
+    const page = await response.json();
+    if (!Array.isArray(page?.[field])) throw new Error("Invalid Bedrock inventory response");
+    records.push(...page[field]);
+    const token = page.nextToken;
+    if (token == null || token === "") return records;
+    if (typeof token !== "string" || seen.has(token)) throw new Error("Invalid Bedrock page token");
+    seen.add(token);
+    url.searchParams.set("nextToken", token);
+  }
 }
