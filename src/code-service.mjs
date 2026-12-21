@@ -16,12 +16,13 @@
 //
 // The wire, one call:
 //   POST /call   x-foldrun-code-token: <token>   body: JSON, one of
-//     { id, command: "<bash script>", timeout_s }            (op bash, implied)
+//     { id, command: "<bash script>", timeout_s, output?: {count, bytes} }            (op bash, implied)
 //     { id, op: "view", path, view_range?: [start, end] }    (end -1: to the end)
 //     { id, op: "create", path, file_text }
 //     { id, op: "str_replace", path, old_str, new_str }
 //   → anything but 200: the call did not start
-//   → 200, NDJSON: {t:"start", at} · {t:"out"|"err", d} · {t:"exit", code,
+//   → 200, NDJSON: {t:"start", at} · {t:"out"|"err", d} · optional
+//     {t:"output", name, d} (one per file, base64) · {t:"exit", code,
 //     signal, timed_out, secs, out_bytes, err_bytes}, or {t:"not_started"}
 //     when the process never came to be. A file op answers {t:"start"} ·
 //     {t:"file", r} or {t:"file_error", code, message} · {t:"exit"} (code 0,
@@ -116,7 +117,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function call(req, res, opts) {
+export async function call(req, res, opts) {
   if (!tokenMatches(String(req.headers["x-foldrun-code-token"] ?? ""), opts.tokenId)) return refuse(res, 403, "code service: this pod serves another job");
   let body;
   try {
@@ -147,22 +148,67 @@ async function call(req, res, opts) {
   seen.add(id);
   busy = true;
   try {
-    return await bashCall(req, res, opts, command, timeoutS, work, id);
+    return await bashCall(req, res, opts, command, timeoutS, work, id, body.output);
   } finally {
     busy = false;
   }
 }
 
-async function bashCall(req, res, opts, command, timeoutS, work, id) {
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool
+// Each bash call publishes only its own fresh directory's top level. Pin the directory
+// on Linux so even a background process replacing it cannot redirect the scan.
+function sendOutputs(dir, fd, limits, send) {
+  const root = process.platform === "linux" ? `/proc/self/fd/${fd}` : dir;
+  let left = limits.bytes;
+  let slots = limits.count;
+  const entries = fs.opendirSync(root);
+  try {
+    for (let scanned = 0; scanned < 4096 && slots > 0; scanned++) {
+      const entry = entries.readSync();
+      if (!entry) break;
+      if (!entry.isFile()) continue;
+      let file;
+      try {
+        file = fs.openSync(path.join(root, entry.name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const stat = fs.fstatSync(file);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > left) continue;
+        const bytes = Buffer.alloc(stat.size + 1);
+        let n = 0;
+        while (n < bytes.length) {
+          const got = fs.readSync(file, bytes, n, bytes.length - n, null);
+          if (!got) break;
+          n += got;
+        }
+        if (n !== stat.size) continue;
+        send({ t: "output", name: entry.name, d: bytes.subarray(0, n).toString("base64") });
+        left -= n;
+        slots--;
+      } catch { /* disappeared or unreadable */ }
+      finally { if (file !== undefined) fs.closeSync(file); }
+    }
+  } finally { entries.closeSync(); }
+}
+
+async function bashCall(req, res, opts, command, timeoutS, work, id, output) {
+  let dir;
+  let fd;
   try {
     scratch(work);
   } catch {
     seen.delete(id); // nothing ran: the same id may be sent again
     return refuse(res, 503, "code service: its scratch space is not writable");
   }
+  // A full or read-only work directory must still allow a recovery command.
+  if (output) {
+    try {
+      dir = fs.mkdtempSync(path.join(work, ".output-"));
+      fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    } catch { dir = undefined; }
+  }
   res.writeHead(200, { "content-type": "application/x-ndjson", ...MARK });
   const send = (o) => { if (!res.destroyed) res.write(JSON.stringify(o) + "\n"); };
   const notStarted = (why) => {
+    if (fd !== undefined) fs.closeSync(fd);
     // Never started: said as a start-failure with no time, so the worker charges it nothing, and its id is free again.
     seen.delete(id);
     send({ t: "not_started", why });
@@ -170,7 +216,7 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
   };
   let child;
   try {
-    child = spawn("/bin/bash", ["-c", command], { cwd: work, env: commandEnv(work), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn("/bin/bash", ["-c", command], { cwd: work, env: { ...commandEnv(work), OUTPUT_DIR: dir }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   } catch (err) {
     return notStarted(err?.code ?? "error");
   }
@@ -221,6 +267,10 @@ async function bashCall(req, res, opts, command, timeoutS, work, id) {
   child.stdout.destroy();
   child.stderr.destroy();
   const secs = Number(process.hrtime.bigint() - t0) / 1e9;
+  try {
+    if (fd !== undefined && !timedOut) sendOutputs(dir, fd, output, send);
+  } catch { /* a command can remove its output directory */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
   send({ t: "exit", code: end.code, signal: end.signal, timed_out: timedOut, secs, out_bytes: bytes.out, err_bytes: bytes.err });
   res.end();
 }

@@ -94,7 +94,7 @@ test("search, call, replay and metering match explicitly declared server tools",
     assert.deepEqual(charges.map((r) => r.model), [model, model, "tool:web_search", model, model]);
     return { blocks, charges };
   };
-  const explicit = [{ type: search }, { type: "web_search_20250305", defer_loading: true }, { type: "docs_read_20261201", defer_loading: true }];
+  const explicit = [{ type: search, name: search }, { type: "web_search_20250305", name: "web_search", defer_loading: true }, { type: "docs_read_20261201", name: "docs_read", defer_loading: true }];
   const control = await run({ ...base, messages, tools: [...tools, ...explicit] }, {});
   const { blocks, charges } = await run({ ...base, messages }, header);
   assert.deepEqual(charges, control.charges);
@@ -109,7 +109,7 @@ test("search, call, replay and metering match explicitly declared server tools",
 
 test("client references, existing search and explicit versions survive injection", async () => {
   const own = client("docs_read");
-  await post({ ...base, tools: [...tools, own, { type: "web_search_20260318", max_uses: 1 }, { type: "tool_search_tool_bm25" }],
+  await post({ ...base, tools: [...tools, own, { type: "web_search_20260318", name: "web_search", max_uses: 1 }, { type: "tool_search_tool_bm25", name: "tool_search_tool_bm25" }],
     messages: [user, reference("mcp__notes")] });
   assert.deepEqual(names(rounds()[0]), ["ToolSearch", "docs_read", "web_search", "tool_search_tool_bm25", "mcp__notes"]);
   assert.deepEqual(rounds()[0].tools[1], own);
@@ -213,7 +213,7 @@ test("native replay keeps the removed regex schema while only BM25 can run", asy
   script(t, { type: "tool_use", name: bm25, id: "find", input: { query: "web_search" } },
     { type: "tool_use", name: search, id: "removed", input: { pattern: ".*" } });
   const messages = [user, system(change("tool_removal", search))];
-  const { blocks } = await post({ ...base, tools: [{ type: search }], messages });
+  const { blocks } = await post({ ...base, tools: [{ type: search, name: search }], messages });
   assert.deepEqual(blocks.map((b) => b.type), ["server_tool_use", "tool_search_tool_result", "tool_use"]);
   assert.deepEqual(rounds()[0].messages, messages);
   for (const round of rounds()) {

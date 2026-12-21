@@ -110,6 +110,7 @@ test("container: an id or {id}, only beside code_execution; skills and other fie
 
 test("a turn: bash then a file op in one container; Anthropic's blocks, the container named back, the count in usage", async () => {
   const log: { call: CodeCall; container: string | null }[] = [];
+  const files = [{ type: "bash_code_execution_output" as const, file_id: "file_aaaaaaaaaaaaaaaaaaaaaaaa" }];
   const rounds = [
     reply([{ type: "tool_use", id: "toolu_1", name: "bash_code_execution", input: { command: "echo hi > a.txt; echo done" } }], "tool_use"),
     reply([{ type: "tool_use", id: "toolu_2", name: "text_editor_code_execution", input: { command: "view", path: "a.txt" } }], "tool_use"),
@@ -120,7 +121,7 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
   const out = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async (b) => (sent.push(b), rounds.shift()!), execRunners(log, (call) =>
     "op" in call
       ? { result: base({ file: { file_type: "text", content: "hi", num_lines: 1, start_line: 1, total_lines: 1 } }), via: "fake", container: C1 }
-      : { result: base({ stdout: "done\n", stdout_bytes: 5 }), via: "fake", container: C1 },
+      : { result: base({ stdout: "done\n", stdout_bytes: 5, content: files }), via: "fake", container: C1 },
   ));
   assert.deepEqual(log.map((l) => l.container), [null, C1.id], "the first call makes the container, the second runs in it");
   assert.deepEqual(log[1]!.call, { op: "view", path: "a.txt" });
@@ -133,7 +134,7 @@ test("a turn: bash then a file op in one container; Anthropic's blocks, the cont
     ["text_editor_code_execution_tool_result", null],
     ["text", null],
   ]);
-  assert.deepEqual(content[1]!.content, { type: "bash_code_execution_result", stdout: "done\n", stderr: "", return_code: 0, content: [] });
+  assert.deepEqual(content[1]!.content, { type: "bash_code_execution_result", stdout: "done\n", stderr: "", return_code: 0, content: files });
   assert.deepEqual(content[3]!.content, { type: "text_editor_code_execution_view_result", file_type: "text", content: "hi", num_lines: 1, start_line: 1, total_lines: 1 });
   assert.equal(content[1]!.tool_use_id, content[0]!.id);
   assert.match(String(content[0]!.id), /^srvtoolu_/);

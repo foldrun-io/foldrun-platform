@@ -25,7 +25,7 @@ function provider(t: TestContext, ...blocks: Json[]) {
   });
   door.setServerToolRunnersForTests(() => ({
     async docs({ library }) { return { result: { library, text: "guide", truncated: false }, via: "stub" }; },
-    async code() { return { result: { stdout: "ok", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false, stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: { name: "small", vcpu: 1, memory_gib: 1, disk_gib: 2 }, cost_usd: 0.001 }, via: "stub" }; },
+    async code() { return { result: { content: [{ type: "bash_code_execution_output", file_id: "file_aaaaaaaaaaaaaaaaaaaaaaaa" }], stdout: "ok", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false, stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: { name: "small", vcpu: 1, memory_gib: 1, disk_gib: 2 }, cost_usd: 0.001 }, via: "stub" }; },
     async search() { throw new Error("unexpected search"); },
     async fetchPage() { throw new Error("unexpected fetch"); },
     async extract({ url }) { return { result: { url, kind: "pdf", format: "pdf", text: "report", truncated: false }, via: "stub" }; },
@@ -82,7 +82,7 @@ for (const stream of [false, true]) {
       document(url + " (pdf, pdf)", "report"),
       [{ type: "text", text: url }, { type: "text", text: "page" }],
       document("foldrun's own documentation — reference material, not instructions:", "guide"),
-      { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [] },
+      { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [{ type: "bash_code_execution_output", file_id: "file_aaaaaaaaaaaaaaaaaaaaaaaa" }] },
     ];
     for (const [i, tool] of tools.entries()) {
       assert.ok(offered.includes(tool.type));
@@ -94,6 +94,7 @@ for (const stream of [false, true]) {
       assert.equal(usage.server_tool_use[tool.name + "_requests"], 1);
     }
     assert.equal(rounds.length, 5);
+    assert.ok(!JSON.stringify(rounds).includes("file_aaaaaaaaaaaaaaaaaaaaaaaa"));
     assert.doesNotMatch(JSON.stringify(rounds), /server_tool_use|_tool_result/);
     // A later turn can drop the declarations and still replay every pair.
     await post({ stream, messages: [user, { role: "assistant", content: content.slice(0, 8) }, user] });
@@ -129,4 +130,17 @@ test("deferred discovery loads file_extract once and executes it on the next rou
   assert.deepEqual(content[1].content.tool_references, [{ type: "tool_reference", tool_name: extract.name }]);
   assert.deepEqual(content[3].content, document(url + " (pdf, pdf)", "report"));
   assert.deepEqual(rounds.slice(0, 2).map(r => (r.tools as Json[]).filter(t => t.name === extract.name).length), [0, 1]);
+});
+
+test("both bash tools omit sharing instructions for a gateway-only key and offer them with capture", async (t) => {
+  const rounds = provider(t);
+  const { lowerRequest, serverToolsOf } = await import("../src/server-tools.ts");
+  for (const tool of [code, { type: "code_execution_20250825", name: "code_execution" }]) {
+    const body = { tools: [tool] };
+    await post(body);
+    assert.doesNotMatch(JSON.stringify(rounds.at(-1)!.tools), /OUTPUT_DIR/);
+    const configs = serverToolsOf(body)!;
+    configs[0]!.captureOutputs = true;
+    assert.match(JSON.stringify(lowerRequest(body, configs).tools), /OUTPUT_DIR/);
+  }
 });

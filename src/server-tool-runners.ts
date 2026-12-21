@@ -6,7 +6,7 @@
 //           (never started from here: searxngSearch says why; the search
 //           door's engines and query rules) → SerpApi (Google), the
 //           platform's key (SERPAPI_API_KEY), when there is no pod, the
-//           query is one the door refuses, a domain list or a country is
+//           query is one the door refuses, a domain list or a city/region is
 //           set, or the engines found nothing. No key: `unavailable`.
 //   fetch:  plain HTTP from our own address, through fetchPublic (internal
 //           names and addresses refused, every redirect hop checked, the
@@ -67,8 +67,16 @@ export async function serpApiSearch(
   const key = deps.key ?? process.env.SERPAPI_API_KEY;
   if (!key) return { error: "unavailable" };
   const params = new URLSearchParams({ engine: "google", q: `${q.query}${siteTerms(q.allowed_domains, q.blocked_domains)}`, num: "10", api_key: key });
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
+  // SerpApi accepts a Google location and gl. There is no timezone parameter
+  // and a user's language cannot be inferred from their location.
   const country = typeof q.user_location?.country === "string" ? q.user_location.country.toLowerCase() : "";
   if (/^[a-z]{2}$/.test(country)) params.set("gl", country);
+  const place = [q.user_location?.city, q.user_location?.region].filter(Boolean);
+  if (place.length) {
+    if (/^[a-z]{2}$/.test(country)) place.push(new Intl.DisplayNames(["en"], { type: "region" }).of(country.toUpperCase()));
+    params.set("location", place.join(", "));
+  }
   const doFetch = deps.fetch ?? fetch;
   let res: Response;
   try {
@@ -271,7 +279,7 @@ export function searxngEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
  * loaded (its /config) within the door's fixed general list, the query
  * refused when it carries a directive, a URL or a placeholder, an answer
  * naming any other engine thrown away. Options SearXNG cannot honour as
- * Google does — a domain list, a country — go to SerpApi. Null when it
+ * Google does — a domain list, a city or region — go to SerpApi. Null when it
  * cannot answer now; one deadline over the whole attempt, the requests
  * aborted at it.
  */
@@ -280,7 +288,18 @@ export async function searxngSearch(
   q: { query: string; allowed_domains?: string[]; blocked_domains?: string[]; user_location?: Json },
   deps: { get?: typeof upstreamGet; url?: (seg: string) => string; waitMs?: number; signal?: AbortSignal; now?: () => number } = {},
 ): Promise<{ results: SearchResult[]; via: string } | null> {
-  if (q.allowed_domains?.length || q.blocked_domains?.length || q.user_location) return null;
+  if (q.allowed_domains?.length || q.blocked_domains?.length) return null;
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
+  // SearXNG has a language-region hint only. Use the region's default
+  // language from CLDR. Leave finer-grained locations to Google's location.
+  const loc = q.user_location;
+  if (loc && (loc.city || loc.region || loc.type !== "approximate")) return null;
+  const params = new URLSearchParams({ q: q.query, categories: "general" });
+  if (typeof loc?.country === "string" && /^[a-z]{2}$/i.test(loc.country)) {
+    const country = loc.country.toUpperCase();
+    const language = new Intl.Locale("und-" + country).maximize().language;
+    if (language) params.set("language", language + "-" + country);
+  }
   const seg = accountSegment(tenant);
   if (!seg) return null;
   const get = deps.get ?? upstreamGet;
@@ -305,7 +324,7 @@ export async function searxngSearch(
       loaded = { at: now(), engines };
       loadedBySeg.set(seg, loaded);
     }
-    const asked = doorSearchParams(new URLSearchParams({ q: q.query, categories: "general" }), loaded.engines);
+    const asked = doorSearchParams(params, loaded.engines);
     if ("refuse" in asked) return null;
     const res = await get(`${base}/search?${asked.params}`, { signal, timeoutMs });
     if (res.status !== 200) return null;
@@ -368,7 +387,7 @@ const MAX_HOPS = 5;
  *  last hop, its body capped at `maxBytes` (read it to find out), and its URL. */
 export async function followHops(
   url: string,
-  opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number },
+  opts: { allow?: (url: string) => boolean; signal: AbortSignal; accept: string; maxBytes: number; use_cache?: boolean },
   get: typeof fetchPublic = fetchPublic,
 ): Promise<{ res: Response; url: string } | { error: "url_not_allowed" | "url_not_accessible" }> {
   let current = url;
@@ -376,7 +395,7 @@ export async function followHops(
     if (opts.allow && !opts.allow(current)) return { error: "url_not_allowed" };
     let res: Response;
     try {
-      res = await get(current, { headers: { "user-agent": UA, accept: opts.accept }, redirect: "manual", signal: opts.signal }, { maxBytes: opts.maxBytes });
+      res = await get(current, { headers: { "user-agent": UA, accept: opts.accept, ...(opts.use_cache === false ? { "cache-control": "no-cache, no-store" } : {}) }, redirect: "manual", signal: opts.signal }, { maxBytes: opts.maxBytes });
     } catch (err) {
       // An internal address, a refused connection, a timeout: not reachable.
       void (err instanceof PrivateAddressError);
@@ -398,12 +417,14 @@ export async function followHops(
 /** Plain HTTP from our own address (followHops), a page read as text. */
 export async function directFetch(
   url: string,
-  opts: { maxChars: number; allow?: (url: string) => boolean; signal?: AbortSignal },
+  opts: { maxChars: number; use_cache?: boolean; allow?: (url: string) => boolean; signal?: AbortSignal },
   deps: { fetchPublic?: typeof fetchPublic; now?: () => Date } = {},
 ): Promise<{ page: FetchResult; via: string } | { error: FetchError }> {
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-  const got = await followHops(url, { ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#cache-bypass
+  // tool-cache.ts always passes fetchPage through. Also bypass HTTP caches on every hop.
+  const got = await followHops(url, { ...(opts.use_cache === false ? { use_cache: false } : {}), ...(opts.allow ? { allow: opts.allow } : {}), signal, accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5", maxBytes: FETCH_MAX_BYTES }, deps.fetchPublic);
   if ("error" in got) return got;
   const { res, url: current } = got;
   if (res.status === 429 || blocked(res) || !res.ok) {

@@ -51,6 +51,8 @@ export type CodeSizeName = "small" | "large" | "heavy";
 export interface CodeInput {
   /** A bash script, run as `bash -c`. */
   command: string;
+  /** Selected by the gateway, never accepted from tool arguments or sent to the pod. */
+  outputProject?: string;
 }
 /** A file op in the sandbox (code_execution's text_editor sub-tool, code-service.mjs): run in the same pod as bash. */
 export type CodeFileOp =
@@ -73,6 +75,7 @@ export interface CodeSize extends PodSize {
   name: CodeSizeName;
 }
 export interface CodeResult {
+  content?: { type: "bash_code_execution_output"; file_id: string }[];
   stdout: string;
   stderr: string;
   /** The command's exit status; null when a signal ended it. */
@@ -220,7 +223,63 @@ const wellFormed = (t: string): boolean => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|
 /** The body of one POST /call: the call's id (the pod runs each id once) and the call itself. */
 export function codeCallBody(id: string, call: CodeCall, timeoutS: number): Record<string, unknown> {
   if ("op" in call) return { id, ...call };
-  return { id, command: call.command, timeout_s: timeoutS };
+  return { id, command: call.command, timeout_s: timeoutS, ...(call.outputProject ? { output: codeOutputLimits() } : {}) };
+}
+
+// Keep base64 plus stdout/stderr and framing within postCodeCall's 4 MiB backstop.
+function codeOutputLimits() {
+  return { count: Number(setting("pods.code_output_files")), bytes: Number(setting("pods.code_output_bytes")) };
+}
+
+// https://platform.claude.com/docs/en/build-with-claude/files#downloading-a-file
+// The pod supplies only names and bytes. The worker owns the destination, ids,
+// quota and funding check, as for POST /v1/files. Never persist raw frames.
+export async function storeCodeOutputs(job: Pick<CodeJob, "tenant" | "input" | "keyId">, lines: string[], deadline = Infinity): Promise<NonNullable<CodeResult["content"]>> {
+  const { tenant, input, keyId } = job;
+  if (!("command" in input) || !input.outputProject) return [];
+  // One budget for all files. Leave time for the terminal write.
+  const budget = Math.min(5_000, deadline - Date.now() - 10_000);
+  if (budget <= 0) return [];
+  const content: NonNullable<CodeResult["content"]> = [];
+  const stop = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const expiry = new Promise<void>((resolve) => {
+    timer = setTimeout(() => { stop.abort(); resolve(); }, budget);
+  });
+  await Promise.race([persistCodeOutputs(tenant, input.outputProject, keyId, lines, stop.signal, content), expiry])
+    .catch((err) => opsError("code_job.output_failed", err, { tenant }))
+    .finally(() => clearTimeout(timer));
+  return content;
+}
+
+async function persistCodeOutputs(tenant: string, project: string, keyId: string | null, lines: string[], signal: AbortSignal, content: NonNullable<CodeResult["content"]>) {
+  const limits = codeOutputLimits();
+  for (const line of lines) {
+    if (!line.startsWith('{"t":"output",')) continue;
+    if (signal.aborted || limits.count-- <= 0) break;
+    try {
+      const { name, d } = JSON.parse(line);
+      if (typeof name !== "string" || typeof d !== "string" || d.length > 4 * Math.ceil(limits.bytes / 3)) continue;
+      const bytes = Buffer.from(d, "base64");
+      if (bytes.length > limits.bytes || bytes.toString("base64") !== d) continue;
+      limits.bytes -= bytes.length;
+      const { apiFilePath, fileNameOf, newFileId } = await import("../../foldrun-core/src/api-files.ts");
+      if (fileNameOf(name, null) !== name) continue;
+      const { putFile } = await import("../../foldrun-core/src/storage.ts");
+      const { assertStorageFunded } = await import("./entitlement.ts");
+      const { assertProjectMoveAccess } = await import("./project-move-fence.ts");
+      await assertProjectMoveAccess(tenant, project, true);
+      if (signal.aborted) break;
+      const id = newFileId();
+      await putFile(tenant, project, apiFilePath(id, name), bytes, keyId ? `key:${keyId}` : "code_run", {
+        filesApi: true, admit: (n) => assertStorageFunded(tenant, n),
+      });
+      if (signal.aborted) break;
+      content.push({ type: "bash_code_execution_output", file_id: id });
+    } catch (err) {
+      opsError("code_job.output_failed", err, { tenant });
+    }
+  }
 }
 
 // ---------------------------------------------------------------- money
@@ -1182,7 +1241,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
   let started = false;
   /** The last check before the send could not be read: refused as unavailable (not a deadline). */
   let checkUnread = false;
-  const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2]) => {
+  const end = async (state: Parameters<typeof finishSure>[1], out: Parameters<typeof finishSure>[2], outputs?: string[]) => {
     outcome = state;
     // The pod goes first: a slow database never keeps a sandbox running.
     // A pod made for this call that never ran it: deleted, its container's row cleared of it (below).
@@ -1232,6 +1291,7 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       let t: NodeJS.Timeout | undefined;
       await Promise.race([tailClosing, new Promise<void>((r) => { t = setTimeout(r, 10_000); t.unref?.(); })]).finally(() => clearTimeout(t));
     }
+    if (outputs && out.result) out.result.content = await storeCodeOutputs(job, outputs, job.deadline);
     // The outcome is written first: a container is never free again before its call's result and charge are kept.
     // Not kept (lost, or the row already over): it stays busy with a finished job, and the sweep ends it.
     let landed = await finishSure(job, state, out);
@@ -1359,8 +1419,9 @@ async function runCodeJobInner(job: CodeJob, deps: CodeJobDeps): Promise<void> {
       // for: the container ends. A whole answer, any exit code or a timeout included, leaves it good.
       containerEnd = read.cut ? "broken" : "good";
       const result = read.result;
+      const outputs = "command" in job.input && !read.cut && !result.timed_out ? got.lines : undefined;
       // The seconds are capped at the timeout once (readCodeStream), so the result's price and the charge are one number.
-      await end("done", { result, chargeUsd: result.cost_usd });
+      await end("done", { result, chargeUsd: result.cost_usd }, outputs);
       return;
     }
     // Never seen to start: free (D5) — refused, not started, or lost before its start line. A container's pod that

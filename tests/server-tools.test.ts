@@ -211,6 +211,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
 });
 
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#max-uses
 test("max_uses, pause_turn after the round limit, and a client tool handed back", async () => {
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }, { name: "mine", input_schema: {} }], messages: [{ role: "user", content: "go" }] };
   const configs = st.serverToolsOf(body)!;
@@ -316,7 +317,7 @@ test("streaming: a first-round refusal is an HTTP answer, a later one an error e
 test("SerpApi: results mapped, no key is unavailable, a 429 is too_many_requests", async () => {
   assert.deepEqual(await runnersMod.serpApiSearch({ query: "x" }, { key: "" }), { error: "unavailable" });
   let asked = "";
-  const ok = await runnersMod.serpApiSearch({ query: "x", allowed_domains: ["a.com"], user_location: { country: "AU" } }, {
+  const ok = await runnersMod.serpApiSearch({ query: "x", allowed_domains: ["a.com"], user_location: { type: "approximate", city: "Sydney", region: "New South Wales", country: "AU", timezone: "Australia/Sydney" } }, {
     key: "k",
     fetch: (async (u: string) => {
       asked = u;
@@ -326,6 +327,7 @@ test("SerpApi: results mapped, no key is unavailable, a 429 is too_many_requests
   assert.deepEqual(ok, { results: [{ url: "https://a.com/1", title: "One", snippet: "s", page_age: "2 days ago" }], via: "serpapi" });
   const q = new URL(asked).searchParams;
   assert.equal(q.get("gl"), "au");
+  assert.equal(q.get("location"), "Sydney, New South Wales, Australia");
   assert.match(q.get("q")!, /site:a\.com/);
   const busy = await runnersMod.serpApiSearch({ query: "x" }, { key: "k", fetch: (async () => new Response("", { status: 429 })) as unknown as typeof fetch });
   assert.deepEqual(busy, { error: "too_many_requests" });
@@ -908,7 +910,7 @@ test("D13 (Codex): a non-streamed tool loop kept alive past its commit still car
 
 // ------------------------------------------------------------ the account's own engine (SearXNG rung)
 
-test("SearXNG: only the loaded door engines answer; a refused query, a domain list, a country, a foreign engine or a slow pod moves to the next rung", async () => {
+test("SearXNG: only the loaded door engines answer; a refused query, a domain list, a city, a foreign engine or a slow pod moves to the next rung", async () => {
   runnersMod.resetSearxngForTests();
   const config = { status: 200, body: JSON.stringify({ engines: [{ name: "brave" }, { name: "wikipedia" }, { name: "google" }, { name: "yandex", enabled: false }] }) };
   const asked: string[] = [];
@@ -924,9 +926,12 @@ test("SearXNG: only the loaded door engines answer; a refused query, a domain li
   asked.length = 0;
   await runnersMod.searxngSearch("acme", { query: "again" }, { url: (seg) => `http://search-${seg}:8080`, get: get({ results: [{ url: "https://a.com", engine: "brave" }] }) });
   assert.ok(!asked.some((u) => u.endsWith("/config")), "the loaded engines are remembered");
+  await runnersMod.searxngSearch("acme", { query: "news", user_location: { type: "approximate", country: "AU" } },
+    { url: () => "http://search-acme:8080", get: get({ results: [] }) });
+  assert.equal(new URL(asked.at(-1)!).searchParams.get("language"), "en-AU");
   let called = false;
   const never = async () => ((called = true), config);
-  for (const q of [{ query: "!g bang" }, { query: "see https://x.com/a" }, { query: "q", allowed_domains: ["a.com"] }, { query: "q", blocked_domains: ["a.com"] }, { query: "q", user_location: { country: "AU" } }]) {
+  for (const q of [{ query: "!g bang" }, { query: "see https://x.com/a" }, { query: "q", allowed_domains: ["a.com"] }, { query: "q", blocked_domains: ["a.com"] }, { query: "q", user_location: { type: "approximate", city: "Sydney", country: "AU" } }]) {
     assert.equal(await runnersMod.searxngSearch("acme", q, { get: q.query === "q" ? never : get({ results: [] }) }), null, JSON.stringify(q));
   }
   assert.equal(called, false, "options SearXNG cannot honour never reach it");
@@ -3731,7 +3736,7 @@ test("advisor through the door: Claude advises Claude, on the round's payer, at 
   // The key maps Claude Code's opus tier to another model: the advisor named claude-big-opus must stay itself.
   const direct = http.createServer((req, res) => void door.serveModelCall(req, res, { tenant: "acme", keyId: "k-adv", grant: { capUsd: null, dailyUsd: null, credential: "account", models: { opus: "claude-x" } } }, { method: "POST", pathname: "/v1/messages", search: "", customer: null, isGone: () => false }));
   for (const s of [viaLease, direct]) await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-  const ask = (s: http.Server, tools: Json[]) => fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "claude-x", max_tokens: 4000, system: "SYSTEM-OF-EXECUTOR", tools, messages: [{ role: "user", content: "TASK-TEXT" }] }) });
+  const ask = (s: http.Server, tools: Json[]) => fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "anthropic-beta": "advisor-tool-2026-03-01" }, body: JSON.stringify({ model: "claude-x", max_tokens: 4000, system: "SYSTEM-OF-EXECUTOR", tools, messages: [{ role: "user", content: "TASK-TEXT" }] }) });
   try {
     const res = await ask(direct, [{ type: "advisor_20260301", name: "advisor", model: "claude-big-opus", max_tokens: 2048 }]);
     const msg = (await res.json()) as Json;
@@ -3777,4 +3782,127 @@ test("advisor through the door: Claude advises Claude, on the round's payer, at 
     direct.close();
     up.close();
   }
+});
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference
+test("Messages requires exact client names and checks individual beta tokens", () => {
+  const tools = [
+    { type: "computer_20251124", name: "computer" },
+    { type: "text_editor_20250124", name: "str_replace_editor" },
+    { type: "text_editor_20250728", name: "str_replace_based_edit_tool" },
+    { type: "memory_20250818", name: "memory" }, { type: "wait_20261101", name: "wait" },
+    { type: "computer_toolset_20260801" }, { type: "browser_toolset_20260801" },
+    { type: "advisor_20260301", name: "advisor" },
+  ];
+  st.validateMessageTools({ tools }, "computer-use-2025-11-24, advisor-tool-2026-03-01");
+  assert.throws(() => st.validateMessageTools({ tools }, "computer-use-2025-11-24-extra"), /computer-use-2025-11-24/);
+  assert.throws(() => st.validateMessageTools({ tools: [{ type: "computer_20250124", name: "computer" }] }, ""), /computer-use-2025-01-24/);
+  assert.throws(() => st.validateMessageTools({ tools: [{ type: "text_editor_20250728", name: "str_replace_editor" }] }, ""), /str_replace_based_edit_tool/);
+});
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools#domain-filtering
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#localization
+test("web options reject malformed lists and locations before a search or fetch", () => {
+  for (const tool of [SEARCH, FETCH]) {
+    for (const blocked_domains of ["a.com", ["a.com", null], [""], ["x..com"], ["-a.com"], ["*.example.com"], ["https://a.com"]])
+      assert.throws(() => st.serverToolsOf({ tools: [{ ...tool, blocked_domains }] }), /blocked_domains/);
+    assert.throws(() => st.serverToolsOf({ tools: [{ ...tool, allowed_domains: [], blocked_domains: [] }] }), /both/);
+  }
+  for (const loc of [{}, { type: "approximate" }, { type: "precise", city: "A" }, { type: "approximate", city: 1 },
+    { type: "approximate", timezone: "Wrong/Zone" }, { type: "approximate", country: "USA" }])
+    assert.throws(() => st.serverToolsOf({ tools: [{ ...SEARCH, user_location: loc }] }), /user_location/);
+  for (const citations of [true, [], { enabled: "false" }])
+    assert.throws(() => st.serverToolsOf({ tools: [{ ...FETCH, citations }] }), /citations/);
+});
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool
+test("fetch citations resolve model excerpts against the truncated document and keep character offsets", async () => {
+  const url = "https://docs.example.com/a";
+  const tools = [{ type: "web_fetch_20260309", name: "web_fetch", allowed_domains: ["example.com"], citations: { enabled: true }, use_cache: false, max_content_tokens: 3 }];
+  const body = { tools, messages: [{ role: "user", content: [{ type: "text", text: url }, documentBlock("First", "Other")] }] };
+  const answers = [reply([{ type: "tool_use", name: "web_fetch", id: "f", input: { url } }], "tool_use"),
+    reply([{ type: "text", text: "A claim.<cite>evidence</cite>" }, { type: "text", text: "No support.<cite>omitted</cite>" }], "end_turn")];
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, {
+    ...fakeRunners(), async fetchPage(u, opts) {
+      assert.equal(opts.use_cache, false);
+      assert.equal(opts.maxChars, 12);
+      assert.equal(opts.allow("https://other.com/"), false);
+      const got = await fakeRunners().fetchPage(u);
+      got.page.text = "🌐 evidence!omitted";
+      return got;
+    },
+  });
+  const blocks = (r.body as Json).content as Json[];
+  assert.deepEqual((blocks[1]!.content as Json).content, { ...documentBlock("A page", "🌐 evidence!"), citations: { enabled: true } });
+  assert.deepEqual(blocks[2], { type: "text", text: "A claim.", citations: [{ type: "char_location", document_index: 1,
+    document_title: "A page", start_char_index: 2, end_char_index: 10, cited_text: "evidence" }] });
+  assert.deepEqual(blocks[3], { type: "text", text: "No support." });
+  const replay = st.lowerMessages([...body.messages, { role: "assistant", content: blocks }] as Parameters<typeof st.lowerMessages>[0]);
+  assert.doesNotMatch(JSON.stringify(replay), /char_location/);
+  assert.match(JSON.stringify(replay), /A claim/);
+});
+
+test("web-fetch-tool streaming emits citations_delta before block stop across split tags", async () => {
+  const url = "https://a.com/page";
+  const body = { tools: [{ ...FETCH, citations: { enabled: true } }], messages: [{ role: "user", content: url }] };
+  const rounds = [sse([
+    ["message_start", { message: {} }], ["content_block_start", { index: 0, content_block: { type: "tool_use", name: "web_fetch", id: "f" } }],
+    ["content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ url }) } }],
+    ["content_block_stop", { index: 0 }], ["message_delta", { delta: { stop_reason: "tool_use" } }], ["message_stop", {}],
+  ]), sse([
+    ["message_start", { message: {} }], ["content_block_start", { index: 0, content_block: { type: "text", text: "" } }],
+    ["content_block_delta", { index: 0, delta: { type: "text_delta", text: "Claim.<ci" } }],
+    ["content_block_delta", { index: 0, delta: { type: "text_delta", text: "te>full text</cite>" } }],
+    ["content_block_stop", { index: 0 }], ["message_delta", { delta: { stop_reason: "end_turn" } }], ["message_stop", {}],
+  ])];
+  let out = "";
+  await st.runServerToolLoopStream(body, st.serverToolsOf(body)!, async () => ({ status: 200, headers: {}, chunks: chunked(rounds.shift()!) }),
+    fakeRunners(), { start() {}, write(t) { out += t; } });
+  assert.doesNotMatch(out, /<ci/);
+  assert.match(out, /"text":"Claim\."/);
+  assert.match(out, /"citations_delta".*"char_location".*"start_char_index":4,"end_char_index":13,"cited_text":"full text"/);
+  assert.ok(out.indexOf("citations_delta") < out.lastIndexOf("event: content_block_stop"));
+});
+
+test("web-fetch-tool cache bypass reaches every HTTP hop", async () => {
+  const seen: (string | null)[] = [];
+  const fp = (async (_: string, init: RequestInit) => {
+    seen.push(new Headers(init.headers).get("cache-control"));
+    return seen.length === 1 ? new Response(null, { status: 302, headers: { location: "/next" } }) : new Response("page");
+  }) as unknown as typeof import("../src/ssrf.ts").fetchPublic;
+  await runnersMod.directFetch("https://a.com/", { maxChars: 100, use_cache: false }, { fetchPublic: fp });
+  await runnersMod.directFetch("https://a.com/", { maxChars: 100 }, { fetchPublic: fp });
+  assert.deepEqual(seen, ["no-cache, no-store", "no-cache, no-store", null]);
+});
+
+test("web-search-tool forwards location, filters paths and preserves the search result shape", async () => {
+  const user_location = { type: "approximate", city: "Sydney", region: "NSW", country: "AU", timezone: "Australia/Sydney" };
+  const body = { tools: [{ ...SEARCH, user_location, allowed_domains: ["a.com/page"] }], messages: [{ role: "user", content: "go" }] };
+  const answers = [reply([{ type: "tool_use", name: "web_search", id: "s", input: { query: "news" } }], "tool_use"), reply([], "end_turn")];
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, {
+    ...fakeRunners(), async search(q) {
+      assert.deepEqual(q, { query: "news", user_location, allowed_domains: ["a.com/page"] });
+      return fakeRunners().search(q);
+    },
+  });
+  const result = ((r.body as Json).content as Json[])[1]!;
+  assert.equal(result.type, "web_search_tool_result");
+  const items = result.content as Json[];
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.type, "web_search_result");
+  assert.deepEqual(Object.keys(items[0]!).sort(), ["encrypted_content", "page_age", "title", "type", "url"]);
+});
+
+test("web-fetch-tool blocked domains prevent a request and disabled citations leave ordinary text alone", async () => {
+  const body = { tools: [{ ...FETCH, blocked_domains: ["blocked.com"], citations: { enabled: false } }],
+    messages: [{ role: "user", content: "https://a.com/page https://sub.blocked.com/page" }] };
+  const calls = ["https://sub.blocked.com/page", "https://a.com/page"].map((url, i) => ({ type: "tool_use", id: "f" + i, name: "web_fetch", input: { url } }));
+  const answers = [reply(calls, "tool_use"), reply([{ type: "text", text: "the full text" }], "end_turn")];
+  const log: string[] = [];
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
+  assert.deepEqual(log, ["fetch:https://a.com/page"]);
+  const blocks = (r.body as Json).content as Json[];
+  assert.equal((blocks[1]!.content as Json).error_code, "url_not_allowed");
+  assert.deepEqual((blocks[3]!.content as Json).content, documentBlock("A page", "the full text"));
+  assert.deepEqual(blocks[4], { type: "text", text: "the full text" });
 });
