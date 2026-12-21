@@ -110,8 +110,8 @@ export function modelStatus(m: Discovery, a?: Approval) {
   if (a && !m.targets.some(t => t.id === a.target)) return "Unavailable";
   if (!m.streaming || !m.inputs.includes("TEXT") || !m.outputs.includes("TEXT") || !m.targets.length) return "Unsupported";
   if (!a) return "Discovered";
-  // The hosted Pod Identity policies authorize only system profiles.
-  if (!/^(us|global)\./.test(a.target)) return "Unsupported";
+  const direct = a.target === m.id && m.inference.includes("ON_DEMAND");
+  if (!direct && !/^(us|global)\./.test(a.target)) return "Unsupported";
   const target = m.targets.find(t => t.id === a.target);
   if (!target || JSON.stringify(target.destinations) !== JSON.stringify(a.destinations)) return "Unavailable";
   if (priceError(a)) return "Unpriced";

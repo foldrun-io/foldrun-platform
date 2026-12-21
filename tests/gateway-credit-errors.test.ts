@@ -1046,3 +1046,47 @@ test("managed catalogue and estimated count need no provider key or login", asyn
   assert.equal((await request("/v1/messages", { ...message, model: "openai/gpt-x" })).status, 503);
   assert.deepEqual(await modelRows(), []);
 });
+
+test("a refused Bedrock call is unsent only after a confirmed zero close", () => {
+  assert.deepEqual(door.refusalHeaders(true, undefined), {});
+  assert.deepEqual(door.refusalHeaders(true, { landed: false, costUsd: 0 }), {});
+  assert.deepEqual(door.refusalHeaders(true, { landed: true, costUsd: 0 }), { "x-foldrun-unsent": "1" });
+});
+
+test("catalogue honors public Claude mappings and supports Bedrock alone", async t => {
+  await enableWalletBedrock(t);
+  setup(t, { key: () => null });
+  const previous = process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+  const settings = await import("../src/settings.ts");
+  t.after(() => settings.setBedrockSnapshotForTest());
+  t.after(async () => {
+    door.setGatewayCatalogueModelsForTests(null);
+    if (previous === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS;
+    else process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = previous;
+    await loadSettings();
+  });
+  door.setGatewayKeyLookupForTests(async hash => ({ id: "k1", tenant: "acme", hash, purpose: "gateway",
+    gateway: { capUsd: 5, dailyUsd: null, models: { sonnet: "bedrock/us.amazon.ergo-1.0" } } }) as never);
+  door.setGatewayCatalogueModelsForTests(async () => [
+    { type: "model", id: "anthropic/claude-sonnet-5-5", display_name: "Claude", created_at: "2026-01-01", provider: "anthropic", covered: true, supply: "login-pool", walletSupply: "bedrock" },
+    { type: "model", id: "bedrock/us.amazon.ergo-1.0", display_name: "Ergo", created_at: "2026-01-01", provider: "bedrock", covered: false, supply: "bedrock", walletSupply: "bedrock" },
+  ]);
+  for (const providers of ["anthropic,bedrock", "bedrock"]) {
+    process.env.FOLDRUN_MODEL_SUPPLY_PROVIDERS = providers;
+    await loadSettings();
+    const id = "amazon.ergo-1.0", model = "us." + id;
+    const target = "us." + id;
+    const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+    const value = JSON.stringify({ [id]: { model, target, enabled: true, verified: true,
+      destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } });
+    settings.setBedrockSnapshotForTest({ synced: "today", models: [{
+      id, arn: "arn", name: model, provider: "test", lifecycle: "ACTIVE", streaming: true,
+      inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+      targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+    }] }, { key: "models.bedrock", version: 1, value, updatedBy: "owner", updatedAt: "today" });
+    const list = await request("/v1/models");
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.deepEqual(list.body.data.map((m: { id: string }) => m.id), ["bedrock/us.amazon.ergo-1.0"]);
+  }
+  assert.equal((await request("/v1/messages/count_tokens", message)).status, 403);
+});

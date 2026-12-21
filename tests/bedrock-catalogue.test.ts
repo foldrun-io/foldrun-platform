@@ -29,9 +29,13 @@ test("signed Ohio pagination, duplicate models, explicit global selection, retir
   const m = inventory.models[0]!;
   assert.deepEqual(m.targets.map(t => t.id), ["us." + id, id, "global." + id]);
   assert.equal(modelStatus(m), "Discovered");
-  assert.equal(modelStatus(m, { ...approval, target: id }), "Unsupported");
+  const direct = { ...approval, target: id };
+  assert.equal(modelStatus(m, direct), "Enabled");
+  assert.equal(modelStatus({ ...m, inference: [] }, direct), "Unsupported");
   assert.deepEqual(offers({ inventory, config: undefined }), []);
   const config = { key: "models.bedrock", value: JSON.stringify({ [id]: approval }), version: 42, updatedAt: "", updatedBy: "owner" };
+  const [regional] = offers({ inventory, config: { ...config, value: JSON.stringify({ [id]: direct }) } });
+  assert.match(bedrockRequest(Buffer.from('{"model":"example"}'), undefined, regional!.target).url, /model\/amazon.example-v1%3A0\/converse-stream/);
   const [enabled] = offers({ inventory, config });
   assert.equal(enabled!.price.version, 42);
   assert.match(bedrockRequest(Buffer.from('{"model":"example"}'), undefined, enabled!.target).url, /us.amazon.example-v1%3A0/);

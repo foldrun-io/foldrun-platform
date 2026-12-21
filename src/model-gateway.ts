@@ -1235,7 +1235,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1245,6 +1245,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (ent.kind === "exempt" && ent.reason === "operator") return null;
   const sub = await subscriptionRefusal(tenant, null, ent);
   if (sub) return sub;
+  // A local catalogue has no provider or charge to reserve.
+  if (provider === null) return null;
   // A wallet-only model (owner, 10 Dec 2026): top-ups, or nothing — the
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides

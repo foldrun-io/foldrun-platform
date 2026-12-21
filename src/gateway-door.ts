@@ -3152,7 +3152,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // login. Counting and listing remain free and require account standing.
   if (managedWallet && !opts.operatorRun && who.grant.credential !== "login" &&
       (pathname === "/v1/messages/count_tokens" || (pathname === "/v1/models" && !opts.fromLease))) {
-    const refused = await accountStands(who.tenant, provider, meterAs);
+    const refused = await accountStands(who.tenant, pathname === "/v1/models" ? null : provider, meterAs);
     if (refused?.status === 402 && needsCredits(refused.code)) return paymentFail(res, who.tenant, namedModel(mapped) ?? undefined, refused);
     if (refused) return fail(res, refused.status, refused.message, {}, refused.code, refused.detail);
     const headers = { "content-type": "application/json", "cache-control": "no-store" };
@@ -3164,7 +3164,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const hide = await fableListing(who.tenant, planOnly, false) === "hidden";
     const rows = activeListed(opts.search) ? await catalogueModelsFn(who.tenant) : [];
     const allowed = rows.filter(m => {
-      const actual = resolvedListModel(m.id, who.grant.models);
+      const actual = resolvedListModel(m.id.replace(/^anthropic\//, ""), who.grant.models);
       return actual && m.id === actual.provider + "/" + actual.model && callablePrice(m)
         && (!planOnly || m.covered === true) && !(hide && FABLE_ID.test(actual.model));
     });
@@ -4086,8 +4086,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The login that carried it hears what came back (its limits ride on
   // every reply), without holding the reply up.
   if (onLogin) void recordProviderLogin(provider, onLogin.id, upstream);
-  // A provider refusal (not 2xx) billed nothing: closed at once.
-  if (metered && (upstream.status < 200 || upstream.status >= 300)) await metered.finish(upstream.status, true).catch((e) => opsError("gateway.close_failed", e));
+  const settlement = metered && !upstream.ok
+    ? await metered.finish(upstream.status, true).catch((e) => { opsError("gateway.close_failed", e); })
+    : undefined;
   if (bedrockCall && !upstream.ok) {
     // Never pass AWS account IDs, ARNs or IAM errors to the caller.
     clearTimeout(idle);
@@ -4096,7 +4097,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const retry = upstream.status === 429 || upstream.status >= 500;
     opsLog("warn", "gateway.bedrock_refused", { status: upstream.status, model: admission?.model, tenant: who.tenant });
     return fail(res, invalid ? 400 : 503, invalid ? "The model does not support this request. Check its features and token limits." : "The model is temporarily unavailable.",
-      { [UNSENT]: "1", ...(retry ? { "retry-after": "5" } : { "x-should-retry": "false" }) }, invalid ? "invalid_request" : "unavailable");
+      { ...refusalHeaders(metered != null, settlement), ...(retry ? { "retry-after": "5" } : { "x-should-retry": "false" }) }, invalid ? "invalid_request" : "unavailable");
   }
   if (xlate) {
     try {
@@ -4584,6 +4585,10 @@ async function loginCouldServe(provider: string, model: string): Promise<boolean
  *  key, no login), or nothing was charged (no reply came: FOL-589): a
  *  caller inside the door may free what it held. */
 const UNSENT = "x-foldrun-unsent";
+
+export function refusalHeaders(metered: boolean, settlement: { landed?: boolean; costUsd: number } | void): Record<string, string> {
+  return !metered || (settlement?.landed && settlement.costUsd === 0) ? { [UNSENT]: "1" } : {};
+}
 /** On a translated provider's refusal: its reason (upstreamReason), so it is never mistaken for the door's own. */
 const PROVIDER_SAID = "x-foldrun-provider-said";
 
