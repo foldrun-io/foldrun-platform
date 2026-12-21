@@ -51,7 +51,7 @@ import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChat
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
 import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
-import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
+import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedRate, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
 import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits, entitlementOf } from "./entitlement.ts";
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
@@ -74,6 +74,7 @@ import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { assertFundedRoute, type FundedRoute } from "./funded-route.ts";
+import { bedrockOffer } from "./bedrock-catalogue.ts";
 import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
@@ -1233,9 +1234,9 @@ export async function secondOpinionOfRun(
   }
   const system = tool === "debate" ? DEBATE_SYSTEM : REVIEW_SYSTEM;
   const target = providerOfModel(c.model);
-  const price = target ? listedPrice(target.provider, resolveCatalogueFamily(target.provider, target.model) ?? target.model) : null;
-  // What the account is charged: the list price at the margin in force, as the meter charges it (Codex).
-  const margin = chargeMargin();
+  const rate = target ? listedRate(target.provider, resolveCatalogueFamily(target.provider, target.model) ?? target.model) : null;
+  const price = rate?.price ?? null;
+  const margin = rate?.margin ?? 1;
   // Input at the dearest input rate there is (a cache write can cost more than plain input; Codex): it can
   // only be over what the meter charged, never under.
   // A model with a longer prompt's rate card (FOL-604) is held on the card its bound falls on, the dearer when
@@ -4603,7 +4604,11 @@ async function translateRequest(tenant: string, provider: SupplyProviderName, bo
   // Bedrock: Converse, always asked as a stream (one shape for the meter);
   // a caller that did not ask for one is answered whole (collect).
   if (SUPPLY_PROVIDERS[provider].format === "converse") {
-    return { wire: "converse", body: Buffer.from(JSON.stringify(toConverse(json))), stream, collect: !stream, model: String(json.model ?? ""), stops: json.stop_sequences, extras };
+    const model = String(json.model ?? "");
+    const foundation = bedrockOffer(provider, model)?.foundationId ?? model;
+    const converse = toConverse({ ...json, model: foundation });
+    converse.model = model; // Admission and the response use the public name.
+    return { wire: "converse", body: Buffer.from(JSON.stringify(converse)), stream, collect: !stream, model, stops: json.stop_sequences, extras };
   }
   const wire = SUPPLY_PROVIDERS[provider].format === "responses" ? "responses" : "chat";
   if (wire === "chat") await historyExtras(tenant, json, extras);

@@ -154,7 +154,7 @@ function buildOffers(snapshot: ReturnType<typeof bedrockSnapshot>) {
     const rates = (r: Rates) => ({ inputPerMTok: r.inputPerMTok, outputPerMTok: r.outputPerMTok, cacheReadPerMTok: r.cacheReadPerMTok, cacheWritePerMTok: r.cacheWritePerMTok });
     const price: ModelPrice = { ...rates(a.sell), maxOutputTokens: a.maxOutputTokens, version: config.version,
       ...(a.over ? { over: { ...rates(a.over.sell), overPromptTokens: a.over.overPromptTokens } } : {}) };
-    return [{ provider: providerFor(m.id), model: a.model, target: a.target, price, approval: a }];
+    return [{ provider: providerFor(m.id), foundationId: m.id, model: a.model, target: a.target, price, approval: a }];
   });
 }
 // A settings refresh replaces both objects. No JSON parsing per token, call or picker row.

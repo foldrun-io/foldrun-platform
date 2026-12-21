@@ -305,7 +305,11 @@ export function resolveCatalogueFamily(
 ): string | undefined {
   const family = name.toLowerCase();
   const approved = offers().find(o => o.provider === provider && (o.approval.aliases?.includes(name) || (o.approval.familyDefault && o.approval.family === name)));
-  if (approved && offeredProviders().includes(provider)) return approved.model;
+  if (approved && offeredProviders().includes(provider)) {
+    const catalog = prices ?? billing().modelPriceList?.() ?? [];
+    if (catalog.some(p => p.provider === provider && p.model === name)) return undefined;
+    return approved.model;
+  }
   if (MODEL_FAMILY_PROVIDERS.get(family) !== provider || !offeredProviders().includes(provider)) return undefined;
   let newest: { model: string; version: string } | undefined;
   for (const { provider: listedProvider, model } of prices ?? billing().modelPriceList?.() ?? []) {
@@ -831,7 +835,8 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     const id = provider + "/" + model;
     const names = [...aliasesById.get(id) ?? [], ...approval.aliases ?? []];
     if (approval.familyDefault && approval.family) names.push(approval.family);
-    if (names.length) aliasesById.set(id, [...new Set(names)]);
+    const aliases = names.filter(name => !prices.some(p => p.provider === provider && p.model === name));
+    if (aliases.length) aliasesById.set(id, [...new Set(aliases)]);
   }
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
@@ -889,9 +894,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
  *  its own signing identity. An API call is signed by this process. */
 export function availableCatalogueModels(view: FoldrunModelsView, via: "steps" | "api"): CatalogModel[] {
   if (view.refused) return [];
-  return view.catalog.filter((m) => via === "steps"
-    ? m.available
-    : m.api.available && (m.provider !== "bedrock" || bedrockReady()));
+  return view.catalog.filter(m => {
+    if (via === "steps") return m.available;
+    if (!m.api.available) return false;
+    const walletClaude = m.provider === "anthropic" && !m.api.covered && walletBedrockEnabled() && bedrockOffer(m.provider, m.model);
+    return (m.provider !== "bedrock" && !walletClaude) || bedrockReady();
+  });
 }
 
 /** The catalogue's models other than Claude's that an account key can call

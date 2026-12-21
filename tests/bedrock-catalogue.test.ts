@@ -53,3 +53,27 @@ test("exact decimal floor on all four dimensions and longer prompts", () => {
     }
   }
 });
+
+test("wallet Claude needs local signing for API listings, covered Claude and cloud steps do not", async t => {
+  const { registerSettings, setSupplyLeversForTest, setBedrockSnapshotForTest } = await import("../src/settings.ts");
+  const { availableCatalogueModels } = await import("../src/model-choice.ts");
+  registerSettings([{ key: "models.wallet_bedrock", env: "FOLDRUN_WALLET_BEDROCK", type: "boolean", default: true, group: "billing", label: "Wallet", help: "" }]);
+  setSupplyLeversForTest([]);
+  const model = "claude-example", id = "anthropic." + model, target = "us." + id;
+  const value = JSON.stringify({ [id]: { ...approval, model, target } });
+  setBedrockSnapshotForTest({ synced: "today", models: [{
+    id, arn, name: model, provider: "Anthropic", lifecycle: "ACTIVE", streaming: true, inputs: ["TEXT"], outputs: ["TEXT"],
+    inference: ["INFERENCE_PROFILE"], seen: "today", targets: [{ id: target, arn: "profile", destinations: [arn] }],
+  }] }, { key: "models.bedrock", version: 1, value, updatedAt: "", updatedBy: "owner" });
+  t.after(() => { setBedrockSnapshotForTest(); setBedrockCredentialsForTests(undefined); });
+  const row = { provider: "anthropic", model, available: true, api: { available: true, covered: false } };
+  const view = { catalog: [row] } as import("../src/model-choice.ts").FoldrunModelsView;
+  setBedrockCredentialsForTests(null);
+  assert.deepEqual(availableCatalogueModels(view, "api"), []);
+  assert.deepEqual(availableCatalogueModels(view, "steps"), [row]);
+  row.api.covered = true;
+  assert.deepEqual(availableCatalogueModels(view, "api"), [row]);
+  row.api.covered = false;
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "s", expiresAt: Date.now() + 600000 }));
+  assert.deepEqual(availableCatalogueModels(view, "api"), [row]);
+});

@@ -38,7 +38,7 @@ import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCr
 import { databaseEnabled, withNamedLock } from "./db.ts";
 import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, setting, supplyStanding } from "./settings.ts";
+import { anthropicViaGateway, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -244,10 +244,15 @@ let deps: GatewayDeps = realDeps;
 /** A model's price on foldrun's list, by the same lookup admitCall refuses
  *  with: the door's model list keeps only what this says yes to. */
 export function listedPrice(provider: SupplyProviderName, model: string): ModelPrice | null {
+  return listedRate(provider, model)?.price ?? null;
+}
+
+export function listedRate(provider: SupplyProviderName, model: string) {
   if (isFastPriceRow(provider, model)) return null;
-  const approved = bedrockOffer(provider, model);
-  if (approved) return approved.price;
-  return provider === "bedrock" && managedBedrock() ? null : deps.price(provider, model);
+  const approved = (provider !== "anthropic" || walletBedrockEnabled()) && bedrockOffer(provider, model);
+  if (approved) return { price: approved.price, margin: 1 };
+  const price = provider === "bedrock" && managedBedrock() ? null : deps.price(provider, model);
+  return price ? { price, margin: chargeMargin() } : null;
 }
 
 /** In billing.model_prices, anthropic/fast:<model> has the same token,
@@ -1458,10 +1463,17 @@ type FixedCall = {
   standalone?: boolean;
 };
 
-function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: FastPrice, fixed?: FixedCall, override?: ModelPrice) {
+function quoteCall(provider: SupplyProviderName, body: Buffer | null, fast?: FastPrice, fixed?: FixedCall, offer?: ReturnType<typeof bedrockOffer>) {
+  const override = offer?.price;
+  // A sell card always prices writes. Only the underlying model's list
+  // entry tells us whether it accepts Converse cache points.
+  const cacheWrites = (model: string) => {
+    const capability = offer && (deps.price(provider, offer.target) ?? deps.price(provider, offer.foundationId));
+    return (capability ?? deps.price(provider, model))?.cacheWritePerMTok != null;
+  };
   const p = SUPPLY_PROVIDERS[provider];
   const ceiling = (model: string) => fast ? Math.min(fast.standard.maxOutputTokens, fast.rate.maxOutputTokens) : (override ?? deps.price(provider, model))?.maxOutputTokens ?? null;
-  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), ceiling, (model) => (override ?? deps.price(provider, model))?.cacheWritePerMTok != null);
+  const read = fixed ? { model: fixed.model, body: Buffer.alloc(0), maxTokens: 0, mediaTokens: 0, inline: undefined } : readCall(p, body ?? Buffer.alloc(0), ceiling, cacheWrites);
   if ("status" in read) return read;
   const modelPrice = fixed ? null : override ?? fast?.standard ?? deps.price(provider, read.model);
   // A model the console's price list does not name is not for sale. Its
@@ -1619,7 +1631,7 @@ async function admit(
   const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
   if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
-  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer.price)
+  const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
   if ("status" in quote) return { refuse: quote };
   if (offer && offer.model !== quote.read.model) return { refuse: unavailable };
