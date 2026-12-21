@@ -89,44 +89,104 @@ if (!url) {
     assert.equal(queued.rowCount, 0);
   });
 
-  test("built-in Git switched off and on again catches main up with what changed meanwhile", async t => {
+  for (const scenario of ["idle repository", "pending push", "recreated project", "unchanged pushed project", "disk history", "disk rename", "disk pending push"]) test(`Git catches up after switching back on with ${scenario}`, async t => {
     const prior = process.env.FOLDRUN_GIT_ENABLED;
     t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
-    const { writeWorkspaceFile, workspaceDir, deleteWorkspace } = await import("../../foldrun-core/src/store.ts");
-    const { flushRevisions } = await import("../../foldrun-core/src/workspace-revisions.ts");
-    const { withGit } = await import("../src/git-rpc.ts");
-    const { loadOrganizationMain, commitNextSource } = await import("../src/organization-repo-source.ts");
+    const { writeWorkspaceFile, workspaceDir, deleteWorkspaceAsync, renameWorkspaceAsync } = await import("../../foldrun-core/src/store.ts");
+    const { flushRevisions, revisionBackend, setRevisionBackend } = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { withGit, PrivateGit } = await import("../src/git-rpc.ts");
+    const { organizationRepo, readBundle, publishBundle } = await import("../src/organization-repo.ts");
+    const { enqueueLocalRevision, commitNextSource, stageSourceRevision } = await import("../src/organization-repo-source.ts");
     const { db } = await import("../src/db.ts");
+    const disk = scenario.startsWith("disk");
+    if (disk) setRevisionBackend(revisionBackend(), { localRevision: enqueueLocalRevision });
     const tenant = T + "git" + W;
     const gone = W + "gone";
-    t.after(() => db()!.query("DELETE FROM organization_repo_outbox WHERE tenant=$1", [tenant]));
+    const renamed = W + "renamed";
+    t.after(async () => {
+      await db()!.query("DELETE FROM audit_log WHERE tenant=$1 AND action='repo.pushed'", [tenant]);
+      await db()!.query("DELETE FROM repo_push_jobs WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM organization_repo_outbox WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM organization_repos WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM platform_marks WHERE tenant=$1", [tenant]);
+    });
     for (const project of [W, gone]) fs.mkdirSync(workspaceDir(tenant, project), { recursive: true });
     const main = async () => {
       for (let i = 0; i < 20; i++) {
-        const left = await db()!.query("SELECT 1 FROM organization_repo_outbox WHERE tenant=$1", [tenant]);
+        const left = await db()!.query(`SELECT 1 FROM organization_repo_outbox WHERE tenant=$1
+          UNION ALL SELECT 1 FROM platform_marks WHERE tenant=$1 AND kind='organization-git-behind'`, [tenant]);
         if (!left.rowCount) break;
         // The worker takes the oldest entry of any tenant; another's may fail here.
         await commitNextSource().catch(() => {});
       }
       return withGit(null, new AbortController().signal, async git => {
-        const base = await loadOrganizationMain(git, tenant);
+        const base = await organizationRepo(tenant);
+        await git.restore(await readBundle(base), base.mainSha!);
         const at = (file: string) => git.command(["show", base.mainSha + ":projects/" + file]).then(b => b.toString(), () => null);
-        return { agents: await at(W + "/AGENTS.md"), gone: await at(gone + "/AGENTS.md") };
+        return { agents: await at(W + "/AGENTS.md"), second: await at(W + "/knowledge/b.md"), gone: await at(gone + "/AGENTS.md"), renamed: await at(renamed + "/AGENTS.md") };
       });
     };
+    if (scenario === "disk history") {
+      process.env.FOLDRUN_GIT_ENABLED = "false";
+      writeWorkspaceFile(tenant, W, "AGENTS.md", "No repository yet");
+      assert.equal((await db()!.query("SELECT 1 FROM platform_marks WHERE tenant=$1 AND kind LIKE 'organization-git-%'", [tenant])).rowCount, 0);
+    }
     process.env.FOLDRUN_GIT_ENABLED = "true";
     writeWorkspaceFile(tenant, W, "AGENTS.md", "Before");
     writeWorkspaceFile(tenant, gone, "AGENTS.md", "Soon deleted");
     assert.equal((await flushRevisions()).pending, 0);
-    assert.deepEqual(await main(), { agents: "Before\n", gone: "Soon deleted\n" });
+    assert.deepEqual(await main(), { agents: "Before\n", second: null, gone: "Soon deleted\n", renamed: null });
+    const unchanged = scenario === "unchanged pushed project";
+    if (unchanged || scenario.endsWith("pending push")) {
+      const repo = await organizationRepo(tenant);
+      await withGit(null, new AbortController().signal, async git => {
+        await git.restore(await readBundle(repo), repo.mainSha!);
+        await stageSourceRevision(git, W, [{ path: "AGENTS.md", content: "Pushed\n" }], false);
+        const tree = (await git.command(["write-tree"])).toString().trim();
+        const sha = (await git.command(["commit-tree", tree, "-p", repo.mainSha!, "-m", "Push"])).toString().trim();
+        await git.command(["update-ref", "refs/heads/main", sha]);
+        await publishBundle(repo, sha, await git.bundle(), { actor: "test", projects: [W], push: true });
+      });
+    }
     process.env.FOLDRUN_GIT_ENABLED = "false";
+    if (unchanged) {
+      writeWorkspaceFile(tenant, gone, "AGENTS.md", "Other project");
+      assert.equal((await flushRevisions()).pending, 0);
+      process.env.FOLDRUN_GIT_ENABLED = "true";
+      assert.deepEqual(await main(), { agents: "Pushed\n", second: null, gone: "Other project\n", renamed: null });
+      return;
+    }
     writeWorkspaceFile(tenant, W, "AGENTS.md", "Edited while off");
     assert.equal((await flushRevisions()).pending, 0);
-    await deleteWorkspace(tenant, gone);
+    writeWorkspaceFile(tenant, W, "knowledge/b.md", "Second edit");
+    assert.equal((await flushRevisions()).pending, 0);
+    if (disk) {
+      const marks = await db()!.query(`SELECT kind FROM platform_marks WHERE tenant=$1
+        AND (kind='organization-git-behind' OR (kind='organization-git-local' AND data <> 'true'::jsonb))`, [tenant]);
+      const pending = scenario === "disk pending push";
+      assert.equal(marks.rows.filter(r => r.kind === "organization-git-local").length, pending ? 2 : 0);
+      assert.equal(marks.rows.filter(r => r.kind === "organization-git-behind").length, pending ? 2 : 1);
+      if (scenario === "disk rename") await renameWorkspaceAsync(tenant, gone, renamed);
+    } else await deleteWorkspaceAsync(tenant, gone);
+    assert.equal((await db()!.query("SELECT 1 FROM organization_repo_outbox WHERE tenant=$1", [tenant])).rowCount, 0);
     process.env.FOLDRUN_GIT_ENABLED = "true";
-    // The first load after switching on queues the catch-up; the next drains it.
-    await main();
-    assert.deepEqual(await main(), { agents: "Edited while off\n", gone: null });
+    if (scenario === "recreated project") {
+      const command = PrivateGit.prototype.command;
+      t.mock.method(PrivateGit.prototype, "command", async function (this: InstanceType<typeof PrivateGit>, ...args: Parameters<typeof command>) {
+        const result = await command.apply(this, args);
+        if (args[0][0] === "ls-tree" && result.toString().includes("projects/" + gone + "\0")) {
+          fs.mkdirSync(workspaceDir(tenant, gone), { recursive: true });
+          writeWorkspaceFile(tenant, gone, "AGENTS.md", "Recreated");
+          assert.equal((await flushRevisions()).pending, 0);
+        }
+        return result;
+      });
+    }
+    assert.deepEqual(await main(), {
+      agents: "Edited while off\n", second: "Second edit\n",
+      renamed: scenario === "disk rename" ? "Soon deleted\n" : null,
+      gone: scenario === "recreated project" ? "Recreated\n" : disk && scenario !== "disk rename" ? "Soon deleted\n" : null,
+    });
   });
 
   test("a fresh pod recovers a push receipt after later revisions land", async () => {
