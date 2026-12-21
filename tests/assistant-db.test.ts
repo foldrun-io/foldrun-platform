@@ -89,6 +89,18 @@ test("Postgres queue: oldest first, never twice, the account cap, and a dead cla
   assert.equal(events[events.length - 1].type, "error");
   const left = await orm()!.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM assistant_jobs WHERE id = ${dead.id}`);
   assert.equal(left.rows[0].n, 0, "not put back in line");
+
+  // A reply no worker took in time is ended unrun; a claimed one as old is not touched.
+  const waiting = job(`${T}waiting`);
+  await jobs.enqueueAssistantJob(waiting);
+  await orm()!.execute(sql`UPDATE assistant_jobs SET enqueued_at = now() - interval '11 minutes' WHERE id IN (${waiting.id}, ${burst[1].id})`);
+  assert.equal(await jobs.claimAssistantJob(), null, "an overdue job cannot be claimed between sweeps");
+  assert.equal(await jobs.expireWaitingAssistantJobs(), 1, "only the unclaimed one");
+  const ended = (await jobs.readJobEvents(waiting.tenant, waiting.id)).events.at(-1) as { type: string; error: string };
+  assert.equal(ended.type, "error");
+  assert.match(ended.error, /nothing was charged/);
+  const rows = await orm()!.execute<{ id: string }>(sql`SELECT id FROM assistant_jobs WHERE id IN (${waiting.id}, ${burst[1].id})`);
+  assert.deepEqual(rows.rows.map((r) => r.id), [burst[1].id], "the claimed one keeps running");
 });
 
 test("Redis Streams: events in order, read on from a cursor", opts, async () => {

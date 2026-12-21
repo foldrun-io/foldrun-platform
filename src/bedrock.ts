@@ -4,7 +4,8 @@
 // role (EKS Pod Identity, foldrun-infra terraform), whose short-lived
 // credentials the pod's identity agent hands out at
 // AWS_CONTAINER_CREDENTIALS_FULL_URI. Each call is signed with them (SigV4,
-// service "bedrock") and sent to ConverseStream; the reply — AWS's binary
+// service "bedrock") and sent to ConverseStream or native Claude Messages.
+// The reply — AWS's binary
 // event stream — is turned into server-sent events of Converse events
 // (core converse.ts), which the meter (model-gateway.ts UsageReader) and the
 // door's translator read like any other provider's stream.
@@ -108,17 +109,17 @@ export function converseStreamUrl(model: string, base = `https://${SUPPLY_PROVID
 }
 
 /**
- * The headers of one signed POST (AWS Signature Version 4). The canonical
+ * The headers of one signed request (AWS Signature Version 4). The canonical
  * path encodes each segment of the request's (already encoded) path once
  * more, as every service but S3 requires.
  */
-export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, now = new Date()): Record<string, string> {
+export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, now = new Date(), method: "POST" | "GET" = "POST"): Record<string, string> {
   const u = new URL(url);
   const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
   const day = amzDate.slice(0, 8);
   const payloadHash = sha256(body);
   const headers: Record<string, string> = {
-    accept: "application/vnd.amazon.eventstream",
+    accept: method === "GET" || u.pathname.endsWith("/invoke") ? "application/json" : "application/vnd.amazon.eventstream",
     "content-type": "application/json",
     host: u.host,
     "x-amz-content-sha256": payloadHash,
@@ -127,7 +128,8 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
   };
   const names = Object.keys(headers).sort();
   const canonicalPath = u.pathname.split("/").map((seg) => rfc3986(seg)).join("/");
-  const canonical = ["POST", canonicalPath, "", names.map((n) => `${n}:${headers[n].trim()}\n`).join(""), names.join(";"), payloadHash].join("\n");
+  const query = [...u.searchParams].map(([k, v]) => rfc3986(k) + "=" + rfc3986(v)).sort().join("&");
+  const canonical = [method, canonicalPath, query, names.map((n) => `${n}:${headers[n].trim()}\n`).join(""), names.join(";"), payloadHash].join("\n");
   const scope = `${day}/${REGION}/${SERVICE}/aws4_request`;
   const toSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256(canonical)].join("\n");
   const key = hmac(hmac(hmac(hmac(`AWS4${creds.secretAccessKey}`, day), REGION), SERVICE), "aws4_request");
@@ -141,9 +143,9 @@ export function signBedrock(url: string, body: Buffer, creds: AwsCredentials, no
  * A translated Converse request (core toConverse: `model` in the body) as
  * what is sent: the model moved to the address, the body without it.
  */
-export function bedrockRequest(body: Buffer, base?: string): { url: string; body: Buffer; model: string } {
+export function bedrockRequest(body: Buffer, base?: string, approvedTarget?: string): { url: string; body: Buffer; model: string } {
   const json = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
-  const model = String(json.model ?? "");
+  const model = approvedTarget ?? String(json.model ?? "");
   if (!/^[A-Za-z0-9][\w.:-]{0,199}$/.test(model)) throw new Error("not a Bedrock model id");
   delete json.model;
   return { url: converseStreamUrl(model, base), body: Buffer.from(JSON.stringify(json)), model };
@@ -158,18 +160,45 @@ function exceptionStatus(type: string): number {
   return 502;
 }
 
+/** Native Claude keeps the Messages wire format inside Bedrock chunk frames. */
+export function claudeBedrockRequest(body: Buffer, model: string, targets: readonly string[], host: string) {
+  const target = targets.find(id => /^(?:[a-z0-9-]+\.)?anthropic\.claude-[\w.:-]+$/.test(id) &&
+    id.replace(/^(?:[a-z0-9-]+\.)?anthropic\./, "").replace(/-v\d+(?::\d+)?$/, "") === model);
+  if (!target) return null;
+  const json = JSON.parse(body.toString("utf8"));
+  delete json.model;
+  if (json.stream !== undefined && typeof json.stream !== "boolean") return "invalid-stream" as const;
+  const operation = json.max_tokens === 0 && !json.stream ? "invoke" : "invoke-with-response-stream";
+  delete json.stream;
+  delete json.service_tier;
+  json.anthropic_version = "bedrock-2023-05-31";
+  return { url: `https://${host}/model/${rfc3986(target)}/${operation}`, model: target, body: Buffer.from(JSON.stringify(json)) };
+}
+
+function nativeEvent(ev: Record<string, unknown>) {
+  if (ev.error) return { type: "error", error: ev.error };
+  const chunk = ev.chunk as { bytes?: string };
+  if (!chunk?.bytes) throw new Error("Missing Bedrock Messages chunk");
+  return JSON.parse(Buffer.from(chunk.bytes, "base64").toString("utf8"));
+}
+
 /**
  * Bedrock's reply as one the door reads: a 2xx event stream becomes
- * server-sent events, one `data:` line per Converse event (an exception
+ * server-sent events, one `data:` line per Converse or Claude event (an exception
  * frame as `{ error }`). An exception before any event (throttled, the
  * model unavailable) is answered as the HTTP refusal it is — nothing was
  * produced, so the meter charges nothing and the door may retry (Codex
  * review). Any other reply is passed as it came (Bedrock's errors are JSON
  * with a `message`).
  */
-export async function fromEventStream(reply: Response): Promise<Response> {
+export async function fromEventStream(reply: Response, native = false): Promise<Response> {
   const ct = reply.headers.get("content-type") ?? "";
   if (reply.status < 200 || reply.status >= 300 || !/vnd\.amazon\.eventstream/i.test(ct) || !reply.body) return reply;
+  const line = (ev: Record<string, unknown>) => {
+    if (!native) return converseSseLine(ev);
+    const message = nativeEvent(ev);
+    return `event: ${message.type}\ndata: ${JSON.stringify(message)}\n\n`;
+  };
   const decoder = new EventStreamDecoder();
   const enc = new TextEncoder();
   const reader = reply.body.getReader();
@@ -187,7 +216,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
           const e = ev.error as { type?: string; message?: string };
           return new Response(JSON.stringify({ message: e.message ?? "the provider refused the call" }), { status: exceptionStatus(String(e.type ?? "")), headers: { "content-type": "application/json" } });
         }
-        first += converseSseLine(ev);
+        first += line(ev);
       }
     }
     // Ended before any event: nothing was produced, a failed call (Codex review).
@@ -219,7 +248,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
           let text = "";
           for (const f of decoder.feed(value)) {
             const ev = converseEventOf(f);
-            if (ev) text += converseSseLine(ev);
+            if (ev) text += line(ev);
           }
           if (text) {
             controller.enqueue(enc.encode(text));
@@ -229,7 +258,7 @@ export async function fromEventStream(reply: Response): Promise<Response> {
       } catch (err) {
         // A frame that cannot be trusted ends the stream as an error the
         // translator says (and the meter reads as no final usage).
-        controller.enqueue(enc.encode(converseSseLine({ error: { type: "streamError", message: err instanceof Error ? err.message : "the reply could not be read" } })));
+        controller.enqueue(enc.encode(line({ error: { type: "streamError", message: err instanceof Error ? err.message : "the reply could not be read" } })));
         controller.close();
         await reader.cancel().catch(() => {});
       }
@@ -239,4 +268,24 @@ export async function fromEventStream(reply: Response): Promise<Response> {
     },
   });
   return new Response(body, { status: reply.status, headers: { "content-type": "text/event-stream" } });
+}
+
+/** Only the two inventory endpoints. Tokens are opaque, including +, / and =. */
+export async function bedrockPages(path: "foundation-models" | "inference-profiles", field: string) {
+  const records: unknown[] = [];
+  const seen = new Set<string>();
+  const url = new URL(`https://bedrock.${REGION}.amazonaws.com/${path}`);
+  for (;;) {
+    const headers = signBedrock(url.href, Buffer.alloc(0), await bedrockCredentials(), new Date(), "GET");
+    const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error(`Bedrock ${path}: HTTP ${response.status}`);
+    const page = await response.json();
+    if (!Array.isArray(page?.[field])) throw new Error("Invalid Bedrock inventory response");
+    records.push(...page[field]);
+    const token = page.nextToken;
+    if (token == null || token === "") return records;
+    if (typeof token !== "string" || seen.has(token)) throw new Error("Invalid Bedrock page token");
+    seen.add(token);
+    url.searchParams.set("nextToken", token);
+  }
 }

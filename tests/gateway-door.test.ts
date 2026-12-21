@@ -3,7 +3,7 @@
 //
 //   node --test tests/gateway-door.test.ts
 
-import { test } from "node:test";
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,12 +23,17 @@ delete process.env.FOLDRUN_DATABASE_URL;
 const { converseFrame } = await import("./bedrock.test.ts");
 const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
 const door = await import("../src/gateway-door.ts");
+const { resetTokenBucketsForTests, takeToken } = await import("../src/cache.ts");
+beforeEach(() => { resetTokenBucketsForTests(); });
 // These tests are about foldrun's models: every account is served on them
 // here (the account's own route has its own tests below).
 door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
 const gw = await import("../src/model-gateway.ts");
 const usage = await import("../src/model-usage.ts");
-const { setSupplyLeversForTest } = await import("../src/settings.ts");
+const { setSupplyLeversForTest, writeSettingsFile, loadSettings } = await import("../src/settings.ts");
+// These fixtures exercise the legacy key/pool policy. Funded cases opt back in.
+writeSettingsFile([{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }]);
+await loadSettings();
 type ApiKeyRow = NonNullable<Awaited<ReturnType<typeof import("../src/api-keys-db.ts").findApiKeyByHashDb>>>;
 
 const sha = (k: string) => crypto.createHash("sha256").update(k).digest("hex");
@@ -210,6 +215,23 @@ function fakeAnthropic() {
         res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error })}\n\n`);
         return void res.end();
       }
+      if (req.url === "/v1/messages" && named === "drip-x") {
+        // A long, healthy answer: a delta every 60 ms for about half a second,
+        // then its last word on usage.
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_d", type: "message", role: "assistant", model: named, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } })}\n\n`);
+        res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+        let n = 0;
+        const drip = setInterval(() => {
+          res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "word " } })}\n\n`);
+          if (++n < 8) return;
+          clearInterval(drip);
+          res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+          res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 50 } })}\n\n`);
+          res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        }, 60);
+        return;
+      }
       if (req.url === "/v1/messages" && JSON.parse(body).model === "half-x") {
         // Starts its answer, then goes quiet: the caller cuts it (FOL-589).
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -356,7 +378,7 @@ async function withDoor(opts: { balance?: number | null; denied?: string[]; noKe
   setSupplyLeversForTest(opts.denied ?? [], {});
   process.env.FOLDRUN_MODEL_SUPPLY = "1";
   gw.setGatewayDepsForTests({
-    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
+    price: (p, m) => ((p === "anthropic" && (m === "claude-x" || m === "slow-x" || m === "half-x" || m === "eof-x" || m === "err-x" || m === "errw-x" || m === "ratew-x" || m === "notype-x" || m === "late-x" || m === "late-err-x" || m === "slowhead-x" || m === "drip-x" || m === "drop-x" || m.startsWith("flaky-") || m === "claude-opus-400" || m === "claude-opus-413")) || (p === "deepseek" && m === "deepseek-v4") || (p === "moonshot" && m === "kimi-k3") ? PRICE : (p === "openai" && m.startsWith("gpt-")) || (p === "gemini" && m.startsWith("gemini-")) ? { ...PRICE, cacheReadPerMTok: null, cacheWritePerMTok: null } : p === "bedrock" && m.startsWith("us.amazon.") ? PRICE : null),
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     key: () => (opts.noKey ? null : "real-anthropic-key-0000"),
     host: () => up.host,
@@ -1523,7 +1545,7 @@ test("the per-key open-call cap holds across calls at once, login keys included"
   }
 });
 
-test("open-call slots in Redis: shared, capped, released, and expired when a pod dies", async (t) => {
+test("Redis shares organization RPM buckets and caps, releases and expires open-call slots", async (t) => {
   const url = process.env.FOLDRUN_TEST_REDIS_URL;
   if (!url) return t.skip("set FOLDRUN_TEST_REDIS_URL to run against Redis");
   const prev = process.env.FOLDRUN_REDIS_URL;
@@ -1532,6 +1554,9 @@ test("open-call slots in Redis: shared, capped, released, and expired when a pod
     const { cacheConnected, cache } = await import("../src/cache.ts");
     assert.equal(await cacheConnected(), true, "Redis answers");
     const key = `kr${Date.now()}`;
+    const burst = await Promise.all(Array.from({ length: 5 }, () => takeToken(key, 3)));
+    assert.equal(burst.filter(x => x.allowed).length, 3);
+    assert.ok(await cache()!.pttl(`gworg-rpm:{${key}}`) > 0);
     const a = await door.takeSlot(key, 2);
     const b = await door.takeSlot(key, 2);
     const c = await door.takeSlot(key, 2);
@@ -3152,6 +3177,51 @@ test("advisor distinguishes missing models, provider timeouts and connection fai
   }));
 });
 
+test("a direct Anthropic answer still streaming at the attempt deadline is not cut: it ends whole and is charged its own usage", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_drip", { id: "kdrip" });
+  // The deadline (600 s in production) shrunk under the answer's ~0.5 s.
+  door.setAnthropicAttemptMsForTests(200);
+  try {
+    await withDoor({}, table, async ({ url }) => {
+      const res = await call(url, { "x-api-key": "mda_drip" }, "drip-x");
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.equal(text.match(/text_delta/g)?.length, 8, "every delta reached the caller");
+      assert.match(text, /message_stop/, "the answer ended as its format ends, not cut");
+      assert.equal(await usage.spentByJob("acme", "gateway:kdrip"), Number(((1000 * 3 + 50 * 15) / 1e6).toFixed(6)), "charged the provider's own count, once");
+
+      const whole = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "mda_drip" },
+        body: JSON.stringify({ model: "drip-x", max_tokens: 4000, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(whole.status, 200, "a caller that asked for one message gets it whole");
+      const message = await whole.json() as { content: { text: string }[]; usage: { output_tokens: number } };
+      assert.equal(message.content[0].text, "word ".repeat(8));
+      assert.equal(await usage.spentByJob("acme", "gateway:kdrip"), Number(((2 * (1000 * 3 + 50 * 15)) / 1e6).toFixed(6)));
+    });
+  } finally {
+    door.setAnthropicAttemptMsForTests(null);
+  }
+});
+
+test("the attempt deadline still bounds the wait for the provider's first answer: none in time is free", async () => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_head", { id: "khead" });
+  door.setAnthropicAttemptMsForTests(100); // slowhead-x answers after 250 ms
+  try {
+    await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "0" }, () => withDoor({}, table, async ({ url }) => {
+      const res = await call(url, { "x-api-key": "mda_head" }, "slowhead-x");
+      assert.equal(res.status, 502);
+      assert.match(await res.text(), /provider_idle_timeout/);
+      assert.equal(await usage.spentByJob("acme", "gateway:khead"), 0, "nothing came: nothing charged");
+    }));
+  } finally {
+    door.setAnthropicAttemptMsForTests(null);
+  }
+});
+
 test("a busy provider is asked again and the call is charged once; one that stays busy comes back as it was, charged nothing", async () => {
   const table: Record<string, ApiKeyRow> = {};
   add(table, "mda_retry", { id: "kretry" });
@@ -4452,4 +4522,200 @@ test("D12: a Claude second opinion uses a metered login and charges credits even
     door.setGatewayLoginAllowedForTests(null);
     door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
   }
+});
+
+// The local fallback bucket, with Redis switched off for the test whatever the environment names (Codex review).
+async function withoutRedis(fn: () => Promise<void>): Promise<void> {
+  const prev = process.env.FOLDRUN_REDIS_URL;
+  delete process.env.FOLDRUN_REDIS_URL;
+  try { await fn(); } finally { if (prev !== undefined) process.env.FOLDRUN_REDIS_URL = prev; }
+}
+
+test("organization bucket allows a full burst, keeps fractional refill and caps idle credit", () => withoutRedis(async () => {
+  resetTokenBucketsForTests();
+  const take = (ms: number) => takeToken("burst-org", 2, ms);
+  assert.equal((await take(0)).remaining, 1);
+  assert.equal((await take(0)).remaining, 0);
+  assert.equal((await take(500)).retryAfter, 30);
+  assert.equal((await take(29999)).allowed, false);
+  assert.equal((await take(30000)).allowed, true);
+  assert.equal((await take(30001)).allowed, false);
+  assert.equal((await take(300000)).remaining, 1);
+}));
+
+test("large active local buckets wait ten seconds between expiration sweeps", () => withoutRedis(async () => {
+  resetTokenBucketsForTests();
+  for (const elapsed of [1, 10_000]) {
+    await takeToken("old", 1, 0);
+    for (let i = 0; i < 10_000; i++) await takeToken(String(i), 1, 59_999);
+    await takeToken("0", 1, 59_999); // First sweep sees all buckets active.
+    await takeToken("0", 1, 59_999 + elapsed);
+    assert.equal(resetTokenBucketsForTests(), elapsed === 1 ? 10_001 : 10_000);
+  }
+}));
+
+test("organization RPM spans keys, excludes counts and falls back on plan errors", async t => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const { hop_ } = await import("../src/ssrf.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  // Keep the independent per-key rate above the requests in this test.
+  const previousRpm = process.env.FOLDRUN_GATEWAY_RPM;
+  process.env.FOLDRUN_GATEWAY_RPM = "300";
+  t.after(() => {
+    if (previousRpm === undefined) delete process.env.FOLDRUN_GATEWAY_RPM;
+    else process.env.FOLDRUN_GATEWAY_RPM = previousRpm;
+  });
+  for (const id of ["first", "second", "other"]) add(table, "mda_" + id, {
+    tenant: id === "other" ? "other-org" : "limit-org", id,
+    gateway: { capUsd: null, dailyUsd: null, credential: "account" },
+  });
+  keys(table);
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, key: () => "fake", host: () => "provider.example.com", balance: async () => 10 });
+
+  t.after(() => {
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+  });
+  function send(id: string, path = "/v1/messages") {
+    const body = JSON.stringify({ model: "claude-x", max_tokens: 60, stream: true, messages: [{ role: "user", content: "hi" }] });
+    const req = Object.assign(Readable.from([Buffer.from(body)]), { method: "POST", url: path, complete: true,
+      headers: { "x-api-key": "mda_" + id, "user-agent": "claude-cli/2.1.3 (external, cli)", "content-type": "application/json" } });
+    const res = new door.GatewayResponseForTests();
+    const out = text(res.out);
+    const done = door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse).then(() => out);
+    return { res, done };
+  }
+  const b = (await import("../src/billing.ts")).billing();
+  const saved = b.gatewayOrgLimits;
+  t.after(() => { if (saved) b.gatewayOrgLimits = saved; else delete b.gatewayOrgLimits; });
+  b.gatewayOrgLimits = async () => ({ rpm: 1 });
+  let attempts = 0;
+  t.mock.method(hop_, "fetch", async () => ++attempts === 1
+    ? Response.json({ error: { type: "overloaded_error" } }, { status: 529 })
+    : Response.json({ input_tokens: 1 }));
+  const prefix = "anthropic-ratelimit-requests-";
+  const start = Date.now();
+  let reset = 0;
+  await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "1" }, async () => {
+    const first = send("first", "/v1/messages?beta=true");
+    await first.done;
+    assert.equal(first.res.statusCode, 200);
+    // An answered call carries none: names like the provider's would read as the login's numbers.
+    assert.equal(first.res.getHeader(prefix + "limit"), undefined);
+    assert.equal(first.res.getHeader(prefix + "remaining"), undefined);
+  });
+  const refused = send("second");
+  const refusal = JSON.parse(await refused.done);
+  assert.deepEqual({ ...refusal, request_id: undefined }, { type: "error", error: {
+    type: "rate_limit_error", code: "org_rpm",
+    message: "Your organization has reached its limit of 1 requests a minute. Wait briefly and try again.",
+  }, request_id: undefined });
+  assert.equal(refusal.request_id, refused.res.getHeader("request-id"), "the body carries the same request id as the header (FOL-402)");
+  assert.equal(refused.res.statusCode, 429);
+  assert.match(refused.res.getHeader("retry-after")!, /^[1-9][0-9]*$/);
+  assert.equal(refused.res.getHeader(prefix + "limit"), "1");
+  assert.equal(refused.res.getHeader(prefix + "remaining"), "0");
+  reset = Date.parse(refused.res.getHeader(prefix + "reset")!);
+  assert.ok(reset >= start + 1_000 && reset <= Date.now() + 60_000, "the refusal says when one request is free again");
+  assert.equal(attempts, 2, "the first request retried, the refused request never reached the provider");
+  const count = send("second", "/v1/messages/count_tokens");
+  await count.done;
+  assert.equal(count.res.statusCode, 200);
+  assert.equal(count.res.getHeader(prefix + "limit"), undefined);
+  const batch = send("second", "/v1/messages/batches");
+  await batch.done;
+  assert.equal(batch.res.statusCode, 400, "the malformed batch reaches batch validation");
+  assert.equal(batch.res.getHeader(prefix + "limit"), undefined);
+  const other = send("other");
+  await other.done;
+  assert.equal(other.res.statusCode, 200);
+  b.gatewayOrgLimits = async () => ({ rpm: 0 });
+  const unlimited = send("first");
+  const unlimitedBody = await unlimited.done;
+  assert.equal(unlimited.res.statusCode, 200, unlimitedBody);
+  assert.equal(unlimited.res.getHeader(prefix + "limit"), undefined);
+  resetTokenBucketsForTests();
+  b.gatewayOrgLimits = async () => { throw new Error("plan unavailable"); };
+  const fallback = send("other");
+  await fallback.done;
+  assert.equal(fallback.res.statusCode, 200, "an unreadable plan limit fails open on the platform default, never refuses");
+});
+
+async function approvedModel(t: import("node:test").TestContext, id: string, model: string, aliases: string[] = []) {
+  const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
+  const target = "us." + id;
+  const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+  const value = JSON.stringify({ [id]: { model, aliases, target, enabled: true, verified: true,
+    destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } });
+  setBedrockSnapshotForTest({ synced: "today", models: [{
+    id, arn: "arn", name: model, provider: "test", lifecycle: "ACTIVE", streaming: true,
+    inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+    targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+  }] }, { key: "models.bedrock", version: 1, value, updatedBy: "owner", updatedAt: "today" });
+  t.after(() => setBedrockSnapshotForTest());
+}
+
+test("approved aliases cannot redirect pinned subscription models", async t => {
+  await approvedModel(t, "anthropic.claude-new", "claude-new", ["claude-old", "latest"]);
+  const { billing } = await import("../src/billing.ts");
+  const b = billing(), prior = b.modelPriceList;
+  t.after(() => { b.modelPriceList = prior; });
+  b.modelPriceList = () => [{ provider: "anthropic", model: "claude-old", ...PRICE }];
+  for (const [name, expected] of [["claude-old", "claude-old"], ["latest", "claude-new"]]) {
+    const route = door.routeOf("POST", "/v1/messages", Buffer.from(JSON.stringify({ model: "anthropic/" + name })));
+    assert.ok("body" in route);
+    assert.equal(JSON.parse(route.body!.toString()).model, expected);
+  }
+});
+
+test("approved second opinions reserve and settle the sell price once", async t => {
+  await approvedModel(t, "amazon.example", "example");
+  const { billing } = await import("../src/billing.ts");
+  const b = billing(), prior = b.modelChargeOf;
+  b.modelChargeOf = usd => 1.2 * usd;
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "s", expiresAt: Date.now() + 600000 }));
+  t.after(() => { b.modelChargeOf = prior; setBedrockCredentialsForTests(undefined); });
+  const { DEBATE_SYSTEM, debatePrompt } = await import("../src/server-tools.ts");
+  const input = { topic: "Which?" };
+  const made = debatePrompt(input);
+  assert.ok("prompt" in made);
+  const budget = (Buffer.byteLength(DEBATE_SYSTEM + made.prompt) + 64 + 4096) * 2 / 1e6;
+  await withDoor({}, {}, async () => {
+    let settled: number | null = null;
+    const result = await door.secondOpinionOfRun({
+      req: {} as http.IncomingMessage, who: { keyId: "key", tenant: "acme", grant: { capUsd: null, dailyUsd: null } },
+      payer: { tenant: "acme", kind: "coding" }, customer: null, testRun: false, isGone: () => false,
+      firstProvider: "anthropic", model: "bedrock/example", tools: ["debate"],
+      reserve: async (_, worst) => {
+        assert.equal(worst, budget);
+        return { ok: true, settle: async usd => { settled = usd; } };
+      },
+    }, { tool: "debate", input, max_usd: budget });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(settled, (1000 + 500 + 100 + 2000) * 2 / 1e6);
+  });
+});
+
+test("approved Converse models retain target cache restrictions under public names", async t => {
+  const table: Record<string, ApiKeyRow> = {};
+  add(table, "mda_br", { id: "kbr" });
+  setBedrockCredentialsForTests(async () => ({ accessKeyId: "test", secretAccessKey: "s", expiresAt: Date.now() + 600000 }));
+  t.after(() => setBedrockCredentialsForTests(undefined));
+  await withDoor({ deps: { price: (_, m) => m.includes("grok") ? { ...PRICE, cacheWritePerMTok: null } : PRICE } }, table, async ({ url, up }) => {
+    for (const [id, keepText, keepTool] of [["moonshotai.kimi-k3", false, false], ["amazon.ergo-1.0", true, false],
+      ["xai.grok-4.7", false, false], ["amazon.nova", true, true]] as const) {
+      await approvedModel(t, id, "renamed");
+      const cache_control = { type: "ephemeral" };
+      const res = await fetch(url + "/v1/messages", { method: "POST", headers: { "content-type": "application/json", "x-api-key": "mda_br" },
+        body: JSON.stringify({ model: "bedrock/renamed", max_tokens: 100, messages: [{ role: "user", content: [{ type: "text", text: "hi", cache_control }] }],
+          tools: [{ name: "A", input_schema: { type: "object" }, cache_control }] }) });
+      assert.equal(res.status, 200, await res.text());
+      const sent = JSON.parse(up.seen.at(-1)!.body);
+      assert.equal(JSON.stringify(sent.messages).includes("cachePoint"), keepText, id);
+      assert.equal(JSON.stringify(sent.toolConfig).includes("cachePoint"), keepTool, id);
+    }
+  });
 });

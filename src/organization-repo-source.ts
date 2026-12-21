@@ -41,16 +41,30 @@ function* seedEntries(tenant: string, scope?: string): Generator<Entry> {
     }
   }
   const projects = scope === "@library" ? [] : scope ? [scope] : listWorkspaceNames(tenant);
-  for (const project of projects) {
-    const dir = workspaceDir(tenant, project);
-    if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid Project directory");
-    const projectGeneration = deployGeneration(dir);
-    const files = listWorkspaceFiles(tenant, project, { skillAssets: true, retiredScripts: "readable" }).filter(projectSource);
-    if (!files.length) yield { path: "projects/" + project + "/.gitkeep", bytes: Buffer.alloc(0) };
-    for (const rel of files) yield { path: "projects/" + project + "/" + rel, bytes: read(dir, rel), executable: !!(fs.statSync(path.join(dir, rel)).mode & 0o111) };
-    if (projectGeneration !== deployGeneration(dir)) throw new Error("Project source changed while seeding");
-  }
+  for (const project of projects) yield* projectEntries(tenant, project);
   if (generation !== deployGeneration(account)) throw new Error("Organization source changed while seeding");
+}
+
+function* projectEntries(tenant: string, project: string): Generator<Entry> {
+  const dir = workspaceDir(tenant, project);
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid Project directory");
+  const read = (rel: string) => readPlain(path.join(dir, rel), { root: dir, noParentLinks: true, maxBytes: gitLimit("repo_bytes") });
+  const projectGeneration = deployGeneration(dir);
+  const files = listWorkspaceFiles(tenant, project, { skillAssets: true, retiredScripts: "readable" }).filter(projectSource);
+  if (!files.length) yield { path: "projects/" + project + "/.gitkeep", bytes: Buffer.alloc(0) };
+  for (const rel of files) yield { path: "projects/" + project + "/" + rel, bytes: read(rel), executable: !!(fs.statSync(path.join(dir, rel)).mode & 0o111) };
+  if (projectGeneration !== deployGeneration(dir)) throw new Error("Project source changed while seeding");
+}
+
+/** With built-in Git off nothing is committed back, so the Organization
+ * repository would keep handing out an old snapshot. One commit of the
+ * Project's files as they are now, in this scratch repository only: no
+ * Organization repository is created or read. */
+export async function currentProjectCommit(git: PrivateGit, tenant: string, project: string) {
+  if ((await syncTenantFromHeads(tenant)).failed) throw new Error("Organization source unavailable");
+  await stage(git, projectEntries(tenant, project));
+  const tree = (await git.command(["write-tree"])).toString().trim();
+  return (await git.command(["-c", "user.name=Foldrun", "-c", "user.email=git@localhost", "commit-tree", tree, "-m", "Project " + project + " as it is now"])).toString().trim();
 }
 
 async function stage(git: PrivateGit, entries: Iterable<Entry>) {

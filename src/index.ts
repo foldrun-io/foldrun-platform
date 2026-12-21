@@ -21,6 +21,7 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { materialiseGallery } from "./gallery.ts";
 import { edition } from "./ledger.ts";
+import { bedrockOffer } from "./bedrock-catalogue.ts";
 import { billing } from "./billing.ts";
 import { registerPlatform, hostUrlProblem } from "../../foldrun-core/src/platform.ts";
 import { teamMailFace } from "./team-brand.ts";
@@ -241,7 +242,7 @@ export function installPlatform(): void {
     // guess did not know at a fallback rate (FOL-460). Per token; the list is
     // per million.
     modelPrice: (provider, model) => {
-      const p = billing().modelPrice?.(provider, model);
+      const p = bedrockOffer(provider, model)?.price ?? billing().modelPrice?.(provider, model);
       if (!p) return null;
       return {
         input: p.inputPerMTok / 1e6,

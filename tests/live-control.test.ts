@@ -409,7 +409,7 @@ test("a driver deadline interrupts an outstanding poll and releases the named br
   t.mock.method(fs, "chmodSync", () => {});
   const order: string[] = [];
   const gate = browserGate(held => { order.push(held ? "take" : "release"); });
-  const server = await serveBrowserGate(gate, { bootstrap: "grant", pod: "pod" });
+  const server = await serveBrowserGate(gate, { bootstrap: "grant", pod: "pod" }, undefined, "tok");
   t.mock.method(net, "createConnection", () => {
     queueMicrotask(() => { owner.emit("connect"); server.emit("connection", driver); });
     return owner;
@@ -428,7 +428,7 @@ test("a driver deadline interrupts an outstanding poll and releases the named br
       expiresAt: new Date(Date.now()+10000), deadlineAt: new Date(Date.now()+20000) });
   });
   const page = { context: () => ({ newCDPSession: async () => ({ detach: async () => { order.push("detach"); } }) }) };
-  await drive({ safe: true, liveName: "checkout", current: () => frame, page: () => page, busy: () => false,
+  await drive({ token: "tok", safe: true, liveName: "checkout", current: () => frame, page: () => page, busy: () => false,
     hold: (v: boolean) => order.push(v ? "held" : "idle"), freshFrame: async () => {}, navigate() {} });
   assert.deepEqual(order, ["take", "held", "detach", "idle", "release", "finished"]);
 });

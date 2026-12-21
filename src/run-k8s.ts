@@ -99,6 +99,21 @@ export function stepDeadlineSec(input: { browserWaitSec?: number; timeoutSec?: n
 }
 
 /** On a test run's pod; the label the run namespace's deny-world policy selects on. */
+/**
+ * May a person be offered this step's live browser (FOL-822)? A recorded
+ * (FOLDRUN_BROWSER_VIDEO), vendor-run, deny-listed or extension-loading
+ * browser is not driven by our controller. `capture:` is not a condition:
+ * it says what tool calls record, and a person's input never passes through
+ * a tool call. Its default is "full", so refusing it turned takeover off for
+ * every project (found on dev, 20 Dec 2026).
+ */
+export function takeoverEligible(o: { waitSec: number; variant: string; test?: boolean; input: { command?: unknown; scripts: { name: string }[] }; env: Record<string, string | undefined> }): boolean {
+  const e = o.env;
+  return o.waitSec > 0 && o.variant === "full" && !o.test && !o.input.command && grantsBrowsing(o.input.scripts, e as Record<string, string>) &&
+    e.FOLDRUN_BROWSER_LIVE_VIEW !== "0" && !e.FOLDRUN_BROWSER_VIDEO && !e.FOLDRUN_BROWSER_VENDOR &&
+    !e.FOLDRUN_BROWSER_DENY && !e.FOLDRUN_BROWSER_EXTENSIONS;
+}
+
 export const TEST_LABEL = "foldrun.io/test";
 import { isPlatformPath, listTenants, readRun } from "../../foldrun-core/src/store.ts";
 import { overlayTestWrites } from "../../foldrun-core/src/test-mode.ts";
@@ -300,6 +315,10 @@ chown agent:agent ${RUNTIME_CACHE} 2>/dev/null || true
 ${rootStartSh(RUNTIME_CACHE)}
 mark system
 chown -R agent:agent /workspace /library /opt/runner/job
+# The web tool's owner holds live control (FOL-822): the agent may read and
+# run it, never swap it, nor shadow its imports from /library.
+chown root:root /library /library/tools 2>/dev/null || true
+[ ! -d /library/tools/web ] || { chown -R root:root /library/tools/web && chmod -R go-w /library/tools/web; }
 ${agentStartSh()}
 echo $? > /opt/runner/job/exit
 touch /opt/runner/job/finished
@@ -2174,10 +2193,7 @@ async function runStepInK8sOnce(
     }
     const lease = leaseTokenOf(services.env.FOLDRUN_EGRESS), attempt = args.env.FOLDRUN_STEP_ATTEMPT_ID;
     const waitSec = Math.min(Number(setting("runner.browser_wait_sec")), args.input.browserWaitSec ?? 0);
-    if (takeoverEnabled() && waitSec > 0 && lease && attempt && chosen.variant === "full" && !args.test &&
-        !args.input.command && args.input.capture !== "full" && grantsBrowsing(args.input.scripts, services.env) &&
-        services.env.FOLDRUN_BROWSER_LIVE_VIEW !== "0" && !services.env.FOLDRUN_BROWSER_VIDEO && !services.env.FOLDRUN_BROWSER_VENDOR &&
-        !services.env.FOLDRUN_BROWSER_DENY && !services.env.FOLDRUN_BROWSER_EXTENSIONS) {
+    if (takeoverEnabled() && lease && attempt && takeoverEligible({ waitSec, variant: chosen.variant, test: args.test, input: args.input, env: services.env })) {
       // Driver-only, unlinked before tools start. A failed exchange leaves viewing available.
       const hardEnd = Date.now() + (stepDeadlineSec(args.input, 0) ?? 21600) * 1000;
       const bootstrap = await issueBootstrap(lease, name, attempt, waitSec, hardEnd).catch(() => null);

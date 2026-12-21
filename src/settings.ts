@@ -39,7 +39,7 @@ import { sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { databaseEnabled, ormRequired, type Db } from "./db.ts";
 import { listen, listening } from "./pg-listen.ts";
-import { platformSettings, settingsHeartbeat } from "./schema.ts";
+import { bedrockInventory, platformSettings, settingsHeartbeat } from "./schema.ts";
 import { rangeListError } from "./ip-ranges.ts";
 
 export type SettingType = "number" | "integer" | "boolean" | "string";
@@ -96,6 +96,8 @@ export interface SettingDef {
    *  expires — so moving to 0 is raising it, and from 0 any figure is
    *  lowering it. Absent: 0 is simply the smallest figure. */
   zeroUnlimited?: boolean;
+  /** An explicit blank disables this limit. Reset still restores the default. */
+  blankUnlimited?: boolean;
   /** Only an operator whose role is owner may change it. */
   owner?: boolean;
   /** Registered by the hosted build (foldrun-admin). */
@@ -182,6 +184,8 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "gateway.batch_concurrency", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY", consoleOnly: true, type: "integer", min: 0, default: 8, group: "limits", label: "Concurrent batch requests", help: "Maximum batch requests running across all workers." },
   { key: "gateway.batch_concurrency_per_team", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY_PER_TEAM", consoleOnly: true, type: "integer", min: 0, default: 2, group: "limits", label: "Concurrent batch requests per organization", help: "Maximum batch requests one organization can run at once." },
   { key: "gateway.batch_max_requests", env: "FOLDRUN_GATEWAY_BATCH_MAX_REQUESTS", consoleOnly: true, type: "integer", min: 1, default: 10000, group: "limits", label: "Requests per batch", help: "Maximum requests accepted in one Messages batch." },
+  { key: "gateway.org_rpm", env: "FOLDRUN_GATEWAY_ORG_RPM", consoleOnly: true, type: "integer", min: 0, max: Number.MAX_SAFE_INTEGER, default: 120, group: "limits", zeroUnlimited: true, blankUnlimited: true,
+    label: "Direct model requests per minute per organization", help: "Sustained /v1/messages rate across all keys in one organization. Allows a full minute’s burst and refills continuously. Empty or zero disables this limit. Hosted plan settings take precedence." },
   { key: "gateway.batch_max_bytes", env: "FOLDRUN_GATEWAY_BATCH_MAX_BYTES", consoleOnly: true, type: "integer", min: 1, default: 33554432, group: "limits", label: "Batch body bytes", help: "Maximum size of the entire batch JSON body in bytes." },
   { key: "gateway.batch_in_progress_per_team", env: "FOLDRUN_GATEWAY_BATCH_IN_PROGRESS_PER_TEAM", consoleOnly: true, type: "integer", min: 1, default: 5, group: "limits", label: "Active batches per organization", help: "Maximum unfinished batches belonging to one organization." },
   { key: "gateway.batch_retries", env: "FOLDRUN_GATEWAY_BATCH_RETRIES", consoleOnly: true, type: "integer", min: 0, default: 3, group: "limits", label: "Batch busy retries", help: "Maximum deferred retries after a busy Messages answer." },
@@ -409,7 +413,7 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "models.supply.qwen.tiers", env: "FOLDRUN_MODEL_SUPPLY_QWEN_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Alibaba Qwen tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: Alibaba Qwen is not offered.", owner: true },
   { key: "models.supply.minimax.tiers", env: "FOLDRUN_MODEL_SUPPLY_MINIMAX_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "MiniMax tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: MiniMax is not offered.", owner: true },
   { key: "models.supply.mimo.tiers", env: "FOLDRUN_MODEL_SUPPLY_MIMO_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Xiaomi MiMo tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: Xiaomi MiMo is not offered.", owner: true },
-  { key: "models.supply.bedrock.tiers", env: "FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Amazon Bedrock tiers", help: "fast=<model id>,default=<model id>,max=<model id>, each a Bedrock inference profile id. Empty: Amazon Bedrock is not offered.", owner: true },
+  { key: "models.supply.bedrock.tiers", env: "FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Amazon Bedrock tiers", help: "fast=<model id>,default=<model id>,max=<model id>, for legacy clients. Manage hosted targets and prices in Models → Amazon Bedrock.", owner: true },
   // A second model for a second opinion (FOL-416, owner 27 Nov 2026): never the first model's own provider.
   { key: "models.second", env: "FOLDRUN_MODEL_SECOND", type: "string", pattern: SECOND_MODELS, maxLength: 900, default: null, group: "billing", label: "Second models", help: "Which model of another provider answers the debate tool when a request names none: <first model's provider>=<provider>/<model>, comma-separated, e.g. anthropic=openai/<model>,openai=anthropic/<model>. A pair that names the same provider on both sides is never used. Its calls are billed from the price list like any other. Empty: a request must name the model itself.", owner: true },
   { key: "models.supply.default_provider.plan", env: "FOLDRUN_MODEL_SUPPLY_DEFAULT_PROVIDER_PLAN", type: "string", pattern: /^$|^[a-z]{2,20}$/, maxLength: 20, default: null, group: "billing", label: "Default provider for organizations with a plan", help: "A provider of foldrun's models (deepseek, moonshot, …). An organization with a live plan that holds no model key of its own and never chose a source runs its steps on this provider, metered from its bought credit. Where the provider cannot be had (no key, no tiers, foldrun's models off or refused to the organization, no bought credit) the organization runs as before. Empty: nothing changes.", owner: true },
@@ -642,6 +646,7 @@ export function parseSettingValue(def: SettingDef, raw: unknown): { value: Setti
     return { value: raw };
   }
   if (def.type === "number" || def.type === "integer") {
+    if (def.blankUnlimited && typeof raw === "string" && !raw.trim()) return { value: 0 };
     const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw.trim()) : NaN;
     if (!Number.isFinite(n)) return { error: `${def.key} must be a number` };
     if (def.type === "integer" && !Number.isInteger(n)) return { error: `${def.key} must be a whole number` };
@@ -684,6 +689,7 @@ export interface SettingRow {
 }
 
 interface Snapshot {
+  inventory?: import("./bedrock-catalogue.ts").Inventory;
   rows: Map<string, SettingRow>;
   /** Committed revision of settings and grants. The file store has no revision. */
   revision: bigint | null;
@@ -705,6 +711,7 @@ interface Snapshot {
   /** Accounts whose operator plan sets their own door at admission
    *  (state.plan.door, admission.ts): a number of run starts at once, or
    *  "off" for no per-account door. Read with the grants. */
+  gatewayAccounts: Set<string>;
   doors: Map<string, AccountDoor>;
   /** When the store last answered. */
   at: number;
@@ -786,7 +793,7 @@ async function readRevision(on: Db): Promise<bigint> {
 /** Without a database, the accounts' doors from their state files
  *  (admin.ts writes <data>/operator/accounts/<tenant>.json): read with the
  *  settings, never per request. A file that does not read is no door. */
-async function readDoorFiles(): Promise<Map<string, AccountDoor>> {
+async function readDoorFiles(gatewayAccounts: Set<string>): Promise<Map<string, AccountDoor>> {
   const doors = new Map<string, AccountDoor>();
   const dir = path.join(dataRoot(), "operator", "accounts");
   let names: string[];
@@ -799,7 +806,9 @@ async function readDoorFiles(): Promise<Map<string, AccountDoor>> {
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     try {
-      const door = parseAccountDoor((JSON.parse(await fs.promises.readFile(path.join(dir, name), "utf8")) as { plan?: { door?: unknown } }).plan?.door);
+      const plan = JSON.parse(await fs.promises.readFile(path.join(dir, name), "utf8")).plan;
+      if (plan?.anthropicViaGateway === true) gatewayAccounts.add(name.slice(0, -5));
+      const door = parseAccountDoor(plan?.door);
       if (door !== null) doors.set(name.slice(0, -5), door);
     } catch {
       // a torn or unreadable file: no override for that account
@@ -810,11 +819,12 @@ async function readDoorFiles(): Promise<Map<string, AccountDoor>> {
 
 /** The accounts whose operator record grants (or refuses) the platform's
  *  model key. Without a database there is no operator console to set it. */
-async function readPlatformKeyAccounts(on?: Db): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; doors: Map<string, AccountDoor> }> {
-  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: await readDoorFiles() };
+async function readPlatformKeyAccounts(on?: Db): Promise<{ allow: Set<string>; deny: Set<string>; supplyDenied: Set<string>; supplyDailyUsd: Map<string, number>; halted: Map<string, Halt>; gatewayAccounts: Set<string>; doors: Map<string, AccountDoor> }> {
+  const gatewayAccounts = new Set<string>();
+  if (!databaseEnabled()) return { allow: new Set(), deny: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), gatewayAccounts, doors: await readDoorFiles(gatewayAccounts) };
   const res = await (on ?? ormRequired()).execute(
-    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused, state->'plan'->'door' AS door FROM operator_accounts
-        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused' OR state->'plan' ? 'door'`,
+    sql`SELECT tenant, state->>'platformKey' AS k, state->>'modelSupply' AS s, state->>'modelSupplyDailyUsd' AS d, state->'suspended' AS susp, state->'paused' AS paused, state->'plan'->'door' AS door, state->'plan'->'anthropicViaGateway' AS gateway FROM operator_accounts
+        WHERE state ? 'platformKey' OR state ? 'modelSupply' OR state ? 'modelSupplyDailyUsd' OR state ? 'suspended' OR state ? 'paused' OR state->'plan' ? 'door' OR state->'plan' ? 'anthropicViaGateway'`,
   );
   const allow = new Set<string>(), deny = new Set<string>(), supplyDenied = new Set<string>();
   const supplyDailyUsd = new Map<string, number>();
@@ -822,7 +832,8 @@ async function readPlatformKeyAccounts(on?: Db): Promise<{ allow: Set<string>; d
   const doors = new Map<string, AccountDoor>();
   type Mark = { by?: string; reason?: string; resumedAt?: string };
   const live = (m: Mark | undefined): { by: string; reason?: string } | null => (m && !m.resumedAt ? { by: m.by ?? "", ...(m.reason ? { reason: m.reason } : {}) } : null);
-  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null; susp: { reason?: string } | null; paused: { account?: Mark; workspaces?: Record<string, Mark> } | null; door: unknown }[]) {
+  for (const r of res.rows as { tenant: string; k: string | null; s: string | null; d: string | null; susp: { reason?: string } | null; paused: { account?: Mark; workspaces?: Record<string, Mark> } | null; door: unknown; gateway: unknown }[]) {
+    if (r.gateway === true) gatewayAccounts.add(r.tenant);
     const door = parseAccountDoor(r.door);
     if (door !== null) doors.set(r.tenant, door);
     if (r.k !== null) (r.k === "true" ? allow : deny).add(r.tenant);
@@ -839,7 +850,7 @@ async function readPlatformKeyAccounts(on?: Db): Promise<{ allow: Set<string>; d
     }
     if (h.suspended !== undefined || h.paused || h.workspaces.size) halted.set(r.tenant, h);
   }
-  return { allow, deny, supplyDenied, supplyDailyUsd, halted, doors };
+  return { allow, deny, supplyDenied, supplyDailyUsd, halted, gatewayAccounts, doors };
 }
 
 const G = (reg.gen ??= { started: 0, applied: 0 });
@@ -854,6 +865,7 @@ async function readSnapshot(on?: Db) {
   const rows = await readSettingRows(on);
   const keys = await readPlatformKeyAccounts(on);
   return {
+    inventory: on ? (await on.select().from(bedrockInventory))[0]?.snapshot : undefined,
     revision,
     rows: new Map(rows.map((r) => [r.key, r])),
     version: rows.reduce((n, r) => Math.max(n, r.version), 0),
@@ -862,6 +874,7 @@ async function readSnapshot(on?: Db) {
     supplyDenied: keys.supplyDenied,
     supplyDailyUsd: keys.supplyDailyUsd,
     halted: keys.halted,
+    gatewayAccounts: keys.gatewayAccounts,
     doors: keys.doors,
   };
 }
@@ -1029,6 +1042,21 @@ export function setting(key: string): SettingValue | null {
   return effectiveOf(def).value;
 }
 
+export function anthropicViaGateway(tenant: string, now = settingsLeaseNow()): boolean {
+  const snap = reg.snap;
+  return !!snap && now - snap.at <= PLATFORM_KEY_MAX_AGE_MS && snap.gatewayAccounts.has(tenant);
+}
+
+/** Other catalogue providers keep their own credentials and transport. */
+export function usesBedrockSupply(provider: string): boolean {
+  return provider === "anthropic" || provider === "bedrock";
+}
+
+/** Registered only by the hosted build. Snapshot once for each inference. */
+export function walletBedrockEnabled(): boolean {
+  return !!settingDef("models.wallet_bedrock") && setting("models.wallet_bedrock") === true;
+}
+
 function effectiveOf(def: SettingDef, rows: Map<string, SettingRow> | undefined = reg.snap?.rows): { value: SettingValue | null; source: SettingSource } {
   const row = rows?.get(def.key);
   if (row && row.value !== null) return { value: row.value, source: "row" };
@@ -1186,7 +1214,7 @@ export function supplyStanding(tenant: string, now = settingsLeaseNow()): { ok: 
 
 /** For tests: the supply levers on the snapshot. */
 export function setSupplyLeversForTest(denied: string[], daily: Record<string, number> = {}): void {
-  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), gatewayAccounts: new Set(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.supplyDenied = new Set(denied);
   reg.snap.supplyDailyUsd = new Map(Object.entries(daily));
   reg.snap.at = settingsLeaseNow();
@@ -1199,7 +1227,7 @@ export function platformKeyAccounts(): string[] {
 
 /** For tests: set the snapshot's platform-key accounts. */
 export function setPlatformKeyAccountsForTest(granted: string[], refused: string[] = []): void {
-  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), gatewayAccounts: new Set(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.platformKey = new Set(granted);
   reg.snap.platformKeyDenied = new Set(refused);
   reg.snap.at = settingsLeaseNow();
@@ -1226,12 +1254,13 @@ export function accountDoor(tenant: string, now = settingsLeaseNow()): AccountDo
 /** An account's door forgotten at once (its operator record was deleted):
  *  a new account given the name must not have it until the next read. */
 export function forgetAccountDoor(tenant: string): void {
+  reg.snap?.gatewayAccounts.delete(tenant);
   reg.snap?.doors.delete(tenant);
 }
 
 /** For tests: the snapshot's per-account doors. */
 export function setAccountDoorsForTest(doors: Record<string, AccountDoor>): void {
-  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), doors: new Map(), at: settingsLeaseNow() };
+  reg.snap ??= { rows: new Map(), revision: null, version: 0, platformKey: new Set(), platformKeyDenied: new Set(), supplyDenied: new Set(), supplyDailyUsd: new Map(), halted: new Map(), gatewayAccounts: new Set(), doors: new Map(), at: settingsLeaseNow() };
   reg.snap.doors = new Map(Object.entries(doors));
   reg.snap.at = settingsLeaseNow();
 }
@@ -1249,4 +1278,17 @@ export function haltedAccount(tenant: string, workspace?: string): { kind: "susp
   const w = workspace ? h.workspaces.get(workspace) : undefined;
   if (w) return { kind: "paused", message: `project ${workspace} is paused${w.by ? ` by ${w.by}` : ""}${w.reason ? `: ${w.reason}` : ""}` };
   return null;
+}
+
+
+export function bedrockSnapshot() {
+  return { inventory: reg.snap?.inventory, config: reg.snap?.rows.get("models.bedrock") };
+}
+
+/** Install a discovered snapshot without a live control plane in gateway tests. */
+export function setBedrockSnapshotForTest(inventory?: import("./bedrock-catalogue.ts").Inventory, config?: SettingRow) {
+  if (!reg.snap) throw new Error("Load settings before installing test inventory");
+  reg.snap.inventory = inventory;
+  if (config) reg.snap.rows.set("models.bedrock", config);
+  else reg.snap.rows.delete("models.bedrock");
 }
