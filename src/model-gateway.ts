@@ -36,9 +36,9 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
+import { bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1634,11 +1634,11 @@ async function admit(
   // Price both possible outcomes before the allowance lock. Only the plan
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
-  const poolFirst = routing && provider === "anthropic" && anthropicViaGateway(who.tenant);
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
-  const missingWalletSupply = managed && !offer && !poolFirst;
+  const { poolFirst, supply } = walletSupplyFor(who.tenant, provider, offer);
+  const missingWalletSupply = managed && !supply;
   if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)

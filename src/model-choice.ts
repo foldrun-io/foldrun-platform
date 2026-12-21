@@ -18,7 +18,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { anthropicViaGateway, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, offeredProviders } from "./model-gateway.ts";
@@ -28,7 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
-import { offers, bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
+import { offers, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -725,7 +725,7 @@ export interface FoldrunModelsView {
 
 export interface CatalogModel {
   /** Wallet supply only. Subscription coverage is independent. */
-  walletSupply?: "bedrock" | "login-pool-then-bedrock";
+  walletSupply?: ReturnType<typeof walletSupplyFor>["supply"];
   capabilities?: string[];
   maxOutputTokens?: number;
   id: string;
@@ -847,7 +847,8 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
     if (!isSupplyProvider(p.provider)) return [];
     const offer = bedrockOffer(p.provider, p.model);
     const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
-    const walletReady = !managed || (!!offer && bedrockInvokeEnabled());
+    const { supply } = walletSupplyFor(tenant, p.provider, offer);
+    const walletReady = !managed || supply === "login-pool" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
     const operatorPaid = platformCatalogue && p.provider !== "anthropic";
@@ -860,9 +861,9 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       provider: p.provider,
       providerTitle: SUPPLY_TITLES[p.provider],
       ...(offer && (p.provider === "bedrock" || walletBedrockEnabled()) ? {
-        walletSupply: p.provider === "anthropic" && anthropicViaGateway(tenant) ? "login-pool-then-bedrock" as const : "bedrock" as const,
+        walletSupply: supply,
         capabilities: offer.approval.capabilities ?? [], maxOutputTokens: offer.price.maxOutputTokens,
-      } : {}),
+      } : managed && supply === "login-pool" ? { walletSupply: supply } : {}),
       model: p.model,
       ...(aliases ? { aliases } : {}),
       inputPerMTok: p.inputPerMTok,
@@ -914,15 +915,16 @@ export function availableCatalogueModels(view: FoldrunModelsView, via: "steps" |
   });
 }
 
-/** The catalogue's models other than Claude's that an account key can call
- *  through the API now, as GET /v1/models lists them after Anthropic's own
- *  (owner, 16 Dec 2026: "ever where we have models it should list them").
- *  Claude's come from the provider's list, which keeps its own rules. */
+/** The catalogue's models an account key can call through the API now, as
+ *  GET /v1/models lists them after Anthropic's own (owner, 16 Dec 2026:
+ *  "ever where we have models it should list them"): managed Claude supply
+ *  (a Bedrock offer, or the login pool for a pool-first organization) beside
+ *  other providers. Claude models outside that come from the provider's list. */
 export async function apiCatalogueModels(tenant: string) {
   if (edition() !== "hosted") return [];
   const view = await foldrunModelsView(tenant);
   return availableCatalogueModels(view, "api")
-    .filter((m) => m.provider !== "anthropic" || !!bedrockOffer(m.provider, m.model) || (managedBedrock() && walletBedrockEnabled() && m.api.covered))
+    .filter((m) => m.provider !== "anthropic" || m.walletSupply || !!bedrockOffer(m.provider, m.model) || (managedBedrock() && walletBedrockEnabled() && m.api.covered))
     .map((m) => ({
       type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
       provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),

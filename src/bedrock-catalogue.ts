@@ -1,7 +1,7 @@
 import { bedrockPages } from "./bedrock.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { bedrockInventory } from "./schema.ts";
-import { announceSettings, bedrockSnapshot, loadSettings } from "./settings.ts";
+import { announceSettings, anthropicViaGateway, bedrockSnapshot, loadSettings } from "./settings.ts";
 import type { ModelPrice } from "./model-gateway.ts";
 
 export interface Target { id: string; arn: string; destinations: string[] }
@@ -176,4 +176,12 @@ export function managedBedrock() {
 
 export function bedrockOffer(provider: string, model: string) {
   return offers().find(o => o.provider === provider && o.model === model);
+}
+
+/** A priced Claude call can use the login pool even without a Bedrock fallback.
+ * Admission checks the price in quoteCall, discovery starts from price rows. */
+export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>) {
+  const poolFirst = provider === "anthropic" && anthropicViaGateway(tenant);
+  const supply = poolFirst ? (offer ? "login-pool-then-bedrock" : "login-pool") : offer ? "bedrock" : undefined;
+  return { poolFirst, supply } as const;
 }
