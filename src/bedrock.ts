@@ -161,7 +161,7 @@ function exceptionStatus(type: string): number {
 }
 
 /** Native Claude keeps the Messages wire format inside Bedrock chunk frames. */
-export function claudeBedrockRequest(body: Buffer, model: string, targets: readonly string[], host: string) {
+export function claudeBedrockRequest(body: Buffer, model: string, targets: readonly string[], host: string, betas: readonly string[] = []) {
   const target = targets.find(id => /^(?:[a-z0-9-]+\.)?anthropic\.claude-[\w.:-]+$/.test(id) &&
     id.replace(/^(?:[a-z0-9-]+\.)?anthropic\./, "").replace(/-v\d+(?::\d+)?$/, "") === model);
   if (!target) return null;
@@ -171,6 +171,10 @@ export function claudeBedrockRequest(body: Buffer, model: string, targets: reado
   const operation = json.max_tokens === 0 && !json.stream ? "invoke" : "invoke-with-response-stream";
   delete json.stream;
   delete json.service_tier;
+  // Neither an OAuth beta nor an arbitrary body field can opt into AWS features.
+  delete json.anthropic_beta;
+  const supported = betas.filter(b => b === "interleaved-thinking-2025-05-14" || b === "fine-grained-tool-streaming-2025-05-14");
+  if (supported.length) json.anthropic_beta = supported;
   json.anthropic_version = "bedrock-2023-05-31";
   return { url: `https://${host}/model/${rfc3986(target)}/${operation}`, model: target, body: Buffer.from(JSON.stringify(json)) };
 }
@@ -191,12 +195,14 @@ function nativeEvent(ev: Record<string, unknown>) {
  * review). Any other reply is passed as it came (Bedrock's errors are JSON
  * with a `message`).
  */
-export async function fromEventStream(reply: Response, native = false): Promise<Response> {
+export async function fromEventStream(reply: Response, native = false, publicModel?: string): Promise<Response> {
   const ct = reply.headers.get("content-type") ?? "";
   if (reply.status < 200 || reply.status >= 300 || !/vnd\.amazon\.eventstream/i.test(ct) || !reply.body) return reply;
   const line = (ev: Record<string, unknown>) => {
     if (!native) return converseSseLine(ev);
     const message = nativeEvent(ev);
+    if (publicModel && message.type === "message_start" && message.message) message.message.model = publicModel;
+    if (message.type === "error") message.error = { type: "api_error", message: "The model stream was interrupted" };
     return `event: ${message.type}\ndata: ${JSON.stringify(message)}\n\n`;
   };
   const decoder = new EventStreamDecoder();

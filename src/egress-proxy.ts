@@ -153,7 +153,7 @@ import { isBlocked } from "./customers.ts";
 import { limits as gatewayLimits, loggedStatus, fileReadFailure, loginTools, secondOpinionOfRun, serveModelCall, takeSlot, type GatewayWho } from "./gateway-door.ts";
 import { BillingRefusal, creditErrorFor, needsCredits } from "./entitlement.ts";
 import type { CallWho } from "./model-gateway.ts";
-import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
+import { walletBedrockEnabled, platformKeyAllowedFor } from "./settings.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark } from "./wallet-only.ts";
 
@@ -3733,7 +3733,7 @@ async function prepareRequest(
   // A supply grant (foldrun's models) carries no value: the platform's key
   // for its provider is read from this process's environment, here, per
   // request — never from the lease, so Redis never holds it.
-  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? (bedrockEnabled && usesBedrockSupply(g.supply.provider) ? "" : supplyKeyOf(g.supply.provider) ?? "") : g.value;
+  for (const [name, g] of Object.entries(lease.grant.secrets)) raw[name] = g.supply ? (bedrockEnabled ? "" : supplyKeyOf(g.supply.provider) ?? "") : g.value;
   // Each secret's grant value as this request found it: what a rotation
   // during its refresh belongs to, whatever the grant says by then.
   const bases: Record<string, string> = { ...raw };
@@ -3996,7 +3996,7 @@ async function forwardExchange(
     // own login path (serveModelCall), counted in the plan's windows.
     // A lease from before the door (the provider's own host): served as it
     // was until such leases have drained.
-    if (via === "login" || (bedrockEnabled && usesBedrockSupply(providerName))) {
+    if (via === "login" || bedrockEnabled) {
       const placedLogin = placementProblem(provider, name, req.headers);
       if (placedLogin) return refuse(403, placedLogin);
       return forwardToDoor(req, res, lease, parsed.target, name, providerName, via, started, refuse);
@@ -4488,11 +4488,11 @@ async function forwardToDoor(
     // The lease's own decision goes with the call: its provider (a model of
     // another is refused), its credential (never re-decided at the door),
     // and whether it is a test.
-    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => false, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
+    await serveModelCall(req, res, who, { method, pathname: url.pathname, search: url.search, customer, isGone: () => res.destroyed || req.aborted, meterAs, fromLease: { provider, test: lease.test === true, secondModel: null, ...(lease.grant.runAllow ? { runHeld: true } : {}) }, ...(via === "login" ? { poolOnly: true } : {}), ...(via === "operator" ? { operatorRun: true, operatorMetered: metered, ...(lease.delegates?.length ? { waitsOnOthers: true } : {}) } : {}) });
   } finally {
     await slot.release();
   }
-  const label = via === "login" ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
+  const label = via === "login" && !walletBedrockEnabled() ? "Claude login pool" : via === "operator" ? "the operator's credential" : "foldrun's models";
   await store()
     .append(lease.key, { kind: "call", key: `${method} ${url.host}${url.pathname} → ${loggedStatus(res)} (${label})`, ms: Date.now() - started, secrets: [name] })
     .catch(() => {});

@@ -18,7 +18,7 @@ import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, SUPPLY_TITLES, isSupplyProvider, providerOfModel, type SupplyAnswer, type SupplyProviderName, type SupplyTiers } from "../../foldrun-core/src/model-supply.ts";
 import { databaseEnabled, ormRequired } from "./db.ts";
 import { accountModelChoice } from "./schema.ts";
-import { walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
+import { anthropicViaGateway, usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
 import { isFastPriceRow, offeredProviders } from "./model-gateway.ts";
@@ -355,6 +355,7 @@ export function supplyCredentialSet(provider: SupplyProviderName): boolean {
   // role (bedrock.ts), which this process (web, the runner) cannot see. The
   // inventory names approved models. The door checks its own invoke
   // capability and pod identity before listing or calling them.
+  if (walletBedrockEnabled() && managedBedrock() && !usesBedrockSupply(provider)) return false;
   if (provider === "bedrock") return bedrockInvokeEnabled() && (managedBedrock() ? offers().some(o => o.provider === provider) : Object.keys(supplyTiers("bedrock")).length > 0);
   if (provider === "anthropic" && walletBedrockEnabled() && bedrockInvokeEnabled() && offers().some(o => o.provider === provider)) return true;
   if (supplyKeySet(provider)) return true;
@@ -723,6 +724,10 @@ export interface FoldrunModelsView {
 }
 
 export interface CatalogModel {
+  /** Wallet supply only. Subscription coverage is independent. */
+  walletSupply?: "bedrock" | "login-pool-then-bedrock";
+  capabilities?: string[];
+  maxOutputTokens?: number;
   id: string;
   provider: SupplyProviderName;
   providerTitle: string;
@@ -840,8 +845,11 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   }
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
-    const wo = walletOnlyProvider(p.provider);
-    const blocked = wo && unfunded;
+    const offer = bedrockOffer(p.provider, p.model);
+    const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
+    const walletReady = !managed || (!!offer && bedrockInvokeEnabled());
+    const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
+    const blocked = wo && unfunded && walletReady;
     const operatorPaid = platformCatalogue && p.provider !== "anthropic";
     const stepTopUps = wo || cloudRule || operatorPaid;
     const stepBlocked = ((wo || operatorPaid) && unfunded) || cloudUnfunded;
@@ -851,6 +859,10 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       id,
       provider: p.provider,
       providerTitle: SUPPLY_TITLES[p.provider],
+      ...(offer && (p.provider === "bedrock" || walletBedrockEnabled()) ? {
+        walletSupply: p.provider === "anthropic" && anthropicViaGateway(tenant) ? "login-pool-then-bedrock" as const : "bedrock" as const,
+        capabilities: offer.approval.capabilities ?? [], maxOutputTokens: offer.price.maxOutputTokens,
+      } : {}),
       model: p.model,
       ...(aliases ? { aliases } : {}),
       inputPerMTok: p.inputPerMTok,
@@ -858,15 +870,15 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       cacheReadPerMTok: p.cacheReadPerMTok,
       cacheWritePerMTok: p.cacheWritePerMTok,
       ...(p.over ? { over: p.over } : {}),
-      available: ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
+      available: walletReady && ready.has(p.provider) && !stepBlocked && (!operatorBacked || p.provider === "anthropic" || platformCatalogue),
       covered: stepTopUps ? false : (covers[i] ?? false),
       ...(stepTopUps ? { walletOnly: true as const, payer: WALLET_ONLY_PAYER }
         : platformCatalogue && p.provider === "anthropic" ? { payer: "credits" } : {}),
       // A cloud-only refusal is said apart (cloudReason): the top-level reason
       // also reads as the model's for the person's own /v1/messages calls,
       // which the plan may still pay (koder's /model list; Codex).
-      ...(stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
-      api: { available: apiReady.has(p.provider) && !blocked, covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
+      ...(walletReady && stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
+      api: { available: (managed && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !blocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(blocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};
@@ -910,10 +922,17 @@ export async function apiCatalogueModels(tenant: string) {
   if (edition() !== "hosted") return [];
   const view = await foldrunModelsView(tenant);
   return availableCatalogueModels(view, "api")
-    .filter((m) => m.provider !== "anthropic" || !!bedrockOffer(m.provider, m.model))
+    .filter((m) => m.provider !== "anthropic" || !!bedrockOffer(m.provider, m.model) || (managedBedrock() && walletBedrockEnabled() && m.api.covered))
     .map((m) => ({
       type: "model" as const, id: m.id, display_name: bedrockOffer(m.provider, m.model)?.approval.displayName || `${m.model} (${m.providerTitle})`, created_at: "1970-01-01T00:00:00Z",
       provider: m.provider, payer: m.api.payer ?? (m.api.covered ? "plan credit" : "credits"),
+      ...(m.walletSupply || (managedBedrock() && walletBedrockEnabled()) ? {
+        available: m.api.available, covered: m.api.covered, topUp: !!m.topUp,
+        supply: m.api.covered ? "login-pool" : m.walletSupply,
+        walletSupply: m.walletSupply, capabilities: m.capabilities, maxOutputTokens: m.maxOutputTokens,
+        price: { inputPerMTok: m.inputPerMTok, outputPerMTok: m.outputPerMTok,
+          cacheReadPerMTok: m.cacheReadPerMTok, cacheWritePerMTok: m.cacheWritePerMTok, over: m.over },
+      } : {}),
       ...(m.aliases ? { aliases: m.aliases } : {}),
     }));
 }

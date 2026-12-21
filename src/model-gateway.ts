@@ -1235,7 +1235,7 @@ async function standingOf(tenant: string, provider: SupplyProviderName | null): 
  *  count_tokens estimate): it stands, and it has bought credit — or, for a
  *  coding agent's call, a plan with room stands behind it as it would for
  *  the call itself (Codex review, 20 Nov 2026). */
-export async function accountStands(tenant: string, provider: SupplyProviderName, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
+export async function accountStands(tenant: string, provider: SupplyProviderName | null, who?: Pick<CallWho, "kind" | "planCover" | "topUpsOnly"> & { metered?: boolean }): Promise<Refusal | null> {
   const s = await standingOf(tenant, provider);
   if ("refuse" in s) return s.refuse;
   // A subscription first (23 Nov 2026): the same rule as the call itself,
@@ -1245,6 +1245,8 @@ export async function accountStands(tenant: string, provider: SupplyProviderName
   if (ent.kind === "exempt" && ent.reason === "operator") return null;
   const sub = await subscriptionRefusal(tenant, null, ent);
   if (sub) return sub;
+  // A local catalogue has no provider or charge to reserve.
+  if (provider === null) return null;
   // A wallet-only model (owner, 10 Dec 2026): top-ups, or nothing — the
   // subscription does not cover these providers.
   // The cloud's calls the same (owner, 16 Dec 2026), as admitCall decides
@@ -1628,8 +1630,9 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
-  const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
-  if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
+  const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
+  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
+  if (managed && !offer && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);

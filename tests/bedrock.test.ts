@@ -191,3 +191,40 @@ test("native Claude chunks become Messages SSE events with intact usage", async 
   const reply = await fromEventStream(new Response(bytes, { headers: { "content-type": "application/vnd.amazon.eventstream" } }), true);
   assert.equal(await reply.text(), `event: message_delta\ndata: ${JSON.stringify(event)}\n\n`);
 });
+
+test("native Messages maps only runtime betas and preserves tool history, cache and signatures", async () => {
+  const { claudeBedrockRequest } = await import("../src/bedrock.ts");
+  const messages = [
+    { role: "assistant", content: [
+      { type: "thinking", thinking: "thought", signature: "signature" },
+      { type: "redacted_thinking", data: "opaque" },
+      ...["a", "b"].map(id => ({ type: "tool_use", id, name: "lookup", input: { id } })),
+    ] },
+    { role: "user", content: ["a", "b"].map(id => ({ type: "tool_result", tool_use_id: id, content: id })) },
+  ];
+  const fields = { messages, max_tokens: 500, thinking: { type: "adaptive" }, tools: [{ name: "lookup", input_schema: { type: "object" }, cache_control: { type: "ephemeral", ttl: "5m" } }], tool_choice: { type: "auto" } };
+  const beta = "interleaved-thinking-2025-05-14";
+  const got = claudeBedrockRequest(Buffer.from(JSON.stringify({ ...fields, model: "claude-x", stream: true, anthropic_beta: ["untrusted"] })),
+    "claude-x", ["global.anthropic.claude-x"], "bedrock-runtime.us-east-2.amazonaws.com", [beta, "oauth-2025-04-20", "claude-code-20250219"]);
+  assert.ok(got && typeof got !== "string");
+  assert.deepEqual(JSON.parse(got.body.toString()), { ...fields, anthropic_version: "bedrock-2023-05-31", anthropic_beta: [beta] });
+});
+
+test("fragmented native output keeps cache usage and a late exception ends the same response", async () => {
+  const usage = { input_tokens: 3, cache_creation_input_tokens: 20, cache_read_input_tokens: 40 };
+  const start = { type: "message_start", message: { model: "internal", usage } };
+  const bytes = Buffer.concat([
+    converseFrame("chunk", { bytes: Buffer.from(JSON.stringify(start)).toString("base64") }),
+    frameOf({ ":message-type": "exception", ":exception-type": "modelStreamErrorException", ":content-type": "application/json" }, { message: "private" }),
+  ]);
+  const body = new ReadableStream({ start(c) {
+    for (let i = 0; i < bytes.length; i += 5) c.enqueue(bytes.subarray(i, i + 5));
+    c.close();
+  } });
+  const reply = await fromEventStream(new Response(body, { headers: { "content-type": "application/vnd.amazon.eventstream" } }), true, "claude-x");
+  const text = await reply.text();
+  assert.match(text, /"model":"claude-x"/);
+  assert.ok(text.includes(JSON.stringify(usage)));
+  assert.match(text, /event: error/);
+  assert.doesNotMatch(text, /private|internal/);
+});
