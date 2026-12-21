@@ -66,7 +66,7 @@ import { recordTraceSteps, traceActive } from "./gateway-trace.ts";
 import { ReplyTap, callShape, observe, observed, recordGatewayCall } from "./gateway-observe.ts";
 import { collectAnthropicMessage, ProviderStreamError } from "./anthropic-stream.ts";
 import { betasFor, logDroppedBetas, logDroppedParts, modelRequestHeaders, modelRequestIdentity, setAnthropicAttemptHeaders, withoutDroppedBetaParts } from "./gateway-identity.ts";
-import { inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
+import { codeOutputProject, stripCodeOutputs, inlineFileSources, unsupportedDocument, MESSAGE_BYTES as MAX_BODY, type FileAccess } from "./gateway-files.ts";
 import { FileRequestError, PROJECT_HEADER } from "./file-project.ts";
 import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
@@ -462,7 +462,7 @@ async function authenticateRecord(record: ApiKeyRow | null, now: number): Promis
   if (halt) return { status: 423, message: `${halt.message} — its keys are on hold until it is resumed`, reason: halt.kind === "suspended" ? "account_suspended" : "account_paused", tenant: record.tenant, keyId: record.id };
   noteKeyTouch(record, null, now);
   const payer = await payerOfKey(record);
-  const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer" } : undefined;
+  const fileAccess = record.purpose === undefined ? { workspaces: record.workspaces ?? null, mayReadMarked: record.role !== "viewer", mayWrite: record.role !== "viewer" } : undefined;
   return { who: { authenticatedAt: now, keyId: record.id, tenant: record.tenant, grant, ...(record.requireCustomer ? { requireCustomer: true } : {}), ...(record.purpose === undefined ? { fileAccess } : {}), ...(record.purpose === undefined && !record.scope && record.workspaces == null ? { wide: true as const } : {}), ...(payer ? { payer } : {}) } };
 }
 
@@ -1552,6 +1552,10 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
     return fail(res, 400, 'the body is JSON: {"input": {"command": "python3 -c \'print(2+2)\'"}, "options": {"size": "small", "timeout_s": 60}}', {}, "invalid_tool_input");
   }
   for (const k of Object.keys(body)) if (k !== "input" && k !== "options") return fail(res, 400, `${k} is not a field of a code request: it takes input and options`, {}, "invalid_tool_input", undefined, undefined, { verbatim: true });
+  let outputProject;
+  try {
+    outputProject = codeOutputProject(who.fileAccess, req.headers[PROJECT_HEADER]);
+  } catch (err) { return fileReadFailure(res, who.tenant, err); }
   const checked = checkCodeInput(body.input, body.options);
   // A check's message may quote the caller's own names: kept as written (Codex r2).
   if ("error" in checked) return fail(res, 400, checked.message, {}, checked.error, undefined, undefined, { verbatim: true });
@@ -1580,7 +1584,7 @@ async function codeRoute(req: http.IncomingMessage, res: http.ServerResponse): P
       customer: customer || null,
       // Bound to the key and the customer: another's call with the same Idempotency-Key is its own.
       invocation: idem ? `code|${who.keyId}|${customer}|${idem}` : null,
-      input: checked.input,
+      input: outputProject ? { ...checked.input, outputProject } : checked.input,
       options: checked.options,
       asked: checked.asked,
       payer: { who: await toolPayerOf(who, customer || undefined), provider: "anthropic" },
@@ -2308,7 +2312,7 @@ export const loginTools = (meterAs: CallWho): CallWho => {
 /** The runners with each call held and charged (FOL-313, holdToolCall):
  *  the payer is the latest round's; none yet (no round reached the meter)
  *  runs free. A call the meter refuses answers `unavailable`, costs nothing. */
-export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho; provider: SupplyProviderName } | null, hold: typeof holdToolCall = holdToolCall): ToolRunners {
+export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho; provider: SupplyProviderName } | null, hold: typeof holdToolCall = holdToolCall, outputProject?: string): ToolRunners {
   const priced = async <T extends object>(tool: PricedTool, run: () => Promise<T>, refused: T): Promise<T | WalletRefusal> => {
     const p = payerOf();
     if (!p) return run();
@@ -2349,9 +2353,9 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     ...(inner.docs ? { docs: (input, ctx) => (isFoldrunLibrary(input.library) ? inner.docs!(input, ctx) : docsNotPriced() ? Promise.resolve({ error: "unavailable" as const }) : priced("docs_read", () => inner.docs!(input, ctx), { error: "unavailable" as const })) } : {}),
     // code_run (FOL-303): held and charged by its job, not per call here — the hold is its worst case (size × the
     // whole timeout) and the worker settles it at the seconds it ran; the payer is the round's.
-    ...(inner.code ? { code: (input, ctx) => inner.code!(input, { ...ctx, payer: payerOf() }) } : {}),
+    ...(inner.code ? { code: (input, ctx) => inner.code!(outputProject ? { ...input, outputProject } : input, { ...ctx, payer: payerOf() }) } : {}),
     ...(inner.liveContainer ? { liveContainer: inner.liveContainer.bind(inner) } : {}),
-    ...(inner.exec ? { exec: (input, ctx) => inner.exec!(input, { ...ctx, payer: payerOf() }) } : {}),
+    ...(inner.exec ? { exec: (input, ctx) => inner.exec!(outputProject && "command" in input ? { ...input, outputProject } : input, { ...ctx, payer: payerOf() }) } : {}),
   };
 }
 
@@ -2575,6 +2579,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   let body = kept.body ?? raw;
   const json = body === raw ? parsed : jsonObject(body);
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
+  if (stripCodeOutputs(json)) body = Buffer.from(JSON.stringify(json));
   const reading = new AbortController();
   const stop = () => reading.abort();
   res.once("close", stop);
@@ -2653,7 +2658,11 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     if (advisor) return fail(res, 400, "advisor is not offered to a run's step: an agent file has no field that grants it", { "x-should-retry": "false" }, "server_tool_not_offered");
     if (bad) return fail(res, 400, `${bad.name} is not granted to this step${g ? ` as asked: its agent file grants ${g.tools.join(", ")} answered by ${g.model}` : ": its agent file has no tools: [debate, review] with second_model:"}`, { "x-should-retry": "false" }, "server_tool_not_offered");
   }
-  if (opts.pathname === "/v1/messages/count_tokens") return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
+  if (opts.pathname === "/v1/messages/count_tokens") {
+    try { configureCodeOutputs(req, who, configs); }
+    catch (err) { return fileReadFailure(res, who.tenant, err); }
+    return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
+  }
   return serveServerTools(req, res, who, opts, json, configs, container);
 }
 
@@ -2829,6 +2838,14 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
   return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
 }
 
+function configureCodeOutputs(req: http.IncomingMessage, who: GatewayWho, configs: ServerToolConfig[]) {
+  const bash = configs.filter(c => c.kind === "code" || c.kind === "exec");
+  if (!bash.length) return;
+  const project = codeOutputProject(who.fileAccess, req.headers[PROJECT_HEADER]);
+  for (const c of bash) c.captureOutputs = !!project;
+  return project;
+}
+
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
   added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
   let gone = false;
@@ -2914,7 +2931,11 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const leaseRunners: ToolRunners = opts.fromLease?.runHeld
     ? { search: async () => ({ error: "unavailable" as const }), fetchPage: async () => ({ error: "unavailable" as const }) }
     : { search: base.search, fetchPage: base.fetchPage };
-  const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer);
+  let outputProject;
+  try {
+    outputProject = configureCodeOutputs(req, who, configs);
+  } catch (err) { return fileReadFailure(res, who.tenant, err); }
+  const runners = pricedRunners(opts.fromLease ? leaseRunners : base, () => payer, holdToolCall, outputProject);
   // model_debate and code_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
   // and metered to the same key at the second model's own price, paid

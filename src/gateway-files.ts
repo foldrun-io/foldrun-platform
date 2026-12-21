@@ -18,6 +18,35 @@ const IMAGES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 export interface FileAccess {
   workspaces: Scope;
   mayReadMarked: boolean;
+  mayWrite?: boolean;
+}
+
+// Calls without a writable Files API project still run and return text.
+export function codeOutputProject(access: FileAccess | undefined, header: string | string[] | undefined): string | undefined {
+  if (!access?.mayWrite || (!header && access.workspaces?.length !== 1)) return;
+  if (Array.isArray(header)) throw new FileRequestError(400, "send one anthropic-workspace-id header");
+  return fileProject(access.workspaces, header);
+}
+
+// File ids in a replayed assistant result are for the client alone. Strip them
+// before the pooled-provider guard, leaving all other references subject to it.
+export function stripCodeOutputs(json: Json): boolean {
+  let changed = false;
+  if (!Array.isArray(json.messages)) return false;
+  for (const message of json.messages) {
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type !== "code_run_tool_result" && block?.type !== "bash_code_execution_tool_result") continue;
+      const result = block.content;
+      if (result?.type !== "bash_code_execution_result" || !Array.isArray(result.content)) continue;
+      const rest = result.content.filter((item: unknown) => !(object(item) && item.type === "bash_code_execution_output" && parseFileId(item.file_id) && Object.keys(item).length === 2));
+      if (rest.length !== result.content.length) {
+        result.content = rest;
+        changed = true;
+      }
+    }
+  }
+  return changed;
 }
 
 type Json = Record<string, unknown>;
