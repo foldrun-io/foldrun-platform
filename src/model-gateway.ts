@@ -1628,8 +1628,9 @@ async function admit(
   // quote may weigh subscription credit. Sell rates already include markup.
   const managed = !fixed && (provider === "bedrock" || (routing && provider === "anthropic")) && managedBedrock();
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
-  const unavailable = { status: 402, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
-  if (managed && (!offer || fast) && !planned) return { refuse: unavailable };
+  const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
+  if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
+  if (managed && !offer && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);

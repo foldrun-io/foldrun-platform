@@ -70,13 +70,15 @@ test("claimed once, oldest first, and no more than the account's cap at a time",
 });
 
 test("a reply runs to done, writes its events and keeps the conversation", async () => {
-  engine.setAssistantRunner(async ({ tools, onText }) => {
+  assert.throws(() => engine.parseAssistantRequest({ ...job().request, model: "invalid model" }));
+  engine.setAssistantRunner(async ({ tools, onText, model }) => {
+    assert.equal(model, "bedrock/example");
     await tools.find((t) => t.name === "search_docs")!.run({ query: "when rows of" });
     onText("Use ");
     onText("`when: rows of`.");
     return { text: "Use `when: rows of`.", costUsd: 0, supply: "mock" };
   });
-  const j = job({ tenant: "solo" });
+  const j = job({ tenant: "solo", request: engine.parseAssistantRequest({ ...job().request, model: "bedrock/example" }) });
   await jobs.enqueueAssistantJob(j);
   const seen: string[] = [];
   const following = jobs.followJob("solo", j.id, (e) => seen.push(e.type), { pollMs: 10, timeoutMs: 10_000 });

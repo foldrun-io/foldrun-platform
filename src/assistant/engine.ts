@@ -50,6 +50,7 @@ import { recordRunCost } from "../ledger.ts";
 import { billing } from "../billing.ts";
 import { requireCloudCredits } from "../entitlement.ts";
 import { teamBrand, brandFacts, type Brand } from "../team-brand.ts";
+import { modelWordProblem } from "../../../foldrun-core/src/model-names.ts";
 import { draftModelEnv, mergedIssues, refuse, type DraftFile, type DraftIssue } from "./shared.ts";
 import { assistantDocs, docsOutline, documentedNames, readDoc, searchDocs } from "./docs.ts";
 
@@ -88,6 +89,7 @@ export interface AssistantMessage {
 }
 
 export interface AssistantRequest {
+  model?: string;
   messages: AssistantMessage[];
   /** Files proposed earlier in this conversation and not saved yet. */
   files?: { path: string; content: string }[];
@@ -150,6 +152,7 @@ export type AssistantTool = LoopTool;
 /** The model loop. Injectable: the tests drive the tools themselves, and so
  *  does a dev server started with FOLDRUN_DRAFT_MOCK=1. */
 export type AssistantRunner = (req: {
+  model?: string;
   system: string;
   prompt: string;
   tools: AssistantTool[];
@@ -740,8 +743,8 @@ export function unreachableModelHost(env: Record<string, string | undefined>, ho
   return allowed.includes(host) ? null : host;
 }
 
-const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, onText, brand = "foldrun" }) => {
-  const m = draftModelEnv(tenant, workspace);
+const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, workspace, model, onText, brand = "foldrun" }) => {
+  const m = draftModelEnv(tenant, workspace, model);
   const { env, supply, translator } = m;
   // The assistant's tool loop does not run through a translator; such a
   // provider is refused here, as before FOL-16 let drafts and judges use it.
@@ -764,7 +767,7 @@ const modelRunner: AssistantRunner = async ({ system, prompt, tools, tenant, wor
       system,
       prompt,
       tools,
-      model: resolveModel(),
+      model: resolveModel(model),
       env: e,
       maxTurns: ASSISTANT_LIMITS.turns,
       maxBudgetUsd: ASSISTANT_LIMITS.budgetUsd,
@@ -807,10 +810,10 @@ export const mockRunner: AssistantRunner = async ({ prompt, tools, onText }) => 
 /** Does the platform's own credential pay for this workspace's replies?
  *  Then they draw on the pool every account's runs share, and the route
  *  holds them to an account-wide daily count as well. */
-export function paidByPlatform(tenant: string, workspace: string): boolean {
+export function paidByPlatform(tenant: string, workspace: string, model?: string): boolean {
   if (runner() !== modelRunner) return false;
   try {
-    return draftModelEnv(tenant, workspace).supply !== "provider";
+    return draftModelEnv(tenant, workspace, model).supply !== "provider";
   } catch {
     return false; // askAssistant refuses it with the reason
   }
@@ -857,6 +860,11 @@ export function parseAssistantRequest(body: unknown): AssistantRequest {
     if (files.length > ASSISTANT_LIMITS.files) throw refuse(`at most ${ASSISTANT_LIMITS.files} unsaved files`, 413);
   }
   const page = typeof b.page === "string" ? b.page : null;
+  if (b.model !== undefined) {
+    const problem = modelWordProblem(b.model);
+    if (problem || typeof b.model !== "string") throw refuse(problem ?? "Invalid model", 400);
+    return { messages, files, page, model: b.model.trim() };
+  }
   return { messages, files, page };
 }
 
@@ -880,7 +888,7 @@ export async function askAssistant(
   // The platform pays on its own credential, so the balance is asked first,
   // as a run's start asks. A provider of the account's own is its own bill.
   const brand: Brand = req.brand ?? (await teamBrand(tenant));
-  if (paidByPlatform(tenant, workspace)) {
+  if (paidByPlatform(tenant, workspace, req.model)) {
     try {
       await requireCloudCredits(tenant, "assistant");
     } catch (err) {
@@ -899,6 +907,7 @@ export async function askAssistant(
   let out: Awaited<ReturnType<AssistantRunner>>;
   try {
     out = await run({
+      model: req.model,
       system: assistantSystem(workspace, brand),
       prompt: assistantPrompt(messages, [...proposals.keys()].map((p) => ({ path: p })), req.page),
       tools,
@@ -908,7 +917,7 @@ export async function askAssistant(
       onText: (text) => emit({ type: "text", text }),
     });
   } catch (err) {
-    if (paidByPlatform(tenant, workspace)) {
+    if (paidByPlatform(tenant, workspace, req.model)) {
       // Whatever it spent is not charged.
       opsLog("error", "assistant.reply_failed_before_cost", { tenant, workspace });
     }

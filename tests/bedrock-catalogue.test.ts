@@ -29,6 +29,7 @@ test("signed Ohio pagination, duplicate models, explicit global selection, retir
   const m = inventory.models[0]!;
   assert.deepEqual(m.targets.map(t => t.id), ["us." + id, id, "global." + id]);
   assert.equal(modelStatus(m), "Discovered");
+  assert.equal(modelStatus(m, { ...approval, target: id }), "Unsupported");
   assert.deepEqual(offers({ inventory, config: undefined }), []);
   const config = { key: "models.bedrock", value: JSON.stringify({ [id]: approval }), version: 42, updatedAt: "", updatedBy: "owner" };
   const [enabled] = offers({ inventory, config });

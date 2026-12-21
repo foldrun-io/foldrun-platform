@@ -795,6 +795,7 @@ export async function callsOfRun(tenant: string, runId: string): Promise<ModelUs
  *  platform"): the tokens the provider reported, the provider's list price for them (`listUsd`) and what the
  *  account is charged (`chargedUsd`, the list price × the margin it was held at). */
 export interface CallCost {
+  payer?: "subscription" | "wallet";
   id: string;
   provider: string;
   model: string;
@@ -822,6 +823,7 @@ export async function callCosts(tenant: string, ids: readonly string[], margin =
     ...(x.speed ? { speed: x.speed } : {}),
     status: x.status,
     tokens: x.tokens,
+    ...(x.status !== "open" && x.costUsd > 0 ? { payer: x.covered ? "subscription" as const : "wallet" as const } : {}),
     listUsd: round6(x.costUsd),
     chargedUsd: round6(x.costUsd * (x.margin ?? margin)),
     createdAt: x.createdAt,
