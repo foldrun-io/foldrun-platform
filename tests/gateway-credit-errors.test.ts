@@ -1025,6 +1025,96 @@ for (const scenario of ["off", "prewarm", "invalid stream", "test direct", "test
   });
 }
 
+for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", "unpriced", "offer", "fallback"]) {
+  test(`managed wallet Claude — ${scenario}`, async t => {
+    await enableWalletBedrock(t);
+    if (scenario !== "off") await switchGateway(t);
+    setup(t, {
+      host: p => p === "bedrock" ? "bedrock-runtime.us-east-2.amazonaws.com" : "api.anthropic.com",
+      planCover: async () => ({ kind: "wallet", creditUsed: true }),
+      extraUsage: async () => null, extraUsageRoom: async () => null,
+      ...(scenario === "unpriced" ? { price: () => null } : {}),
+    });
+    const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
+    const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
+    const id = "anthropic.claude-x-v1:0", target = "us." + id;
+    const offered = scenario === "offer" || scenario === "fallback";
+    const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
+    const value = JSON.stringify(offered ? { [id]: { model: message.model, target, enabled: true, verified: true,
+      destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } } : {});
+    setBedrockSnapshotForTest({ synced: "today", models: [{
+      id, arn: "arn", name: message.model, provider: "Anthropic", lifecycle: "ACTIVE", streaming: true,
+      inputs: ["TEXT"], outputs: ["TEXT"], inference: ["INFERENCE_PROFILE"], seen: "today",
+      targets: [{ id: target, arn: "profile", destinations: ["arn"] }],
+    }] }, { key: "models.bedrock", version: 7, value, updatedBy: "owner", updatedAt: "today" });
+    // A legacy tier must not supply an unapproved fallback on a managed install.
+    const old = process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+    process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = "default=" + target;
+    setBedrockCredentialsForTests(async () => ({ accessKeyId: "ROLE", secretAccessKey: "test", expiresAt: Date.now() + 3600000 }));
+    t.after(() => {
+      setBedrockSnapshotForTest();
+      setBedrockCredentialsForTests(undefined);
+      if (old === undefined) delete process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS;
+      else process.env.FOLDRUN_MODEL_SUPPLY_BEDROCK_TIERS = old;
+    });
+    if (scenario === "admission") {
+      const result = await gw.admitCall({ tenant: "acme", kind: "coding", funding: "wallet" },
+        "anthropic", "POST", "/v1/messages", Buffer.from(JSON.stringify(message)));
+      assert.ok("metered" in result, JSON.stringify(result));
+      assert.equal(result.route?.payer, "wallet");
+      assert.equal(result.route?.supply, "login-pool-then-bedrock");
+      assert.equal(result.target, undefined);
+      await result.call.finish(0, false);
+      return;
+    }
+    const attempts: string[] = [];
+    door.setGatewayLoginPoolForTests(() => ({
+      async pick() { assert.fail("legacy pick"); },
+      async acquire(_who, route) {
+        attempts.push(route.supply);
+        assert.equal(route.payer, "wallet");
+        if (scenario === "busy") return { refuse: { status: 503, supply: true, message: "busy" } };
+        return { login: "one", token: "pool-token" };
+      },
+      async record() {}, shareOf: async () => null,
+    }));
+    t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("bedrock-runtime")) {
+        attempts.push("bedrock");
+        assert.ok(url.includes(encodeURIComponent(target)));
+        return Response.json({ message: "denied" }, { status: 403 });
+      }
+      attempts.push("pool");
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer pool-token");
+      if (scenario === "overloaded" || scenario === "fallback") return new Response("", { status: 529 });
+      if (scenario === "used") return new Response("", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
+      return Response.json({ type: "message", usage: { input_tokens: 10, output_tokens: 5 } });
+    });
+    const r = await request("/v1/messages", message);
+    const rows = await modelRows();
+    if (scenario === "off" || scenario === "unpriced") {
+      assert.equal(r.status, scenario === "off" ? 503 : 402);
+      assert.equal(r.body.error.code, "model_unavailable");
+      assert.deepEqual(attempts, []);
+      assert.deepEqual(rows, []);
+      return;
+    }
+    assert.deepEqual(attempts, ["login-pool-then-bedrock", ...scenario === "busy" ? [] : ["pool"], ...scenario === "fallback" ? ["bedrock"] : []]);
+    assert.equal(rows.length, 1);
+    assert.equal(!!rows[0].covered, false);
+    assert.notEqual(rows[0].status, "open");
+    if (scenario === "ok" || scenario === "offer") {
+      assert.equal(r.status, 200);
+      assert.equal(rows[0].priceVersion, offered ? 7 : 1);
+      assert.equal(rows[0].costUsd, offered ? 30 / 1e6 : 105 / 1e6);
+    } else {
+      assert.equal(r.status, 503);
+      if (!offered) assert.equal(r.body.error.code, "supply_busy");
+      assert.equal(rows[0].costUsd, 0);
+    }
+  });
+}
+
 test("managed catalogue and estimated count need no provider key or login", async t => {
   await enableWalletBedrock(t);
   setup(t, { key: () => null });

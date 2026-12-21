@@ -36,9 +36,9 @@ import { SUPPLY_PROVIDERS, isSupplyProvider, shapeRequest, type SupplyProvider, 
 import { billing, type CreditError, type ExtraUsage, type PlanCover } from "./billing.ts";
 import { BILLING_UNREADABLE, BILLING_UNREADABLE_MESSAGE, creditErrorFor, needsCredits, entitlementOf, noEntitlement, type Entitlement } from "./entitlement.ts";
 import { databaseEnabled, withNamedLock } from "./db.ts";
-import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
+import { bedrockOffer, claudePoolFirst, managedBedrock } from "./bedrock-catalogue.ts";
 import { fundedRoute, type FundedRoute } from "./funded-route.ts";
-import { anthropicViaGateway, walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
+import { walletBedrockEnabled, setting, supplyStanding } from "./settings.ts";
 import { supplyKey } from "./model-keys.ts";
 import { callsOfRun, closeUntilLanded, reserveCall, touchCall, type UsageKind, type UsageTokens } from "./model-usage.ts";
 import { PROVIDER_STATE_CODE, providerStateMessage, providerStateRef } from "./gateway-body-checks.ts";
@@ -1637,7 +1637,9 @@ async function admit(
   const offer = managed ? bedrockOffer(provider, readModelName(body) ?? "") : undefined;
   const unavailable = { status: 503, code: "model_unavailable", message: "This model has no enabled, verified Bedrock target and complete wallet price" };
   if (managed && fast) return { refuse: { status: 400, code: "invalid_request", message: "Fast mode is unavailable on this Bedrock route. Use standard speed." } };
-  if (managed && !offer && !planned) return { refuse: unavailable };
+  const poolFirst = claudePoolFirst(who.tenant, provider);
+  const missingWalletSupply = managed && !offer && !poolFirst;
+  if (missingWalletSupply && !planned) return { refuse: unavailable };
   const planQuote = planned ? fastQuote ?? quoteCall(provider, body, undefined, fixed) : null;
   const quote = offer && !fast ? quoteCall(provider, body, undefined, fixed, offer)
     : planQuote ?? fastQuote ?? quoteCall(provider, body, undefined, fixed);
@@ -1706,7 +1708,7 @@ async function admit(
   // monthly limit with this call's charge in — read under the plan lock, so
   // calls at once at the last dollar cannot all fit (23 Nov 2026).
   const onExtra = async (reason: string): Promise<Outcome> => {
-    if (managed && (!offer || fast)) return { refuse: unavailable };
+    if (missingWalletSupply) return { refuse: unavailable };
     const refused = await walletRefusal();
     if (refused) return { refuse: refused };
     // The balance is a prepaid limit even without a monthly cap. Check and
@@ -1857,5 +1859,5 @@ async function admit(
       return result;
     },
   };
-  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, provider === "anthropic" && anthropicViaGateway(who.tenant)) } : {}) };
+  return { metered: true, body: read.body, call, ...(!held.covered && offer ? { target: offer.target } : {}), ...(routing ? { route: fundedRoute(held.covered, read.model, held.id, poolFirst) } : {}) };
 }

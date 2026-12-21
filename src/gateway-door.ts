@@ -3603,7 +3603,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       await metered?.finish(0, false);
       return fail(res, 503, "model admission is unavailable", { [UNSENT]: "1" }, "unavailable");
     }
-    if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && bedrockReady()) {
+    // A managed pool-first call without an offer cannot fall back to a legacy tier.
+    const poolOnly = managedWallet && admission?.supply === "login-pool-then-bedrock" && !approvedTarget;
+    if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && !poolOnly && bedrockReady()) {
       const native = claudeBedrockRequest(sendBody, admission.model, approvedTarget ? [approvedTarget] : Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"), betasFor(req.headers).kept);
       if (native === "invalid-stream") {
         await metered?.finish(0, false);
@@ -3623,7 +3625,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       } else if (walletClaude) {
         bedrockCall = walletClaude;
         sendBody = walletClaude.body;
-      } else if (admission.payer === "wallet") {
+      } else if (admission.payer === "wallet" && !poolOnly) {
         await metered?.finish(0, false);
         return fail(res, 503, "foldrun's models: Claude on Amazon Bedrock is not available yet", { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
       } else {
