@@ -72,7 +72,7 @@ const base = { tenant: "acme", scripts: [{ name: "web" }], pod: "foldrun-run-abc
 const egressEnv = { FOLDRUN_EGRESS: `http://egress:8090/e/${TOKEN}`, FOLDRUN_WEB_ACTIONS: "browse" };
 
 test("a step that is not held gets its door, a pod of its own, no account browser pod — and the full image", () =>
-  withEnv({ ...ON, FOLDRUN_BROWSER_PER_ACCOUNT: "1" }, async () => {
+  withEnv({ ...ON, FOLDRUN_BROWSER_PER_ACCOUNT: "1", FOLDRUN_BROWSER_UPLOAD_MAX_MIB: "128" }, async () => {
     const lines: string[] = [];
     const asked: unknown[] = [];
     const r = await accountServiceEnv({
@@ -85,6 +85,7 @@ test("a step that is not held gets its door, a pod of its own, no account browse
       ensureBrowse: async (o) => { asked.push(o); return true; },
     });
     assert.equal(r.env.FOLDRUN_BROWSER_DEFAULT, "chrome");
+    assert.equal(r.env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB, "128");
     assert.equal(r.env[BROWSE_SERVICE_ENV], `http://egress:8090/browse/${TOKEN}`);
     assert.equal(r.env.FOLDRUN_BROWSER_WS, undefined);
     assert.deepEqual(await r.browserReady!.then((x) => x.url), r.env[BROWSE_SERVICE_ENV]);

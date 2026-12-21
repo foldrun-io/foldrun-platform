@@ -1651,7 +1651,11 @@ export async function accountServiceEnv(opts: {
   // its pod is walled to the egress proxy and DNS, so no account pod is
   // reachable from it — neither is started or addressed, and the trace says
   // so instead of a call timing out. Its browser runs inside the step.
-  if (grantsBrowsing(opts.scripts, env)) env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
+  if (grantsBrowsing(opts.scripts, env)) {
+    env.FOLDRUN_BROWSER_DEFAULT = hostedBrowserDefault();
+    // Only when an operator set it: browse.mjs has its own default (1 GiB).
+    if (process.env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB) env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB = process.env.FOLDRUN_BROWSER_UPLOAD_MAX_MIB;
+  }
   const confined = env[BROWSER_CONFINED_ENV] === "1";
   if (confined) {
     delete env.FOLDRUN_BROWSER_WS;

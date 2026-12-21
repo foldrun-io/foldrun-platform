@@ -40,6 +40,13 @@ npm run typecheck
 npm run k8s       # the k8s executor end to end — on the box
 ```
 
+### Browser uploads
+
+Set `FOLDRUN_BROWSER_UPLOAD_MAX_MIB` on the worker to limit each file selected
+by a web browse `upload` action. The value is a positive whole number of MiB
+and defaults to 1024 (1 GiB). New Kubernetes steps inherit the worker setting.
+For local runs, set it in the tool environment. The site's own limits still apply.
+
 ### Tests that need Postgres, Redis or KMS
 
 The database layer, the queue, the ledger, key minting, webhooks and the
@@ -64,7 +71,7 @@ docker rm -f t-pg t-redis   # nothing is kept: the tests drop and truncate
 | `FOLDRUN_TEST_REDIS_URL` | egress leases and OAuth rotation across replicas, the assistant's streams, the gallery sync lock |
 | `FOLDRUN_TEST_KMS_URL` (+ `FOLDRUN_TEST_KMS_KEY`, default `alias/foldrun-test`) | account keys moved under KMS — `nsmithuk/local-kms` with that alias (the CI step makes it) |
 | `FOLDRUN_REDIS_URL` | `delegate` and `egress-role` run whole on Redis instead of memory |
-| `FOLDRUN_TEST_PLAYWRIGHT` | a folder with `playwright@1.63.0` and Chromium installed: the browser-pod drop test |
+| `FOLDRUN_TEST_PLAYWRIGHT` | a folder with `playwright@1.63.0` and Chromium installed: the browser-pod drop and CDP upload tests |
 
 Files that use the database take turns (`tests/live-db-lock.ts`): one of
 them drops every table, so a new one calls `takeTurnsOnLiveDb(url)` before
