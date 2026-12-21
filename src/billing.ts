@@ -665,6 +665,8 @@ export interface Billing {
    *  shows (GET /v1/organization/model); the gateway still decides each call.
    *  Absent: no plans, so none. */
   coveredModel?(tenant: string, provider: string, model: string, via?: "steps" | "api"): Promise<boolean>;
+  /** Direct Messages requests per minute across all organization keys. Zero disables the limit. */
+  gatewayOrgLimits?(tenant: string): Promise<{ rpm: number }>;
   /** The plan the account holds now ("pro", "max"), or null (15 Nov 2026):
    *  what a per-plan default asks (model-choice.ts). Absent: no plans. */
   livePlan?(tenant: string): Promise<string | null>;

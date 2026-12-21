@@ -96,6 +96,8 @@ export interface SettingDef {
    *  expires — so moving to 0 is raising it, and from 0 any figure is
    *  lowering it. Absent: 0 is simply the smallest figure. */
   zeroUnlimited?: boolean;
+  /** An explicit blank disables this limit. Reset still restores the default. */
+  blankUnlimited?: boolean;
   /** Only an operator whose role is owner may change it. */
   owner?: boolean;
   /** Registered by the hosted build (foldrun-admin). */
@@ -182,6 +184,8 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "gateway.batch_concurrency", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY", consoleOnly: true, type: "integer", min: 0, default: 8, group: "limits", label: "Concurrent batch requests", help: "Maximum batch requests running across all workers." },
   { key: "gateway.batch_concurrency_per_team", env: "FOLDRUN_GATEWAY_BATCH_CONCURRENCY_PER_TEAM", consoleOnly: true, type: "integer", min: 0, default: 2, group: "limits", label: "Concurrent batch requests per organization", help: "Maximum batch requests one organization can run at once." },
   { key: "gateway.batch_max_requests", env: "FOLDRUN_GATEWAY_BATCH_MAX_REQUESTS", consoleOnly: true, type: "integer", min: 1, default: 10000, group: "limits", label: "Requests per batch", help: "Maximum requests accepted in one Messages batch." },
+  { key: "gateway.org_rpm", env: "FOLDRUN_GATEWAY_ORG_RPM", consoleOnly: true, type: "integer", min: 0, max: Number.MAX_SAFE_INTEGER, default: 120, group: "limits", zeroUnlimited: true, blankUnlimited: true,
+    label: "Direct model requests per minute per organization", help: "Sustained /v1/messages rate across all keys in one organization. Allows a full minute’s burst and refills continuously. Empty or zero disables this limit. Hosted plan settings take precedence." },
   { key: "gateway.batch_max_bytes", env: "FOLDRUN_GATEWAY_BATCH_MAX_BYTES", consoleOnly: true, type: "integer", min: 1, default: 33554432, group: "limits", label: "Batch body bytes", help: "Maximum size of the entire batch JSON body in bytes." },
   { key: "gateway.batch_in_progress_per_team", env: "FOLDRUN_GATEWAY_BATCH_IN_PROGRESS_PER_TEAM", consoleOnly: true, type: "integer", min: 1, default: 5, group: "limits", label: "Active batches per organization", help: "Maximum unfinished batches belonging to one organization." },
   { key: "gateway.batch_retries", env: "FOLDRUN_GATEWAY_BATCH_RETRIES", consoleOnly: true, type: "integer", min: 0, default: 3, group: "limits", label: "Batch busy retries", help: "Maximum deferred retries after a busy Messages answer." },
@@ -642,6 +646,7 @@ export function parseSettingValue(def: SettingDef, raw: unknown): { value: Setti
     return { value: raw };
   }
   if (def.type === "number" || def.type === "integer") {
+    if (def.blankUnlimited && typeof raw === "string" && !raw.trim()) return { value: 0 };
     const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw.trim()) : NaN;
     if (!Number.isFinite(n)) return { error: `${def.key} must be a number` };
     if (def.type === "integer" && !Number.isInteger(n)) return { error: `${def.key} must be a whole number` };

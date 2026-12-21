@@ -3,7 +3,7 @@
 //
 //   node --test tests/gateway-door.test.ts
 
-import { test } from "node:test";
+import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,6 +23,8 @@ delete process.env.FOLDRUN_DATABASE_URL;
 const { converseFrame } = await import("./bedrock.test.ts");
 const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
 const door = await import("../src/gateway-door.ts");
+const { resetTokenBucketsForTests, takeToken } = await import("../src/cache.ts");
+beforeEach(() => { resetTokenBucketsForTests(); });
 // These tests are about foldrun's models: every account is served on them
 // here (the account's own route has its own tests below).
 door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
@@ -1540,7 +1542,7 @@ test("the per-key open-call cap holds across calls at once, login keys included"
   }
 });
 
-test("open-call slots in Redis: shared, capped, released, and expired when a pod dies", async (t) => {
+test("Redis shares organization RPM buckets and caps, releases and expires open-call slots", async (t) => {
   const url = process.env.FOLDRUN_TEST_REDIS_URL;
   if (!url) return t.skip("set FOLDRUN_TEST_REDIS_URL to run against Redis");
   const prev = process.env.FOLDRUN_REDIS_URL;
@@ -1549,6 +1551,9 @@ test("open-call slots in Redis: shared, capped, released, and expired when a pod
     const { cacheConnected, cache } = await import("../src/cache.ts");
     assert.equal(await cacheConnected(), true, "Redis answers");
     const key = `kr${Date.now()}`;
+    const burst = await Promise.all(Array.from({ length: 5 }, () => takeToken(key, 3)));
+    assert.equal(burst.filter(x => x.allowed).length, 3);
+    assert.ok(await cache()!.pttl(`gworg-rpm:{${key}}`) > 0);
     const a = await door.takeSlot(key, 2);
     const b = await door.takeSlot(key, 2);
     const c = await door.takeSlot(key, 2);
@@ -4514,4 +4519,124 @@ test("D12: a Claude second opinion uses a metered login and charges credits even
     door.setGatewayLoginAllowedForTests(null);
     door.setGatewayAccountRouteForTests(SUPPLY_ROUTE);
   }
+});
+
+// The local fallback bucket, with Redis switched off for the test whatever the environment names (Codex review).
+async function withoutRedis(fn: () => Promise<void>): Promise<void> {
+  const prev = process.env.FOLDRUN_REDIS_URL;
+  delete process.env.FOLDRUN_REDIS_URL;
+  try { await fn(); } finally { if (prev !== undefined) process.env.FOLDRUN_REDIS_URL = prev; }
+}
+
+test("organization bucket allows a full burst, keeps fractional refill and caps idle credit", () => withoutRedis(async () => {
+  resetTokenBucketsForTests();
+  const take = (ms: number) => takeToken("burst-org", 2, ms);
+  assert.equal((await take(0)).remaining, 1);
+  assert.equal((await take(0)).remaining, 0);
+  assert.equal((await take(500)).retryAfter, 30);
+  assert.equal((await take(29999)).allowed, false);
+  assert.equal((await take(30000)).allowed, true);
+  assert.equal((await take(30001)).allowed, false);
+  assert.equal((await take(300000)).remaining, 1);
+}));
+
+test("large active local buckets wait ten seconds between expiration sweeps", () => withoutRedis(async () => {
+  resetTokenBucketsForTests();
+  for (const elapsed of [1, 10_000]) {
+    await takeToken("old", 1, 0);
+    for (let i = 0; i < 10_000; i++) await takeToken(String(i), 1, 59_999);
+    await takeToken("0", 1, 59_999); // First sweep sees all buckets active.
+    await takeToken("0", 1, 59_999 + elapsed);
+    assert.equal(resetTokenBucketsForTests(), elapsed === 1 ? 10_001 : 10_000);
+  }
+}));
+
+test("organization RPM spans keys, excludes counts and falls back on plan errors", async t => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const { hop_ } = await import("../src/ssrf.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  // Keep the independent per-key rate above the requests in this test.
+  const previousRpm = process.env.FOLDRUN_GATEWAY_RPM;
+  process.env.FOLDRUN_GATEWAY_RPM = "300";
+  t.after(() => {
+    if (previousRpm === undefined) delete process.env.FOLDRUN_GATEWAY_RPM;
+    else process.env.FOLDRUN_GATEWAY_RPM = previousRpm;
+  });
+  for (const id of ["first", "second", "other"]) add(table, "mda_" + id, {
+    tenant: id === "other" ? "other-org" : "limit-org", id,
+    gateway: { capUsd: null, dailyUsd: null, credential: "account" },
+  });
+  keys(table);
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, key: () => "fake", host: () => "provider.example.com", balance: async () => 10 });
+
+  t.after(() => {
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+  });
+  function send(id: string, path = "/v1/messages") {
+    const body = JSON.stringify({ model: "claude-x", max_tokens: 60, stream: true, messages: [{ role: "user", content: "hi" }] });
+    const req = Object.assign(Readable.from([Buffer.from(body)]), { method: "POST", url: path, complete: true,
+      headers: { "x-api-key": "mda_" + id, "user-agent": "claude-cli/2.1.3 (external, cli)", "content-type": "application/json" } });
+    const res = new door.GatewayResponseForTests();
+    const out = text(res.out);
+    const done = door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse).then(() => out);
+    return { res, done };
+  }
+  const b = (await import("../src/billing.ts")).billing();
+  const saved = b.gatewayOrgLimits;
+  t.after(() => { if (saved) b.gatewayOrgLimits = saved; else delete b.gatewayOrgLimits; });
+  b.gatewayOrgLimits = async () => ({ rpm: 1 });
+  let attempts = 0;
+  t.mock.method(hop_, "fetch", async () => ++attempts === 1
+    ? Response.json({ error: { type: "overloaded_error" } }, { status: 529 })
+    : Response.json({ input_tokens: 1 }));
+  const prefix = "anthropic-ratelimit-requests-";
+  const start = Date.now();
+  let reset = 0;
+  await withRetryEnv({ FOLDRUN_GATEWAY_RETRIES: "1" }, async () => {
+    const first = send("first", "/v1/messages?beta=true");
+    await first.done;
+    assert.equal(first.res.statusCode, 200);
+    // An answered call carries none: names like the provider's would read as the login's numbers.
+    assert.equal(first.res.getHeader(prefix + "limit"), undefined);
+    assert.equal(first.res.getHeader(prefix + "remaining"), undefined);
+  });
+  const refused = send("second");
+  const refusal = JSON.parse(await refused.done);
+  assert.deepEqual({ ...refusal, request_id: undefined }, { type: "error", error: {
+    type: "rate_limit_error", code: "org_rpm",
+    message: "Your organization has reached its limit of 1 requests a minute. Wait briefly and try again.",
+  }, request_id: undefined });
+  assert.equal(refusal.request_id, refused.res.getHeader("request-id"), "the body carries the same request id as the header (FOL-402)");
+  assert.equal(refused.res.statusCode, 429);
+  assert.match(refused.res.getHeader("retry-after")!, /^[1-9][0-9]*$/);
+  assert.equal(refused.res.getHeader(prefix + "limit"), "1");
+  assert.equal(refused.res.getHeader(prefix + "remaining"), "0");
+  reset = Date.parse(refused.res.getHeader(prefix + "reset")!);
+  assert.ok(reset >= start + 1_000 && reset <= Date.now() + 60_000, "the refusal says when one request is free again");
+  assert.equal(attempts, 2, "the first request retried, the refused request never reached the provider");
+  const count = send("second", "/v1/messages/count_tokens");
+  await count.done;
+  assert.equal(count.res.statusCode, 200);
+  assert.equal(count.res.getHeader(prefix + "limit"), undefined);
+  const batch = send("second", "/v1/messages/batches");
+  await batch.done;
+  assert.equal(batch.res.statusCode, 400, "the malformed batch reaches batch validation");
+  assert.equal(batch.res.getHeader(prefix + "limit"), undefined);
+  const other = send("other");
+  await other.done;
+  assert.equal(other.res.statusCode, 200);
+  b.gatewayOrgLimits = async () => ({ rpm: 0 });
+  const unlimited = send("first");
+  const unlimitedBody = await unlimited.done;
+  assert.equal(unlimited.res.statusCode, 200, unlimitedBody);
+  assert.equal(unlimited.res.getHeader(prefix + "limit"), undefined);
+  resetTokenBucketsForTests();
+  b.gatewayOrgLimits = async () => { throw new Error("plan unavailable"); };
+  const fallback = send("other");
+  await fallback.done;
+  assert.equal(fallback.res.statusCode, 200, "an unreadable plan limit fails open on the platform default, never refuses");
 });

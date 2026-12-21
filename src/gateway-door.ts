@@ -57,7 +57,7 @@ import { TOP_UP_REQUIRED, TOP_UP_REQUIRED_MESSAGE, creditErrorFor, needsCredits,
 /** Where a team that pays as it goes adds money (owner, 15 Dec 2026). */
 const TOP_UP_HINT = "top up under Billing → Balance (or `foldrun billing top-up <usd>`)";
 import { fetchPublic } from "./ssrf.ts";
-import { cache, rateLimit } from "./cache.ts";
+import { cache, rateLimit, takeToken } from "./cache.ts";
 import { customerProblem } from "../../foldrun-core/src/customer.ts";
 import { withBrowserRules } from "./gateway-browser.ts";
 import { addTools } from "./add-tools.ts";
@@ -287,7 +287,9 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
+  const body = () => reason === "org_rpm"
+    ? JSON.stringify({ type: "error", error: { type: "rate_limit_error", code: reason, message }, request_id: requestId })
+    : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
   if (res.headersSent) {
     if (!committedJson.has(res) || res.writableEnded) return void res.end();
@@ -2097,6 +2099,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (gone || res.destroyed) return void (await slot.release());
 
   if (batch) return batchRoute(req, res, who, customer, method, batch[1], batch[2]);
+  // Debit once at the door, outside provider retries and server tool rounds.
+  if (!queued && method === "POST" && pathname === "/v1/messages") {
+    let rpm = Number(setting("gateway.org_rpm"));
+    try {
+      rpm = (await billing().gatewayOrgLimits?.(who.tenant))?.rpm ?? rpm;
+    } catch (err) {
+      opsError("gateway.org_limits_unreadable", err);
+    }
+    if (gone || res.destroyed) return;
+    if (rpm > 0) {
+      const org = await takeToken(who.tenant, rpm);
+      if (gone || res.destroyed) return;
+      // The limit headers go on the refusal only: on an answered call the
+      // provider's own rate headers are stripped, and names that look like
+      // them would read as the login's numbers leaking (tests above).
+      if (!org.allowed) return fail(res, 429, `Your organization has reached its limit of ${rpm} requests a minute. Wait briefly and try again.`, {
+        "retry-after": String(org.retryAfter),
+        "anthropic-ratelimit-requests-limit": String(rpm),
+        "anthropic-ratelimit-requests-remaining": String(org.remaining),
+        "anthropic-ratelimit-requests-reset": new Date(Date.now() + org.resetMs).toISOString(),
+      }, "org_rpm");
+    }
+  }
   const q = (req.url ?? "").indexOf("?");
   return serveModelCall(req, res, who, { toolCallExtras, method, pathname, search: q >= 0 ? (req.url ?? "").slice(q) : "", customer, isGone: () => gone, batch: queued });
 }
