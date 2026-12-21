@@ -22,11 +22,13 @@ const hooks = registerHooks({
 const { billing, freeBilling } = await import("../src/billing.ts");
 hooks.deregister();
 const model = "claude-x";
+const price = { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8192, version: 1 };
 Object.assign(billing(), freeBilling, {
   enabled: () => true,
   toppedUpUsd: async () => 10,
   loginPool: () => ({}),
-  modelPriceList: () => [{ provider: "anthropic", model, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: null, cacheWritePerMTok: null }],
+  modelPrice: () => price,
+  modelPriceList: () => [{ provider: "anthropic", model, ...price }],
 });
 const { foldrunModelsView, apiCatalogueModels } = await import("../src/model-choice.ts");
 const settings = await import("../src/settings.ts");
@@ -56,4 +58,24 @@ test("the API lists priced wallet Claude without a Bedrock offer only to pool-fi
   assert.equal(rows[0].payer, "wallet top-ups");
   assert.equal(rows[0].supply, "login-pool");
   assert.equal(rows[0].covered, false);
+});
+
+async function assertPoolOnlyUnavailable() {
+  const [row] = (await foldrunModelsView("acme")).catalog;
+  assert.equal(row.available, false);
+  assert.equal(row.api.available, false);
+  assert.equal(row.walletSupply, undefined);
+  assert.deepEqual(await apiCatalogueModels("acme"), []);
+}
+
+test("pool-only Claude is unavailable without a login pool", async t => {
+  t.mock.method(billing(), "loginPool", () => null);
+  await assertPoolOnlyUnavailable();
+});
+
+test("pool-only Claude is unavailable without cache prices", async t => {
+  const incomplete = { ...price, cacheReadPerMTok: null, cacheWritePerMTok: null };
+  t.mock.method(billing(), "modelPrice", () => incomplete);
+  t.mock.method(billing(), "modelPriceList", () => [{ provider: "anthropic", model, ...incomplete }]);
+  await assertPoolOnlyUnavailable();
 });

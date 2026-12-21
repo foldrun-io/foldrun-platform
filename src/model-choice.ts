@@ -21,14 +21,14 @@ import { accountModelChoice } from "./schema.ts";
 import { usesBedrockSupply, walletBedrockEnabled, SETTINGS_POLL_MS, platformKeyAllowedFor, pollDue, setting, supplyStanding } from "./settings.ts";
 import { accountModelBlock } from "../../foldrun-core/src/model-credential.ts";
 import { getSecret } from "../../foldrun-core/src/secrets.ts";
-import { isFastPriceRow, offeredProviders } from "./model-gateway.ts";
+import { isFastPriceRow, listedPrice, offeredProviders, priceProblem } from "./model-gateway.ts";
 import { MODEL_CONFIG_CHANNEL, supplyKeySet } from "./model-keys.ts";
 import { listen, listening } from "./pg-listen.ts";
 import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
-import { offers, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
+import { offers, claudePoolReady, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -401,20 +401,6 @@ function runDoorOf(tenant: string, door: SupplyDoor): SupplyDoor {
   return door === "run" && cloudPayerMark(tenant).topUpsOnly ? "run" : "messages";
 }
 
-/** The platform keeps a pool of Claude logins (billing().loginPool): a run's
- *  Claude calls go on it, metered to the wallet, where there is no Anthropic
- *  API key (dev and prod hold none; owner, 16 Dec 2026) — only through
- *  foldrun's model door, which carries them there (providerUnavailable;
- *  Codex). A hosted install with a database but no logins is not told
- *  apart here: its calls wait as "busy" (known, 16 Dec 2026). */
-function claudePoolReady(): boolean {
-  try {
-    return billing().loginPool?.() != null;
-  } catch {
-    return false;
-  }
-}
-
 const FUNDS_EVERY_MS = 15_000;
 const FUNDS_STALE_MS = 60_000;
 const FUNDS_WATCH_MS = 30 * 60_000;
@@ -728,7 +714,7 @@ export interface FoldrunModelsView {
 
 export interface CatalogModel {
   /** Wallet supply only. Subscription coverage is independent. */
-  walletSupply?: ReturnType<typeof walletSupplyFor>["supply"];
+  walletSupply?: ReturnType<typeof walletSupplyFor>;
   capabilities?: string[];
   maxOutputTokens?: number;
   id: string;
@@ -850,7 +836,10 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const catalog: CatalogModel[] = prices.flatMap((p, i) => {
     if (!isSupplyProvider(p.provider)) return [];
     const offer = bedrockOffer(p.provider, p.model);
-    const { supply } = walletSupplyFor(tenant, p.provider, offer);
+    const supply = walletSupplyFor(tenant, p.provider, offer, () => {
+      const price = listedPrice("anthropic", p.model);
+      return price !== null && priceProblem(SUPPLY_PROVIDERS.anthropic, price) === null;
+    });
     const walletReady = !managed || supply === "login-pool" || (!!offer && bedrockInvokeEnabled());
     const wo = walletOnlyProvider(p.provider) || (managed && !apiCovers[i]);
     const blocked = wo && unfunded && walletReady;
