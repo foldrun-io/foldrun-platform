@@ -679,8 +679,9 @@ test("real Playwright: the browse action suite through shim → door → service
         assert.equal(fs.readFileSync(path.join(agent, "outputs", "p.pdf")).subarray(0, 4).toString(), "%PDF");
 
         // A session carries across calls, as storage state the step keeps.
+        // The hosted default engine is chrome (FOL-821), and only chromium keeps the bare session name.
         await call(["--url", page, "--session", "s"]);
-        assert.ok(fs.existsSync(path.join(agent, "outputs", ".browser", "s", "storage-state.json")));
+        assert.ok(fs.existsSync(path.join(agent, "outputs", ".browser", "s-chrome", "storage-state.json")));
         const again = await call(["--url", page, "--session", "s"]);
         assert.match(again.out, /cookie:sid=kept/, again.err);
 

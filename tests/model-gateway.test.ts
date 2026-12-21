@@ -19,7 +19,10 @@ delete process.env.FOLDRUN_DATABASE_URL;
 const { egressHooks, startEgressProxy, stopEgressProxy } = await import("../src/egress-proxy.ts");
 const gw = await import("../src/model-gateway.ts");
 const usage = await import("../src/model-usage.ts");
-const { setSupplyLeversForTest } = await import("../src/settings.ts");
+const { setSupplyLeversForTest, writeSettingsFile, loadSettings } = await import("../src/settings.ts");
+// This suite targets the pre-Bedrock key and lease paths.
+writeSettingsFile([{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }]);
+await loadSettings();
 const { addSupplyGrant, addGrant } = await import("../../foldrun-core/src/egress.ts");
 const { SUPPLY_PROVIDERS, SUPPLY_KEY_NAME } = await import("../../foldrun-core/src/model-supply.ts");
 type EgressGrant = import("../../foldrun-core/src/egress.ts").EgressGrant;

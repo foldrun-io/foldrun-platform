@@ -184,3 +184,10 @@ test("a tier is selectable only when the install permits invocation, including o
     keys.forEach((k, i) => saved[i] === undefined ? delete process.env[k] : process.env[k] = saved[i]);
   }
 });
+
+test("native Claude chunks become Messages SSE events with intact usage", async () => {
+  const event = { type: "message_delta", usage: { output_tokens: 7 } };
+  const bytes = converseFrame("chunk", { bytes: Buffer.from(JSON.stringify(event)).toString("base64") });
+  const reply = await fromEventStream(new Response(bytes, { headers: { "content-type": "application/vnd.amazon.eventstream" } }), true);
+  assert.equal(await reply.text(), `event: message_delta\ndata: ${JSON.stringify(event)}\n\n`);
+});

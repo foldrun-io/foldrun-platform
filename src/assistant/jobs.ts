@@ -380,17 +380,23 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
   for (const name of names) {
     const enqueuedAt = Number(name.split("-")[0]);
     if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
+    const pendingFile = path.join(pending, name);
     let job: AssistantJob;
     try {
-      job = JSON.parse(fs.readFileSync(path.join(pending, name), "utf8")) as AssistantJob;
+      job = JSON.parse(fs.readFileSync(pendingFile, "utf8")) as AssistantJob;
     } catch {
       continue;
     }
     if ((running.get(job.tenant) ?? 0) >= accountCap()) continue;
     try {
-      // The rename is the claim: two workers cannot both win it.
+      // The rename is the claim: two workers cannot both win it. Rechecked
+      // here, after the payload read. Rename preserves mtime: refresh it
+      // before the reaper can see the claim, so a failed refresh also leaves
+      // the job pending.
       if (Date.now() - enqueuedAt > QUEUE_WAIT_MS) continue;
-      fs.renameSync(path.join(pending, name), path.join(claimed, `${job.id}.json`));
+      const now = new Date();
+      fs.utimesSync(pendingFile, now, now);
+      fs.renameSync(pendingFile, path.join(claimed, `${job.id}.json`));
       return job;
     } catch {
       continue;

@@ -259,7 +259,7 @@ test("real Chromium: drawn where a person sees it, out of every read, and only o
     assert.deepEqual(await ids(other), ["ours"]);
     await b.badge(null);
     b.toTab(page);
-    assert.ok(src.includes("await badgeFollow();   // the old tab no longer claims the step (FOL-451)\n        if (step.url) await navigate(page, step.url);"));
+    assert.ok(src.includes("await badgeFollow();   // the old tab no longer claims the step (FOL-451)\n        if (step.url) await navigate(page, step.url, step.timeout);"));
 
     // A step that reloads the same address: drawn again on the new document while it still loads.
     const slow = await context.newPage();
