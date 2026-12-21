@@ -36,6 +36,11 @@ export function stripCodeOutputs(json: Json): boolean {
   for (const message of json.messages) {
     if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const block of message.content) {
+      if (block?.type === "file_generate_tool_result" && block.content?.type === "file_generate_result" && Array.isArray(block.content.content)) {
+        const items = block.content.content;
+        block.content.content = items.filter((item: unknown) => !(object(item) && item.type === "file_generate_output" && parseFileId(item.file_id) && Object.keys(item).length === 2));
+        if (items.length !== block.content.content.length) changed = true;
+      }
       if (block?.type !== "code_run_tool_result" && block?.type !== "bash_code_execution_tool_result") continue;
       const result = block.content;
       if (result?.type !== "bash_code_execution_result" || !Array.isArray(result.content)) continue;

@@ -583,6 +583,8 @@ export interface Billing {
    *  (pricing.tool_*). Absent (an install without billing): tool calls are
    *  not recorded or charged. */
   toolPrice?(tool: "web_search" | "web_fetch" | "web_browse" | "docs_read"): number;
+  /** USD per generated file. Null means unavailable. Without this hook generation is free. */
+  generatePrice?(format: string): number | null;
   /** extract (FOL-569): USD per page read, per scanned page (read by OCR)
    *  and per minute of audio or video, the console's
    *  pricing.tool_extract_page / _scanned_page / _media_minute. A unit the

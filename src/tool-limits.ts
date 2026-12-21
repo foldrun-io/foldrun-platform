@@ -242,6 +242,7 @@ export function withToolLimits(tenant: string, runners: ToolRunners, opts: { lim
     ...(runners.exec ? { exec: runners.exec.bind(runners) } : {}),
     // file_extract downloads a file as web_fetch does: held to the same caps,
     // for the whole call (its reading is held again by the account's extraction places).
+    ...(runners.generate ? { generate: runners.generate.bind(runners) } : {}),
     ...(runners.extract ? { extract: (input: Parameters<NonNullable<ToolRunners["extract"]>>[0], ctx: Parameters<NonNullable<ToolRunners["extract"]>>[1]) => held("extract", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.extract!(input, ctx)) } : {}),
     // docs_read is one call to a vendor, as a search is: held to the same caps.
     ...(runners.docs ? { docs: (input: Parameters<NonNullable<ToolRunners["docs"]>>[0], ctx: Parameters<NonNullable<ToolRunners["docs"]>>[1]) => held("docs", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.docs!(input, ctx)) } : {}),

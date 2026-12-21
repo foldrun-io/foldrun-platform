@@ -26,6 +26,8 @@
 // Pure apart from the injected model call and tool runners, for the tests.
 
 import { MCP_BETAS, publicCompaction, mcpName, mcpResultPart, type McpCall, type McpSession } from "./messages-mcp.ts";
+import { GENERATE_FORMATS } from "../../foldrun-core/src/frontmatter-fields.ts";
+import { GENERATE_HELP } from "../../foldrun-core/src/generate-input.ts";
 import crypto from "node:crypto";
 import os from "node:os";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -43,7 +45,7 @@ type Block = Json & { type: string };
 type Message = { role: "user" | "assistant" | "system"; content: string | Block[]; clear_at?: "next_user_message" | "never" | null; output_config?: Json | null };
 
 /** The kinds this door runs. */
-export type ToolKind = "search" | "fetch" | "browse" | "debate" | "review" | "extract" | "docs" | "code" | "exec" | "tool_search" | "advisor";
+export type ToolKind = "search" | "fetch" | "browse" | "debate" | "review" | "extract" | "generate" | "docs" | "code" | "exec" | "tool_search" | "advisor";
 /** The dated versions accepted (Anthropic's names; a new one is added here). */
 export const SERVER_TOOL_TYPES: Readonly<Record<string, ToolKind>> = {
   web_search_20250305: "search",
@@ -69,6 +71,7 @@ export const SERVER_TOOL_TYPES: Readonly<Record<string, ToolKind>> = {
   // web_fetch URL rules, then foldrun's extraction (extract.ts), in one of
   // the account's extraction places, at /v1/extract's rate per key.
   file_extract_20261129: "extract",
+  file_generate_20261222: "generate",
   // A library's current docs, from Context7's index (FOL-303): the gallery
   // docs tool as a platform tool (docs-read.ts). Named area_verb, no product
   // name (owner, 30 Nov 2026).
@@ -111,7 +114,7 @@ export function advertisedServerToolTypes(): string[] {
   return [...Object.keys(SERVER_TOOL_TYPES), "mcp_toolset"];
 }
 /** The one name each tool has (Anthropic's SDKs know only these). */
-const NAME_OF: Record<ToolKind, string> = { search: "web_search", fetch: "web_fetch", browse: "web_browse", debate: "model_debate", review: "code_review", extract: "file_extract", docs: "docs_read", code: "code_run", exec: "code_execution", tool_search: "tool_search_tool_regex", advisor: "advisor" };
+const NAME_OF: Record<ToolKind, string> = { search: "web_search", fetch: "web_fetch", browse: "web_browse", debate: "model_debate", review: "code_review", generate: "file_generate", extract: "file_extract", docs: "docs_read", code: "code_run", exec: "code_execution", tool_search: "tool_search_tool_regex", advisor: "advisor" };
 const KINDS = Object.keys(NAME_OF) as ToolKind[];
 /** code_execution's two sub-tools, as Anthropic names them: what the model calls and what server_tool_use says. */
 export const EXEC_BASH = "bash_code_execution";
@@ -281,6 +284,7 @@ export interface ToolRunners {
   /** file_extract (FOL-519): download the URL (`allow` checked on it and
    *  every redirect hop, as for fetch) and read it as text. Absent: refused
    *  as unavailable. */
+  generate?(input: Json, ctx: { signal?: AbortSignal; outputProject?: string; payer?: import("./generate.ts").GeneratePayer | null }): Promise<{file_id:string; name:string; usd:number} | {error:string; message:string}>;
   extract?(input: ExtractToolInput, ctx: { allow: (url: string) => boolean; signal?: AbortSignal; /** Who pays (FOL-569): the round's payer (gateway-door.ts pricedRunners); none: refused where extraction is charged. */ payer?: { who: import("./model-gateway.ts").CallWho; provider: import("../../foldrun-core/src/model-supply.ts").SupplyProviderName } | null }): Promise<{ result: ExtractToolResult; via: string } | { error: ExtractToolError } | WalletRefusal>;
   /** docs_read (FOL-303): a library's docs from Context7, the text at most
    *  `maxChars`. Absent: refused as unavailable. */
@@ -680,6 +684,15 @@ function clientToolFor(c: ServerToolConfig): Json {
       ...cc,
     };
   }
+  if (c.kind === "generate") {
+    return {name:c.name, description:GENERATE_HELP, ...cc, input_schema:{
+      type:"object", required:["format","name"], properties:{
+        format:{type:"string", enum:GENERATE_FORMATS}, name:{type:"string"}, template:{type:"string",enum:["default"]},
+        markdown:{type:"string"}, spec:{description:"JSON data for the selected format"},
+        files:{type:"array",items:{type:"object",required:["name","base64"],properties:{name:{type:"string"},base64:{type:"string"}}}},
+      },
+    }};
+  }
   if (c.kind === "extract") {
     return {
       name: c.name,
@@ -766,7 +779,7 @@ function clientToolFor(c: ServerToolConfig): Json {
   };
 }
 
-const RESULT_TYPE: Record<ToolKind, string> = { search: "web_search_tool_result", fetch: "web_fetch_tool_result", browse: "web_browse_tool_result", debate: "model_debate_tool_result", review: "code_review_tool_result", extract: "file_extract_tool_result", docs: "docs_read_tool_result", code: "code_run_tool_result", tool_search: "tool_search_tool_result", exec: "bash_code_execution_tool_result", advisor: "advisor_tool_result" };
+const RESULT_TYPE: Record<ToolKind, string> = { search: "web_search_tool_result", fetch: "web_fetch_tool_result", browse: "web_browse_tool_result", debate: "model_debate_tool_result", review: "code_review_tool_result", generate: "file_generate_tool_result", extract: "file_extract_tool_result", docs: "docs_read_tool_result", code: "code_run_tool_result", tool_search: "tool_search_tool_result", exec: "bash_code_execution_tool_result", advisor: "advisor_tool_result" };
 /** code_execution's file ops answer in a block of their own type. */
 const EXEC_EDITOR_RESULT = "text_editor_code_execution_tool_result";
 /** The result block type of a call: its kind's, or for code_execution the sub-tool's. */
@@ -839,6 +852,10 @@ const DOCS_CUT = " (text cut):";
 function resultText(b: Block, exec?: CodeResult): { text: string; isError: boolean; image?: { media_type: string; data: string } } {
   if (b.type === "mcp_tool_result") return { text: "", isError: b.is_error === true };
   const c = b.content as unknown;
+  if (b.type === RESULT_TYPE.generate) {
+    const result = (c ?? {}) as Json;
+    return result.type === "file_generate_result" ? {text:"Saved " + String(result.name), isError:false} : {text:errLine("file_generate", result),isError:true};
+  }
   if (b.type === RESULT_TYPE.exec || b.type === RESULT_TYPE.code) {
     const cj = (c ?? {}) as Json;
     if (cj.type !== "bash_code_execution_result") return { text: errLine(b.type === RESULT_TYPE.code ? "code_run" : EXEC_BASH, cj), isError: true };
@@ -1299,6 +1316,7 @@ const serverUsage = ({ ran }: Pick<ToolState, "ran">, configs: ServerToolConfig[
   ...(configs.some((c) => c.kind === "browse") ? { web_browse_requests: ran.browse } : {}),
   ...(configs.some((c) => c.kind === "debate") ? { model_debate_requests: ran.debate } : {}),
   ...(configs.some((c) => c.kind === "review") ? { code_review_requests: ran.review } : {}),
+  ...(configs.some((c) => c.kind === "generate") ? { file_generate_requests: ran.generate } : {}),
   ...(configs.some((c) => c.kind === "extract") ? { file_extract_requests: ran.extract } : {}),
   ...(configs.some((c) => c.kind === "docs") ? { docs_read_requests: ran.docs } : {}),
   ...(configs.some((c) => c.kind === "code") ? { code_run_requests: ran.code } : {}),
@@ -1693,7 +1711,7 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       const content: Json = { type: `${type}_error`, error_code: credit?.type ?? code };
       if (c.kind === "tool_search") content.error_message = null;
       // Only the existing provider tools carry diagnostic messages on the wire.
-      if (message && ["search", "fetch", "exec", "advisor"].includes(c.kind)) content.message = message;
+      if (message && ["search", "fetch", "exec", "advisor", "generate"].includes(c.kind)) content.message = message;
       const block: Block = { type, content };
       return { block, text: credit?.message ?? errLine(c.kind === "exec" ? called : c.kind, content), isError: true };
     };
@@ -1869,6 +1887,16 @@ function toolRunner(runners: ToolRunners, st: ToolState) {
       const shown = resultText(block);
       for (const u of docsUrls(block)) st.allowedUrls.add(u);
       return { block, ...shown };
+    }
+    if (c.kind === "generate") {
+      if (!runners.generate) return err("unavailable");
+      const got = await runners.generate(input, {signal:st.signal});
+      if ("error" in got) return err(got.error, got.message);
+      st.ran.generate++;
+      st.vias.add("foldrun-generate");
+      const block: Block = {type:RESULT_TYPE.generate, content:{type:"file_generate_result", name:got.name, usd:got.usd,
+        content:[{type:"file_generate_output",file_id:got.file_id}]}};
+      return {block,...resultText(block)};
     }
     // web_fetch's URL rules, shared by file_extract: http(s), the
     // conversation's URLs only, the domain lists and the credential rule on

@@ -26,7 +26,7 @@ import { ResponseTooLarge } from "../../foldrun-core/src/untrusted-fetch.ts";
 import { runBrowse } from "./browse-jobs.ts";
 import { rateLimit } from "./cache.ts";
 import { readDocs, safeText } from "./docs-read.ts";
-import { needsCredits } from "./entitlement.ts";
+import { BillingRefusal, needsCredits } from "./entitlement.ts";
 import { ExtractError, extractConfiguredFor, extractFile, extractMaxBytes, extractPriced, ratePerMinute, withExtractSlot, type ExtractCharge, type ExtractResult } from "./extract.ts";
 import type { CallWho } from "./model-gateway.ts";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -711,7 +711,19 @@ function ladder(tenant: string, keyId: string | null, runExec: typeof runExecToo
     async fetchPage(url, opts) {
       return directFetch(url, opts);
     },
-    // Charged on the round's payer (ctx.payer, from gateway-door.ts pricedRunners), inside the extraction (FOL-569).
+    async generate(input, ctx) {
+      if (!ctx.outputProject) return {error:"invalid_tool_input",message:"Select a writable project with anthropic-workspace-id."};
+      if (!ctx.payer || ctx.payer.who.tenant !== tenant) return {error:"unavailable",message:"Generate needs a payer."};
+      const {generateApiFile, GenerateError} = await import("./generate.ts");
+      try {
+        return await generateApiFile(input, ctx.payer, ctx.outputProject, keyId, ctx.signal);
+      } catch (e) {
+        if (e instanceof BillingRefusal) return {error:e.status === 402 ? "payment_required" : "unavailable", message:e.message};
+        if (!(e instanceof GenerateError)) return {error:"unavailable", message:"Generate failed."};
+        return {error:e.status === 402 ? "payment_required" : e.status === 429 ? "too_many_requests" : e.status >= 500 ? "unavailable" : "invalid_tool_input",message:e.message};
+      }
+    },
+    // Charged inside the extraction on the round’s payer.
     async extract(input, ctx) {
       return extractUrl(tenant, keyId ? `key:${keyId}` : "gateway", input, ctx);
     },

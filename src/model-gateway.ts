@@ -1393,9 +1393,14 @@ export type ExtractHold =
  * or no billing: nothing held.
  */
 export async function holdExtractCall(who: CallWho, provider: SupplyProviderName | null, usd: number): Promise<ExtractHold> {
+  return holdFileCall(who, provider, usd, "tool:extract");
+}
+
+/** A single bounded file job. Its ledger label preserves the format for Generate. */
+export async function holdFileCall(who: CallWho, provider: SupplyProviderName | null, usd: number, model: "tool:extract" | `tool:generate.${string}`): Promise<ExtractHold> {
   const none: ExtractHold = { ok: true, holdId: null, touch: async () => {}, settle: async () => {} };
   if (!(usd > 0) || !Number.isFinite(usd)) return none;
-  const held = await holdCodeCall(who, provider, usd, 0, "tool:extract");
+  const held = await holdCodeCall(who, provider, usd, 0, model);
   if (!held.ok) return held;
   if (!held.holdId) return none;
   const first = held.holdId;

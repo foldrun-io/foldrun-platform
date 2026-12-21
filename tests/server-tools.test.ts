@@ -208,7 +208,7 @@ test("fetch: only a URL the conversation holds; one from a search result is allo
   const errs = blocks.filter((b) => b.type === "web_fetch_tool_result").map((b) => (b.content as Json).error_code ?? "ok");
   assert.deepEqual(errs, ["url_not_in_prior_context", "ok", "ok"]);
   assert.deepEqual(log, ["fetch:https://given.com/doc", "search:a", "fetch:https://a.com/page"], "the unseen URL was never fetched");
-  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
+  assert.deepEqual(r.ran, { search: 1, fetch: 2, browse: 0, debate: 0, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
 });
 
 // https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#max-uses
@@ -279,7 +279,7 @@ test("streaming: text relayed, our tool_use sent as server_tool_use, indexes run
     },
   });
   assert.equal(started, 200);
-  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
+  assert.deepEqual(done.ran, { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   const events: { event: string; data: Json }[] = [];
   for await (const e of st.sseEvents(chunked(out))) events.push(e);
   assert.equal(events.filter((e) => e.event === "message_start").length, 1);
@@ -518,7 +518,7 @@ test("a forced tool_choice decides the first round only", async () => {
 test("max_uses counts the searches already made in the turn being continued", async () => {
   const prior = { role: "assistant", content: [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "1" } }, { type: "web_search_tool_result", tool_use_id: "s1", content: [] }] };
   const body = { model: "m", max_tokens: 100, tools: [{ ...SEARCH, max_uses: 1 }], messages: [{ role: "user", content: "go" }, prior] };
-  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
+  assert.deepEqual(st.priorUses(body.messages as never), { search: 1, fetch: 0, browse: 0, debate: 0, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   const log: string[] = [];
   const answers = [reply([{ type: "tool_use", id: "b", name: "web_search", input: { query: "2" } }], "tool_use"), reply([{ type: "text", text: "ok" }], "end_turn")];
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners(log));
@@ -533,7 +533,7 @@ test("error blocks use the SDK's names; a changed encrypted_content is refused",
   const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!, async () => answers.shift()!, fakeRunners());
   const res = ((r.body as Json).content as Json[]).find((b) => b.type === "web_fetch_tool_result")!;
   assert.deepEqual(res.content, { type: "web_fetch_tool_result_error", error_code: "invalid_tool_input" });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 }, "a refused call is not counted for the meter");
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 }, "a refused call is not counted for the meter");
   const forged = Buffer.from(JSON.stringify({ v: 1, t: "other text", m: "x" })).toString("base64");
   assert.throws(() => st.lowerMessages([{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "server_tool_use", id: "s", name: "web_search", input: {} }, { type: "web_search_tool_result", tool_use_id: "s", content: [{ type: "web_search_result", url: "https://a.com", title: "A", encrypted_content: forged }] }] }]), /changed/);
 });
@@ -1299,7 +1299,7 @@ test("no server tools asked: a call the model makes is not run, not charged, and
   const m = r.body as Json;
   assert.deepEqual(log, [], "the tool did not run");
   assert.equal(sent.length, 1, "no round after it");
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 0, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   assert.deepEqual((m.content as Json[]).map((b) => b.type), ["text", "tool_use"], "no result block; the call as the model made it");
   assert.equal(m.stop_reason, "tool_use");
   // the same request without the flag runs it
@@ -1357,7 +1357,7 @@ test("model_debate: the second model is sent the call's input only; its answer c
   assert.equal(res.tool_use_id, (m.content as Json[])[1]!.id);
   assert.deepEqual(res.content, { type: "model_debate_result", model: "openai/gpt-x", text: "200 writes a second is past one writer.\nVerdict: does not stand", usage: { input_tokens: 50, output_tokens: 20 } });
   assert.deepEqual((m.usage as Json).server_tool_use, { web_search_requests: 0, web_fetch_requests: 0, model_debate_requests: 1 });
-  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
+  assert.deepEqual(r.ran, { search: 0, fetch: 0, browse: 0, debate: 1, review: 0, generate: 0, extract: 0, docs: 0, code: 0, exec: 0, tool_search: 0, advisor: 0 });
   // What the second model got: the three parts of the input, the fixed brief, the named model — and nothing of the conversation.
   assert.equal(asked.length, 1);
   assert.equal(asked[0]!.model, "openai/gpt-x");
@@ -3905,4 +3905,19 @@ test("web-fetch-tool blocked domains prevent a request and disabled citations le
   assert.equal((blocks[1]!.content as Json).error_code, "url_not_allowed");
   assert.deepEqual((blocks[3]!.content as Json).content, documentBlock("A page", "the full text"));
   assert.deepEqual(blocks[4], { type: "text", text: "the full text" });
+});
+
+test("file_generate returns Files API output to the caller only", async () => {
+  const body = {model:"m",max_tokens:100,tools:[{type:"file_generate_20261222",name:"file_generate"}],messages:[{role:"user",content:"Make a PDF"}]};
+  const sent: Json[] = [];
+  const answers = [reply([{type:"tool_use",id:"toolu_gen",name:"file_generate",input:{format:"pdf",name:"a.pdf",markdown:"ok"}}],"tool_use"),
+    reply([{type:"text",text:"Done"}],"end_turn")];
+  const r = await st.runServerToolLoop(body, st.serverToolsOf(body)!,async b => (sent.push(b),answers.shift()!),{
+    ...fakeRunners(),generate: async () => ({name:"a.pdf",file_id:"file_example",usd:0.003}),
+  });
+  const result = ((r.body as Json).content as Json[])[1]!;
+  assert.equal(result.type,"file_generate_tool_result");
+  assert.deepEqual((result.content as Json).content,[{type:"file_generate_output",file_id:"file_example"}]);
+  assert.doesNotMatch(JSON.stringify(sent),/file_example|file_generate_tool_result/);
+  assert.equal(r.ran.generate,1);
 });
