@@ -4346,6 +4346,15 @@ test("a door call writes its row, and the trace keeps the tool input only while 
   });
 });
 
+for (const type of ["tool", "any"]) {
+  test("forced file_generate selects paid preflight with " + type, async () => {
+    const { serverToolsOf } = await import("../src/server-tools.ts");
+    const file = { type: "file_generate_20261222", name: "file_generate" };
+    const body = { tools: [file], tool_choice: type === "any" ? { type } : { type, name: file.name } };
+    assert.equal(door.forcedPaidTool(body, serverToolsOf(body)!)?.name, file.name);
+  });
+}
+
 test("forcing either code_execution sub-tool selects its paid preflight", async () => {
   const { serverToolsOf, EXEC_BASH, EXEC_EDITOR } = await import("../src/server-tools.ts");
   const exec = { type: "code_execution_20260521", name: "code_execution" };

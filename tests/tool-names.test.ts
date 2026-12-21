@@ -28,6 +28,7 @@ function provider(t: TestContext, ...blocks: Json[]) {
     async code() { return { result: { content: [{ type: "bash_code_execution_output", file_id: "file_aaaaaaaaaaaaaaaaaaaaaaaa" }], stdout: "ok", stderr: "", exit_code: 0, signal: null, timed_out: false, stdout_truncated: false, stderr_truncated: false, stdout_bytes: 2, stderr_bytes: 0, seconds: 1, size: { name: "small", vcpu: 1, memory_gib: 1, disk_gib: 2 }, cost_usd: 0.001 }, via: "stub" }; },
     async search() { throw new Error("unexpected search"); },
     async fetchPage() { throw new Error("unexpected fetch"); },
+    async generate() { return {name:"brief.pdf",usd:0.002,file_id:"file_bbbbbbbbbbbbbbbbbbbbbbbb"}; },
     async extract({ url }) { return { result: { url, kind: "pdf", format: "pdf", text: "report", truncated: false }, via: "stub" }; },
     async browse({ url }) { return { result: { url, text: "page" }, via: "stub" }; },
   }));
@@ -72,6 +73,18 @@ writeFlagFile([{ flag: "code-run", tenant: "t6", enabled: true, rollout: null, u
 resetFlagCache();
 
 for (const stream of [false, true]) {
+  test(`Generate over ${stream ? "SSE" : "JSON"} keeps the file ID on the client side`, async t => {
+    const tool = {type:"file_generate_20261222",name:"file_generate"};
+    const rounds = provider(t,call(tool.name,"generate1",{name:"brief.pdf",format:"pdf",markdown:"Hello"}));
+    const {content,offered,usage} = await post({stream,tools:[tool]});
+    assert.ok(offered.includes(tool.type));
+    assert.equal(content[1].type,"file_generate_tool_result");
+    assert.equal(content[1].content.content[0].file_id,"file_bbbbbbbbbbbbbbbbbbbbbbbb");
+    assert.equal(usage.server_tool_use.file_generate_requests,1);
+    await post({stream,messages:[user,{role:"assistant",content},user]});
+    assert.doesNotMatch(JSON.stringify(rounds),/file_bbbbbbbbbbbbbbbbbbbbbbbb/);
+  });
+
   test(`Messages pairs server calls and Anthropic content over ${stream ? "SSE" : "JSON"}`, async (t) => {
     const tools = [extract, browse, docs, code];
     const calls = [call(extract.name, "x"), call(browse.name, "b"), call(docs.name, "d", { library: "foldrun" }), call(code.name, "c", { command: "printf ok" })];

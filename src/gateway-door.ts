@@ -2346,6 +2346,7 @@ export function pricedRunners(inner: ToolRunners, payerOf: () => { who: CallWho;
     ...(browse ? { browse: (input, ctx) => priced("web_browse", () => browse(input, ctx), { error: "unavailable" as const }) } : {}),
     // file_extract (FOL-569): held and charged inside the extraction (extract.ts extractFile) — the parser's
     // bound held before the work, settled at the pages and minutes it read — on the round's payer, as code_run is.
+    ...(inner.generate ? { generate: (input, ctx) => inner.generate!(input, { ...ctx, payer: payerOf(), outputProject }) } : {}),
     ...(inner.extract ? { extract: (input, ctx) => inner.extract!(input, { ...ctx, payer: payerOf() }) } : {}),
     // docs_read (FOL-303): one look-up at pricing.tool_docs, charged only when
     // the docs came back (not found, nothing for the topic, Context7 busy or
@@ -2873,14 +2874,14 @@ export function forcedPaidTool(json: Record<string, unknown>, configs: ServerToo
   // Cached extracts and foldrun's own docs are free. Leave those to the per-call check.
   const paid = configs.filter((c) => c.kind === "docs"
     ? c.allowed_libraries?.every((library) => !isFoldrunLibrary(library))
-    : ["search", "fetch", "browse", "code", "exec", "debate", "review", "advisor"].includes(c.kind));
+    : ["search", "fetch", "browse", "code", "exec", "generate", "debate", "review", "advisor"].includes(c.kind));
   if (choice.type === "tool") return paid.find((c) => c.name === choice.name || calledNamesOf(c).some((name) => name === choice.name));
   // "any" can also choose a client tool, which isn't in configs.
   return Array.isArray(json.tools) && paid.length === json.tools.length ? paid[0] : undefined;
 }
 
 function configureCodeOutputs(req: http.IncomingMessage, who: GatewayWho, configs: ServerToolConfig[]) {
-  const bash = configs.filter(c => c.kind === "code" || c.kind === "exec");
+  const bash = configs.filter(c => c.kind === "code" || c.kind === "exec" || c.kind === "generate");
   if (!bash.length) return;
   const project = codeOutputProject(who.fileAccess, req.headers[PROJECT_HEADER]);
   for (const c of bash) c.captureOutputs = !!project;
