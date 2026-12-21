@@ -169,3 +169,41 @@ test("apply counts a canonical migration and excludes a conflict copy after the 
   const { authored } = await manifestsOf(backend, ws.tenant, await backend.revisions.head({ ...ws, scope: "workspace" }));
   assert.ok(Object.keys(authored.files).some(rel => rel.startsWith("agents/a/agent.conflict-")));
 });
+
+test("--revert on the folder puts resources: back, the same figures, and the migration takes it forward again", async (t) => {
+  const { backend } = fixture(t);
+  const heavy = "---\nsize: heavy\n---\n\nPrompt\n";
+  const fixtureWrite = async (text: string) => {
+    fs.mkdirSync(path.dirname(path.join(workspaceDir(ws.tenant, ws.workspace), agent)), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir(ws.tenant, ws.workspace), agent), text);
+  };
+  setRevisionBackend(backend, { journal: () => false, read: () => true });
+  setMirrorGate(() => false);
+  await fixtureWrite(heavy);
+
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false), { count: 1, conflicts: [] });
+  const moved = fs.readFileSync(path.join(workspaceDir(ws.tenant, ws.workspace), agent), "utf8");
+  assert.match(moved, /compute:/);
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend, false, true), { count: 1, conflicts: [] }, "a dry run of the way back counts it");
+  assert.equal(fs.readFileSync(path.join(workspaceDir(ws.tenant, ws.workspace), agent), "utf8"), moved, "and changes nothing");
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false, true), { count: 1, conflicts: [] });
+  const back = fs.readFileSync(path.join(workspaceDir(ws.tenant, ws.workspace), agent), "utf8");
+  assert.doesNotMatch(back, /compute:/);
+  assert.match(back, /resources:[\s\S]*cpu: 4[\s\S]*memory: 8Gi[\s\S]*disk: 20Gi/);
+  assert.match(back, /\n\nPrompt\n$/);
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false, true), { count: 0, conflicts: [] }, "nothing left to put back");
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false), { count: 1, conflicts: [] }, "a roll forward migrates it again");
+  assert.equal(fs.readFileSync(path.join(workspaceDir(ws.tenant, ws.workspace), agent), "utf8"), moved);
+});
+
+test("--revert through the revision journal publishes one revision at the head", async (t) => {
+  const { backend, remoteWrite } = fixture(t);
+  await remoteWrite(agent, "---\ncompute: {vcpu: 4, memory: 8Gi}\n---\nPrompt\n");
+  await syncFromHeads(ws.tenant, ws.workspace);
+  await flushRevisions(ws);
+
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, true, true), { count: 1, conflicts: [] });
+  const head = (await readAtHead(ws.tenant, ws.workspace, agent))?.toString() ?? "";
+  assert.match(head, /resources:/);
+  assert.doesNotMatch(head, /compute:/);
+});

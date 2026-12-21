@@ -315,6 +315,10 @@ chown agent:agent ${RUNTIME_CACHE} 2>/dev/null || true
 ${rootStartSh(RUNTIME_CACHE)}
 mark system
 chown -R agent:agent /workspace /library /opt/runner/job
+# The web tool's owner holds live control (FOL-822): the agent may read and
+# run it, never swap it, nor shadow its imports from /library.
+chown root:root /library /library/tools 2>/dev/null || true
+[ ! -d /library/tools/web ] || { chown -R root:root /library/tools/web && chmod -R go-w /library/tools/web; }
 ${agentStartSh()}
 echo $? > /opt/runner/job/exit
 touch /opt/runner/job/finished

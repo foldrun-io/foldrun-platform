@@ -357,3 +357,58 @@ export async function releaseLease(key: string, owner: string): Promise<void> {
     // It expires on its own; that is the point of PX.
   }
 }
+
+// One request costs 60,000 units. Each millisecond earns rpm units,
+// retaining fractional requests even under a continuous stream of retries.
+const buckets = new Map<string, { at: number; units: number }>();
+let nextBucketSweep = 0;
+export function resetTokenBucketsForTests(): number {
+  const size = buckets.size;
+  buckets.clear();
+  nextBucketSweep = 0;
+  return size;
+}
+
+const TAKE_TOKEN = `
+  local time = redis.call('TIME')
+  local now = time[1] * 1000 + math.floor(time[2] / 1000)
+  local rpm = tonumber(ARGV[1])
+  local cap = rpm * 60000
+  local prev = redis.call('HMGET', KEYS[1], 'at', 'units')
+  local elapsed = math.max(0, now - (tonumber(prev[1]) or now))
+  local units = math.min(cap, (tonumber(prev[2]) or cap) + elapsed * rpm)
+  local allowed = units >= 60000
+  if allowed then units = units - 60000 end
+  redis.call('HSET', KEYS[1], 'at', now, 'units', units)
+  redis.call('PEXPIRE', KEYS[1], 60000)
+  return {allowed and 1 or 0, units}
+`;
+
+/** Direct model requests. One atomic refill and debit across pods, with
+ * the same single-process fallback as rateLimit during a cache outage. */
+export async function takeToken(tenant: string, rpm: number, now = Date.now()): Promise<RateVerdict & { resetMs: number }> {
+  function verdict(allowed: boolean, units: number) {
+    const resetMs = Math.ceil(Math.max(0, 60_000 - units) / rpm);
+    return { allowed, remaining: Math.floor(units / 60_000), retryAfter: allowed ? 0 : Math.ceil(resetMs / 1000), resetMs };
+  }
+  const c = await cacheClient();
+  if (c) {
+    try {
+      const [allowed, units] = await c.eval(TAKE_TOKEN, 1, `gworg-rpm:{${tenant}}`, rpm) as number[];
+      return verdict(allowed === 1, units);
+    } catch {
+      // Use the local bucket until Redis recovers.
+    }
+  }
+  if (buckets.size > 10_000 && now >= nextBucketSweep) {
+    nextBucketSweep = now + 10_000;
+    for (const [key, bucket] of buckets) if (bucket.at + 60_000 <= now) buckets.delete(key);
+  }
+  const prev = buckets.get(tenant);
+  const cap = rpm * 60_000;
+  let units = prev ? Math.min(cap, prev.units + Math.max(0, now - prev.at) * rpm) : cap;
+  const allowed = units >= 60_000;
+  if (allowed) units -= 60_000;
+  buckets.set(tenant, { at: now, units });
+  return verdict(allowed, units);
+}

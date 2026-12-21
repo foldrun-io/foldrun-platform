@@ -77,6 +77,41 @@ test("hosted live page keeps casting after return, refreshes a static tab and re
   await call("end", "--session", "short");
 });
 
+// The agent's tools share the owner's user: the control socket answers only
+// a first line with the step's token, which reaches the owner on stdin alone.
+test("the live owner gets the control token on stdin and sends it first", async () => {
+  const source = GALLERY.find(t => t.name === "web")!.extra!.find(f => f.file.endsWith("/live-controller.mjs"))!.content;
+  const connectSrc = source.slice(source.indexOf("export async function connect"), source.indexOf("// One private driver connection")).replace("export ", "");
+  let forked: { stdio: string[]; env: Record<string, string> } | undefined;
+  const sent: string[] = [];
+  const owner = Object.assign(new EventEmitter(), {
+    stdin: { on() { return this; }, end(data: string) { sent.push(data); } }, unref() {} });
+  const { connect } = runInNewContext(`${connectSrc}\n({ connect })`, {
+    script: "browse.mjs", lost: "lost", performance: { now: () => 0 }, Error, Number, String, JSON, Promise,
+    socketOf: () => "/tmp/none", lines: () => [],
+    process: { argv: ["node", "browse.mjs"], env: { FOLDRUN_LIVE_TOKEN_STDIN: "1", KEEP: "x" } },
+    fs: { existsSync: () => false, mkdirSync() {}, writeFileSync() {}, rmSync() {}, readFileSync: (fd: number) => { assert.equal(fd, 0); return "tok\n"; } },
+    fork: (_s: string, _a: string[], opts: typeof forked) => { forked = opts; queueMicrotask(() => owner.emit("message", true)); return owner; },
+    once, net: { createConnection: () => { const c = new EventEmitter(); queueMicrotask(() => c.emit("error", Object.assign(Error("x"), { code: "ECONNREFUSED" }))); return c; } },
+  });
+  await assert.rejects(connect({ dir: "/d", credential: false, end: false, deadline: Infinity }), /lost/);
+  assert.equal(forked!.stdio[0], "pipe");
+  assert.equal(forked!.env.FOLDRUN_LIVE_TOKEN_STDIN, undefined, "the owner's workers never read a token");
+  assert.equal(forked!.env.KEEP, "x");
+  assert.deepEqual(sent, ["tok"]);
+
+  const driveSrc = source.slice(source.indexOf("async function drive(ctx)"), source.indexOf("// Screencasts can be downscaled"));
+  const writes: string[] = [];
+  const sock = Object.assign(new EventEmitter(), { destroyed: false, write(d: string) { writes.push(d); }, destroy() { this.emit("close"); } });
+  const { drive } = runInNewContext(`${driveSrc}\n({ drive })`, {
+    net: { createConnection: () => { queueMicrotask(() => sock.emit("connect")); return sock; } },
+    once, AbortController, JSON, Symbol,
+    lines: () => Object.assign(new EventEmitter(), { [Symbol.asyncIterator]: () => ({ next: async () => { sock.destroy(); throw Error("closed"); } }) }),
+  });
+  await assert.rejects(drive({ token: "tok", busy: () => false }));
+  assert.equal(writes[0], "auth tok\n");
+});
+
 // Drive the shipped owner with a fake clock, worker and socket. No browser
 // installation or 20-second wait is needed to exercise a delivery outage.
 test("delivery outages and refused uploads leave the worker usable until explicit end", async () => {
@@ -98,7 +133,7 @@ test("delivery outages and refused uploads leave the worker usable until explici
       drive: (ctx: { hold: typeof hold }) => { hold = ctx.hold; },
       jpegSize: () => undefined, script: "browse.mjs", attempt: "test", randomUUID: () => "session", socketOf: () => "test", AbortSignal, once,
       process: { env: { FOLDRUN_EGRESS: "/e/test" }, once() {}, send() {}, disconnect() {}, exit() {} },
-      fs: { chmodSync() {}, rmSync() {} }, performance: { now: () => now }, lines: (conn: EventEmitter) => conn,
+      fs: { chmodSync() {}, rmSync() {}, readFileSync: () => "" }, performance: { now: () => now }, lines: (conn: EventEmitter) => conn,
       net: { createServer: (accept: typeof connect) => {
         const server = Object.assign(new EventEmitter(), { close() {}, listen() { queueMicrotask(() => server.emit("listening")); } });
         connect = accept;
@@ -178,5 +213,25 @@ test("delivery outages and refused uploads leave the worker usable until explici
     assert.deepEqual(closed, [], "idle time restarts at handback");
     await call(false, true);
     assert.deepEqual(closed, ["close"]);
+  }
+});
+
+test("the web wrapper passes the live control token on to browse, and only when the driver sends one (FOL-822)", async () => {
+  const { GALLERY } = await import("../src/gallery.ts");
+  const { spawnSync } = await import("node:child_process");
+  const fsm = await import("node:fs"), pathm = await import("node:path"), osm = await import("node:os");
+  const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "web-wrapper-"));
+  try {
+    fsm.writeFileSync(pathm.join(dir, "run.mjs"), GALLERY.find(t => t.name === "web")!.wrapper!.content);
+    // A stand-in for browse.mjs: what it reads on fd 0 is what the owner would get.
+    fsm.writeFileSync(pathm.join(dir, "browse.mjs"), `import fs from "node:fs"; let s = ""; try { s = fs.readFileSync(0, "utf8"); } catch {} process.stdout.write("got:" + s.trim());`);
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [pathm.join(dir, "run.mjs"), "--action", "browse", "--url", "https://example.com"],
+      { input: "tok-123\n", env: { PATH: process.env.PATH!, ...env }, encoding: "utf8", timeout: 20_000 });
+    const withToken = run({ FOLDRUN_LIVE_TOKEN_STDIN: "1" });
+    assert.match(withToken.stdout, /got:tok-123/, withToken.stderr);
+    const without = run({});
+    assert.match(without.stdout, /got:$/, "an ordinary call keeps stdin closed");
+  } finally {
+    fsm.rmSync(dir, { recursive: true, force: true });
   }
 });

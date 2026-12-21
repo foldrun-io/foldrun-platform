@@ -25,7 +25,8 @@ import path from "node:path";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { withFencedLock, assertFence, type Fence } from "./fenced-lock.ts";
 import { orm, databaseEnabled } from "./db.ts";
-import { organizationDeletions, organizationRepos, organizationRepoOutbox, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
+import { organizationDeletions, auditLog, ledger, queue, serviceAccounts, sessions } from "./schema.ts";
+import { deleteOrganizationRepos } from "./organization-repo.ts";
 import { deleteModelChoice } from "./model-choice.ts";
 import { deleteTenantRepoConnections } from "./repo-connections.ts";
 import { deleteTeamBrand } from "./team-brand.ts";
@@ -385,10 +386,7 @@ async function deleteTenantRest(tenant: string, saved: CleanupReport | null, per
   // What it chose to run its models on (foldrun's models or its own key).
   await step("model", () => deleteModelChoice(tenant));
   // Its GitHub / GitLab connections (repo-connections.ts): a name given again connects afresh.
-  if (databaseEnabled()) await orm()!.transaction(async db => {
-    await db.delete(organizationRepoOutbox).where(eq(organizationRepoOutbox.tenant, tenant));
-    await db.delete(organizationRepos).where(eq(organizationRepos.tenant, tenant));
-  });
+  if (databaseEnabled()) await deleteOrganizationRepos(tenant);
   await step("connections", () => deleteTenantRepoConnections(tenant));
   // Its home brand (foldrun or CloudAgent): a name given again starts afresh.
   await step("brand", () => deleteTeamBrand(tenant));
