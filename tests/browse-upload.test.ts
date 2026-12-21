@@ -97,7 +97,8 @@ test("large CDP uploads use bounded chunks and deliver the complete file once fo
       fn(this, { ...args, parts: blobs });
     },
   };
-  await setUpload({ element: () => input }, uploadFile(file, "upload"), true, { timeout: 10000 });
+  // The pieces arriving whole is under test, not speed: a loaded CI machine took 10.1 s (dev deploy 50891523945).
+  await setUpload({ element: () => input }, uploadFile(file, "upload"), true, { timeout: 120_000 });
   assert.ok(disposed);
   assert.deepEqual(events, ["input", "change"]);
   const [result] = input.files;
