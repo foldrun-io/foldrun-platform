@@ -93,7 +93,9 @@ export function markList<T>(tenant: string | null, kind: MarkKind): { tenant: st
   return r.rows.map((x) => ({ tenant: x.tenant as string, key: x.key as string, data: x.data as T }));
 }
 
-/** An account is deleted: its marks go with it. */
+/** An account is deleted: its marks go with it, except the Git bundle
+ * retirements its deletion queued (organization-repo.ts), which the retire
+ * worker removes once the objects are gone. */
 export function deleteTenantMarks(tenant: string): void {
-  if (marksInDatabase()) pgSyncOne("DELETE FROM platform_marks WHERE tenant = $1", [tenant]);
+  if (marksInDatabase()) pgSyncOne("DELETE FROM platform_marks WHERE tenant = $1 AND kind <> 'organization-git-retire'", [tenant]);
 }

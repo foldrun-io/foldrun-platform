@@ -85,3 +85,66 @@ test("superseded and losing bundles are retired by key, the live pin never", opt
   assert.deepEqual(deletes, [losing]);
   assert.ok(!deletes.includes(keyOf(second)), "the live pin is never deleted");
 });
+
+test("deleting an organization retires its live, superseded and losing bundles", opts, async t => {
+  const env = {
+    FOLDRUN_STORAGE_DRIVER: "s3", FOLDRUN_S3_ENDPOINT: "https://storage.invalid",
+    FOLDRUN_S3_BUCKET: "test", FOLDRUN_S3_ACCESS_KEY_ID: "fixture", FOLDRUN_S3_SECRET_ACCESS_KEY: "fixture",
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const { migrate, ormRequired } = await import("../src/db.ts");
+  await migrate();
+  const { eq } = await import("drizzle-orm");
+  const { platformMarks, organizationRepos } = await import("../src/schema.ts");
+  const { organizationRepo, publishBundle, retireGitBundles, RepoRace } = await import("../src/organization-repo.ts");
+  const { deleteTenant } = await import("../src/tenant-delete.ts");
+
+  let versions = 0;
+  const deletes: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    const target = new URL(input);
+    if (init.method === "DELETE" && target.pathname.startsWith("/test-git/")) deletes.push(target.pathname.replace("/test-git/", ""));
+    return new Response(null, { status: init.method === "DELETE" ? 204 : 200, headers: { "x-amz-version-id": "v" + ++versions } });
+  });
+  const tenant = `retiredel${Date.now()}`;
+  const keyOf = (repo: { id: string; bundleVersion: string | null }) =>
+    `organization-repos/${repo.id}/${/^object:([a-f0-9-]{36}):/.exec(repo.bundleVersion!)![1]}.bundle`;
+  const first = await publishBundle(await organizationRepo(tenant), "a".repeat(40), Buffer.from("one"), { actor: "test", projects: [] });
+  const second = await publishBundle(first, "b".repeat(40), Buffer.from("two"), { actor: "test", projects: [] });
+  await assert.rejects(publishBundle(first, "c".repeat(40), Buffer.from("loser"), { actor: "test", projects: [] }), RepoRace);
+
+  await deleteTenant(tenant, { confirm: tenant, by: "test" });
+  assert.deepEqual(await ormRequired().select().from(organizationRepos).where(eq(organizationRepos.tenant, tenant)), []);
+  await ormRequired().update(platformMarks).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(platformMarks.tenant, tenant));
+  deletes.length = 0;
+  await retireGitBundles();
+  assert.ok(deletes.includes(keyOf(second)), "the live pin is retired with the organization");
+  assert.ok(deletes.includes(keyOf(first)), "a superseded bundle is still retired");
+  assert.equal(deletes.length, 3, "and the losing upload too");
+  assert.deepEqual(await ormRequired().select().from(platformMarks).where(eq(platformMarks.tenant, tenant)), []);
+});
+
+test("deleting an organization removes its bundles on disk", opts, async t => {
+  delete process.env.FOLDRUN_STORAGE_DRIVER;
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { dataRoot } = await import("../../foldrun-core/src/paths.ts");
+  const { organizationRepo, publishBundle, deleteOrganizationRepos, RepoRace } = await import("../src/organization-repo.ts");
+  const { deleteTenant } = await import("../src/tenant-delete.ts");
+  const tenant = `retiredisk${Date.now()}`;
+  const repo = await publishBundle(await organizationRepo(tenant), "a".repeat(40), Buffer.from("one"), { actor: "test", projects: [] });
+  const dir = path.join(dataRoot(), ".organization-repos", repo.id);
+  assert.ok(fs.existsSync(dir));
+  const removal = t.mock.method(fs.promises, "rm", async () => { throw new Error("disk busy"); });
+  await assert.rejects(deleteOrganizationRepos(tenant), /disk busy/);
+  removal.mock.restore();
+  assert.ok(fs.existsSync(dir));
+  await deleteTenant(tenant, { confirm: tenant, by: "test" });
+  assert.ok(!fs.existsSync(dir), "retry still knows which directory to remove");
+  await assert.rejects(publishBundle(repo, "b".repeat(40), Buffer.from("late"), { actor: "test", projects: [] }), RepoRace);
+  assert.ok(!fs.existsSync(dir), "a stale publisher cannot recreate deleted history");
+});
