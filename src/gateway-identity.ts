@@ -50,6 +50,9 @@ export const ALLOWED_BETAS: ReadonlySet<string> = new Set([
   "cache-diagnosis-2026-04-07",
   "cache-keepalive-2026-09-03",
   "claude-code-20250219",
+  // https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions
+  "computer-use-2025-01-24",
+  "computer-use-2025-11-24",
   "context-1m-2025-08-07",
   "context-hint-2026-04-09",
   "context-management-2025-06-27",

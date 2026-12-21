@@ -92,7 +92,7 @@ import { buffer as streamBuffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { BatchError, recordBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
 import { PassThrough, Readable, Writable } from "node:stream";
-import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, providerId, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, ServerToolRefusal, serverToolsOf, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
+import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, providerId, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, InvalidToolDeclaration, ServerToolRefusal, serverToolsOf, validateMessageTools, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
 import { claimReview, finishReview, forgetReview } from "./review-calls.ts";
@@ -2561,6 +2561,14 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   const parsed = jsonObject(raw);
   // FOL-695: a run held to its hosts hands the provider no URL to fetch.
   if (opts.fromLease?.runHeld && mediaUrlIn(raw)) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
+  if (parsed && opts.pathname === "/v1/messages" && !opts.batch) {
+    try {
+      validateMessageTools(parsed, req.headers["anthropic-beta"]);
+    } catch (err) {
+      if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, err instanceof InvalidToolDeclaration ? undefined : "server_tool_not_offered");
+      throw err;
+    }
+  }
   // Messages keeps fast speed for pricing and the advisor for local execution.
   const kept = withoutDroppedBetaParts(req.headers, raw, opts.pathname === "/v1/messages");
   logDroppedParts(kept.dropped, who.tenant, "gateway");
@@ -2622,7 +2630,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     // so a bad one is the caller's 400, not a 500 later.
     if (configs || hasServerBlocks(json)) lowerMessages(json.messages as Parameters<typeof lowerMessages>[0]);
   } catch (err) {
-    if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, "server_tool_not_offered");
+    if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, err instanceof InvalidToolDeclaration ? undefined : "server_tool_not_offered");
     throw err;
   }
   if (!configs) {

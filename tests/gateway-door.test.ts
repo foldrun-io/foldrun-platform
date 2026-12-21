@@ -4778,3 +4778,56 @@ test("a run's call through the egress proxy is refused against its organization,
   assert.ok(refused.length > 0, lines.join("\n"));
   assert.ok(refused.every((l) => /tenant=acme/.test(l) && /surface=egress/.test(l)), refused.join("\n"));
 });
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-reference
+// https://platform.claude.com/docs/en/api/beta/messages/create
+// https://platform.claude.com/docs/en/api/errors
+test("Messages validates dated tools, names and beta headers before routing or deferred injection", async (t) => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const table: Record<string, ApiKeyRow> = {};
+  const previousRpm = process.env.FOLDRUN_GATEWAY_RPM;
+  process.env.FOLDRUN_GATEWAY_RPM = "300";
+  t.after(() => {
+    if (previousRpm === undefined) delete process.env.FOLDRUN_GATEWAY_RPM;
+    else process.env.FOLDRUN_GATEWAY_RPM = previousRpm;
+  });
+  add(table, "mda_toolrules", { id: "toolrules" });
+  keys(table);
+  t.after(() => door.setGatewayKeyLookupForTests(null));
+  const web = { type: "web_search_20250305", name: "web_search" };
+  const bad: [Record<string, unknown>, RegExp][] = [
+    [{ type: "computer_20990101", name: "computer" }, /tools\.1\.type/],
+    [{ type: "bash_20250124", name: "Bash" }, /tools\.1\.name.*bash/],
+    [{ type: "browser_toolset_20260801", name: "browser" }, /tools\.1\.name/],
+    [{ type: "computer_20251124", name: "computer" }, /computer-use-2025-11-24/],
+    [{ type: "advisor_20260301", name: "advisor", model: "claude-opus-5-5" }, /advisor-tool-2026-03-01/],
+    [{ ...web, name: "search" }, /tools\.1\.name.*web_search/],
+    [{ type: web.type }, /tools\.1\.name/],
+    [{ ...web, allowed_domains: [], blocked_domains: ["a.com"] }, /allowed_domains.*blocked_domains/],
+    [{ ...web, blocked_domains: [123] }, /blocked_domains\.0/],
+    [{ ...web, user_location: { type: "approximate", country: "ZZ" } }, /user_location.country/],
+  ];
+  for (const [name, date] of Object.entries({ web_browse: "20251125", file_extract: "20261129", docs_read: "20261201",
+    code_run: "20261201", model_debate: "20261127", code_review: "20261127" })) {
+    bad.push([{ type: name + "_20990101", name }, /tools\.1\.type/], [{ type: name + "_" + date, name: "wrong" }, /tools\.1\.name/]);
+  }
+  for (const [tool, pattern] of bad) {
+    const body = { model: "claude-x", stream: true, max_tokens: 100, tools: [{ name: "mine", input_schema: { type: "object" } }, tool], messages: [{ role: "user", content: "hi" }] };
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      url: "/v1/messages", method: "POST", complete: true,
+      headers: { "x-api-key": "mda_toolrules", "anthropic-beta": "computer-use-2025-01-24", "foldrun-add-tools": "deferred" },
+    });
+    const res = new door.GatewayResponseForTests();
+    const output = text(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const raw = await output;
+    assert.equal(res.statusCode, 400, raw);
+    const data = JSON.parse(raw);
+    assert.equal(data.type, "error");
+    assert.equal(data.error.type, "invalid_request_error");
+    assert.match(data.error.message, pattern);
+    assert.deepEqual(Object.keys(data.error).sort(), ["message", "type"]);
+    assert.ok(data.request_id);
+  }
+});
