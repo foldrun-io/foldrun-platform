@@ -366,21 +366,20 @@ export async function claimAssistantJob(): Promise<AssistantJob | null> {
     }
   }
   for (const name of names) {
+    const pendingFile = path.join(pending, name);
     let job: AssistantJob;
     try {
-      job = JSON.parse(fs.readFileSync(path.join(pending, name), "utf8")) as AssistantJob;
+      job = JSON.parse(fs.readFileSync(pendingFile, "utf8")) as AssistantJob;
     } catch {
       continue;
     }
     if ((running.get(job.tenant) ?? 0) >= accountCap()) continue;
     try {
-      // The rename is the claim: two workers cannot both win it.
-      const claim = path.join(claimed, `${job.id}.json`);
-      fs.renameSync(path.join(pending, name), claim);
-      // A rename keeps the queued file's time: a job that waited past
-      // STALE_SECONDS would be reaped as dead before its first heartbeat.
+      // Rename preserves mtime. Refresh it before the reaper can see the
+      // claim so a failed refresh also leaves the job pending.
       const now = new Date();
-      fs.utimesSync(claim, now, now);
+      fs.utimesSync(pendingFile, now, now);
+      fs.renameSync(pendingFile, path.join(claimed, `${job.id}.json`));
       return job;
     } catch {
       continue;
