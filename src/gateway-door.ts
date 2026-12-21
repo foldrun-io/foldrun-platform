@@ -92,6 +92,7 @@ import { buffer as streamBuffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { BatchError, recordBatchLogin, batchResults, batchView, cancelBatch, createBatch, deleteBatch, getBatch, listBatches, type BatchWork } from "./message-batches.ts";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { mcpImagesAllowed, mcpPlan, openMcp, McpRequestError, type McpSession } from "./messages-mcp.ts";
 import { SECOND_LIMITS, DEBATE_MAX_TOKENS, DEBATE_SYSTEM, debatePrompt, RESULT_TEXT_MAX, reviewText, providerId, lowerMessages, lowerRequest, calledNamesOf, RESULT_TYPES, REVIEW_SYSTEM, reviewOf, reviewPrompt, runServerToolLoop, runServerToolLoopStream, secondModelOf, advertisedServerToolTypes, requestedContainer, SERVER_TOOL_TYPES, InvalidToolDeclaration, ServerToolRefusal, serverToolsOf, validateMessageTools, type ConsultError, type ConsultResult, type ExecContainer, type Ran, type Sent, type ServerToolConfig, type ToolRunners, type WalletRefusal, walletRefusalText } from "./server-tools.ts";
 import { platformRunners } from "./server-tool-runners.ts";
 import { checkDocsInput, DOCS_RATE_PER_MINUTE, FOLDRUN_DOCS_RATE_PER_MINUTE, isFoldrunLibrary } from "./docs-read.ts";
@@ -2436,7 +2437,7 @@ class CaptureResponse extends Writable {
 
 /** What a request's earlier turns hold that only Anthropic could read. */
 const hasServerBlocks = (json: Record<string, unknown>) =>
-  Array.isArray(json.messages) && (json.messages as { content?: unknown }[]).some((m) => Array.isArray(m?.content) && (m.content as { type?: unknown }[]).some((b) => b?.type === "server_tool_use" || RESULT_TYPES.has(String(b?.type))));
+  Array.isArray(json.messages) && (json.messages as { content?: unknown }[]).some((m) => Array.isArray(m?.content) && (m.content as { type?: unknown }[]).some((b) => b?.type === "server_tool_use" || b?.type === "mcp_tool_use" || b?.type === "mcp_tool_listing" || RESULT_TYPES.has(String(b?.type))));
 
 /**
  * One model call, after the caller is known — with Anthropic's server tools
@@ -2579,6 +2580,21 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   let body = kept.body ?? raw;
   const json = body === raw ? parsed : jsonObject(body);
   if (!json) return serveModelCallOnce(req, res, who, { ...opts, body });
+  let plan: ReturnType<typeof mcpPlan>;
+  if (opts.pathname === "/v1/messages" && !opts.body && !opts.batch) {
+    try {
+      plan = mcpPlan(json, req.headers["anthropic-beta"]);
+      if (plan) {
+        if (opts.fromLease?.runHeld) return fail(res, 403, RUN_HOSTS_MEDIA, { "x-should-retry": "false" });
+        // Keep credentials entirely outside the provider request and tool loop.
+        delete json.mcp_servers;
+        body = Buffer.from(JSON.stringify(json));
+      }
+    } catch (err) {
+      if (err instanceof McpRequestError) return fail(res, 400, err.message, { "x-should-retry": "false" });
+      throw err;
+    }
+  }
   if (stripCodeOutputs(json)) body = Buffer.from(JSON.stringify(json));
   const reading = new AbortController();
   const stop = () => reading.abort();
@@ -2608,23 +2624,48 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   const stateRef = providerStateRef(handlesContainer ? { ...json, container: undefined } : json, "pooled");
   if (stateRef) return fail(res, 400, providerStateMessage(stateRef), { "x-should-retry": "false" }, PROVIDER_STATE_CODE, stateRef.slice(0, 80));
   if (opts.body) return serveModelCallOnce(req, res, who, { ...opts, body });
+  if (!plan) return serveResolvedTools(req, res, who, opts, json, body);
+  const controller = new AbortController();
+  const cancel = () => { if (!res.writableFinished) controller.abort(); };
+  res.once("close", cancel);
+  let mcp: McpSession | undefined;
+  try {
+    if (res.destroyed || opts.isGone()) return;
+    const route = resolvedListModel(typeof json.model === "string" ? json.model : "", who.grant.models, opts.fromLease?.provider);
+    mcp = await openMcp(json, plan, controller.signal, { model: route?.model, noServerTools: noServerTools(req) });
+    if (!controller.signal.aborted) await serveResolvedTools(req, res, who, opts, json, Buffer.from(JSON.stringify(json)), mcp);
+  } catch (err) {
+    if (err instanceof McpRequestError) return fail(res, 400, err.message, { "x-should-retry": "false" });
+    throw err;
+  } finally {
+    res.off("close", cancel);
+    try { await mcp?.close(); } finally { controller.abort(); }
+  }
+}
+
+async function serveResolvedTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions,
+  json: Record<string, unknown>, body: Buffer, mcp?: McpSession): Promise<void> {
   const optIn = opts.pathname === "/v1/messages" && json.stream === true && !opts.fromLease &&
     req.headers["foldrun-add-tools"] === "deferred" && !noServerTools(req);
+  const mcpReplay = mcp ?? { canImage: hasServerBlocks(json) && mcpImagesAllowed(json, req.headers["anthropic-beta"],
+    resolvedListModel(typeof json.model === "string" ? json.model : "", who.grant.models, opts.fromLease?.provider)?.model) };
   let configs: ServerToolConfig[] | null;
   let container: ExecContainer | null = null;
+  let prepareRound: ReturnType<typeof addTools>["prepareRound"] | undefined;
   try {
-    if (optIn) {
-      // Use exactly the catalogue already advertised to this account, including its code-run flag.
-      const offered = String(res.getHeader("foldrun-server-tools") ?? "").split(",").filter(Boolean);
+    if (optIn || mcp) {
+      // MCP directives apply independently of the opt-in for Foldrun defaults.
+      const offered = optIn ? String(res.getHeader("foldrun-server-tools") ?? "").split(",").filter(Boolean) : undefined;
       const route = routeOf("POST", opts.pathname, mapModel(Buffer.from(JSON.stringify({ model: json.model })), who.grant.models));
-      const ruled = withBrowserRules(body);
-      const { request, configs, prepareRound } = addTools(ruled && ruled !== body ? jsonObject(ruled)! : json, offered,
-        "provider" in route && route.provider === "anthropic");
-      lowerMessages(request.messages as Parameters<typeof lowerMessages>[0]);
-      return serveServerTools(req, res, who, opts, request, configs, null, { optIn, prepareRound });
-    }
-    configs = serverToolsOf(json);
-    const id = requestedContainer(json, configs);
+      const ruled = optIn && withBrowserRules(body);
+      const resolved = addTools(ruled && ruled !== body ? { ...json, system: jsonObject(ruled)!.system } : json, offered,
+        "provider" in route && route.provider === "anthropic", mcp?.calls);
+      if (mcp) for (const name of mcp.calls.keys()) if (!resolved.serverOwned(name)) mcp.calls.delete(name);
+      json = resolved.request;
+      configs = resolved.configs;
+      prepareRound = resolved.prepareRound;
+    } else configs = serverToolsOf(json);
+    const id = optIn ? null : requestedContainer(json, configs);
     if (id && !opts.batch?.continuation) {
       const box = await getCodeContainer(who.tenant, id);
       if (!box) return fail(res, 400, `Container ${id} was not found.`, { "x-should-retry": "false" });
@@ -2633,7 +2674,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     }
     // Read the earlier turns now (a changed encrypted_content is refused),
     // so a bad one is the caller's 400, not a 500 later.
-    if (configs || hasServerBlocks(json)) lowerMessages(json.messages as Parameters<typeof lowerMessages>[0]);
+    if (configs || hasServerBlocks(json)) lowerMessages(json.messages as Parameters<typeof lowerMessages>[0], mcpReplay);
   } catch (err) {
     if (err instanceof ServerToolRefusal) return fail(res, 400, err.message, { "x-should-retry": "false" }, err instanceof InvalidToolDeclaration ? undefined : "server_tool_not_offered");
     throw err;
@@ -2642,7 +2683,7 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
     // Earlier server blocks with the tools since dropped: the provider is
     // given them as the plain turns they were.
     if (!hasServerBlocks(json)) return serveModelCallOnce(req, res, who, { ...opts, body });
-    const lowered = { ...json, messages: lowerMessages(json.messages as Parameters<typeof lowerMessages>[0]) };
+    const lowered = { ...json, messages: lowerMessages(json.messages as Parameters<typeof lowerMessages>[0], mcpReplay) };
     return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowered)) });
   }
   // A run's call through its lease (FOL-418): debate and review only as the
@@ -2661,9 +2702,9 @@ async function serveModelCallRouted(req: http.IncomingMessage, res: http.ServerR
   if (opts.pathname === "/v1/messages/count_tokens") {
     try { configureCodeOutputs(req, who, configs); }
     catch (err) { return fileReadFailure(res, who.tenant, err); }
-    return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs))) });
+    return serveModelCallOnce(req, res, who, { ...opts, body: Buffer.from(JSON.stringify(lowerRequest(json, configs, mcpReplay))) });
   }
-  return serveServerTools(req, res, who, opts, json, configs, container);
+  return serveServerTools(req, res, who, opts, json, configs, container, prepareRound, mcp, mcpReplay);
 }
 
 /** The request names Anthropic's code_execution among its tools. */
@@ -2847,7 +2888,7 @@ function configureCodeOutputs(req: http.IncomingMessage, who: GatewayWho, config
 }
 
 async function serveServerTools(req: http.IncomingMessage, res: http.ServerResponse, who: GatewayWho, opts: ModelCallOptions, json: Record<string, unknown>, configs: ServerToolConfig[], container: ExecContainer | null,
-  added?: { optIn: true; prepareRound: ReturnType<typeof addTools>["prepareRound"] }): Promise<void> {
+  prepareRound?: ReturnType<typeof addTools>["prepareRound"], mcp?: McpSession, mcpReplay?: Pick<McpSession, "canImage">): Promise<void> {
   let gone = false;
   const none = noServerTools(req);
   if (none) res.setHeader("foldrun-server-tools", "none");
@@ -2872,7 +2913,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   });
   const isGone = () => gone || opts.isGone();
   const round = async (b: Record<string, unknown>, toolCallExtras?: ToolCallExtras, mediaReady?: (header?: string) => void) => {
-    if (added?.optIn) b = added.prepareRound(b);
+    if (prepareRound) b = prepareRound(b);
     const cap = new CaptureResponse(!!opts.batch);
     // Each round answers in the caller's brand: a refusal it makes is relayed as is (Codex r1).
     answerBrands.set(cap as unknown as http.ServerResponse, brandOf(res));
@@ -2996,7 +3037,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
         });
       },
       isGone,
-    }, { signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
+    }, { signal: abort.signal, container, mcp, mcpReplay, ...(none ? { noServerTools: true } : {}) });
     (keep as ReturnType<typeof sseKeepAlive> | null)?.stop();
     if (!res.writableEnded) res.end();
     return log(done.ran, done.vias, true);
@@ -3026,7 +3067,7 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   const keep = jsonKeepAlive(res, { captured: !!opts.batch, canCommit: mediaPending ? () => !mediaPending : undefined });
   let done: Awaited<ReturnType<typeof runServerToolLoop>>;
   try {
-    done = await runServerToolLoop(json, configs, call, runners, { isGone, toolCallExtras: opts.toolCallExtras, batch: opts.batch, signal: abort.signal, container, ...(none ? { noServerTools: true } : {}) });
+    done = await runServerToolLoop(json, configs, call, runners, { isGone, toolCallExtras: opts.toolCallExtras, batch: opts.batch, signal: abort.signal, container, mcp, mcpReplay, ...(none ? { noServerTools: true } : {}) });
   } catch (err) {
     // Already 200: the error object goes in the body here, whoever called
     // (the egress proxy's catch would end it with spaces only).
@@ -4660,7 +4701,7 @@ async function historyExtras(tenant: string, json: Record<string, unknown>, extr
   const ids = new Set<string>();
   for (const m of Array.isArray(json.messages) ? json.messages : []) {
     for (const b of Array.isArray(m?.content) ? m.content : []) {
-      const id = b?.type === "tool_use" ? b.id : b?.type === "server_tool_use" ? providerId(b.id) : null;
+      const id = b?.type === "tool_use" ? b.id : b?.type === "server_tool_use" || b?.type === "mcp_tool_use" ? providerId(b.id) : null;
       if (typeof id === "string" && !extras.get(id)) ids.add(id);
     }
   }

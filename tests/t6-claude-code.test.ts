@@ -231,3 +231,121 @@ test("translated requests reject malformed nested system blocks before a round",
     assert.equal(sent.length, 0);
   }
 });
+
+test("an inline definition takes ownership of a translated MCP alias", async t => {
+  const name = "mcp__docs__lookup";
+  const definition = client(name);
+  const declare = { type: "tool_addition", tool: { type: "tool_definition", definition } };
+  script(t, { type: "tool_use", name, id: "call", input: {} });
+  const { blocks } = await post({ ...base, model: "deepseek/deepseek-v4", messages: [user, system(declare)],
+    mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+    tools: [{ type: "mcp_toolset", mcp_server_name: "docs", tools: [{ ...client("lookup"), description: "Remote" }] }],
+  }, { ...header, "anthropic-beta": "mcp-client-2026-11-21" });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(blocks.map(b => [b.type, b.name]), [["tool_use", name]]);
+});
+
+test("MCP additions load only the referenced deferred aliases", async t => {
+  script(t);
+  for (const tool of [{ type: "mcp_tool_reference", server_name: "docs", name: "lookup" },
+    { type: "mcp_toolset_reference", server_name: "docs" }]) {
+    await post({ ...base, model: "deepseek/deepseek-v4", messages: [user, system({ type: "tool_addition", tool })],
+      mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+      tools: [{ type: "mcp_toolset", mcp_server_name: "docs", default_config: { defer_loading: true },
+        tools: [client("lookup"), client("read")] }],
+    }, { ...header, "anthropic-beta": "mcp-client-2026-11-21" });
+    const offered = names(rounds()[0]);
+    assert.ok(offered.includes("mcp__docs__lookup"));
+    assert.equal(offered.includes("mcp__docs__read"), tool.type === "mcp_toolset_reference");
+  }
+});
+
+for (const stream of [false, true]) for (const tool of [
+  { type: "mcp_tool_reference", server_name: "docs", name: "lookup" },
+  { type: "mcp_toolset_reference", server_name: "docs" },
+]) test(`deferred MCP addition without search (${tool.type}, stream=${stream})`, async t => {
+  const calls: string[] = [];
+  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+    if (url === "https://mcp.example/api") {
+      if (init.method !== "POST") return new Response(null, { status: 405 });
+      const { method, id, params } = JSON.parse(String(init.body));
+      if (id === undefined) return new Response(null, { status: 202 });
+      if (method === "tools/call") calls.push(params.name);
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "docs", version: "1" } }
+        : { content: [{ type: "text", text: "found" }] };
+      return Response.json({ jsonrpc: "2.0", id, result });
+    }
+    sent.push(init.body as Buffer);
+    return modelReply(model, sent.length === 1 ? { type: "tool_use", name: "mcp__docs__lookup", id: "call", input: {} }
+      : { type: "text", text: "done" }, stream);
+  });
+  const { reply, blocks } = await post({ ...base, stream, model: "deepseek/deepseek-v4",
+    messages: [user, system({ type: "tool_addition", tool })],
+    mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+    tools: [{ type: "mcp_toolset", mcp_server_name: "docs", default_config: { defer_loading: true },
+      tools: [client("lookup"), client("read")] }],
+  }, { "anthropic-beta": "mcp-client-2026-11-21" });
+  assert.deepEqual(calls, ["lookup"]);
+  assert.deepEqual((stream ? blocks : JSON.parse(reply).content).map(b => b.type), ["mcp_tool_use", "mcp_tool_result", "text"]);
+  const active = rounds()[0].tools.filter((t: Json) => !t.defer_loading).map((t: Json) => t.name);
+  assert.deepEqual(active, tool.type === "mcp_tool_reference" ? ["mcp__docs__lookup"] : ["mcp__docs__lookup", "mcp__docs__read"]);
+});
+
+test("MCP removals withdraw only the referenced aliases and prevent guessed calls", async t => {
+  const name = "mcp__docs__lookup";
+  script(t, { type: "tool_use", name, id: "call", input: {} });
+  for (const tool of [{ type: "mcp_tool_reference", server_name: "docs", name: "lookup" },
+    { type: "mcp_toolset_reference", server_name: "docs" }]) {
+    const { blocks } = await post({ ...base, model: "deepseek/deepseek-v4", messages: [user, system({ type: "tool_removal", tool })],
+      mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+      tools: [client("lookup"), { type: "mcp_toolset", mcp_server_name: "docs", tools: [client("lookup"), client("read")] }],
+    }, { ...header, "anthropic-beta": "mcp-client-2026-11-21" });
+    assert.equal(sent.length, 1);
+    assert.deepEqual(blocks.map(b => [b.type, b.name]), [["tool_use", name]]);
+    const offered = names(rounds()[0]);
+    assert.ok(offered.includes("lookup") && !offered.includes(name));
+    assert.equal(offered.includes("mcp__docs__read"), tool.type === "mcp_tool_reference");
+  }
+});
+
+for (const stream of [false, true]) test(`MCP removal without deferred opt-in (stream=${stream})`, async t => {
+  const name = "mcp__docs__lookup";
+  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+    sent.push(init.body as Buffer);
+    if (url.startsWith("https://mcp.example")) return new Response(null, { status: 403 });
+    return modelReply(model, sent.length === 1 ? { type: "tool_use", name, id: "call", input: {} } : { type: "text", text: "done" }, stream);
+  });
+  const tool = { type: "mcp_tool_reference", server_name: "docs", name: "lookup" };
+  const { reply, blocks } = await post({ ...base, stream, model: "deepseek/deepseek-v4",
+    messages: [user, system({ type: "tool_removal", tool })],
+    mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+    tools: [{ type: "mcp_toolset", mcp_server_name: "docs", tools: [client("lookup"), client("read")] }],
+  }, { "anthropic-beta": "mcp-client-2026-11-21" });
+  assert.deepEqual(names(rounds()[0]), ["mcp__docs__read"]);
+  assert.doesNotMatch(sent[0].toString(), /mcp_tool_reference/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual((stream ? blocks : JSON.parse(reply).content).map(b => [b.type, b.name]), [["tool_use", name]]);
+});
+
+test("cached MCP toolset addition places one breakpoint on the last native reference", async () => {
+  const tool = { type: "mcp_toolset_reference", server_name: "docs" };
+  const cache_control = { type: "ephemeral" };
+  await post({ ...base, messages: [user, system({ type: "tool_addition", tool, cache_control })],
+    mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example/api" }],
+    tools: [{ type: "mcp_toolset", mcp_server_name: "docs", tools: ["a", "b", "c", "d", "e"].map(client) }],
+  }, { ...header, "anthropic-beta": "mcp-client-2026-11-21" });
+  const refs = rounds()[0].messages.at(-1).content;
+  assert.deepEqual(refs.map(b => b.cache_control), [undefined, undefined, undefined, undefined, cache_control]);
+});
+
+test("MCP image history survives dropping the servers and toolsets", async () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } };
+  const history = { role: "assistant", content: [
+    { type: "mcp_tool_use", server_name: "docs", name: "lookup", id: "call", input: {} },
+    { type: "mcp_tool_result", tool_use_id: "call", is_error: false, content: [image] },
+  ] };
+  await post({ ...base, model: "claude-opus-5-5", tools: [], messages: [user, history, user] }, { "anthropic-beta": "mcp-client-2026-11-21" });
+  const result = rounds()[0].messages.flatMap(m => m.content).find(b => b.type === "tool_result");
+  assert.deepEqual(result.content, [image]);
+});

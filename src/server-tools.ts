@@ -25,6 +25,7 @@
 // the provider run it. Codex review, 25 Nov 2026, shaped the rules below.
 // Pure apart from the injected model call and tool runners, for the tests.
 
+import { MCP_BETAS, publicCompaction, mcpName, mcpResultPart, type McpCall, type McpSession } from "./messages-mcp.ts";
 import crypto from "node:crypto";
 import os from "node:os";
 import type { SupplyProviderName } from "../../foldrun-core/src/model-supply.ts";
@@ -107,7 +108,7 @@ const typeDate = (type: string) => Number(/_(\d{8})$/.exec(type)?.[1] ?? 0);
 
 /** Discovery lists every accepted type. A request still chooses one version per kind. */
 export function advertisedServerToolTypes(): string[] {
-  return Object.keys(SERVER_TOOL_TYPES);
+  return [...Object.keys(SERVER_TOOL_TYPES), "mcp_toolset"];
 }
 /** The one name each tool has (Anthropic's SDKs know only these). */
 const NAME_OF: Record<ToolKind, string> = { search: "web_search", fetch: "web_fetch", browse: "web_browse", debate: "model_debate", review: "code_review", extract: "file_extract", docs: "docs_read", code: "code_run", exec: "code_execution", tool_search: "tool_search_tool_regex", advisor: "advisor" };
@@ -311,7 +312,7 @@ export class InvalidToolDeclaration extends ServerToolRefusal {}
 
 /** Inside a mid-conversation `tool_addition`: the wrappers and references
  *  that are not themselves a tool someone else runs. */
-const ADDITION_SHAPES = new Set(["tool_addition", "tool_definition", "tool_reference", "tool_removal"]);
+const ADDITION_SHAPES = new Set(["tool_addition", "tool_definition", "tool_reference", "mcp_tool_reference", "mcp_toolset_reference", "tool_removal"]);
 
 /** A container id as foldrun makes them (code-containers.ts newContainerId): the only ones a request may name. */
 export const CONTAINER_ID = /^container_[A-Za-z0-9]{8,64}$/;
@@ -364,9 +365,9 @@ export function validateMessageTools(body: Json, header: string | string[] | und
     if (!t || typeof t !== "object" || Array.isArray(t)) throw new InvalidToolDeclaration(`${path}: Input should be a valid dictionary`);
     const type = t.type;
     if (type === undefined || type === "custom") return;
-    if (type === "mcp_toolset" && !["mcp-client-2026-11-21", "mcp-client-2026-09-15", "mcp-client-2025-11-20"].some(beta => betas.has(beta)))
+    if (type === "mcp_toolset" && !MCP_BETAS.some(beta => betas.has(beta)))
       throw new InvalidToolDeclaration(`${path}.type: mcp_toolset requires an mcp-client beta in the anthropic-beta header`);
-    // Known legacy Python execution and provider-side MCP are unavailable here.
+    // MCP declarations are validated together with their servers in mcpPlan.
     if (type === "mcp_toolset" || type === "code_execution_20250522") return;
     if (typeof type !== "string" || (!CLIENT_NAMES.has(type) && !Object.hasOwn(SERVER_TOOL_TYPES, type))) {
       throw new InvalidToolDeclaration(`${path}.type: Unknown tool type ${JSON.stringify(type)} (not offered)`);
@@ -423,7 +424,7 @@ function validateLocation(loc: Json, path: string) {
  *  one declared inline mid-conversation (the door would not see it in time). */
 export function serverToolsOf(body: Json): ServerToolConfig[] | null {
   // Tools a provider would run for itself: refused, never passed on.
-  if (Array.isArray(body.mcp_servers) ? body.mcp_servers.length > 0 : body.mcp_servers !== undefined) throw new ServerToolRefusal("mcp_servers is not offered: the provider would call those servers itself; connect an MCP server to a foldrun agent instead");
+  if (Array.isArray(body.mcp_servers) ? body.mcp_servers.length > 0 : body.mcp_servers !== undefined) throw new ServerToolRefusal("mcp_servers must be resolved before provider routing");
   for (const tool of inlineToolDefinitions(body.messages)) {
     const type = String(tool.type);
     if (!clientType(type)) throw new ServerToolRefusal(`the tool ${type} cannot be added mid-conversation here: declare it in the request's top-level tools`);
@@ -771,7 +772,7 @@ const EXEC_EDITOR_RESULT = "text_editor_code_execution_tool_result";
 /** The result block type of a call: its kind's, or for code_execution the sub-tool's. */
 const resultTypeOf = (kind: ToolKind, called: string) => (kind === "exec" && called === EXEC_EDITOR ? EXEC_EDITOR_RESULT : RESULT_TYPE[kind]);
 /** Every server tool result block type this door raises (and lowers back). */
-export const RESULT_TYPES: ReadonlySet<string> = new Set([...Object.values(RESULT_TYPE), EXEC_EDITOR_RESULT]);
+export const RESULT_TYPES: ReadonlySet<string> = new Set([...Object.values(RESULT_TYPE), EXEC_EDITOR_RESULT, "mcp_tool_result"]);
 const isResultBlock = (b: Block) => RESULT_TYPES.has(b.type);
 
 /** Workers derive the supply key and split gateways can receive it directly. */
@@ -836,6 +837,7 @@ const DOCS_CUT = " (text cut):";
 /** A result block, as the text the model reads in a tool_result (and the
  *  screenshot it looks at, for web_browse). */
 function resultText(b: Block, exec?: CodeResult): { text: string; isError: boolean; image?: { media_type: string; data: string } } {
+  if (b.type === "mcp_tool_result") return { text: "", isError: b.is_error === true };
   const c = b.content as unknown;
   if (b.type === RESULT_TYPE.exec || b.type === RESULT_TYPE.code) {
     const cj = (c ?? {}) as Json;
@@ -978,8 +980,8 @@ class FetchCitations {
 
 /** What a tool_result carries for a result: its text, and a screenshot as
  *  an image block beside it. */
-const toolResultContent = (r: { text: string; image?: { media_type: string; data: string } }): string | Block[] =>
-  r.image ? [{ type: "image", source: { type: "base64", media_type: r.image.media_type, data: r.image.data } }, { type: "text", text: resultCut(r.text) }] : resultCut(r.text);
+const toolResultContent = (r: { text: string; image?: { media_type: string; data: string } }, block: Block): unknown =>
+  block.type === "mcp_tool_result" ? block.content : r.image ? [{ type: "image", source: { type: "base64", media_type: r.image.media_type, data: r.image.data } }, { type: "text", text: resultCut(r.text) }] : resultCut(r.text);
 /** The text at RESULT_TEXT_MAX, never ending on half of a surrogate pair (Codex, FOL-628). Not moved back to a word:
  *  docsUrls and replay read the result to this same boundary, so the model is shown exactly what they allow (Codex). */
 function resultCut(text: string): string {
@@ -993,7 +995,7 @@ const withCache = (from: Block, to: Block): Block => (from.cache_control !== und
  *  provider understands. An assistant message is cut after each result;
  *  consecutive turns of one role are joined, so the turns still alternate
  *  and a client's tool_result lands beside the server results it follows. */
-export function lowerMessages(messages: Message[]): Message[] {
+export function lowerMessages(messages: Message[], replay?: Pick<McpSession, "canImage">): Message[] {
   const out: Message[] = [];
   // A fetch becomes plain tool_result text upstream. Its document index is
   // no longer valid there, so omit those citations on replay.
@@ -1009,7 +1011,7 @@ export function lowerMessages(messages: Message[]): Message[] {
   for (const m of messages) {
     if (Array.isArray(m.content)) for (const b of m.content) fetched.add(b);
     if (m.role !== "assistant" || typeof m.content === "string") {
-      push({ ...m, content: typeof m.content === "string" ? m.content : m.content.filter((b) => b.type !== "server_tool_use" && !isResultBlock(b)) });
+      push({ ...m, content: typeof m.content === "string" ? m.content : m.content.filter((b) => b.type !== "server_tool_use" && b.type !== "mcp_tool_use" && b.type !== "mcp_tool_listing" && !isResultBlock(b)) });
       continue;
     }
     let cur: Block[] = [];
@@ -1017,17 +1019,21 @@ export function lowerMessages(messages: Message[]): Message[] {
     // so they must end the assistant turn: moved after the server pairs
     // (Codex review, 25 Nov 2026: a client call before a search left its
     // tool_use without the result right after it).
-    const hasServer = m.content.some((b) => b.type === "server_tool_use");
+    const hasServer = m.content.some((b) => b.type === "server_tool_use" || b.type === "mcp_tool_use");
     const clientCalls = hasServer ? m.content.filter((b) => b.type === "tool_use") : [];
     for (const b of m.content) {
       if (hasServer && b.type === "tool_use") continue;
-      if (b.type === "server_tool_use") {
-        cur.push(withCache(b, { type: "tool_use", id: providerId(b.id), name: b.name, input: b.input ?? {} }));
+      if (b.type === "mcp_tool_listing") continue;
+      if (b.type === "server_tool_use" || b.type === "mcp_tool_use") {
+        cur.push(withCache(b, { type: "tool_use", id: providerId(b.id), name: b.type === "mcp_tool_use" ? mcpName(b.server_name, b.name) : b.name, input: b.input ?? {} }));
       } else if (isResultBlock(b)) {
         if (cur.length) push({ role: "assistant", content: cur });
         cur = [];
         const r = resultText(b);
-        push({ role: "user", content: [withCache(b, { type: "tool_result", tool_use_id: providerId(b.tool_use_id), content: toolResultContent(r), ...(r.isError ? { is_error: true } : {}) })] });
+        const content = b.type === "mcp_tool_result" && Array.isArray(b.content)
+          ? b.content.map(part => mcpResultPart(part, !!replay?.canImage && !r.isError))
+          : toolResultContent(r, b);
+        push({ role: "user", content: [withCache(b, { type: "tool_result", tool_use_id: providerId(b.tool_use_id), content, ...(r.isError ? { is_error: true } : {}) })] });
       } else if (b.type === "text" && Array.isArray(b.citations) && fetched.sources.length) {
         const { citations, ...plain } = b;
         const keep = citations.filter(c => c?.type !== "char_location" || !fetched.sources.some(doc => doc.index === c.document_index));
@@ -1043,9 +1049,9 @@ export function lowerMessages(messages: Message[]): Message[] {
 }
 
 /** The request the provider sees: client tools only, no server blocks. */
-export function lowerRequest(body: Json, configs: ServerToolConfig[]): Json {
+export function lowerRequest(body: Json, configs: ServerToolConfig[], mcp?: Pick<McpSession, "canImage">): Json {
   const { tools } = toolSet(body, configs);
-  const messages = lowerMessages((Array.isArray(body.messages) ? body.messages : []) as Message[]);
+  const messages = lowerMessages((Array.isArray(body.messages) ? body.messages : []) as Message[], mcp);
   // The container is foldrun's (code_execution): the provider never hears of it.
   const { container: _ours, ...rest } = body;
   const choice = forcedExecChoice(body, configs);
@@ -1247,16 +1253,20 @@ function laterChoice(body: Json): Json {
  *  (providerId), so a translated provider's signature saved under its id
  *  still matches, with no state kept here. */
 const OUR_ID = "srvtoolu_fr";
+const MCP_ID = "mcptoolu_fr";
 export const publicId = (providerId: string) => `${OUR_ID}${Buffer.from(providerId, "utf8").toString("base64url")}`;
 export function providerId(id: unknown): unknown {
-  if (typeof id !== "string" || !id.startsWith(OUR_ID)) return id;
-  const back = Buffer.from(id.slice(OUR_ID.length), "base64url").toString("utf8");
-  return back && publicId(back) === id ? back : id;
+  if (typeof id !== "string") return id;
+  const prefix = id.startsWith(MCP_ID) ? MCP_ID : OUR_ID;
+  if (!id.startsWith(prefix)) return id;
+  const encoded = id.slice(prefix.length);
+  const back = Buffer.from(encoded, "base64url").toString("utf8");
+  return back && publicId(back) === OUR_ID + encoded ? back : id;
 }
 const freshId = () => `toolu_fr${crypto.randomBytes(12).toString("base64url")}`;
-const callIds = (b: Block) => {
+const callIds = (b: Block, c: Callable) => {
   const prov = typeof b.id === "string" && b.id ? b.id : freshId();
-  return { prov, pub: publicId(prov) };
+  return { prov, pub: c.kind === "mcp" ? publicId(prov).replace(OUR_ID, MCP_ID) : publicId(prov) };
 };
 
 interface Usage { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_read_input_tokens: number }
@@ -1652,11 +1662,19 @@ function execBlock(called: string, r: CodeResult): Block {
   return { type, content: { type: "text_editor_code_execution_str_replace_result", ...f } };
 }
 
+const validMcpInput = (input: unknown): input is Json => input !== null && typeof input === "object" && !Array.isArray(input);
+
 /** Runs one server tool call: limits, inputs, the domain lists, the URL
  *  rule for fetch, then the rung. Shared by both loops. `ran` counts calls
  *  that a rung answered (the meter's unit; a refused one is not counted). */
 function toolRunner(runners: ToolRunners, st: ToolState) {
-  return async function runOne(c: ServerToolConfig, input: Json, called: string = c.name): Promise<{ block: Block; text: string; isError: boolean; image?: { media_type: string; data: string } }> {
+  return async function runOne(c: Callable, rawInput: unknown, called: string = c.name, invalidJson = false): Promise<{ block: Block; text: string; isError: boolean; image?: { media_type: string; data: string } }> {
+    if (c.kind === "mcp") {
+      if (!invalidJson && validMcpInput(rawInput)) return c.run(rawInput);
+      const text = invalidJson ? "Invalid JSON in MCP tool arguments" : "MCP tool arguments must be a JSON object";
+      return { block: { type: "mcp_tool_result", is_error: true, content: [{ type: "text", text }] }, text, isError: true };
+    }
+    const input = (rawInput ?? {}) as Json;
     const err = async (raw: string, detail?: string, admitted?: WalletRefusal["creditError"]) => {
       let code = c.kind === "exec" ? execErrorCode(raw) : raw;
       if (c.kind === "advisor") code = advisorErrorCode(raw);
@@ -2002,8 +2020,21 @@ export interface LoopResult {
  */
 /** The tools the model may call by name, each to its server tool (code_execution's two sub-tools to it); none with
  *  noServerTools. */
-function callableTools(configs: ServerToolConfig[], none?: boolean): Map<string, ServerToolConfig> {
-  return new Map(none ? [] : configs.flatMap((c) => calledNamesOf(c).map((n) => [n, c] as const)));
+type Callable = ServerToolConfig | McpCall;
+function callableTools(configs: ServerToolConfig[], none?: boolean, mcp?: McpSession): Map<string, Callable> {
+  const tools = new Map<string, Callable>();
+  if (none) return tools;
+  for (const c of configs) for (const name of calledNamesOf(c)) tools.set(name, c);
+  for (const [name, c] of mcp?.calls ?? []) tools.set(name, c);
+  return tools;
+}
+
+function useBlock(c: Callable, id: string, name: unknown, input: Json): Block {
+  return c.kind === "mcp" ? { type: "mcp_tool_use", id, name: c.name, server_name: c.server, input }
+    : { type: "server_tool_use", id, name, input, caller: { type: "direct" } };
+}
+function resultBlock(block: Block, id?: string): Block {
+  return { ...block, tool_use_id: id, ...(block.type !== "mcp_tool_result" && { caller: { type: "direct" } }) };
 }
 
 /** A container used this turn may have ended during a later model round. */
@@ -2023,13 +2054,13 @@ async function containerOut(st: ToolState, runners: ToolRunners): Promise<Json> 
   }
 }
 
-export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
-  const lowered = lowerRequest({ ...body, stream: false }, configs);
+export async function runServerToolLoop(body: Json, configs: ServerToolConfig[], call: ModelCall, runners: ToolRunners, opts: { isGone?: () => boolean; maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null; toolCallExtras?: ToolCallExtras; batch?: { continuation: ToolContinuation | null; loginRecordPending?: boolean } } = {}): Promise<LoopResult> {
+  const lowered = lowerRequest({ ...body, stream: false }, configs, opts.mcp ?? opts.mcpReplay);
   const given = givenTools(body, configs, lowered);
   // noServerTools (request header foldrun-server-tools: none): no server tool is ever run. A call the model makes
   // is left as the reply stands (a tool_use, stop_reason as the provider gave it): no result, no round after it,
   // nothing charged for a tool.
-  const all = callableTools(configs, opts.noServerTools);
+  const all = callableTools(configs, opts.noServerTools, opts.mcp);
   // Only a tool given to the model this round runs: a deferred one not yet found is not run on a guessed name (T2).
   let byName = all;
   const st = startState(body, configs, opts.signal, opts.container);
@@ -2054,7 +2085,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   };
   const runOne = toolRunner(runners, st);
   const usage = saved?.usage ?? zeroUsage();
-  const content: Block[] = saved?.content ?? [];
+  const content: Block[] = saved?.content ?? [...(opts.mcp?.listings ?? [])];
   const citations = new FetchCitations(body, content);
   const convo = [...(lowered.messages as Message[])];
   const originalLength = convo.length;
@@ -2100,7 +2131,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     const ours = blocks.filter((b) => b.type === "tool_use" && byName.has(String(b.name)));
     const theirs = blocks.some((b) => b.type === "tool_use" && !byName.has(String(b.name)));
     if (msg.stop_reason !== "tool_use" || ours.length === 0) {
-      content.push(...blocks.map(b => citations.resolve(b)));
+      content.push(...blocks.map(b => publicCompaction(citations.resolve(b), opts.mcp)));
       return finish(msg.stop_reason as string);
     }
     // What an advisor called this round is shown: the conversation so far and this round's reply, all of it.
@@ -2111,7 +2142,7 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     for (let i = roundAssistant.length; i < blocks.length; i++) {
       const b = blocks[i]!;
       if (!(b.type === "tool_use" && byName.has(String(b.name)))) {
-        content.push(citations.resolve(b));
+        content.push(publicCompaction(citations.resolve(b), opts.mcp));
         roundAssistant.push(b);
         continue;
       }
@@ -2120,14 +2151,14 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
         opts.batch.continuation = { ...checkpoint(), pendingTools: { message: msg, assistant: roundAssistant, results: roundResults, provider, foundAtStart } };
         return done(503, Buffer.from(JSON.stringify({ type: "error", error: { type: "api_error", message: "waiting for login usage" } })));
       }
-      const { prov, pub } = callIds(b);
+      const { prov, pub } = callIds(b, c);
       const input = (b.input ?? {}) as Json;
       const called = String(b.name);
-      const result = await runOne(c, input, called);
+      const result = await runOne(c, b.input, called);
       citations.add(result.block);
-      content.push({ type: "server_tool_use", id: pub, name: called, input, caller: { type: "direct" } }, { ...result.block, tool_use_id: pub, caller: { type: "direct" } });
-      roundAssistant.push({ type: "tool_use", id: prov, name: called, input });
-      roundResults.push({ type: "tool_result", tool_use_id: prov, content: toolResultContent(result), ...(result.isError ? { is_error: true } : {}) });
+      content.push(useBlock(c, pub, called, input), resultBlock(result.block, pub));
+      roundAssistant.push({ type: "tool_use", id: prov, name: called, input: c.kind === "mcp" && !validMcpInput(input) ? {} : input });
+      roundResults.push({ type: "tool_result", tool_use_id: prov, content: toolResultContent(result, result.block), ...(result.isError ? { is_error: true } : {}) });
     }
     if (theirs) return finish("tool_use");
     convo.push({ role: "assistant", content: roundAssistant }, { role: "user", content: roundResults });
@@ -2208,12 +2239,12 @@ export async function runServerToolLoopStream(
   call: StreamingModelCall,
   runners: ToolRunners,
   out: { start: (status: number, headers: Record<string, string>, refusal?: Buffer) => void; write: (text: string) => void | Promise<void>; isGone?: () => boolean },
-  opts: { maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; container?: ExecContainer | null } = {},
+  opts: { maxRounds?: number; signal?: AbortSignal; noServerTools?: boolean; mcp?: McpSession; mcpReplay?: Pick<McpSession, "canImage">; container?: ExecContainer | null } = {},
 ): Promise<{ ran: Ran; vias: string[] }> {
-  const lowered = lowerRequest({ ...body, stream: true }, configs);
+  const lowered = lowerRequest({ ...body, stream: true }, configs, opts.mcp ?? opts.mcpReplay);
   const given = givenTools(body, configs, lowered);
   // As in runServerToolLoop: with noServerTools none is run; a call the model makes ends the response as it stands.
-  const all = callableTools(configs, opts.noServerTools);
+  const all = callableTools(configs, opts.noServerTools, opts.mcp);
   // Only a tool given to the model this round runs: a deferred one not yet found is not run on a guessed name (T2).
   let byName = all;
   const st = startState(body, configs, opts.signal, opts.container);
@@ -2268,8 +2299,8 @@ export async function runServerToolLoopStream(
     }
 
     // This round's blocks, rebuilt for the next round's request.
-    const blocks = new Map<number, { block: Block; json: string; ours: boolean; pub?: string; held?: number }>();
-    const base = next;
+    const blocks = new Map<number, { block: Block; json: string; invalidJson?: boolean; ours: boolean; pub?: string; held?: number }>();
+    const base = next + (round === 0 ? opts.mcp?.listings.length ?? 0 : 0);
     // The round's usage: message_start's, then each message_delta's
     // (cumulative within the round, and the only place a translated
     // provider gives its input counts). Summed over rounds at the end.
@@ -2292,15 +2323,21 @@ export async function runServerToolLoopStream(
           if (typeof mm === "string") roundModel = mm;
           if ((u as Json).cache_creation) roundCacheCreation = (u as Json).cache_creation;
           for (const k of USAGE_KEYS) if (typeof u[k] === "number") roundUsage[k] = u[k]!;
-          if (round === 0) await write(sse("message_start", d));
+          if (round === 0) {
+            await write(sse("message_start", d));
+            for (const content_block of opts.mcp?.listings ?? []) {
+              await write(sse("content_block_start", { type: "content_block_start", index: next, content_block }));
+              await write(sse("content_block_stop", { type: "content_block_stop", index: next++ }));
+            }
+          }
         } else if (e.event === "content_block_start") {
           const i = Number(d.index);
           const cb = (d.content_block ?? {}) as Block;
           const ours = cb.type === "tool_use" && byName.has(String(cb.name));
-          const ids = ours ? callIds(cb) : undefined;
+          const ids = ours ? callIds(cb, byName.get(String(cb.name))!) : undefined;
           blocks.set(i, { block: ours ? { type: "tool_use", id: ids!.prov, name: cb.name, input: {} } : { ...cb }, json: "", ours, pub: ids?.pub });
           next = Math.max(next, base + i + 1);
-          await write(sse("content_block_start", { type: "content_block_start", index: base + i, content_block: ours ? { type: "server_tool_use", id: ids!.pub, name: cb.name, input: {}, caller: { type: "direct" } } : cb }));
+          await write(sse("content_block_start", { type: "content_block_start", index: base + i, content_block: ours ? useBlock(byName.get(String(cb.name))!, ids!.pub, cb.name, {}) : publicCompaction(cb, opts.mcp) }));
         } else if (e.event === "content_block_delta") {
           const i = Number(d.index);
           const b = blocks.get(i);
@@ -2332,6 +2369,7 @@ export async function runServerToolLoopStream(
             try {
               b.block.input = b.json ? (JSON.parse(b.json) as Json) : {};
             } catch {
+              b.invalidJson = true;
               b.block.input = {};
             }
           }
@@ -2379,12 +2417,14 @@ export async function runServerToolLoopStream(
     const results: Block[] = [];
     st.view = () => ({ system: lowered.system, tools, messages: [...convo, { role: "assistant", content: ordered.map((b) => b.block) }] });
     for (const b of ours) {
-      const r = await runOne(byName.get(String(b.block.name))!, (b.block.input ?? {}) as Json, String(b.block.name));
+      const tool = byName.get(String(b.block.name))!;
+      const r = await runOne(tool, b.block.input, String(b.block.name), b.invalidJson);
+      if (tool.kind === "mcp" && !validMcpInput(b.block.input)) b.block.input = {};
       citations.add(r.block);
-      await write(sse("content_block_start", { type: "content_block_start", index: next, content_block: { ...r.block, tool_use_id: b.pub, caller: { type: "direct" } } }));
+      await write(sse("content_block_start", { type: "content_block_start", index: next, content_block: resultBlock(r.block, b.pub) }));
       await write(sse("content_block_stop", { type: "content_block_stop", index: next }));
       next++;
-      results.push({ type: "tool_result", tool_use_id: b.block.id, content: toolResultContent(r), ...(r.isError ? { is_error: true } : {}) });
+      results.push({ type: "tool_result", tool_use_id: b.block.id, content: toolResultContent(r, r.block), ...(r.isError ? { is_error: true } : {}) });
     }
     if (theirs) {
       stop = "tool_use";

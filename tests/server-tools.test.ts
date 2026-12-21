@@ -3449,7 +3449,7 @@ test("T1: Anthropic's newer client tools pass through as the caller's own", () =
 test("T1: the advertised catalogue contains every supported version", () => {
   const adv = st.advertisedServerToolTypes();
   assert.ok(adv.includes("web_search_20250305") && adv.includes("web_fetch_20250910"));
-  assert.deepEqual(adv, Object.keys(st.SERVER_TOOL_TYPES));
+  assert.deepEqual(adv, [...Object.keys(st.SERVER_TOOL_TYPES), "mcp_toolset"]);
 });
 
 test("T1: a newer web version's options never reach the provider, and its blocks are Anthropic's", async () => {

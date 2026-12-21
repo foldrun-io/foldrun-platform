@@ -589,7 +589,7 @@ for (const [kind, key] of Object.entries(KEYS)) {
           const j = (await r.json()) as { type: string; error: { type: string; message: string; code?: string } };
           assert.equal(j.type, "error", "Anthropic's error shape");
           assert.equal(j.error.type, "invalid_request_error");
-          assert.equal(j.error.code, PROVIDER_STATE_CODE);
+          assert.equal(j.error.code, what === "mcp_servers" && route === "/v1/messages" ? undefined : PROVIDER_STATE_CODE);
           assert.match(j.error.message, field, `${what}: names the field`);
           assert.doesNotMatch(j.error.message, /OTHER_ORG/);
         }
@@ -799,4 +799,105 @@ test("a run's own provider key (the egress proxy's secret fill, not the door): c
     await stopEgressProxy();
     up.close();
   }
+});
+
+// https://platform.claude.com/docs/en/agents-and-tools/mcp-connector#validation-rules
+test("Messages MCP connector validates before egress and sends only client tools to pooled supply", async t => {
+  const key = record({ id: "mcp", hash: sha("mda_mcp") });
+  door.setGatewayKeyLookupForTests(async h => h === key.hash ? key : null);
+  door.setGatewayTouchForTests(async () => {});
+  t.after(() => { door.setGatewayKeyLookupForTests(null); door.setGatewayTouchForTests(null); gw.setGatewayDepsForTests(null); });
+  usage.resetModelUsageForTests();
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, balance: async () => 1000, toppedUp: async () => 1000, walletOnlyRoom: async () => null, key: () => "provider-fixture", host: () => "provider.example" });
+  const provider: Seen[] = [];
+  const secret = "request-only-credential";
+  const remote = { type: "url", name: "docs", url: "https://mcp.example/mcp", authorization_token: secret };
+  const set = { type: "mcp_toolset", mcp_server_name: "docs" };
+  const beta = "mcp-client-2025-11-20";
+  const methods: string[] = [];
+  t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
+    if (url === remote.url) {
+      assert.equal(new Headers(init.headers).get("authorization"), "Bearer " + secret);
+      if (init.method === "GET") return new Response(null, { status: 405 });
+      const { method, params, id } = JSON.parse(String(init.body));
+      methods.push(method);
+      if (id === undefined) return new Response(null, { status: 202 });
+      const result = method === "initialize" ? { capabilities: { tools: {} }, protocolVersion: params.protocolVersion, serverInfo: { name: "test", version: "1" } }
+        : method === "tools/list" ? { tools: [{ name: "lookup", inputSchema: { type: "object" } }] }
+        : key.gateway?.models ? { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] }
+        : { content: [{ type: "text", text: "Found" }] };
+      return Response.json({ jsonrpc: "2.0", id, result });
+    }
+    provider.push({ path: new URL(url).pathname, method: init.method!, body: String(init.body), headers: Object.fromEntries(new Headers(init.headers)) });
+    const first = provider.length === 1;
+    const content = first ? [{ type: "tool_use", name: "mcp__docs__lookup", id: "call1", input: {} }] : [{ type: "text", text: "Done" }];
+    return Response.json({ id: "msg_fixture", type: "message", role: "assistant", model: plain.model, content, stop_reason: first ? "tool_use" : "end_turn", usage: { input_tokens: 5, output_tokens: 1 } });
+  });
+  const send = async (header: string, extra = {}, headers = {}) => {
+    const body = { ...plain, tools: [set], mcp_servers: [remote], ...extra };
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { method: "POST", url: "/v1/messages",
+      headers: { "content-type": "application/json", "x-api-key": "mda_mcp", "anthropic-beta": header, ...headers } });
+    const res = new door.GatewayResponseForTests();
+    const output = buffer(res.out);
+    await door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse);
+    const raw = (await output).toString();
+    assert.ok(!raw.includes(secret));
+    return { status: res.statusCode, data: JSON.parse(raw) };
+  };
+  for (const r of [await send(""), await send(beta, { tools: [] }), await send(beta, { tools: [set, set] }),
+    await send(beta, { messages: undefined }), await send(beta, { messages: [null] }),
+    await send(beta, { messages: [{ role: "user", content: [null] }] }),
+    await send(beta, { messages: [{ role: "user", content: [{}] }] }),
+    await send(beta, { mcp_servers: [{ ...remote, url: "https://127.0.0.1" }] })]) {
+    assert.equal(r.status, 400);
+    assert.equal(r.data.error.type, "invalid_request_error");
+    assert.deepEqual(Object.keys(r.data.error).sort(), ["message", "type"]);
+  }
+  assert.deepEqual(methods, []);
+  assert.deepEqual(provider, []);
+  const reply = await send(beta);
+  assert.equal(reply.status, 200, JSON.stringify(reply));
+  assert.deepEqual(reply.data.content.map(b => b.type), ["mcp_tool_use", "mcp_tool_result", "text"]);
+  assert.equal(reply.data.usage.input_tokens, 10);
+  assert.deepEqual(methods, ["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+  assert.equal(provider.length, 2);
+  assert.doesNotMatch(JSON.stringify(provider), /request-only-credential|mcp_servers|mcp_toolset|mcp-client|mcp\.example/);
+
+  const images = "mcp-client-2026-11-21";
+  await t.test("inline toolset discovers and owns its tools", async () => {
+    provider.length = methods.length = 0;
+    const addition = { type: "tool_addition", tool: { type: "tool_definition", definition: set } };
+    const r = await send(images + ",inline-tools-2026-09-15", {
+      tools: [], messages: [...plain.messages, { role: "system", content: [addition] }],
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.deepEqual(r.data.content.map(b => b.type), ["mcp_tool_listing", "mcp_tool_use", "mcp_tool_result", "text"]);
+    assert.ok(methods.includes("tools/call"));
+    assert.doesNotMatch(JSON.stringify(provider), /mcp_toolset|mcp_servers/);
+  });
+  for (const [model, sonnet, expected] of [
+    ["claude-sonnet-4-6", "claude-sonnet-4-8", "image"],
+    ["claude-sonnet-4-8", "claude-sonnet-4-6", "text"],
+  ]) await t.test("MCP image support follows mapping to " + sonnet, async () => {
+    provider.length = methods.length = 0;
+    key.gateway!.models = { sonnet };
+    try {
+      const r = await send(images, { model });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      assert.equal(JSON.parse(provider[0].body).model, sonnet);
+      const part = r.data.content.find(b => b.type === "mcp_tool_result").content[0];
+      assert.equal(part.type, expected);
+      if (expected === "text") assert.equal(part.text, "[Image omitted]");
+    } finally { delete key.gateway!.models; }
+  });
+  await t.test("server-tools none skips unpinned discovery and execution", async () => {
+    provider.length = methods.length = 0;
+    const r = await send(images, {}, { "foldrun-server-tools": "none" });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.deepEqual(methods, []);
+    assert.deepEqual(r.data.content.map(b => b.type), ["tool_use"]);
+    assert.doesNotMatch(JSON.stringify(provider), /mcp_toolset|mcp_servers|request-only-credential/);
+  });
 });
