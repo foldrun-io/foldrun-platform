@@ -30,7 +30,10 @@ beforeEach(() => { resetTokenBucketsForTests(); });
 door.setGatewayAccountRouteForTests((_t, want) => (want ? { kind: "supply", provider: want.provider } : { kind: "operator" }));
 const gw = await import("../src/model-gateway.ts");
 const usage = await import("../src/model-usage.ts");
-const { setSupplyLeversForTest } = await import("../src/settings.ts");
+const { setSupplyLeversForTest, writeSettingsFile, loadSettings } = await import("../src/settings.ts");
+// These fixtures exercise the legacy key/pool policy. Funded cases opt back in.
+writeSettingsFile([{ key: "models.wallet_bedrock", value: false, version: 1, updatedAt: new Date().toISOString(), updatedBy: "owner" }]);
+await loadSettings();
 type ApiKeyRow = NonNullable<Awaited<ReturnType<typeof import("../src/api-keys-db.ts").findApiKeyByHashDb>>>;
 
 const sha = (k: string) => crypto.createHash("sha256").update(k).digest("hex");

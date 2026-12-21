@@ -15,6 +15,7 @@ delete process.env.REDIS_URL;
 export const door = await import("../src/gateway-door.ts");
 const { setGatewayDepsForTests } = await import("../src/model-gateway.ts");
 const { setSupplyLeversForTest } = await import("../src/settings.ts");
+await (await import("./legacy-wallet.ts")).useLegacyWalletRouting();
 const { hop_ } = await import("../src/ssrf.ts");
 const { publicId, seal } = await import("../src/server-tools.ts");
 

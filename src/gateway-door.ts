@@ -49,7 +49,7 @@ import { MODEL_FAMILY_PROVIDERS, SUPPLY_PROVIDERS, type SupplyProviderName } fro
 import { providerPreset } from "../../foldrun-core/src/providers.ts";
 import { ToolCallExtras, toResponses, toChatCompletions, fromResponses, fromChatCompletion, StreamTranslator, ResponsesStreamTranslator, UnfinishedReply } from "../../foldrun-core/src/translator.ts";
 import { ConverseStreamTranslator, converseEnded, fromConverseEvents, toConverse } from "../../foldrun-core/src/converse.ts";
-import { bedrockCredentials, bedrockReady, bedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
+import { bedrockCredentials, bedrockReady, bedrockRequest, claudeBedrockRequest, fromEventStream, signBedrock } from "./bedrock.ts";
 import { batchMeterAttempt, dayOf, spentByJob } from "./model-usage.ts";
 import { jsonObject, accountStands, admitCall, premiumAsk, premiumFields, standardTier, listedPrice, messageSpeed, offeredProviders, priceForHold, priceForPrompt, priceProblem, chargeMargin, holdCodeCall, holdToolCall, toolCreditRefusal, docsNotPriced, mediaUrlIn, RUN_HOSTS_MEDIA, supplyHostOf, supplyKeyOf, supplySchemeOk, UsageReader, type CallWho, type MeteredCall, type ModelPrice, type PricedTool } from "./model-gateway.ts";
 import { billing, type CreditError, type LoginPool, type ProviderLogin, type ProviderLogins } from "./billing.ts";
@@ -73,12 +73,13 @@ import { allowedQuery, PROVIDER_STATE_CODE, providerStateMessage, providerStateR
 import { admitCustomerCall, CustomerRefused } from "./customers.ts";
 import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked-customers.ts";
 import { PlanLimitRefused } from "./plan-limits.ts";
-import { platformKeyAllowedFor, setting } from "./settings.ts";
+import { assertFundedRoute, type FundedRoute } from "./funded-route.ts";
+import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
 import { fromIranHeaders, iranFrontUrl, noticeFor, noticeHeaders } from "./network-front.ts";
-import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet } from "./model-choice.ts";
+import { accountRoute, apiCatalogueModels, codeTierModel, onSubscriptionNow, ownModelKeysOn, providerOfModel, resolveCatalogueFamily, supplyCredentialSet, supplyTiers } from "./model-choice.ts";
 import { claudeFamily } from "../../foldrun-core/src/model-names.ts";
 export { codeTierModel, providerOfModel };
 import { edition } from "./ledger.ts";
@@ -406,6 +407,11 @@ export function setGatewayTouchForTests(fn: ((id: string, at: Date, ip: string |
 export function resetGatewayKeyCacheForTests(): void {
   resetKeyCacheForTests();
 }
+let batchKeyLookup = findBatchKey;
+export function setGatewayBatchKeyLookupForTests(fn: typeof findBatchKey | null): void {
+  batchKeyLookup = fn ?? findBatchKey;
+}
+
 export function setGatewayKeyLookupForTests(fn: Parameters<typeof setKeyLookupForTests>[0]): void {
   setKeyLookupForTests(fn);
 }
@@ -2027,7 +2033,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   if (!known) return fail(res, 404, `${method} ${pathname} is not served here — this gateway offers POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /v1/usage, POST /v1/transcribe, POST /v1/browse, POST /v1/review, POST /v1/docs, POST /v1/code, GET /v1/code/{id}, POST /v1/search, POST /v1/fetch, POST /v1/debate and GET /v1/{search,fetch,debate}/{id}`);
   if (!keyLookupReplaced() && !databaseEnabled()) return fail(res, 503, "the gateway needs the platform's database");
 
-  const auth = queued ? await authenticateRecord(await findBatchKey(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
+  const auth = queued ? await authenticateRecord(await batchKeyLookup(queued.tenant, queued.key_id), Date.now()) : await authenticate(req.headers);
   if ("status" in auth) {
     noteCaller(res, { tenant: auth.tenant, key: auth.keyId, surface: "gateway" });
     return fail(res, auth.status, auth.message, {}, auth.reason);
@@ -2133,20 +2139,21 @@ async function batchCreditRefusal(who: GatewayWho, body: unknown, customer: stri
   const requests = (body as { requests?: unknown } | null)?.requests;
   if (!Array.isArray(requests)) return null;
   const seen = new Set<string>();
+  const bedrockEnabled = walletBedrockEnabled();
   for (const r of requests) {
     const params = (r as { params?: unknown } | null)?.params;
     if (!params || typeof params !== "object") continue;
     const route = routeOf("POST", "/v1/messages", mapModel(Buffer.from(JSON.stringify(params)), who.grant.models));
     if ("error" in route) continue;
-    // Claude rides a subscription for free only where the direct call is
-    // served on a login (the account's route); on foldrun's key it is paid.
+    // Preflight only. Each queued item re-enters admission with the current grant.
     const asked = namedModel(route.body);
-    const metered = route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
+    const funded = bedrockEnabled && usesBedrockSupply(route.provider);
+    const metered = funded ? !!customer || !!who.requireCustomer : route.provider === "anthropic" && who.grant.credential !== "login" && !ownModelKeysOn()
       && !(accountRouteFn(who.tenant, { provider: "anthropic", ...(asked ? { model: providerOfModel(asked)?.model ?? asked } : {}) }).kind === "login" && !who.requireCustomer && !customer);
     const seat = `${route.provider}:${route.fastMode ? "fast" : ""}:${metered ? "metered" : ""}`;
     if (seen.has(seat)) continue;
     seen.add(seat);
-    const mark = route.fastMode ? { topUpsOnly: true as const } : cloudPayerMark(who.tenant);
+    const mark = route.fastMode ? { topUpsOnly: true as const } : funded ? {} : cloudPayerMark(who.tenant);
     const refused = await accountStands(who.tenant, route.provider, { kind: "coding", ...mark, ...(metered ? { metered } : {}) });
     if (refused) return { ...refused, name: namedModel(route.body) ?? undefined };
   }
@@ -2687,7 +2694,7 @@ export async function callSecondModel(
   // to cost nothing and leaves an idempotency key free (Codex, FOL-417).
   // Claude with no key goes on the login pool where the install has one
   // (owner, 2 Dec 2026: no foldrun API key, everything through the pool).
-  if (!supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
+  if (!(usesBedrockSupply(target.provider) && walletBedrockEnabled()) && !supplyKeyOf(target.provider) && providerLoginsFn()?.has(target.provider) !== true && !(target.provider === "bedrock" && bedrockReady() && supplyCredentialSet("bedrock")) && !(target.provider === "anthropic" && loginPoolFn() && (accountRouteFn(c.who.tenant, { provider: "anthropic" }).kind === "login" || payer.topUpsOnly === true))) return refused("unavailable");
   // A test run reaches only read-safe hosts, as its own calls do (core
   // test-mode.ts): another provider's host that is not one is refused.
   if (c.testRun && !isReadSafeHost(supplyHostOf(target.provider))) return refused("model_not_allowed");
@@ -3110,10 +3117,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   let meterPaid: CallWho = who.grant.credential === "login" ? { ...meterAs, planCover: false } : meterAs;
   // The round supplies the key and limits for its tools (serveServerTools).
   if (res instanceof CaptureResponse) res.meterWho = { who: who.grant.credential === "login" ? loginTools(meterAs) : meterPaid, provider };
-  // A cloud call may still arrive on an older login lease. Keep its route,
-  // but meter it against credits on the first attempt and on retries.
+  // Free routes keep their existing standing checks. Only genuinely
+  // operator-funded work may use the operator credential outside admission.
+  const enforce = pathname === "/v1/messages" && usesBedrockSupply(provider) && walletBedrockEnabled();
+  const funded = enforce && !(opts.operatorRun && !opts.operatorMetered);
   const cloudLease = billing().enabled() && opts.fromLease !== undefined && !opts.operatorRun;
-  if (cloudLease || (billing().enabled() && opts.secondModel && !opts.operatorRun)) {
+  if (cloudLease || (billing().enabled() && opts.secondModel && !opts.operatorRun) || (funded && (opts.fromLease || opts.secondModel))) {
     meterAs = { ...meterAs, topUpsOnly: true };
     meterPaid = { ...meterPaid, topUpsOnly: true };
     if (who.grant.credential === "login") meteredOnLogin = true;
@@ -3143,7 +3152,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // are on (models.byok): this pod cannot read an account's own key, so it
   // cannot tell an account that brought one (Codex review, 23 Nov 2026).
   let operator: OperatorCredential | null = null;
-  if (opts.operatorRun) {
+  if (funded) {
+    if (opts.operatorRun && provider !== "anthropic") return fail(res, 403, "the operator's model credential is for Claude models only");
+    // The account's live entitlement in admitCall decides eligibility.
+    // An older login lease is a cloud call regardless of the grant it carries.
+    meterPaid = meterAs;
+  } else if (opts.operatorRun) {
     if (provider !== "anthropic") return fail(res, 403, `the operator's model credential is for Claude models only — ${provider} is not served on it`, { "x-should-retry": "false" });
     operator = operatorOrPool();
     if (!operator) return fail(res, 503, "the operator's model credential is not set on this proxy — the operator has to add it, so retrying will not help", { "x-should-retry": "false" }, "no_operator_credential");
@@ -3196,7 +3210,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // (topUpsOnly), admitted as a wallet-only call below.
   let cloudOnPool = false;
   // A cloud run's second opinion on Claude goes the same way (Codex).
-  if ((opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !supplyKeyOf(provider) && loginPoolFn()) {
+  if (!funded && (opts.fromLease || opts.secondModel) && !opts.operatorRun && !routedLogin && !meteredOnLogin && who.grant.credential !== "login" && provider === "anthropic" && meterAs.topUpsOnly === true && !supplyKeyOf(provider) && loginPoolFn()) {
     who = { ...who, grant: { ...who.grant, credential: "login" } };
     meterPaid = { ...meterAs, planCover: false };
     poolOnly = true;
@@ -3207,7 +3221,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // Another provider's call from a subscriber's key (one key, owner 2 Dec
   // 2026): metered on the plan, then the wallet, with no dollar limit of
   // the key's own, as its Claude calls are — the plan read now (Codex).
-  if (!opts.meterAs && !routedLogin && !opts.fromLease && !opts.operatorRun && !opts.secondModel && provider !== "anthropic" && who.grant.credential !== "login" && (await onPlanKeyNow(who, customer ?? undefined))) {
+  if (!funded && !opts.meterAs && !routedLogin && !opts.fromLease && !opts.operatorRun && !opts.secondModel && provider !== "anthropic" && who.grant.credential !== "login" && (await onPlanKeyNow(who, customer ?? undefined))) {
     meterAs = { ...meterAs, jobLimits: planKeyLimitsOf(who) };
     meterPaid = meterAs;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterPaid, provider };
@@ -3257,7 +3271,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // from any caller: what is behind the door is the door's
   // business (owner, 23 Nov 2026), and Anthropic refuses a login call
   // without it — the account's cloud step, Claude Code itself, sends it.
-  const onLoginCredential = who.grant.credential === "login" || operator?.kind === "login";
+  const onLoginCredential = !funded && (who.grant.credential === "login" || operator?.kind === "login");
   const asSent = onLoginCredential && pathname === "/v1/messages" && (fromClaudeCode(req.headers["user-agent"]) || operator !== null || routedLogin || cloudOnPool) ? withClaudeCodeIdentity(namedBody) : namedBody;
   // Every cache point leaves the door five minutes long, on every key and every call (owner, 6 Dec 2026: "we have
   // unified door every where … it should be 5 mins every where"). An hour asked for by the caller (Claude Code and
@@ -3322,9 +3336,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     meteredOnLogin = true;
     meterPaid = { ...meterAs, planCover: false };
   }
-  if (who.grant.credential === "login") {
-    // A Claude login is Anthropic's alone.
-    if (provider !== "anthropic") return fail(res, 403, `this key is for Claude models only — ${provider} needs an API key with model access`);
+  if (who.grant.credential === "login" && provider !== "anthropic") return fail(res, 403, `this key is for Claude models only — ${provider} needs an API key with model access`);
+  if (who.grant.credential === "login" && (!funded || !opts.fromLease)) {
     if (route.estimate !== undefined) return fail(res, 400, "a login gateway key counts tokens on Anthropic's models only");
     // The operator's own Claude login (owner, 10 Nov 2026: "subscription, my
     // own use only"): for an account the operator allows its credential —
@@ -3349,6 +3362,8 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (e.kind === "active" && e.source === "wallet" && e.plansSold === false) return fail(res, 403, "this is an older login key, which runs on a subscription, and this organization pays as it goes from its wallet — make a new key (sign in again, or the API keys page): it is paid from the wallet; this one opens nothing", { [UNSENT]: "1" }, "login_key_retired");
       return fail(res, 403, "this key runs on a foldrun subscription and this organization has no active one — choose Pro or Max under Billing → Plans; it opens nothing until then", { [UNSENT]: "1" }, "subscription_required");
     }
+  }
+  if (!funded && who.grant.credential === "login") {
     // Where the install keeps several logins (billing().loginPool), the pool
     // says which one this call goes on — or that the key's share is used.
     const pool = loginPoolFn();
@@ -3408,7 +3423,18 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     ...(source === "paid" && { pooledCreditUsed: undefined }),
     ...(source === "paid" && who.grant.credential === "login" && { noWalletGrace: true as const }),
   });
-  const meterHere = payerFor(pooled ? "login-pool" : "paid");
+  const direct = !opts.fromLease && !opts.secondModel && !customer && !who.requireCustomer && !opts.operatorRun;
+  const meterHere: CallWho = funded
+    ? { ...meterPaid, funding: direct ? "direct" : "wallet", ...(direct && !opts.meterAs && who.grant.credential !== "login" ? { subscriptionLimits: planKeyLimitsOf(who) } : {}) }
+    : payerFor(pooled ? "login-pool" : "paid");
+  let admission: FundedRoute | undefined;
+  // Snapshot the clean admitted body before adding the login-only identity.
+  let walletClaude: ReturnType<typeof bedrockRequest> | null = null;
+  const acquire = async (pool: LoginPool | null): Promise<Awaited<ReturnType<LoginPool["pick"]>> | null> => {
+    if (!pool?.acquire || !admission || admission.supply === "bedrock") return null;
+    return pool.acquire({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, admission, new Date())
+      .catch((e) => (opsError("gateway.login_pick_failed", e), null));
+  };
   // A run's call on the operator's credential (operatorRun) is metered here
   // like every other call through the door: the door is the one meter, so a
   // call the runtime does not report — another process in the sandbox — is
@@ -3417,7 +3443,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   if (opts.operatorRun && operator && !opts.operatorMetered) {
     credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
     if (operator.kind === "login") betaExtra = OAUTH_BETA;
-  } else if (who.grant.credential !== "login" || onWallet || extraOnLogin || onPlatform || meteredOnLogin) {
+  } else if (funded || who.grant.credential !== "login" || onWallet || extraOnLogin || onPlatform || meteredOnLogin) {
     // The key's limits are held in reserveCall alone, with the call's
     // estimate (the pre-check that summed the key's spend twice more is gone:
     // Codex review, 10 Nov 2026). A spent limit is a 402, not a 429: Claude
@@ -3464,13 +3490,50 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     metered = "metered" in admitted ? admitted.call : null;
     sendBody = "metered" in admitted ? admitted.body : outBody;
     if (res instanceof CaptureResponse) res.meterWho = { who: meterHere, provider };
-    // Extra usage on a login: the login's own credential, kept as it is.
-    if (operator) {
+    admission = "metered" in admitted ? admitted.route : undefined;
+    if (funded && !admission) {
+      await metered?.finish(0, false);
+      return fail(res, 503, "model admission is unavailable", { [UNSENT]: "1" }, "unavailable");
+    }
+    if (admission?.payer === "wallet" && provider === "anthropic" && sendBody && bedrockReady()) {
+      const native = claudeBedrockRequest(sendBody, admission.model, Object.values(supplyTiers("bedrock")), supplyHostOf("bedrock"));
+      if (native === "invalid-stream") {
+        await metered?.finish(0, false);
+        return fail(res, 400, "stream must be a boolean", { [UNSENT]: "1", "x-should-retry": "false" });
+      }
+      walletClaude = native;
+    }
+    if (admission && provider === "anthropic") {
+      const pool = admission.supply === "bedrock" ? null : loginPoolFn();
+      const got = await acquire(pool);
+      if (pool && got && !("refuse" in got) && got.token) {
+        sendBody = withClaudeCodeIdentity(sendBody);
+        pooled = { pool, login: got.login, model: admission.model };
+        credential = { authorization: `Bearer ${got.token}` };
+        betaExtra = OAUTH_BETA;
+        if (admission.payer === "subscription" && res instanceof CaptureResponse) res.meterWho = { who: loginTools(meterHere), provider };
+      } else if (walletClaude) {
+        bedrockCall = walletClaude;
+        sendBody = walletClaude.body;
+      } else if (admission.payer === "wallet") {
+        await metered?.finish(0, false);
+        return fail(res, 503, "foldrun's models: Claude on Amazon Bedrock is not available yet", { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
+      } else {
+        await metered?.finish(0, false);
+        const when = got && "refuse" in got ? got.refuse.freeAt : undefined;
+        return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(when)), [UNSENT]: "1" }, "supply_busy");
+      }
+    } else if (admission && (provider !== "bedrock" || /(?:^|[.])(?:anthropic[.])?claude[-.]/i.test(admission.model) ||
+        !Object.values(supplyTiers("bedrock")).includes(admission.model))) {
+      // No guessed mapping, pinned-version substitution or Claude via Converse.
+      await metered?.finish(0, false);
+      return fail(res, 503, `foldrun's models: ${provider === "anthropic" ? "Claude" : admission.model} on Amazon Bedrock is not available yet`, { "x-should-retry": "false", [UNSENT]: "1" }, "unavailable");
+    } else if (operator) {
       // Admitted and metered above; sent on the operator's credential.
       credential = operator.kind === "key" ? { "x-api-key": operator.value } : { authorization: `Bearer ${operator.value}` };
       if (operator.kind === "login") betaExtra = OAUTH_BETA;
-    } else if (!extraOnLogin && !(meteredOnLogin && !onWallet && !onPlatform)) {
-      const key = supplyKeyOf(provider);
+    } else if (admission || (!extraOnLogin && !(meteredOnLogin && !onWallet && !onPlatform))) {
+      const key = admission ? null : supplyKeyOf(provider);
       // A subscription login for this provider first, where the operator has
       // one with room for the model; the key when none has (FOL-549).
       // Not for a test run: a login's address is not a read-safe host, and
@@ -3643,6 +3706,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return null;
   };
   const toWallet = async (limit: string, supplyBusy: boolean): Promise<Refused | null> => {
+    if (admission) return { status: 503, message: "This call cannot change its funding source.", code: "supply_busy" };
     const key = supplyKeyOf(provider);
     if (!key) {
       // Nowhere metered to go: a hold already taken closes at nothing.
@@ -3663,7 +3727,26 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return null;
   };
 
-  const directAnthropic = provider === "anthropic" && !xlate && !bedrockCall;
+  const loginAttribution = () => admission?.payer === "subscription" ? { extra: false, reservedShare: true as const } : { extra: metered !== null };
+  const rotateLogin = (current: NonNullable<typeof pooled>, caller: Parameters<LoginPool["pick"]>[0]) =>
+    admission ? acquire(current.pool) : current.pool.pick(caller, current.model, new Date(), meteredOnLogin || freeCall, metered !== null)
+      .catch((e) => (opsError("gateway.login_pick_failed", e), null));
+
+  // The wallet reservation and its meter survive a change of supplier.
+  // Clear all login state before the next attempt is signed for Bedrock.
+  const fallBackToBedrock = () => {
+    if (admission?.supply !== "login-pool-then-bedrock" || !pooled || !walletClaude ||
+        res.headersSent || res.writableEnded || res.destroyed || isGone() || abort.signal.aborted) return false;
+    pooled = null;
+    betaExtra = null;
+    bedrockCall = walletClaude;
+    target = walletClaude.url;
+    sendBody = walletClaude.body;
+    quiet();
+    return true;
+  };
+
+  const directAnthropic = provider === "anthropic" && !xlate;
   const streamMessages = directAnthropic && method === "POST" && pathname === "/v1/messages";
   // A direct Messages call always goes up as a stream, so the provider sees
   // the same request shape whatever the caller asked (owner, 20 Dec 2026); a
@@ -3680,6 +3763,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   const triedLogins = new Set<string>();
   // A step that waits on others, on the operator's login: the hour (FOL-456).
   for (let tries = 0; ; tries++) {
+    // The physical supplier can change after a login refusal.
+    if (bedrockCall && (opts.fromLease?.test || opts.testRun) && !isReadSafeHost(new URL(target).hostname)) {
+      clearTimeout(idle);
+      await metered?.finish(0, false);
+      return fail(res, 403, `test mode: a call to bedrock (${new URL(target).hostname}) is refused — it is not a read-safe host`, { "x-should-retry": "false" });
+    }
     let reply: Response | null = null;
     let threw: unknown = null;
     // A call no meter priced (a Claude login, the operator's unmetered
@@ -3697,20 +3786,24 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (headers["x-api-key"]) sendBody = standardTier(sendBody);
     }
     try {
+      if (admission) {
+        assertFundedRoute(admission, bedrockCall ? "bedrock" : "login-pool", !!(pooled || onLogin || opLogin || betaExtra));
+        if (bedrockCall ? target !== bedrockCall.url : !pooled || target !== keyTarget || !headers.authorization || headers["x-api-key"]) throw new Error("Invalid funded dispatch");
+      }
       if (bedrockCall) {
         // Signed now: a signature is good for minutes, and a retry waits.
         const signed = signBedrock(target, sendBody ?? Buffer.alloc(0), await bedrockCredentials());
         for (const h of Object.keys(headers)) delete headers[h];
         Object.assign(headers, signed);
       }
-      if (streamMessages) {
+      if (streamMessages && !bedrockCall) {
         const message = wantsWholeMessage ? jsonObject(sendBody) : null;
         if (message) sendBody = Buffer.from(JSON.stringify({ ...message, stream: true }));
         // Accept follows what goes up, never the caller's own header: every
         // streamed Messages call asks for text/event-stream alike.
         if (message || askedMessage?.stream === true) headers.accept = "text/event-stream";
       }
-      if (directAnthropic) {
+      if (directAnthropic && !bedrockCall) {
         clearTimeout(idle);
         idle = setTimeout(() => abort.abort(new DOMException("model provider attempt exceeded its deadline", "TimeoutError")), anthropicAttemptMs);
         setAnthropicAttemptHeaders(headers, ANTHROPIC_ATTEMPT_TIMEOUT_SECONDS, attemptsSent);
@@ -3718,11 +3811,31 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       if (res instanceof CaptureResponse) res.awaitingBatchDispatch = false;
       reply = await fetchPublic(target, { method, headers, ...(sendBody ? { body: sendBody, duplex: "half" } : {}), redirect: "manual", signal: abort.signal } as RequestInit, { maxBytes: Infinity });
-      if (bedrockCall && reply) reply = await fromEventStream(reply);
+      if (bedrockCall && reply) reply = await fromEventStream(reply, provider === "anthropic");
     } catch (err) {
       threw = err;
     }
     const code = threw ? ((threw as { cause?: { code?: string } })?.cause?.code ?? "") : "";
+    // Once the response is
+    // handed to the stream reader, even an in-stream error cannot replay it.
+    if (admission?.supply === "login-pool-then-bedrock" && pooled && reply &&
+        (reply.status === 529 || (reply.status === 429 && usedUpReply(reply)))) {
+      if (res.headersSent || res.writableEnded || isGone() || res.destroyed || abort.signal.aborted) {
+        upstream = reply;
+        break;
+      }
+      await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan },
+        { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: true },
+        new Date()).catch(e => opsError("gateway.login_record_failed", e));
+      await reply.body?.cancel().catch(() => {});
+      if (!fallBackToBedrock()) {
+        clearTimeout(idle);
+        await metered?.finish(0, false);
+        return fail(res, 503, supplyBusy(), { [UNSENT]: "1" }, "supply_busy");
+      }
+      tries--;
+      continue;
+    }
     // Fast has its own rate limit. Relay it before login rotation, retries
     // or a pool-busy rewrite. The normal refusal path releases the hold.
     if (route.fastMode && reply?.status === 429) {
@@ -3809,11 +3922,11 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       // Retry-After, or the budget spent): the pool hears of it, and if no
       // login has room and there is no foldrun API key, a wait said with
       // when — not Anthropic's own 429 (Codex, 2 Dec 2026).
-      if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (!poolOnly || !supplyKeyOf(provider))) {
+      if (reply && reply.status === 429 && pooled && usedUpReply(reply) && (admission || !poolOnly || !supplyKeyOf(provider))) {
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin || freeCall, metered !== null).catch((e) => (opsError("gateway.login_pick_failed", e), null));
-        if (next && "refuse" in next && ((next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
+        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        const next = await rotateLogin(pooled, caller);
+        if (next && "refuse" in next && (admission || (next.refuse.supply && !poolOnly) || ((next.refuse.wallet || next.refuse.supply) && !supplyKeyOf(provider)))) {
           await reply.body?.cancel().catch(() => {});
           const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
           clearTimeout(idle);
@@ -3846,8 +3959,12 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       if (pooled) {
         // The pool hears of this try, and says which login the next goes on.
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-        const next = await pooled.pool.pick(caller, pooled.model, new Date(), meteredOnLogin || freeCall, metered !== null).catch((e) => (opsError("gateway.login_pick_failed", e), null));
+        await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+        const next = await rotateLogin(pooled, caller);
+        if ((!next || "refuse" in next) && fallBackToBedrock()) {
+          tries--;
+          continue;
+        }
         // No login to go on: the pool's own refusal, as on the first pick
         // (a used-up share is not mended by coming back in a moment).
         // Each way out here closes an extra-usage hold at nothing: the tries
@@ -3861,7 +3978,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
           // A retry on a paid key must have a credit hold of its own.
           const onKey = poolOnly && next.refuse.supply === true;
           // No foldrun API key to go on: the logins are busy, said with when.
-          const isBusy = (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
+          const isBusy = !!admission || (next.refuse.supply === true && !poolOnly) || ((onKey || next.refuse.wallet === true) && !supplyKeyOf(provider));
           const no: Refused | null = isBusy ? null : onKey || next.refuse.wallet ? await toWallet(next.refuse.message, onKey) : next.refuse;
           if (isBusy || no) {
             // UNSENT, and "nothing was charged", only once the hold's close
@@ -3873,8 +3990,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
             if (no?.status === 402 && (no.creditError || needsCredits(no.code))) return poolPaymentFail(no);
             return fail(res, no!.status, no!.message, no!.headers ?? {}, no!.code ?? "login_share", no!.detail);
           }
+        } else if (admission) {
+          pooled = { ...pooled, login: next.login };
+          headers.authorization = `Bearer ${next.token}`;
         } else {
-          // Past the share now: metered from this try on.
           meterPaid = { ...meterPaid, pooledCreditUsed: next.creditUsed };
           const no = next.extra ? await meterExtra(next.extra, "login-pool") : null;
           if (no) {
@@ -3980,7 +4099,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     const got = await readCapped(upstream, MODEL_LIST_MAX_BYTES);
     clearTimeout(idle);
     if (opLogin) await loginPoolFn()?.operatorRecord?.({ login: opLogin, model: loggedModel, usage: null, status: upstream.status, headers: limitHeaders(upstream), keyId: who.keyId, tenant: who.tenant }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
-    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), extra: metered !== null }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
+    if (pooled) await pooled.pool.record({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, { login: pooled.login, model: pooled.model, usage: null, status: upstream.status, headers: limitHeaders(upstream), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
     if (got === null) return fail(res, 502, "the model provider's model list was too large to read");
     const listed = pricedModels(got, pageLocally ? search : null, (id) => extras.some((x) => x.id === id) || !hideFable || (!FABLE_ID.test(id) && !FABLE_ID.test(listedRoute(id)?.model ?? id)), extras, describeClaude);
     if (typeof listed !== "string") return fail(res, 400, listed.error);
@@ -4024,7 +4143,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     if (!pooled) return;
     const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
-    const call = { login: pooled.login, model: pooled.model, usage, speed, status, headers: limitHeaders(upstream), extra: metered !== null, streamed: /text\/event-stream/i.test(replyType ?? "") };
+    const call = { login: pooled.login, model: pooled.model, usage, speed, status, headers: limitHeaders(upstream), ...loginAttribution(), streamed: /text\/event-stream/i.test(replyType ?? "") };
     const now = new Date();
     const batchAttempt = batchMeterAttempt.getStore();
     if (batchAttempt && !metered && call.usage) {

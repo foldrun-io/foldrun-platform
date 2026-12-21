@@ -23,6 +23,8 @@ const MODEL = "claude-sonnet-5-5";
 const PRICE = { version: 7, inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3, cacheWritePerMTok: 3.75, maxOutputTokens: 8000 };
 
 export async function subscriptionRunFixture(t: TestContext, opts: {
+  legacy?: boolean;
+  gateway?: boolean;
   busy?: boolean;
   key?: boolean;
   loginAllowed?: boolean;
@@ -31,6 +33,15 @@ export async function subscriptionRunFixture(t: TestContext, opts: {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-subscription-"));
   const previous = process.env.FOLDRUN_DATA;
   process.env.FOLDRUN_DATA = root;
+  if (opts.legacy) await (await import("./legacy-wallet.ts")).useLegacyWalletRouting();
+  else {
+    if (opts.gateway) {
+      const dir = path.join(root, "operator", "accounts");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "acme.json"), JSON.stringify({ plan: { anthropicViaGateway: true } }));
+    }
+    await (await import("../src/settings.ts")).loadSettings();
+  }
   usage.resetModelUsageForTests();
   setSupplyLeversForTest([], {});
   gw.setGatewayDepsForTests({
@@ -42,6 +53,9 @@ export async function subscriptionRunFixture(t: TestContext, opts: {
   const picked: { tenant: string; keyId: string; metered: boolean | undefined }[] = [];
   door.setGatewayLoginAllowedForTests(() => opts.loginAllowed ?? true);
   door.setGatewayLoginPoolForTests(() => ({
+    async acquire(who, route, now) {
+      return this.pick(who, route.model, now, route.payer === "wallet", true);
+    },
     async pick(who, _model, _now, metered) {
       picked.push({ tenant: who.tenant, keyId: who.keyId, metered });
       return opts.busy
