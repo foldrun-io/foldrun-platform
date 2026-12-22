@@ -289,7 +289,7 @@ function fail(res: http.ServerResponse, status: number, message: string, extra: 
     // plain identifier the check chose, never the caller's text.
     opsLog(status >= 500 ? "error" : "warn", "gateway.refused", { surface: who?.surface ?? "gateway", status, reason: reason ?? REASONS[status] ?? "refused", ...(detail ? { kind: detail } : {}), tenant: who?.tenant, key: who?.key, model: who?.model, requestId });
   }
-  const body = () => reason === "org_rpm"
+  const body = () => reason === "org_rpm" || reason === "org_concurrency"
     ? JSON.stringify({ type: "error", error: { type: "rate_limit_error", code: reason, message }, request_id: requestId })
     : JSON.stringify({ type: "error", error: fields?.type === "credits_empty" || fields?.type === "subscription_credit_used" ? fields : { ...catalogError(ERR_TYPES[status] ?? "api_error", message, reason, status, brandOf(res), opts), ...(fields ?? {}) }, request_id: requestId });
   // A JSON reply kept alive (jsonKeepAlive) is already 200: the error goes in its body.
@@ -2113,12 +2113,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, queue
   // Debit once at the door, outside provider retries and server tool rounds.
   if (!queued && method === "POST" && pathname === "/v1/messages") {
     let rpm = Number(setting("gateway.org_rpm"));
+    let orgOpen = Number(setting("gateway.org_concurrency"));
     try {
-      rpm = (await billing().gatewayOrgLimits?.(who.tenant))?.rpm ?? rpm;
+      const plan = await billing().gatewayOrgLimits?.(who.tenant);
+      rpm = plan?.rpm ?? rpm;
+      orgOpen = plan?.concurrency ?? orgOpen;
     } catch (err) {
       opsError("gateway.org_limits_unreadable", err);
     }
     if (gone || res.destroyed) return;
+    // Calls open at once across the organization (22 Dec 2026: one
+    // customer's servers sent thousands of calls in seconds on many keys,
+    // each key's own limit summing past what the logins carry). Taken
+    // before the minute's token, so a call refused here spends none.
+    if (orgOpen > 0) {
+      const held = await takeSlot(`org:${who.tenant}`, orgOpen);
+      if (!held.ok) return fail(res, 429, `Your organization has ${orgOpen} model calls open at once already. Wait for one to finish and try again.`, { "retry-after": "2" }, "org_concurrency");
+      res.on("close", () => void held.release());
+      if (gone || res.destroyed) return void (await held.release());
+    }
     if (rpm > 0) {
       const org = await takeToken(who.tenant, rpm);
       if (gone || res.destroyed) return;

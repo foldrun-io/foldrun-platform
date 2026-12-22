@@ -371,6 +371,14 @@ test("browse memory uses the runner quantity, node and namespace checks", () => 
   assert.ok(s.validateSettingChanges({ "runner.memory_browse": "12Gi" }).errors.some(e => e.rule === "runner.fits-node"));
 });
 
+test("organization calls open at once: 24 by default, blank and zero switch it off", () => {
+  const key = "gateway.org_concurrency";
+  assert.equal(s.setting(key), 24);
+  for (const value of ["", 0]) assert.equal(s.validateSettingChanges({ [key]: value }).values[key], 0);
+  assert.equal(s.validateSettingChanges({ [key]: null }).values[key], 24);
+  for (const value of [-1, 1.5]) assert.equal(s.validateSettingChanges({ [key]: value }).ok, false);
+});
+
 test("organization RPM distinguishes blank and zero from reset", () => {
   const key = "gateway.org_rpm";
   assert.equal(s.setting(key), 120);
