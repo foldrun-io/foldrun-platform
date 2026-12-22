@@ -186,6 +186,12 @@ if (!url) {
         return result;
       });
     }
+    if (scenario === "renamed and back with a push") {
+      // Catch-up queues the refill; this pod's copy then lags the heads (a
+      // mirror ~10 s behind). The refill must take the head, not the copy.
+      await commitNextSource();
+      fs.writeFileSync(path.join(workspaceDir(tenant, W), "AGENTS.md"), "Stale mirror\n");
+    }
     assert.deepEqual(await main(), {
       agents: "Edited while off\n", second: "Second edit\n",
       renamed: scenario === "disk rename" ? "Soon deleted\n" : null,

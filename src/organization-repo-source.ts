@@ -140,12 +140,14 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
       SELECT ${tenant}, project, 'move-away:' || gen_random_uuid()::text, 'system'
       FROM unnest(${sql.param(gone)}::text[]) AS folders(project)
       WHERE NOT EXISTS (SELECT 1 FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace' AND workspace=project)`);
-    // A refilled folder is written whole from the current files (synced from
-    // the heads above), after its move-away: its head revision may already
-    // be queued ahead of that move-away, restored from its own mark.
+    // A refilled folder is written whole after its move-away: its head may
+    // already be queued ahead of that move-away, restored from its own mark.
+    // With the journal on it is the head as committed (refill:), with it off
+    // the files themselves (disk:), which are then the source.
     const back = [...refill].filter(project => live.has(project));
+    const kind = revisionJournalOn() ? "refill:" : "disk:";
     if (back.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
-      SELECT ${tenant}, project, 'disk:' || gen_random_uuid()::text, 'system'
+      SELECT ${tenant}, project, ${kind} || gen_random_uuid()::text, 'system'
       FROM unnest(${sql.param(back)}::text[]) AS folders(project)`);
     if (!revisionJournalOn()) {
       const disk = touched.filter(project => (project === "@library" || live.has(project)) && !back.includes(project));
@@ -224,6 +226,16 @@ async function sourceFiles(tenant: string, project: string, revision: string, pe
   if (revision.startsWith("disk:")) {
     const prefix = project === "@library" ? "" : "projects/" + project + "/";
     return { files: Array.from(seedEntries(tenant, project), entry => deployFile(entry.path.slice(prefix.length), entry.bytes)) };
+  }
+  // A refill (catchUpMain) is the Project's head when it is committed, read
+  // from the revision store: a pod's mirrored folder may still lag the heads.
+  if (revision.startsWith("refill:")) {
+    const head = await ormRequired().execute<{ revision_id: string }>(sql`SELECT revision_id FROM workspace_heads
+      WHERE tenant=${tenant} AND workspace=${project} AND scope='workspace'`);
+    // No head: the Project is gone since, and its folder stays out of main.
+    if (!head.rows[0]) return { files: [] };
+    const files = await snapshotFiles(tenant, project, head.rows[0].revision_id);
+    return files ? { files } : null;
   }
   if (!revision.startsWith("local:")) {
     const files = await snapshotFiles(tenant, project, revision);
