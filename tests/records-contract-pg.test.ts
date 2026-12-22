@@ -39,9 +39,67 @@ if (!url) {
     pgSyncOne("DELETE FROM workspace_files WHERE tenant IN ('acme', 'someone')");
     pgSyncOne("DELETE FROM workspace_docs WHERE tenant IN ('acme', 'someone')");
     pgSyncOne("DELETE FROM workspace_logs WHERE tenant IN ('acme', 'someone')");
+    pgSyncOne("DELETE FROM queue WHERE tenant IN ('acme', 'someone')");
     // The port itself, every workspace in the database: where a workspace's
     // records live (records-routing.ts) is tested in records-import.test.ts.
-    return { port: pgRecords({ routed: false }), done() {} };
+    return {
+      port: pgRecords({ routed: false }),
+      // The claim is the run's queue row's claimed_by, as claimNextDb writes it.
+      holdClaim(runId, claim) {
+        pgSyncOne("DELETE FROM queue WHERE run_id = $1", [runId]);
+        if (claim) pgSyncOne("INSERT INTO queue (run_id, tenant, workspace, seq, claimed_at, claimed_by) VALUES ($1, 'acme', 'desk', 1, now(), $2)", [runId, claim]);
+      },
+      done() {},
+    };
+  });
+
+  // Two live drivers of one run (the claim fence, after core #597): the
+  // queue as the workers use it. A claims the run and saves; A stalls past
+  // the stale window, the sweep hands its claim back and B claims the run.
+  // A's next save is refused although the run has not ended; B's lands.
+  // A stop (the job dropped) refuses both, as their stop merge expects.
+  test("[postgres] a driver whose stale claim another worker took is refused at its next save", async (t) => {
+    const { pgRecords } = await import("../src/records-pg.ts");
+    const { orm } = await import("../src/db.ts");
+    const q = await import("../src/queue-db.ts");
+    const port = pgRecords({ routed: false });
+    const tenant = "claim-fence", workspace = "desk", runId = "run-claim-fence";
+    await orm()!.execute("TRUNCATE queue");
+    t.after(async () => {
+      await orm()!.execute("TRUNCATE queue");
+      port.runDelete(tenant, workspace, runId);
+    });
+    const at = "2026-12-22T00:00:00.000Z";
+    const rec = (summary: string, status = "running") =>
+      ({ id: runId, flow: "f", status, startedAt: at, finishedAt: null, summary, steps: [] }) as unknown as Parameters<typeof port.runPut>[2];
+    const sum = (summary: string) => ({ id: runId, flow: "f", status: "running", startedAt: at, summary }) as unknown as Parameters<typeof port.runPut>[3];
+    const put = (claim: string, summary: string, status = "running") => port.runPutClaimed!(tenant, workspace, rec(summary, status), sum(summary), true, claim, true);
+
+    port.runPut(tenant, workspace, rec("queued"), sum("queued"), true);
+    await q.enqueueDb({ runId, tenant, workspace });
+    const a = await q.claimNextDb("worker-a/1");
+    assert.equal(a?.runId, runId);
+    assert.equal(put("worker-a/1", "A step 1"), true, "the holder's save lands");
+
+    // A stalls; its claim is past the stale window and B takes the run.
+    assert.equal(await q.recoverStaleDb(0), 1);
+    const b = await q.claimNextDb("worker-b/1");
+    assert.equal(b?.runId, runId);
+    assert.equal(put("worker-b/1", "B step 1"), true);
+
+    assert.equal(put("worker-a/1", "A's stale step 2"), false, "A is refused while the run is live");
+    assert.equal(put("worker-a/1", "A's stale end", "completed"), false);
+    assert.equal(port.runGet(tenant, workspace, runId)!.summary, "B step 1");
+    assert.equal(await q.touchClaimDb(runId, "worker-a/1"), false, "A's heartbeat says the same");
+
+    // A hand-back under A's old token changes nothing: B still holds it.
+    assert.equal(await q.handBackDb(runId, "worker-a/1"), false);
+    assert.equal(put("worker-b/1", "B step 2"), true);
+
+    // A stop drops the job: no claim holds the run, every claimed save is refused.
+    await q.takeJobDb(runId);
+    assert.equal(put("worker-b/1", "B after the stop"), false);
+    assert.equal(port.runGet(tenant, workspace, runId)!.summary, "B step 2");
   });
 
   test("[postgres] upload publication, ticket and event commit together", async () => {
