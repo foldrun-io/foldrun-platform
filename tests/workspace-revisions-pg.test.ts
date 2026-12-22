@@ -89,7 +89,7 @@ if (!url) {
     assert.equal(queued.rowCount, 0);
   });
 
-  for (const scenario of ["idle repository", "pending push", "recreated project", "unchanged pushed project", "disk history", "disk rename", "disk pending push"]) test(`Git catches up after switching back on with ${scenario}`, async t => {
+  for (const scenario of ["idle repository", "pending push", "recreated project", "unchanged pushed project", "disk history", "disk rename", "disk delete", "disk pending push", "renamed and back with a push"]) test(`Git catches up after switching back on with ${scenario}`, async t => {
     const prior = process.env.FOLDRUN_GIT_ENABLED;
     t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
     const { writeWorkspaceFile, workspaceDir, deleteWorkspaceAsync, renameWorkspaceAsync } = await import("../../foldrun-core/src/store.ts");
@@ -137,7 +137,7 @@ if (!url) {
     assert.equal((await flushRevisions()).pending, 0);
     assert.deepEqual(await main(), { agents: "Before\n", second: null, gone: "Soon deleted\n", renamed: null });
     const unchanged = scenario === "unchanged pushed project";
-    if (unchanged || scenario.endsWith("pending push")) {
+    if (unchanged || scenario.endsWith("pending push") || scenario.endsWith("with a push")) {
       const repo = await organizationRepo(tenant);
       await withGit(null, new AbortController().signal, async git => {
         await git.restore(await readBundle(repo), repo.mainSha!);
@@ -167,6 +167,10 @@ if (!url) {
       assert.equal(marks.rows.filter(r => r.kind === "organization-git-local").length, pending ? 2 : 0);
       assert.equal(marks.rows.filter(r => r.kind === "organization-git-behind").length, pending ? 2 : 1);
       if (scenario === "disk rename") await renameWorkspaceAsync(tenant, gone, renamed);
+      if (scenario === "disk delete") await deleteWorkspaceAsync(tenant, gone);
+    } else if (scenario === "renamed and back with a push") {
+      await renameWorkspaceAsync(tenant, W, renamed);
+      await renameWorkspaceAsync(tenant, renamed, W);
     } else await deleteWorkspaceAsync(tenant, gone);
     assert.equal((await db()!.query("SELECT 1 FROM organization_repo_outbox WHERE tenant=$1", [tenant])).rowCount, 0);
     process.env.FOLDRUN_GIT_ENABLED = "true";
@@ -185,7 +189,7 @@ if (!url) {
     assert.deepEqual(await main(), {
       agents: "Edited while off\n", second: "Second edit\n",
       renamed: scenario === "disk rename" ? "Soon deleted\n" : null,
-      gone: scenario === "recreated project" ? "Recreated\n" : disk && scenario !== "disk rename" ? "Soon deleted\n" : null,
+      gone: scenario === "recreated project" ? "Recreated\n" : (disk && !["disk rename", "disk delete"].includes(scenario)) || scenario === "renamed and back with a push" ? "Soon deleted\n" : null,
     });
   });
 

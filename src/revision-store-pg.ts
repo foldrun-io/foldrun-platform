@@ -428,7 +428,9 @@ async function dropRows(c: PoolClient, tenant: string, workspace: string | undef
   await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
   if (w && !opts.keepFiles && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
     SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
-  else if (w && !opts.keepFiles) await c.query(GIT_GONE_SQL + " AND EXISTS (SELECT 1 FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace')", [tenant, w]);
+  // With the journal off a Project has no head rows; a move-away for a folder
+  // main never had removes nothing.
+  else if (w && !opts.keepFiles) await c.query(GIT_GONE_SQL, [tenant, w]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
     AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions

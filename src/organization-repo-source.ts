@@ -108,7 +108,7 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
     const live = new Set(listWorkspaceNames(tenant));
     // Restore deferred entries in their original order. A deleted revision
     // has no history row, while disk history has its own snapshot receipt.
-    const claimed = await db.execute<{ key: string }>(sql`WITH marks AS (
+    const claimed = await db.execute<{ key: string; project: string | null }>(sql`WITH marks AS (
       DELETE FROM platform_marks WHERE tenant=${tenant} AND kind='organization-git-behind' RETURNING key, data
     ), restored AS (
       INSERT INTO organization_repo_outbox (id, tenant, project, revision, author)
@@ -116,11 +116,16 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
       FROM marks m LEFT JOIN workspace_revisions r ON r.tenant=${tenant} AND r.id=m.key
       WHERE r.id IS NOT NULL OR m.key LIKE 'move-away:%' OR (m.key LIKE 'local:%' AND m.data->>'project' = ANY(${sql.param([...live, "@library"])}::text[]))
       ON CONFLICT (revision) DO NOTHING
-    ) SELECT key FROM marks`);
+    ) SELECT key, data->>'project' AS project FROM marks`);
     const scopes = new Set<string>();
-    for (const { key } of claimed.rows) {
+    // A folder taken out of main while Git was off (move-away) whose Project
+    // is live again (renamed back, or recreated) is put back from its current
+    // files, even with a push waiting for it: nothing else would.
+    const refill = new Set<string>();
+    for (const { key, project } of claimed.rows) {
       const scope = /^(?:scope|disk):(.+)$/.exec(key)?.[1];
       if (scope) scopes.add(scope);
+      if (key.startsWith("move-away:") && project) { scopes.add(project); refill.add(project); }
     }
     if (!scopes.size) return;
     const waiting = await db.execute<{ project: string }>(sql`SELECT DISTINCT project FROM repo_push_jobs WHERE tenant=${tenant}
@@ -130,19 +135,26 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
     // it: that push is then superseded, as with Git on. Only a live Project's
     // folder is kept as the push left it.
     const gone = [...scopes].filter(project => project !== "@library" && !live.has(project) && folders.has(project));
-    const touched = [...scopes].filter(project => !pushed.has(project));
+    const touched = [...scopes].filter(project => !pushed.has(project) || refill.has(project));
     if (gone.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       SELECT ${tenant}, project, 'move-away:' || gen_random_uuid()::text, 'system'
       FROM unnest(${sql.param(gone)}::text[]) AS folders(project)
       WHERE NOT EXISTS (SELECT 1 FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace' AND workspace=project)`);
+    // A refilled folder is written whole from the current files (synced from
+    // the heads above), after its move-away: its head revision may already
+    // be queued ahead of that move-away, restored from its own mark.
+    const back = [...refill].filter(project => live.has(project));
+    if (back.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+      SELECT ${tenant}, project, 'disk:' || gen_random_uuid()::text, 'system'
+      FROM unnest(${sql.param(back)}::text[]) AS folders(project)`);
     if (!revisionJournalOn()) {
-      const disk = touched.filter(project => project === "@library" || live.has(project));
+      const disk = touched.filter(project => (project === "@library" || live.has(project)) && !back.includes(project));
       if (disk.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
         SELECT ${tenant}, project, 'disk:' || gen_random_uuid()::text, 'system'
         FROM unnest(${sql.param(disk)}::text[]) AS folders(project)`);
       return;
     }
-    const projects = touched.filter(project => live.has(project));
+    const projects = touched.filter(project => live.has(project) && !back.includes(project));
     if (projects.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       SELECT tenant, workspace, revision_id, 'system' FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace'
         AND workspace = ANY(${sql.param(projects)}::text[])
