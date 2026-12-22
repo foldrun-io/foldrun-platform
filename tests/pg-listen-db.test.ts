@@ -133,10 +133,12 @@ test("a key revoked while the listener was down is not honoured from the cache o
   });
   const headers = { "x-api-key": secret };
   assert.ok("who" in (await door.authenticate(headers)), "honoured, and cached");
-  assert.ok(await until(() => listening()), "the listener is up");
+  // The key channel itself: listening() alone is true once ANY channel is back, and channels come back one at a
+  // time; the key cache drops its entries when ITS channel is (key-cache.ts `up`), maybe a moment later.
+  assert.ok(await until(() => listening(k.API_KEY_CHANNEL)), "the listener is up");
   dropConnectionForTests();
   await k.revokeApiKeyDb(T, id); // announced to nobody
-  assert.ok(await until(() => listening(), 5_000), "it reconnects");
+  assert.ok(await until(() => listening(k.API_KEY_CHANNEL), 5_000), "it reconnects");
   const r = await door.authenticate(headers);
   assert.ok("status" in r && r.reason === "key_revoked", "the cache was dropped when LISTEN came back");
 });
