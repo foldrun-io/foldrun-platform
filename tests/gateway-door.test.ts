@@ -4680,6 +4680,74 @@ test("organization RPM spans keys, excludes counts and falls back on plan errors
   assert.equal(fallback.res.statusCode, 200, "an unreadable plan limit fails open on the platform default, never refuses");
 });
 
+test("organization calls open at once span keys, spend no minute token when refused, and free on close", async t => {
+  const { Readable } = await import("node:stream");
+  const { text } = await import("node:stream/consumers");
+  const { hop_ } = await import("../src/ssrf.ts");
+  const table: Record<string, ApiKeyRow> = {};
+  for (const id of ["one", "two", "elsewhere"]) add(table, "mda_" + id, {
+    tenant: id === "elsewhere" ? "open-other" : "open-org", id,
+    gateway: { capUsd: null, dailyUsd: null, credential: "account" },
+  });
+  keys(table);
+  setSupplyLeversForTest([], {});
+  process.env.FOLDRUN_MODEL_SUPPLY = "1";
+  gw.setGatewayDepsForTests({ price: () => PRICE, key: () => "fake", host: () => "provider.example.com", balance: async () => 10 });
+  t.after(() => {
+    door.setGatewayKeyLookupForTests(null);
+    gw.setGatewayDepsForTests(null);
+  });
+  function send(id: string) {
+    const body = JSON.stringify({ model: "claude-x", max_tokens: 60, messages: [{ role: "user", content: "hi" }] });
+    const req = Object.assign(Readable.from([Buffer.from(body)]), { method: "POST", url: "/v1/messages", complete: true,
+      headers: { "x-api-key": "mda_" + id, "user-agent": "claude-cli/2.1.3 (external, cli)", "content-type": "application/json" } });
+    const res = new door.GatewayResponseForTests();
+    const out = text(res.out);
+    const done = door.handleGatewayRequestForTests(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse).then(() => out);
+    return { res, done };
+  }
+  const b = (await import("../src/billing.ts")).billing();
+  const saved = b.gatewayOrgLimits;
+  t.after(() => { if (saved) b.gatewayOrgLimits = saved; else delete b.gatewayOrgLimits; });
+  b.gatewayOrgLimits = async () => ({ rpm: 2, concurrency: 1 });
+  resetTokenBucketsForTests();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  let sent = 0;
+  t.mock.method(hop_, "fetch", async () => {
+    if (++sent === 1) await held;
+    return Response.json({ type: "message", content: [], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  const first = send("one");
+  while (sent === 0) await new Promise((r) => setImmediate(r));
+  // Another key of the same organization, while the first call is open.
+  const second = send("two");
+  const secondBody = await second.done;
+  // Another organization is not held by it.
+  const other = send("elsewhere");
+  await other.done;
+  release();
+  await first.done;
+  assert.equal(first.res.statusCode, 200);
+  assert.equal(other.res.statusCode, 200);
+  const refusal = JSON.parse(secondBody);
+  assert.equal(second.res.statusCode, 429, secondBody);
+  assert.equal(second.res.getHeader("retry-after"), "2");
+  assert.deepEqual({ ...refusal, request_id: undefined }, { type: "error", error: {
+    type: "rate_limit_error", code: "org_concurrency",
+    message: "Your organization has 1 model calls open at once already. Wait for one to finish and try again.",
+  }, request_id: undefined });
+  // The refused call spent no minute token: the org's second of 2 passes.
+  const again = send("two");
+  await again.done;
+  assert.equal(again.res.statusCode, 200, "the slot is free again and the refused call took no token");
+  assert.equal(sent, 3, "the refused call never reached the provider");
+  b.gatewayOrgLimits = async () => ({ rpm: 0, concurrency: 0 });
+  const unlimited = send("one");
+  await unlimited.done;
+  assert.equal(unlimited.res.statusCode, 200);
+});
+
 async function approvedModel(t: import("node:test").TestContext, id: string, model: string, aliases: string[] = []) {
   const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
   const target = "us." + id;
