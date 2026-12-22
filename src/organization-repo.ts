@@ -17,6 +17,20 @@ export async function organizationRepo(tenant: string): Promise<RepoHead> {
   return row;
 }
 
+/** Every Organization has its repository (owner, 22 Dec 2026). Signup makes
+ *  it; this makes it, at boot, for every Organization made before. The list is
+ *  the database's (every Organization has a tenant key), never this pod's
+ *  folders: a fresh pod's mirror is still empty at boot (22 Dec 2026, prod had
+ *  43 Organizations and 0 repositories after the first backfill). One being
+ *  deleted gets none. Returns how many were made. */
+export async function ensureEveryOrganizationRepo(): Promise<number> {
+  const made = await ormRequired().execute(sql`INSERT INTO organization_repos (tenant, id)
+    SELECT k.tenant, gen_random_uuid()::text FROM tenant_keys k
+    WHERE NOT EXISTS (SELECT 1 FROM organization_deletions d WHERE d.tenant = k.tenant)
+    ON CONFLICT DO NOTHING`);
+  return made.rowCount ?? 0;
+}
+
 function storage() {
   if (process.env.FOLDRUN_STORAGE_DRIVER !== "s3") return null;
   const cfg = s3Config();
