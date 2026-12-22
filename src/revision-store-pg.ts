@@ -51,6 +51,24 @@ interface RevRow {
   created_at: Date;
 }
 
+// Built-in Git off (git.enabled) skips the outbox; these marks have main
+// caught up once it is on again (organization-repo-source.ts catchUpMain),
+// and only where an Organization repository exists: one that does not yet
+// is seeded from the current files when it is first made.
+const HAS_REPO = "EXISTS (SELECT 1 FROM organization_repos WHERE tenant=$1)";
+/** Project $2's folder in main is behind: catch-up brings that folder alone up
+ *  to date. Folders no mark names are left as they are in main. */
+export const GIT_BEHIND_SQL = `INSERT INTO platform_marks (tenant, kind, key, data)
+  SELECT $1, 'organization-git-behind', 'scope:' || $2::text, 'true' WHERE ${HAS_REPO} ON CONFLICT DO NOTHING`;
+/** Project $2's folder leaves main (deleted, or renamed away), in its place
+ *  among the Organization's other changes: the outbox id is reserved now, as
+ *  for a revision, so catch-up queues the move-away ahead of later edits and
+ *  a push still waiting for that Project finds its folder gone, as it does
+ *  with Git on. */
+export const GIT_GONE_SQL = `INSERT INTO platform_marks (tenant, kind, key, data)
+  SELECT $1, 'organization-git-behind', 'move-away:' || gen_random_uuid()::text,
+    jsonb_build_object('id', nextval('organization_repo_outbox_id_seq'), 'project', $2::text, 'author', 'system') WHERE ${HAS_REPO}`;
+
 const COLS = "id, scope, seq, parent_id, authored, state, by, message, op_id, restored_from, conflicts, created_at";
 
 const toRevision = (r: RevRow): Revision => ({
@@ -217,12 +235,21 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
           `INSERT INTO workspace_ops (tenant, workspace, scope, op_id, digest, outcome, revision_id) VALUES ($1,$2,$3,$4,$5,'committed',$6)`,
           [tenant, workspace, scope, input.opId, input.digest, id],
         );
-        if (scope === "workspace" && !input.fromOrganizationGit && setting("git.enabled")) {
+        if (scope === "workspace" && !input.fromOrganizationGit) {
           await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["organization-source:" + tenant]);
-          await c.query(
+          if (setting("git.enabled")) await c.query(
             "INSERT INTO organization_repo_outbox (tenant, project, revision, author) VALUES ($1,$2,$3,$4)",
             [tenant, workspace, id, input.by],
           );
+          // A pending push needs each revision's own edits. Reserve its place
+          // ahead of writes that may arrive before the worker catches up.
+          else await c.query(`INSERT INTO platform_marks (tenant, kind, key, data)
+            SELECT $1, 'organization-git-behind', CASE WHEN pending THEN $3 ELSE 'scope:' || $2::text END,
+              CASE WHEN pending THEN jsonb_build_object('id', nextval('organization_repo_outbox_id_seq')) ELSE 'true'::jsonb END
+            FROM (SELECT EXISTS (SELECT 1 FROM repo_push_jobs WHERE tenant=$1 AND project=$2
+              AND provider='foldrun' AND status IN ('queued','in_progress')) AS pending) jobs
+            WHERE ${HAS_REPO}
+            ON CONFLICT DO NOTHING`, [tenant, workspace, id]);
         }
         // The revision pins the manifests it names, in this transaction: a
         // sweeper that can see the revision can see the pin (core blob-pins.ts).
@@ -324,6 +351,10 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         if (setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
           SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'
           UNION ALL SELECT $1,$3,revision_id,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$3 AND scope='workspace'`, [tenant, from, to]);
+        else {
+          await c.query(GIT_GONE_SQL, [tenant, from]);
+          await c.query(GIT_BEHIND_SQL, [tenant, to]);
+        }
       });
     },
     async manifestIds(tenant, opts = {}) {
@@ -353,9 +384,14 @@ export function pgRevisionStore(pool: () => Pool | null = db): RevisionStore {
         // same row, so the head we exclude is the head that stays.
         const h = await c.query<{ revision_id: string }>(`SELECT revision_id FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope=$3 FOR UPDATE`, [tenant, workspace, scope]);
         const head = h.rows[0]?.revision_id ?? null;
+        // A pending push needs the parent too, to distinguish the revision's
+        // edits from unrelated files that only exist on main.
         const gone = await c.query<{ id: string }>(
           `DELETE FROM workspace_revisions WHERE tenant=$1 AND workspace=$2 AND scope=$3 AND id = ANY($4::text[]) AND ($5::text IS NULL OR id <> $5)
-             AND NOT EXISTS (SELECT 1 FROM organization_repo_outbox pending WHERE pending.revision=workspace_revisions.id) RETURNING id`,
+             AND id NOT IN (SELECT unnest(array_remove(ARRAY[r.id, r.parent_id], NULL)) FROM workspace_revisions r
+               WHERE r.tenant=$1 AND r.workspace=$2 AND r.scope=$3 AND r.id IN (
+                 SELECT revision FROM organization_repo_outbox WHERE tenant=$1 AND project=$2
+                 UNION ALL SELECT key FROM platform_marks WHERE tenant=$1 AND kind='organization-git-behind')) RETURNING id`,
           [tenant, workspace, scope, ids, head],
         );
         if (gone.rows.length) {
@@ -392,6 +428,9 @@ async function dropRows(c: PoolClient, tenant: string, workspace: string | undef
   await c.query("DELETE FROM organization_repo_outbox WHERE tenant=$1 AND ($2::text IS NULL OR project=$2) AND ($2::text IS NULL OR revision NOT LIKE 'move-away:%')", [tenant, w]);
   if (w && !opts.keepFiles && setting("git.enabled")) await c.query(`INSERT INTO organization_repo_outbox (tenant,project,revision,author)
     SELECT $1,$2,'move-away:' || gen_random_uuid()::text,'system' FROM workspace_heads WHERE tenant=$1 AND workspace=$2 AND scope='workspace'`, [tenant, w]);
+  // With the journal off a Project has no head rows; a move-away for a folder
+  // main never had removes nothing.
+  else if (w && !opts.keepFiles) await c.query(GIT_GONE_SQL, [tenant, w]);
   const ids = await c.query<{ id: string }>(`SELECT id FROM workspace_revisions WHERE tenant=$1 AND ($2::text IS NULL OR workspace=$2)`, [tenant, w]);
   await c.query(`DELETE FROM platform_marks WHERE tenant=$1 AND kind='project-move-setup'
     AND ($2::text IS NULL OR key=(SELECT id FROM workspace_revisions

@@ -101,12 +101,12 @@ test("receive refuses a small pack whose objects inflate past the repository lim
   }
 });
 
-test("disabled outbox skips local snapshots and worker database access", async t => {
+test("disabled Git still requires a local snapshot but the worker skips database access", async t => {
   const previous = process.env.FOLDRUN_GIT_ENABLED;
   process.env.FOLDRUN_GIT_ENABLED = "false";
   t.after(() => { if (previous === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = previous; });
   const { enqueueLocalRevision, commitNextSource } = await import("../src/organization-repo-source.ts");
-  enqueueLocalRevision("org", "absent", "absent", "test");
+  assert.throws(() => enqueueLocalRevision("org", "absent", "absent", "test"), /Local source revision unavailable/);
   await commitNextSource();
 });
 
