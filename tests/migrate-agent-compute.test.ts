@@ -221,3 +221,37 @@ test("an agent on a retired model word is renamed to its family in the same pass
   assert.equal(fs.readFileSync(file, "utf8"), "---\nmodel: opus\n---\n\nPrompt\n");
   assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend, false), { count: 0, conflicts: [] });
 });
+
+test("an eval on a retired model word is renamed to its family; --revert leaves it (prod, 22 Dec 2026)", async (t) => {
+  const { backend, dir } = fixture(t);
+  setRevisionBackend(backend, { journal: () => false, read: () => true });
+  setMirrorGate(() => false);
+  const file = path.join(dir, "evals/writer-quality.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const before = "---\ndescription: Writer quality\nmodel: fast\n---\n\n- judge: it is two sentences\n";
+  fs.writeFileSync(file, before);
+
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend, false), { count: 1, conflicts: [] });
+  assert.equal(fs.readFileSync(file, "utf8"), before, "a dry run changes nothing");
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false), { count: 1, conflicts: [] });
+  const after = before.replace("model: fast", "model: haiku");
+  assert.equal(fs.readFileSync(file, "utf8"), after);
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false), { count: 0, conflicts: [] }, "a second run has nothing to do");
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend, false, true), { count: 0, conflicts: [] }, "the way back leaves a family");
+  assert.equal(fs.readFileSync(file, "utf8"), after);
+});
+
+test("an eval migrated through the revision journal lands at the head, with an agent in the same revision", async (t) => {
+  const { backend, remoteWrite } = fixture(t);
+  const evalFile = "evals/score.md";
+  await remoteWrite(agent, legacy);
+  await remoteWrite(evalFile, "---\nmodel: default\n---\n\n- judge: the score is above 7\n");
+  await syncFromHeads(ws.tenant, ws.workspace);
+  await flushRevisions(ws);
+
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend), { count: 2, conflicts: [] });
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, true, backend), { count: 2, conflicts: [] });
+  assert.equal((await readAtHead(ws.tenant, ws.workspace, evalFile))?.toString(), "---\nmodel: sonnet\n---\n\n- judge: the score is above 7\n");
+  assert.match((await readAtHead(ws.tenant, ws.workspace, agent))?.toString() ?? "", /compute:/);
+  assert.deepEqual(await migrateProject(ws.tenant, ws.workspace, false, backend), { count: 0, conflicts: [] });
+});

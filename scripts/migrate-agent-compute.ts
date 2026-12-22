@@ -1,7 +1,10 @@
 // Run against the platform data and revision store before deploying row 12.
 // It also names the model of an agent still on a retired tier word
 // (model: fast/default/max → haiku/sonnet/opus; 74 prod agents, 22 Dec 2026),
-// which every release reads.
+// which every release reads, and does the same for an eval's `model:` (3 prod
+// evals, 22 Dec 2026: check refuses the word, so the project could not deploy).
+// The last line sums it up for the deploy, which runs it after each rollout
+// (foldrun-infra scripts/deploy.sh): `migrate-agent-compute: N … in P projects, F failed`.
 // Dry run: node scripts/migrate-agent-compute.ts
 // Apply:   node scripts/migrate-agent-compute.ts --apply
 // Back:    node scripts/migrate-agent-compute.ts --revert [--apply] — before a
@@ -17,7 +20,7 @@ import { readAll } from "../../foldrun-core/src/blob-types.ts";
 import { blobObjectKey, entryId, sha256Hex } from "../../foldrun-core/src/manifest.ts";
 import { loadManifest, type Deps } from "../../foldrun-core/src/publish.ts";
 import { registerPlatform } from "../../foldrun-core/src/platform.ts";
-import { migrateAgentSource, revertAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
+import { migrateAgentModel, migrateAgentSource, revertAgentCompute } from "../../foldrun-core/src/agent-compute-migration.ts";
 import { revisionFile } from "../../foldrun-core/src/history.ts";
 import { headsSeen, localDisk, mirrorOn } from "../../foldrun-core/src/mirror-base.ts";
 import { withSourceLock } from "../../foldrun-core/src/source-lock.ts";
@@ -27,6 +30,8 @@ import { readPlain } from "../../foldrun-core/src/safe-open.ts";
 import { singleWorkspace } from "../../foldrun-core/src/paths.ts";
 
 const agentPath = /^agents\/[^/]+\/agent\.md$/;
+const evalPath = /^evals\/[^/]+\.md$/;
+const migratedPath = (rel: string) => agentPath.test(rel) || evalPath.test(rel);
 
 async function headManifest(backend: Deps | null, tenant: string, workspace: string) {
   const head = await backend?.revisions.head({ tenant, workspace, scope: "workspace" });
@@ -35,7 +40,7 @@ async function headManifest(backend: Deps | null, tenant: string, workspace: str
 
 function localAgentPaths(root: string) {
   const agents = path.join(root, "agents");
-  return projectAgentNames(root).map(name => {
+  const agentFiles = projectAgentNames(root).map(name => {
     const dir = path.join(agents, name);
     const rel = `agents/${name}/agent.md`;
     const file = path.join(root, rel);
@@ -44,6 +49,17 @@ function localAgentPaths(root: string) {
     }
     return rel;
   });
+  return [...agentFiles, ...localEvalPaths(root)];
+}
+
+function localEvalPaths(root: string) {
+  const evals = path.join(root, "evals");
+  if (!fs.existsSync(evals)) return [];
+  if (fs.lstatSync(evals).isSymbolicLink()) throw new Error("evals: migration skipped a symlinked folder; make it a regular folder before migrating");
+  return fs.readdirSync(evals, { withFileTypes: true })
+    .filter(item => item.isFile() && item.name.endsWith(".md"))
+    .map(item => `evals/${item.name}`)
+    .sort();
 }
 
 function* localAgents(root: string) {
@@ -55,7 +71,10 @@ function* localAgents(root: string) {
 
 function prepare(rel: string, before: Buffer, revert = false) {
   try {
-    const after = (revert ? revertAgentCompute : migrateAgentSource)(before.toString("utf8"));
+    // An eval has no sandbox: only its model word moves, and a family is read
+    // by every release, so the way back leaves it.
+    const run = evalPath.test(rel) ? (revert ? () => null : migrateAgentModel) : revert ? revertAgentCompute : migrateAgentSource;
+    const after = run(before.toString("utf8"));
     return after === null ? null : revisionFile(rel, before, Buffer.from(after));
   } catch (err) {
     throw new Error(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
@@ -72,7 +91,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
     if (store && head) {
       localAgentPaths(root);
       for (const [rel, entry] of Object.entries(head.files)) {
-        if (agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) count++;
+        if (migratedPath(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) count++;
       }
     } else {
       for (const [rel, before] of localAgents(root)) if (prepare(rel, before, revert)) count++;
@@ -116,7 +135,7 @@ export async function migrateProject(tenant: string, workspace: string, apply: b
       if (head?.files[file.path]?.sha !== sha256Hex(Buffer.from(file.after!, file.enc))) conflicts.add(file.path);
     }
     for (const [rel, entry] of Object.entries(head?.files ?? {})) {
-      if (!conflicts.has(rel) && agentPath.test(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) {
+      if (!conflicts.has(rel) && migratedPath(rel) && prepare(rel, await readAll(store.blobs, blobObjectKey(tenant, entry.sha)), revert)) {
         conflicts.add(rel);
       }
     }
@@ -151,12 +170,15 @@ async function migrate(apply: boolean, revert = false) {
   }
 
   let failures = 0;
+  let total = 0;
+  let touched = 0;
   for (const [tenant, names] of projects) {
     let count = 0;
     for (const workspace of names) {
       try {
         const result = await migrateProject(tenant, workspace, apply, backend, journal, revert);
         count += result.count;
+        if (result.count) touched++;
         if (result.conflicts.length) throw new Error(`migration did not reach the canonical head for ${result.conflicts.join(", ")}`);
       } catch (err) {
         failures++;
@@ -164,7 +186,9 @@ async function migrate(apply: boolean, revert = false) {
       }
     }
     console.log(`${tenant}: ${count} ${apply ? "rewritten" : "to rewrite"}`);
+    total += count;
   }
+  console.log(`migrate-agent-compute: ${total} files ${apply ? "rewritten" : "to rewrite"} in ${touched} projects, ${failures} failed`);
   if (failures) throw new Error(`${failures} projects could not be migrated`);
 }
 
