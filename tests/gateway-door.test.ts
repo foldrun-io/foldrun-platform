@@ -1613,12 +1613,12 @@ test("foldrun/<tier>: foldrun code's tier words, from models.code.tiers, else th
   const prev = process.env.FOLDRUN_MODEL_CODE_TIERS;
   try {
     delete process.env.FOLDRUN_MODEL_CODE_TIERS;
-    assert.equal(door.codeTierModel("foldrun/default"), "claude-sonnet-5-5");
+    assert.equal(door.codeTierModel("foldrun/default"), "claude-sonnet-5-6");
     assert.equal(door.codeTierModel("claude-sonnet-5-5"), null, "not a tier word");
     assert.equal(door.codeTierModel("foldrun/huge"), "");
     let r = door.routeOf("POST", "/v1/messages", body("foldrun/max"));
     assert.ok("provider" in r && r.provider === "anthropic");
-    assert.equal(modelOf(r), "claude-opus-5-5");
+    assert.equal(modelOf(r), "claude-opus-5-6");
     process.env.FOLDRUN_MODEL_CODE_TIERS = "fast=deepseek/deepseek-v4-flash,default=kimi/kimi-k3";
     r = door.routeOf("POST", "/v1/messages", body("foldrun/default"));
     assert.ok("provider" in r && r.provider === "moonshot");
@@ -1626,7 +1626,7 @@ test("foldrun/<tier>: foldrun code's tier words, from models.code.tiers, else th
     r = door.routeOf("POST", "/v1/messages", body("foldrun/fast"));
     assert.ok("provider" in r && r.provider === "deepseek");
     r = door.routeOf("POST", "/v1/messages", body("foldrun/max"));
-    assert.equal(modelOf(r), "claude-opus-5-5", "a tier left out keeps its Claude model");
+    assert.equal(modelOf(r), "claude-opus-5-6", "a tier left out keeps its Claude model");
     r = door.routeOf("POST", "/v1/messages", body("foldrun/huge"));
     assert.ok("error" in r && r.status === 400);
   } finally {

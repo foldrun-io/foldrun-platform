@@ -279,7 +279,7 @@ export async function deleteModelChoice(tenant: string): Promise<void> {
  *  `foldrun/max`, what foldrun code asks for, 20 Nov 2026): the operator's
  *  `models.code.tiers`, else the Claude model of that tier as before. Null:
  *  not a tier word; "": a tier word that is not one of the three. */
-const CODE_TIER_DEFAULTS = { fast: "claude-haiku-5-5", default: "claude-sonnet-5-5", max: "claude-opus-5-5" } as const;
+const CODE_TIER_DEFAULTS = { fast: "claude-haiku-5-5", default: "claude-sonnet-5-6", max: "claude-opus-5-6" } as const;
 export function codeTierModel(named: string): string | null {
   if (!named.toLowerCase().startsWith("foldrun/")) return null;
   const tier = named.slice("foldrun/".length).toLowerCase();
