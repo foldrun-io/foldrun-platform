@@ -334,6 +334,25 @@ const RUN_UPSERT_UNLESS_ENDED = RUN_UPSERT.replace(
   "updated_at = clock_timestamp()\n         WHERE run_records.status NOT IN ('completed', 'failed')\n         RETURNING",
 );
 if (RUN_UPSERT_UNLESS_ENDED === RUN_UPSERT) throw new Error("records-pg: the fenced run upsert was not built");
+// The run driver's claimed write (core writeRun's claim): written only while
+// the queue row of the run is still claimed by this drive's own claim token
+// ($11) — a driver stalled past the stale window, whose run another worker
+// has claimed since, is refused while the run is still live. FOR SHARE: a
+// claim, a stale sweep or a hand-back of that row waits for this write to
+// commit, so the next driver reads the record after it, never before it and
+// then overwritten. $12: and only while the stored run has not ended.
+const RUN_UPSERT_CLAIMED = `WITH held AS (
+         SELECT 1 FROM queue WHERE run_id = $3 AND claimed_by = $11 FOR SHARE),
+       up AS (
+         INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, finished_at, summary, record, updated_at)
+         SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::boolean, $7::text, $8::text, $9::jsonb, $10::jsonb, clock_timestamp() FROM held
+         ON CONFLICT (tenant, workspace, run_id) DO UPDATE SET
+           flow = EXCLUDED.flow, status = EXCLUDED.status, live = EXCLUDED.live,
+           started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,
+           summary = EXCLUDED.summary, record = EXCLUDED.record, updated_at = clock_timestamp()
+         WHERE NOT $12::boolean OR run_records.status NOT IN ('completed', 'failed')
+         RETURNING tenant, workspace, run_id)
+       SELECT pg_notify('${RUN_CHANNEL}', ${RUN_NOTIFY_PAYLOAD_SQL}) FROM up`;
 const runValues = (tenant: string, workspace: string, run: RunRecord, summary: RunSummary, live: boolean) => [
   tenant, workspace, run.id, run.flow ?? null, run.status, live, run.startedAt, run.finishedAt ?? null, JSON.stringify(summary), JSON.stringify(run),
 ];
@@ -550,6 +569,9 @@ export function pgRecords(opts: { routed?: boolean; stepStateOn?: () => boolean;
     },
     runPutUnlessEnded(tenant, workspace, run, summary, live) {
       return one(RUN_UPSERT_UNLESS_ENDED, runValues(tenant, workspace, run, summary, live)).rows.length === 1;
+    },
+    runPutClaimed(tenant, workspace, run, summary, live, claim, unlessEnded) {
+      return one(RUN_UPSERT_CLAIMED, [...runValues(tenant, workspace, run, summary, live), claim, unlessEnded]).rows.length === 1;
     },
     runGet(tenant, workspace, id) {
       const r = pgSyncOne("SELECT record FROM run_records WHERE tenant = $1 AND workspace = $2 AND run_id = $3", [tenant, workspace, id]);
