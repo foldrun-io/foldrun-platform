@@ -134,3 +134,44 @@ test("a driver whose claim another worker took while the run is live writes noth
   assert.deepEqual(end.steps.map((s) => s.result), ["B's a", "B's b"]);
   assert.deepEqual(calls, ["A:a", "B:a", "B:b"]);
 });
+
+// Boot recovery drops the job of a run that has ended — but not one a live
+// worker still holds: that driver may have saved the end and owe its last
+// save (finishedAt, the summary), which the claim fence refuses once the row
+// is gone. An unclaimed job of an ended run is dropped as before.
+test("boot recovery keeps a live claim on an ended run and drops an unclaimed one", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async (t) => {
+  const { registerPlatform, platform } = await import("../../foldrun-core/src/platform.ts");
+  const { pgRecords } = await import("../src/records-pg.ts");
+  const { orm } = await import("../src/db.ts");
+  const q = await import("../src/queue-db.ts");
+  const { recoverQueue } = await import("../src/queue.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-fence-"));
+  const prev = { data: process.env.FOLDRUN_DATA, records: platform.records };
+  process.env.FOLDRUN_DATA = root;
+  const port = pgRecords({ routed: false });
+  registerPlatform({ records: port });
+  const tenant = "claim-fence", workspace = "desk";
+  fs.mkdirSync(path.join(root, tenant, "workspaces", workspace, "runs"), { recursive: true });
+  fs.writeFileSync(path.join(root, tenant, "workspaces", workspace, "AGENTS.md"), `---\nname: ${workspace}\n---\n`);
+  await orm()!.execute("TRUNCATE queue");
+  t.after(async () => {
+    await orm()!.execute("TRUNCATE queue");
+    for (const id of ["run-held", "run-loose"]) port.runDelete(tenant, workspace, id);
+    registerPlatform({ records: prev.records });
+    if (prev.data === undefined) delete process.env.FOLDRUN_DATA;
+    else process.env.FOLDRUN_DATA = prev.data;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const at = new Date().toISOString();
+  for (const id of ["run-held", "run-loose"]) {
+    const rec = { id, flow: "f", status: "completed", startedAt: at, finishedAt: null, summary: "", steps: [] } as unknown as Parameters<typeof port.runPut>[2];
+    port.runPut(tenant, workspace, rec, { id, flow: "f", status: "completed", startedAt: at } as unknown as Parameters<typeof port.runPut>[3], false);
+    await q.enqueueDb({ runId: id, tenant, workspace });
+  }
+  assert.equal((await q.claimNextDb("worker-a/1"))?.runId, "run-held");
+  const rec = await recoverQueue();
+  assert.ok(rec.dropped.includes("run-loose"), "an unclaimed job of an ended run is dropped");
+  assert.ok(!rec.dropped.includes("run-held"), "a live claim is kept");
+  const left = (await orm()!.execute<{ run_id: string; claimed_by: string | null }>("SELECT run_id, claimed_by FROM queue ORDER BY run_id")).rows;
+  assert.deepEqual(left.map((r) => [r.run_id, r.claimed_by]), [["run-held", "worker-a/1"]]);
+});
