@@ -431,8 +431,8 @@ export async function switchMove(tx: Db, move: MoveOffer) {
       WHERE tenant=${target} AND workspace=${name} AND scope='workspace'`);
     await tx.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       VALUES (${source}, ${project}, ${"move-away:" + live.id}, ${actor})`);
-  } else for (const tenant of [source, target]) {
-    await tx.execute(sql`INSERT INTO platform_marks (tenant, kind, key, data) VALUES (${tenant}, 'organization-git-behind', '', 'true') ON CONFLICT DO NOTHING`);
+  } else for (const [tenant, folder] of [[source, project], [target, name]]) {
+    await tx.execute(sql`INSERT INTO platform_marks (tenant, kind, key, data) VALUES (${tenant}, 'organization-git-behind', ${"scope:" + folder}, 'true') ON CONFLICT DO NOTHING`);
   }
   await setPaused(target, name, { pause: {
     by: actor, reason: "Project move setup", since: new Date(live.execution.startedAt).toISOString(),

@@ -189,6 +189,78 @@ if (!url) {
     });
   });
 
+  for (const scenario of ["folder removed from main", "project pushed, not yet deployed"]) test(`Git catch-up touches only what changed while it was off: ${scenario}`, async t => {
+    const prior = process.env.FOLDRUN_GIT_ENABLED;
+    t.after(() => { if (prior === undefined) delete process.env.FOLDRUN_GIT_ENABLED; else process.env.FOLDRUN_GIT_ENABLED = prior; });
+    const { writeWorkspaceFile, workspaceDir, deleteWorkspaceAsync } = await import("../../foldrun-core/src/store.ts");
+    const { flushRevisions } = await import("../../foldrun-core/src/workspace-revisions.ts");
+    const { withGit } = await import("../src/git-rpc.ts");
+    const { organizationRepo, readBundle, publishBundle, pendingSource } = await import("../src/organization-repo.ts");
+    const { commitNextSource, stageSourceRevision } = await import("../src/organization-repo-source.ts");
+    const { db } = await import("../src/db.ts");
+    const tenant = T + "scope" + W;
+    const other = W + "other";
+    const fresh = W + "fresh";
+    t.after(async () => {
+      await db()!.query("DELETE FROM audit_log WHERE tenant=$1 AND action='repo.pushed'", [tenant]);
+      await db()!.query("DELETE FROM repo_push_jobs WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM organization_repo_outbox WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM organization_repos WHERE tenant=$1", [tenant]);
+      await db()!.query("DELETE FROM platform_marks WHERE tenant=$1", [tenant]);
+    });
+    for (const project of [W, other]) fs.mkdirSync(workspaceDir(tenant, project), { recursive: true });
+    const drain = async () => {
+      for (let i = 0; i < 20; i++) {
+        const left = await db()!.query(`SELECT 1 FROM organization_repo_outbox WHERE tenant=$1
+          UNION ALL SELECT 1 FROM platform_marks WHERE tenant=$1 AND kind='organization-git-behind'`, [tenant]);
+        if (!left.rowCount) break;
+        await commitNextSource().catch(() => {});
+      }
+    };
+    const main = () => withGit(null, new AbortController().signal, async git => {
+      const base = await organizationRepo(tenant);
+      await git.restore(await readBundle(base), base.mainSha!);
+      const at = (file: string) => git.command(["show", base.mainSha + ":projects/" + file]).then(b => b.toString(), () => null);
+      return { agents: await at(W + "/AGENTS.md"), other: await at(other + "/AGENTS.md"), fresh: await at(fresh + "/AGENTS.md") };
+    });
+    // A commit on main that no Project's revision made: a folder removed
+    // (its Project lives on), or a new Project pushed and awaiting deployment.
+    const commitOnMain = (project: string, files: { path: string; content: string }[], push: boolean) => withGit(null, new AbortController().signal, async git => {
+      const repo = await organizationRepo(tenant);
+      await git.restore(await readBundle(repo), repo.mainSha!);
+      await stageSourceRevision(git, project, files, files.length === 0);
+      const tree = (await git.command(["write-tree"])).toString().trim();
+      const sha = (await git.command(["commit-tree", tree, "-p", repo.mainSha!, "-m", "On main"])).toString().trim();
+      await git.command(["update-ref", "refs/heads/main", sha]);
+      await publishBundle(repo, sha, await git.bundle(), { actor: "test", projects: push ? [project] : [], push });
+    });
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    writeWorkspaceFile(tenant, W, "AGENTS.md", "Before");
+    writeWorkspaceFile(tenant, other, "AGENTS.md", "Other");
+    assert.equal((await flushRevisions()).pending, 0);
+    await drain();
+    assert.deepEqual(await main(), { agents: "Before\n", other: "Other\n", fresh: null });
+    const removed = scenario === "folder removed from main";
+    if (removed) await commitOnMain(other, [], false);
+    else await commitOnMain(fresh, [{ path: "AGENTS.md", content: "Pushed\n" }], true);
+
+    process.env.FOLDRUN_GIT_ENABLED = "false";
+    writeWorkspaceFile(tenant, W, "AGENTS.md", "Edited while off");
+    assert.equal((await flushRevisions()).pending, 0);
+    // The pushed Project's name is also one a removal while off names: its
+    // folder in main must still survive, its deployment being still to come.
+    if (!removed) await deleteWorkspaceAsync(tenant, fresh).catch(() => {});
+    assert.equal(await pendingSource(tenant), false, "with Git off nothing waits on the marks");
+    process.env.FOLDRUN_GIT_ENABLED = "true";
+    assert.equal(await pendingSource(tenant), true, "pushes, fetches and seeds wait until catch-up has queued the work");
+    await drain();
+    assert.equal(await pendingSource(tenant), false);
+    assert.deepEqual(await main(), removed
+      ? { agents: "Edited while off\n", other: null, fresh: null }
+      : { agents: "Edited while off\n", other: "Other\n", fresh: "Pushed\n" });
+    if (removed) assert.ok(fs.existsSync(workspaceDir(tenant, other)), "the Project itself lives on");
+  });
+
   test("a fresh pod recovers a push receipt after later revisions land", async () => {
     const store = await import("../../foldrun-core/src/store.ts");
     const wr = await import("../../foldrun-core/src/workspace-revisions.ts");

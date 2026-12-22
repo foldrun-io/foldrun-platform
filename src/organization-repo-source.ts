@@ -89,23 +89,26 @@ async function commitIndex(git: PrivateGit, base: RepoHead, author: string, mess
   return sha;
 }
 
-// After Git comes back on, restore skipped revisions before queuing the
-// current heads and removing folders whose Projects are still gone.
+// After Git comes back on, restore skipped revisions, then bring up to date
+// only the folders a mark names (`scope:<project>`, `disk:<project>`): what
+// changed while Git was off. A folder no mark names stays as main has it — it
+// may have been removed from main on purpose while its Project lives on — and
+// a Project with a push waiting for its deployment is never touched here:
+// main already holds that push, and its own revisions are restored one by one.
 async function catchUpMain(git: PrivateGit, base: RepoHead) {
   const tenant = base.tenant;
   const [behind] = await ormRequired().select({ tenant: platformMarks.tenant }).from(platformMarks)
     .where(and(eq(platformMarks.tenant, tenant), eq(platformMarks.kind, "organization-git-behind"))).limit(1);
   if (!behind) return;
   if ((await syncTenantFromHeads(tenant)).failed) throw new Error("Organization source unavailable");
-  const folders = (await git.command(["ls-tree", "-z", "--name-only", base.mainSha!, "projects/"])).toString().split("\0")
-    .filter(Boolean).map(entry => entry.slice("projects/".length));
+  const folders = new Set((await git.command(["ls-tree", "-z", "--name-only", base.mainSha!, "projects/"])).toString().split("\0")
+    .filter(Boolean).map(entry => entry.slice("projects/".length)));
   await tx(async db => {
     await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"organization-source:" + tenant}, 0))`);
     const live = new Set(listWorkspaceNames(tenant));
-    const gone = folders.filter(project => !live.has(project));
     // Restore deferred entries in their original order. A deleted revision
     // has no history row, while disk history has its own snapshot receipt.
-    const claimed = await db.execute<{ project: string | null }>(sql`WITH marks AS (
+    const claimed = await db.execute<{ key: string }>(sql`WITH marks AS (
       DELETE FROM platform_marks WHERE tenant=${tenant} AND kind='organization-git-behind' RETURNING key, data
     ), restored AS (
       INSERT INTO organization_repo_outbox (id, tenant, project, revision, author)
@@ -113,30 +116,33 @@ async function catchUpMain(git: PrivateGit, base: RepoHead) {
       FROM marks m LEFT JOIN workspace_revisions r ON r.tenant=${tenant} AND r.id=m.key
       WHERE r.id IS NOT NULL OR (m.key LIKE 'local:%' AND m.data->>'project' = ANY(${sql.param([...live, "@library"])}::text[]))
       ON CONFLICT (revision) DO NOTHING
-    ) SELECT DISTINCT CASE WHEN key LIKE 'disk:%' THEN substr(key, 6) END AS project FROM marks`);
-    if (!claimed.rowCount) return;
+    ) SELECT key FROM marks`);
+    const scopes = new Set<string>();
+    for (const { key } of claimed.rows) {
+      const scope = /^(?:scope|disk):(.+)$/.exec(key)?.[1];
+      if (scope) scopes.add(scope);
+    }
+    if (!scopes.size) return;
+    const waiting = await db.execute<{ project: string }>(sql`SELECT DISTINCT project FROM repo_push_jobs WHERE tenant=${tenant}
+      AND repo_id=${base.id} AND provider='foldrun' AND status IN ('queued','in_progress')`);
+    const pushed = new Set(waiting.rows.map(row => row.project));
+    const touched = [...scopes].filter(project => !pushed.has(project));
+    const gone = touched.filter(project => project !== "@library" && !live.has(project) && folders.has(project));
     if (gone.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       SELECT ${tenant}, project, 'move-away:' || gen_random_uuid()::text, 'system'
       FROM unnest(${sql.param(gone)}::text[]) AS folders(project)
       WHERE NOT EXISTS (SELECT 1 FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace' AND workspace=project)`);
-    // A disk rename leaves only the tenant marker. Seed missing folders
-    // alongside edited scopes, but never replace a pending push's tree.
-    const pending = sql`SELECT project FROM repo_push_jobs WHERE tenant=${tenant} AND repo_id=${base.id}
-      AND provider='foldrun' AND status IN ('queued','in_progress')`;
     if (!revisionJournalOn()) {
-      const disk = new Set([...live].filter(project => !folders.includes(project)));
-      for (const { project } of claimed.rows) {
-        if (project && (live.has(project) || project === "@library")) disk.add(project);
-      }
-      if (disk.size) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+      const disk = touched.filter(project => project === "@library" || live.has(project));
+      if (disk.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
         SELECT ${tenant}, project, 'disk:' || gen_random_uuid()::text, 'system'
-        FROM unnest(${sql.param([...disk])}::text[]) AS folders(project)
-        WHERE project NOT IN (${pending})`);
+        FROM unnest(${sql.param(disk)}::text[]) AS folders(project)`);
       return;
     }
-    await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
+    const projects = touched.filter(project => live.has(project));
+    if (projects.length) await db.execute(sql`INSERT INTO organization_repo_outbox (tenant, project, revision, author)
       SELECT tenant, workspace, revision_id, 'system' FROM workspace_heads WHERE tenant=${tenant} AND scope='workspace'
-        AND workspace NOT IN (${pending})
+        AND workspace = ANY(${sql.param(projects)}::text[])
       ON CONFLICT (revision) DO NOTHING`);
   });
 }

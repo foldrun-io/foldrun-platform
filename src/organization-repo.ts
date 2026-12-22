@@ -5,6 +5,7 @@ import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import { dataRoot } from "../../foldrun-core/src/paths.ts";
 import { s3Config, s3Request } from "../../foldrun-core/src/storage.ts";
 import { ormRequired, tx, type Db } from "./db.ts";
+import { setting } from "./settings.ts";
 import { platformMarks, auditLog, organizationRepos as repos, organizationRepoOutbox as outbox, repoPushJobs } from "./schema.ts";
 
 export type RepoHead = typeof repos.$inferSelect;
@@ -120,8 +121,14 @@ export async function readBundle(repo: RepoHead, signal?: AbortSignal) {
   return Buffer.from(await res.arrayBuffer());
 }
 
+/** Whether source is still on its way into main: queued outbox work, journal
+ *  entries not yet applied, or — with Git on — edits made while it was off
+ *  that catch-up has not queued yet (organization-git-behind). A push, land,
+ *  fetch or linked-branch seed waits for all of them, so none is built on, or
+ *  deploys over, a main that is behind. */
 export async function pendingSource(tenant: string, db: Db = ormRequired()) {
-  const result = await db.execute<{ pending: boolean }>(sql`SELECT
+  const behind = setting("git.enabled") ? sql`EXISTS (SELECT 1 FROM platform_marks WHERE tenant=${tenant} AND kind='organization-git-behind') OR` : sql``;
+  const result = await db.execute<{ pending: boolean }>(sql`SELECT ${behind}
     EXISTS (SELECT 1 FROM organization_repo_outbox WHERE tenant=${tenant}) OR
     EXISTS (SELECT 1 FROM revision_journal WHERE tenant=${tenant} AND NOT aside
       AND NOT (entry ? 'baseRev') AND NOT (entry @> '{"fromOrganizationGit":true}'::jsonb)) AS pending`);
