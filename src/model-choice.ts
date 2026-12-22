@@ -28,7 +28,7 @@ import { spentToday } from "./model-usage.ts";
 import { billing, type CustomerModelPrice } from "./billing.ts";
 import { edition } from "./ledger.ts";
 import { cloudPayerMark, knownFunded, knownUnfunded, toppedUpUsd, walletOnlyFunds, walletOnlyProvider, walletOnlyReason } from "./wallet-only.ts";
-import { offers, claudePoolReady, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
+import { offers, claudePoolReady, claudePoolFirst, bedrockOffer, managedBedrock, walletSupplyFor } from "./bedrock-catalogue.ts";
 import { bedrockInvokeEnabled, bedrockReady } from "./bedrock.ts";
 
 export type ModelSource = "own" | "foldrun";
@@ -778,7 +778,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
   // Only managed wallets check each model's pool eligibility below.
   // The API names models directly, so it needs no tier map.
-  const apiReady = new Set(hosted ? offeredProviders().filter(managed ? supplyCredentialSet : nonPoolCredentialSet) : []);
+  // A pool-first organization's Claude is the login pool's at every door,
+  // the platform-key lever's organizations too (cloudRule false, so not
+  // "managed"): its calls were served while GET /v1/models listed no Claude
+  // (dev, 22 Dec 2026).
+  const poolFirst = hosted && claudePoolFirst(tenant, "anthropic");
+  const apiReady = new Set(hosted ? offeredProviders().filter((p) => (managed || (poolFirst && p === "anthropic") ? supplyCredentialSet(p) : nonPoolCredentialSet(p))) : []);
   const operatorBacked = hosted && accountSupply(tenant, "run").kind === "none" && operatorUsesCatalogue(tenant, "messages");
   const platformCatalogue = operatorBacked && process.env.FOLDRUN_MODEL_DOOR === "1";
   if (hosted && !cloudRule && onSubscription(tenant)) ready.add("anthropic");
@@ -855,7 +860,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       ...(offer && (p.provider === "bedrock" || walletBedrockEnabled()) ? {
         walletSupply: supply,
         capabilities: offer.approval.capabilities ?? [], maxOutputTokens: offer.price.maxOutputTokens,
-      } : managed && supply === "login-pool" ? { walletSupply: supply } : {}),
+      } : (managed || poolFirst) && supply === "login-pool" ? { walletSupply: supply } : {}),
       model: p.model,
       ...(aliases ? { aliases } : {}),
       inputPerMTok: p.inputPerMTok,

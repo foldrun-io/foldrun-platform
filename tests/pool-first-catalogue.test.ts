@@ -37,6 +37,10 @@ if (!settings.settingDef(key)) settings.registerSettings([{ key, env: "FOLDRUN_W
 const dir = path.join(data, "operator", "accounts");
 fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(dir, "acme.json"), JSON.stringify({ plan: { anthropicViaGateway: true } }));
+// A pool-first organization that also holds the platform-key lever (dev's
+// own, 22 Dec 2026): not a managed wallet, its Claude still the pool's.
+fs.writeFileSync(path.join(dir, "lever.json"), JSON.stringify({ plan: { anthropicViaGateway: true } }));
+process.env.FOLDRUN_PLATFORM_KEY_ACCOUNTS = "lever";
 await settings.loadSettings();
 settings.setBedrockSnapshotForTest({ synced: "now", models: [] });
 
@@ -79,3 +83,11 @@ test("pool-only Claude is unavailable without cache prices", async t => {
   t.mock.method(billing(), "modelPriceList", () => [{ provider: "anthropic", model, ...incomplete }]);
   await assertPoolOnlyUnavailable();
 });
+
+test("a pool-first organization with the platform-key lever lists its Claude on the API too", async () => {
+  const rows = await apiCatalogueModels("lever");
+  assert.deepEqual(rows.map(m => m.id), ["anthropic/" + model]);
+  const [row] = (await foldrunModelsView("lever")).catalog;
+  assert.equal(row.api.available, true);
+});
+
