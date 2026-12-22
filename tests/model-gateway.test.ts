@@ -232,6 +232,18 @@ function fakeProvider() {
         res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
         return;
       }
+      // A Claude login Anthropic has revoked or disabled (two were banned, 22 Dec 2026).
+      if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-banned") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "OAuth token has been revoked." } }));
+        return;
+      }
+      // A 403 about the request, not the login (a model the plan cannot use).
+      if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-forbidden") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "permission_error", message: "Your plan does not include access to this model." } }));
+        return;
+      }
       if (req.url === "/v1/messages" && req.headers.authorization === "Bearer tok-used") {
         res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600) });
         res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }));
@@ -1521,6 +1533,39 @@ test("FOL-638: the operator's Claude login is the pool's pick — a used-up logi
     assert.ok(p.records[1].usage, "the answered call's tokens go to the login that carried it");
     const rows = await usage.callsOfRun("acme", "run-door");
     assert.equal(rows.length, 1, "metered once to the run, whatever login carried it");
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("a banned operator login (401) is told to the pool and the call goes on the next login; with none left, busy, never Anthropic's 401", async () => {
+  const p = operatorPool([{ login: "gone", token: "tok-banned" }, { login: "first", token: "tok-ok" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 200, await res.clone().text());
+    await res.text();
+    assert.deepEqual(up.seen.map((s) => s.headers.authorization), ["Bearer tok-banned", "Bearer tok-ok"]);
+    assert.deepEqual(p.picks, [[], ["gone"]]);
+    assert.deepEqual(p.records.map((r) => [r.login, r.status]), [["gone", 401], ["first", 200]]);
+    assert.equal((await usage.callsOfRun("acme", "run-door")).length, 1);
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+  const alone = operatorPool([{ login: "gone", token: "tok-banned" }]);
+  await withOperatorPool(alone, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 503);
+    const text = await res.text();
+    assert.match(text, /supply_busy/);
+    assert.doesNotMatch(text, /revoked|authentication_error/);
+    assert.equal(up.seen.length, 1);
+  }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
+});
+
+test("a 403 about the request (not the login) is not a banned login: the pool moves nothing and the caller gets it as it came", async () => {
+  const p = operatorPool([{ login: "first", token: "tok-forbidden" }, { login: "second", token: "tok-ok" }]);
+  await withOperatorPool(p, () => withDoorLease("operator", async ({ url, up }) => {
+    const res = await anthropicCall(url);
+    assert.equal(res.status, 403);
+    assert.match(await res.text(), /permission_error/);
+    assert.equal(up.seen.length, 1, "no second login is tried");
+    assert.deepEqual(p.picks, [[]], "the pool was not asked for another login");
   }, { metered: true, operator: { kind: "login", value: "tok-file" } }));
 });
 

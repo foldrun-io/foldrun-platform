@@ -1025,7 +1025,7 @@ for (const scenario of ["off", "prewarm", "invalid stream", "test direct", "test
   });
 }
 
-for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", "unpriced", "offer", "fallback"]) {
+for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", "unpriced", "offer", "fallback", "banned", "banned-fallback", "banned-alone"]) {
   test(`managed wallet Claude — ${scenario}`, async t => {
     await enableWalletBedrock(t);
     if (scenario !== "off") await switchGateway(t);
@@ -1038,7 +1038,8 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
     const { setBedrockSnapshotForTest } = await import("../src/settings.ts");
     const { setBedrockCredentialsForTests } = await import("../src/bedrock.ts");
     const id = "anthropic.claude-x-v1:0", target = "us." + id;
-    const offered = scenario === "offer" || scenario === "fallback";
+    const offered = scenario === "offer" || scenario === "fallback" || scenario === "banned-fallback";
+    const banned = scenario.startsWith("banned");
     const rates = (n: number) => ({ inputPerMTok: n, outputPerMTok: n, cacheReadPerMTok: n, cacheWritePerMTok: n });
     const value = JSON.stringify(offered ? { [id]: { model: message.model, target, enabled: true, verified: true,
       destinations: ["arn"], maxOutputTokens: 8000, cost: rates(1), sell: rates(2) } } : {});
@@ -1068,15 +1069,18 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
       return;
     }
     const attempts: string[] = [];
+    const recorded: [string, number][] = [];
     door.setGatewayLoginPoolForTests(() => ({
       async pick() { assert.fail("legacy pick"); },
       async acquire(_who, route) {
         attempts.push(route.supply);
         assert.equal(route.payer, "wallet");
         if (scenario === "busy") return { refuse: { status: 503, supply: true, message: "busy" } };
+        // A banned login is set aside by the pool: the next pick is another, or none.
+        if (banned && recorded.length) return scenario === "banned" ? { login: "two", token: "pool-token-two" } : { refuse: { status: 503, supply: true, message: "busy" } };
         return { login: "one", token: "pool-token" };
       },
-      async record() {}, shareOf: async () => null,
+      async record(_who, c) { recorded.push([c.login, c.status]); }, shareOf: async () => null,
     }));
     t.mock.method(hop_, "fetch", async (url: string, init: RequestInit) => {
       if (url.includes("bedrock-runtime")) {
@@ -1085,7 +1089,9 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
         return Response.json({ message: "denied" }, { status: 403 });
       }
       attempts.push("pool");
-      assert.equal(new Headers(init.headers).get("authorization"), "Bearer pool-token");
+      const auth = new Headers(init.headers).get("authorization");
+      if (banned && auth === "Bearer pool-token") return Response.json({ type: "error", error: { type: "authentication_error", message: "OAuth token has been revoked." } }, { status: scenario === "banned-fallback" ? 403 : 401 });
+      assert.equal(auth, banned ? "Bearer pool-token-two" : "Bearer pool-token");
       if (scenario === "overloaded" || scenario === "fallback") return new Response("", { status: 529 });
       if (scenario === "used") return new Response("", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
       return Response.json({ type: "message", usage: { input_tokens: 10, output_tokens: 5 } });
@@ -1097,6 +1103,17 @@ for (const scenario of ["admission", "ok", "busy", "overloaded", "used", "off", 
       assert.equal(r.body.error.code, "model_unavailable");
       assert.deepEqual(attempts, []);
       assert.deepEqual(rows, []);
+      return;
+    }
+    if (banned) {
+      // Never Anthropic's 401/403: another login, else Bedrock, else busy.
+      assert.deepEqual(attempts, ["login-pool-then-bedrock", "pool", "login-pool-then-bedrock", ...scenario === "banned" ? ["pool"] : scenario === "banned-fallback" ? ["bedrock"] : []]);
+      assert.deepEqual(recorded[0], ["one", scenario === "banned-fallback" ? 403 : 401]);
+      assert.equal(r.status, scenario === "banned" ? 200 : 503, JSON.stringify(r.body));
+      if (scenario === "banned-alone") assert.equal(r.body.error.code, "supply_busy");
+      assert.equal(rows.length, 1);
+      assert.notEqual(rows[0].status, "open");
+      if (scenario !== "banned") assert.equal(rows[0].costUsd, 0);
       return;
     }
     assert.deepEqual(attempts, ["login-pool-then-bedrock", ...scenario === "busy" ? [] : ["pool"], ...scenario === "fallback" ? ["bedrock"] : []]);
