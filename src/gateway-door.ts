@@ -2982,7 +2982,8 @@ async function serveServerTools(req: http.IncomingMessage, res: http.ServerRespo
   // customers, a run, or a batch nobody is watching (owner, 22 Dec 2026).
   if (fromPersonsClaudeCode(req.headers["user-agent"]) && !opts.fromLease && !opts.customer && !who.requireCustomer && !opts.batch) {
     runners.person = true;
-    runners.lowCredits = async () => (await billing().lowCreditsNotice?.(who.tenant)) ?? null;
+    runners.lowCredits = async () => (await billing().lowCreditsNotice?.(who.tenant, who.wide === true)) ?? null;
+    runners.lowCreditsUnsaid = async () => { await billing().lowCreditsUnsaid?.(who.tenant); };
   }
   // model_debate and code_review (FOL-416, FOL-417): one call to a
   // model of another provider, made through this same door — admitted, held
@@ -5332,13 +5333,14 @@ export function fromClaudeCode(userAgent: string | string[] | undefined): boolea
   return typeof ua === "string" && /^claude-(cli|code)\//i.test(ua.trim());
 }
 
-/** Claude Code with a person at it. An app built on the Agent SDK, and
- *  `claude -p` in a script, send the same client with an `sdk-…` entry
- *  point (`claude-cli/2.1.3 (external, sdk-ts)`): those answers may go to
- *  somebody else. */
+/** Claude Code with a person at it: the terminal, the editor extension or
+ *  the desktop app, by the entry point it names (`claude-cli/2.1.3
+ *  (external, cli)`). An app on the Agent SDK, `claude -p`, a GitHub action
+ *  and a scheduled workload name another: their answers may go to somebody
+ *  else, so an entry point not known here is no person. */
 export function fromPersonsClaudeCode(userAgent: string | string[] | undefined): boolean {
   const ua = Array.isArray(userAgent) ? userAgent[0] : userAgent;
-  return fromClaudeCode(ua) && !/\bsdk\b/i.test(ua!);
+  return fromClaudeCode(ua) && /^\S+ \([a-z]+, (cli|claude-vscode|claude-desktop)[,)]/i.test(ua!.trim()) && !/\bworkload\//i.test(ua!);
 }
 
 /** A Messages body whose system prompt opens with Claude Code's identity

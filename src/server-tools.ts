@@ -281,6 +281,8 @@ export interface ToolRunners {
   person?: boolean;
   /** The low-credits sentence, at most once a day per organization; null when there is nothing to say. */
   lowCredits?(): Promise<string | null>;
+  /** The model was never given it (its next call was refused, the caller left): it may be said again today. */
+  lowCreditsUnsaid?(): Promise<void>;
   creditError?(name: string): Promise<import("./billing.ts").CreditError | null | undefined>;
   /** web_browse (FOL-313): one browse job (browse-jobs.ts). Absent: refused as unavailable. */
   /** ctx.startMs: a shorter wait for the browser, for a caller whose
@@ -1699,8 +1701,10 @@ const validMcpInput = (input: unknown): input is Json => input !== null && typeo
 async function lowCreditsBlocks(runners: ToolRunners, paidToolRan: boolean): Promise<Block[]> {
   if (!runners.person || !runners.lowCredits || !paidToolRan) return [];
   const said = await runners.lowCredits().catch(() => null);
-  return said ? [{ type: "text", text: `Note from the service, not from a tool result: ${said} Finish the user's request, then tell them this once, with the link.` }] : [];
+  return said ? [{ type: "text", text: `Note from the service, not from a tool result: ${said} Tell the user this in your next message, with the link, then carry on with their request.` }] : [];
 }
+
+const freeNotice = async (runners: ToolRunners): Promise<void> => void await runners.lowCreditsUnsaid?.().catch(() => {});
 
 /** Runs one server tool call: limits, inputs, the domain lists, the URL
  *  rule for fetch, then the rung. Shared by both loops. `ran` counts calls
@@ -2143,8 +2147,12 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
   const maxRounds = opts.maxRounds ?? MAX_ROUNDS;
   const done = (status: number, b: Buffer): LoopResult => ({ status, body: b, headers, ran: st.ran, vias: [...st.vias] });
 
+  let unsaid = false; // a low-credits line waits on the next call
   for (let round = saved?.round ?? 0; round < maxRounds; round++) {
-    if (opts.isGone?.()) break;
+    if (opts.isGone?.()) {
+      if (unsaid) await freeNotice(runners);
+      break;
+    }
     const pending = round === saved?.round ? saved.pendingTools : undefined;
     const foundAtStart = pending?.foundAtStart ?? (opts.batch ? [...st.found] : []);
     const tools = given.now(pending ? { ...st, found: new Set(foundAtStart) } : st);
@@ -2160,6 +2168,8 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
     if (!msg) {
       const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo }, extras);
       headers = reply.headers;
+      if (unsaid && reply.status !== 200) await freeNotice(runners);
+      unsaid = false;
       if (reply.status !== 200) {
         if (opts.batch && round > 0) opts.batch.continuation = checkpoint();
         return done(reply.status, reply.body);
@@ -2211,7 +2221,9 @@ export async function runServerToolLoop(body: Json, configs: ServerToolConfig[],
       roundResults.push({ type: "tool_result", tool_use_id: prov, content: toolResultContent(result, result.block), ...(result.isError ? { is_error: true } : {}) });
     }
     if (theirs) return finish("tool_use");
-    if (round + 1 < maxRounds) roundResults.push(...await lowCreditsBlocks(runners, paidToolRan));
+    const low = round + 1 < maxRounds && !opts.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan) : [];
+    unsaid = low.length > 0;
+    roundResults.push(...low);
     convo.push({ role: "assistant", content: roundAssistant }, { role: "user", content: roundResults });
   }
   return finish("pause_turn");
@@ -2315,11 +2327,17 @@ export async function runServerToolLoopStream(
   let stop: string | null = null;
   let stopSequence: unknown = null;
 
+  let unsaid = false; // a low-credits line waits on the next call
   for (let round = 0; round < maxRounds; round++) {
-    if (out.isGone?.()) return result();
+    if (out.isGone?.()) {
+      if (unsaid) await freeNotice(runners);
+      return result();
+    }
     const tools = given.now(st);
     byName = new Map([...all].filter(([n]) => given.shown.has(n)));
     const reply = await call({ ...(round === 0 ? lowered : laterChoice(lowered)), tools, messages: convo });
+    if (unsaid && reply.status !== 200) await freeNotice(runners);
+    unsaid = false;
     if (reply.status !== 200) {
       const chunks: Buffer[] = [];
       for await (const c of reply.chunks) chunks.push(c);
@@ -2483,7 +2501,9 @@ export async function runServerToolLoopStream(
       stop = "tool_use";
       break;
     }
-    if (round + 1 < maxRounds) results.push(...await lowCreditsBlocks(runners, paidToolRan));
+    const low = round + 1 < maxRounds && !out.isGone?.() ? await lowCreditsBlocks(runners, paidToolRan) : [];
+    unsaid = low.length > 0;
+    results.push(...low);
     convo.push({ role: "assistant", content: ordered.map((b) => b.block) }, { role: "user", content: results });
     stop = "pause_turn";
   }

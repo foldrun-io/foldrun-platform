@@ -171,7 +171,7 @@ export async function reserveAdmission(
    *  rollback (topUpsOnlyHeldUsd). Absent: the rule now. */
   claudeOnly?: boolean,
 ): Promise<string | null> {
-  return reserve(tenant, workspace, flow, payer, claudeOnly).catch((err) => creditFailure(tenant, err, flow ?? undefined));
+  return reserve(tenant, workspace, flow, payer, claudeOnly).catch((err) => creditFailure(tenant, err, flow ?? undefined, true));
 }
 
 async function reserve(tenant: string, workspace: string, flow: string | null | undefined, payer: string | null, claudeOnly?: boolean): Promise<string | null> {

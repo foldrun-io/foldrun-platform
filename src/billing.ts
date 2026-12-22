@@ -550,11 +550,14 @@ export type CreditError = {
 };
 
 export interface Billing {
-  creditError?(tenant: string, name?: string, claude?: boolean): Promise<CreditError>;
+  creditError?(tenant: string, name?: string, claude?: boolean, /** `name` is a run's own (a flow's), so never read as a tool's. */ run?: boolean): Promise<CreditError>;
   /** One sentence for a person whose credits are running low, or null. Asked
    *  after a platform tool ran; it answers at most once a day per
-   *  organization, so asking claims the day (owner, 22 Dec 2026). */
-  lowCreditsNotice?(tenant: string): Promise<string | null>;
+   *  organization, so asking claims the day (owner, 22 Dec 2026). `amount`
+   *  false: a key that may not read the balance gets no figure. */
+  lowCreditsNotice?(tenant: string, amount: boolean): Promise<string | null>;
+  /** The line was not delivered: the day is free again. */
+  lowCreditsUnsaid?(tenant: string): Promise<void>;
   /** True when this install charges for runs (FOLDRUN_BILLING=1). */
   enabled(): boolean;
 
