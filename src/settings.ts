@@ -178,6 +178,59 @@ export function dayError(v: string): string | null {
   return !v || (Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v) ? null : `${v} is not a day on the calendar`;
 }
 
+/** Where a wallet-paid Claude call may go, in the order tried (22 Dec
+ *  2026): `api` the platform's Anthropic API key, `bedrock` the approved
+ *  Bedrock target, `pool` the Claude login pool (only for an organization
+ *  with "Anthropic via gateway" on). Empty: as before this setting. */
+export type ClaudeRoute = "api" | "bedrock" | "pool";
+const CLAUDE_ROUTES: readonly ClaudeRoute[] = ["api", "bedrock", "pool"];
+const ROUTE_ORG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+function routeList(v: string): ClaudeRoute[] | string {
+  const parts = v.split(",").map((x) => x.trim());
+  if (parts.some((x) => !CLAUDE_ROUTES.includes(x as ClaudeRoute))) return `"${v}" names a route that is not api, bedrock or pool`;
+  if (new Set(parts).size !== parts.length) return `"${v}" names a route twice`;
+  return parts as ClaudeRoute[];
+}
+export function claudeRouteError(v: string): string | null {
+  if (!v.trim()) return null;
+  const got = routeList(v);
+  return typeof got === "string" ? got : null;
+}
+function routeOrgs(v: string): Map<string, ClaudeRoute[]> | string {
+  const out = new Map<string, ClaudeRoute[]>();
+  for (const entry of v.split(";").map((x) => x.trim()).filter(Boolean)) {
+    const at = entry.indexOf("=");
+    const org = entry.slice(0, at).trim();
+    if (at < 1 || !ROUTE_ORG.test(org)) return `"${entry}" is not organization=route,route`;
+    if (out.has(org)) return `${org} is named twice`;
+    const list = entry.slice(at + 1).trim();
+    const got = list ? routeList(list) : [];
+    if (typeof got === "string") return got;
+    out.set(org, got);
+  }
+  return out;
+}
+export function claudeRouteOrgsError(v: string): string | null {
+  const got = routeOrgs(v);
+  return typeof got === "string" ? got : null;
+}
+
+/** The order for one organization: its own line in
+ *  models.claude_route_orgs (an empty one: as before), else
+ *  models.claude_route; null when neither says, which keeps the routing
+ *  as it was. */
+export function claudeRouteOrder(tenant: string): ClaudeRoute[] | null {
+  const orgs = routeOrgs(String(setting("models.claude_route_orgs") ?? ""));
+  if (typeof orgs !== "string" && orgs.has(tenant)) {
+    const own = orgs.get(tenant)!;
+    return own.length ? own : null;
+  }
+  const all = String(setting("models.claude_route") ?? "").trim();
+  if (!all) return null;
+  const got = routeList(all);
+  return typeof got === "string" ? null : got;
+}
+
 /** Every key the open platform reads. The hosted build adds its own with
  *  registerSettings (foldrun-admin settings-hosted.ts). */
 export const OPEN_SETTINGS: SettingDef[] = [
@@ -407,6 +460,8 @@ export const OPEN_SETTINGS: SettingDef[] = [
   { key: "models.supply.enabled", env: "FOLDRUN_MODEL_SUPPLY", type: "boolean", default: false, group: "billing", label: "foldrun's models", help: "Organizations may choose to run on the platform's model keys, billed per call from the price list. Off: nobody can, and calls on a lease already in use are refused.", confirm: "on", owner: true },
   { key: "models.supply.providers", env: "FOLDRUN_MODEL_SUPPLY_PROVIDERS", type: "string", pattern: SUPPLY_LIST, maxLength: 128, default: "anthropic,openai,gemini,deepseek,moonshot,zai,qwen,minimax,mimo,bedrock", group: "billing", label: "Providers offered", help: "Comma-separated: anthropic, openai, gemini, deepseek, moonshot, zai, qwen, minimax, mimo, bedrock. One is offered only where the platform can carry its calls (its key, a login, or for bedrock the gateway's own AWS role) and (except anthropic) its tiers are set.", owner: true },
   // Paid from wallet top-ups only (owner, 10 Dec 2026: "make sure they can use those models if only they have wallet balance not out of subscription"): wallet-only.ts.
+  { key: "models.claude_route", env: "FOLDRUN_CLAUDE_ROUTE", consoleOnly: true, type: "string", check: claudeRouteError, maxLength: 32, default: null, group: "billing", label: "Wallet Claude: route order", help: "Where a Claude call paid from the wallet goes, in order, comma-separated: api (the platform's Anthropic API key, under model keys), bedrock (the approved Bedrock target), pool (the Claude login pool, only for an organization with Anthropic via gateway on). A call refused or busy before any output goes on to the next. Empty: as before (Bedrock, or the pool first for Anthropic via gateway).", confirm: "always", owner: true },
+  { key: "models.claude_route_orgs", env: "FOLDRUN_CLAUDE_ROUTE_ORGS", consoleOnly: true, type: "string", check: claudeRouteOrgsError, maxLength: 4000, default: null, group: "billing", label: "Wallet Claude: route order per organization", help: "organization=api,bedrock,pool; another=pool,api — one organization's own order, in place of the route order above. organization= (nothing after it): as before for that organization.", confirm: "always", owner: true },
   { key: "models.supply.wallet_only", env: "FOLDRUN_MODEL_SUPPLY_WALLET_ONLY", type: "string", pattern: WALLET_ONLY_LIST, maxLength: 128, default: "openai,bedrock", group: "billing", label: "Providers requiring credits", help: "Providers requiring a credit balance before a call. All non-Claude models use credits, including credits granted for the period. Only direct Claude messages on /v1/messages qualify for subscription credit.", confirm: "always", owner: true },
   { key: "models.supply.anthropic.tiers", env: "FOLDRUN_MODEL_SUPPLY_ANTHROPIC_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "Anthropic tiers", help: "fast=<model id>,default=<model id>,max=<model id>, and a family's own id where it is not its tier's (fable=claude-fable-5-2: without it, fable runs on max). Empty: the runtime's own Claude models.", owner: true },
   { key: "models.supply.openai.tiers", env: "FOLDRUN_MODEL_SUPPLY_OPENAI_TIERS", type: "string", pattern: SUPPLY_TIER_MAP, maxLength: 300, default: null, group: "billing", label: "OpenAI tiers", help: "fast=<model id>,default=<model id>,max=<model id>. Empty: OpenAI is not offered.", owner: true },
