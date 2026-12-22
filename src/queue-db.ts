@@ -24,6 +24,7 @@ import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { orm, ormRequired, tx, type Db } from "./db.ts";
 import { isDeletionFence } from "./organization-deletion.ts";
 import { queue } from "./schema.ts";
+import { claimDigest } from "../../foldrun-core/src/store.ts";
 
 export interface QueueJobRow {
   tenant: string;
@@ -196,10 +197,15 @@ export async function claimNextDb(owner: string, defaultAccountCap = 0): Promise
   // not reach into a WITH query either, so the count lives there and the
   // lock is FOR UPDATE OF q alone (postgresql.org/docs/current/sql-select.html,
   // The Locking Clause).
+  // The claim fence: the run's record takes this claim's digest in the claim
+  // itself (core claimDigest, what the drive stamps on each save). A takeover
+  // then changes it at once, so a stop that lands before the new driver's
+  // first save still tells the stale drive from the new one (independent
+  // review, 23 Dec 2026). A run with no record row yet is left as it is.
   const { rows } = await q.execute<ClaimedRow>(sql`
     WITH load AS (
       SELECT tenant, count(*)::int AS n FROM queue WHERE claimed_at IS NOT NULL GROUP BY tenant
-    )
+    ), claimed AS (
     UPDATE queue SET claimed_at = now(), claimed_by = ${owner}, resume_requested = false
      WHERE id = (
        SELECT q.id FROM queue q
@@ -216,7 +222,14 @@ export async function claimNextDb(owner: string, defaultAccountCap = 0): Promise
         LIMIT 1
      )
        AND claimed_at IS NULL
-     RETURNING tenant, workspace, run_id, model_override, tags, not_before`).catch(err => {
+     RETURNING tenant, workspace, run_id, model_override, tags, not_before
+    ), stamped AS (
+      UPDATE run_records r SET record = jsonb_set(r.record, '{driverClaim}', to_jsonb(${claimDigest(owner)}::text))
+        FROM claimed c
+       WHERE r.tenant = c.tenant AND r.workspace = c.workspace AND r.run_id = c.run_id
+       RETURNING 1
+    )
+    SELECT tenant, workspace, run_id, model_override, tags, not_before FROM claimed`).catch(err => {
     if (isDeletionFence(err)) return { rows: [] };
     throw err;
   });

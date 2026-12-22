@@ -397,3 +397,89 @@ test("a stop after a takeover: the stale driver is superseded and writes nothing
   assert.equal(calls, 2, "no further step started");
   assert.deepEqual(told, ["A"], "B was never superseded");
 });
+
+// A stop between a takeover's claim and its first save (independent review,
+// 23 Dec 2026). A has saved under its claim, so the record carries A's
+// digest; A stalls, its claim goes stale and B claims the run. Before B has
+// saved anything a person stops the run and the stop's settle takes the
+// queue row. Before the fix the record still carried A's digest, so both
+// drives took it for their own: both passed the stop branch as its holder,
+// and both workers ran the after-run work. The claim now puts B's digest on
+// the record in the claim itself, so only B is the holder.
+test("a stop between a takeover's claim and its first save: only the new claimant is the holder", { skip: url ? false : "set FOLDRUN_TEST_DATABASE_URL to run against Postgres" }, async (t) => {
+  const { createFlowRun, driveRun } = await import("../../foldrun-core/src/runner.ts");
+  const { readRun, writeRun } = await import("../../foldrun-core/src/store.ts");
+  const { registerPlatform, platform } = await import("../../foldrun-core/src/platform.ts");
+  const { pgRecords } = await import("../src/records-pg.ts");
+  const { orm } = await import("../src/db.ts");
+  const q = await import("../src/queue-db.ts");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foldrun-claim-stop-early-"));
+  const prev = { data: process.env.FOLDRUN_DATA, iso: process.env.FOLDRUN_RUN_ISOLATION };
+  const prevPlatform = { isolation: platform.isolation, sandboxResumable: platform.sandboxResumable, records: platform.records };
+  const tenant = "claim-fence", workspace = "desk";
+  process.env.FOLDRUN_DATA = root;
+  process.env.FOLDRUN_RUN_ISOLATION = "fake";
+  const port = pgRecords({ routed: false });
+  await orm()!.execute("TRUNCATE queue");
+  let runId = "";
+  t.after(async () => {
+    await orm()!.execute("TRUNCATE queue");
+    if (runId) port.runDelete(tenant, workspace, runId);
+    registerPlatform(prevPlatform);
+    for (const [k, v] of [["FOLDRUN_DATA", prev.data], ["FOLDRUN_RUN_ISOLATION", prev.iso]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const ws = path.join(root, tenant, "workspaces", workspace);
+  fs.mkdirSync(path.join(ws, "runs"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "AGENTS.md"), `---\nname: ${workspace}\n---\n`);
+  for (const a of ["a", "b"]) {
+    fs.mkdirSync(path.join(ws, "agents", a), { recursive: true });
+    fs.writeFileSync(path.join(ws, "agents", a, "agent.md"), `---\nname: ${a}\ndescription: ${a}\n---\n\nDo it.\n`);
+  }
+
+  let calls = 0;
+  const told: string[] = [];
+  let bCopy: ReturnType<typeof readRun> = null;
+  type Fake = NonNullable<typeof platform.isolation>[string];
+  const fake: Fake = async (args) => {
+    const agent = String(args.input.agentRel).split("/").pop()!;
+    calls++;
+    if (calls === 1) {
+      // A stalled: its claim is handed back and B claims the run, reading it as its worker does.
+      assert.equal(await q.recoverStaleDb(0), 1);
+      assert.equal((await q.claimNextDb("worker-b/1"))?.runId, runId);
+      bCopy = readRun(tenant, workspace, runId);
+      // Before B saves anything, a person stops the run: stopRun's record, then the settle takes the queue row.
+      const stopped = readRun(tenant, workspace, runId)!;
+      stopped.status = "failed";
+      stopped.stopRequested = true;
+      stopped.finishedAt = new Date().toISOString();
+      stopped.steps[1].status = "skipped";
+      writeRun(tenant, workspace, stopped);
+      assert.deepEqual(await q.takeJobDb(runId, { tenant, workspace }), { claimed: true });
+      return { status: "completed", result: `A's ${agent}`, costUsd: 0 };
+    }
+    return { status: "completed", result: `B's ${agent}`, costUsd: 0 };
+  };
+  registerPlatform({ isolation: { fake }, sandboxResumable: () => false, records: port });
+
+  const run = createFlowRun(tenant, workspace, [
+    { agent: "a", instruction: "first", group: 1, optional: false },
+    { agent: "b", instruction: "second", group: 2, optional: false },
+  ], "f", "running");
+  runId = run.id;
+  await q.enqueueDb({ runId, tenant, workspace });
+  assert.equal((await q.claimNextDb("worker-a/1"))?.runId, runId);
+
+  await driveRun(tenant, workspace, readRun(tenant, workspace, runId)!, null, [], { claim: "worker-a/1", onSuperseded: () => told.push("A") });
+  assert.ok(bCopy, "B claimed the run mid-step");
+  await driveRun(tenant, workspace, bCopy!, null, [], { claim: "worker-b/1", onSuperseded: () => told.push("B") });
+  assert.deepEqual(told, ["A"], "only the stale drive is superseded: the after-run work runs once, on B's worker");
+  const end = readRun(tenant, workspace, runId)!;
+  assert.equal(end.status, "failed");
+  assert.notEqual(end.steps[0].result, "A's a", "A wrote nothing over the stopped run");
+});
