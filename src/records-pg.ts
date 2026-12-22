@@ -337,12 +337,15 @@ if (RUN_UPSERT_UNLESS_ENDED === RUN_UPSERT) throw new Error("records-pg: the fen
 // The run driver's claimed write (core writeRun's claim): written only while
 // the queue row of the run is still claimed by this drive's own claim token
 // ($11) — a driver stalled past the stale window, whose run another worker
-// has claimed since, is refused while the run is still live. FOR SHARE: a
-// claim, a stale sweep or a hand-back of that row waits for this write to
-// commit, so the next driver reads the record after it, never before it and
-// then overwritten. $12: and only while the stored run has not ended.
+// has claimed since, is refused while the run is still live. $12: and only
+// while the stored run has not ended. No FOR SHARE on the queue row: this
+// write runs on the sync bridge, and a transaction of the same process that
+// holds that row (the shared-agent finisher) would wait on the blocked
+// thread until the records timeout. The window it leaves is one write: a
+// write begun just before the next driver's claim commits still lands, and
+// that driver's first save, at its start, writes over it.
 const RUN_UPSERT_CLAIMED = `WITH held AS (
-         SELECT 1 FROM queue WHERE run_id = $3 AND claimed_by = $11 FOR SHARE),
+         SELECT 1 FROM queue WHERE run_id = $3 AND claimed_by = $11),
        up AS (
          INSERT INTO run_records (tenant, workspace, run_id, flow, status, live, started_at, finished_at, summary, record, updated_at)
          SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::boolean, $7::text, $8::text, $9::jsonb, $10::jsonb, clock_timestamp() FROM held
