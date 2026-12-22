@@ -16,6 +16,15 @@ export async function rememberMoveCutover(store: BlobStore, move: MoveOffer) {
   if (!(await readAll(store, key)).equals(body)) throw new Error("The project move restore witness does not match the move.");
 }
 
+/** Whether a booting pod checks the moves' witnesses: only one that serves
+ *  projects (web, worker, the one-process shape), and only while project
+ *  moves can run. Off, no move writes a witness; the egress, gateway and
+ *  assistant pods serve no project and their roles may not list the store
+ *  (prod, 22 Dec 2026: every egress pod exited at boot on that listing). */
+export function moveRestoreCheckApplies(role: string, moveExecutionOn: boolean): boolean {
+  return moveExecutionOn && (role === "web" || role === "worker" || role === "all");
+}
+
 export async function verifyProjectMoveRestore(store: BlobStore & Pick<BlobSweeper, "list">, lookup = readMove) {
   if (store.kind !== "s3") return;
   if (!store.list) throw new Error("Project move restore verification requires object listing.");
