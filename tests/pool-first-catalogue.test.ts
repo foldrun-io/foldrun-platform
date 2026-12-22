@@ -114,3 +114,32 @@ test("a lever organization with a plan lists the Claude its plan pays, with no p
   assert.equal(row.api.available, true);
   assert.equal(row.api.covered, true);
 });
+
+// The platform's Anthropic API key in the route order (models.claude_route,
+// 22 Dec 2026): Claude with no Bedrock offer is listed on it, to any
+// organization the order covers; off for one whose own line is empty.
+test("the route order lists Claude without a Bedrock offer on the platform's API key", async t => {
+  const keys = await import("../src/model-keys.ts");
+  const old = settings.readSettingsFile();
+  const at = new Date().toISOString();
+  const write = async (rows: { key: string; value: string }[]) => {
+    settings.writeSettingsFile([{ key, value: true, version: 1, updatedAt: at, updatedBy: "owner" },
+      ...rows.map(r => ({ ...r, version: 1, updatedAt: at, updatedBy: "owner" }))]);
+    await settings.loadSettings();
+  };
+  t.after(async () => { keys.resetModelKeysForTests(); settings.writeSettingsFile(old); await settings.loadSettings(); });
+  keys.resetModelKeysForTests();
+  await keys.setModelKey("anthropic", "sk-anthropic-platform-0123456789", "operator:test");
+  await write([{ key: "models.claude_route", value: "api,bedrock" }, { key: "models.claude_route_orgs", value: "acme=pool,api; lever=" }]);
+  const [other] = (await foldrunModelsView("other")).catalog;
+  assert.equal(other.walletSupply, "api");
+  assert.equal(other.available, true);
+  assert.deepEqual((await apiCatalogueModels("other")).map(m => [m.id, m.walletSupply]), [["anthropic/" + model, "api"]]);
+  // Pool first in its own order: still the pool's.
+  assert.equal((await foldrunModelsView("acme")).catalog[0].walletSupply, "login-pool");
+  // An empty line: as before.
+  assert.equal((await foldrunModelsView("lever")).catalog[0].walletSupply, "login-pool");
+  // No key: not offered on it.
+  await keys.setModelKey("anthropic", null, "operator:test");
+  assert.equal((await foldrunModelsView("other")).catalog[0].walletSupply, undefined);
+});

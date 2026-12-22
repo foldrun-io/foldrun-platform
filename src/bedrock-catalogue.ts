@@ -199,8 +199,13 @@ export function claudePoolFirst(tenant: string, provider: string) {
 
 /** Discovery needs a usable pool and a callable price only when there is
  * no Bedrock fallback. Admission quotes the request separately. */
-export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean) {
+/** `api`: where the organization's route order (models.claude_route) names
+ *  the platform's Anthropic API key and the key is set — "first" when the
+ *  order puts it before the pool, "after" when after it. */
+export function walletSupplyFor(tenant: string, provider: string, offer: ReturnType<typeof bedrockOffer>, hasClaudePrice: () => boolean, api?: "first" | "after") {
   const poolFirst = claudePoolFirst(tenant, provider);
   if (offer) return poolFirst ? "login-pool-then-bedrock" : "bedrock";
-  return poolFirst && claudePoolReady() && hasClaudePrice() ? "login-pool" : undefined;
+  if (api === "first" && hasClaudePrice()) return "api";
+  if (poolFirst && claudePoolReady() && hasClaudePrice()) return "login-pool";
+  return api && hasClaudePrice() ? "api" : undefined;
 }
