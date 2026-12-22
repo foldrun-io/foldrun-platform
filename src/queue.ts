@@ -2076,8 +2076,13 @@ export async function recoverQueue(): Promise<QueueRecovery> {
     if (stale) requeued.push(`${stale} stale claim(s)`);
     const q = orm();
     if (q) {
-      const rows = await q.select({ runId: queueTable.runId, tenant: queueTable.tenant, workspace: queueTable.workspace }).from(queueTable);
+      const rows = await q.select({ runId: queueTable.runId, tenant: queueTable.tenant, workspace: queueTable.workspace, claimedAt: queueTable.claimedAt }).from(queueTable);
       for (const r of rows) {
+        // A claim still held (the stale and dead ones were handed back above)
+        // is a live driver's: it may have saved its run's end and still owe
+        // its last save, which the claim fence refuses once the row is gone.
+        // Its own release drops the row.
+        if (r.claimedAt) continue;
         const run = readRun(r.tenant, r.workspace, r.runId);
         // A workspace still on its files (its records could not all be moved at
         // boot) that answers "no such run" may simply have a file this process
@@ -3019,9 +3024,24 @@ export function startWorker() {
           if (detached) return;
           if (run && run.status !== "completed" && run.status !== "failed" && !stillAsking) {
             beginSettlement(tenant, workspace, runId);
+            let superseded = false;
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
               parkOnApproval: true,
+              onSuperseded: () => void (superseded = true),
+              // The claim fence: the drive's saves land only while this claim
+              // still holds the run's row, so a drive stalled past the stale
+              // window cannot write over the worker that took the run over.
+              ...(databaseEnabled() && claim.token ? { claim: claim.token } : {}),
             });
+            // Superseded (a fence refused this drive's save): the run was
+            // ended or taken over by someone else, and the rest below is
+            // theirs — told, chained and handed back once, not twice. Only the
+            // settle, idempotent by run id, is made here too.
+            if (superseded) {
+              const now = readRun(tenant, workspace, runId);
+              if (now && (now.status === "completed" || now.status === "failed")) await settleRun(tenant, workspace, runId);
+              return;
+            }
             // Settle the bill once the run is genuinely over. Idempotent by
             // run id, so a parked run settling on its *final* drive is safe
             // even if an earlier drive raced it.

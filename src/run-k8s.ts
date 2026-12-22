@@ -275,6 +275,9 @@ export function exitedWithoutResult(exitCode: string, log: string, kept = "no do
 /** How often a live step is checked for a driver that exited without a done
  *  line, and how long a done line gets to arrive after the exit. */
 const exitWatchMs = () => Number(process.env.FOLDRUN_K8S_EXIT_WATCH_MS) || 30_000;
+// How often a step's log stream asks whether its drive was superseded (an
+// in-memory flag, so cheap).
+const letGoWatchMs = () => Number(process.env.FOLDRUN_K8S_LET_GO_WATCH_MS) || 1_000;
 const exitGraceMs = () => Number(process.env.FOLDRUN_K8S_EXIT_GRACE_MS ?? 10_000);
 
 /** How long after pod Ready to wait before the first exec, to let the CNI
@@ -1914,6 +1917,21 @@ async function runStepInK8sOnce(
   // as before the overlap, so the image is chosen knowing.
   opts: { browserInline?: boolean } = {},
 ): Promise<ContainerStepOutcome> {
+  // This drive is done with the step: the worker is shutting down, or the
+  // step's drive was superseded (the fences: another worker took the run
+  // over, or the run was ended elsewhere). Nothing may ack, copy out, keep
+  // outputs or touch go once it holds.
+  const abandoned = () => detaching || args.superseded?.() === true;
+  // Whether the record names this pod as the step's sandbox, so a driver
+  // that inherits the run may re-attach to it: a resumed pod (the record
+  // named it), or one this drive made whose checkpoint save landed. A pod
+  // whose checkpoint save was the refused one is nobody's but this drive's.
+  let onRecord = !!args.resume;
+  // And let go of the pod as on a detach (deleting nothing): only a pod a
+  // driver may come back to. A takeover's driver re-attaches to the pod the
+  // record names; a run ended elsewhere is taken over by nobody, and a pod
+  // that never reached the record is known to nobody: those are deleted.
+  const lettingGo = () => detaching || (args.superseded?.() === true && args.supersededBy?.() !== "ended" && onRecord);
   // Start-up phases are measured from here, before anything the step waits
   // on (run-container.ts#STARTUP_PHASES); t0 below is the rent clock.
   const begin = Date.now();
@@ -2361,6 +2379,11 @@ async function runStepInK8sOnce(
     // On the record from the moment it exists: a driver rolled between here
     // and the first output line still knows which pod to come back to.
     args.checkpoint?.(name, 0);
+    // That checkpoint saves at once: refused (the drive was superseded first,
+    // or by that very save), the pod is not on the record and nobody but
+    // this drive knows of it. It is deleted (the finally), never told to go.
+    onRecord = !args.superseded?.();
+    if (abandoned()) return { status: "failed", result: null, costUsd: null, reason: "driver superseded before its sandbox started" };
 
     // Why it is not placed yet, said the moment the cluster says it (9 Dec
     // 2026): this used to wait for the readiness window below to run out.
@@ -2468,6 +2491,8 @@ async function runStepInK8sOnce(
         const floorMs = policyFloorMs();
         const sinceReady = Date.now() - t0 - sandboxMs;
         if (sinceReady < floorMs) await new Promise((r) => setTimeout(r, floorMs - sinceReady));
+        // Superseded meanwhile: never go (the agent would run with nobody watching).
+        if (abandoned()) return;
         await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/go"]);
       },
       {
@@ -2504,6 +2529,9 @@ async function runStepInK8sOnce(
     // Added to, never replacing: a wait for a node with room is credited
     // too (Codex review — it was overwritten here and billed).
     serviceWaitMs += gate.waitMs;
+    // Superseded at the gate: go was not touched (above); the finally lets go
+    // of the pod or deletes it.
+    if (abandoned()) return { status: "failed", result: null, costUsd: null, reason: "driver superseded before its sandbox started" };
     if (gate.failed) {
       args.emit("error", gate.failed);
       return { status: "failed", result: null, costUsd: null, reason: gate.failed };
@@ -2540,6 +2568,11 @@ async function runStepInK8sOnce(
       let child: ReturnType<typeof spawn> | null = null;
       let exitWatch: ReturnType<typeof setInterval> | null = null;
       const MAX_REATTACH = 5;
+      // A superseded drive stops following the pod's log at once (only its
+      // own stream ends; the pod goes on for the driver that took it over).
+      const letGoWatch = setInterval(() => {
+        if (!settled && args.superseded?.()) finish({ status: "failed", result: null, costUsd: null, reason: "driver superseded — the run's new driver finishes the step" });
+      }, letGoWatchMs());
       // No `timeout:` on the step means no backstop: the step runs until it
       // finishes. There used to be a silent 15-minute default here, and it
       // killed an enricher that was doing exactly what it was asked.
@@ -2550,6 +2583,7 @@ async function runStepInK8sOnce(
         settled = true;
         backstop?.clear();
         if (exitWatch) clearInterval(exitWatch);
+        clearInterval(letGoWatch);
         child?.kill();
         resolve(value);
       };
@@ -2608,7 +2642,7 @@ async function runStepInK8sOnce(
        *  the done.json kept in the sandbox. Returns true when the step settled. */
       const takeSeq = (rec: NonNullable<ReturnType<typeof parseDriverRecord>>): boolean => {
         // Another worker's now, or already settled: nothing more is applied (Codex r6).
-        if (settled || detaching) return true;
+        if (settled || abandoned()) return true;
         const n = rec.n;
         // A record with no valid number on a numbered pod cannot be placed: it is not applied (never by its place).
         if (n === undefined) return false;
@@ -2649,12 +2683,12 @@ async function runStepInK8sOnce(
           let reads = 0;
           // The numbers a successful read has answered for: any below the highest seen before it began, or in it.
           let covered = handled;
-          for (let tries = 0; reads < 2 && tries < KEPT_TRIES && !settled && !detaching && held.size; tries += 1) {
+          for (let tries = 0; reads < 2 && tries < KEPT_TRIES && !settled && !abandoned() && held.size; tries += 1) {
             if (tries > 0) await new Promise((r) => setTimeout(r, 2000));
-            if (settled || detaching || !held.size) return;
+            if (settled || abandoned() || !held.size) return;
             const before = seenTop;
             const full = await kc(["logs", name, "-n", ns], undefined, 120_000, { stdoutOnly: true });
-            if (settled || detaching) return;
+            if (settled || abandoned()) return;
             // A read that failed is the cluster, not the log: it does not count as having looked.
             if (full.status !== 0) continue;
             reads += 1;
@@ -2668,10 +2702,10 @@ async function runStepInK8sOnce(
             }
             covered = Math.max(covered, before, inRead);
           }
-          if (settled || detaching || !held.size) return;
+          if (settled || abandoned() || !held.size) return;
           settleGap(reads, reads ? covered : Infinity);
           // A gap that opened after the reads began has not been looked for yet: a fresh search (Codex r4).
-          again = !settled && !detaching && held.size > 0;
+          again = !settled && !abandoned() && held.size > 0;
         })().finally(() => {
           filling = null;
           if (again) void fillGap();
@@ -2728,7 +2762,7 @@ async function runStepInK8sOnce(
       const handle = (raw: string, index: number): boolean => {
         // Settled: a line still buffered in a stream is not applied (a gap's lines arriving after the step failed
         // on them must not move the checkpoint past it, Codex r3).
-        if (detaching || settled) return true;
+        if (abandoned() || settled) return true;
         const marked = parseDriverMark(raw);
         const rec = marked ? null : parseDriverRecord(raw, displayDeclared);
         // The first event or done line decides what `handled` counts for this pod.
@@ -2815,7 +2849,7 @@ async function runStepInK8sOnce(
       // that was fine. The pod's shim holds it open for the ack, so the log is
       // still readable — re-read it and let its contents decide.
       const recover = async (consumed: number) => {
-        if (settled || detaching) return;
+        if (settled || abandoned()) return;
         let seen = consumed;
         const full = await kc(["logs", name, "-n", ns], undefined, oom ? 120_000 : undefined, { stdoutOnly: true });
         if (settled) return;
@@ -2836,7 +2870,7 @@ async function runStepInK8sOnce(
         }
         // A gap's search started by this re-read (or another) settles the step: wait for it (FOL-717, Codex).
         while (filling) await filling;
-        if (settled || detaching) return;
+        if (settled || abandoned()) return;
         if (oom) return finish({ status: "failed", result: null, costUsd: null, reason: oom });
         const phase = await kc(["get", "pod", name, "-n", ns, "-o", "jsonpath={.status.phase}"]);
         if (settled) return;
@@ -2899,14 +2933,14 @@ async function runStepInK8sOnce(
         while (checking) await checking;
         // A forced check waits out a gap's search, then looks for itself if the step is still open (Codex r3).
         if (now) while (filling) await filling;
-        if (settled || detaching) return;
+        if (settled || abandoned()) return;
         checking = checkExitedOnce(now).finally(() => (checking = null));
         return checking;
       };
       // Said once: the exit watcher can see the same re-read many times.
       let missedSaid = false;
       const checkExitedOnce = async (now: boolean) => {
-        if (settled || detaching) return;
+        if (settled || abandoned()) return;
         // A gap's search is under way: it settles the step when it ends (FOL-717).
         if (filling) return;
         // Every probe has a deadline, so a hung kubectl cannot hold the one
@@ -2999,10 +3033,15 @@ async function runStepInK8sOnce(
         finish({ status: "failed", result: null, costUsd: null, reason });
       };
     });
-    if (detaching) {
-      // Someone else's run now. The pod stays; the record says where we got to.
-      return { status: "failed", result: null, costUsd: null, reason: "driver detached — resumed by the next driver" };
-    }
+    // The step settled with no event since this drive's claim may have gone
+    // stale, and the fences answer only at a save: ask now, before anything
+    // unfenced (a snapshot patch, the copy-out and its apply, the ack, which
+    // ends the pod under a driver that took it over).
+    if (!abandoned()) args.stillDriving?.();
+    // Someone else's run now: the pod stays for a driver that took it over
+    // (the finally deletes it otherwise); the record says where we got to.
+    const letGoOutcome = (): ContainerStepOutcome => ({ status: "failed", result: null, costUsd: null, reason: "driver detached — resumed by the next driver" });
+    if (abandoned()) return letGoOutcome();
     // A done line can precede termination of the runner holding the files.
     // Apply the override after replay, keeping the driver's accounting.
     const checkRunnerOom = async () => {
@@ -3033,9 +3072,12 @@ async function runStepInK8sOnce(
     const patch = !oom && args.snapshot && args.tenant && !args.stopRequested?.()
       ? await makeSnapshotPatch(kc, ns, name, staging, args.tenant, path.basename(args.workspaceRoot), args.snapshot.id, args.input.agentRel, sharedTurn)
       : null;
+    // The patch's stop check saves the run, and may be what was refused.
+    if (abandoned()) return letGoOutcome();
     if (sharedTurn) {
       await keepSharedTree(args.tenant!, path.basename(args.workspaceRoot), args.runId!, patch?.ok ? patch.tree : undefined, patch && !patch.ok ? patch.reason : patch ? undefined : "the step was stopped before it ended");
     }
+    if (abandoned()) return letGoOutcome();
     // Copy out of the still-held pod, then release it.
     const wsOut = path.join(staging, "out");
     fs.mkdirSync(wsOut);
@@ -3054,6 +3096,11 @@ async function runStepInK8sOnce(
     // wrote one folder there, and each run archived the other's patch. The
     // step gives the project nothing else back.
     const ownKey = snapshotKey(args);
+    // Asked once more right before the step's files land anywhere (the
+    // copy-out took time, and its lines saved): the closest check to the
+    // unfenced write.
+    if (!abandoned()) args.stillDriving?.();
+    if (abandoned()) return letGoOutcome();
     let outputsLost: string | null = null;
     let outputsRefused: RefusedOutput[] = [];
     if (ownKey && back.status === 0) {
@@ -3113,9 +3160,11 @@ async function runStepInK8sOnce(
     }
     // What the step built of its runtime, kept for the next sandbox — out of
     // the still-held pod, like the files above.
-    if (!oom && runtimeState && args.tenant && !args.stopRequested?.()) {
+    if (!oom && runtimeState && args.tenant && !args.stopRequested?.() && !abandoned()) {
       for (const line of await saveRuntime({ tenant: args.tenant, spec: args.input.runtime, state: runtimeState, place: { ns, pod: name } })) args.emit("info", line);
     }
+    // Superseded since the apply (a line it emitted was refused): no ack, which would end the pod under its new driver.
+    if (abandoned()) return letGoOutcome();
     const acked = !oom && (await kc(["exec", "-n", ns, name, "--", "touch", "/opt/runner/job/ack"])).status === 0;
     // Not let go: a driver may still re-attach, and needs the record.
     if (ownKey && back.status === 0 && acked) await dropHandedIn(args.workspaceRoot, args.runId!, name, args.tenant);
@@ -3150,10 +3199,10 @@ async function runStepInK8sOnce(
     // that goes. A resumed step's lease is read off its env. A detached step
     // keeps it: its next driver browses through the same lease.
     const browseToken = browseLease?.token ?? (browseServiceOn() ? leaseTokenOf(args.env.FOLDRUN_EGRESS) : null);
-    if (browseToken && args.tenant && !detaching) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
-    if (created && !detaching) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
+    if (browseToken && args.tenant && !lettingGo()) await deleteBrowsePod(browseToken, args.tenant).catch(() => undefined);
+    if (created && !lettingGo()) await kc(["delete", podRef, "-n", ns, "--wait=false"], undefined, 10_000);
     // A detached step is finished by the next driver, which pins its base again.
-    if (!detaching) await pinned?.release();
+    if (!lettingGo()) await pinned?.release();
     fs.rmSync(staging, { recursive: true, force: true });
   }
 }
