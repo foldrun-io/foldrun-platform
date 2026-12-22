@@ -17,12 +17,12 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "0.137.0",
-    "@aws-sdk/client-kms": "^3.1189.0",
+    "@anthropic-ai/sdk": "1.23.0",
+    "@aws-sdk/client-kms": "^3.1193.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "drizzle-orm": "^0.45.4",
     "gray-matter": "^4.0.3",
-    "ioredis": "^6.1.1",
+    "ioredis": "^6.2.0",
     "pg": "^8.23.1",
     "undici": "^8.14.1"
   },
