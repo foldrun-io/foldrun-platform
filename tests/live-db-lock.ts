@@ -11,7 +11,13 @@
 // holder process is gone IS taken over at once: a file killed at its test
 // timeout (or crashed) never runs its after(), and every live-DB file after
 // it used to wait 15 min and then fail (22 Dec 2026: 4 admin files, 20 min).
-// The lock names its holder (pid and file), so what died is said.
+// The lock names its holder (pid and file), so what died is said. Two
+// waiters can see the same dead holder: one removes it and takes the lock,
+// and the other must not then remove that new, live lock (23 Dec 2026,
+// review). So a takeover is done only while holding a second file, the
+// takeover guard (created exclusively): with it held, the lock can change
+// only by its own holder letting go, and a dead one cannot, so the token
+// read under the guard is still the one removed.
 
 import { before, after } from "node:test";
 import crypto from "node:crypto";
@@ -30,22 +36,41 @@ export const LIVE_DB_WAIT_MS = STALE_MS + 5 * 60_000;
  *  not about it (gateway-door, server-tools), so the others wait only for that case. */
 export async function holdLiveDb(url: string | undefined): Promise<() => void> {
   if (!url) return () => {};
-  const file = path.join(os.tmpdir(), `foldrun-live-db-${crypto.createHash("sha256").update(url).digest("hex").slice(0, 16)}.lock`);
+  const file = lockFile(url);
   const token = `${process.pid}:${crypto.randomBytes(8).toString("hex")}:${path.basename(process.argv[1] ?? "")}`;
+  while (!attemptLiveDbLock(file, token)) await new Promise((r) => setTimeout(r, 250));
+  return () => {
+    // Only our own lock: never one a later run took.
+    try {
+      if (fs.readFileSync(file, "utf8") === token) fs.rmSync(file, { force: true });
+    } catch {
+      // already gone
+    }
+  };
+}
+
+/** The lock file for one database URL. */
+export function lockFile(url: string): string {
+  return path.join(os.tmpdir(), `foldrun-live-db-${crypto.createHash("sha256").update(url).digest("hex").slice(0, 16)}.lock`);
+}
+
+/** A takeover guard older than this was left by a process killed inside the
+ *  few synchronous calls it is held for: said, never taken over. */
+const GUARD_STALE_MS = 60_000;
+
+/** One try, synchronous: true when the lock is now `token`'s; false to wait
+ *  and try again. A dead holder's lock is removed under the takeover guard. */
+export function attemptLiveDbLock(file: string, token: string): boolean {
   for (;;) {
     try {
       fs.writeFileSync(file, token, { flag: "wx" });
-      break;
+      return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
     const held = readHolder(file);
     if (held && !alive(held.pid)) {
-      // Taken over only if it is still that dead holder's (two waiters must not both remove a live one).
-      if (readHolder(file)?.token === held.token) {
-        fs.rmSync(file, { force: true });
-        console.error(`live-db lock: its holder ${held.what || "a test file"} (pid ${held.pid}) is gone without letting go; taken over`);
-      }
+      if (!takeOver(file, held)) return false; // another waiter is taking it over: wait
       continue;
     }
     let age = 0;
@@ -57,16 +82,36 @@ export async function holdLiveDb(url: string | undefined): Promise<() => void> {
     if (age > STALE_MS) {
       throw new Error(`${file} is ${Math.round(age / 60_000)} min old — another live-DB test run, or a crashed one. If none is running, delete it and run again.`);
     }
-    await new Promise((r) => setTimeout(r, 250));
+    return false;
   }
-  return () => {
-    // Only our own lock: never one a later run took.
+}
+
+/** Remove a dead holder's lock, holding the takeover guard while the token is
+ *  read again and the file removed. False when another waiter holds the guard. */
+function takeOver(file: string, dead: { token: string; pid: number; what: string }): boolean {
+  const guard = `${file}.takeover`;
+  try {
+    fs.writeFileSync(guard, `${process.pid}`, { flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    let age = 0;
     try {
-      if (fs.readFileSync(file, "utf8") === token) fs.rmSync(file, { force: true });
+      age = Date.now() - fs.statSync(guard).mtimeMs;
     } catch {
-      // already gone
+      return true; // let go between the two calls: look again now
     }
-  };
+    if (age > GUARD_STALE_MS) throw new Error(`${guard} is ${Math.round(age / 1000)} s old: a live-DB test was killed while taking over the lock. If no test run is going, delete it and run again.`);
+    return false;
+  }
+  try {
+    if (readHolder(file)?.token === dead.token) {
+      fs.rmSync(file, { force: true });
+      console.error(`live-db lock: its holder ${dead.what || "a test file"} (pid ${dead.pid}) is gone without letting go; taken over`);
+    }
+  } finally {
+    fs.rmSync(guard, { force: true });
+  }
+  return true;
 }
 
 /** The lock's holder as its file says, or null (gone, or being written). */
