@@ -67,7 +67,8 @@ import { connectPublic } from "./ws-connect.ts";
 import { deliverWebhook, publishSubscriptionEvent } from "./webhook-deliveries.ts";
 import { mailAllowed } from "./email-preferences.ts";
 import { platformKeyAllowedFor, setting, settingText } from "./settings.ts";
-import { modelSupplyFor, ownModelKeysOn } from "./model-choice.ts";
+import { modelSupplyFor, ownModelKeysOn, supplyTiers } from "./model-choice.ts";
+import { supplyFamilyModels } from "../../foldrun-core/src/model-supply.ts";
 import { confinesBrowsing, holdsRunHosts, wallsRestrictedSteps } from "./browse-confine.ts";
 import { setMirrorGate, setLocalDiskGate, setMirrorIncarnation } from "../../foldrun-core/src/mirror-base.ts";
 import { setCallsBackend } from "../../foldrun-core/src/captured-calls.ts";
@@ -327,6 +328,10 @@ export function installPlatform(): void {
     // there — served by gateway-door.ts serveModelCall, which holds the
     // credential; the lease never does.
     operatorDoor: () => modelDoorOn(),
+    // What `sonnet` and the other families run as on the operator's credential:
+    // the console's map (models.supply.anthropic.tiers), the same one customer
+    // runs use, never the SDK binary's own newest (22 Dec 2026).
+    operatorFamilyModels: () => supplyFamilyModels(supplyTiers("anthropic")),
     // foldrun's models: what the account chose, and whether it can have it
     // now (model-choice.ts). Hosted only — an install that bills nothing
     // offers nothing, and every call is refused at the gateway anyway.
