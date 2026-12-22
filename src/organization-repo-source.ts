@@ -232,7 +232,8 @@ async function sourceFiles(tenant: string, project: string, revision: string, pe
   if (revision.startsWith("refill:")) {
     const head = await ormRequired().execute<{ revision_id: string }>(sql`SELECT revision_id FROM workspace_heads
       WHERE tenant=${tenant} AND workspace=${project} AND scope='workspace'`);
-    // No head: the Project is gone since, and its folder stays out of main.
+    // No head: a live Project with no revisions yet, an empty folder. (One
+    // gone since has had this entry removed with its other queued rows.)
     if (!head.rows[0]) return { files: [] };
     const files = await snapshotFiles(tenant, project, head.rows[0].revision_id);
     return files ? { files } : null;
