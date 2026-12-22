@@ -17,7 +17,7 @@
 //     cap protects; the account cap is per pod too, so N pods allow N times
 //     it — still bounded, and nothing to lose when Redis is down.
 //   - web_browse goes straight through: its job queue has its own limits.
-//   - file_extract is held like web_fetch (it downloads a file).
+//   - file_extract is held like web_fetch (it downloads a file); file_generate too.
 //   - docs_read is held like web_search (a call to a vendor, Context7).
 
 import { opsLog } from "../../foldrun-core/src/ops-log.ts";
@@ -240,9 +240,10 @@ export function withToolLimits(tenant: string, runners: ToolRunners, opts: { lim
     ...(runners.code ? { code: runners.code.bind(runners) } : {}),
     ...(runners.liveContainer ? { liveContainer: runners.liveContainer.bind(runners) } : {}),
     ...(runners.exec ? { exec: runners.exec.bind(runners) } : {}),
+    // file_generate reads its whole file (up to 32 MiB) into this process: held to the same caps.
+    ...(runners.generate ? { generate: (input: Parameters<NonNullable<ToolRunners["generate"]>>[0], ctx: Parameters<NonNullable<ToolRunners["generate"]>>[1]) => held("generate", ctx.signal, { error: "unavailable", message: "Generate was cancelled." }, { error: "too_many_requests", message: "Too many tool calls at once; try again shortly." }, () => runners.generate!(input, ctx)) } : {}),
     // file_extract downloads a file as web_fetch does: held to the same caps,
     // for the whole call (its reading is held again by the account's extraction places).
-    ...(runners.generate ? { generate: runners.generate.bind(runners) } : {}),
     ...(runners.extract ? { extract: (input: Parameters<NonNullable<ToolRunners["extract"]>>[0], ctx: Parameters<NonNullable<ToolRunners["extract"]>>[1]) => held("extract", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.extract!(input, ctx)) } : {}),
     // docs_read is one call to a vendor, as a search is: held to the same caps.
     ...(runners.docs ? { docs: (input: Parameters<NonNullable<ToolRunners["docs"]>>[0], ctx: Parameters<NonNullable<ToolRunners["docs"]>>[1]) => held("docs", ctx.signal, { error: "unavailable" as const }, { error: "too_many_requests" as const }, () => runners.docs!(input, ctx)) } : {}),
