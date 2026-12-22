@@ -776,6 +776,12 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
   // it moves to the waiver.
   const cloudRule = hosted && !platformKeyAllowedFor(tenant, true);
   const managed = managedBedrock() && walletBedrockEnabled() && cloudRule;
+  // The /v1/messages door builds GET /v1/models from this catalogue for every
+  // organization once wallet calls go to Bedrock, the platform-key lever's
+  // too (cloudRule false, so not "managed"): the plan pays its Claude there as
+  // it does a managed one's. Without this a lever organization with a plan got
+  // an empty list and Claude Desktop refused to start (prod, 22 Dec 2026).
+  const apiPlan = hosted && managedBedrock() && walletBedrockEnabled();
   // Only managed wallets check each model's pool eligibility below.
   // The API names models directly, so it needs no tier map.
   // A pool-first organization's Claude is the login pool's at every door,
@@ -880,7 +886,7 @@ export async function foldrunModelsView(tenant: string): Promise<FoldrunModelsVi
       // also reads as the model's for the person's own /v1/messages calls,
       // which the plan may still pay (koder's /model list; Codex).
       ...(walletReady && stepBlocked && ready.has(p.provider) ? { ...(blocked ? { reason: whyNot } : { cloudReason: operatorPaid ? whyNot : cloudWhyNot }), ...(topped !== undefined ? { topUp: true as const } : {}) } : {}),
-      api: { available: (managed && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !apiBlocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(apiBlocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
+      api: { available: (apiPlan && apiCovers[i] && p.provider === "anthropic" && offeredProviders().includes(p.provider)) || (walletReady && apiReady.has(p.provider) && !apiBlocked), covered: wo ? false : (apiCovers[i] ?? false), ...(wo ? { payer: WALLET_ONLY_PAYER } : {}), ...(apiBlocked && apiReady.has(p.provider) ? { reason: whyNot } : {}) },
     }];
   });
   const codeTiers: FoldrunModelsView["codeTiers"] = {};

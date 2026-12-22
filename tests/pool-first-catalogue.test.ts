@@ -40,7 +40,7 @@ fs.writeFileSync(path.join(dir, "acme.json"), JSON.stringify({ plan: { anthropic
 // A pool-first organization that also holds the platform-key lever (dev's
 // own, 22 Dec 2026): not a managed wallet, its Claude still the pool's.
 fs.writeFileSync(path.join(dir, "lever.json"), JSON.stringify({ plan: { anthropicViaGateway: true } }));
-process.env.FOLDRUN_PLATFORM_KEY_ACCOUNTS = "lever";
+process.env.FOLDRUN_PLATFORM_KEY_ACCOUNTS = "lever,lever-plan";
 await settings.loadSettings();
 settings.setBedrockSnapshotForTest({ synced: "now", models: [] });
 
@@ -99,3 +99,18 @@ test("a lever organization's empty wallet lists its Claude as needing a top-up, 
   assert.ok(row.api.reason, "says why");
 });
 
+
+test("a lever organization with a plan lists the Claude its plan pays, with no pool-first switch and an empty wallet", async t => {
+  t.mock.method(billing(), "toppedUpUsd", async () => 0);
+  assert.deepEqual(await apiCatalogueModels("lever-plan"), [], "no plan, no credits: nothing to call");
+  const { coveredModel } = billing();
+  billing().coveredModel = async (tenant, provider, _model, via) => tenant === "lever-plan" && provider === "anthropic" && via === "api";
+  t.after(() => { billing().coveredModel = coveredModel; });
+  const rows = await apiCatalogueModels("lever-plan");
+  assert.deepEqual(rows.map(m => m.id), ["anthropic/" + model]);
+  assert.equal(rows[0].covered, true);
+  assert.equal(rows[0].supply, "login-pool");
+  const [row] = (await foldrunModelsView("lever-plan")).catalog;
+  assert.equal(row.api.available, true);
+  assert.equal(row.api.covered, true);
+});
