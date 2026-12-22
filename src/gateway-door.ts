@@ -4053,7 +4053,9 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), extra: true },
         new Date()).catch(e => opsError("gateway.login_record_failed", e));
       await reply.body?.cancel().catch(() => {});
-      if (!fallBackToBedrock()) {
+      // Bedrock, or with a route order the next route in it (the API key):
+      // a busy pool never ends the call while a route is left (review, 22 Dec 2026).
+      if (!(await fallBack(reply.status))) {
         clearTimeout(idle);
         await metered?.finish(0, false);
         return fail(res, 503, supplyBusy(), { [UNSENT]: "1" }, "supply_busy");
@@ -4150,10 +4152,25 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     // rate limit, an overload, a key revoked): the next route in the order
     // carries the call; nothing was billed. With none left, the provider's
     // answer goes back as it came.
-    if (onApi && reply && (API_MOVES.has(reply.status) || (reply.status === 400 && (await apiAccountStopped(reply)))) && !isGone() && !res.destroyed && (await moveClaudeRoute(reply.status))) {
-      await reply.body?.cancel().catch(() => {});
-      tries--;
-      continue;
+    if (onApi && reply && !isGone() && !res.destroyed) {
+      const accountStopped = reply.status === 400 && (await apiAccountStopped(reply));
+      if ((API_MOVES.has(reply.status) || accountStopped) && (await moveClaudeRoute(reply.status))) {
+        await reply.body?.cancel().catch(() => {});
+        tries--;
+        continue;
+      }
+      // The last route left, and foldrun's own key or account said no (its
+      // key revoked or refused, its credit or spend limit used up): that is
+      // foldrun's supply, never the caller's own key or credit, so it is told
+      // busy, as a pool login refused is (review, 22 Dec 2026). Nothing billed.
+      if (reply.status === 401 || reply.status === 403 || accountStopped) {
+        opsLog("error", "gateway.claude_route_refused", { from: "api", status: reply.status, tenant: who.tenant, key: who.keyId });
+        await reply.body?.cancel().catch(() => {});
+        const free = metered ? await metered.finish(0, false).then(() => true, (e) => (opsError("gateway.close_failed", e), false)) : true;
+        clearTimeout(idle);
+        if (isGone() || res.destroyed) return;
+        return fail(res, 503, supplyBusy(null, free), free ? { [UNSENT]: "1" } : {}, "supply_busy");
+      }
     }
     // A pooled login Anthropic refused outright (401/403: a token revoked, an
     // account disabled or banned; two were, 22 Dec 2026) is never the
