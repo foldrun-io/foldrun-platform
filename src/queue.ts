@@ -3021,6 +3021,10 @@ export function startWorker() {
             beginSettlement(tenant, workspace, runId);
             await driveRun(tenant, workspace, run, modelOverride, tags ?? run.tags ?? [], {
               parkOnApproval: true,
+              // The claim fence: the drive's saves land only while this claim
+              // still holds the run's row, so a drive stalled past the stale
+              // window cannot write over the worker that took the run over.
+              ...(databaseEnabled() && claim.token ? { claim: claim.token } : {}),
             });
             // Settle the bill once the run is genuinely over. Idempotent by
             // run id, so a parked run settling on its *final* drive is safe
