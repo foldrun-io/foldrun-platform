@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { mcpPlan, openMcp, McpRequestError } from "../src/messages-mcp.ts";
 import { lowerMessages, lowerRequest, runServerToolLoop, runServerToolLoopStream, serverToolsOf, toolSet } from "../src/server-tools.ts";
 import { hop_ } from "../src/ssrf.ts";
+import dns from "node:dns";
+import net from "node:net";
 import { searchTools } from "../src/tool-search.ts";
 import { addTools } from "../src/add-tools.ts";
 
@@ -465,4 +467,30 @@ for (const stream of [false, true]) test("native compaction preserves inline MCP
   const replay = { ...request(), tools: [], messages: [{ role: "assistant", content: [block] }, ...messages] };
   assert.ok(mcpPlan(replay, header));
   assert.deepEqual(block.tool_changes, [addition, removal]);
+});
+
+test("MCP connector never connects to a server name that resolves inward, even where private egress is allowed", async t => {
+  // No hop_ mock: the real connect-time guard. A customer's MCP URL is called from
+  // our servers, so a public-looking name that answers a private address (DNS
+  // rebinding, a wildcard DNS service) must be refused at connect.
+  let connections = 0;
+  const listener = net.createServer(s => { connections++; s.destroy(); });
+  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => listener.close());
+  const port = (listener.address() as net.AddressInfo).port;
+  const lookup = dns.lookup;
+  t.mock.method(dns, "lookup", (host: string, options: unknown, callback?: unknown) => {
+    const cb = (typeof options === "function" ? options : callback) as (...a: unknown[]) => void;
+    if (host.endsWith(".rebind.example")) return cb(null, [{ address: host.startsWith("meta.") ? "169.254.169.254" : "127.0.0.1", family: 4 }]);
+    return (lookup as (...a: unknown[]) => void)(host, options, callback);
+  });
+  const allowed = process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE;
+  process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = "1";
+  t.after(() => { if (allowed === undefined) delete process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE; else process.env.FOLDRUN_EGRESS_ALLOW_PRIVATE = allowed; });
+  for (const host of ["local.rebind.example", "meta.rebind.example"]) {
+    const body = { ...request(), mcp_servers: [{ ...server, url: `https://${host}:${port}/mcp` }] };
+    await assert.rejects(openMcp(body, mcpPlan(body, beta)!, new AbortController().signal),
+      e => e instanceof McpRequestError && !e.message.includes(token));
+  }
+  assert.equal(connections, 0);
 });
