@@ -74,7 +74,7 @@ import { AccountGone, TooManyNewCustomers, TrackingUnavailable } from "./tracked
 import { PlanLimitRefused } from "./plan-limits.ts";
 import { assertFundedRoute, type FundedRoute } from "./funded-route.ts";
 import { bedrockOffer, managedBedrock } from "./bedrock-catalogue.ts";
-import { usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting } from "./settings.ts";
+import { claudeRouteOrder, usesBedrockSupply, walletBedrockEnabled, platformKeyAllowedFor, setting, type ClaudeRoute } from "./settings.ts";
 import { catalogError } from "./error-catalog.ts";
 import { brandOfHost, sayInBrand } from "./brand-words.ts";
 import { BRAND_NAMES, type Brand } from "./team-brand.ts";
@@ -3561,6 +3561,56 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     return pool.acquire({ tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan }, admission, new Date())
       .catch((e) => (opsError("gateway.login_pick_failed", e), null));
   };
+  // A wallet Claude call in the operator's route order (models.claude_route,
+  // 22 Dec 2026): the routes left to try, whether this try is on the
+  // platform's Anthropic API key, and the admitted body each route starts from.
+  let claudeOrdered = false;
+  let claudeRoutes: ClaudeRoute[] = [];
+  let onApi = false;
+  let admittedBody: Buffer | null = null;
+  // Takes the next route that can carry the call now, and sets the call's
+  // credential and body for it; or says none could (with the pool's free time).
+  const takeClaudeRoute = async (): Promise<{ took: ClaudeRoute } | { freeAt?: number | null }> => {
+    let freeAt: number | null | undefined;
+    while (claudeRoutes.length) {
+      const route = claudeRoutes.shift()!;
+      if (route === "api") {
+        const key = supplyKeyOf("anthropic");
+        if (!key) continue;
+        pooled = null;
+        bedrockCall = null;
+        betaExtra = null;
+        onApi = true;
+        credential = { "x-api-key": key };
+        sendBody = admittedBody;
+        return { took: route };
+      }
+      if (route === "pool") {
+        const pool = loginPoolFn();
+        const got = await acquire(pool);
+        if (pool && got && !("refuse" in got) && got.token) {
+          onApi = false;
+          bedrockCall = null;
+          pooled = { pool, login: got.login, model: admission!.model };
+          credential = { authorization: `Bearer ${got.token}` };
+          betaExtra = OAUTH_BETA;
+          sendBody = withClaudeCodeIdentity(admittedBody);
+          return { took: route };
+        }
+        if (got && "refuse" in got) freeAt = got.refuse.freeAt as number | null | undefined;
+        continue;
+      }
+      if (walletClaude) {
+        onApi = false;
+        pooled = null;
+        betaExtra = null;
+        bedrockCall = walletClaude;
+        sendBody = walletClaude.body;
+        return { took: route };
+      }
+    }
+    return { freeAt };
+  };
   // A run's call on the operator's credential (operatorRun) is metered here
   // like every other call through the door: the door is the one meter, so a
   // call the runtime does not report — another process in the sandbox — is
@@ -3632,7 +3682,24 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
       }
       walletClaude = native;
     }
-    if (admission && provider === "anthropic") {
+    const order = admission?.payer === "wallet" && provider === "anthropic" ? claudeRouteOrder(who.tenant) : null;
+    if (admission && order) {
+      // Each route only where this call may use it: the API key where the
+      // admission allowed it, the pool for an organization on it, Bedrock
+      // on an approved target (never a legacy tier on a managed install).
+      const bedrockOk = !!walletClaude && (!managedWallet || !!approvedTarget);
+      const admitted = admission;
+      claudeOrdered = true;
+      claudeRoutes = order.filter((r) => r === "api" ? admitted.payer === "wallet" && admitted.api === true
+        : r === "pool" ? admitted.supply === "login-pool-then-bedrock" && !!loginPoolFn() : bedrockOk);
+      admittedBody = sendBody;
+      const got = await takeClaudeRoute();
+      if (!("took" in got)) {
+        await metered?.finish(0, false);
+        if (got.freeAt !== undefined) return fail(res, 503, supplyBusy(), { "retry-after": retryAfterOf(busyAt(got.freeAt ?? undefined)), [UNSENT]: "1" }, "supply_busy");
+        return fail(res, 503, "foldrun's models: Claude has no paid route open right now", { "retry-after": "60", [UNSENT]: "1" }, "unavailable");
+      }
+    } else if (admission && provider === "anthropic") {
       const pool = admission.supply === "bedrock" ? null : loginPoolFn();
       const got = await acquire(pool);
       if (pool && got && !("refuse" in got) && got.token) {
@@ -3864,7 +3931,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
   // The wallet reservation and its meter survive a change of supplier.
   // Clear all login state before the next attempt is signed for Bedrock.
   const fallBackToBedrock = () => {
-    if (admission?.supply !== "login-pool-then-bedrock" || !pooled || !walletClaude ||
+    if (claudeOrdered || admission?.supply !== "login-pool-then-bedrock" || !pooled || !walletClaude ||
         res.headersSent || res.writableEnded || res.destroyed || isGone() || abort.signal.aborted) return false;
     pooled = null;
     betaExtra = null;
@@ -3874,6 +3941,32 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     quiet();
     return true;
   };
+
+  // In the route order: the next route after a refusal before any output,
+  // with this call's headers made over for it. Never away from Bedrock (its
+  // signature replaced the request's own headers).
+  const moveClaudeRoute = async (status: number): Promise<boolean> => {
+    if (!claudeOrdered || bedrockCall || !claudeRoutes.length ||
+        res.headersSent || res.writableEnded || res.destroyed || isGone() || abort.signal.aborted) return false;
+    const from: ClaudeRoute = onApi ? "api" : "pool";
+    const got = await takeClaudeRoute();
+    if (!("took" in got)) return false;
+    if (bedrockCall) target = (bedrockCall as { url: string }).url;
+    else {
+      target = keyTarget;
+      delete headers.authorization;
+      delete headers["x-api-key"];
+      Object.assign(headers, credential);
+      const betas = (headers["anthropic-beta"] ?? "").split(",").map((b) => b.trim()).filter((b) => b && b !== OAUTH_BETA);
+      if (betaExtra) betas.push(betaExtra);
+      if (betas.length) headers["anthropic-beta"] = betas.join(",");
+      else delete headers["anthropic-beta"];
+    }
+    opsLog(from === "api" && (status === 401 || status === 403) ? "error" : "warn", "gateway.claude_route_moved", { from, to: got.took, status, tenant: who.tenant, key: who.keyId });
+    quiet();
+    return true;
+  };
+  const fallBack = async (status: number) => fallBackToBedrock() || (await moveClaudeRoute(status));
 
   const directAnthropic = provider === "anthropic" && !xlate;
   const streamMessages = directAnthropic && method === "POST" && pathname === "/v1/messages";
@@ -3917,8 +4010,10 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
     }
     try {
       if (admission) {
-        assertFundedRoute(admission, bedrockCall ? "bedrock" : "login-pool", !!(pooled || onLogin || opLogin || betaExtra));
-        if (bedrockCall ? target !== bedrockCall.url : !pooled || target !== keyTarget || !headers.authorization || headers["x-api-key"]) throw new Error("Invalid funded dispatch");
+        assertFundedRoute(admission, bedrockCall ? "bedrock" : onApi ? "api" : "login-pool", !!(pooled || onLogin || opLogin || betaExtra));
+        if (bedrockCall ? target !== bedrockCall.url
+          : onApi ? pooled || target !== keyTarget || !headers["x-api-key"] || headers.authorization
+          : !pooled || target !== keyTarget || !headers.authorization || headers["x-api-key"]) throw new Error("Invalid funded dispatch");
       }
       if (bedrockCall) {
         // Signed now: a signature is good for minutes, and a retry waits.
@@ -4051,6 +4146,15 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         return fail(res, 503, supplyBusy(freeAt?.when ?? null, free), { "retry-after": retryAfterOf(freeAt?.freeAt ?? null), ...(free ? { [UNSENT]: "1" } : {}) }, "supply_busy");
       }
     }
+    // The platform's API key refused or busy before any output (its own
+    // rate limit, an overload, a key revoked): the next route in the order
+    // carries the call; nothing was billed. With none left, the provider's
+    // answer goes back as it came.
+    if (onApi && reply && API_MOVES.has(reply.status) && !isGone() && !res.destroyed && (await moveClaudeRoute(reply.status))) {
+      await reply.body?.cancel().catch(() => {});
+      tries--;
+      continue;
+    }
     // A pooled login Anthropic refused outright (401/403: a token revoked, an
     // account disabled or banned; two were, 22 Dec 2026) is never the
     // caller's answer: Claude Code reads a 401 as its own key gone bad. The
@@ -4070,7 +4174,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         tries--;
         continue;
       }
-      if (fallBackToBedrock()) {
+      if (await fallBack(reply.status)) {
         tries--;
         continue;
       }
@@ -4126,7 +4230,7 @@ async function serveModelCallOnce(req: http.IncomingMessage, res: http.ServerRes
         const caller = { tenant: who.tenant, keyId: who.keyId, plan: who.grant.plan };
         await pooled.pool.record(caller, { login: pooled.login, model: pooled.model, usage: null, status: reply.status, headers: limitHeaders(reply), ...loginAttribution() }, new Date()).catch((e) => opsError("gateway.login_record_failed", e));
         const next = await rotateLogin(pooled, caller);
-        if ((!next || "refuse" in next) && fallBackToBedrock()) {
+        if ((!next || "refuse" in next) && (await fallBack(reply.status))) {
           tries--;
           continue;
         }
@@ -4653,6 +4757,8 @@ async function loadExtras(tenant: string, ids: string[]): Promise<(string | null
 /** What a login's refusal looks like: used up or rate limited (429), its
  *  credential no longer taken (401, 403). Another login or the key may serve. */
 const LOGIN_REFUSED = new Set([401, 403, 429]);
+/** What the platform's API key answers that another route may not: refused, limited, busy. */
+const API_MOVES = new Set([401, 403, 429, 500, 502, 503, 504, 529]);
 
 /** Did Anthropic refuse the LOGIN itself (its token revoked, its account
  *  disabled, suspended or banned), not this request? A 401 always is. A 403
